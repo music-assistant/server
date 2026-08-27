@@ -493,6 +493,7 @@ async def test_search_avoids_per_track_lyrics_fetch(
     provider: OpenSonicProvider, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Searching must not fetch lyrics per hit (avoids N+1 requests)."""
+    provider._music_folder_id = 1
     answer = Mock()
     answer.artist = None
     answer.album = None
@@ -513,9 +514,48 @@ async def test_search_avoids_per_track_lyrics_fetch(
     await asyncio.gather(*tasks)
 
     assert len(result.tracks) == 3
-    provider.conn.search3.assert_awaited_once()
+    provider.conn.search3.assert_awaited_once_with(
+        query="query",
+        artist_count=0,
+        artist_offset=0,
+        album_count=0,
+        album_offset=0,
+        song_count=3,
+        song_offset=0,
+        music_folder_id=1,
+    )
     provider.conn.get_lyrics.assert_not_awaited()
     provider.conn.get_lyrics_by_song_id.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_library_requests_use_music_folder(provider: OpenSonicProvider) -> None:
+    """Library listing requests include the configured music folder."""
+    provider._music_folder_id = 1
+    provider.conn = Mock()
+    provider.conn.get_indexes = AsyncMock(return_value=Mock(index=[]))
+    provider.conn.get_album_list2 = AsyncMock(return_value=[])
+    provider.conn.search3 = AsyncMock(return_value=Mock(song=[]))
+
+    [artist async for artist in provider.get_library_artists()]
+    [album async for album in provider.get_library_albums()]
+    [track async for track in provider.get_library_tracks()]
+
+    provider.conn.get_indexes.assert_awaited_once_with(music_folder_id=1)
+    provider.conn.get_album_list2.assert_awaited_once_with(
+        ltype="alphabeticalByArtist",
+        size=provider._pagination_size,
+        offset=0,
+        music_folder_id=1,
+    )
+    provider.conn.search3.assert_awaited_once_with(
+        query="",
+        artist_count=0,
+        album_count=0,
+        song_offset=0,
+        song_count=provider._pagination_size,
+        music_folder_id=1,
+    )
 
 
 @pytest.mark.asyncio

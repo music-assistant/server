@@ -204,6 +204,22 @@ async def test_get_recommendation_items_config_disabled_row_returns_empty(
 
 
 @pytest.mark.asyncio
+async def test_favorites_recommendation_uses_music_folder(
+    provider: OpenSonicProvider,
+) -> None:
+    """Starred-item recommendations are limited to the configured music folder."""
+    store_tasks = _install_dict_backed_cache(provider)
+    provider._music_folder_id = 1
+    provider.conn = Mock()
+    provider.conn.get_starred2 = AsyncMock(return_value=Mock(album=None, artist=None, song=None))
+
+    await provider._favorites_recommendation()
+    await asyncio.gather(*store_tasks)
+
+    provider.conn.get_starred2.assert_awaited_once_with(music_folder_id="1")
+
+
+@pytest.mark.asyncio
 async def test_get_recommendation_items_warm_cache_hit_skips_backend(
     provider: OpenSonicProvider,
 ) -> None:

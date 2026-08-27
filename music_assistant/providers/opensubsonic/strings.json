@@ -24,6 +24,10 @@
       "label": "Server Path",
       "description": "Path to append to the base URL for the Subsonic server, this is likely empty unless you are path routing on a proxy"
     },
+    "music_folder_id": {
+      "label": "Music Folder ID",
+      "description": "Only include music from this Subsonic music folder or library. Leave empty to include all music."
+    },
     "enable_podcasts": {
       "label": "Enable Podcasts",
       "description": "Should the provider query for podcasts as well as music?"
