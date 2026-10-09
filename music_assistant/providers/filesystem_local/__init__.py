@@ -103,6 +103,7 @@ from music_assistant.helpers.playlists import (
 )
 from music_assistant.helpers.podcast_parsers import get_publisher_number
 from music_assistant.helpers.process import open_in_thread
+from music_assistant.helpers.rating import favorite_from_rating
 from music_assistant.helpers.security import has_control_chars
 from music_assistant.helpers.tags import (
     AudioTags,
@@ -150,6 +151,12 @@ from .constants import (
     CONF_REREAD_ALL_FILES,
     CONF_REREAD_ALL_FILES_DUE,
     CONF_STALE_REFS_PRUNE_DONE,
+    CONF_ENTRY_RATING_DISLIKE_THRESHOLD,
+    CONF_ENTRY_RATING_FAVORITE_THRESHOLD,
+    CONF_ENTRY_RATING_IMPORT_ENABLED,
+    CONF_RATING_DISLIKE_THRESHOLD,
+    CONF_RATING_FAVORITE_THRESHOLD,
+    CONF_RATING_IMPORT_ENABLED,
     CONF_VARIOUS_ARTISTS_REREAD_DUE,
     CUE_EXTENSIONS,
     IMAGE_EXTENSIONS,
@@ -345,6 +352,9 @@ class LocalFileSystemProvider(MusicProvider):
         return (
             content_type_config_entry(content_type),
             CONF_ENTRY_IGNORE_ALBUM_PLAYLISTS,
+            CONF_ENTRY_RATING_IMPORT_ENABLED,
+            CONF_ENTRY_RATING_FAVORITE_THRESHOLD,
+            CONF_ENTRY_RATING_DISLIKE_THRESHOLD,
             CONF_ENTRY_LIBRARY_SYNC_TRACKS,
             CONF_ENTRY_LIBRARY_SYNC_PLAYLISTS,
             CONF_ENTRY_LIBRARY_SYNC_PODCASTS,
@@ -2970,7 +2980,10 @@ class LocalFileSystemProvider(MusicProvider):
                     track = await self._parse_track(item, tags)
                 finally:
                     self._album_tracks.processed(item.relative_path)
-                # TODO: implement favorite status based on rating ?
+                if prev_checksum is None:
+                    # import the rating-derived favorite for a new file only: a rescan must
+                    # never overwrite a favorite the user set inside Music Assistant
+                    track.favorite = self._favorite_from_tags(tags)
                 await self._add_track_to_library(track, changed=prev_checksum is not None)
                 return True
 
@@ -3577,6 +3590,23 @@ class LocalFileSystemProvider(MusicProvider):
             if codec_name := streams[0].get("codec_name"):
                 return ContentType.try_parse(codec_name)
         return ContentType.UNKNOWN
+
+    def _favorite_from_tags(self, tags: AudioTags) -> bool | None:
+        """
+        Derive the favorite state from the rating embedded in the file's tags.
+
+        Returns None when rating import is disabled (the default) or when the file
+        carries no rating, so the item keeps whatever favorite state it already had.
+
+        :param tags: The parsed tags of the file.
+        """
+        if not cast("bool", self.config.get_value(CONF_RATING_IMPORT_ENABLED)):
+            return None
+        return favorite_from_rating(
+            tags.rating,
+            favorite_threshold=cast("float", self.config.get_value(CONF_RATING_FAVORITE_THRESHOLD)),
+            dislike_threshold=cast("float", self.config.get_value(CONF_RATING_DISLIKE_THRESHOLD)),
+        )
 
     async def _parse_track(
         self, file_item: FileSystemItem, tags: AudioTags, full_album_metadata: bool = False
