@@ -1312,7 +1312,7 @@ def _parse_id3_artist_tags(tags: ID3Tags, result: dict[str, Any]) -> None:
         result["albumartists"] = albumartists
 
 
-def _parse_id3_tags(tags: ID3Tags) -> dict[str, Any]:
+def _parse_id3_tags(tags: ID3Tags) -> dict[str, Any]:  # noqa: PLR0912, PLR0915, C901
     """
     Parse ID3 tags (MP3 files) from mutagen ID3Tags object.
 
