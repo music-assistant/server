@@ -4,28 +4,45 @@ from __future__ import annotations
 
 import asyncio
 import os
+import re
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from aiohttp import web
 from music_assistant_models.auth import Scope
 from music_assistant_models.enums import EventType
 from music_assistant_models.errors import InvalidCommand, InvalidDataError
 from music_assistant_models.room_correction import RoomCorrectionProfile, RoomCorrectionSetting
 
+from music_assistant.controllers.webserver.helpers.auth_middleware import (
+    get_authenticated_user,
+    has_scope,
+)
 from music_assistant.helpers.api import api_command
 from music_assistant.helpers.dsp import RoomCorrectionStage
 from music_assistant.models.core_controller import CoreController
 
-from .constants import PROFILES_DIRNAME, ROOM_CORRECTION_DIRNAME, ErrorCode, api_error
-from .profiles import ProfileStore
+from .constants import (
+    CORRECTION_FILENAME,
+    EQUALIZER_APO_FILENAME,
+    PROFILES_DIRNAME,
+    PROFILES_ROUTE_PREFIX,
+    ROOM_CORRECTION_DIRNAME,
+    ErrorCode,
+    api_error,
+)
+from .profiles import ProfileStore, equalizer_apo
 
 if TYPE_CHECKING:
-    from collections.abc import Coroutine
+    from collections.abc import Callable, Coroutine
 
     from music_assistant_models.config_entries import CoreConfig
 
     from music_assistant.mass import MusicAssistant
 
     from .models import StoredProfile
+
+UNSAFE_FILENAME_CHARS = re.compile(r"[^A-Za-z0-9_.-]+")
 
 
 class RoomCorrectionController(CoreController):
@@ -39,18 +56,27 @@ class RoomCorrectionController(CoreController):
         self.manifest.name = "Room correction"
         self.manifest.description = "Corrects how a player sounds in its room."
         self.manifest.icon = "tune-vertical"
+        self._unregister: list[Callable[[], None]] = []
         self._file_tasks: set[asyncio.Task[None]] = set()
         self.profiles = ProfileStore(
             os.path.join(mass.storage_path, ROOM_CORRECTION_DIRNAME, PROFILES_DIRNAME)
         )
 
     async def setup(self, config: CoreConfig) -> None:
-        """Load the stored profiles."""
+        """Load the stored profiles and register the profile download route."""
         for entry, reason in (await self.profiles.load()).items():
             self.logger.warning("Skipping %s in the room correction profiles: %s", entry, reason)
+        self._unregister = [
+            self.mass.webserver.register_dynamic_route(
+                f"{PROFILES_ROUTE_PREFIX}/*", self._serve_profile_file, "GET"
+            ),
+        ]
 
     async def close(self) -> None:
-        """Finish the pending profile file changes."""
+        """Unregister the profile download route and finish the pending profile file changes."""
+        for unregister in self._unregister:
+            unregister()
+        self._unregister = []
         if self._file_tasks:
             await asyncio.wait(self._file_tasks)
 
@@ -241,7 +267,7 @@ class RoomCorrectionController(CoreController):
         return self.mass.config.get_player_dsp_config_id(player_id)
 
     def _listed(self, profile: StoredProfile) -> RoomCorrectionProfile:
-        """Return a profile as the API lists it."""
+        """Return a profile as the API lists it, with whether its bands can be downloaded."""
         return RoomCorrectionProfile(
             profile_id=profile.profile_id,
             name=profile.name,
@@ -250,9 +276,45 @@ class RoomCorrectionController(CoreController):
             variant=profile.variant,
             sound=profile.sound,
             options=profile.options,
+            equalizer_apo=equalizer_apo(profile) is not None,
         )
+
+    async def _serve_profile_file(self, request: web.Request) -> web.Response:
+        """Serve the taps of a profile as WAV, or its bands as an Equalizer APO configuration."""
+        if (refusal := await _refuse_download(request)) is not None:
+            return refusal
+        profile_id, _, name = request.path.removeprefix(f"{PROFILES_ROUTE_PREFIX}/").partition("/")
+        if (profile := self.profiles.get(profile_id)) is None:
+            raise web.HTTPNotFound
+        filename = UNSAFE_FILENAME_CHARS.sub("_", profile.name)
+        if name == CORRECTION_FILENAME:
+            path = self.profiles.correction_path(profile_id)
+            return web.Response(
+                body=await asyncio.to_thread(Path(path).read_bytes),
+                content_type="audio/wav",
+                headers={"Content-Disposition": f'attachment; filename="{filename}.wav"'},
+            )
+        if name == EQUALIZER_APO_FILENAME and (text := equalizer_apo(profile)) is not None:
+            return web.Response(
+                text=text,
+                headers={"Content-Disposition": f'attachment; filename="{filename}.txt"'},
+            )
+        raise web.HTTPNotFound
 
     @staticmethod
     def _setting_key(player_id: str) -> str:
         """Return the config key of a player's room correction setting."""
         return f"{ROOM_CORRECTION_DIRNAME}/{player_id}/setting"
+
+
+async def _refuse_download(request: web.Request) -> web.Response | None:
+    """Return the response that refuses a download to a user who may not read player settings."""
+    if (user := await get_authenticated_user(request)) is None:
+        return web.Response(
+            status=401,
+            text="Authentication required",
+            headers={"WWW-Authenticate": 'Bearer realm="Music Assistant"'},
+        )
+    if not has_scope(user, Scope.CONFIG_PLAYERS_READ):
+        return web.Response(status=403, text="Not allowed to read player settings")
+    return None

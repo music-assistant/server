@@ -20,6 +20,8 @@ A profile holds:
 
 The taps hold the whole correction, also that of the bands in `peq`. They have 1 channel for one speaker, 2 channels (one per speaker) for a stereo pair, or 4 channels for true stereo (L, R, R, L).
 
+**Downloading a profile.** `GET /room_correction/profiles/<profile id>/correction.wav` returns a profile's taps, `GET /room_correction/profiles/<profile id>/equalizer_apo.txt` the bands of a parametric profile without true stereo taps as an Equalizer APO configuration (its preamp without `level_match_db`, then the bands of every speaker, then a `Channel: L` and `Channel: R` block with that speaker's cut and bands). Both need a bearer token or a Home Assistant Ingress login (401 without) of a user with the `config.players.read` scope (403 without), and answer 404 for an unknown profile or a file it does not have.
+
 The commands:
 
 - `room_correction/profiles/list` returns a player's profiles as `RoomCorrectionProfile` models, newest first. They leave out `player_id`, `test_volume`, `level_match_db`, `peq`, `correction` and `format_version`.

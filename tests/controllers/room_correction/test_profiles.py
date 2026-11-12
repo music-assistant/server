@@ -7,6 +7,7 @@ import io
 import json
 import re
 import threading
+from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, MagicMock
@@ -14,16 +15,31 @@ from unittest.mock import AsyncMock, MagicMock
 import numpy as np
 import pytest
 import soundfile as sf
-from music_assistant_models.dsp import DSPConfig, GainFilter, SafetyLimiterFilter
+from aiohttp import web
+from aiohttp.test_utils import TestClient, TestServer
+from music_assistant_models.auth import UserRole
+from music_assistant_models.dsp import (
+    AudioChannel,
+    DSPConfig,
+    GainFilter,
+    ParametricEQBand,
+    ParametricEQBandType,
+    SafetyLimiterFilter,
+)
 from music_assistant_models.enums import EventType
 from music_assistant_models.errors import InvalidCommand
-from music_assistant_models.room_correction import RoomCorrectionProfile, RoomCorrectionSetting
+from music_assistant_models.room_correction import (
+    RoomCorrectionProfile,
+    RoomCorrectionSetting,
+    RoomCorrectionVariant,
+)
 
 from music_assistant.constants import CONF_PLAYERS
 from music_assistant.controllers.room_correction import profiles as profiles_module
 from music_assistant.controllers.room_correction.models import (
     ProfileCorrection,
     ProfileDetails,
+    ProfilePeq,
     StoredProfile,
 )
 from music_assistant.controllers.room_correction.profiles import ProfileStore
@@ -490,6 +506,102 @@ async def test_renaming_the_profile_that_plays_renames_it_in_the_playback_detail
     await mass.room_correction.rename_profile(chosen.profile_id, "Sofa left")
 
     update.assert_called_once_with(PLAYER_ID, "Sofa left")
+
+
+PEQ = ProfilePeq(
+    bands=[
+        ParametricEQBand(
+            channel=AudioChannel.ALL,
+            type=ParametricEQBandType.LOW_SHELF,
+            frequency=105.0,
+            q=0.7,
+            gain=3.0,
+        ),
+        ParametricEQBand(
+            channel=AudioChannel.FR,
+            type=ParametricEQBandType.PEAK,
+            frequency=129.5,
+            q=23.7,
+            gain=-12.0,
+        ),
+    ],
+    preamp_db=-3.5,
+    channel_gain_db={"FL": -1.25, "FR": 0.0},
+)
+
+
+async def test_profile_files_download_with_the_bands_as_equalizer_apo_reads_them(
+    mass: MusicAssistant,
+) -> None:
+    """Every profile serves its taps to a user who may read players, only a PEQ one its bands."""
+    peq_profile = await mass.room_correction.profiles.add(
+        PLAYER_ID,
+        "Sofa",
+        replace(DETAILS, variant=RoomCorrectionVariant.PARAMETRIC, peq=PEQ),
+        _identity_wav(),
+    )
+    # a float WAV carries the second it was written in, so the stored one is compared
+    stored_taps = _identity_wav()
+    detailed_profile = await mass.room_correction.profiles.add(
+        PLAYER_ID, "Desk", replace(DETAILS, variant=RoomCorrectionVariant.DETAILED), stored_taps
+    )
+    true_stereo_profile = await mass.room_correction.profiles.add(
+        PLAYER_ID,
+        "Couch",
+        replace(
+            DETAILS,
+            variant=RoomCorrectionVariant.PARAMETRIC,
+            peq=PEQ,
+            correction=replace(DETAILS.correction, channels=4),
+        ),
+        _wav(np.ones((1, 4), dtype=np.float32)),
+    )
+    user = await mass.webserver.auth.create_user(username="listener", role=UserRole.USER)
+    token = await mass.webserver.auth.create_token(user, "Test", is_long_lived=False)
+    app = web.Application()
+    app["mass"] = mass
+    app.router.add_get(
+        "/room_correction/profiles/{profile_id}/{name}",
+        mass.room_correction._serve_profile_file,
+    )
+
+    headers = {"Authorization": f"Bearer {token}"}
+    async with TestClient(TestServer(app)) as client:
+        taps = await client.get(
+            f"/room_correction/profiles/{detailed_profile.profile_id}/correction.wav",
+            headers=headers,
+        )
+        apo = await client.get(
+            f"/room_correction/profiles/{peq_profile.profile_id}/equalizer_apo.txt",
+            headers=headers,
+        )
+        no_apo = await client.get(
+            f"/room_correction/profiles/{detailed_profile.profile_id}/equalizer_apo.txt",
+            headers=headers,
+        )
+        true_stereo_apo = await client.get(
+            f"/room_correction/profiles/{true_stereo_profile.profile_id}/equalizer_apo.txt",
+            headers=headers,
+        )
+        anonymous = await client.get(
+            f"/room_correction/profiles/{detailed_profile.profile_id}/correction.wav"
+        )
+        assert (taps.status, await taps.read()) == (200, stored_taps)
+        assert taps.headers["Content-Disposition"] == 'attachment; filename="Desk.wav"'
+        assert await apo.text() == (
+            "Preamp: -3.50 dB\n"
+            "Filter 1: ON LSC Fc 105.00 Hz Gain 3.00 dB Q 0.700\n"
+            "Channel: L\n"
+            "Preamp: -1.25 dB\n"
+            "Channel: R\n"
+            "Filter 2: ON PK Fc 129.50 Hz Gain -12.00 dB Q 23.700\n"
+        )
+        assert (no_apo.status, true_stereo_apo.status, anonymous.status) == (404, 404, 401)
+    listed = {
+        profile.name: profile.equalizer_apo
+        for profile in mass.room_correction.list_profiles(PLAYER_ID)
+    }
+    assert listed == {"Sofa": True, "Desk": False, "Couch": False}
 
 
 def _owner_on_disk(store: ProfileStore, profile_id: str) -> str:
