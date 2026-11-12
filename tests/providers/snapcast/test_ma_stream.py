@@ -305,6 +305,7 @@ async def test_a_snapcast_stream_tells_which_dsp_config_it_started_with(
     mass.player_queues.queue_data_or_none.return_value = SimpleNamespace(session_id="session-1")
     mass.config.get_player_dsp_config.return_value = DSPConfig(enabled=False)
     mass.config.get_protocol_value.return_value = "stereo"
+    mass.room_correction.playing_profile.return_value = None
     mass.streams.audio = StreamsAudio(cast("Any", mass))
     fake_provider._use_builtin_server = True
     fake_provider._snapcast_server_host = "127.0.0.1"

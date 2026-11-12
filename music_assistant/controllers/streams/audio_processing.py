@@ -397,6 +397,15 @@ class AudioProcessingManager:
         """
         self._update_player_dsp(player_id, partial(_set_dsp_preset, preset_id))
 
+    def update_player_room_correction_name(self, player_id: str, name: str) -> None:
+        """
+        Update the name of the room correction profile a player's streams play.
+
+        :param player_id: Player whose playing profile was renamed.
+        :param name: The new name of the profile.
+        """
+        self._update_player_dsp(player_id, partial(_set_room_correction_name, name))
+
     def clear(self, queue_id: str, session_id: str | None = None) -> None:
         """
         Clear processing details for a queue.
@@ -833,6 +842,14 @@ def _set_dsp_preset(preset_id: str | None, dsp: AudioDSPDetails) -> bool:
     return True
 
 
+def _set_room_correction_name(name: str, dsp: AudioDSPDetails) -> bool:
+    """Set the name of the room correction DSP details play and return whether it changed."""
+    if dsp.room_correction_name in (None, name):
+        return False
+    dsp.room_correction_name = name
+    return True
+
+
 def _is_bit_perfect(
     streamdetails: StreamDetails,
     item: _AudioProcessingItem,
@@ -883,9 +900,12 @@ def _is_bit_perfect(
     ):
         return False
     details = output.details
-    # an enabled DSP with no effective filters and no loudness leaves samples untouched
+    # an enabled DSP with no effective filters, no loudness and no room correction leaves
+    # samples untouched
     dsp_alters_audio = details.dsp.state == DSPState.ENABLED and (
-        bool(details.dsp.filters) or details.dsp.loudness_bass_db is not None
+        bool(details.dsp.filters)
+        or details.dsp.loudness_bass_db is not None
+        or details.dsp.room_correction_name is not None
     )
     return not (dsp_alters_audio or details.source_channel is not None)
 
