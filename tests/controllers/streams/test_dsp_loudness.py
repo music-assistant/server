@@ -68,6 +68,7 @@ def _audio(
     mass.players.get_output_protocol.return_value = protocol
     mass.players.get_player.return_value = _player(volume)
     mass.config.get_player_dsp_config.side_effect = lambda _player_id: deepcopy(dsp)
+    mass.room_correction.playing_profile.return_value = None
     mass.config.get_protocol_value.return_value = "stereo"
     return StreamsAudio(cast("Any", mass))
 
