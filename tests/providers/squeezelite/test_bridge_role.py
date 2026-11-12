@@ -278,6 +278,7 @@ async def test_a_session_keeps_its_bit_depth_for_the_bridge(
     audio = player.mass.streams.audio.select_flow_pcm_format.__self__
     audio._pick_pcm_bit_depth = StreamsAudio._pick_pcm_bit_depth.__get__(audio, StreamsAudio)
     audio._resolve_player_dsp_config.return_value.enabled = dsp
+    audio._room_correction_plays.return_value = False
     role.limit_bit_depth(lambda: player.session_bit_depth)
     streamdetails = _track(48000, content_type, bit_depth, media_type)
     streamdetails.volume_normalization_mode = normalization

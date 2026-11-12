@@ -289,6 +289,17 @@ async def test_player_dsp_decides_limiter(
 
 
 @pytest.mark.asyncio
+async def test_room_correction_alone_leaves_limiting_to_normalization(harness: _Harness) -> None:
+    """A player that plays only its room correction has its DSP off, so normalization keeps its limiter."""
+    harness.add_player(QUEUE_ID)
+    harness.mass.room_correction.playing_profile.return_value = SimpleNamespace(
+        profile_id="profile-1", name="Sofa"
+    )
+
+    assert LIMITER in await harness.stream_filters()
+
+
+@pytest.mark.asyncio
 async def test_dynamic_normalization_has_no_limiter(harness: _Harness) -> None:
     """Dynamic normalization limits its own true peak, so it gets loudnorm only."""
     harness.mode = VolumeNormalizationMode.DYNAMIC

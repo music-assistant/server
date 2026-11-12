@@ -92,6 +92,7 @@ shortuuid==1.0.13
 snapcast==2.3.8
 soco==0.32.0
 soundcloudpy==0.1.4
+soundfile==0.14.0
 soxr==1.1.0
 srptools==1.0.1
 torch==2.13.0+cpu; sys_platform == 'linux' and platform_machine == 'x86_64'

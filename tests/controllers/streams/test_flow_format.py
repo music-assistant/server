@@ -756,6 +756,9 @@ def _make_streams_audio() -> StreamsAudio:
     audio.mass.config.get_player_dsp_config = MagicMock(  # type: ignore[method-assign]
         return_value=MagicMock(enabled=False)
     )
+    audio.mass.room_correction.playing_profile = MagicMock(  # type: ignore[method-assign]
+        return_value=None
+    )
     return audio
 
 

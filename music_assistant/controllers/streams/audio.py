@@ -43,6 +43,7 @@ from music_assistant_models.dsp import (
     HighLowPassMode,
     HighLowPassSlope,
     LoudnessFilter,
+    SafetyLimiterFilter,
 )
 from music_assistant_models.enums import (
     ContentType,
@@ -182,7 +183,11 @@ from music_assistant.helpers.audio import (
     resolve_output_player_ids,
 )
 from music_assistant.helpers.compare import compare_item_ids
-from music_assistant.helpers.dsp import ComplexFilter, filter_to_ffmpeg_params
+from music_assistant.helpers.dsp import (
+    ComplexFilter,
+    filter_to_ffmpeg_params,
+    room_correction_params,
+)
 from music_assistant.helpers.dsp_loudness import loudness_params, plays_loudness
 from music_assistant.helpers.ffmpeg import (
     FFMpeg,
@@ -233,6 +238,7 @@ if TYPE_CHECKING:
     from music_assistant_models.streamdetails import StreamDetails
 
     from music_assistant.controllers.players.audio_sources import AudioSourceSession
+    from music_assistant.controllers.room_correction.models import StoredProfile
     from music_assistant.controllers.streams.audio_analysis import AudioAnalysisController
     from music_assistant.mass import MusicAssistant
     from music_assistant.models.player_protocol import PlayerProtocol
@@ -1130,6 +1136,12 @@ class StreamsAudio:
         self._live_dsp_handlers.add(handler)
         return partial(self._live_dsp_handlers.discard, handler)
 
+    def player_dsp_active(self, dsp_config_id: str) -> bool:
+        """Return whether a player's DSP is switched on or its room correction plays."""
+        return self.mass.config.get_player_dsp_config(
+            dsp_config_id
+        ).enabled or self._room_correction_plays(dsp_config_id)
+
     def dsp_read_since(self, dsp_config_id: str, moment: float) -> bool:
         """Return whether a queue session started on a player's DSP config after a moment."""
         read = self._dsp_read_at.get(dsp_config_id)
@@ -1792,20 +1804,36 @@ class StreamsAudio:
         if player:
             dsp_config_id = self.resolve_player_dsp_config_id(player)
             dsp = self._resolve_player_dsp_config(player)
-            configured_dsp = self.mass.config.get_player_dsp_config(dsp_config_id)
-            if configured_dsp.enabled and not dsp.enabled and is_grouping_preventing_dsp(player):
-                dsp_state = DSPState.DISABLED_BY_UNSUPPORTED_GROUP
-            else:
-                dsp_state = DSPState.ENABLED if dsp.enabled else DSPState.DISABLED
         else:
             dsp_config_id = protocol_id
             dsp = self.mass.config.get_player_dsp_config(protocol_id)
-            dsp_state = DSPState.ENABLED if dsp.enabled else DSPState.DISABLED
+        room_correction: StoredProfile | None = None
+        if self._room_correction_plays(dsp_config_id, player) and (
+            profile := self.mass.room_correction.playing_profile(dsp_config_id)
+        ):
+            stage = self.mass.room_correction.correction_stage(profile)
+            if room_correction_filters := room_correction_params(stage, input_format):
+                room_correction = profile
+                filter_params.extend(room_correction_filters)
+        if (
+            player
+            and not dsp.enabled
+            and is_grouping_preventing_dsp(player)
+            and self.player_dsp_active(dsp_config_id)
+        ):
+            dsp_state = DSPState.DISABLED_BY_UNSUPPORTED_GROUP
+        else:
+            dsp_state = DSPState.ENABLED if dsp.enabled or room_correction else DSPState.DISABLED
 
         enabled_filters = [dsp_filter for dsp_filter in dsp.filters if dsp_filter.enabled]
         # a neutral filter (0 dB gain, centered balance) emits no params; exclude
         # it so it is not reported as an active, non-bit-perfect stage
         effective_filters: list[DSPFilter] = []
+        if room_correction and not dsp.enabled:
+            # a correction pushes loud audio over full scale, and no filter of the user follows it
+            limiter = SafetyLimiterFilter(enabled=True)
+            filter_params.extend(filter_to_ffmpeg_params(limiter, input_format, ir_dir=""))
+            effective_filters.append(limiter)
         if dsp.enabled:
             ir_dir = os.path.join(self.mass.storage_path, DSP_IRS_DIRNAME)
             known_ir_ids = {record["ir_id"] for record in self.mass.config.get_dsp_irs()}
@@ -1886,6 +1914,7 @@ class StreamsAudio:
                 state=dsp_state,
                 filters=effective_filters,
                 preset_id=dsp.preset_id,
+                room_correction_name=room_correction.name if room_correction else None,
             ),
             # together the speakers of a multi-channel player play every channel, so of a
             # speaker only the mono sum is reported
@@ -6730,6 +6759,19 @@ class StreamsAudio:
             for output_player in output_players
         )
 
+    def _room_correction_plays(
+        self, dsp_config_id: str, player: PlayerProtocol | None = None
+    ) -> bool:
+        """
+        Return whether a player plays its room correction.
+
+        :param dsp_config_id: The player whose room correction it is.
+        :param player: The protocol that streams, a group without per-player DSP pauses it.
+        """
+        if self.mass.room_correction.playing_profile(dsp_config_id) is None:
+            return False
+        return player is None or not is_grouping_preventing_dsp(player)
+
     def _note_stream_stage(
         self, dsp_config_id: str, playing: tuple[str, str, str | None], has_stage: bool
     ) -> None:
@@ -6932,7 +6974,11 @@ class StreamsAudio:
             or overlay_active
             or streamdetails.volume_normalization_mode
             not in (VolumeNormalizationMode.DISABLED, VolumeNormalizationMode.SOURCE)
-            or any(self._resolve_player_dsp_config(player).enabled for player in players)
+            or any(
+                self._resolve_player_dsp_config(player).enabled
+                or self._room_correction_plays(self.resolve_player_dsp_config_id(player), player)
+                for player in players
+            )
             # a stream that can get the live DSP stage needs float while the DSP is live
             or (
                 dsp_stage

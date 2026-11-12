@@ -90,6 +90,7 @@ from music_assistant.controllers.metadata import MetaDataController
 from music_assistant.controllers.music import MusicController
 from music_assistant.controllers.player_queues import PlayerQueuesController
 from music_assistant.controllers.players import PlayerController
+from music_assistant.controllers.room_correction import RoomCorrectionController
 from music_assistant.controllers.statistics import StatisticsController
 from music_assistant.controllers.storage import StorageController
 from music_assistant.controllers.streams import StreamsController
@@ -285,6 +286,7 @@ class MusicAssistant:
     storage: StorageController
     community_catalog: CommunityCatalogController
     ai: AIController
+    room_correction: RoomCorrectionController
     # the clock every audio timeline runs on (Sendspin, slimproto and AirPlay)
     timeline_clock: TimelineClock
 
@@ -394,6 +396,7 @@ class MusicAssistant:
             tg.create_task(setup_controller(self.storage))
             tg.create_task(setup_controller(self.community_catalog))
             tg.create_task(setup_controller(self.ai))
+            tg.create_task(setup_controller(self.room_correction))
 
         for controller_name in (
             "cache",
@@ -462,6 +465,8 @@ class MusicAssistant:
         LOGGER.info("Stop called, cleaning up...")
         # set state to stopping to signal we're shutting down
         self._set_state(CoreState.STOPPING)
+        if (room_correction := getattr(self, "room_correction", None)) is not None:
+            await room_correction.close()
         # the queues are closed first: unloading a player provider removes the queues of its
         # players (and their pending state to persist), while stopping their playback still
         # needs the providers' running tasks and the pending player updates
@@ -1521,6 +1526,7 @@ class MusicAssistant:
             self.storage,
             self.community_catalog,
             self.ai,
+            self.room_correction,
         ):
             for attr_name in dir(cls):
                 if attr_name.startswith("__"):
@@ -1561,6 +1567,7 @@ class MusicAssistant:
         self.storage = StorageController(self)
         self.community_catalog = CommunityCatalogController(self)
         self.ai = AIController(self)
+        self.room_correction = RoomCorrectionController(self)
         # add manifests for core controllers
         for controller_name in CONFIGURABLE_CORE_CONTROLLERS:
             controller: CoreController = getattr(self, controller_name)
