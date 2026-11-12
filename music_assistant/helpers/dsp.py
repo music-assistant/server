@@ -3,7 +3,7 @@
 import math
 import os
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Final
 
 from music_assistant_models.dsp import (
     AudioChannel,
@@ -28,6 +28,9 @@ from music_assistant.constants import DSP_IR_ID_RE
 
 if TYPE_CHECKING:
     from music_assistant_models.media_items.audio_format import AudioFormat
+
+# a true stereo impulse response holds the paths L to L, R to R, R to L and L to R
+TRUE_STEREO_IR_CHANNELS: Final = 4
 
 # ruff: noqa: PLR0915
 
@@ -71,6 +74,71 @@ class ComplexFilter:
 def get_dsp_filter[T: DSPFilter](dsp: DSPConfig, filter_type: type[T]) -> T | None:
     """Return the first filter of a type in a DSP config, None when it holds none."""
     return next((f for f in dsp.filters if isinstance(f, filter_type)), None)
+
+
+@dataclass(slots=True)
+class RoomCorrectionStage:
+    """
+    A room correction that plays ahead of a player's own DSP filters.
+
+    :param ir_path: WAV file with the correction taps.
+    :param sample_rate: Sample rate of the taps, the stream is convolved at this rate.
+    :param channels: 1 for every channel, 2 for one per channel, or 4 true stereo paths.
+    :param delay: Samples the taps hold the sound back, at their own rate.
+    :param gain_db: Gain after the convolution.
+    """
+
+    ir_path: str
+    sample_rate: int
+    channels: int
+    delay: int = 0
+    gain_db: float = 0.0
+
+
+def room_correction_params(
+    stage: RoomCorrectionStage, input_format: AudioFormat
+) -> list[str | ComplexFilter]:
+    """
+    Convert a room correction stage to FFmpeg filter parameters.
+
+    The stage keeps the timing and the length of the stream: the delay of the taps is taken
+    out at the start, and as much silence is fed at the end to play out the last sound.
+
+    :param stage: The room correction to play.
+    :param input_format: Input audio format (sample rate/channels).
+    """
+    if stage.channels > 1 and input_format.channels != 2:
+        return []
+    true_stereo = stage.channels == TRUE_STEREO_IR_CHANNELS
+    rate = stage.sample_rate
+    params: list[str | ComplexFilter] = []
+    if rate != input_format.sample_rate:
+        params.append(f"aresample={rate}")
+    if stage.delay:
+        params.append(f"apad=pad_len={stage.delay}")
+    if true_stereo:
+        # afir convolves channel n with IR channel n, so feed it L, R, R, L
+        params.append("pan=4c|c0=c0|c1=c1|c2=c1|c3=c0")
+    # afir plays a single channel of taps quieter and can narrow the stream to mono
+    ir_filters = (
+        "pan=stereo|c0=c0|c1=c0" if stage.channels == 1 and input_format.channels == 2 else ""
+    )
+    # the taps carry their own gain, which irnorm would scale away
+    params.append(
+        ComplexFilter(
+            body="afir=irnorm=-1",
+            inputs=[ComplexFilterInput(path=stage.ir_path, filters=ir_filters)],
+        )
+    )
+    if true_stereo:
+        params.append("pan=stereo|c0=c0+c2|c1=c1+c3")
+    if stage.delay:
+        params += [f"atrim=start_sample={stage.delay}", "asetpts=PTS-STARTPTS"]
+    if stage.gain_db:
+        params.append(f"volume={stage.gain_db}dB")
+    if rate != input_format.sample_rate:
+        params.append(f"aresample={input_format.sample_rate}")
+    return params
 
 
 def filter_to_ffmpeg_params(  # noqa: C901, PLR0912
