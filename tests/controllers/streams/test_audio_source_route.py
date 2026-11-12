@@ -34,6 +34,7 @@ from music_assistant.helpers.audio import calculate_content_length, get_mime_typ
 from music_assistant.models.media_capabilities import AudioSourceRefusedError
 from music_assistant.models.player import PlayerMedia
 from music_assistant.models.plugin import PluginProvider
+from tests.common import pass_live_dsp_through
 
 OWNER_ID = "player_1"
 CONSUMER_ID = "spb_bridge_1"
@@ -297,6 +298,7 @@ async def test_http_output_is_registered_to_the_source_session(
     ctrl.audio.get_output_format = AsyncMock(return_value=output_format)
     ctrl.audio.get_audio_source_stream.return_value = "audio-input"
     ctrl.audio.get_player_output_plan.return_value = SimpleNamespace(filter_params=[])
+    pass_live_dsp_through(ctrl.audio)
     player.group_members = ["member-1"]
     player.requires_content_length = False
     response = MagicMock()
@@ -347,6 +349,7 @@ async def test_the_route_publishes_the_processing_of_the_source_once_it_opened_i
         return SimpleNamespace(filter_params=[])
 
     ctrl.audio.get_player_output_plan.side_effect = output_plan
+    pass_live_dsp_through(ctrl.audio)
     ctrl.audio_processing.update_source_context.side_effect = lambda *_args, **_kwargs: (
         steps.append("source processing")
     )
@@ -389,6 +392,7 @@ async def test_the_route_names_the_source_in_its_logs_as_the_fetching_player_sho
     ctrl.audio.select_pcm_format = AsyncMock(return_value=output_format)
     ctrl.audio.get_output_format = AsyncMock(return_value=output_format)
     ctrl.audio.get_player_output_plan.return_value = SimpleNamespace(filter_params=[])
+    pass_live_dsp_through(ctrl.audio)
     player.requires_content_length = False
     response = SimpleNamespace(prepare=AsyncMock(), content_type=None, content_length=None)
     monkeypatch.setattr(web, "StreamResponse", MagicMock(return_value=response))
@@ -545,6 +549,7 @@ async def test_a_live_source_declares_a_length_to_a_player_that_needs_one(
     ctrl.audio.select_pcm_format = AsyncMock(return_value=output_format)
     ctrl.audio.get_output_format = AsyncMock(return_value=output_format)
     ctrl.audio.get_player_output_plan.return_value = SimpleNamespace(filter_params=[])
+    pass_live_dsp_through(ctrl.audio)
     player.requires_content_length = requires_content_length
     response = SimpleNamespace(prepare=AsyncMock(), content_type=None, content_length=None)
     monkeypatch.setattr(web, "StreamResponse", MagicMock(return_value=response))
@@ -572,6 +577,7 @@ async def test_the_encode_of_a_live_source_is_paced_for_low_latency(
     ctrl.audio.select_pcm_format = AsyncMock(return_value=output_format)
     ctrl.audio.get_output_format = AsyncMock(return_value=output_format)
     ctrl.audio.get_player_output_plan.return_value = SimpleNamespace(filter_params=[])
+    pass_live_dsp_through(ctrl.audio)
     player.requires_content_length = False
     response = SimpleNamespace(prepare=AsyncMock(), content_type=None, content_length=None)
     monkeypatch.setattr(web, "StreamResponse", MagicMock(return_value=response))
