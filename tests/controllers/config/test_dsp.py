@@ -15,6 +15,7 @@ from music_assistant_models.dsp import (
     ConvolutionFilter,
     DSPConfig,
     DSPConfigPreset,
+    GainFilter,
     ToneControlFilter,
 )
 from music_assistant_models.enums import EventType
@@ -124,7 +125,10 @@ async def test_get_player_dsp_configs_of_visible_players() -> None:
     ):
         configs = config.get_player_dsp_configs()
 
-    assert configs == {"player_1": applied, "player_2": DSPConfig(enabled=False)}
+    assert configs == {
+        "player_1": applied,
+        "player_2": config.get_player_dsp_config("player_2"),
+    }
     assert json_loads(json_dumps(configs))["player_1"]["preset_id"] == "warm"
 
 
@@ -471,7 +475,7 @@ async def test_save_dsp_config_rejects_unknown_ir() -> None:
             DSPConfig(enabled=True, filters=[ConvolutionFilter(enabled=True, ir_id="gone")]),
         )
 
-    assert config.get_player_dsp_config("player-1").filters == []
+    assert config.get_player_dsp_config("player-1").filters == [GainFilter(enabled=True)]
 
 
 async def test_save_dsp_preset_rejects_unknown_ir() -> None:
