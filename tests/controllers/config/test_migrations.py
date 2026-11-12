@@ -38,6 +38,7 @@ from music_assistant.controllers.config.migrations import (
     _migrate_drop_http_profile,
     _migrate_drop_smart_shuffle_optimize_smart_fades,
     _migrate_drop_ugp_output_format,
+    _migrate_dsp_gains,
     _migrate_dynamic_volume_normalization_to_automatic,
     _migrate_emby_album_artists_heal,
     _migrate_flow_mode_to_playback_method,
@@ -71,6 +72,80 @@ def _fake_encrypt(value: str) -> str:
 def _fake_decrypt(value: str) -> str:
     """Mirror ConfigController.decrypt_string: strip the prefix, pass plain values through."""
     return value.removeprefix(ENCRYPT_SUFFIX)
+
+
+def test_migrate_dsp_gains_moves_both_gains_into_gain_filters_once() -> None:
+    """Stored gains become Gain filters on the first run only, the input gain also at 0 dB."""
+    tone = {"type": "tone_control", "enabled": True, "bass_level": 2.0}
+    limiter = {"type": "safety_limiter", "enabled": True, "ceiling": -2.0}
+    data: dict[str, Any] = {
+        "player_dsp": {
+            "p1": {
+                "enabled": True,
+                "input_gain": -2.0,
+                "filters": [tone, limiter],
+                "output_gain": -3.0,
+            },
+            "p2": {"enabled": True, "input_gain": 0.0, "filters": [tone], "output_gain": 0.0},
+        },
+        "player_dsp_presets": {
+            "preset_a": {
+                "name": "A",
+                "preset_id": "a",
+                "config": {"enabled": False, "filters": [limiter, tone], "output_gain": 2},
+            },
+        },
+    }
+
+    assert _migrate_dsp_gains(data) is True
+    migrated = deepcopy(data)
+    assert _migrate_dsp_gains(data) is False
+
+    assert data == migrated
+    assert data["player_dsp"]["p1"] == {
+        "enabled": True,
+        "input_gain": 0.0,
+        "filters": [
+            {"type": "gain", "enabled": True, "gain": -2.0},
+            tone,
+            {"type": "gain", "enabled": True, "gain": -3.0},
+            limiter,
+        ],
+        "output_gain": 0.0,
+    }
+    assert data["player_dsp"]["p2"]["filters"] == [
+        {"type": "gain", "enabled": True, "gain": 0.0},
+        tone,
+    ]
+    assert data["player_dsp_presets"]["preset_a"]["config"]["filters"] == [
+        {"type": "gain", "enabled": True, "gain": 0.0},
+        limiter,
+        tone,
+        {"type": "gain", "enabled": True, "gain": 2.0},
+    ]
+
+
+def test_migrate_dsp_gains_skips_malformed_values() -> None:
+    """Values of an unexpected type are left as they are, without raising."""
+    data: dict[str, Any] = {
+        "player_dsp": {
+            "not_a_dict": "broken",
+            "filters_not_a_list": {"enabled": True, "filters": "x", "output_gain": -1.0},
+            "gain_not_a_number": {
+                "enabled": True,
+                "input_gain": "-1",
+                "filters": [],
+                "output_gain": "-1",
+            },
+        },
+        "player_dsp_presets": {"broken": {"name": "B", "config": None}, "other": 3},
+    }
+    original = deepcopy(data)
+
+    _migrate_dsp_gains(data)
+
+    assert data == {**original, "dsp_gains_migrated": True}
+    assert _migrate_dsp_gains({"player_dsp": [], "player_dsp_presets": "x"}) is True
 
 
 def test_migrate_bluesound_http_profile_drops_stored_pick() -> None:
