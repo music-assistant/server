@@ -15,6 +15,7 @@ from music_assistant_models.enums import IdentifierType
 
 from music_assistant.constants import (
     CONF_AIRPLAY_SYNC_ADJUST_SIGN_MIGRATED,
+    CONF_DSP_GAINS_MIGRATED,
     CONF_PLAYER_DSP,
     CONF_PLAYER_PROTOCOLS,
     CONF_PLAYER_QUEUES,
@@ -1354,11 +1355,13 @@ async def test_new_installation_gets_no_backup(tmp_path: Path) -> None:
 
     await controller._load()
 
-    # and with the AirPlay sync adjust on its current sign and one Sendspin output per player
+    # and with the AirPlay sync adjust on its current sign, one Sendspin output per player and
+    # the DSP gains as Gain filters
     assert controller._data == {
         **FLAGS,
         CONF_AIRPLAY_SYNC_ADJUST_SIGN_MIGRATED: True,
         CONF_SENDSPIN_ONE_OUTPUT_MIGRATED: True,
+        CONF_DSP_GAINS_MIGRATED: True,
     }
     assert list(tmp_path.iterdir()) == []
 

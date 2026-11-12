@@ -6,7 +6,7 @@ import logging
 import re
 from collections import Counter
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypeIs
 
 from music_assistant_models.constants import PLAYER_CONTROL_NATIVE, PLAYER_CONTROL_NONE
 from music_assistant_models.enums import CrossfadeMode, TaskScheduleType
@@ -25,6 +25,7 @@ from music_assistant.constants import (
     CONF_DEFAULT_IMAGE_ENGINE,
     CONF_DEFAULT_SPEECH_ENGINE,
     CONF_DEFAULT_TEXT_ENGINE,
+    CONF_DSP_GAINS_MIGRATED,
     CONF_EMBY_ALBUM_ARTISTS_HEAL_MIGRATED,
     CONF_EMBY_ALBUM_ARTISTS_HEAL_PENDING,
     CONF_ENABLE_ICY_METADATA,
@@ -35,6 +36,7 @@ from music_assistant.constants import (
     CONF_OUTPUT_CHANNELS,
     CONF_PLAYBACK_QUALITY,
     CONF_PLAYER_DSP,
+    CONF_PLAYER_DSP_PRESETS,
     CONF_PLAYER_PROTOCOLS,
     CONF_PLAYER_QUEUES,
     CONF_PLAYERS,
@@ -787,6 +789,11 @@ async def migrate(data: dict[str, Any]) -> bool:  # noqa: C901, PLR0912, PLR0915
     # the output channels of that protocol.
     # TODO: remove after 2.13 release
     if _migrate_drop_derived_protocol_output_channels(data):
+        changed = True
+
+    # Move the DSP input and output gains, which no longer play, into Gain filters, once.
+    # TODO: remove after 2.13 release
+    if _migrate_dsp_gains(data):
         changed = True
 
     return changed
@@ -2359,3 +2366,68 @@ def _engine_provider_enabled(uid: str, all_provider_configs: dict[str, Any]) -> 
     instance_id, separator, _engine_id = uid.partition("/")
     provider_cfg = all_provider_configs.get(instance_id) if separator else None
     return isinstance(provider_cfg, dict) and bool(provider_cfg.get("enabled", True))
+
+
+def _migrate_dsp_gains(data: dict[str, Any]) -> bool:
+    """
+    Move the DSP input and output gains of player configs and presets into Gain filters, once.
+
+    Each config gets a Gain filter at the start, also for an input gain of 0 dB, like a new
+    DSP config. Guarded by CONF_DSP_GAINS_MIGRATED, which every install gets, so a 0 dB Gain
+    filter the user removes afterwards stays removed. Returns True when the settings were
+    modified, including the first run's marker.
+    """
+    if data.get(CONF_DSP_GAINS_MIGRATED):
+        return False
+    data[CONF_DSP_GAINS_MIGRATED] = True
+    dsp_configs = data.get(CONF_PLAYER_DSP)
+    presets = data.get(CONF_PLAYER_DSP_PRESETS)
+    stored = list(dsp_configs.values()) if isinstance(dsp_configs, dict) else []
+    if isinstance(presets, dict):
+        stored += [preset.get("config") for preset in presets.values() if isinstance(preset, dict)]
+    moved = sum(
+        _move_dsp_gains_to_filters(dsp_config)
+        for dsp_config in stored
+        if isinstance(dsp_config, dict)
+    )
+    if moved:
+        LOGGER.info("Added Gain filters to %d DSP config(s)", moved)
+    return True
+
+
+def _move_dsp_gains_to_filters(dsp_config: dict[str, Any]) -> bool:
+    """
+    Replace the input and output gain of a DSP config dict by Gain filters.
+
+    The input gain goes to the start of the filters, also at 0 dB. The output gain goes to the
+    end, ahead of a last Safety Limiter, and adds no filter at 0 dB. Returns True when the
+    config changed.
+    """
+    filters = dsp_config.get("filters", [])
+    if not isinstance(filters, list):
+        return False
+    changed = False
+    input_gain = dsp_config.get("input_gain", 0.0)
+    if _is_gain(input_gain):
+        filters.insert(0, {"type": "gain", "enabled": True, "gain": float(input_gain)})
+        dsp_config["input_gain"] = 0.0
+        changed = True
+    output_gain = dsp_config.get("output_gain")
+    if _is_gain(output_gain) and output_gain != 0:
+        index = len(filters)
+        if (
+            filters
+            and isinstance(filters[-1], dict)
+            and filters[-1].get("type") == "safety_limiter"
+        ):
+            index -= 1
+        filters.insert(index, {"type": "gain", "enabled": True, "gain": float(output_gain)})
+        dsp_config["output_gain"] = 0.0
+        changed = True
+    if changed:
+        dsp_config["filters"] = filters
+    return changed
+
+
+def _is_gain(value: Any) -> TypeIs[int | float]:
+    return isinstance(value, int | float) and not isinstance(value, bool)
