@@ -208,6 +208,15 @@ class DSPConfigMixin:
             raw = base64.b64decode(data, validate=True)
         except binascii.Error as err:
             raise InvalidDataError("Impulse response data is not valid base64") from err
+        return await self.store_dsp_ir(name, raw)
+
+    async def store_dsp_ir(self, name: str, raw: bytes) -> dict[str, Any]:
+        """
+        Store a convolution impulse response and return its metadata record.
+
+        :param name: Display name for the impulse response.
+        :param raw: Contents of the audio file to store.
+        """
         if len(raw) > MAX_IR_BYTES:
             raise InvalidDataError("Impulse response file exceeds the size limit")
 
