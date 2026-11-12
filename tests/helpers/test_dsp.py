@@ -414,6 +414,21 @@ def test_convolution_filter_with_gain() -> None:
     ]
 
 
+def test_convolution_filter_convolves_a_faster_stream_at_its_ir_rate() -> None:
+    """Test that a stream above the IR's rate is convolved at the IR's rate."""
+    dsp_filter = ConvolutionFilter(enabled=True, ir_id="abc123")
+    stream_format = AudioFormat(sample_rate=96000)
+    irs = {"abc123": {"sample_rate": 48000}}
+    assert filter_to_ffmpeg_params(dsp_filter, stream_format, ir_dir=IR_DIR, irs=irs) == [
+        "aresample=48000",
+        ComplexFilter(
+            body="afir=irnorm=1",
+            inputs=[ComplexFilterInput(path="/irs/abc123.wav", filters="aresample=48000")],
+        ),
+        "aresample=96000",
+    ]
+
+
 def test_convolution_filter_ir_path_is_not_escaped() -> None:
     """Test that the IR path is passed through verbatim, quoting characters and all."""
     dsp_filter = ConvolutionFilter(enabled=True, ir_id="abc123")
