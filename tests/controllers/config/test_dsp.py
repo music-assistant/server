@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import re
 import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, call
 
 import pytest
 from music_assistant_models.dsp import (
@@ -41,6 +42,7 @@ class _DSPConfigStore(DSPConfigMixin):
         self.update_player_dsp_preset = MagicMock()
         self.signal_event = MagicMock()
         self.on_player_dsp_change = AsyncMock()
+        self.mark_dsp_live = MagicMock()
         self.known_players: dict[str, Any] = {}
         self.mass = cast(
             "MusicAssistant",
@@ -52,6 +54,7 @@ class _DSPConfigStore(DSPConfigMixin):
                 streams=SimpleNamespace(
                     audio=SimpleNamespace(
                         resolve_player_dsp_config_id=lambda protocol: protocol.dsp_config_id,
+                        mark_dsp_live=self.mark_dsp_live,
                     ),
                     audio_processing=SimpleNamespace(
                         update_player_dsp_preset=self.update_player_dsp_preset
@@ -176,6 +179,77 @@ def test_the_dsp_config_id_of_a_player_is_that_of_the_protocol_that_renders_it()
     assert config.get_player_dsp_config_id("group-1") == "member-1"
     assert config.get_player_dsp_config_id("player-2") == "player-2"
     assert config.get_player_dsp_config_id("unknown") == "unknown"
+
+
+@pytest.mark.parametrize("command", ["save", "apply_preset"])
+async def test_a_save_marks_the_dsp_live_before_it_is_applied(command: str) -> None:
+    """A save marks the DSP config the player streams with, so a stream it restarts sees it."""
+    config = _DSPConfigStore()
+    rendering = SimpleNamespace(dsp_config_id="member-1")
+    config.known_players["group-1"] = SimpleNamespace(resolve_output_protocol=lambda: rendering)
+    preset = await config.save_dsp_presets(DSPConfigPreset(name="Night", config=DSPConfig()))
+    assert preset.preset_id is not None
+    marked_when_applied: list[Any] = []
+    config.on_player_dsp_change.side_effect = lambda _player_id: marked_when_applied.append(
+        config.mark_dsp_live.call_args_list.copy()
+    )
+
+    if command == "save":
+        await config.save_dsp_config("group-1", DSPConfig(enabled=True))
+    else:
+        await config.apply_dsp_preset("group-1", preset.preset_id)
+
+    assert marked_when_applied == [[call("member-1")]]
+
+
+async def test_overlapping_saves_publish_the_stored_config_last() -> None:
+    """A save that waits for playback to follow does not publish its config after a newer one."""
+    config = _DSPConfigStore()
+    first_applies = asyncio.Event()
+    newer_saved = asyncio.Event()
+
+    async def _apply(_player_id: str) -> None:
+        if not first_applies.is_set():
+            first_applies.set()
+            await newer_saved.wait()
+
+    config.on_player_dsp_change.side_effect = _apply
+    older = asyncio.create_task(
+        config.save_dsp_config(
+            "player-1", DSPConfig(enabled=True, filters=[GainFilter(enabled=True, gain=-4.0)])
+        )
+    )
+    await first_applies.wait()
+    await config.save_dsp_config(
+        "player-1", DSPConfig(enabled=True, filters=[GainFilter(enabled=True, gain=-12.0)])
+    )
+    newer_saved.set()
+    await older
+
+    published = [
+        call.kwargs["data"]
+        for call in config.signal_event.call_args_list
+        if call.args == (EventType.PLAYER_DSP_CONFIG_UPDATED,)
+    ]
+    assert published[-1] == config.get_player_dsp_config("player-1")
+
+
+async def test_a_removed_impulse_response_does_not_mark_the_dsp_live(tmp_path: Path) -> None:
+    """A DSP change that is no save restarts playback without marking the player's DSP live."""
+    config = _DSPConfigStore()
+    config.mass.storage_path = str(tmp_path)
+    record = await config.upload_dsp_ir("My Room", base64.b64encode(_wav_bytes(tmp_path)).decode())
+    await config.save_dsp_config(
+        "player-1",
+        DSPConfig(enabled=True, filters=[ConvolutionFilter(enabled=True, ir_id=record["ir_id"])]),
+    )
+    config.mark_dsp_live.reset_mock()
+    config.on_player_dsp_change.reset_mock()
+
+    await config.remove_dsp_ir(record["ir_id"])
+
+    config.on_player_dsp_change.assert_awaited_once_with("player-1")
+    config.mark_dsp_live.assert_not_called()
 
 
 async def test_apply_missing_preset_fails() -> None:
@@ -579,3 +653,34 @@ async def test_remove_ir_leaves_a_disabled_player_dsp_alone(tmp_path: Path) -> N
     await config.remove_dsp_ir("abc123")
 
     config.on_player_dsp_change.assert_not_awaited()
+
+
+async def test_a_save_made_while_an_impulse_response_is_removed_is_kept(tmp_path: Path) -> None:
+    """Removing an impulse response does not write over a config saved while it goes on."""
+    config = _DSPConfigStore()
+    config.mass.storage_path = str(tmp_path)
+    record = await config.upload_dsp_ir("My Room", base64.b64encode(_wav_bytes(tmp_path)).decode())
+    with_ir = DSPConfig(
+        enabled=True, filters=[ConvolutionFilter(enabled=True, ir_id=record["ir_id"])]
+    )
+    await config.save_dsp_config("player-1", with_ir)
+    await config.save_dsp_config("player-2", with_ir)
+    newer = DSPConfig(enabled=True, filters=[GainFilter(enabled=True, gain=-12.0)])
+
+    async def _apply(player_id: str) -> None:
+        if player_id == "player-1":
+            await config.save_dsp_config("player-2", newer)
+
+    config.on_player_dsp_change.side_effect = _apply
+    config.signal_event.reset_mock()
+
+    await config.remove_dsp_ir(record["ir_id"])
+
+    assert config.get_player_dsp_config("player-2") == newer
+    published = [
+        call.kwargs["data"]
+        for call in config.signal_event.call_args_list
+        if call.args == (EventType.PLAYER_DSP_CONFIG_UPDATED,)
+        and call.kwargs["object_id"] == "player-2"
+    ]
+    assert published == [newer]

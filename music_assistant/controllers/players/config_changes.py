@@ -142,7 +142,7 @@ class ConfigChangesMixin(_PlayerControllerBase):
         self, player_id: str, *, after_group_change: bool = False
     ) -> None:
         """
-        Restart playback so a changed DSP setup is applied.
+        Apply a changed DSP setup to playback, restarting it where the streams cannot follow.
 
         :param player_id: The player whose DSP settings (or group shape) changed.
         :param after_group_change: Whether the call follows a group membership change
@@ -150,6 +150,11 @@ class ConfigChangesMixin(_PlayerControllerBase):
         """
         # signal player provider that the config changed
         if not (player := self.get_player(player_id)):
+            return
+        if not after_group_change and await self.mass.streams.audio.hand_over_dsp(
+            self.mass.config.get_player_dsp_config_id(player_id)
+        ):
+            self.logger.debug("Applied the DSP change of Player %s while it plays", player_id)
             return
         now = time.monotonic()
         since_restart = now - self._dsp_restarted_at.get(player_id, float("-inf"))

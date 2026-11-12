@@ -14,6 +14,7 @@ from music_assistant_models.streamdetails import StreamDetails
 
 from music_assistant.controllers.player_queues.state import PlayerQueueData
 from music_assistant.controllers.streams.controller import StreamsController
+from tests.common import pass_live_dsp_through
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
@@ -63,6 +64,7 @@ def _controller(queue_item: QueueItem) -> MagicMock:
     )
     ctrl.audio.fade_into_pending.return_value = False
     ctrl.serves_as_file.return_value = False
+    pass_live_dsp_through(ctrl.audio)
     return ctrl
 
 

@@ -403,6 +403,9 @@ async def realtime_pcm_pacer(
     inner: AsyncGenerator[bytes],
     pcm_format: AudioFormat,
     initial_burst_s: float = 0.5,
+    pace: float = 1.0,
+    start_time: float | None = None,
+    catchup: float | None = None,
 ) -> AsyncGenerator[bytes]:
     """
     Pace a PCM byte stream at the format's native rate.
@@ -417,6 +420,11 @@ async def realtime_pcm_pacer(
         through unpaced, so downstream jitter does not immediately underrun.
         Mirrors ffmpeg's ``-readrate_initial_burst``; producers that cannot
         deliver faster than realtime simply never use the allowance.
+    :param pace: Playback speed the stream is passed on at after the head start.
+    :param start_time: Event loop time the pacing starts at, now when None. Before it,
+        only the head start passes.
+    :param catchup: Playback speed at which a stream that fell behind its schedule makes up
+        the lag, unlimited when None.
     """
     bytes_per_second = pcm_format.sample_rate * pcm_format.channels * (pcm_format.bit_depth // 8)
     if bytes_per_second <= 0 or not pcm_format.content_type.is_pcm():
@@ -425,15 +433,22 @@ async def realtime_pcm_pacer(
             yield chunk
         return
     loop = asyncio.get_running_loop()
-    start_time = loop.time()
+    if start_time is None:
+        start_time = loop.time()
     total_bytes = 0
     async for chunk in inner:
+        released_at = loop.time()
         yield chunk
         total_bytes += len(chunk)
-        expected_elapsed = total_bytes / bytes_per_second - initial_burst_s
-        actual_elapsed = loop.time() - start_time
-        if actual_elapsed < expected_elapsed:
+        expected_elapsed = (total_bytes / bytes_per_second - initial_burst_s) / pace
+        now = loop.time()
+        actual_elapsed = now - start_time
+        if expected_elapsed > 0 and actual_elapsed < expected_elapsed:
             await asyncio.sleep(expected_elapsed - actual_elapsed)
+        elif expected_elapsed > 0 and catchup is not None:
+            wait = released_at + len(chunk) / bytes_per_second / catchup - now
+            if wait > 0:
+                await asyncio.sleep(wait)
 
 
 async def audio_source_silence_keepalive(

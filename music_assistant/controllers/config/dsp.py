@@ -307,6 +307,14 @@ class DSPConfigMixin:
         self._validate_dsp_ir_refs(config)
         previous = self.get_player_dsp_config(player_id)
         self.set(f"{CONF_PLAYER_DSP}/{player_id}", config.to_dict())
+        # published before the change is applied, which a newer save can overtake
+        self.mass.signal_event(
+            EventType.PLAYER_DSP_CONFIG_UPDATED,
+            object_id=player_id,
+            data=config,
+        )
+        # marked before the change is applied, so a stream it restarts follows later changes
+        self.mass.streams.audio.mark_dsp_live(self.get_player_dsp_config_id(player_id))
         if previous.enabled or config.enabled:
             await self.mass.players.on_player_dsp_change(player_id)
         elif previous.preset_id != config.preset_id:
@@ -314,11 +322,6 @@ class DSPConfigMixin:
                 player_id,
                 config.preset_id,
             )
-        self.mass.signal_event(
-            EventType.PLAYER_DSP_CONFIG_UPDATED,
-            object_id=player_id,
-            data=config,
-        )
         return config
 
     def _clear_dsp_preset_assignments(self, preset_id: str) -> None:
@@ -346,21 +349,25 @@ class DSPConfigMixin:
         """
         cleared = False
         raw_configs: dict[str, dict[str, Any]] = self.get(CONF_PLAYER_DSP, {})
-        for player_id, raw_config in tuple(raw_configs.items()):
+        for player_id in tuple(raw_configs):
+            # read when its turn comes, a save can come in while the change before is applied
+            if not (raw_config := self.get(f"{CONF_PLAYER_DSP}/{player_id}")):
+                continue
             config = DSPConfig.from_dict(raw_config)
             if not _blank_convolution_ir(config, ir_id):
                 continue
             self.set(f"{CONF_PLAYER_DSP}/{player_id}", config.to_dict())
             cleared = True
-            if config.enabled:
-                # dropping the convolution changes what the player should hear, so the
-                # stream has to be rebuilt the same way a saved config change does it
-                await self.mass.players.on_player_dsp_change(player_id)
+            # published before the change is applied, which a newer save can overtake
             self.mass.signal_event(
                 EventType.PLAYER_DSP_CONFIG_UPDATED,
                 object_id=player_id,
                 data=config,
             )
+            if config.enabled:
+                # dropping the convolution changes what the player should hear, so the
+                # stream has to be rebuilt the same way a saved config change does it
+                await self.mass.players.on_player_dsp_change(player_id)
         raw_presets: dict[str, dict[str, Any]] = self.get(CONF_PLAYER_DSP_PRESETS, {})
         presets_changed = False
         for preset_key, raw_preset in tuple(raw_presets.items()):

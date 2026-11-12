@@ -108,6 +108,7 @@ from music_assistant.controllers.streams.constants import (
     BufferSize,
     PacingProfile,
     get_available_buffer_sizes,
+    output_pace,
     output_pacing_args,
     pacing_profile,
 )
@@ -138,6 +139,7 @@ from music_assistant.helpers.audio import (
     get_content_length,
     get_mime_type,
     pcm_container_bit_depth,
+    realtime_pcm_pacer,
     store_content_length_in_cache,
 )
 from music_assistant.helpers.ffmpeg import (
@@ -404,6 +406,9 @@ class StreamsController(CoreController):
         # Per player, the path of the flow stream it got last and the bytes sent of it, which a
         # player that lost the connection asks to continue after
         self._flow_bytes_sent: dict[str, tuple[str, int]] = {}
+        # Per queue, the session and the event loop time at which the player runs out of the
+        # last track paced through the live DSP stage and handed over in full
+        self._live_item_stream_ends: dict[str, tuple[str, float]] = {}
         # Number of queue streams (single item or flow) actively serving a player right now,
         # counted for both entry points: the http routes and the raw-PCM get_stream helper.
         # Audio analysis reads this (via audio_analysis.playback_active) to yield CPU while a
@@ -1267,12 +1272,17 @@ class StreamsController(CoreController):
             fade_in_pending = self.audio.fade_into_pending(queue_id, queue_item.queue_item_id)
 
             mix_overlay = overlay_mixed_in(queue, queue_item, flow_mode=False)
+            # a file keeps the pace of its own head start, so it gets no live DSP stage
+            dsp_stage = not self.serves_as_file(
+                player, queue_item, ContentType.try_parse(request.match_info["fmt"])
+            )
             # pick output format based on the streamdetails and player capabilities
             pcm_format = await self.audio.select_pcm_format(
                 player=player,
                 streamdetails=queue_item.streamdetails,
                 crossfade_enabled=crossfade_mode != CrossfadeMode.DISABLED or fade_in_pending,
                 overlay_active=mix_overlay,
+                dsp_stage=dsp_stage,
             )
             output_format = await self.audio.get_output_format(
                 output_format_str=request.match_info["fmt"],
@@ -1392,7 +1402,8 @@ class StreamsController(CoreController):
             # the desired output format for the player including any player specific
             # filter params such as channels mixing, DSP, resampling and, only if
             # needed, encoding to lossy formats
-            output_plan = self.audio.get_player_output_plan(
+            get_output_plan = partial(
+                self.audio.get_player_output_plan,
                 protocol_id=player.protocol_id,
                 input_format=pcm_format,
                 output_format=output_format,
@@ -1401,6 +1412,7 @@ class StreamsController(CoreController):
                 session_id=session_id,
                 queue_item_id=queue_item.queue_item_id,
             )
+            output_plan = get_output_plan()
             filter_params = output_plan.filter_params
             # Fast path for live AudioSource: when the player accepts WAV at the
             # source's exact PCM rate/depth/channels and no filters apply, we
@@ -1418,13 +1430,34 @@ class StreamsController(CoreController):
             ):
                 audio_bytes = _wav_passthrough_stream(audio_input, output_format)
             else:
-                pacing = pacing_profile(queue_item.media_type, queue_item.streamdetails.is_realtime)
+                staged_input, filter_params = self.audio.get_live_dsp_stream(
+                    audio_input,
+                    output_plan,
+                    get_output_plan,
+                    None
+                    if queue_item.media_type == MediaType.AUDIO_SOURCE
+                    else (queue_id, session_id, queue_item.queue_item_id),
+                )
+                profile = pacing_profile(
+                    queue_item.media_type, queue_item.streamdetails.is_realtime
+                )
+                pacing: PacingProfile | None = profile
+                if (
+                    queue_item.media_type != MediaType.AUDIO_SOURCE
+                    and not queue_item.streamdetails.is_realtime
+                    and staged_input is not audio_input
+                ):
+                    staged_input = self._pace_live_item_stream(
+                        staged_input, pcm_format, queue_id, session_id, profile
+                    )
+                    pacing = None
+                audio_input = staged_input
                 audio_bytes = get_ffmpeg_stream(
                     audio_input=audio_input,
                     input_format=pcm_format,
                     output_format=output_format,
                     filter_params=filter_params,
-                    extra_input_args=output_pacing_args(pacing),
+                    extra_input_args=output_pacing_args(pacing) if pacing else [],
                 )
             first_chunk_received = False
             bytes_sent = 0
@@ -1771,6 +1804,7 @@ class StreamsController(CoreController):
             start_streamdetails=start_queue_item.streamdetails,
             crossfade_enabled=self.flow_stream_blends_items(queue, start_queue_item),
             overlay_active=mix_overlay,
+            dsp_stage=True,
         )
 
         # work out output format/details
@@ -1844,7 +1878,8 @@ class StreamsController(CoreController):
             overlay_enabled=mix_overlay,
             session_id=session_id,
         )
-        output_plan = self.audio.get_player_output_plan(
+        get_output_plan = partial(
+            self.audio.get_player_output_plan,
             player.protocol_id,
             flow_pcm_format,
             output_format,
@@ -1852,6 +1887,7 @@ class StreamsController(CoreController):
             queue_id=queue_id,
             session_id=session_id,
         )
+        output_plan = get_output_plan()
 
         # all checks passed, start streaming!
         # this final ffmpeg process in the chain will convert the raw, lossless PCM audio into
@@ -1873,11 +1909,14 @@ class StreamsController(CoreController):
         )
         if mix_overlay:
             flow_stream = self.audio.get_overlay_mixed_stream(queue, flow_stream, flow_pcm_format)
+        flow_stream, filter_params = self.audio.get_live_dsp_stream(
+            flow_stream, output_plan, get_output_plan, (queue_id, session_id, None)
+        )
         audio_bytes = get_ffmpeg_stream(
             audio_input=flow_stream,
             input_format=flow_pcm_format,
             output_format=output_format,
-            filter_params=output_plan.filter_params,
+            filter_params=filter_params,
             # we need to slowly feed the music to avoid the player stopping and later
             # restarting (or completely failing) the audio stream by keeping the buffer short.
             # this is reported to be an issue especially with Chromecast players.
@@ -2480,14 +2519,17 @@ class StreamsController(CoreController):
         )
         if head_start := player.live_stream_head_start(output_format.content_type):
             audio_input = audio_source_head_start(audio_input, pcm_format, head_start)
-        filter_params = self.audio.get_player_output_plan(
+        get_output_plan = partial(
+            self.audio.get_player_output_plan,
             protocol_id=player.protocol_id,
             input_format=pcm_format,
             output_format=output_format,
             shared_player_ids=player.group_members,
             queue_id=session.player_id,
             session_id=session.playback_session_id,
-        ).filter_params
+        )
+        output_plan = get_output_plan()
+        filter_params = output_plan.filter_params
         self._update_audio_source_processing_context(session, provider)
         if (
             output_format.content_type == ContentType.WAV
@@ -2499,6 +2541,9 @@ class StreamsController(CoreController):
             # the player takes the source's exact PCM, so skip the encode ffmpeg and
             # its buffer latency and send a WAV header with the raw bytes
             return resp, _wav_passthrough_stream(audio_input, output_format)
+        audio_input, filter_params = self.audio.get_live_dsp_stream(
+            audio_input, output_plan, get_output_plan
+        )
         return resp, get_ffmpeg_stream(
             audio_input=audio_input,
             input_format=pcm_format,
@@ -3031,7 +3076,8 @@ class StreamsController(CoreController):
                 session_id=session_id,
                 consumer_connected=lambda: is_connected(request),
             )
-        output_plan = self.audio.get_player_output_plan(
+        get_output_plan = partial(
+            self.audio.get_player_output_plan,
             protocol_id=player.protocol_id,
             input_format=file.pcm_format,
             output_format=file.output_format,
@@ -3039,6 +3085,14 @@ class StreamsController(CoreController):
             queue_id=queue_item.queue_id,
             session_id=session_id,
             queue_item_id=queue_item.queue_item_id,
+        )
+        # a file keeps the audio it encoded, so a DSP change restarts its session
+        audio_input, filter_params = self.audio.get_live_dsp_stream(
+            audio_input,
+            get_output_plan(),
+            get_output_plan,
+            (queue_item.queue_id, session_id, queue_item.queue_item_id),
+            allow_stage=False,
         )
         # the audio that is dropped comes on top of the burst, so it costs the player none
         burst = file.burst(offset) + run_in / file.byte_rate
@@ -3048,7 +3102,7 @@ class StreamsController(CoreController):
                 audio_input=audio_input,
                 input_format=file.pcm_format,
                 output_format=file.encode_format,
-                filter_params=output_plan.filter_params,
+                filter_params=filter_params,
                 extra_input_args=output_pacing_args(burst=burst),
                 extra_output_args=file.encoder_args,
             )
@@ -3482,6 +3536,44 @@ class StreamsController(CoreController):
         if record is None or record[0] != session_id:
             record = self._items_served_to_end[queue_id] = (session_id, set())
         record[1].add(queue_item_id)
+
+    async def _pace_live_item_stream(
+        self,
+        audio_input: AsyncGenerator[bytes],
+        pcm_format: AudioFormat,
+        queue_id: str,
+        session_id: str,
+        profile: PacingProfile,
+    ) -> AsyncGenerator[bytes]:
+        """
+        Pace a track that follows DSP changes from when the player runs out of the one before.
+
+        :param audio_input: The track's PCM stream after the live DSP stage.
+        :param pcm_format: The format of the PCM stream.
+        :param queue_id: The queue the track plays in.
+        :param session_id: The playback session the track plays in.
+        :param profile: The kind of source the track comes from, which sets its head start.
+        """
+        # Do not remove this pacing to "fix" slow buffering. See the usage policy.
+        # A DSP change is only heard once the audio buffered ahead has played, and a
+        # player that fetches a track once the one before is downloaded still holds the
+        # rest of that one, so the pace starts when that rest has played.
+        pace, burst, catchup = output_pace(profile)
+        start_time = self.mass.loop.time()
+        record = self._live_item_stream_ends.get(queue_id)
+        if record is not None and record[0] == session_id:
+            start_time = max(start_time, record[1])
+        seconds = 0.0
+        async with (
+            aclosing(audio_input),
+            aclosing(
+                realtime_pcm_pacer(audio_input, pcm_format, burst, pace, start_time, catchup)
+            ) as paced,
+        ):
+            async for chunk in paced:
+                seconds += len(chunk) / pcm_format.pcm_sample_size
+                yield chunk
+        self._live_item_stream_ends[queue_id] = (session_id, start_time + seconds)
 
     async def _release_abandoned_item_sources(
         self, queue_id: str, session_id: str, queue_data: PlayerQueueData
