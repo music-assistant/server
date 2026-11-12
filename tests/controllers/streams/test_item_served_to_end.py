@@ -28,6 +28,7 @@ from music_assistant.controllers.player_queues.state import PlayerQueueData
 from music_assistant.controllers.streams.constants import STREAM_MAX_LEAD_OUT_SECONDS
 from music_assistant.controllers.streams.controller import StreamsController
 from music_assistant.controllers.streams.queue_stream_requests import QueueStreamRequests
+from tests.common import pass_live_dsp_through
 from tests.controllers.streams.route_rig import real_streams_controller
 
 if TYPE_CHECKING:
@@ -100,6 +101,7 @@ def _controller(queue_item: QueueItem) -> Any:
         return_value=AudioFormat(content_type=ContentType.FLAC, sample_rate=44100)
     )
     ctrl.audio.fade_into_pending.return_value = False
+    pass_live_dsp_through(ctrl.audio)
     ctrl.serves_as_file.return_value = False
     return ctrl
 

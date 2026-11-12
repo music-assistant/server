@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import aclosing, suppress
+from functools import partial
 from typing import TYPE_CHECKING
 from uuid import uuid4
 
@@ -474,14 +475,17 @@ class LiveSources:
         )
         if head_start := player.live_stream_head_start(output_format.content_type):
             audio_input = audio_source_head_start(audio_input, pcm_format, head_start)
-        filter_params = self.streams.audio.get_player_output_plan(
+        get_output_plan = partial(
+            self.streams.audio.get_player_output_plan,
             protocol_id=player.protocol_id,
             input_format=pcm_format,
             output_format=output_format,
             shared_player_ids=player.group_members,
             queue_id=session.player_id,
             session_id=session.playback_session_id,
-        ).filter_params
+        )
+        output_plan = get_output_plan()
+        filter_params = output_plan.filter_params
         if (
             pcm_format.content_type.is_pcm()
             and output_format.content_type in (ContentType.WAV, pcm_format.content_type)
@@ -494,6 +498,9 @@ class LiveSources:
             # its buffer latency and send the raw bytes, after a WAV header for a WAV
             audio_bytes = _pcm_passthrough_stream(audio_input, output_format)
         else:
+            audio_input, filter_params = self.streams.audio.get_live_dsp_stream(
+                audio_input, output_plan, get_output_plan
+            )
             audio_bytes = get_ffmpeg_stream(
                 audio_input=audio_input,
                 input_format=pcm_format,
@@ -793,6 +800,7 @@ class LiveSources:
             output_format,
             queue_id=session.player_id,
             session_id=session.playback_session_id,
+            live_source=True,
         )
         try:
             async with aclosing(encode) as encoded:
