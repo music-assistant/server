@@ -1644,8 +1644,6 @@ class StreamsAudio:
         # it so it is not reported as an active, non-bit-perfect stage
         effective_filters: list[DSPFilter] = []
         if dsp.enabled:
-            if dsp.input_gain != 0:
-                filter_params.append(f"volume={dsp.input_gain}dB")
             ir_dir = os.path.join(self.mass.storage_path, DSP_IRS_DIRNAME)
             known_ir_ids = {record["ir_id"] for record in self.mass.config.get_dsp_irs()}
             for dsp_filter in enabled_filters:
@@ -1665,8 +1663,6 @@ class StreamsAudio:
                     continue
                 filter_params.extend(params)
                 effective_filters.append(dsp_filter)
-            if dsp.output_gain != 0:
-                filter_params.append(f"volume={dsp.output_gain}dB")
 
         channel_value = (
             SPEAKER_CHANNEL_OUTPUT.get(channel, "stereo")
@@ -1709,9 +1705,7 @@ class StreamsAudio:
             player_ids=sorted(destination_player_ids),
             dsp=AudioDSPDetails(
                 state=dsp_state,
-                input_gain=dsp.input_gain if dsp.enabled else 0.0,
                 filters=effective_filters,
-                output_gain=dsp.output_gain if dsp.enabled else 0.0,
                 preset_id=dsp.preset_id,
             ),
             # together the speakers of a multi-channel player play every channel, so of a
