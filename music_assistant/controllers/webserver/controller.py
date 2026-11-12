@@ -643,7 +643,7 @@ class WebserverController(CoreController):
 
     def update_active_user(self, user: User) -> None:
         """
-        Apply the stored profile, preferences and player filter of a user to its live sessions.
+        Apply the stored profile, preferences and access settings of a user to its live sessions.
 
         Call this after the user was changed in the database, so the change takes effect
         right away instead of only on the next connection. The user's own clients are sent
@@ -662,6 +662,7 @@ class WebserverController(CoreController):
             live_user.avatar_url = user.avatar_url
             live_user.preferences = dict(user.preferences)
             live_user.player_filter[:] = user.player_filter
+            live_user.allow_explicit = user.allow_explicit
             self.logger.debug("Updated a live session of %s", live_user.username)
         self.mass.signal_event(EventType.USER_UPDATED, object_id=user.user_id)
 

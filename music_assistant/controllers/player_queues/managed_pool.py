@@ -60,7 +60,11 @@ from music_assistant.controllers.player_queues.helpers import (
 from music_assistant.controllers.player_queues.media_resolver import ResolvedItem
 from music_assistant.controllers.player_queues.smart_fade_ordering import order_tracks
 from music_assistant.controllers.webserver.helpers.auth_middleware import get_current_user
-from music_assistant.helpers.provider_access import exact_provider, hidden_music_sources
+from music_assistant.helpers.provider_access import (
+    exact_provider,
+    hidden_music_sources,
+    without_disallowed_explicit,
+)
 from music_assistant.helpers.track_filter import track_filter
 
 if TYPE_CHECKING:
@@ -354,6 +358,8 @@ class ManagedPool:
             # the batch is music picked for the user, so their dislikes stay out of it;
             # the finite sources they added themselves are never filtered
             tracks = await without_disliked_tracks(self.mass, userid, tracks)
+            # the refill runs as the queue owner, who may be kept from explicit tracks
+            tracks = await without_disallowed_explicit(self.mass, tracks, get_current_user())
             return [track for track in tracks if track.available]
         return []
 
@@ -373,6 +379,7 @@ class ManagedPool:
                 err,
             )
             return [] if gone else None
+        tracks = await without_disallowed_explicit(self.mass, tracks, get_current_user())
         return [track for track in tracks if isinstance(track, Track) and can_be_enqueued(track)]
 
     def _has_loaded_service(self, media_item: MediaItemType) -> bool:
