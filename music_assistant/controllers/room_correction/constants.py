@@ -20,6 +20,10 @@ CORRECTION_MAX_S: Final = 20.0
 ROOM_FILENAME: Final = "room.json"
 PROFILE_FORMAT_VERSION: Final = 1
 
+# the files of a profile are downloaded here, on the authenticated webserver
+PROFILES_ROUTE_PREFIX: Final = "/room_correction/profiles"
+EQUALIZER_APO_FILENAME: Final = "equalizer_apo.txt"
+
 
 ErrorCode = RoomCorrectionErrorCode
 

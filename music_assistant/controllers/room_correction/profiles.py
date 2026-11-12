@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Any, Final
 from music_assistant_models.errors import InvalidDataError
 
 from music_assistant.helpers.datetime import LOCAL_TIMEZONE, from_utc_timestamp, utc_timestamp
+from music_assistant.helpers.dsp import TRUE_STEREO_IR_CHANNELS
 from music_assistant.helpers.json import json_dumps, json_loads
 from music_assistant.helpers.security import is_safe_path
 
@@ -34,6 +35,7 @@ if TYPE_CHECKING:
 PROFILE_ID_RE: Final = re.compile(r"[0-9a-f]{16}")
 # afir takes one impulse response per channel, one for every channel, or four true stereo paths
 CORRECTION_CHANNELS: Final = (1, 2, 4)
+EQUALIZER_APO_TYPES: Final = {"peak": "PK", "low_shelf": "LSC", "high_shelf": "HSC"}
 
 
 class ProfileStore:
@@ -179,6 +181,30 @@ class ProfileStore:
         moment = from_utc_timestamp(created_at).astimezone(LOCAL_TIMEZONE)
         dated = f"{name} ({moment:%Y-%m-%d})"
         return dated if dated not in taken else f"{name} ({moment:%Y-%m-%d %H:%M:%S})"
+
+
+def equalizer_apo(profile: StoredProfile) -> str | None:
+    """Return the bands of a profile as an Equalizer APO configuration, None when it has none."""
+    peq = profile.peq
+    # true stereo taps also cross over between the speakers, which no band holds
+    if peq is None or profile.correction.channels == TRUE_STEREO_IR_CHANNELS:
+        return None
+    lines = [f"Preamp: {peq.preamp_db:.2f} dB"]
+    number = 0
+    for channel, apo_channel in (("ALL", "all"), ("FL", "L"), ("FR", "R")):
+        gain = peq.channel_gain_db.get(channel, 0.0)
+        bands = [band for band in peq.bands if band.channel == channel]
+        if channel != "ALL" and (gain or bands):
+            lines.append(f"Channel: {apo_channel}")
+            if gain:
+                lines.append(f"Preamp: {gain:.2f} dB")
+        for band in bands:
+            number += 1
+            lines.append(
+                f"Filter {number}: ON {EQUALIZER_APO_TYPES[band.type]} "
+                f"Fc {band.frequency:.2f} Hz Gain {band.gain:.2f} dB Q {band.q:.3f}"
+            )
+    return "\n".join(lines) + "\n"
 
 
 def _read_profiles(profiles_dir: str) -> tuple[dict[str, StoredProfile], dict[str, str]]:
