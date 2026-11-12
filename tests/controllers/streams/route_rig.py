@@ -43,6 +43,7 @@ from music_assistant.controllers.streams.live_sources import LiveSources
 from music_assistant.controllers.streams.queue_stream_requests import QueueStreamRequests
 from music_assistant.helpers.ffmpeg import check_ffmpeg_version, get_ffmpeg_stream
 from music_assistant.models.player_protocol import Delivery, PlayableFormat, PlayerProtocol
+from tests.common import pass_live_dsp_through
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Iterator, Mapping
@@ -357,6 +358,7 @@ class SingleItemRig:
         ctrl.audio.get_player_output_plan.return_value = MagicMock(
             filter_params=list(filter_params)
         )
+        pass_live_dsp_through(ctrl.audio)
         ctrl.audio.get_queue_item_stream = MagicMock(side_effect=self._item_stream)
         # a source that is asked to open has nothing more to tell, unless a test lets it
         ctrl.audio.get_audio_buffer = AsyncMock(return_value=self.buffer)
@@ -899,6 +901,7 @@ def single_item_handler_stopping_early(
     audio = MagicMock()
     audio.select_pcm_format = _select_pcm_format
     audio.fade_into_pending = MagicMock(return_value=False)
+    pass_live_dsp_through(audio)
     controller = real_streams_controller(mass, audio, {})
     controller.logger = MagicMock()
     controller._log_request = MagicMock()
@@ -920,9 +923,11 @@ def single_item_handler_stopping_early(
         )
         protocol.requires_content_length = False
         controller._update_audio_processing_context = MagicMock()
+        audio.get_player_output_plan = MagicMock(return_value=SimpleNamespace(filter_params=[]))
 
         def _capture_ffmpeg_args(**kwargs: Any) -> None:
             seen["extra_input_args"] = kwargs["extra_input_args"]
+            seen["audio_input"] = kwargs["audio_input"]
             raise FfmpegArgsCaptured
 
         capture_ffmpeg.setattr(controller_mod, "get_ffmpeg_stream", _capture_ffmpeg_args)
@@ -978,6 +983,7 @@ def flow_handler_stopping_at_encode(
         )
     )
     audio.get_player_output_plan = MagicMock(return_value=SimpleNamespace(filter_params=[]))
+    pass_live_dsp_through(audio)
 
     controller = real_streams_controller(mass, audio, {})
     controller.logger = MagicMock()

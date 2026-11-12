@@ -566,6 +566,13 @@ def as_user(
         current_user.reset(token)
 
 
+def pass_live_dsp_through(audio: MagicMock) -> None:
+    """Let a mocked streams audio controller hand a stream on without a live DSP stage."""
+    audio.get_live_dsp_stream = MagicMock(
+        side_effect=lambda stream, plan, *_args, **_kwargs: (stream, plan.filter_params)
+    )
+
+
 def set_music_source_access(
     mass: MusicAssistant | MagicMock,
     access_by_instance: Mapping[str, ProviderAccess | None],

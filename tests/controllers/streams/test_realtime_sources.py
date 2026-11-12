@@ -2046,6 +2046,30 @@ async def test_single_item_handler_paces_by_source(
     assert seen["extra_input_args"] == output_pacing_args(profile)
 
 
+def _stage_when_allowed(
+    stream: Any, plan: Any, _get_plan: Any, _playing: Any = None, allow_stage: bool = True
+) -> tuple[Any, Any]:
+    """Stand in for get_live_dsp_stream while the DSP of the player is live."""
+    return (MagicMock() if allow_stage else stream), plan.filter_params
+
+
+async def test_single_item_handler_paces_a_live_dsp_stream_itself(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A buffered item that follows DSP changes is paced before the encoder, not by ffmpeg."""
+    controller, request, seen = single_item_handler_stopping_early(
+        is_realtime=False, capture_ffmpeg=monkeypatch
+    )
+    controller.audio.get_live_dsp_stream = MagicMock(side_effect=_stage_when_allowed)
+
+    with pytest.raises(FfmpegArgsCaptured):
+        await controller.serve_queue_item_stream(request)
+
+    assert seen["extra_input_args"] == []
+    assert seen["audio_input"].__name__ == "_pace_live_item_stream"
+    await seen["audio_input"].aclose()
+
+
 @pytest.mark.parametrize("crossfade", [True, False], ids=["crossfade", "plain"])
 async def test_single_item_handler_reports_its_player_connection(
     monkeypatch: pytest.MonkeyPatch, crossfade: bool

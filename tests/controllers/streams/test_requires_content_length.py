@@ -24,7 +24,7 @@ from music_assistant.controllers.player_queues.state import PlayerQueueData
 from music_assistant.controllers.streams.controller import StreamsController
 from music_assistant.controllers.streams.queue_stream_requests import QueueStreamRequests
 from music_assistant.helpers.audio import calculate_content_length
-from tests.common import MockProtocol, MockProvider
+from tests.common import MockProtocol, MockProvider, pass_live_dsp_through
 from tests.controllers.streams.route_rig import real_streams_controller
 
 if TYPE_CHECKING:
@@ -137,6 +137,7 @@ def _controller(queue_item: QueueItem, requires_content_length: bool) -> Any:
     ctrl.audio.select_flow_pcm_format = AsyncMock(return_value=pcm_format)
     ctrl.audio.get_output_format = AsyncMock(return_value=OUTPUT_FORMAT)
     ctrl.audio.fade_into_pending.return_value = False
+    pass_live_dsp_through(ctrl.audio)
     ctrl.serves_as_file.return_value = False
     return ctrl
 
