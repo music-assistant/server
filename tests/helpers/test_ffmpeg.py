@@ -13,6 +13,7 @@ from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
+from music_assistant_models.dsp import ConvolutionFilter
 from music_assistant_models.enums import ContentType
 from music_assistant_models.errors import AudioError
 from music_assistant_models.helpers import get_global_cache_value
@@ -20,7 +21,11 @@ from music_assistant_models.media_items import AudioFormat
 
 from music_assistant.constants import MASS_USER_AGENT
 from music_assistant.helpers.audio import create_streaming_wave_header
-from music_assistant.helpers.dsp import ComplexFilter, ComplexFilterInput
+from music_assistant.helpers.dsp import (
+    ComplexFilter,
+    ComplexFilterInput,
+    filter_to_ffmpeg_params,
+)
 from music_assistant.helpers.ffmpeg import (
     _INPUT_READ_ARGS,
     CACHE_ATTR_FFMPEG_VERSION,
@@ -1627,6 +1632,84 @@ def test_filtergraph_complex_runs_in_ffmpeg(tmp_path: Path) -> None:
     assert out.exists()
     # identity IR => output level matches input level
     assert abs(_rms_db(out) - _rms_db(main)) < 0.5
+
+
+@pytest.mark.parametrize("stream_rate", [44100, 96000])
+def test_convolution_keeps_its_level_at_another_stream_rate(
+    tmp_path: Path, stream_rate: int
+) -> None:
+    """A one tap identity IR stored at 48 kHz passes a stream of any rate at its own level."""
+    main = tmp_path / "main.wav"
+    out = tmp_path / "out.wav"
+    subprocess.run(  # noqa: S603
+        [  # noqa: S607
+            "ffmpeg",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            # a tone on the left only, so a stream narrowed to mono changes its level
+            f"aevalsrc=0.5*sin(2*PI*1000*t)|0:duration=1:sample_rate={stream_rate}",
+            str(main),
+        ],
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(  # noqa: S603
+        [  # noqa: S607
+            "ffmpeg",
+            "-y",
+            "-f",
+            "f32le",
+            "-ar",
+            "48000",
+            "-ac",
+            "1",
+            "-i",
+            "-",
+            "-c:a",
+            "pcm_f32le",
+            str(tmp_path / "abc123.wav"),
+        ],
+        input=array("f", [1.0]).tobytes(),
+        check=True,
+        capture_output=True,
+    )
+    stream_format = AudioFormat(
+        content_type=ContentType.PCM_F32LE, sample_rate=stream_rate, bit_depth=32, channels=2
+    )
+    input_args, filter_args = _build_filtergraph_args(
+        [
+            *filter_to_ffmpeg_params(
+                ConvolutionFilter(enabled=True, ir_id="abc123"),
+                stream_format,
+                ir_dir=str(tmp_path),
+                irs={"abc123": {"channels": 1, "sample_rate": 48000}},
+            )
+        ]
+    )
+    # afir spins without output when its IR reaches it empty, so the run is bounded
+    result = subprocess.run(  # noqa: S603
+        [  # noqa: S607
+            "ffmpeg",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-i",
+            str(main),
+            *input_args,
+            *filter_args,
+            str(out),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert abs(_rms_db(out) - _rms_db(main)) < 0.1
 
 
 def test_mono_source_keeps_its_level_when_widened_to_stereo(tmp_path: Path) -> None:
