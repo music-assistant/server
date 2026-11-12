@@ -16,6 +16,7 @@ from music_assistant_models.enums import IdentifierType
 from music_assistant.constants import (
     CONF_AIRPLAY_SYNC_ADJUST_SIGN_MIGRATED,
     CONF_CAST_SENDSPIN_STATIC_DELAYS_MIGRATED,
+    CONF_DSP_GAINS_MIGRATED,
     CONF_LOCAL_FILES_ALBUM_ARTIST_MIGRATED,
     CONF_LOCAL_FILES_FILE_NAMES_MIGRATED,
     CONF_LOCAL_FILES_FOLDER_NAMES_MIGRATED,
@@ -1430,8 +1431,9 @@ async def test_new_installation_gets_no_backup(tmp_path: Path) -> None:
 
     await controller._load()
 
-    # and with the AirPlay sync adjust on its current sign, one Sendspin output per player
-    # and Smart Fades only set up automatically on its recommended hardware
+    # and with the AirPlay sync adjust on its current sign, one Sendspin output per player,
+    # Smart Fades only set up automatically on its recommended hardware and the DSP gains as
+    # Gain filters
     assert controller._data == {
         **FLAGS,
         CONF_AIRPLAY_SYNC_ADJUST_SIGN_MIGRATED: True,
@@ -1441,6 +1443,7 @@ async def test_new_installation_gets_no_backup(tmp_path: Path) -> None:
         CONF_LOCAL_FILES_ALBUM_ARTIST_MIGRATED: True,
         CONF_LOCAL_FILES_FILE_NAMES_MIGRATED: True,
         CONF_LOCAL_FILES_FOLDER_NAMES_MIGRATED: True,
+        CONF_DSP_GAINS_MIGRATED: True,
     }
     assert list(tmp_path.iterdir()) == []
 
