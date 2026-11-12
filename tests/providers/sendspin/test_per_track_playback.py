@@ -152,6 +152,7 @@ def _player() -> MagicMock:
     player.mass.config.get_player_dsp_config.return_value = DSPConfig(enabled=False)
     player.mass.config.get_raw_player_config_value.return_value = "stereo"
     player.mass.streams.audio.fade_pending.return_value = False
+    player.mass.streams.audio.is_dsp_live.return_value = False
     player.mass.player_queues.queue_data_or_none.return_value = SimpleNamespace(
         session_id=None, queue=SimpleNamespace(flow_mode=False)
     )

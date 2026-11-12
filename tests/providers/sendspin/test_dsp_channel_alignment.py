@@ -26,7 +26,6 @@ from music_assistant_models.media_items.audio_format import AudioFormat
 
 from music_assistant.providers.sendspin import playback
 from music_assistant.providers.sendspin.playback import (
-    _PRODUCER_BUFFER_LIMIT_US,
     SendspinPlaybackSession,
     _PipelineConfig,
 )
@@ -129,6 +128,7 @@ class _SessionHarness:
         )
         monkeypatch.setattr(self.push_stream, "sleep_to_limit_buffer", self._sleep_to_limit_buffer)
         self.commit_permits = asyncio.Semaphore(0)
+        self.buffer_limits_us: list[int] = []
         self.released = 0
         self.entered = 0
         self.returned = 0
@@ -142,6 +142,8 @@ class _SessionHarness:
         self._yielding_writes = yielding_writes
 
         player = MagicMock(protocol_id=LEADER_ID)
+        # a bare MagicMock would report the DSP of every client as live
+        player.mass.streams.audio.is_dsp_live.return_value = False
         player.mass.streams.get_stream = MagicMock(side_effect=lambda *_a, **_k: self._source())
         self.session = SendspinPlaybackSession(player)
         session = self.session
@@ -273,7 +275,7 @@ class _SessionHarness:
             index += 1
 
     async def _sleep_to_limit_buffer(self, max_buffer_us: int) -> None:
-        assert max_buffer_us == _PRODUCER_BUFFER_LIMIT_US
+        self.buffer_limits_us.append(max_buffer_us)
         self.entered += 1
         await self.commit_permits.acquire()
         self.returned += 1

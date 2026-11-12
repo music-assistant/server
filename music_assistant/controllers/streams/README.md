@@ -674,9 +674,15 @@ Which stream gets the stage:
   after them runs in one process again.
 - A DSP change that is no save, as after a group change or a removed impulse response, starts
   no such 5 minutes.
+- A Sendspin session that starts within those 5 minutes for one of its members. Each member
+  that runs filters gets a filter process of its own, so only the member whose DSP changed
+  switches, and the other members play on untouched. The session buffers about 2 s ahead
+  instead of 30 s while those 5 minutes last for one of its members. Once they are over for
+  all of them it buffers 30 s ahead again until it ends, and restarts once on a change, as a
+  session that started with the long buffer does.
 - Never: a mono stream, a live source with integer PCM, a track that goes out as a file or as
   an HLS stream with its length, and a provider that builds its own stream from the DSP filters
-  (AirPlay, Sendspin, Snapcast, universal groups, MSX).
+  (AirPlay, Snapcast, universal groups, MSX).
 
 What a change does on a stream with the stage:
 
@@ -694,7 +700,7 @@ What a change does on a stream with the stage:
   process has still not caught up 3 s after the stream is read again, the stream keeps its old
   filters until the next change or the next stream.
 - A change is heard once the audio the player holds ahead has played, about 10 s on HTTP
-  players.
+  players and about 2 s on Sendspin.
 
 Playback restarts instead:
 
