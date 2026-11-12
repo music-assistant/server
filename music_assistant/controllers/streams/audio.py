@@ -1313,12 +1313,12 @@ class StreamsAudio:
             if dsp.input_gain != 0:
                 filter_params.append(f"volume={dsp.input_gain}dB")
             ir_dir = os.path.join(self.mass.storage_path, DSP_IRS_DIRNAME)
-            known_ir_ids = {record["ir_id"] for record in self.mass.config.get_dsp_irs()}
+            irs = {record["ir_id"]: record for record in self.mass.config.get_dsp_irs()}
             for dsp_filter in enabled_filters:
                 if isinstance(dsp_filter, ConvolutionFilter) and dsp_filter.ir_id:
                     # ffmpeg fails to open the graph if the impulse response file is gone,
                     # which costs the player all audio, so drop the filter instead
-                    if dsp_filter.ir_id not in known_ir_ids:
+                    if dsp_filter.ir_id not in irs:
                         self.logger.warning(
                             "Skipping the convolution filter of player %s: "
                             "impulse response %s is not stored",
@@ -1326,7 +1326,7 @@ class StreamsAudio:
                             dsp_filter.ir_id,
                         )
                         continue
-                params = filter_to_ffmpeg_params(dsp_filter, input_format, ir_dir=ir_dir)
+                params = filter_to_ffmpeg_params(dsp_filter, input_format, ir_dir=ir_dir, irs=irs)
                 if not params:
                     continue
                 filter_params.extend(params)
