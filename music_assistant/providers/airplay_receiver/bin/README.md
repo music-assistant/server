@@ -20,7 +20,9 @@ When one of these is missing, the log says which one and the receivers stay clas
 ## Docker
 
 The base image (`Dockerfile.base`, `shairport-builder` stage) builds shairport-sync from
-source against the image's own FFmpeg. The version and commit are pinned there.
+source against the image's own FFmpeg. The version and commit are pinned there. It also builds
+the `blockaudio` output (new in 5.8.2), whose blocks of audio carry their play times
+(`block_audio.py` reads them).
 
 ## Local development
 
