@@ -1480,11 +1480,11 @@ class PlayerProtocol(ABC):
         Return the resolved (sample_rate, bit_depth) pairs the player can play.
 
         Honors, in order:
-        1. The ``supported_sample_rates`` property (declarative or overridden)
+        1. The ``supported_sample_rates`` property (declarative or overridden), when not empty
         2. The user's ``CONF_SAMPLE_RATES`` selection
         3. A safe ``[(44100, 16)]`` fallback
         """
-        if (declared := self.supported_sample_rates) is not None:
+        if declared := self.supported_sample_rates:
             return declared
         config_rates: list[tuple[int, int]] = []
         if conf := self.config.get_value(CONF_SAMPLE_RATES):

@@ -38,6 +38,15 @@ def test_get_supported_sample_rates_falls_back_to_config() -> None:
     assert player.get_supported_sample_rates() == [(44100, 16), (48000, 24)]
 
 
+def test_get_supported_sample_rates_falls_back_when_declared_list_is_empty() -> None:
+    """An empty declared list is treated like no declaration, not as a list to pick from."""
+    conf = [f"48000{MULTI_VALUE_SPLITTER}16"]
+    player = _bare_player(attr_supported=[], config_value=conf)
+    assert player.get_supported_sample_rates() == [(48000, 16)]
+    player = _bare_player(attr_supported=[], config_value=None)
+    assert player.get_supported_sample_rates() == [(44100, 16)]
+
+
 def test_get_supported_sample_rates_falls_back_to_default_when_no_config() -> None:
     """Without any config value, the safe default [(44100, 16)] is returned."""
     player = _bare_player(attr_supported=None, config_value=None)
