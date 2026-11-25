@@ -20,6 +20,7 @@ from music_assistant_models.errors import InvalidDataError
 from music_assistant.constants import (
     CONF_AIRPLAY_SYNC_ADJUST_SIGN_MIGRATED,
     CONF_DSP_GAINS_MIGRATED,
+    CONF_DSP_LIMITER_MIGRATED,
     CONF_ENCRYPTION_KEY,
     CONF_ENCRYPTION_KEY_MIGRATED,
     CONF_ONBOARD_DONE,
@@ -345,6 +346,9 @@ class ConfigController(
         # a new install's DSP configs already start with their Gain filter
         # TODO: remove after 2.13 release
         self._data[CONF_DSP_GAINS_MIGRATED] = True
+        # and with their Safety Limiter
+        # TODO: remove after 2.13 release
+        self._data[CONF_DSP_LIMITER_MIGRATED] = True
 
     async def _backup_before_player_split(self, loaded_filename: str) -> None:
         """
