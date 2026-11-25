@@ -6,6 +6,7 @@ import asyncio
 import cmath
 import logging
 import math
+import time
 from copy import deepcopy
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
@@ -973,6 +974,70 @@ def test_player_output_plan_matches_ffmpeg_filters() -> None:
         session_id="session-1",
         queue_item_id="item-1",
     )
+
+
+class _PlanReads:
+    """Output plans of player-1, each read a second after the one before."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Initialize a streams audio controller on a clock that only a read moves."""
+        self.mass = MagicMock()
+        self.mass.players.get_output_protocol.return_value = None
+        self.mass.config.get_player_dsp_config.return_value = DSPConfig(enabled=False)
+        self.mass.config.get_protocol_value.return_value = "stereo"
+        self.audio = StreamsAudio(cast("Any", self.mass))
+        self.now = 1.0
+        monkeypatch.setattr(time, "monotonic", lambda: self.now)
+
+    def read(self, session_id: str, queue_item_id: str, current_session_id: str) -> None:
+        """
+        Read an output plan for a queue item.
+
+        :param session_id: The queue session the plan is read for.
+        :param queue_item_id: The queue item the plan is read for.
+        :param current_session_id: The session the queue is in.
+        """
+        self.now += 1.0
+        self.mass.player_queues.queue_data_or_none.return_value = SimpleNamespace(
+            session_id=current_session_id
+        )
+        pcm_format = codec_audio_format(ContentType.PCM_F32LE, 48000, 32)
+        self.audio.get_player_output_plan(
+            "player-1",
+            pcm_format,
+            pcm_format,
+            queue_id="queue-1",
+            session_id=session_id,
+            queue_item_id=queue_item_id,
+        )
+
+
+def test_only_the_first_output_plan_of_a_session_tells_what_its_stream_read(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A plan read later in a session, as for its next item, is no sign of a restarted stream."""
+    plans = _PlanReads(monkeypatch)
+    plans.read("session-1", "item-1", current_session_id="session-1")
+    changed_at = plans.now + 0.5
+
+    plans.read("session-1", "item-2", current_session_id="session-1")
+    assert not plans.audio.dsp_read_since("player-1", changed_at)
+    plans.read("session-2", "item-1", current_session_id="session-2")
+    assert plans.audio.dsp_read_since("player-1", changed_at)
+
+
+def test_an_output_plan_of_a_session_the_queue_left_tells_nothing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A late request of an earlier session does not pass for the stream the queue plays now."""
+    plans = _PlanReads(monkeypatch)
+    plans.read("session-2", "item-1", current_session_id="session-2")
+    changed_at = plans.now + 0.5
+
+    plans.read("session-1", "item-9", current_session_id="session-2")
+    plans.read("session-2", "item-2", current_session_id="session-2")
+
+    assert not plans.audio.dsp_read_since("player-1", changed_at)
 
 
 def test_player_output_plan_downmixes_to_mono() -> None:

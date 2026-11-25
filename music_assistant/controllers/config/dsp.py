@@ -80,6 +80,13 @@ class DSPConfigMixin:
         dsp_config.enabled = False
         return dsp_config
 
+    def get_player_dsp_config_id(self, player_id: str) -> str:
+        """Return the player whose DSP config a player streams with."""
+        player = self.mass.players.get_player(player_id)
+        if player is None or (protocol := player.resolve_output_protocol()) is None:
+            return player_id
+        return self.mass.streams.audio.resolve_player_dsp_config_id(protocol)
+
     @api_command("config/players/dsp/save", required_scope=Scope.CONFIG_PLAYERS_WRITE)
     async def save_dsp_config(self, player_id: str, config: DSPConfig) -> DSPConfig:
         """

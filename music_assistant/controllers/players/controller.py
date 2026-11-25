@@ -144,6 +144,7 @@ class PlayerController(
         self._pending_protocol_evaluations: dict[str, asyncio.TimerHandle] = {}
         # Live external AudioSource playing on a player, keyed on player_id
         self._source_sessions: dict[str, AudioSourceSession] = {}
+        self._dsp_restarted_at: dict[str, float] = {}
         # the wait of each command for the switched-off members of a player, with the id
         # of that player and of those members: cancelling it calls the wait off
         self._member_power_ons: dict[asyncio.Future[list[bool]], tuple[str, frozenset[str]]] = {}
