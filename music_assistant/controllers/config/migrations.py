@@ -30,6 +30,7 @@ from music_assistant.constants import (
     CONF_DEFAULT_SPEECH_ENGINE,
     CONF_DEFAULT_TEXT_ENGINE,
     CONF_DSP_GAINS_MIGRATED,
+    CONF_DSP_LIMITER_MIGRATED,
     CONF_EMBY_ALBUM_ARTISTS_HEAL_MIGRATED,
     CONF_EMBY_ALBUM_ARTISTS_HEAL_PENDING,
     CONF_ENABLE_ICY_METADATA,
@@ -860,6 +861,11 @@ async def migrate(data: dict[str, Any]) -> bool:  # noqa: C901, PLR0912, PLR0915
     # Move the DSP input and output gains, which no longer play, into Gain filters, once.
     # TODO: remove after 2.13 release
     if _migrate_dsp_gains(data):
+        changed = True
+
+    # Give stored DSP configs and presets the Safety Limiter a new config starts with, once.
+    # TODO: remove after 2.13 release
+    if _migrate_dsp_default_limiter(data):
         changed = True
 
     return changed
@@ -2640,6 +2646,39 @@ def _move_dsp_gains_to_filters(dsp_config: dict[str, Any]) -> bool:
     if changed:
         dsp_config["filters"] = filters
     return changed
+
+
+def _migrate_dsp_default_limiter(data: dict[str, Any]) -> bool:
+    """
+    Add a Safety Limiter to the end of stored player DSP configs and presets that have none, once.
+
+    Guarded by CONF_DSP_LIMITER_MIGRATED, which every install gets, so a Safety Limiter the
+    user removes afterwards stays removed. Returns True when the settings were modified,
+    including the first run's marker.
+    """
+    if data.get(CONF_DSP_LIMITER_MIGRATED):
+        return False
+    data[CONF_DSP_LIMITER_MIGRATED] = True
+    dsp_configs = data.get(CONF_PLAYER_DSP)
+    presets = data.get(CONF_PLAYER_DSP_PRESETS)
+    stored = list(dsp_configs.values()) if isinstance(dsp_configs, dict) else []
+    if isinstance(presets, dict):
+        stored += [preset.get("config") for preset in presets.values() if isinstance(preset, dict)]
+    added = 0
+    for dsp_config in stored:
+        if not isinstance(dsp_config, dict):
+            continue
+        filters = dsp_config.setdefault("filters", [])
+        if not isinstance(filters, list) or any(
+            isinstance(dsp_filter, dict) and dsp_filter.get("type") == "safety_limiter"
+            for dsp_filter in filters
+        ):
+            continue
+        filters.append({"type": "safety_limiter", "enabled": True})
+        added += 1
+    if added:
+        LOGGER.info("Added a Safety Limiter to %d DSP config(s)", added)
+    return True
 
 
 def _is_gain(value: Any) -> TypeIs[int | float]:

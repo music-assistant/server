@@ -27,6 +27,7 @@ from music_assistant_models.errors import SetupFailedError
 from music_assistant.constants import (
     CONF_AIRPLAY_SYNC_ADJUST_SIGN_MIGRATED,
     CONF_DSP_GAINS_MIGRATED,
+    CONF_DSP_LIMITER_MIGRATED,
     CONF_PLAYER_SPLIT_SESSION_ONLY,
     CONF_PLAYER_SPLIT_TREE,
     CONF_PROVIDERS,
@@ -59,6 +60,7 @@ async def test_migrate_leaves_valid_provider_configs_alone() -> None:
     """Migration is a no-op for provider configs that all have a 'domain'."""
     data: dict[str, Any] = {
         CONF_DSP_GAINS_MIGRATED: True,
+        CONF_DSP_LIMITER_MIGRATED: True,
         CONF_PROVIDERS: {
             "filesystem_local--1": {
                 "domain": "filesystem_local",
