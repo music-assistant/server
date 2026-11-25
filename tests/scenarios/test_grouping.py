@@ -834,6 +834,26 @@ async def test_a_sync_group_groups_its_members_on_a_leader_when_it_plays(
     await _stop(scenario, group_id)
 
 
+async def test_a_playing_sync_group_streams_with_the_dsp_config_of_its_leader(
+    scenario: Scenario,
+) -> None:
+    """The DSP config a change of a sync group is checked against is the one its stream reads."""
+    _, (kitchen, office) = await _speakers(scenario, "Kitchen", "Office")
+    kitchen_id, office_id = _player_id(scenario, kitchen), _player_id(scenario, office)
+    group_id = await _sync_group(scenario, kitchen_id, office_id)
+
+    await scenario.play(group_id)
+    await scenario.idle()
+
+    stream_protocol = scenario.mass.players.get_output_protocol(group_id)
+    assert stream_protocol is not None
+    assert scenario.mass.streams.audio.resolve_player_dsp_config_id(stream_protocol) == kitchen_id
+    assert scenario.mass.config.get_player_dsp_config_id(group_id) == kitchen_id
+    assert scenario.mass.config.get_player_dsp_config_id(kitchen_id) == kitchen_id
+    assert scenario.mass.config.get_player_dsp_config_id(office_id) == office_id
+    await _stop(scenario, group_id)
+
+
 async def test_a_member_added_to_a_playing_sync_group_joins_its_leader(
     scenario: Scenario,
 ) -> None:

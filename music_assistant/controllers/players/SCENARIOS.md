@@ -1752,6 +1752,14 @@ Office follows Kitchen, Kitchen shows Downstairs as the group it plays for, and 
 - End-to-end: **yes**. A sync group of two Squeezelite players.
 - Proven by: `test_grouping.py::test_a_sync_group_groups_its_members_on_a_leader_when_it_plays`
 
+### GROUP-84 · A playing sync group streams with the DSP settings of its leader
+
+Downstairs plays with Kitchen leading. The server takes the DSP settings of Downstairs to be those
+of Kitchen, which its stream plays with, and those of Office to be its own.
+
+- End-to-end: **no**: no client sees which DSP settings the server looks up for a group.
+- Proven by: `test_grouping.py::test_a_playing_sync_group_streams_with_the_dsp_config_of_its_leader`
+
 ### GROUP-14 · A player added to a playing sync group joins its leader
 
 Downstairs plays with Kitchen leading. The user adds Den to Downstairs: Den joins Kitchen at once

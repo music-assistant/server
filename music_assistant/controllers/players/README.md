@@ -461,6 +461,13 @@ DSP settings stay per player under `player_dsp/{player_id}`. Queue settings are 
 has an id of its own (see the queue controller's README). A player id that is not minted can also
 be the id of one of its protocols; both records then have that id.
 
+A saved DSP setting that a playing stream has to restart for restarts it once (see
+[Locking](#locking)). A save that comes while such a restart settles, within 3 seconds of it or
+while the restarted player does not report playing yet (at most 30 seconds), restarts nothing at
+once. One follow-up checks once that time is over, and restarts again only when the restarted
+stream read the DSP setting before that save. So a run of saves during a restart costs at most
+one more restart.
+
 The edge lives on the protocol record and nowhere else: a player finds its protocols through the
 records that name it.
 
@@ -1021,8 +1028,9 @@ A command holds the lock of the player it works on, and of no player it only pas
   then the player's own, and holds both from the release of the group to the command on the
   player. A power off, the idle power off, an announcement that does not play in place, a source
   selection, a member change on a player under a static group, a play media that takes the player
-  out of its group, the queue play actions and the resume that applies a changed DSP setting use
-  it, and so does the queue controller where it stops, resumes or moves on a queue by itself.
+  out of its group, the queue play actions and the restart that applies a changed DSP setting
+  (the resume of the player's queue, or the stop and play of a player without one) use it, and so
+  does the queue controller where it stops, resumes or moves on a queue by itself.
 - An announcement that plays in place leaves the player in its group and holds the player's lock
   alone. When the player has lost that route by the time the audio is ready, the announcement lets
   go of that lock first and then takes the group's and the player's as above.
