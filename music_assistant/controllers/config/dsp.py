@@ -14,7 +14,13 @@ from typing import TYPE_CHECKING, Any, Final
 import aiofiles
 import shortuuid
 from music_assistant_models.auth import Scope
-from music_assistant_models.dsp import ConvolutionFilter, DSPConfig, DSPConfigPreset, GainFilter
+from music_assistant_models.dsp import (
+    ConvolutionFilter,
+    DSPConfig,
+    DSPConfigPreset,
+    GainFilter,
+    SafetyLimiterFilter,
+)
 from music_assistant_models.enums import EventType
 from music_assistant_models.errors import InvalidDataError
 
@@ -67,7 +73,9 @@ class DSPConfigMixin:
         if raw_conf := self.get(f"{CONF_PLAYER_DSP}/{player_id}"):
             return DSPConfig.from_dict(raw_conf)
         # return default DSP config
-        dsp_config = DSPConfig(filters=[GainFilter(enabled=True)])
+        dsp_config = DSPConfig(
+            filters=[GainFilter(enabled=True), SafetyLimiterFilter(enabled=True)]
+        )
         # The DSP config does not do anything by default, so we disable it
         dsp_config.enabled = False
         return dsp_config
