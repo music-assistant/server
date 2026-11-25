@@ -10,7 +10,8 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from music_assistant_models.enums import PlaybackState, PlayerType
 
-from music_assistant.controllers.players import PlayerController
+from music_assistant.controllers.players import PlayerController, config_changes
+from music_assistant.controllers.players.constants import DSP_RESTART_SETTLE_SECONDS
 from tests.common import scheduled_call
 
 if TYPE_CHECKING:
@@ -25,6 +26,7 @@ def mock_mass() -> Iterator[MagicMock]:
     mass.config.get_raw_core_config_value = MagicMock(return_value="GLOBAL")
     mass.config.get_player_dsp_config = MagicMock(return_value=SimpleNamespace(enabled=True))
     mass.player_queues.is_playing_queue = MagicMock(return_value=True)
+    mass.config.get_player_dsp_config_id = MagicMock(side_effect=lambda player_id: player_id)
     yield mass
     for scheduled in mass.create_task.call_args_list:
         target = scheduled.args[0] if scheduled.args else None
@@ -116,6 +118,146 @@ class TestDspChangeRestart:
             0, controller._resume_queue_after_dsp_change, "player_1"
         )
 
+    async def test_settings_changes_during_a_restart_follow_it_once(
+        self, mock_mass: MagicMock, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """DSP changes while a DSP restart is under way do not restart again, one follow-up does."""
+        controller = _controller(mock_mass, _player())
+        mock_mass.player_queues.get = MagicMock(return_value=MagicMock(queue_id="player_1"))
+        clock = [100.0]
+        monkeypatch.setattr(config_changes, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+
+        for _ in range(3):
+            await controller.on_player_dsp_change("player_1")
+            clock[0] += 1.0
+
+        targets = [call.args[1] for call in mock_mass.call_later.call_args_list]
+        assert targets.count(controller._resume_queue_after_dsp_change) == 1
+        follow_ups = [
+            call
+            for call in mock_mass.call_later.call_args_list
+            if call.args[1] == controller._dsp_change_after_restart
+        ]
+        # each runs at the end of the wait with the time of its change, the newest replaces the rest
+        assert [call.args for call in follow_ups] == [
+            (2.0, controller._dsp_change_after_restart, "player_1", 101.0),
+            (1.0, controller._dsp_change_after_restart, "player_1", 102.0),
+        ]
+        assert len({call.kwargs["task_id"] for call in follow_ups}) == 1
+
+    @pytest.mark.parametrize(
+        ("seconds_after_restart", "followed_up"), [(10.0, True), (31.0, False)]
+    )
+    async def test_settings_change_on_a_restarted_player_that_does_not_play_yet_follows_it(
+        self,
+        mock_mass: MagicMock,
+        monkeypatch: pytest.MonkeyPatch,
+        seconds_after_restart: float,
+        followed_up: bool,
+    ) -> None:
+        """A DSP change on a player still starting after a DSP restart is not dropped."""
+        player = _player()
+        controller = _controller(mock_mass, player)
+        mock_mass.player_queues.get = MagicMock(return_value=MagicMock(queue_id="player_1"))
+        clock = [100.0]
+        monkeypatch.setattr(config_changes, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+        await controller.on_player_dsp_change("player_1")
+        mock_mass.call_later.reset_mock()
+        player.playback_state = PlaybackState.IDLE
+        clock[0] += seconds_after_restart
+
+        await controller.on_player_dsp_change("player_1")
+
+        # a player that still does not play long after the restart was stopped on purpose
+        assert [call.args for call in mock_mass.call_later.call_args_list] == (
+            [(0.0, controller._dsp_change_after_restart, "player_1", clock[0])]
+            if followed_up
+            else []
+        )
+
+    async def test_group_change_during_a_restart_restarts_at_once(
+        self, mock_mass: MagicMock
+    ) -> None:
+        """A group change inside the wait after a DSP restart is not held back like a DSP change."""
+        controller = _controller(mock_mass, _player())
+        mock_mass.player_queues.get = MagicMock(return_value=MagicMock(queue_id="player_1"))
+        await controller.on_player_dsp_change("player_1")
+
+        await controller.on_player_dsp_change("player_1", after_group_change=True)
+
+        targets = [call.args[1] for call in mock_mass.call_later.call_args_list]
+        assert targets == [controller._resume_queue_after_dsp_change] * 2
+
+    async def test_settings_change_while_a_restart_has_the_player_not_playing_follows_it(
+        self, mock_mass: MagicMock
+    ) -> None:
+        """A DSP change while a DSP restart has the player report not playing is not dropped."""
+        player = _player()
+        controller = _controller(mock_mass, player)
+        mock_mass.player_queues.get = MagicMock(return_value=MagicMock(queue_id="player_1"))
+        await controller.on_player_dsp_change("player_1")
+        player.playback_state = PlaybackState.IDLE
+
+        await controller.on_player_dsp_change("player_1")
+
+        follow_ups = [
+            call
+            for call in mock_mass.call_later.call_args_list
+            if call.args[1:3] == (controller._dsp_change_after_restart, "player_1")
+        ]
+        assert len(follow_ups) == 1
+
+    @pytest.mark.parametrize("read", [True, False])
+    async def test_a_follow_up_restarts_only_when_the_restarted_stream_missed_the_change(
+        self, mock_mass: MagicMock, read: bool
+    ) -> None:
+        """A DSP change during a restart that the restarted stream already read restarts nothing."""
+        controller = _controller(mock_mass, _player())
+        mock_mass.player_queues.get = MagicMock(return_value=MagicMock(queue_id="player_1"))
+        mock_mass.streams.audio.dsp_read_since = MagicMock(return_value=read)
+
+        await controller._dsp_change_after_restart("player_1", 1.0)
+
+        mock_mass.streams.audio.dsp_read_since.assert_called_once_with("player_1", 1.0)
+        targets = [call.args[1] for call in mock_mass.call_later.call_args_list]
+        assert targets.count(controller._resume_queue_after_dsp_change) == (0 if read else 1)
+
+    async def test_a_follow_up_looks_the_read_up_under_the_dsp_config_the_player_streams_with(
+        self, mock_mass: MagicMock
+    ) -> None:
+        """A group that streams with its member's DSP finds the read of its restarted stream."""
+        controller = _controller(mock_mass, _player())
+        mock_mass.config.get_player_dsp_config_id = MagicMock(return_value="member_1")
+        mock_mass.streams.audio.dsp_read_since = MagicMock(return_value=True)
+
+        await controller._dsp_change_after_restart("player_1", 1.0)
+
+        mock_mass.streams.audio.dsp_read_since.assert_called_once_with("member_1", 1.0)
+
+    @pytest.mark.parametrize("retries", [2, 0])
+    async def test_a_follow_up_waits_for_a_restarted_player_to_play_a_bounded_number_of_times(
+        self, mock_mass: MagicMock, retries: int
+    ) -> None:
+        """A DSP change the restarted stream missed waits while the player does not play yet."""
+        controller = _controller(mock_mass, _player(playback_state=PlaybackState.IDLE))
+        mock_mass.streams.audio.dsp_read_since = MagicMock(return_value=False)
+
+        await controller._dsp_change_after_restart("player_1", 1.0, retries)
+
+        waits = [
+            call.args
+            for call in mock_mass.call_later.call_args_list
+            if call.args[1] == controller._dsp_change_after_restart
+        ]
+        assert waits == (
+            [(DSP_RESTART_SETTLE_SECONDS, controller._dsp_change_after_restart, "player_1", 1.0, 1)]
+            if retries
+            else []
+        )
+        # waiting never starts playback of a player the user stopped
+        assert len(mock_mass.call_later.call_args_list) == len(waits)
+        _stop_and_play(controller)[1].assert_not_awaited()
+
     async def test_does_nothing_when_not_playing(self, mock_mass: MagicMock) -> None:
         """An idle player has nothing to restart."""
         controller = _controller(mock_mass, _player(playback_state=PlaybackState.IDLE))
@@ -204,6 +346,32 @@ class TestDspChangeRestart:
         await target(*args)
 
         mock_mass.player_queues.resume.assert_not_awaited()
+
+    @pytest.mark.parametrize("has_queue", [True, False])
+    async def test_restart_skips_a_player_stopped_while_waiting_for_the_lock(
+        self, mock_mass: MagicMock, has_queue: bool
+    ) -> None:
+        """A player that a stop holding the lock made idle is not started again."""
+        player = _player()
+        controller = _controller(mock_mass, player)
+        queue = MagicMock(queue_id="player_1", items=3)
+        mock_mass.player_queues.get = MagicMock(return_value=queue if has_queue else None)
+        mock_mass.player_queues.resume = AsyncMock()
+
+        @asynccontextmanager
+        async def _lock_held_by_stop(*_args: object, **_kwargs: object) -> AsyncIterator[None]:
+            player.playback_state = PlaybackState.IDLE
+            yield
+
+        controller.get_group_and_player_lock = _lock_held_by_stop  # type: ignore[method-assign]
+
+        await controller.on_player_dsp_change("player_1")
+        for scheduled in mock_mass.call_later.call_args_list:
+            _delay, target, *args = scheduled.args
+            await target(*args)
+
+        mock_mass.player_queues.resume.assert_not_awaited()
+        _stop_and_play(controller)[1].assert_not_awaited()
 
 
 class TestGroupDspChange:
