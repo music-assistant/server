@@ -15,7 +15,8 @@ import asyncio
 from typing import cast
 from unittest.mock import AsyncMock, MagicMock
 
-from music_assistant_models.enums import PlayerType, ProtocolRole
+from music_assistant_models.dsp import DSPConfig
+from music_assistant_models.enums import EventType, PlayerType, ProtocolRole
 
 from music_assistant.constants import (
     CONF_GROUP_MEMBERS,
@@ -157,6 +158,25 @@ async def test_remove_of_a_disabled_player_wipes_the_configs_of_its_protocols(
     _assert_player_wiped(mass)
     assert _stored_protocols(mass) == []
     assert await _get_queue_cache(mass, PLAYER_ID) == [None, None]
+
+
+async def test_a_removed_player_is_owed_no_applied_event(mass: MusicAssistant) -> None:
+    """A DSP save that playback still follows tells the clients nothing once its player is gone."""
+    _store_player(mass, enabled=False)
+    heard: asyncio.Future[float] = asyncio.get_running_loop().create_future()
+    mass.players.on_player_dsp_change = AsyncMock(return_value=heard)  # type: ignore[method-assign]
+    applied: list[object] = []
+    mass.subscribe(applied.append, EventType.PLAYER_DSP_APPLIED)
+    await mass.config.save_dsp_config(PLAYER_ID, DSPConfig(enabled=True))
+    time_limit = f"dsp_applied_{PLAYER_ID}"
+    assert time_limit in mass._tracked_timers
+
+    await mass.config.remove_player_config(PLAYER_ID)
+
+    assert time_limit not in mass._tracked_timers
+    heard.set_result(mass.loop.time())
+    await asyncio.sleep(0)
+    assert applied == []
 
 
 async def test_remove_leaves_what_belongs_to_another_player_alone(mass: MusicAssistant) -> None:
