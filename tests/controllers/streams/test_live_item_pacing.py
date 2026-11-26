@@ -47,7 +47,7 @@ async def _one_second() -> AsyncGenerator[bytes]:
 async def _play(controller: StreamsController, session_id: str) -> None:
     """Hand a one second track over in full, within the head start so nothing waits."""
     async for _ in controller._pace_live_item_stream(
-        _one_second(), PCM_FORMAT, QUEUE_ID, session_id, PacingProfile.BUFFERED
+        _one_second(), PCM_FORMAT, QUEUE_ID, session_id, "item-1", PacingProfile.BUFFERED
     ):
         pass
 
@@ -86,6 +86,7 @@ async def test_the_next_track_of_a_session_starts_when_the_one_before_runs_out(
     # head start of the next track of the session
     assert pacer_starts[1] == ((4.5, 100.5) if chained else (5.0, 100.5))
     assert ended.time == pytest.approx(102.0 if chained else 101.5)
+    assert ended.seconds == pytest.approx(1.0)
 
 
 @pytest.mark.asyncio
@@ -96,7 +97,7 @@ async def test_a_track_the_player_left_early_records_nothing() -> None:
         "music_assistant.controllers.streams.controller.output_pace", return_value=(1.0, 5.0, 2.0)
     ):
         stream = controller._pace_live_item_stream(
-            _one_second(), PCM_FORMAT, QUEUE_ID, "s1", PacingProfile.BUFFERED
+            _one_second(), PCM_FORMAT, QUEUE_ID, "s1", "item-1", PacingProfile.BUFFERED
         )
         await anext(stream)
         await stream.aclose()
@@ -119,7 +120,7 @@ async def test_a_live_track_is_handed_over_no_faster_than_it_plays() -> None:
     ):
         start = loop.time()
         async for _ in controller._pace_live_item_stream(
-            _two_seconds(), PCM_FORMAT, QUEUE_ID, "s1", PacingProfile.BUFFERED
+            _two_seconds(), PCM_FORMAT, QUEUE_ID, "s1", "item-1", PacingProfile.BUFFERED
         ):
             pass
 
@@ -180,10 +181,10 @@ async def test_a_player_that_fetches_each_track_once_the_one_before_is_in_holds_
     ):
         # the player fetches each track once the one before is downloaded, and plays all of
         # them back to back from the first fetch
-        for seconds in track_seconds:
+        for index, seconds in enumerate(track_seconds):
             last_chunk_at = clock.now
             async for _ in controller._pace_live_item_stream(
-                _track(seconds), PCM_FORMAT, QUEUE_ID, "s1", PacingProfile.BUFFERED
+                _track(seconds), PCM_FORMAT, QUEUE_ID, "s1", f"item-{index}", PacingProfile.BUFFERED
             ):
                 longest_idle = max(longest_idle, clock.now - last_chunk_at)
                 last_chunk_at = clock.now
