@@ -59,7 +59,7 @@ async def test_handover_keeps_every_frame_and_lands_at_one_frame(rate: int) -> N
     await handover.start()
     output = bytearray()
     reader = asyncio.create_task(_read_all(handover, output))
-    change: asyncio.Task[None] | None = None
+    change: asyncio.Task[int | None] | None = None
     written, landed = 0, None
     # the input goes on until 10 chunks after the new chain landed, however slow it starts
     while landed is None or written < landed + 10 * chunk_frames:
@@ -72,7 +72,9 @@ async def test_handover_keeps_every_frame_and_lands_at_one_frame(rate: int) -> N
         if landed is None and handover._playing_chain == ["volume=0.25"]:
             landed = written
     assert change is not None
-    await change
+    reported = await change
+    # the chain that plays by now tells the same frame when asked for again
+    assert await handover.hand_over(["volume=0.25"]) == reported
     await handover.write_eof()
     await reader
     await handover.close()
@@ -81,6 +83,9 @@ async def test_handover_keeps_every_frame_and_lands_at_one_frame(rate: int) -> N
     result = np.frombuffer(bytes(output), dtype=np.float32).reshape(-1, 2)
     assert result.shape == audio.shape
     lands = int(np.argmax(np.abs(result[:, 0] - 0.5 * audio[:, 0]) > 1e-6))
+    # where the tone crosses zero, the first frames of the fade stay within the tolerance
+    assert reported is not None
+    assert reported <= lands <= reported + 2
     # the fade lasts as long at every sample rate, 960 frames at 48 kHz and 882 at 44.1 kHz
     crossfade_frames = round(HANDOVER_CROSSFADE_SECONDS * rate)
     assert 0 < lands < len(audio) - crossfade_frames
@@ -177,7 +182,7 @@ async def test_cancelled_reads_lose_no_output() -> None:
             output.extend(data)
 
     reader = asyncio.create_task(_read_impatiently())
-    change: asyncio.Task[None] | None = None
+    change: asyncio.Task[int | None] | None = None
     written, landed = 0, None
     # the input goes on until 10 chunks after the new chain landed, however slow it starts
     while landed is None or written < landed + 10 * CHUNK_FRAMES:
@@ -225,7 +230,7 @@ async def test_changes_waiting_on_a_handover_start_only_the_newest(
     await handover.start()
     output = bytearray()
     reader = asyncio.create_task(_read_all(handover, output))
-    changes: list[asyncio.Task[None]] = []
+    changes: list[asyncio.Task[int | None]] = []
     written, landed = 0, None
     # the input goes on until 10 chunks after the newest chain landed, however slow it starts
     while landed is None or written < landed + 10 * CHUNK_FRAMES:
@@ -346,7 +351,7 @@ async def test_chain_with_more_latency_lands_on_input_at_playback_pace() -> None
     reader = asyncio.create_task(_read_all(handover, output))
     loop = asyncio.get_running_loop()
     start = loop.time()
-    change: asyncio.Task[None] | None = None
+    change: asyncio.Task[int | None] | None = None
     written = 0
     while change is None or not change.done():
         # the audio comes in chunks of a second, as a radio stream does
@@ -437,7 +442,8 @@ async def test_handover_while_nothing_reads_lands_at_the_next_read(
         output.extend(await handover.read(65536))
 
     async with asyncio.timeout(10):
-        await handover.hand_over(["volume=0.25"])
+        reported = await handover.hand_over(["volume=0.25"])
+    assert reported == len(output) // 8
     pending = handover._next
     resume.set()
     await _read_all(handover, output)

@@ -200,7 +200,7 @@ class FilterHandover:
                     await feeder
             await self.close()
 
-    async def hand_over(self, filter_params: Sequence[str | ComplexFilter]) -> None:
+    async def hand_over(self, filter_params: Sequence[str | ComplexFilter]) -> int | None:
         """
         Play another filter chain from now on, crossfading to it at one exact frame.
 
@@ -213,6 +213,9 @@ class FilterHandover:
         crossfade. Once the input has ended the current chain plays to the end.
 
         :param filter_params: The filter chain to play.
+        :return: The input frame the chain plays from: where the crossfade to it started, also
+            when it plays already, or where the output is read on when the chain was left to
+            land. None when no crossfade to it started.
         :raises AudioError: When the new chain produces no audio or does not catch up with
             the stream in time, the old one then keeps playing.
         """
@@ -229,7 +232,8 @@ class FilterHandover:
         starting.add_done_callback(self._starting.discard)
         process = await asyncio.shield(starting)
         if process is None:
-            return
+            plays = handover == self._handovers and list(filter_params) == self._playing_chain
+            return self._active.landed_at if plays else None
         # outside the lock, so a newer call replaces a chain that has not landed
         waited = 0.0
         while not (process.settled.is_set() or newer.is_set()):
@@ -242,10 +246,11 @@ class FilterHandover:
                 # a chain only lands in a read, and nothing reads the output. Its time to
                 # land, and the hold, start over once the output is read again
                 process.land_by = None
-                return
-        landed = self._active is process
-        if landed or handover != self._handovers or self._input_ended or self._closed:
-            return
+                return self._active.position
+        if self._active is process:
+            return process.landed_at
+        if handover != self._handovers or self._input_ended or self._closed:
+            return None
         raise AudioError("The new filter chain did not catch up with the stream")
 
     async def close(self) -> None:
@@ -348,6 +353,7 @@ class FilterHandover:
         new = np.frombuffer(upcoming.take(frames), dtype=np.float32).reshape(-1, channels)
         ramp = ((np.arange(frames, dtype=np.float32) + 0.5) / frames)[:, None]
         self._active, self._next = upcoming, None
+        upcoming.landed_at = position
         self._playing_chain = list(self._next_chain)
         upcoming.settled.set()
         upcoming.stop_reading_ahead()
@@ -498,6 +504,8 @@ class _FilterProcess:
         self.retired = False
         # the event loop time the process has to land by, set once the output is read
         self.land_by: float | None = None
+        # the input frame the crossfade to the process started at, once it landed
+        self.landed_at: int | None = None
         # set once the process has produced audio, ended or was retired
         self.produced = asyncio.Event()
         # set once a handover to the process landed or the process was retired
