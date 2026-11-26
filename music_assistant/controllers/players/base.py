@@ -84,6 +84,7 @@ class _PlayerControllerBase(CoreController):
     _pending_protocol_evaluations: dict[str, asyncio.TimerHandle]
     _source_sessions: dict[str, AudioSourceSession]
     _dsp_restarted_at: dict[str, float]
+    _dsp_follow_ups: dict[str, asyncio.Future[float]]
     _member_power_ons: dict[asyncio.Future[list[bool]], tuple[str, frozenset[str]]]
     _power_on_waits: dict[str, _PowerOnWait]
     _power_cuts: dict[str, bool]
