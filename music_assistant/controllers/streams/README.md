@@ -420,6 +420,40 @@ How restarts for a DSP change behave:
   same way.
 - A restart never starts a player again that was stopped or paused meanwhile.
 
+When a changed DSP config is heard:
+
+- The newest stored DSP config of a player is followed by one `PLAYER_DSP_APPLIED` for that
+  player: after a save, and after a removed preset or impulse response changed the config of
+  the player. Its data is the seconds (float) from the event until the listener hears the
+  stored config. A config that a newer one replaced before its event was sent gets none, and
+  so does the config of a player that was removed.
+- A client shows a change as pending from its own save, or from the
+  `PLAYER_DSP_CONFIG_UPDATED` of someone else's, until the applied event has arrived and its
+  seconds have passed. The event can arrive before the result of the save command, so an
+  event that arrives while the client's own save for that player still waits counts for that
+  save.
+- A stream that takes the change tells when its player plays the frame the new chain plays
+  from, which `FilterHandover.hand_over()` returns, also for a chain that plays already.
+  - A stream served over HTTP places that frame by the position the protocol it is served to
+    reports: the frame lies as far ahead as its seconds from the start of the stream exceed
+    that position. The stream of the item after the playing one adds the length of the
+    playing item's stream, known once that item was handed over in full.
+  - A Sendspin session places it by the time at which the commit with that frame plays, and
+    tells no time when that commit does not come within the time a handover gets to land.
+- The earliest time a stream tells counts. A stream that cannot tell leaves it to the others:
+  a paused player, one that reported no position yet. When none can tell, the change counts
+  as heard now.
+- A restart counts as heard when its play command returned. A change made within
+  `DSP_RESTART_SETTLE_SECONDS` after a restart counts as heard once the restarted stream is
+  found to have read it, and else when the handover or the restart that follows tells.
+- The event comes no later than `DSP_APPLIED_TIMEOUT_SECONDS` after the config was stored,
+  then with 0. A config that changes nothing of what plays sends it with 0 at once. On a
+  paused stream that takes the change, that lasts about a second.
+- After a restart the event comes before the player has started the new stream, so the
+  change is heard later than told by the time the player takes to start.
+- A stream of a queue item tells no time once the session handed another stream of that item
+  over in full, as with repeat one, since the position does not tell which of the two plays.
+
 Pacing: a flow stream and a radio stream with the stage are paced by the encoding process as
 any other stream. A single buffered track with the stage is paced by the server between the two
 processes, at the same pace, and its pace starts when the track before it has played out.

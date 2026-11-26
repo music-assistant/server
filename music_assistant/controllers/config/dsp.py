@@ -48,6 +48,8 @@ IR_TRANSCODE_TIMEOUT: Final = 60.0
 # would silently downmix anything wider (e.g. a four channel true stereo IR) to match
 # the stream, blending the measurements instead of applying them
 MAX_IR_CHANNELS: Final = 2
+# how long after a save the clients are told at the latest that its DSP config is heard
+DSP_APPLIED_TIMEOUT_SECONDS: Final = 15.0
 
 
 class DSPConfigMixin:
@@ -56,6 +58,7 @@ class DSPConfigMixin:
     # Type hints for attributes/methods provided by the class this mixin is used with
     if TYPE_CHECKING:
         mass: MusicAssistant
+        _dsp_applied_owed: dict[str, DSPConfig]
 
         def get(self, key: str, default: Any = None) -> Any: ...  # noqa: D102
 
@@ -116,6 +119,12 @@ class DSPConfigMixin:
         config.preset_id = preset_id
         config.enabled = True
         return await self._save_dsp_config(player_id, config)
+
+    def remove_player_dsp_config(self, player_id: str) -> None:
+        """Remove the stored DSP config of a player, and what the clients are owed for it."""
+        self.remove(f"{CONF_PLAYER_DSP}/{player_id}")
+        self._dsp_applied_owed.pop(player_id, None)
+        self.mass.cancel_timer(f"dsp_applied_{player_id}")
 
     @api_command("config/dsp_presets/get", required_scope=Scope.CONFIG_PLAYERS_READ)
     async def get_dsp_presets(self) -> list[DSPConfigPreset]:
@@ -308,21 +317,75 @@ class DSPConfigMixin:
         previous = self.get_player_dsp_config(player_id)
         self.set(f"{CONF_PLAYER_DSP}/{player_id}", config.to_dict())
         # published before the change is applied, which a newer save can overtake
+        self._publish_dsp_config(player_id, config)
+        # marked before the change is applied, so a stream it restarts follows later changes
+        self.mass.streams.audio.mark_dsp_live(self.get_player_dsp_config_id(player_id))
+        if previous.enabled or config.enabled:
+            await self._apply_dsp_config(player_id, config)
+            return config
+        if previous.preset_id != config.preset_id:
+            self.mass.streams.audio_processing.update_player_dsp_preset(
+                player_id,
+                config.preset_id,
+            )
+        self._signal_dsp_applied(player_id, config)
+        return config
+
+    def _publish_dsp_config(self, player_id: str, config: DSPConfig) -> None:
+        """Tell the clients the stored DSP config of a player, which owes them when it is heard."""
         self.mass.signal_event(
             EventType.PLAYER_DSP_CONFIG_UPDATED,
             object_id=player_id,
             data=config,
         )
-        # marked before the change is applied, so a stream it restarts follows later changes
-        self.mass.streams.audio.mark_dsp_live(self.get_player_dsp_config_id(player_id))
-        if previous.enabled or config.enabled:
-            await self.mass.players.on_player_dsp_change(player_id)
-        elif previous.preset_id != config.preset_id:
-            self.mass.streams.audio_processing.update_player_dsp_preset(
-                player_id,
-                config.preset_id,
-            )
-        return config
+        self._dsp_applied_owed[player_id] = config
+
+    async def _apply_dsp_config(self, player_id: str, config: DSPConfig) -> None:
+        """
+        Let playback follow the stored DSP config of a player and tell the clients when it is heard.
+
+        :param player_id: The player whose DSP config was stored.
+        :param config: The stored config, as it was published.
+        """
+        # the clients are told no later than this, however long playback takes to follow
+        self.mass.call_later(
+            DSP_APPLIED_TIMEOUT_SECONDS,
+            self._signal_dsp_applied,
+            player_id,
+            config,
+            task_id=f"dsp_applied_{player_id}",
+        )
+        try:
+            heard = await self.mass.players.on_player_dsp_change(player_id)
+        except BaseException:
+            # the config is stored, also when playback failed to follow it
+            self._signal_dsp_applied(player_id, config)
+            raise
+        heard.add_done_callback(
+            lambda told: self._signal_dsp_applied(player_id, config, told.result())
+        )
+
+    def _signal_dsp_applied(
+        self, player_id: str, config: DSPConfig, heard_at: float | None = None
+    ) -> None:
+        """
+        Tell the clients when the stored DSP config of a player is heard, once per config.
+
+        Nothing is told for a config that a newer one has replaced.
+
+        :param player_id: The player whose DSP config was stored.
+        :param config: The stored config, as it was published.
+        :param heard_at: The event loop time the config is heard, None for now.
+        """
+        if self._dsp_applied_owed.get(player_id) is not config:
+            return
+        del self._dsp_applied_owed[player_id]
+        self.mass.cancel_timer(f"dsp_applied_{player_id}")
+        self.mass.signal_event(
+            EventType.PLAYER_DSP_APPLIED,
+            object_id=player_id,
+            data=max(0.0, heard_at - self.mass.loop.time()) if heard_at is not None else 0.0,
+        )
 
     def _clear_dsp_preset_assignments(self, preset_id: str) -> None:
         """Clear a preset selection without changing player DSP values."""
@@ -334,11 +397,8 @@ class DSPConfigMixin:
             config.preset_id = None
             self.set(f"{CONF_PLAYER_DSP}/{player_id}", config.to_dict())
             self.mass.streams.audio_processing.update_player_dsp_preset(player_id, None)
-            self.mass.signal_event(
-                EventType.PLAYER_DSP_CONFIG_UPDATED,
-                object_id=player_id,
-                data=config,
-            )
+            self._publish_dsp_config(player_id, config)
+            self._signal_dsp_applied(player_id, config)
 
     async def _clear_dsp_ir_assignments(self, ir_id: str) -> bool:
         """
@@ -359,15 +419,13 @@ class DSPConfigMixin:
             self.set(f"{CONF_PLAYER_DSP}/{player_id}", config.to_dict())
             cleared = True
             # published before the change is applied, which a newer save can overtake
-            self.mass.signal_event(
-                EventType.PLAYER_DSP_CONFIG_UPDATED,
-                object_id=player_id,
-                data=config,
-            )
+            self._publish_dsp_config(player_id, config)
             if config.enabled:
                 # dropping the convolution changes what the player should hear, so the
                 # stream has to be rebuilt the same way a saved config change does it
-                await self.mass.players.on_player_dsp_change(player_id)
+                await self._apply_dsp_config(player_id, config)
+            else:
+                self._signal_dsp_applied(player_id, config)
         raw_presets: dict[str, dict[str, Any]] = self.get(CONF_PLAYER_DSP_PRESETS, {})
         presets_changed = False
         for preset_key, raw_preset in tuple(raw_presets.items()):
