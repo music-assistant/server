@@ -28,7 +28,7 @@ from music_assistant.controllers.streams.audio import LiveDspAnswer, overlay_mix
 from music_assistant.controllers.streams.audio_processing import get_media_session_id
 from music_assistant.helpers.audio import arriving_audio_format, iter_pcm_slices, resample_pcm_audio
 from music_assistant.helpers.ffmpeg import FFMpeg
-from music_assistant.helpers.filter_handover import FilterHandover
+from music_assistant.helpers.filter_handover import _HANDOVER_LAND_TIMEOUT_SECONDS, FilterHandover
 from music_assistant.helpers.util import import_module_in_thread
 from music_assistant.models.media_capabilities import AudioSourceRefusedError
 from music_assistant.models.music_provider import ProviderStreamLimitError
@@ -135,11 +135,20 @@ class _BufferedFfmpegProcessor:
         # ~25ms worth of audio per read syscall.
         self._read_quantum_bytes = max(1, int(self._bytes_per_second * 0.025))
         self._produced_output_us = 0
+        self._frames_out = 0
+        # the frames handed out when a commit was scheduled last, and the session clock time
+        # the frame after them plays at
+        self._play_anchor: tuple[int, int] | None = None
+        # set when a commit was scheduled and when the process closes
+        self._committed = asyncio.Event()
+        self._closed = False
 
     async def start(self) -> None:
         await self._ffmpeg.start()
 
     async def close(self) -> None:
+        self._closed = True
+        self._committed.set()
         await self._ffmpeg.close()
 
     async def push(self, pcm: bytes) -> None:
@@ -149,11 +158,39 @@ class _BufferedFfmpegProcessor:
         """Signal no more input, causing ffmpeg to flush its internal buffers."""
         await self._ffmpeg.write_eof()
 
-    async def hand_over(self, filter_params: tuple[str | ComplexFilter, ...]) -> None:
-        """Play another filter chain from now on, without a gap in the output."""
+    async def hand_over(self, filter_params: tuple[str | ComplexFilter, ...]) -> int | None:
+        """
+        Play another filter chain from now on, without a gap in the output.
+
+        :param filter_params: The filter chain to play.
+        :return: The frame of the output the chain plays from, None when no crossfade to it
+            started.
+        """
         if not isinstance(self._ffmpeg, FilterHandover):
             raise AudioError("This filter process cannot switch its chain")
-        await self._ffmpeg.hand_over(filter_params)
+        return await self._ffmpeg.hand_over(filter_params)
+
+    def mark_played_until(self, time_us: int) -> None:
+        """Note the session clock time at which the output handed out so far has played."""
+        self._play_anchor = (self._frames_out, time_us)
+        self._committed.set()
+
+    async def play_time_us(self, frame: int) -> int | None:
+        """
+        Return the session clock time a frame of the output plays at.
+
+        The time is told from a commit that carries the frame, which the call waits for.
+
+        :param frame: The frame of the output.
+        :return: None when the process closed before such a commit.
+        """
+        while not self._closed and (self._play_anchor is None or self._play_anchor[0] <= frame):
+            self._committed.clear()
+            await self._committed.wait()
+        if self._closed or self._play_anchor is None:
+            return None
+        anchor_frame, anchor_us = self._play_anchor
+        return anchor_us + (frame - anchor_frame) * 1_000_000 // self._sample_rate
 
     @property
     def produced_output_us(self) -> int:
@@ -176,6 +213,7 @@ class _BufferedFfmpegProcessor:
 
         out = bytes(self._output_buffer[:target_bytes])
         del self._output_buffer[:target_bytes]
+        self._frames_out += len(out) // self._frame_size
         return out
 
     async def drain_available(self) -> int:
@@ -219,6 +257,7 @@ class _BufferedFfmpegProcessor:
             return None
         out = bytes(self._output_buffer[:target_bytes])
         del self._output_buffer[:target_bytes]
+        self._frames_out += len(out) // self._frame_size
         return out
 
     def buffered_duration_us(self) -> int:
@@ -319,6 +358,8 @@ class _MemberPipeline:
     push_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     # held while the processor is handed over to a changed filter chain
     hand_over_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    # the event loop time the member plays the chain it was handed over to last, when known
+    chain_heard_at: float | None = None
 
 
 class SendspinPlaybackSession:
@@ -1544,6 +1585,13 @@ class SendspinPlaybackSession:
                     # Stream stopped since it was replaced by another stream
                     self.player.logger.debug("Stopping commit loop due to stopped push stream")
                     break
+                # a commit in flight when the stream stopped returns without sending its audio
+                if not push_stream.is_stopped:
+                    for pipeline in transform_pipelines:
+                        if pipeline.processor is not None:
+                            pipeline.processor.mark_played_until(
+                                int(commit_start_us) + pending.duration_us
+                            )
                 if self._short_buffer and not self._has_live_switch():
                     self._short_buffer = False
                 await push_stream.sleep_to_limit_buffer(
@@ -1948,7 +1996,8 @@ class SendspinPlaybackSession:
         Switch the members that play a changed DSP config to it without a gap.
 
         :param dsp_config_id: The player whose DSP config changed.
-        :return: None when no member plays it, else whether every member that does took it.
+        :return: None when no member plays it, else whether every member that does took it and
+            the event loop time the first of them plays it.
         """
         async with self._state_lock:
             player_ids = [
@@ -1975,7 +2024,12 @@ class SendspinPlaybackSession:
         answers = [result for result in results if result is not None]
         if not answers:
             return None
-        return LiveDspAnswer(all(answer.taken for answer in answers))
+        return LiveDspAnswer(
+            all(answer.taken for answer in answers),
+            min(
+                (answer.heard_at for answer in answers if answer.heard_at is not None), default=None
+            ),
+        )
 
     async def _hand_over_member(self, player_id: str) -> LiveDspAnswer | None:
         """
@@ -1983,7 +2037,7 @@ class SendspinPlaybackSession:
 
         :param player_id: The member whose DSP config changed.
         :return: None when its pipeline is gone, else whether the member plays that chain from
-            now on.
+            now on and the event loop time it does, when that can be told.
         """
         pipeline = self._member_pipelines.get(player_id)
         if pipeline is None:
@@ -1997,7 +2051,11 @@ class SendspinPlaybackSession:
                         # the member left, or its next pipeline reads the config again
                         return None
                     if pipeline.config.signature == config.signature:
-                        return LiveDspAnswer(taken=True)
+                        # the chain may be one it took before and does not play yet
+                        heard_at = pipeline.chain_heard_at
+                        if heard_at is not None and heard_at <= self.player.mass.loop.time():
+                            heard_at = None
+                        return LiveDspAnswer(True, heard_at)
                     processor = pipeline.processor
                     if processor is None or not (
                         pipeline.config.requires_transform and config.requires_transform
@@ -2005,7 +2063,7 @@ class SendspinPlaybackSession:
                         # more than the filter chain changed
                         return LiveDspAnswer(taken=False)
                 try:
-                    await processor.hand_over(config.filter_params)
+                    frame = await processor.hand_over(config.filter_params)
                 except AudioError as err:
                     if (
                         pipeline.processor is processor
@@ -2024,7 +2082,18 @@ class SendspinPlaybackSession:
                     ):
                         pipeline.config = config
                         self._pipeline_config_cache[player_id] = config
-                        return LiveDspAnswer(taken=True)
+                        break
+            pipeline.chain_heard_at = None
+            if frame is not None and (push_stream := self._push_stream) is not None:
+                # a commit that does not come leaves the change without a time
+                with suppress(TimeoutError):
+                    async with asyncio.timeout(_HANDOVER_LAND_TIMEOUT_SECONDS):
+                        play_time_us = await processor.play_time_us(frame)
+                    if play_time_us is not None:
+                        ahead_us = max(0, play_time_us - push_stream.now_us())
+                        now = self.player.mass.loop.time()
+                        pipeline.chain_heard_at = now + ahead_us / 1_000_000
+            return LiveDspAnswer(True, pipeline.chain_heard_at)
 
     def _get_pipeline_config_cached(
         self,
