@@ -17,7 +17,7 @@ from collections.abc import AsyncGenerator, Awaitable, Callable, Iterable, Itera
 from contextlib import aclosing, nullcontext, suppress
 from dataclasses import dataclass, replace
 from functools import partial
-from typing import TYPE_CHECKING, Protocol, cast
+from typing import TYPE_CHECKING, NamedTuple, Protocol, cast
 from weakref import WeakValueDictionary
 
 import aiofiles
@@ -272,6 +272,15 @@ SPEAKER_CHANNEL_OUTPUT = {
     SpeakerChannel.FRONT_CENTER: "mono",
     SpeakerChannel.LFE: "mono",
 }
+
+
+class LiveDspAnswer(NamedTuple):
+    """What a stream that plays a DSP config answers to a change of it."""
+
+    # whether the stream plays the changed config from now on, without a restart
+    taken: bool
+    # the event loop time the change is heard, None when the stream cannot tell
+    heard_at: float | None = None
 
 
 @dataclass
@@ -973,7 +982,7 @@ class StreamsAudio:
         )
         self._source_selection = SourceSelection(mass, self.logger)
         # the streams that follow a changed DSP config while they play
-        self._live_dsp_handlers: set[Callable[[str], Awaitable[bool | None]]] = set()
+        self._live_dsp_handlers: set[Callable[[str], Awaitable[LiveDspAnswer | None]]] = set()
         # the event loop time of a player's last DSP save, by DSP config id
         self._dsp_saved_at: dict[str, float] = {}
         # the queue session and its items (None for a flow stream) that stream without a live
@@ -1012,6 +1021,7 @@ class StreamsAudio:
         get_output_plan: Callable[[], AudioOutputPlan],
         playing: tuple[str, str, str | None] | None = None,
         allow_stage: bool = True,
+        heard_at: Callable[[float], float | None] | None = None,
     ) -> tuple[AsyncGenerator[bytes], list[str | ComplexFilter]]:
         """
         Run the player's DSP of a stream in a stage that follows DSP changes while it plays.
@@ -1027,6 +1037,8 @@ class StreamsAudio:
             stream plays, so a DSP change restarts the session while one of its streams lacks the
             stage.
         :param allow_stage: False for a stream that must keep a pace the stage cannot have.
+        :param heard_at: Return the event loop time the player plays a position of the stream,
+            given in seconds of audio from its start, None when that cannot be told.
         :return: The stream and the filter params left for the final process.
         """
         dsp_config_id = output_plan.dsp_config_id
@@ -1046,7 +1058,9 @@ class StreamsAudio:
             output_plan.input_format, output_plan.filter_params[:count], self.logger
         )
         rest = output_plan.filter_params[count:]
-        stream = self._live_dsp_stream(handover, audio_input, dsp_config_id, get_output_plan, rest)
+        stream = self._live_dsp_stream(
+            handover, audio_input, dsp_config_id, get_output_plan, rest, heard_at
+        )
         return stream, rest
 
     def is_dsp_live(self, dsp_config_id: str | None) -> bool:
@@ -1055,29 +1069,40 @@ class StreamsAudio:
             return False
         return self.mass.loop.time() - saved_at < DSP_LIVE_AFTER_SAVE_SECONDS
 
-    async def hand_over_dsp(self, dsp_config_id: str) -> bool:
+    async def hand_over_dsp(self, dsp_config_id: str) -> float | None:
         """
         Apply a changed DSP config to the streams that play it, without restarting them.
 
         :param dsp_config_id: The player whose DSP config changed.
-        :return: True when a stream plays it and every stream that does took the change.
+        :return: The event loop time the change is heard, the earliest of the streams that can
+            tell and else now. None when no stream plays the config or one that does could not
+            take the change.
         """
         if self._dsp_lost_normalization_limiting(dsp_config_id):
-            return False
+            return None
         results = await asyncio.gather(
             *(handler(dsp_config_id) for handler in list(self._live_dsp_handlers))
         )
-        handled = [result for result in results if result is not None]
-        return bool(handled) and all(handled) and not self._plays_without_stage(dsp_config_id)
+        answers = [result for result in results if result is not None]
+        if (
+            not answers
+            or not all(answer.taken for answer in answers)
+            or self._plays_without_stage(dsp_config_id)
+        ):
+            return None
+        return min(
+            (answer.heard_at for answer in answers if answer.heard_at is not None),
+            default=self.mass.loop.time(),
+        )
 
     def add_live_dsp_handler(
-        self, handler: Callable[[str], Awaitable[bool | None]]
+        self, handler: Callable[[str], Awaitable[LiveDspAnswer | None]]
     ) -> Callable[[], None]:
         """
         Let a stream follow DSP changes while it plays, until the returned callback is called.
 
-        :param handler: Called with the player whose DSP config changed. Returns None when the
-            stream does not play it, else whether the stream took the change.
+        :param handler: Called with the player whose DSP config changed. Returns the stream's
+            answer, None when the stream does not play that config.
         """
         self._live_dsp_handlers.add(handler)
         return partial(self._live_dsp_handlers.discard, handler)
@@ -5556,6 +5581,7 @@ class StreamsAudio:
         dsp_config_id: str | None,
         get_output_plan: Callable[[], AudioOutputPlan],
         rest: list[str | ComplexFilter],
+        heard_at: Callable[[float], float | None] | None,
     ) -> AsyncGenerator[bytes]:
         """
         Run a stream through a handover that follows changes of the DSP config it plays.
@@ -5565,20 +5591,24 @@ class StreamsAudio:
         :param dsp_config_id: The player whose DSP config the stream plays.
         :param get_output_plan: Return the output plan of the stream as it is now.
         :param rest: The filter params of the final process, a change of which needs a restart.
+        :param heard_at: Return the event loop time the player plays a position of the stream,
+            given in seconds of audio from its start, None when that cannot be told.
         """
 
-        async def _follow_plan() -> bool:
+        async def _follow_plan() -> LiveDspAnswer:
             plan = get_output_plan()
             if plan.filter_params[plan.dsp_param_count :] != rest:
-                return False
+                return LiveDspAnswer(taken=False)
             try:
-                await handover.hand_over(plan.filter_params[: plan.dsp_param_count])
+                frame = await handover.hand_over(plan.filter_params[: plan.dsp_param_count])
             except AudioError as err:
                 self.logger.warning("Could not change the DSP of a playing stream: %s", err)
-                return False
-            return True
+                return LiveDspAnswer(taken=False)
+            if frame is None or heard_at is None:
+                return LiveDspAnswer(taken=True)
+            return LiveDspAnswer(True, heard_at(frame / handover.input_format.sample_rate))
 
-        async def _hand_over(changed_id: str) -> bool | None:
+        async def _hand_over(changed_id: str) -> LiveDspAnswer | None:
             return await _follow_plan() if changed_id == dsp_config_id else None
 
         remove_handler = self.add_live_dsp_handler(_hand_over)

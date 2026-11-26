@@ -14,7 +14,7 @@ from music_assistant_models.dsp import DSPConfig, GainFilter
 from music_assistant_models.enums import ContentType
 from music_assistant_models.media_items import AudioFormat
 
-from music_assistant.controllers.streams.audio import StreamsAudio
+from music_assistant.controllers.streams.audio import LiveDspAnswer, StreamsAudio
 from music_assistant.controllers.streams.constants import DSP_LIVE_AFTER_SAVE_SECONDS
 from music_assistant.helpers.filter_handover import FilterHandover
 
@@ -131,6 +131,61 @@ async def test_a_stream_with_the_stage_plays_a_dsp_change_without_a_restart() ->
         assert await audio.hand_over_dsp("player-1")
 
         assert await _peak_of_next(received) == pytest.approx(0.25, rel=0.01)
+
+
+async def test_a_dsp_change_is_heard_when_the_player_plays_the_frame_it_starts_at(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A stream tells when its player plays the frame its handover reports."""
+    audio, stored = _audio(DSPConfig(enabled=False, filters=[GAIN]))
+    audio.mark_dsp_live("player-1")
+
+    async def _hand_over(_handover: FilterHandover, _filter_params: Any) -> int:
+        return 2 * RATE
+
+    monkeypatch.setattr(FilterHandover, "hand_over", _hand_over)
+
+    def get_plan() -> Any:
+        return audio.get_player_output_plan("player-1", PCM_FORMAT, PCM_FORMAT)
+
+    stream, _rest = audio.get_live_dsp_stream(
+        _tone(), get_plan(), get_plan, heard_at=lambda seconds: 500.0 + seconds
+    )
+    async with _playing(stream) as received:
+        await _peak_of_next(received)
+        stored[0] = DSP
+
+        assert await audio.hand_over_dsp("player-1") == 502.0
+
+
+@pytest.mark.parametrize(
+    ("answers", "heard_at"),
+    [
+        (
+            [LiveDspAnswer(True), LiveDspAnswer(True, 1300.0), LiveDspAnswer(True, 1200.0), None],
+            1200.0,
+        ),
+        # no stream can tell, so the change counts as heard now
+        ([LiveDspAnswer(True), None], None),
+    ],
+)
+async def test_a_dsp_change_is_heard_at_the_earliest_moment_a_stream_tells(
+    answers: list[LiveDspAnswer | None], heard_at: float | None
+) -> None:
+    """Streams that cannot tell when a change is heard leave that to the ones that can."""
+    audio, _stored = _audio(DSP)
+    for answer in answers:
+
+        async def _answer(
+            _dsp_config_id: str, answer: LiveDspAnswer | None = answer
+        ) -> LiveDspAnswer | None:
+            return answer
+
+        audio.add_live_dsp_handler(_answer)
+
+    heard = await audio.hand_over_dsp("player-1")
+
+    assert heard == (heard_at if heard_at is not None else audio.mass.loop.time())
 
 
 async def test_a_stream_starts_with_a_dsp_change_made_after_its_output_plan() -> None:

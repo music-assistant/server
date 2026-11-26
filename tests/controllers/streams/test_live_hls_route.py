@@ -552,6 +552,7 @@ async def test_a_live_stream_of_an_item_gets_the_live_dsp_stage(live_rig: _LiveR
     call = rig.ctrl.audio.get_live_dsp_stream.call_args
     assert call.args[3] == (QUEUE_ID, SESSION_ID, ITEM_ID)
     assert call.kwargs["allow_stage"] is True
+    assert call.kwargs["heard_at"].args[1] == (QUEUE_ID, SESSION_ID, ITEM_ID)
 
 
 async def test_a_live_stream_of_a_live_source_gets_the_live_dsp_stage(live_rig: _LiveRig) -> None:
@@ -587,6 +588,7 @@ async def test_a_live_stream_of_a_live_source_gets_the_live_dsp_stage(live_rig: 
     call = rig.ctrl.audio.get_live_dsp_stream.call_args
     assert call.args[3] is None
     assert call.kwargs["allow_stage"] is True
+    assert call.kwargs["heard_at"].args[1] is None
 
 
 async def test_a_live_source_counts_once_as_an_output_stream(live_rig: _LiveRig) -> None:

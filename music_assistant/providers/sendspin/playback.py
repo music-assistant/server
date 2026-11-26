@@ -20,7 +20,7 @@ from music_assistant_models.errors import AudioError, MusicAssistantError
 from music_assistant_models.media_items.audio_format import AudioFormat
 
 from music_assistant.constants import PlaybackMethod
-from music_assistant.controllers.streams.audio import overlay_mixed_in
+from music_assistant.controllers.streams.audio import LiveDspAnswer, overlay_mixed_in
 from music_assistant.controllers.streams.audio_processing import get_media_session_id
 from music_assistant.helpers.audio import arriving_audio_format, iter_pcm_slices, resample_pcm_audio
 from music_assistant.helpers.ffmpeg import FFMpeg
@@ -480,7 +480,7 @@ class SendspinPlaybackSession:
         # the DSP configs that were live at some time in the session, by their id
         self._live_dsp_ids: set[str] = set()
         # the handovers of members that joined on an older filter chain than their config names
-        self._join_handovers: set[asyncio.Task[bool | None]] = set()
+        self._join_handovers: set[asyncio.Task[LiveDspAnswer | None]] = set()
 
     def flow_track_anchor_us(self, track_start_offset_us: int) -> int | None:
         """
@@ -2153,7 +2153,7 @@ class SendspinPlaybackSession:
             await self._close_member_ffmpeg(release_processor)
         return pipeline
 
-    async def _hand_over_dsp(self, dsp_config_id: str) -> bool | None:
+    async def _hand_over_dsp(self, dsp_config_id: str) -> LiveDspAnswer | None:
         """
         Switch the members that play a changed DSP config to it without a gap.
 
@@ -2177,20 +2177,23 @@ class SendspinPlaybackSession:
             return None
         if not self._short_buffer:
             # the change would be heard only once the long buffer has played
-            return False
+            return LiveDspAnswer(taken=False)
         # together, so the speakers of a multi-channel player switch at about the same audio
         results = await asyncio.gather(
             *(self._hand_over_member(player_id) for player_id in player_ids)
         )
-        handed_over = [result for result in results if result is not None]
-        return all(handed_over) if handed_over else None
+        answers = [result for result in results if result is not None]
+        if not answers:
+            return None
+        return LiveDspAnswer(all(answer.taken for answer in answers))
 
-    async def _hand_over_member(self, player_id: str) -> bool | None:
+    async def _hand_over_member(self, player_id: str) -> LiveDspAnswer | None:
         """
         Switch one member to the filter chain its config names now, without a gap in its audio.
 
         :param player_id: The member whose DSP config changed.
-        :return: Whether the member plays that chain from now on, None when its pipeline is gone.
+        :return: None when its pipeline is gone, else whether the member plays that chain from
+            now on.
         """
         pipeline = self._member_pipelines.get(player_id)
         if pipeline is None:
@@ -2204,13 +2207,13 @@ class SendspinPlaybackSession:
                         # the member left, or its next pipeline reads the config again
                         return None
                     if pipeline.config.signature == config.signature:
-                        return True
+                        return LiveDspAnswer(taken=True)
                     processor = pipeline.processor
                     if processor is None or not (
                         pipeline.config.requires_transform and config.requires_transform
                     ):
                         # more than the filter chain changed
-                        return False
+                        return LiveDspAnswer(taken=False)
                 try:
                     await processor.hand_over(config.filter_params)
                 except AudioError as err:
@@ -2221,7 +2224,7 @@ class SendspinPlaybackSession:
                         self.player.logger.warning(
                             "Could not change the DSP of %s live: %s", player_id, err
                         )
-                        return False
+                        return LiveDspAnswer(taken=False)
                     # the member left, or a join catch-up promoted meanwhile replaced the processor
                     continue
                 async with self._state_lock:
@@ -2231,7 +2234,7 @@ class SendspinPlaybackSession:
                     ):
                         pipeline.config = config
                         self._pipeline_config_cache[player_id] = config
-                        return True
+                        return LiveDspAnswer(taken=True)
 
     def _get_pipeline_config_cached(
         self,
