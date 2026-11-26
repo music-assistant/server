@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, MagicMock
 
 import numpy as np
+import pytest
 from music_assistant_models.errors import AudioError
 
 from music_assistant.controllers.streams.audio import LiveDspAnswer
@@ -23,7 +24,7 @@ from music_assistant.providers.sendspin.playback import (
 if TYPE_CHECKING:
     from collections.abc import Callable
 
-    import pytest
+    from music_assistant.helpers.dsp import ComplexFilter
 
 RATE = 48000
 SLICE_FRAMES = RATE * _PRODUCER_SLICE_US // 1_000_000
@@ -121,7 +122,7 @@ class _JoiningMember:
         self.session = session
         self.pipeline = pipeline
         self.processor = _BufferedFfmpegProcessor(
-            session._create_member_ffmpeg(pipeline.config.filter_params), session._pcm_format
+            session._create_member_ffmpeg(pipeline.config), session._pcm_format
         )
         self.queue: asyncio.Queue[bytes | None] = asyncio.Queue()
         self.audio = _tone()
@@ -193,7 +194,7 @@ async def test_member_chain_change_hands_over_and_leaves_the_other_member_alone(
     """A member's new chain plays without a lost frame, the other member keeps its processor."""
     session = _switching_session()
     configs = {"changed": _config("changed", 0.5), "other": _config("other", 0.5)}
-    monkeypatch.setattr(session, "_read_pipeline_config", lambda player_id: configs[player_id])
+    monkeypatch.setattr(session, "_read_pipeline_config", lambda player_id, **_: configs[player_id])
     for player_id in configs:
         await session._sync_member_pipeline(player_id)
     pipelines = dict(session._member_pipelines)
@@ -223,7 +224,7 @@ async def test_a_change_undone_before_it_landed_ends_on_the_chain_before_it(
     """A member plays its newest config, also when that is the one it played before a change."""
     session = _switching_session()
     configs = {"changed": _config("changed", 0.5)}
-    monkeypatch.setattr(session, "_read_pipeline_config", lambda player_id: configs[player_id])
+    monkeypatch.setattr(session, "_read_pipeline_config", lambda player_id, **_: configs[player_id])
     pipeline = await session._sync_member_pipeline("changed")
     assert pipeline.processor is not None
     handing_over = asyncio.Event()
@@ -258,7 +259,7 @@ async def test_member_chain_that_cannot_run_keeps_the_config_it_plays(
     """A failed handover leaves the member's config on the chain that still plays."""
     session = _switching_session()
     configs = {"changed": _config("changed", 0.5)}
-    monkeypatch.setattr(session, "_read_pipeline_config", lambda player_id: configs[player_id])
+    monkeypatch.setattr(session, "_read_pipeline_config", lambda player_id, **_: configs[player_id])
     pipeline = await session._sync_member_pipeline("changed")
     await session._transform_member_chunk(pipeline, _slice(_tone(), 0))
     configs["changed"] = replace(configs["changed"], filter_params=("no_such_filter",))
@@ -270,13 +271,41 @@ async def test_member_chain_that_cannot_run_keeps_the_config_it_plays(
     assert pipeline.config.filter_params == ("volume=0.5",)
 
 
+@pytest.mark.parametrize("taken", [True, False], ids=["taken", "failed"])
+async def test_a_member_shows_a_changed_chain_once_it_plays_it(
+    monkeypatch: pytest.MonkeyPatch, taken: bool
+) -> None:
+    """The playback details get the plan of a changed config only when the member took its chain."""
+    session = _switching_session()
+    configs = {"changed": _config("changed", 0.5)}
+    published: list[tuple[str | ComplexFilter, ...]] = []
+
+    def _read(player_id: str, *, publish: bool = True) -> _PipelineConfig:
+        if publish:
+            published.append(configs[player_id].filter_params)
+        return configs[player_id]
+
+    monkeypatch.setattr(session, "_read_pipeline_config", _read)
+    pipeline = await session._sync_member_pipeline("changed")
+    assert pipeline.processor is not None
+    failure = None if taken else AudioError("The new filter chain did not start")
+    monkeypatch.setattr(pipeline.processor, "hand_over", AsyncMock(side_effect=failure))
+    configs["changed"] = _config("changed", 0.25)
+
+    handed_over = await session._hand_over_dsp("changed")
+    await session._clear_member_pipelines()
+
+    assert handed_over == LiveDspAnswer(taken=taken)
+    assert published == [("volume=0.5",), *([("volume=0.25",)] if taken else [])]
+
+
 async def test_a_handover_that_outlives_its_pipeline_records_no_config(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A member whose pipeline restarts during a handover reads its config again after it."""
     session = _switching_session()
     configs = {"changed": _config("changed", 0.5)}
-    monkeypatch.setattr(session, "_read_pipeline_config", lambda player_id: configs[player_id])
+    monkeypatch.setattr(session, "_read_pipeline_config", lambda player_id, **_: configs[player_id])
     pipeline = await session._sync_member_pipeline("changed")
     assert pipeline.processor is not None
     handing_over = asyncio.Event()
@@ -306,7 +335,7 @@ async def test_a_member_without_a_pipeline_yet_starts_on_the_changed_chain(
     """A joining member whose config was read before a change does not start on the old chain."""
     session = _switching_session()
     configs = {"playing": _config("shared", 0.5), "joining": _config("shared", 0.5)}
-    monkeypatch.setattr(session, "_read_pipeline_config", lambda player_id: configs[player_id])
+    monkeypatch.setattr(session, "_read_pipeline_config", lambda player_id, **_: configs[player_id])
     await session._sync_member_pipeline("playing")
     # read as for the channel of a member that joins, ahead of its pipeline
     session._get_pipeline_config_cached("joining")
@@ -326,7 +355,7 @@ async def test_a_member_that_leaves_while_its_handover_fails_restarts_nothing(
     """A change that the remaining members took counts as taken when a member that left failed."""
     session = _switching_session()
     configs = {"staying": _config("shared", 0.5), "leaving": _config("shared", 0.5)}
-    monkeypatch.setattr(session, "_read_pipeline_config", lambda player_id: configs[player_id])
+    monkeypatch.setattr(session, "_read_pipeline_config", lambda player_id, **_: configs[player_id])
     await session._sync_member_pipeline("staying")
     leaving = await session._sync_member_pipeline("leaving")
     assert leaving.processor is not None
@@ -357,7 +386,7 @@ async def test_a_handover_that_ends_while_the_pipelines_restart_records_no_confi
     """A config handed over while the pipelines restart is read again for the next pipeline."""
     session = _switching_session()
     configs = {"changed": _config("changed", 0.5)}
-    monkeypatch.setattr(session, "_read_pipeline_config", lambda player_id: configs[player_id])
+    monkeypatch.setattr(session, "_read_pipeline_config", lambda player_id, **_: configs[player_id])
     await session._sync_member_pipeline("changed")
     clearing_joins = asyncio.Event()
     release = asyncio.Event()
@@ -384,7 +413,7 @@ async def test_member_that_joins_during_a_chain_change_plays_the_new_chain(
     """A join catch-up started with the old chain switches to the new one once promoted."""
     session = _switching_session()
     configs = {"joining": _config("joining", 0.5)}
-    monkeypatch.setattr(session, "_read_pipeline_config", lambda player_id: configs[player_id])
+    monkeypatch.setattr(session, "_read_pipeline_config", lambda player_id, **_: configs[player_id])
     joining = _JoiningMember(session, await session._sync_member_pipeline("joining"))
     await joining.start()
     configs["joining"] = _config("joining", 0.25)
@@ -397,6 +426,57 @@ async def test_member_that_joins_during_a_chain_change_plays_the_new_chain(
     _assert_ends_on(result, joining.audio, joining.played, 0.25)
 
 
+async def test_a_member_that_follows_its_volume_takes_a_volume_step_in_a_long_buffer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A member whose loudness follows its volume joins a long buffer session and follows it."""
+    session = SendspinPlaybackSession(MagicMock(protocol_id="leader"))
+    session._playback_running = True
+    session._push_stream = MagicMock(**{"now_us.return_value": 0})
+    session.pending_join_members.add("joining")
+    configs = {"joining": replace(_config("joining", 0.5), follows_volume=True)}
+    monkeypatch.setattr(session, "_read_pipeline_config", lambda player_id, **_: configs[player_id])
+    pipeline = await session._sync_member_pipeline("joining")
+    await session._start_join_catchup("joining")
+    await session._promote_join_catchup_processor("joining", pipeline, 0)
+    read_chunk = session._read_member_chunk
+
+    async def _read_and_commit(pipeline: _MemberPipeline, duration_us: int) -> bytes | None:
+        chunk = await read_chunk(pipeline, duration_us)
+        assert pipeline.processor is not None
+        pipeline.processor.mark_played_until(0)
+        return chunk
+
+    monkeypatch.setattr(session, "_read_member_chunk", _read_and_commit)
+    playing = _PlayingMembers(session, [pipeline])
+    await playing.play(10)
+    configs["joining"] = replace(_config("joining", 0.25), follows_volume=True)
+
+    handing_over = asyncio.create_task(session._hand_over_dsp("joining", heard_late=True))
+    await playing.play_until(handing_over.done)
+    played = await playing.finish()
+
+    # a time would be told from a commit, which a volume step does not wait for
+    assert handing_over.result() == LiveDspAnswer(taken=True)
+    _assert_ends_on(played["joining"], playing.audio, playing.played, 0.25)
+
+
+async def test_a_dsp_save_of_a_member_that_follows_its_volume_restarts_a_long_buffer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A save is heard soon only after a restart, also for a member that can switch its chain."""
+    session = SendspinPlaybackSession(MagicMock(protocol_id="leader"))
+    configs = {"changed": replace(_config("changed", 0.5), follows_volume=True)}
+    monkeypatch.setattr(session, "_read_pipeline_config", lambda player_id, **_: configs[player_id])
+    await session._sync_member_pipeline("changed")
+    configs["changed"] = replace(_config("changed", 0.25), follows_volume=True)
+
+    try:
+        assert await session._hand_over_dsp("changed") == LiveDspAnswer(taken=False)
+    finally:
+        await session._clear_member_pipelines()
+
+
 async def test_a_change_made_while_a_join_catch_up_starts_is_played(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -406,12 +486,12 @@ async def test_a_change_made_while_a_join_catch_up_starts_is_played(
     session._push_stream = MagicMock()
     session.pending_join_members.add("joining")
     configs = {"joining": _config("joining", 0.5)}
-    monkeypatch.setattr(session, "_read_pipeline_config", lambda player_id: configs[player_id])
+    monkeypatch.setattr(session, "_read_pipeline_config", lambda player_id, **_: configs[player_id])
     pipeline = await session._sync_member_pipeline("joining")
     create_ffmpeg = session._create_member_ffmpeg
 
-    def _create_ffmpeg_with_a_change_at_its_start(filter_params: tuple[str, ...]) -> object:
-        ffmpeg = create_ffmpeg(filter_params)
+    def _create_ffmpeg_with_a_change_at_its_start(config: _PipelineConfig) -> object:
+        ffmpeg = create_ffmpeg(config)
         start = ffmpeg.start
 
         async def _start() -> None:
@@ -439,7 +519,7 @@ async def test_member_promoted_during_a_chain_change_plays_the_new_chain(
     """A catch-up promoted while the old processor hands over still switches to the new chain."""
     session = _switching_session()
     configs = {"joining": _config("joining", 0.5)}
-    monkeypatch.setattr(session, "_read_pipeline_config", lambda player_id: configs[player_id])
+    monkeypatch.setattr(session, "_read_pipeline_config", lambda player_id, **_: configs[player_id])
     pipeline = await session._sync_member_pipeline("joining")
     old = pipeline.processor
     assert old is not None
@@ -476,7 +556,7 @@ async def test_a_session_with_the_long_buffer_restarts_on_a_dsp_change(
     player.mass.streams.audio.is_dsp_live.return_value = True
     session = SendspinPlaybackSession(player)
     configs = {"changed": _config("changed", 0.5)}
-    monkeypatch.setattr(session, "_read_pipeline_config", lambda player_id: configs[player_id])
+    monkeypatch.setattr(session, "_read_pipeline_config", lambda player_id, **_: configs[player_id])
     pipeline = await session._sync_member_pipeline("changed")
     assert pipeline.processor is not None
     # a processor that could take the chain, so that only the buffer keeps the session from it
@@ -498,7 +578,7 @@ async def test_a_change_made_while_a_joining_member_flushes_is_kept(
     """The promotion of a join catch-up does not replay a chain that a later change replaced."""
     session = _switching_session()
     configs = {"joining": _config("joining", 0.5)}
-    monkeypatch.setattr(session, "_read_pipeline_config", lambda player_id: configs[player_id])
+    monkeypatch.setattr(session, "_read_pipeline_config", lambda player_id, **_: configs[player_id])
     joining = _JoiningMember(session, await session._sync_member_pipeline("joining"))
     joining.flushed.clear()
     await joining.start()
@@ -526,7 +606,7 @@ async def test_a_change_that_lands_after_the_promotion_is_kept(
     """A change still handing over when a join catch-up is promoted is not replaced by an older one."""
     session = _switching_session()
     configs = {"joining": _config("joining", 0.5)}
-    monkeypatch.setattr(session, "_read_pipeline_config", lambda player_id: configs[player_id])
+    monkeypatch.setattr(session, "_read_pipeline_config", lambda player_id, **_: configs[player_id])
     joining = _JoiningMember(session, await session._sync_member_pipeline("joining"))
     joining.flushed.clear()
     await joining.start()
@@ -561,7 +641,7 @@ async def test_a_chain_that_cannot_run_after_a_join_restarts_on_the_next_change(
     """A joining member keeps its chain when the new one cannot run, and the next change restarts."""
     session = _switching_session()
     configs = {"joining": _config("joining", 0.5)}
-    monkeypatch.setattr(session, "_read_pipeline_config", lambda player_id: configs[player_id])
+    monkeypatch.setattr(session, "_read_pipeline_config", lambda player_id, **_: configs[player_id])
     joining = _JoiningMember(session, await session._sync_member_pipeline("joining"))
     await joining.start()
     configs["joining"] = replace(configs["joining"], filter_params=("no_such_filter",))
