@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock, MagicMock
 import numpy as np
 from music_assistant_models.errors import AudioError
 
+from music_assistant.controllers.streams.audio import LiveDspAnswer
 from music_assistant.providers.sendspin.playback import (
     _PRODUCER_SLICE_US,
     SendspinPlaybackSession,
@@ -205,7 +206,7 @@ async def test_member_chain_change_hands_over_and_leaves_the_other_member_alone(
     await playing.play_until(handing_over.done)
     played = await playing.finish()
 
-    assert handing_over.result() is True
+    assert handing_over.result() == LiveDspAnswer(taken=True)
     _assert_ends_on(played["changed"], playing.audio, playing.played, 0.25)
     np.testing.assert_allclose(
         played["other"], 0.5 * playing.audio[: len(played["other"])], atol=1e-6
@@ -244,8 +245,8 @@ async def test_a_change_undone_before_it_landed_ends_on_the_chain_before_it(
     await playing.play_until(lambda: changing.done() and undoing.done())
     played = await playing.finish()
 
-    assert changing.result() is True
-    assert undoing.result() is True
+    assert changing.result() == LiveDspAnswer(taken=True)
+    assert undoing.result() == LiveDspAnswer(taken=True)
     _assert_ends_on(played["changed"], playing.audio, playing.played, 0.5)
     assert pipeline.config == configs["changed"]
     assert session._pipeline_config_cache["changed"] == configs["changed"]
@@ -265,7 +266,7 @@ async def test_member_chain_that_cannot_run_keeps_the_config_it_plays(
     handed_over = await session._hand_over_dsp("changed")
     await session._clear_member_pipelines()
 
-    assert handed_over is False
+    assert handed_over == LiveDspAnswer(taken=False)
     assert pipeline.config.filter_params == ("volume=0.5",)
 
 
@@ -315,7 +316,7 @@ async def test_a_member_without_a_pipeline_yet_starts_on_the_changed_chain(
     pipeline = await session._sync_member_pipeline("joining")
     await session._clear_member_pipelines()
 
-    assert handed_over is True
+    assert handed_over == LiveDspAnswer(taken=True)
     assert pipeline.config.filter_params == ("volume=0.25",)
 
 
@@ -347,7 +348,7 @@ async def test_a_member_that_leaves_while_its_handover_fails_restarts_nothing(
     handed_over = await changing
     await session._clear_member_pipelines()
 
-    assert handed_over is True
+    assert handed_over == LiveDspAnswer(taken=True)
 
 
 async def test_a_handover_that_ends_while_the_pipelines_restart_records_no_config(
@@ -370,7 +371,7 @@ async def test_a_handover_that_ends_while_the_pipelines_restart_records_no_confi
 
     restarting = asyncio.create_task(session._restart_member_pipelines())
     await clearing_joins.wait()
-    assert await session._hand_over_dsp("changed") is True
+    assert await session._hand_over_dsp("changed") == LiveDspAnswer(taken=True)
     release.set()
     await restarting
 
@@ -388,7 +389,7 @@ async def test_member_that_joins_during_a_chain_change_plays_the_new_chain(
     await joining.start()
     configs["joining"] = _config("joining", 0.25)
 
-    assert await session._hand_over_dsp("joining") is True
+    assert await session._hand_over_dsp("joining") == LiveDspAnswer(taken=True)
     await joining.promote()
     await joining.play_until(lambda: not session._join_handovers)
     result = await joining.finish()
@@ -416,7 +417,7 @@ async def test_a_change_made_while_a_join_catch_up_starts_is_played(
         async def _start() -> None:
             await start()
             configs["joining"] = _config("joining", 0.25)
-            assert await session._hand_over_dsp("joining") is True
+            assert await session._hand_over_dsp("joining") == LiveDspAnswer(taken=True)
 
         monkeypatch.setattr(ffmpeg, "start", _start)
         return ffmpeg
@@ -463,7 +464,7 @@ async def test_member_promoted_during_a_chain_change_plays_the_new_chain(
     await joining.play_until(handing_over.done)
     result = await joining.finish()
 
-    assert handing_over.result() is True
+    assert handing_over.result() == LiveDspAnswer(taken=True)
     _assert_ends_on(result, joining.audio, joining.played, 0.25)
 
 
@@ -486,7 +487,7 @@ async def test_a_session_with_the_long_buffer_restarts_on_a_dsp_change(
     handed_over = await session._hand_over_dsp("changed")
     await session._clear_member_pipelines()
 
-    assert handed_over is False
+    assert handed_over == LiveDspAnswer(taken=False)
     hand_over.assert_not_awaited()
     assert pipeline.config.filter_params == ("volume=0.5",)
 
@@ -502,7 +503,7 @@ async def test_a_change_made_while_a_joining_member_flushes_is_kept(
     joining.flushed.clear()
     await joining.start()
     configs["joining"] = _config("joining", 0.25)
-    assert await session._hand_over_dsp("joining") is True
+    assert await session._hand_over_dsp("joining") == LiveDspAnswer(taken=True)
     promoting = asyncio.create_task(joining.promote())
     await joining.flushing.wait()
 
@@ -515,7 +516,7 @@ async def test_a_change_made_while_a_joining_member_flushes_is_kept(
     await joining.play_until(lambda: not session._join_handovers)
     result = await joining.finish()
 
-    assert handing_over.result() is True
+    assert handing_over.result() == LiveDspAnswer(taken=True)
     _assert_ends_on(result, joining.audio, joining.played, 0.125)
 
 
@@ -530,7 +531,7 @@ async def test_a_change_that_lands_after_the_promotion_is_kept(
     joining.flushed.clear()
     await joining.start()
     configs["joining"] = _config("joining", 0.25)
-    assert await session._hand_over_dsp("joining") is True
+    assert await session._hand_over_dsp("joining") == LiveDspAnswer(taken=True)
     promoting = asyncio.create_task(joining.promote())
     await joining.flushing.wait()
     handing_over_newest = asyncio.Event()
@@ -550,7 +551,7 @@ async def test_a_change_that_lands_after_the_promotion_is_kept(
     await joining.play_until(lambda: handing_over.done() and not session._join_handovers)
     result = await joining.finish()
 
-    assert handing_over.result() is True
+    assert handing_over.result() == LiveDspAnswer(taken=True)
     _assert_ends_on(result, joining.audio, joining.played, 0.125)
 
 
@@ -564,7 +565,7 @@ async def test_a_chain_that_cannot_run_after_a_join_restarts_on_the_next_change(
     joining = _JoiningMember(session, await session._sync_member_pipeline("joining"))
     await joining.start()
     configs["joining"] = replace(configs["joining"], filter_params=("no_such_filter",))
-    assert await session._hand_over_dsp("joining") is True
+    assert await session._hand_over_dsp("joining") == LiveDspAnswer(taken=True)
 
     await joining.promote()
     await asyncio.gather(*session._join_handovers)
@@ -572,5 +573,5 @@ async def test_a_chain_that_cannot_run_after_a_join_restarts_on_the_next_change(
     assert joining.pipeline.config.filter_params == ("volume=0.5",)
     # the member keeps the processor that plays when its mapping is read again
     assert (await session._sync_member_pipeline("joining")).processor is joining.processor
-    assert await session._hand_over_dsp("joining") is False
+    assert await session._hand_over_dsp("joining") == LiveDspAnswer(taken=False)
     await joining.finish()
