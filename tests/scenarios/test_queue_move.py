@@ -437,9 +437,11 @@ async def test_a_restart_for_the_dsp_of_the_leader_does_not_start_the_music_move
     restarts: list[tuple[str, str]] = []
     restart = players._resume_queue_after_dsp_change
 
-    async def _record_restart(player_id: str, queue_id: str) -> None:
+    async def _record_restart(
+        player_id: str, queue_id: str, restarted: asyncio.Future[float]
+    ) -> None:
         restarts.append((player_id, queue_id))
-        await restart(player_id, queue_id)
+        await restart(player_id, queue_id, restarted)
 
     monkeypatch.setattr(players, "_resume_queue_after_dsp_change", _record_restart)
 
