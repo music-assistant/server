@@ -231,11 +231,7 @@ class ChannelResult:
 
 @dataclass
 class SpotResult:
-    """
-    All speakers measured at one spot.
-
-    `time_warped` is True when the speaker's own playback rate steering was undone first.
-    """
+    """All speakers measured at one spot."""
 
     channels: dict[str, ChannelResult]
     fs: int
@@ -244,7 +240,11 @@ class SpotResult:
     phase_usable: bool
     pilot_gate: PilotGate
     clock_residual_us: float = 0.0
+    # the speaker's own playback rate steering was undone first
     time_warped: bool = False
+    # how much later than scheduled the first marker of a heard speaker arrived in the recording,
+    # None when no speaker was heard
+    marker_offset_s: float | None = None
 
     def to_dict(self, full: bool = False) -> dict[str, Any]:
         """
@@ -261,6 +261,9 @@ class SpotResult:
             "pilot_gate": self.pilot_gate.to_dict(),
             "clock_residual_us": round(self.clock_residual_us, 2),
             "time_warped": self.time_warped,
+            "marker_offset_s": (
+                None if self.marker_offset_s is None else round(self.marker_offset_s, 3)
+            ),
         }
 
     @property
