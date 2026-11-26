@@ -230,7 +230,9 @@ A session that starts within 5 minutes of a DSP save of one of its players
 2 seconds, or the longest minimum buffer or required lead of a member plus 1 second when that
 is more (`_switching_buffer_limit_us`). It goes back to 30 seconds once no member had a save
 for 5 minutes, and a session that started with the long buffer keeps it and restarts for a
-DSP change.
+DSP change. A loudness filter is the exception: when a volume change moves its bass boost, the
+session hands the new boost over without a restart also with the long buffer, where it is heard
+once the audio already sent has played, up to 30 seconds later.
 
 The push stream schedules new audio at least the lead its players need ahead of now (the
 longest required lead time or minimum buffer of a member, such as a bridge that starts its

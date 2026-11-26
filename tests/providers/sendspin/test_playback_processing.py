@@ -83,6 +83,7 @@ def test_empty_plan_requires_transform_only_once_dsp_was_live(
         queue_item_id=None,
         channel=None,
         with_subwoofer=False,
+        publish=True,
     )
     # the member keeps its filter process for the rest of the session
     player.mass.streams.audio.is_dsp_live.return_value = False
@@ -163,6 +164,7 @@ def test_a_speaker_of_a_set_plays_with_the_settings_of_the_set(
         queue_item_id=None,
         channel=SpeakerChannel.FRONT_LEFT,
         with_subwoofer=False,
+        publish=True,
     )
 
 

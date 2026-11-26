@@ -6,6 +6,7 @@ import asyncio
 import base64
 import re
 import subprocess
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
@@ -17,6 +18,7 @@ from music_assistant_models.dsp import (
     DSPConfig,
     DSPConfigPreset,
     GainFilter,
+    LoudnessFilter,
     SafetyLimiterFilter,
     ToneControlFilter,
 )
@@ -201,6 +203,122 @@ async def test_apply_preset_enables_dsp() -> None:
 
     assert applied.enabled is True
     assert config.get_player_dsp_config("player-1").enabled is True
+
+
+def _player_at(volume: int) -> SimpleNamespace:
+    """Return a player at a volume that renders with its own DSP config."""
+    return SimpleNamespace(
+        state=SimpleNamespace(volume_level=volume), resolve_output_protocol=lambda: None
+    )
+
+
+async def test_loudness_switched_on_without_a_reference_stores_the_one_it_starts_from() -> None:
+    """The reference loudness starts from is stored, so it stays when the volume moves."""
+    config = _DSPConfigStore()
+    config.known_players["player-1"] = _player_at(33)
+
+    saved = await config.save_dsp_config(
+        "player-1", DSPConfig(enabled=True, filters=[LoudnessFilter(enabled=True)])
+    )
+
+    assert saved.filters == [LoudnessFilter(enabled=True, reference_volume=33)]
+    assert config.get_player_dsp_config("player-1") == saved
+
+
+async def test_loudness_takes_its_reference_at_the_save_after_which_it_plays() -> None:
+    """Loudness saved while the DSP is off starts from the volume at which the DSP goes on."""
+    config = _DSPConfigStore()
+    config.known_players["player-1"] = _player_at(33)
+    saved_off = await config.save_dsp_config(
+        "player-1", DSPConfig(enabled=False, filters=[LoudnessFilter(enabled=True)])
+    )
+    config.known_players["player-1"] = _player_at(60)
+
+    saved_on = await config.save_dsp_config("player-1", replace(saved_off, enabled=True))
+
+    assert saved_off.filters == [LoudnessFilter(enabled=True)]
+    assert saved_on.filters == [LoudnessFilter(enabled=True, reference_volume=60)]
+
+
+async def test_a_save_drops_the_boost_a_client_copied_from_the_playback_details() -> None:
+    """The boost that played is not stored and does not clear the selected preset."""
+    config = _DSPConfigStore()
+    preset = await config.save_dsp_presets(
+        DSPConfigPreset(
+            name="Late",
+            config=DSPConfig(filters=[LoudnessFilter(enabled=True, reference_volume=40)]),
+        )
+    )
+    applied = await config.apply_dsp_preset("player-1", str(preset.preset_id))
+
+    saved = await config.save_dsp_config(
+        "player-1",
+        replace(applied, filters=[LoudnessFilter(enabled=True, reference_volume=40, bass_db=3.0)]),
+    )
+
+    assert saved.filters == [LoudnessFilter(enabled=True, reference_volume=40)]
+    assert saved.preset_id == preset.preset_id
+
+
+async def test_a_preset_save_drops_the_boost_a_client_copied_from_the_playback_details() -> None:
+    """The boost that played is not stored with a preset."""
+    config = _DSPConfigStore()
+
+    preset = await config.save_dsp_presets(
+        DSPConfigPreset(
+            name="Late",
+            config=DSPConfig(
+                filters=[LoudnessFilter(enabled=True, reference_volume=40, bass_db=3.0)]
+            ),
+        )
+    )
+
+    assert preset.config.filters == [LoudnessFilter(enabled=True, reference_volume=40)]
+    assert await config.get_dsp_presets() == [preset]
+
+
+async def test_preset_keeps_loudness_with_its_reference_volume() -> None:
+    """A preset plays loudness with the reference volume it was saved with."""
+    config = _DSPConfigStore()
+    await config.save_dsp_config(
+        "player-1",
+        DSPConfig(enabled=True, filters=[LoudnessFilter(enabled=True, reference_volume=40)]),
+    )
+    preset = await config.save_dsp_presets(
+        DSPConfigPreset(
+            name="Late",
+            config=DSPConfig(filters=[LoudnessFilter(enabled=True, reference_volume=55)]),
+        )
+    )
+
+    applied = await config.apply_dsp_preset("player-1", str(preset.preset_id))
+
+    assert applied.filters == [LoudnessFilter(enabled=True, reference_volume=55)]
+
+
+@pytest.mark.parametrize(("stored", "reference"), [(None, 33), (50, 50)], ids=["none", "stored"])
+async def test_a_preset_without_a_reference_volume_plays_the_player_s_own(
+    stored: int | None, reference: int
+) -> None:
+    """The player's reference volume, stored or filled in, plays and keeps the preset selected."""
+    config = _DSPConfigStore()
+    config.known_players["player-1"] = _player_at(33)
+    if stored is not None:
+        await config.save_dsp_config(
+            "player-1",
+            DSPConfig(
+                enabled=True, filters=[LoudnessFilter(enabled=False, reference_volume=stored)]
+            ),
+        )
+    preset = await config.save_dsp_presets(
+        DSPConfigPreset(name="Late", config=DSPConfig(filters=[LoudnessFilter(enabled=True)]))
+    )
+
+    applied = await config.apply_dsp_preset("player-1", str(preset.preset_id))
+    resaved = await config.save_dsp_config("player-1", applied)
+
+    assert applied.filters == [LoudnessFilter(enabled=True, reference_volume=reference)]
+    assert resaved.preset_id == preset.preset_id
 
 
 def test_the_dsp_config_id_of_a_player_is_that_of_the_protocol_that_renders_it() -> None:

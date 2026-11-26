@@ -11,6 +11,7 @@ from music_assistant_models.dsp import (
     CompressorFilter,
     ConvolutionFilter,
     CrossfeedFilter,
+    DSPConfig,
     DSPFilter,
     GainFilter,
     HighLowPassFilter,
@@ -65,6 +66,11 @@ class ComplexFilter:
 
     body: str
     inputs: list[ComplexFilterInput] = field(default_factory=list)
+
+
+def get_dsp_filter[T: DSPFilter](dsp: DSPConfig, filter_type: type[T]) -> T | None:
+    """Return the first filter of a type in a DSP config, None when it holds none."""
+    return next((f for f in dsp.filters if isinstance(f, filter_type)), None)
 
 
 def filter_to_ffmpeg_params(  # noqa: C901, PLR0912

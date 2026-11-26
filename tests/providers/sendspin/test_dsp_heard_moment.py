@@ -64,7 +64,7 @@ async def test_a_member_that_joined_later_hears_a_change_when_the_other_members_
         monkeypatch.setattr(
             session,
             "_read_pipeline_config",
-            lambda player_id: replace(changed(player_id), filter_params=("volume=0.5",)),
+            lambda player_id, **_kwargs: replace(changed(player_id), filter_params=("volume=0.5",)),
         )
         cast("Any", session.player).mass.loop.time.return_value = NOW
 
@@ -97,7 +97,7 @@ async def test_a_member_asked_again_for_the_chain_it_took_tells_when_it_plays_it
         monkeypatch.setattr(
             session,
             "_read_pipeline_config",
-            lambda player_id: replace(changed(player_id), filter_params=("volume=0.5",)),
+            lambda player_id, **_kwargs: replace(changed(player_id), filter_params=("volume=0.5",)),
         )
         taken = await session._hand_over_member(LEADER_ID)
         assert taken is not None
@@ -123,7 +123,7 @@ def _change_at(
     monkeypatch.setattr(
         session,
         "_read_pipeline_config",
-        lambda player_id: replace(changed(player_id), filter_params=("volume=0.5",)),
+        lambda player_id, **_kwargs: replace(changed(player_id), filter_params=("volume=0.5",)),
     )
     return asyncio.create_task(session._hand_over_member(LEADER_ID))
 
