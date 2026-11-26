@@ -19,6 +19,7 @@ from music_assistant_models.dsp import (
     DSPConfig,
     DSPConfigPreset,
     GainFilter,
+    LoudnessFilter,
     SafetyLimiterFilter,
 )
 from music_assistant_models.enums import EventType
@@ -32,6 +33,8 @@ from music_assistant.constants import (
     DSP_IRS_DIRNAME,
 )
 from music_assistant.helpers.api import api_command
+from music_assistant.helpers.dsp import get_dsp_filter
+from music_assistant.helpers.dsp_loudness import initial_reference_volume, is_loudness_on
 from music_assistant.helpers.process import check_output
 from music_assistant.helpers.security import is_safe_path
 from music_assistant.helpers.tags import async_parse_tags
@@ -98,9 +101,12 @@ class DSPConfigMixin:
         This method will validate the config and apply it to the player.
         """
         config = deepcopy(config)
+        self._prepare_loudness(player_id, config)
         # switching DSP on/off keeps the preset selection, any other change clears it
         preset = self._get_dsp_preset(config.preset_id)
-        if preset is None or not _dsp_settings_equal(preset.config, config):
+        if preset is None or not _dsp_settings_equal(
+            self._preset_config(player_id, preset, config), config
+        ):
             config.preset_id = None
         return await self._save_dsp_config(player_id, config)
 
@@ -109,15 +115,15 @@ class DSPConfigMixin:
         """
         Apply a persisted DSP preset to a player.
 
+        Loudness without a reference volume plays the player's own.
+
         :param player_id: Player that should use the preset.
         :param preset_id: Preset identifier to apply.
         """
         if (preset := self._get_dsp_preset(preset_id)) is None:
             msg = f"DSP preset {preset_id} not found"
             raise KeyError(msg)
-        config = deepcopy(preset.config)
-        config.preset_id = preset_id
-        config.enabled = True
+        config = self._preset_config(player_id, preset, self.get_player_dsp_config(player_id))
         return await self._save_dsp_config(player_id, config)
 
     def remove_player_dsp_config(self, player_id: str) -> None:
@@ -141,6 +147,9 @@ class DSPConfigMixin:
         """
         preset = deepcopy(preset)
         preset.config.preset_id = None
+        if (loudness := get_dsp_filter(preset.config, LoudnessFilter)) is not None:
+            # a client may have copied the boost from the playback details
+            loudness.bass_db = None
         preset.validate()
         self._validate_dsp_ir_refs(preset.config)
 
@@ -309,6 +318,47 @@ class DSPConfigMixin:
         if raw_preset := self.get(f"{CONF_PLAYER_DSP_PRESETS}/preset_{preset_id}"):
             return DSPConfigPreset.from_dict(raw_preset)
         return None
+
+    def _preset_config(
+        self, player_id: str, preset: DSPConfigPreset, stored: DSPConfig
+    ) -> DSPConfig:
+        """
+        Return the DSP config a player plays a preset with.
+
+        :param player_id: The player that plays it.
+        :param preset: The preset to play.
+        :param stored: The player's DSP config, which supplies what the preset leaves to it.
+        """
+        config = deepcopy(preset.config)
+        config.preset_id = preset.preset_id
+        config.enabled = True
+        loudness = get_dsp_filter(config, LoudnessFilter)
+        if loudness is not None and loudness.reference_volume is None:
+            own_loudness = get_dsp_filter(stored, LoudnessFilter)
+            loudness.reference_volume = own_loudness.reference_volume if own_loudness else None
+        self._prepare_loudness(player_id, config)
+        return config
+
+    def _prepare_loudness(self, player_id: str, config: DSPConfig) -> None:
+        """
+        Prepare the loudness of a DSP config to be stored.
+
+        The boost a client copied from the playback details is dropped, and loudness that plays
+        without a reference volume gets the one it starts from.
+
+        :param player_id: The player whose DSP config it is.
+        :param config: The DSP config, changed in place.
+        """
+        loudness = get_dsp_filter(config, LoudnessFilter)
+        if loudness is None:
+            return
+        loudness.bass_db = None
+        if loudness.reference_volume is not None or not is_loudness_on(config):
+            return
+        player = self.mass.players.get_player(player_id)
+        loudness.reference_volume = initial_reference_volume(
+            player.state.volume_level if player else None
+        )
 
     async def _save_dsp_config(self, player_id: str, config: DSPConfig) -> DSPConfig:
         """Persist and apply a validated DSP configuration."""

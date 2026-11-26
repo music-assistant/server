@@ -590,8 +590,8 @@ async def test_member_dsp_that_starts_over_first_takes_the_audio_before_the_cut(
         written: list[bytes] = []
         create_ffmpeg = harness.session._create_member_ffmpeg
 
-        def recording_ffmpeg(params: tuple[str, ...]) -> _FifoFFMpeg:
-            ffmpeg = cast("_FifoFFMpeg", create_ffmpeg(params))
+        def recording_ffmpeg(config: _PipelineConfig) -> _FifoFFMpeg:
+            ffmpeg = cast("_FifoFFMpeg", create_ffmpeg(config))
             write = ffmpeg.write
 
             async def record(data: bytes) -> None:
