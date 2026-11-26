@@ -148,6 +148,8 @@ class PlayerController(
         # the live external AudioSource playing on each player
         self.audio_sources = AudioSourceSessions(mass)
         self._dsp_restarted_at: dict[str, float] = {}
+        # what waits for the follow-up of a DSP change made during a restart, by player id
+        self._dsp_follow_ups: dict[str, asyncio.Future[float]] = {}
         # the wait of each command for the switched-off members of a player, with the id
         # of that player and of those members: cancelling it calls the wait off
         self._member_power_ons: dict[asyncio.Future[list[bool]], tuple[str, frozenset[str]]] = {}
