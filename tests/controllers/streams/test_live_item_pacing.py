@@ -74,16 +74,16 @@ async def test_the_next_track_of_a_session_starts_when_the_one_before_runs_out(
         patch("music_assistant.controllers.streams.controller.realtime_pcm_pacer", _pacer),
     ):
         await _play(controller, "s1")
-        first_end = controller._live_item_stream_ends[QUEUE_ID][1]
+        first_end = controller._live_item_stream_ends[QUEUE_ID].time
         assert first_end == pytest.approx(101.0)
         clock[0] = 100.5
 
         await _play(controller, next_session)
 
-    session_id, end = controller._live_item_stream_ends[QUEUE_ID]
-    assert session_id == next_session
+    ended = controller._live_item_stream_ends[QUEUE_ID]
+    assert ended.session_id == next_session
     assert pacer_starts[1] == (first_end if chained else 100.5)
-    assert end == pytest.approx(102.0 if chained else 101.5)
+    assert ended.time == pytest.approx(102.0 if chained else 101.5)
 
 
 @pytest.mark.asyncio
