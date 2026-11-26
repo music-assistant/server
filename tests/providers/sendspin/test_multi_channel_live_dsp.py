@@ -32,7 +32,7 @@ async def test_a_speaker_that_goes_away_while_the_set_follows_dsp_changes_switch
     In a session that follows DSP changes, the speaker that plays on takes every channel live.
 
     It keeps its filter process, which plays without the pan of its own channel from then on,
-    and the change counts as applied, so the playback does not start again.
+    and the change counts as heard, so the playback does not start again.
     """
     sendspin = _sendspin(mass)
     player, _, _ = await _compose(mass, sendspin)
@@ -45,22 +45,24 @@ async def test_a_speaker_that_goes_away_while_the_set_follows_dsp_changes_switch
     assert PAN_LEFT in left.config.filter_params
     remove_handler = mass.streams.audio.add_live_dsp_handler(session._hand_over_dsp)
     hand_over_dsp = mass.streams.audio.hand_over_dsp
-    applied: list[bool] = []
+    heard: list[float | None] = []
 
-    async def record_hand_over(dsp_config_id: str) -> bool:
-        applied.append(await hand_over_dsp(dsp_config_id))
-        return applied[-1]
+    async def record_hand_over(dsp_config_id: str, **kwargs: bool) -> float | None:
+        heard.append(await hand_over_dsp(dsp_config_id, **kwargs))
+        return heard[-1]
 
     monkeypatch.setattr(mass.streams.audio, "hand_over_dsp", record_hand_over)
     playing = _PlayingMembers(session, [left])
     await playing.play(10)
 
     _go_away(sendspin, RIGHT)
-    await playing.play_until(lambda: bool(applied))
+    await playing.play_until(lambda: bool(heard))
     await playing.finish()
     remove_handler()
 
-    assert applied == [True]
+    # a time, not None, for a change every stream that plays took
+    assert len(heard) == 1
+    assert heard[0] is not None
     assert left.processor is processor
     assert left.config.requires_transform
     assert PAN_LEFT not in left.config.filter_params
