@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from functools import partial, wraps
 from ipaddress import ip_address
 from math import ceil
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, NamedTuple, cast
 
 from aiofiles.os import wrap
 from aiohttp import web
@@ -248,6 +248,14 @@ class StreamServerInfo(DataClassDictMixin):
     base_url: str
 
 
+class _LiveItemStreamEnd(NamedTuple):
+    """A track that was paced through the live DSP stage and handed over in full."""
+
+    session_id: str
+    # the event loop time at which the player runs out of the track
+    time: float
+
+
 class StreamsController(CoreController):
     """Controller to stream audio to players."""
 
@@ -290,9 +298,8 @@ class StreamsController(CoreController):
         self._live_sources = LiveSources(self)
         self._item_delivery = ItemDelivery(self)
         self._queue_stream_requests = QueueStreamRequests(self)
-        # Per queue, the session and the event loop time at which the player runs out of the
-        # last track paced through the live DSP stage and handed over in full
-        self._live_item_stream_ends: dict[str, tuple[str, float]] = {}
+        # Per queue, the last track paced through the live DSP stage and handed over in full
+        self._live_item_stream_ends: dict[str, _LiveItemStreamEnd] = {}
         # Number of queue streams (single item or flow) actively serving a player right now,
         # and of live source streams, counted for the http routes and the raw-PCM get_stream
         # helper alike. Audio analysis reads this (via audio_analysis.playback_active) to yield
@@ -3269,9 +3276,9 @@ class StreamsController(CoreController):
         # rest of that one, so the pace starts when that rest has played.
         pace, burst, catchup = output_pace(profile)
         start_time = self.mass.loop.time()
-        record = self._live_item_stream_ends.get(queue_id)
-        if record is not None and record[0] == session_id:
-            start_time = max(start_time, record[1])
+        ended = self._live_item_stream_ends.get(queue_id)
+        if ended is not None and ended.session_id == session_id:
+            start_time = max(start_time, ended.time)
         seconds = 0.0
         async with (
             aclosing(audio_input),
@@ -3282,7 +3289,7 @@ class StreamsController(CoreController):
             async for chunk in paced:
                 seconds += len(chunk) / pcm_format.pcm_sample_size
                 yield chunk
-        self._live_item_stream_ends[queue_id] = (session_id, start_time + seconds)
+        self._live_item_stream_ends[queue_id] = _LiveItemStreamEnd(session_id, start_time + seconds)
 
     def _select_item_mix(
         self, queue: PlayerQueue, queue_item: QueueItem, player: PlayerProtocol | None
