@@ -55,6 +55,8 @@ from music_assistant.helpers.json import (
 )
 
 if TYPE_CHECKING:
+    from music_assistant_models.dsp import DSPConfig
+
     from music_assistant import MusicAssistant
 
 LOGGER = logging.getLogger(__name__)
@@ -83,6 +85,8 @@ class ConfigController(
         self._save_written = 0
         self._save_lock = asyncio.Lock()
         self._disk_lock = threading.Lock()
+        # the stored DSP config the clients are still to be told the heard time of, by player id
+        self._dsp_applied_owed: dict[str, DSPConfig] = {}
 
     async def setup(self) -> None:
         """Async initialize of controller."""
