@@ -20,7 +20,7 @@ from music_assistant_models.media_items import AudioFormat
 from music_assistant_models.streamdetails import StreamDetails
 
 import music_assistant.controllers.streams.audio as audio_mod
-from music_assistant.controllers.streams.audio import StreamsAudio
+from music_assistant.controllers.streams.audio import LiveDspAnswer, StreamsAudio
 
 PCM_FORMAT = AudioFormat(
     content_type=ContentType.PCM_F32LE,
@@ -310,7 +310,7 @@ async def test_switching_off_the_dsp_of_a_raised_track_restarts_it(
     assert LIMITER not in await harness.stream_filters()
     items = {"current_item": None, "next_item": None, position: harness.queue_item}
     harness.mass.players.get_active_queue.return_value = SimpleNamespace(queue_id=QUEUE_ID, **items)
-    harness.controller.add_live_dsp_handler(AsyncMock(return_value=True))
+    harness.controller.add_live_dsp_handler(AsyncMock(return_value=LiveDspAnswer(True)))
     assert await harness.controller.hand_over_dsp(QUEUE_ID)
 
     harness.dsp_player_ids.clear()
@@ -330,6 +330,6 @@ async def test_a_raised_track_restarted_with_its_own_limiter_hands_dsp_changes_o
     harness.mass.players.get_active_queue.return_value = SimpleNamespace(
         queue_id=QUEUE_ID, current_item=harness.queue_item, next_item=None
     )
-    harness.controller.add_live_dsp_handler(AsyncMock(return_value=True))
+    harness.controller.add_live_dsp_handler(AsyncMock(return_value=LiveDspAnswer(True)))
 
     assert await harness.controller.hand_over_dsp(QUEUE_ID)

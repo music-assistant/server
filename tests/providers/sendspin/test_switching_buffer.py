@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from music_assistant_models.enums import MediaType
 
+from music_assistant.controllers.streams.audio import LiveDspAnswer
 from music_assistant.providers.sendspin.constants import MULTI_CHANNEL_ID_PREFIX
 from music_assistant.providers.sendspin.playback import (
     _PRODUCER_BUFFER_LIMIT_US,
@@ -68,7 +69,7 @@ async def test_a_session_buffers_far_ahead_again_once_no_dsp_is_live(
     try:
         await harness.start()
         await harness.commit(2)
-        assert await session._hand_over_dsp(LEADER_ID) is True
+        assert await session._hand_over_dsp(LEADER_ID) == LiveDspAnswer(taken=True)
         is_dsp_live.return_value = False
         await harness.commit(2)
         # a save makes the DSP live again
@@ -79,7 +80,7 @@ async def test_a_session_buffers_far_ahead_again_once_no_dsp_is_live(
             *[_SWITCHING_BUFFER_LIMIT_US] * 3,
             *[_PRODUCER_BUFFER_LIMIT_US] * 4,
         ]
-        assert await session._hand_over_dsp(LEADER_ID) is False
+        assert await session._hand_over_dsp(LEADER_ID) == LiveDspAnswer(taken=False)
     finally:
         await harness.close()
 

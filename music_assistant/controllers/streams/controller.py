@@ -30,6 +30,7 @@ from music_assistant_models.enums import (
     ContentType,
     CrossfadeMode,
     MediaType,
+    PlaybackState,
     PlayerFeature,
     ProviderType,
     RepeatMode,
@@ -367,6 +368,9 @@ class _LiveItemStreamEnd(NamedTuple):
     session_id: str
     # the event loop time at which the player runs out of the track
     time: float
+    queue_item_id: str
+    # the length of the track's stream
+    seconds: float
 
 
 class StreamsController(CoreController):
@@ -1444,6 +1448,9 @@ class StreamsController(CoreController):
                     None
                     if queue_item.media_type == MediaType.AUDIO_SOURCE
                     else (queue_id, session_id, queue_item.queue_item_id),
+                    heard_at=partial(
+                        self._heard_at, player, (queue_id, session_id, queue_item.queue_item_id)
+                    ),
                 )
                 profile = pacing_profile(
                     queue_item.media_type, queue_item.streamdetails.is_realtime
@@ -1455,7 +1462,12 @@ class StreamsController(CoreController):
                     and staged_input is not audio_input
                 ):
                     staged_input = self._pace_live_item_stream(
-                        staged_input, pcm_format, queue_id, session_id, profile
+                        staged_input,
+                        pcm_format,
+                        queue_id,
+                        session_id,
+                        queue_item.queue_item_id,
+                        profile,
                     )
                     pacing = None
                 audio_input = staged_input
@@ -1917,7 +1929,11 @@ class StreamsController(CoreController):
         if mix_overlay:
             flow_stream = self.audio.get_overlay_mixed_stream(queue, flow_stream, flow_pcm_format)
         flow_stream, filter_params = self.audio.get_live_dsp_stream(
-            flow_stream, output_plan, get_output_plan, (queue_id, session_id, None)
+            flow_stream,
+            output_plan,
+            get_output_plan,
+            (queue_id, session_id, None),
+            heard_at=partial(self._heard_at, player, None),
         )
         audio_bytes = get_ffmpeg_stream(
             audio_input=flow_stream,
@@ -2549,7 +2565,10 @@ class StreamsController(CoreController):
             # its buffer latency and send a WAV header with the raw bytes
             return resp, _wav_passthrough_stream(audio_input, output_format)
         audio_input, filter_params = self.audio.get_live_dsp_stream(
-            audio_input, output_plan, get_output_plan
+            audio_input,
+            output_plan,
+            get_output_plan,
+            heard_at=partial(self._heard_at, player, None),
         )
         return resp, get_ffmpeg_stream(
             audio_input=audio_input,
@@ -3550,6 +3569,7 @@ class StreamsController(CoreController):
         pcm_format: AudioFormat,
         queue_id: str,
         session_id: str,
+        queue_item_id: str,
         profile: PacingProfile,
     ) -> AsyncGenerator[bytes]:
         """
@@ -3559,6 +3579,7 @@ class StreamsController(CoreController):
         :param pcm_format: The format of the PCM stream.
         :param queue_id: The queue the track plays in.
         :param session_id: The playback session the track plays in.
+        :param queue_item_id: The queue item of the track.
         :param profile: The kind of source the track comes from, which sets its head start.
         """
         # Do not remove this pacing to "fix" slow buffering. See the usage policy.
@@ -3580,7 +3601,46 @@ class StreamsController(CoreController):
             async for chunk in paced:
                 seconds += len(chunk) / pcm_format.pcm_sample_size
                 yield chunk
-        self._live_item_stream_ends[queue_id] = _LiveItemStreamEnd(session_id, start_time + seconds)
+        self._live_item_stream_ends[queue_id] = _LiveItemStreamEnd(
+            session_id, start_time + seconds, queue_item_id, seconds
+        )
+
+    def _heard_at(
+        self, player: PlayerProtocol, item: tuple[str, str, str] | None, seconds: float
+    ) -> float | None:
+        """
+        Return the event loop time a player plays a position of a stream it is served.
+
+        :param player: The protocol the stream is served to.
+        :param item: The queue id, session id and queue item id of a stream of one queue item,
+            None for a stream the player plays for as long as it reads it.
+        :param seconds: The position in seconds of audio from the start of the stream.
+        :return: None when the position the player reports does not tell.
+        """
+        if (
+            player.playback_state != PlaybackState.PLAYING
+            or (position := player.corrected_elapsed_time) is None
+        ):
+            return None
+        ahead = seconds - position
+        if item is not None:
+            queue_id, session_id, queue_item_id = item
+            queue = self.mass.player_queues.get(queue_id)
+            if queue is None or (playing := queue.current_item) is None:
+                return None
+            ended = self._live_item_stream_ends.get(queue_id)
+            if ended is not None and ended.session_id != session_id:
+                ended = None
+            if ended is not None and ended.queue_item_id == queue_item_id:
+                # an earlier stream of the same item, as with repeat one. The position does not
+                # tell which of the two the player plays
+                return None
+            if playing.queue_item_id != queue_item_id:
+                # the player still plays the item before, which the position it reports is in
+                if ended is None or ended.queue_item_id != playing.queue_item_id:
+                    return None
+                ahead += ended.seconds
+        return self.mass.loop.time() + max(0.0, ahead)
 
     async def _release_abandoned_item_sources(
         self, queue_id: str, session_id: str, queue_data: PlayerQueueData
