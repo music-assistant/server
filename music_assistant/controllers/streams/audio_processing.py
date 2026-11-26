@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
+from functools import partial
 from typing import TYPE_CHECKING
 
 from music_assistant_models.audio_processing import (
     ActiveSourceAudioDetails,
+    AudioDSPDetails,
     AudioFidelity,
     AudioNormalizationDetails,
     AudioNormalizationMeasurementSource,
@@ -391,14 +393,7 @@ class AudioProcessingManager:
         :param player_id: Player whose persisted DSP config changed.
         :param preset_id: Selected preset identifier, or None when cleared.
         """
-        for queue_id, queue_session in tuple(self._sessions.items()):
-            if self._update_session_dsp_preset(queue_session, player_id, preset_id) and (
-                self._publish_all(queue_id, queue_session)
-            ):
-                self.mass.player_queues.signal_update(queue_id)
-        for source_player_id, source_session in tuple(self._source_sessions.items()):
-            if self._update_session_dsp_preset(source_session, player_id, preset_id):
-                self._publish_source(source_player_id, source_session)
+        self._update_player_dsp(player_id, partial(_set_dsp_preset, preset_id))
 
     def clear(self, queue_id: str, session_id: str | None = None) -> None:
         """
@@ -484,22 +479,37 @@ class AudioProcessingManager:
                 session.shared_output_templates.pop(queue_item_id, None)
         return changed
 
+    def _update_player_dsp(self, player_id: str, update: Callable[[AudioDSPDetails], bool]) -> None:
+        """
+        Update the DSP details of a player in cached output details and publish the change.
+
+        :param player_id: Player whose DSP details changed.
+        :param update: Update the DSP details of one output and return whether they changed.
+        """
+        for queue_id, queue_session in tuple(self._sessions.items()):
+            if self._update_session_dsp(queue_session, player_id, update) and (
+                self._publish_all(queue_id, queue_session)
+            ):
+                self.mass.player_queues.signal_update(queue_id)
+        for source_player_id, source_session in tuple(self._source_sessions.items()):
+            if self._update_session_dsp(source_session, player_id, update):
+                self._publish_source(source_player_id, source_session)
+
     @staticmethod
-    def _update_session_dsp_preset(
+    def _update_session_dsp(
         session: _AudioProcessingSession | _AudioSourceProcessingSession,
         player_id: str,
-        preset_id: str | None,
+        update: Callable[[AudioDSPDetails], bool],
     ) -> bool:
-        """Update a player's preset identity in cached output details."""
+        """Update the DSP details of a player in cached output details."""
         changed = False
         for outputs in session.outputs.values():
             for entry in outputs.values():
-                if entry.dsp_config_id == player_id and entry.details.dsp.preset_id != preset_id:
-                    entry.details.dsp.preset_id = preset_id
+                if entry.dsp_config_id == player_id and update(entry.details.dsp):
                     changed = True
         for entry in session.shared_output_templates.values():
             if entry.dsp_config_id == player_id:
-                entry.details.dsp.preset_id = preset_id
+                update(entry.details.dsp)
         return changed
 
     def _publish_all(self, queue_id: str, session: _AudioProcessingSession) -> bool:
@@ -811,6 +821,14 @@ def _get_effective_quality(
     if AudioQuality.UNKNOWN in (input_quality, output_quality):
         return AudioQuality.UNKNOWN
     return min((input_quality, output_quality), key=_QUALITY_RANK.__getitem__)
+
+
+def _set_dsp_preset(preset_id: str | None, dsp: AudioDSPDetails) -> bool:
+    """Set the preset of DSP details and return whether it changed."""
+    if dsp.preset_id == preset_id:
+        return False
+    dsp.preset_id = preset_id
+    return True
 
 
 def _is_bit_perfect(
