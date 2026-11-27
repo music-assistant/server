@@ -499,6 +499,8 @@ class Result(Measuring):
             entry = next(item for item in self.spots if item.index == indexes[dropped])
             self._record_spot(entry.index, RoomCorrectionSpotStatus.DROPPED, entry.issues)
         self._set_result(room)
+        # as the model sends it, whose keys are plain strings
+        await self._store("result", data=self.snapshot().to_dict()["result"])
         self._auto_preview = True
         self._show_result()
         await self._preview_resumed_music()
