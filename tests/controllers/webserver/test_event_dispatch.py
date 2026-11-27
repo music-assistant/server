@@ -20,6 +20,7 @@ from music_assistant_models.room_correction import (
     RoomCorrectionState,
 )
 
+from music_assistant.controllers.room_correction.blind import BLIND_EVENT_ID
 from music_assistant.controllers.webserver.controller import WebserverController
 from music_assistant.controllers.webserver.websocket_client import WebsocketClientHandler
 
@@ -214,6 +215,24 @@ async def test_room_correction_session_events_follow_the_player_of_the_session(
 
     assert hidden
     assert "session-of-kitchen" in get_written_message(client)
+
+
+async def test_blind_block_events_follow_the_player_of_the_session(
+    mass_minimal: MusicAssistant, webserver: WebserverController
+) -> None:
+    """A restricted user gets the blind blocks of sessions on their players only."""
+    client = _restricted_client(webserver, player_filter=["kitchen"])
+
+    for player_id in ("living_room", "kitchen"):
+        mass_minimal.signal_event(
+            EventType.PROVIDER_EVENT,
+            BLIND_EVENT_ID,
+            {"session_id": f"session-of-{player_id}", "player_id": player_id, "blind": None},
+        )
+    await drain_event_callbacks()
+
+    assert "session-of-kitchen" in get_written_message(client)
+    assert client._to_write.empty()
 
 
 async def test_own_private_client_player_events_are_delivered(

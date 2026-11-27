@@ -1863,7 +1863,7 @@ class SendspinPlaybackSession:
         self._attach_task_exception_logger(commit_task, "commit_pending_chunks")
         producer_stopped_cleanly = False
         remove_dsp_handler = self.player.mass.streams.audio.add_live_dsp_handler(
-            self._hand_over_dsp
+            self._hand_over_dsp, self._takes_dsp_changes
         )
         try:
             item_media: PlayerMedia | None = media
@@ -2207,6 +2207,13 @@ class SendspinPlaybackSession:
         if release_processor is not None:
             await self._close_member_ffmpeg(release_processor)
         return pipeline
+
+    def _takes_dsp_changes(self, dsp_config_id: str) -> bool:
+        """Return whether a member plays a DSP config and takes a change of it while it plays."""
+        return self._short_buffer and any(
+            pipeline.config.dsp_config_id == dsp_config_id
+            for pipeline in self._member_pipelines.values()
+        )
 
     async def _hand_over_dsp(
         self, dsp_config_id: str, heard_late: bool = False
