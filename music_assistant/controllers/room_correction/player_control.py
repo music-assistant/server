@@ -107,6 +107,8 @@ class PlayerControl(SessionBase):
         self._resume: tuple[str, str, int] | None = None
         # the source and media the player played then, when it was no queue
         self._resume_source: tuple[str | None, PlayerMedia | None] | None = None
+        # the music that played before measuring plays again, the result starts its preview on it
+        self._resumed = False
         self._volume_lowered = False
 
     @property
@@ -491,6 +493,7 @@ class PlayerControl(SessionBase):
                 with _lost_command_as_error():
                     if self._resume is not None:
                         await self.mass.player_queues.play_index(*self._resume)
+                        self._resumed = True
                     elif self._resume_source is not None:
                         await self.mass.players.cmd_resume(self.player_id, *self._resume_source)
             except Exception as err:  # noqa: BLE001
