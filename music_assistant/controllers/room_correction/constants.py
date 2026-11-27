@@ -37,6 +37,9 @@ CALIBRATION_NAME_MAX_CHARS: Final = 100
 
 # the client pushes microphone audio here, on the authenticated webserver
 CAPTURE_ROUTE: Final = "/room_correction/capture"
+# kept sessions are downloaded as a zip here, on the authenticated webserver
+RECORDINGS_ROUTE_PREFIX: Final = "/room_correction/sessions"
+RECORDINGS_CHUNK_BYTES: Final = 1 << 20
 # the files of a profile are downloaded here, on the authenticated webserver
 PROFILES_ROUTE_PREFIX: Final = "/room_correction/profiles"
 EQUALIZER_APO_FILENAME: Final = "equalizer_apo.txt"
