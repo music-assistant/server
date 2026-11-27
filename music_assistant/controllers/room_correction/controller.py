@@ -27,8 +27,11 @@ from music_assistant_models.errors import (
 from music_assistant_models.media_items import AudioFormat
 from music_assistant_models.room_correction import (
     RoomCorrectionMode,
+    RoomCorrectionOption,
     RoomCorrectionProfile,
     RoomCorrectionSetting,
+    RoomCorrectionSound,
+    RoomCorrectionVariant,
 )
 from music_assistant_models.room_correction import RoomCorrectionSession as SessionModel
 
@@ -42,6 +45,7 @@ from music_assistant.controllers.webserver.helpers.auth_middleware import (
 )
 from music_assistant.helpers.api import api_command
 from music_assistant.helpers.audio import get_mime_type
+from music_assistant.helpers.datetime import LOCAL_TIMEZONE, from_utc_timestamp, utc_timestamp
 from music_assistant.helpers.dsp import RoomCorrectionStage
 from music_assistant.helpers.ffmpeg import get_ffmpeg_stream
 from music_assistant.helpers.util import import_module_in_thread
@@ -56,6 +60,7 @@ from .constants import (
     PROFILES_DIRNAME,
     PROFILES_ROUTE_PREFIX,
     QUIET_START_VOLUME,
+    RESULT_STATES,
     ROOM_CORRECTION_DIRNAME,
     SESSIONS_DIRNAME,
     SHUTDOWN_RESTORE_TIMEOUT,
@@ -63,6 +68,7 @@ from .constants import (
     SPOTS_MAX,
     TEST_VOLUME_CAP,
     ErrorCode,
+    SessionState,
     api_error,
 )
 from .profiles import ProfileStore, equalizer_apo
@@ -103,7 +109,7 @@ class PublishedSignal:
 
 
 class RoomCorrectionController(CoreController):
-    """Runs room correction sessions and keeps the profile each player plays."""
+    """Runs room correction sessions and keeps the profiles their results are stored as."""
 
     domain: str = "room_correction"
 
@@ -111,7 +117,9 @@ class RoomCorrectionController(CoreController):
         """Initialize the controller."""
         super().__init__(mass)
         self.manifest.name = "Room correction"
-        self.manifest.description = "Corrects how a player sounds in its room."
+        self.manifest.description = (
+            "Measures a room with a phone and corrects how a player sounds in it."
+        )
         self.manifest.icon = "tune-vertical"
         self.sessions: dict[str, RoomCorrectionSession] = {}
         # the engine is created on the first session, a test can put another in its place
@@ -127,7 +135,7 @@ class RoomCorrectionController(CoreController):
         )
         # keeps two commands from both finding no session of a player and both opening one
         self._sessions_lock = asyncio.Lock()
-        # one analysis at a time on the server, whatever the session
+        # one analysis, combination or design at a time on the server, whatever the session
         self.engine_lock = asyncio.Lock()
 
     async def setup(self, config: CoreConfig) -> None:
@@ -211,7 +219,7 @@ class RoomCorrectionController(CoreController):
         if player.state.volume_control == PLAYER_CONTROL_NONE:
             raise api_error(ActionUnavailable, ErrorCode.NO_VOLUME_CONTROL)
         state = player.state
-        # a session measures one player that plays alone
+        # the test signals and the previews reach the streams of one player that plays alone
         if (
             player.type == PlayerType.GROUP
             or state.synced_to
@@ -244,6 +252,7 @@ class RoomCorrectionController(CoreController):
                 session_dir=session_dir,
             )
             self._add_session(session)
+            session.hold_dsp_live()
         self.logger.info("Started room correction session %s for %s", session_id, player_id)
         model = session.snapshot()
         self.mass.signal_event(
@@ -259,7 +268,7 @@ class RoomCorrectionController(CoreController):
     @api_command("room_correction/session/list", required_scope=Scope.CONFIG_PLAYERS_READ)
     def list_sessions(self, player_id: str | None = None) -> list[SessionModel]:
         """
-        Return the sessions that have not ended.
+        Return the sessions that have not ended or been applied, unsaved results among them.
 
         :param player_id: Only return the sessions of this player.
         """
@@ -345,10 +354,72 @@ class RoomCorrectionController(CoreController):
         session.continue_anyway()
         return session.snapshot()
 
+    @api_command("room_correction/session/finish", required_scope=Scope.CONFIG_PLAYERS_WRITE)
+    def finish_session(self, session_id: str) -> SessionModel:
+        """Compute the result from the spots measured so far, at least one."""
+        session = self._get_session(session_id)
+        session.finish()
+        return session.snapshot()
+
     @api_command("room_correction/session/cancel", required_scope=Scope.CONFIG_PLAYERS_WRITE)
     async def cancel_session(self, session_id: str) -> None:
-        """End a session and put the player's volume, DSP and room correction back."""
+        """
+        End a session that measures and put the player's volume, DSP and room correction back.
+
+        A session that holds a result is refused: `session/discard` gives the result up.
+        """
+        session = self._get_session(session_id)
+        if session.state in RESULT_STATES:
+            raise api_error(InvalidCommand, ErrorCode.INVALID_STATE)
+        await self._end_session(session)
+
+    @api_command("room_correction/session/discard", required_scope=Scope.CONFIG_PLAYERS_WRITE)
+    async def discard_session(self, session_id: str) -> None:
+        """End a session in any state, an unsaved result included."""
         await self._end_session(self._get_session(session_id))
+
+    @api_command("room_correction/session/design", required_scope=Scope.CONFIG_PLAYERS_WRITE)
+    async def design(
+        self,
+        session_id: str,
+        sound: RoomCorrectionSound | None = None,
+        options: dict[RoomCorrectionOption, bool] | None = None,
+    ) -> SessionModel:
+        """
+        Change the sound setting and design options of a session's result.
+
+        Returns once the selected version is designed, a running preview switches to it.
+
+        :param session_id: The session whose result to change.
+        :param sound: The sound setting, None to keep it.
+        :param options: The design options to change, the others keep their value. An unknown
+            one is refused.
+        """
+        session = self._get_session(session_id)
+        await session.set_design(sound, options)
+        return session.snapshot()
+
+    @api_command("room_correction/session/preview", required_scope=Scope.CONFIG_PLAYERS_WRITE)
+    async def preview(
+        self,
+        session_id: str,
+        variant: RoomCorrectionVariant | None,
+        options: dict[RoomCorrectionOption, bool] | None = None,
+    ) -> SessionModel:
+        """
+        Let the player play with a version until the preview ends, without storing it.
+
+        Every version plays at the level its saved profile gets, Off as loud as the selected one.
+
+        :param session_id: The session whose result to preview.
+        :param variant: The version, None to end the preview.
+        :param options: Design options that differ from the result's for this preview only.
+        """
+        session = self._get_session(session_id)
+        await session.set_preview(variant, options)
+        if variant is None:
+            session.release_dsp_live()
+        return session.snapshot()
 
     @api_command("room_correction/profiles/list", required_scope=Scope.CONFIG_PLAYERS_READ)
     def list_profiles(self, player_id: str) -> list[RoomCorrectionProfile]:
@@ -357,6 +428,47 @@ class RoomCorrectionController(CoreController):
             self._listed(profile)
             for profile in self.profiles.player_profiles(self._owner_id(player_id))
         ]
+
+    @api_command("room_correction/profiles/save", required_scope=Scope.CONFIG_PLAYERS_WRITE)
+    async def save_profile(
+        self,
+        session_id: str,
+        variant: RoomCorrectionVariant,
+        name: str | None = None,
+        options: dict[RoomCorrectionOption, bool] | None = None,
+    ) -> RoomCorrectionProfile:
+        """
+        Store a version of a session's result as a profile of its player and play it.
+
+        The profile plays with the result's sound setting and design options, as loud as the
+        version did in the preview. When playback fails to follow, the profile is stored and
+        chosen all the same, its session ends and the error of the playback is raised.
+
+        :param session_id: The session whose result to store.
+        :param variant: The version, `off` for no correction.
+        :param name: The name, with the date added when the player has a profile of that name.
+            Without one, the profile is named after the mode and the day.
+        :param options: Design options that differ from the result's, like in a preview.
+        """
+        session = self._get_session(session_id)
+        name = (name or "").strip() or None
+        saved = await session.profile(variant, options)
+        async with session.lock:
+            # the session may have ended while the version was designed
+            if self.sessions.get(session_id) is not session:
+                raise api_error(InvalidCommand, ErrorCode.UNKNOWN_SESSION)
+            player_id = self._owner_id(session.player_id)
+            name = name or self._default_name(player_id, session.mode)
+            profile = await self.profiles.add(player_id, name, *saved)
+            try:
+                await session.end_preview(follow=False)
+                await self._apply_setting(player_id, True, profile.profile_id)
+            finally:
+                # the profile is stored, so its session ends also when playback failed to follow
+                await self._close_saved(session)
+                await session.delete_folder()
+                self._signal_profiles(player_id)
+            return self._listed(profile)
 
     @api_command("room_correction/profiles/rename", required_scope=Scope.CONFIG_PLAYERS_WRITE)
     async def rename_profile(self, profile_id: str, name: str) -> RoomCorrectionProfile:
@@ -597,6 +709,13 @@ class RoomCorrectionController(CoreController):
         if signal is not None and signal.playing:
             del self._signals[token]
 
+    async def _close_saved(self, session: RoomCorrectionSession) -> None:
+        """Close a session whose result was saved, so no command reaches it any more."""
+        self.sessions.pop(session.session_id, None)
+        self.mass.cancel_timer(_idle_task_id(session.session_id))
+        await session.close_saved()
+        await session.remove_previews()
+
     async def _end_session(
         self,
         session: RoomCorrectionSession,
@@ -609,13 +728,16 @@ class RoomCorrectionController(CoreController):
         :param reason: Error code the cancelled session reports to its clients.
         :param resume_music: Resume the music that measuring stopped.
         """
-        if self.sessions.pop(session.session_id, None) is None:
-            return
-        self.mass.cancel_timer(_idle_task_id(session.session_id))
-        if session.state not in ENDED_STATES:
-            session.error = reason
-            await session.cancel(resume_music)
-        await session.delete_folder()
+        async with session.lock:
+            # a save that held the lock has closed the session
+            if self.sessions.pop(session.session_id, None) is None:
+                return
+            self.mass.cancel_timer(_idle_task_id(session.session_id))
+            if session.state not in ENDED_STATES:
+                session.error = reason
+                await session.cancel(resume_music)
+            await session.remove_previews()
+            await session.delete_folder()
 
     async def _forget_player_sessions(self, player_id: str) -> None:
         """End the sessions of a player that is gone."""
@@ -683,6 +805,13 @@ class RoomCorrectionController(CoreController):
             raise api_error(InvalidCommand, ErrorCode.UNKNOWN_PROFILE)
         return profile
 
+    def _default_name(self, player_id: str, mode: RoomCorrectionMode) -> str:
+        """Return the name of a profile saved without one: its mode and day, with the time when taken."""
+        moment = from_utc_timestamp(utc_timestamp()).astimezone(LOCAL_TIMEZONE)
+        name = f"{mode.value.capitalize()}, {moment.day} {moment:%b}"
+        taken = {profile.name for profile in self.profiles.player_profiles(player_id)}
+        return name if name not in taken else f"{name}, {moment:%H:%M}"
+
     def _owner_id(self, player_id: str) -> str:
         """Return the player whose DSP config holds the room correction of a player."""
         return self.mass.config.get_player_dsp_config_id(player_id)
@@ -692,12 +821,14 @@ class RoomCorrectionController(CoreController):
         Return a session, raising when it is unknown.
 
         :param session_id: The session.
-        :param command: Looked up for a command, which keeps the session from the idle close.
+        :param command: Looked up for a command, which keeps the session from the idle close
+            and the DSP of its player live.
         """
         if (session := self.sessions.get(session_id)) is None:
             raise api_error(InvalidCommand, ErrorCode.UNKNOWN_SESSION)
         if command:
             self._arm_idle_close(session_id)
+            session.hold_dsp_live()
         return session
 
     def _add_session(self, session: RoomCorrectionSession) -> None:
@@ -712,8 +843,12 @@ class RoomCorrectionController(CoreController):
         )
 
     async def _idle_close(self, session_id: str) -> None:
-        """Close a session nobody sent a command for a long time."""
+        """Close a session nobody sent a command for a long time, keeping an unsaved result."""
         if (session := self.sessions.get(session_id)) is None:
+            return
+        if session.unsaved:
+            session.release_dsp_live()
+            await session.end_preview()
             return
         self.logger.info("Closing idle room correction session %s", session_id)
         # nobody may be in the room any more to hear the music come back
@@ -778,8 +913,8 @@ async def _refuse_download(request: web.Request) -> web.Response | None:
 
 
 def _listed_session(session: RoomCorrectionSession) -> bool:
-    """Return True for a session that has not ended."""
-    return session.state not in ENDED_STATES
+    """Return True for a session that has not ended or been applied."""
+    return session.state not in (SessionState.APPLIED, *ENDED_STATES)
 
 
 def _idle_task_id(session_id: str) -> str:

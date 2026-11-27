@@ -102,6 +102,22 @@ class RoomCorrectionStage:
     gain_db: float = 0.0
 
 
+@dataclass(slots=True)
+class RoomCorrectionPreview:
+    """
+    The room correction a preview plays in place of a stored profile.
+
+    :param stage: The correction to play, None for the version without correction.
+    :param gain_db: The gain it plays at.
+    :param stereo_only: The corrections it is compared with play on two channel streams only,
+        any other stream then plays without this one too.
+    """
+
+    stage: RoomCorrectionStage | None = None
+    gain_db: float = 0.0
+    stereo_only: bool = False
+
+
 def room_correction_params(
     stage: RoomCorrectionStage, input_format: AudioFormat
 ) -> list[str | ComplexFilter]:
