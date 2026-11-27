@@ -309,3 +309,18 @@ async def test_a_next_item_that_streams_without_the_stage_is_restarted(next_item
         assert not await audio.hand_over_dsp("player-1")
 
         assert await _peak_of_next(received) == pytest.approx(0.25, rel=0.01)
+
+
+async def test_only_a_stream_with_the_stage_says_the_player_takes_dsp_changes() -> None:
+    """While it plays, a stream with the stage makes its player one that follows a change live."""
+    audio, _stored = _audio(DSP)
+    audio.mark_dsp_live("player-1")
+    idle = audio.has_live_dsp_stage("player-1")
+
+    get_plan = partial(audio.get_player_output_plan, "player-1", PCM_FORMAT, PCM_FORMAT)
+    stream, _rest = audio.get_live_dsp_stream(_tone(), get_plan(), get_plan)
+    async with _playing(stream) as received:
+        await _peak_of_next(received, 0.1)
+        playing = (audio.has_live_dsp_stage("player-1"), audio.has_live_dsp_stage("player-2"))
+
+    assert (idle, playing, audio.has_live_dsp_stage("player-1")) == (False, (True, False), False)

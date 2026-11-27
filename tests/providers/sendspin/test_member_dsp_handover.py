@@ -655,3 +655,20 @@ async def test_a_chain_that_cannot_run_after_a_join_restarts_on_the_next_change(
     assert (await session._sync_member_pipeline("joining")).processor is joining.processor
     assert await session._hand_over_dsp("joining") == LiveDspAnswer(taken=False)
     await joining.finish()
+
+
+async def test_a_session_tells_which_dsp_config_its_members_follow_live(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A member with a pipeline follows its DSP config live, unless the session buffers far ahead."""
+    session = _switching_session()
+    configs = {"changed": _config("changed", 0.5)}
+    monkeypatch.setattr(session, "_read_pipeline_config", lambda player_id, **_: configs[player_id])
+    joining = session._takes_dsp_changes("changed")
+    await session._sync_member_pipeline("changed")
+    switching = (session._takes_dsp_changes("changed"), session._takes_dsp_changes("other"))
+    session._short_buffer = False
+    buffering = session._takes_dsp_changes("changed")
+    await session._clear_member_pipelines()
+
+    assert (joining, switching, buffering) == (False, (True, False), False)
