@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import logging
 import os
 import re
 import secrets
 import shutil
+import zipfile
 from collections import defaultdict
 from contextlib import aclosing
 from dataclasses import dataclass
@@ -15,6 +17,7 @@ from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+import aiofiles
 from aiohttp import web
 from music_assistant_models.auth import Scope
 from music_assistant_models.constants import PLAYER_CONTROL_NONE
@@ -42,6 +45,7 @@ from music_assistant.controllers.webserver.helpers.auth_middleware import (
     get_current_user,
     has_player_access,
     has_scope,
+    player_access_filter,
 )
 from music_assistant.controllers.webserver.helpers.ws_handshake import WebsocketHandshake
 from music_assistant.helpers.api import api_command
@@ -68,6 +72,8 @@ from .constants import (
     PROFILES_DIRNAME,
     PROFILES_ROUTE_PREFIX,
     QUIET_START_VOLUME,
+    RECORDINGS_CHUNK_BYTES,
+    RECORDINGS_ROUTE_PREFIX,
     RESULT_STATES,
     ROOM_CORRECTION_DIRNAME,
     ROOM_FORMAT_VERSION,
@@ -88,7 +94,7 @@ from .models import StoredCalibration, StoredRoom
 from .profiles import ProfileStore, equalizer_apo, write_json
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Coroutine
+    from collections.abc import Buffer, Callable, Collection, Coroutine
     from logging import Logger
 
     from aiohttp.abc import AbstractStreamWriter
@@ -157,6 +163,8 @@ class RoomCorrectionController(CoreController):
         self._unregister: list[Callable[[], None]] = []
         self._file_tasks: set[asyncio.Task[None]] = set()
         self.profiles = ProfileStore(os.path.join(self._storage_dir(), PROFILES_DIRNAME))
+        # the sessions whose folder stays with its recordings, which the zip route serves
+        self._kept_sessions: set[str] = set()
         # per player, keeps two commands from both finding no session of it and both opening one
         self._session_locks: defaultdict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
         # one analysis, combination or design at a time on the server, whatever the session
@@ -174,9 +182,18 @@ class RoomCorrectionController(CoreController):
                     "Skipping %s in the room correction profiles: %s", entry, reason
                 )
         await asyncio.to_thread(shutil.rmtree, self._edits_dir(), ignore_errors=True)
-        await asyncio.to_thread(shutil.rmtree, self._sessions_dir(), ignore_errors=True)
+        await asyncio.to_thread(shutil.rmtree, self._sessions_dir(kept=False), ignore_errors=True)
+        await asyncio.to_thread(
+            _delete_folders_without_profile,
+            self._sessions_dir(kept=True),
+            self.profiles.session_ids(),
+        )
+        self._kept_sessions = await asyncio.to_thread(_folder_names, self._sessions_dir(kept=True))
         self._unregister = [
             self.mass.webserver.register_dynamic_route(CAPTURE_ROUTE, self._handle_capture, "GET"),
+            self.mass.webserver.register_dynamic_route(
+                f"{RECORDINGS_ROUTE_PREFIX}/*", self._serve_recordings, "GET"
+            ),
             self.mass.webserver.register_dynamic_route(
                 f"{PROFILES_ROUTE_PREFIX}/*", self._serve_profile_file, "GET"
             ),
@@ -226,6 +243,7 @@ class RoomCorrectionController(CoreController):
         volume: int | None = None,
         replace: bool = False,
         mono: bool = False,
+        keep_recordings: bool = False,
     ) -> SessionModel:
         """
         Start measuring a player.
@@ -237,6 +255,8 @@ class RoomCorrectionController(CoreController):
         :param replace: End the session the player has, which is refused with `session_exists`
             otherwise.
         :param mono: Measure the player as one speaker even when its output is stereo.
+        :param keep_recordings: Keep the recordings of the measurement once its result is saved
+            as a profile, to download them as a zip.
         """
         self._check_player_access(player_id)
         # scipy and the engine stay off the startup import graph and load off the event loop
@@ -280,8 +300,10 @@ class RoomCorrectionController(CoreController):
             for session in existing:
                 await self._end_session(session, ErrorCode.REPLACED)
             session_id = secrets.token_hex(8)
-            session_dir = os.path.join(self._sessions_dir(), session_id)
+            session_dir = os.path.join(self._sessions_dir(kept=keep_recordings), session_id)
             await asyncio.to_thread(os.makedirs, session_dir, exist_ok=True)
+            if keep_recordings:
+                self._kept_sessions.add(session_id)
             session = session_class(
                 self,
                 engine=await self._get_engine(),
@@ -291,6 +313,7 @@ class RoomCorrectionController(CoreController):
                 channels=channels,
                 volume=volume,
                 session_dir=session_dir,
+                keep_recordings=keep_recordings,
             )
             self._add_session(session)
             session.hold_dsp_live()
@@ -648,7 +671,8 @@ class RoomCorrectionController(CoreController):
             finally:
                 # the profile is stored, so its session ends also when playback failed to follow
                 await self._close_saved(session)
-                await session.delete_folder()
+                if not session.keep_recordings:
+                    await session.delete_folder()
                 self._signal_profiles(player_id)
             return self._listed(profile)
 
@@ -683,13 +707,15 @@ class RoomCorrectionController(CoreController):
     @api_command("room_correction/profiles/delete", required_scope=Scope.CONFIG_PLAYERS_WRITE)
     async def delete_profile(self, profile_id: str) -> None:
         """
-        Delete a profile, switching its player's room correction off when it plays it.
+        Delete a profile and the recordings kept of its measurement once no profile uses them.
 
-        An edit that has the profile open ends with `unknown_profile`.
+        Switches its player's room correction off when it plays the profile, and ends an edit
+        that has it open with `unknown_profile`.
 
         :param profile_id: The profile to delete.
         """
-        player_id = self._get_profile(profile_id).player_id
+        profile = self._get_profile(profile_id)
+        player_id = profile.player_id
         setting = self.get_room_correction(player_id)
         # forgotten before anything is awaited, so no command chooses it again meanwhile
         self.profiles.forget([profile_id])
@@ -708,6 +734,7 @@ class RoomCorrectionController(CoreController):
         finally:
             # also when playback failed to follow, else the profile is back after a restart
             await self._delete_profile_files([profile_id])
+            await self._delete_kept_sessions({profile.session_id})
             self._signal_profiles(player_id)
 
     @api_command("room_correction/get", required_scope=Scope.CONFIG_PLAYERS_READ)
@@ -773,7 +800,9 @@ class RoomCorrectionController(CoreController):
         removed = self.profiles.forget(
             [profile.profile_id for profile in self.profiles.player_profiles(player_id)]
         )
-        self._run_file_task(self._forget_player_sessions(player_id))
+        self._run_file_task(
+            self._forget_player_sessions(player_id, {profile.session_id for profile in removed})
+        )
         if not removed:
             return
         self._run_file_task(self._delete_profile_files([profile.profile_id for profile in removed]))
@@ -788,7 +817,7 @@ class RoomCorrectionController(CoreController):
         :param player_id: The player that goes.
         :param new_player_id: The player that stays.
         """
-        self._run_file_task(self._forget_player_sessions(player_id))
+        self._run_file_task(self._forget_player_sessions(player_id, set()))
         setting = self._setting(player_id)
         self.mass.config.remove(f"{ROOM_CORRECTION_DIRNAME}/{player_id}")
         if not (moved := self.profiles.move(player_id, new_player_id)):
@@ -1013,7 +1042,7 @@ class RoomCorrectionController(CoreController):
         resume_music: bool = True,
     ) -> None:
         """
-        Cancel a session and delete its folder.
+        Cancel a session and delete its folder, with the recordings of its measurement.
 
         :param reason: Error code the cancelled session reports to its clients.
         :param resume_music: Resume the music that measuring stopped.
@@ -1030,12 +1059,27 @@ class RoomCorrectionController(CoreController):
             if session.profile_id is not None:
                 await asyncio.to_thread(shutil.rmtree, session.session_dir, ignore_errors=True)
                 return
+            self._kept_sessions.discard(session.session_id)
             await session.delete_folder()
 
-    async def _forget_player_sessions(self, player_id: str) -> None:
-        """End the sessions of a player that is gone."""
+    async def _forget_player_sessions(self, player_id: str, session_ids: set[str]) -> None:
+        """
+        End the sessions of a player that is gone and delete kept recordings.
+
+        :param player_id: The player.
+        :param session_ids: The measurements its removed profiles were saved from.
+        """
         for session in [s for s in self.sessions.values() if s.player_id == player_id]:
             await self._end_session(session, resume_music=False)
+        await self._delete_kept_sessions(session_ids)
+
+    async def _delete_kept_sessions(self, session_ids: set[str]) -> None:
+        """Delete the kept folders of measurements that no profile uses."""
+        for session_id in (session_ids & self._kept_sessions) - self.profiles.session_ids():
+            self._kept_sessions.discard(session_id)
+            await asyncio.to_thread(
+                shutil.rmtree, Path(self._sessions_dir(kept=True), session_id), ignore_errors=True
+            )
 
     async def _replace_results(self, player_id: str) -> None:
         """
@@ -1195,12 +1239,17 @@ class RoomCorrectionController(CoreController):
         """Return the folder that holds the room correction files."""
         return os.path.join(self.mass.storage_path, ROOM_CORRECTION_DIRNAME)
 
-    def _sessions_dir(self) -> str:
-        """Return the folder of the session folders, in the cache."""
-        return os.path.join(self.mass.cache_path, ROOM_CORRECTION_DIRNAME, SESSIONS_DIRNAME)
+    def _sessions_dir(self, kept: bool) -> str:
+        """Return the folder of the session folders, in the storage for those kept, else the cache."""
+        base = (
+            self._storage_dir()
+            if kept
+            else os.path.join(self.mass.cache_path, ROOM_CORRECTION_DIRNAME)
+        )
+        return os.path.join(base, SESSIONS_DIRNAME)
 
     def _listed(self, profile: StoredProfile) -> RoomCorrectionProfile:
-        """Return a profile as the API lists it, with whether its bands can be downloaded."""
+        """Return a profile as the API lists it, with what of it can be downloaded."""
         return RoomCorrectionProfile(
             profile_id=profile.profile_id,
             name=profile.name,
@@ -1210,11 +1259,64 @@ class RoomCorrectionController(CoreController):
             sound=profile.sound,
             options=profile.options,
             equalizer_apo=equalizer_apo(profile) is not None,
+            recordings_kept=profile.session_id in self._kept_sessions,
         )
+
+    async def _serve_recordings(self, request: web.Request) -> web.StreamResponse:
+        """Serve the folder of a kept session as a zip, to a user who may change players."""
+        if (refusal := await _refuse_download(request, Scope.CONFIG_PLAYERS_WRITE)) is not None:
+            return refusal
+        name = request.path.removeprefix(f"{RECORDINGS_ROUTE_PREFIX}/")
+        session_id = name.removesuffix(".zip")
+        session_dir = Path(self._sessions_dir(kept=True), session_id)
+        if (
+            not name.endswith(".zip")
+            or not session_id.isalnum()
+            or not await asyncio.to_thread(session_dir.is_dir)
+        ):
+            raise web.HTTPNotFound
+        if not self._may_download_recordings(await get_authenticated_user(request), session_id):
+            return web.Response(status=403, text="Not allowed to use this player")
+        files = await asyncio.to_thread(_files_in, session_dir)
+        response = web.StreamResponse(
+            headers={
+                "Content-Type": "application/zip",
+                "Content-Disposition": f'attachment; filename="room-correction-{session_id}.zip"',
+            },
+        )
+        await response.prepare(request)
+        # the archive goes out while it is written, so no copy of the recordings is made
+        written = _ZipChunks()
+        with zipfile.ZipFile(written, "w", zipfile.ZIP_STORED) as archive:
+            for path in files:
+                with archive.open(path.name, "w") as entry:
+                    async with aiofiles.open(path, "rb") as file:
+                        while chunk := await file.read(RECORDINGS_CHUNK_BYTES):
+                            entry.write(chunk)
+                            await response.write(written.take())
+        await response.write(written.take())
+        return response
+
+    def _may_download_recordings(self, user: User | None, session_id: str) -> bool:
+        """
+        Return whether a user may use every player a kept session folder belongs to.
+
+        A folder of no known player goes only to a user who may use every player.
+
+        :param user: The user who asks for the folder.
+        :param session_id: The session the folder was kept of.
+        """
+        if (session := self.sessions.get(session_id)) is not None:
+            player_ids = {session.player_id}
+        else:
+            player_ids = self.profiles.session_player_ids(session_id)
+        if not player_ids:
+            return player_access_filter(user) is None
+        return all(self._may_use_player(user, player_id) for player_id in player_ids)
 
     async def _serve_profile_file(self, request: web.Request) -> web.Response:
         """Serve the taps of a profile as WAV, or its bands as an Equalizer APO configuration."""
-        if (refusal := await _refuse_download(request)) is not None:
+        if (refusal := await _refuse_download(request, Scope.CONFIG_PLAYERS_READ)) is not None:
             return refusal
         profile_id, _, name = request.path.removeprefix(f"{PROFILES_ROUTE_PREFIX}/").partition("/")
         if (profile := self.profiles.get(profile_id)) is None:
@@ -1273,16 +1375,16 @@ class RoomCorrectionController(CoreController):
         return f"{ROOM_CORRECTION_DIRNAME}/{player_id}/setting"
 
 
-async def _refuse_download(request: web.Request) -> web.Response | None:
-    """Return the response that refuses a download to a user who may not read player settings."""
+async def _refuse_download(request: web.Request, scope: Scope) -> web.Response | None:
+    """Return the response that refuses a download to a user without the scope it needs."""
     if (user := await get_authenticated_user(request)) is None:
         return web.Response(
             status=401,
             text="Authentication required",
             headers={"WWW-Authenticate": 'Bearer realm="Music Assistant"'},
         )
-    if not has_scope(user, Scope.CONFIG_PLAYERS_READ):
-        return web.Response(status=403, text="Not allowed to read player settings")
+    if not has_scope(user, scope):
+        return web.Response(status=403, text="Not allowed to download this")
     return None
 
 
@@ -1294,6 +1396,57 @@ def _listed_session(session: RoomCorrectionSession) -> bool:
 def _idle_task_id(session_id: str) -> str:
     """Return the id of the timer that closes an idle session."""
     return f"room_correction_idle_{session_id}"
+
+
+def _folder_names(path: str) -> set[str]:
+    """Return the names of the folders in a folder, none when it is missing (blocking)."""
+    folder = Path(path)
+    return (
+        {child.name for child in folder.iterdir() if child.is_dir()} if folder.is_dir() else set()
+    )
+
+
+def _delete_folders_without_profile(sessions_dir: str, saved: Collection[str]) -> None:
+    """
+    Delete the kept session folders of measurements no profile was saved from (blocking).
+
+    :param sessions_dir: The folder of the session folders.
+    :param saved: The measurements a profile was saved from, whose folders stay.
+    """
+    folder = Path(sessions_dir)
+    if not folder.is_dir():
+        return
+    for child in folder.iterdir():
+        if child.is_dir() and child.name not in saved:
+            shutil.rmtree(child, ignore_errors=True)
+
+
+def _files_in(folder: Path) -> list[Path]:
+    """Return the files of a folder by name (blocking)."""
+    return sorted(path for path in folder.iterdir() if path.is_file())
+
+
+class _ZipChunks(io.RawIOBase):
+    """What a zip archive wrote since it was last taken, for a response to send on."""
+
+    def __init__(self) -> None:
+        """Initialize it empty."""
+        self._chunks: list[bytes] = []
+
+    def writable(self) -> bool:
+        """Return True, the archive writes here."""
+        return True
+
+    def write(self, data: Buffer, /) -> int:
+        """Keep what the archive writes."""
+        self._chunks.append(bytes(data))
+        return len(self._chunks[-1])
+
+    def take(self) -> bytes:
+        """Return what was written since the last call."""
+        data = b"".join(self._chunks)
+        self._chunks = []
+        return data
 
 
 class _SignalFile(web.FileResponse):
