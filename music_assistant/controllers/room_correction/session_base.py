@@ -64,6 +64,8 @@ class SessionBase:
         self.capture: CaptureConnection | None = None
         # what the session shows of a capture client that is gone
         self._last_capture: RoomCorrectionCapture | None = None
+        # held while the session is saved or ended, so that only one of the two happens
+        self.lock = asyncio.Lock()
 
     def snapshot(self) -> SessionModel:
         """Return the session as the API sends it."""

@@ -96,6 +96,22 @@ async def _has_stage(audio: StreamsAudio, allow_stage: bool = True) -> bool:
     return stream is not source
 
 
+async def test_a_held_dsp_stays_live_until_every_hold_is_released() -> None:
+    """A hold gives streams the stage for as long as one of its holders has not let go."""
+    audio, _stored = _audio(DSP)
+    release_first = audio.hold_dsp_live("player-1")
+    release_second = audio.hold_dsp_live("player-1")
+    cast("Any", audio.mass).loop.time.return_value += DSP_LIVE_AFTER_SAVE_SECONDS + 1
+
+    held = await _has_stage(audio)
+    release_first()
+    release_first()
+    held_by_second = await _has_stage(audio)
+    release_second()
+
+    assert (held, held_by_second, await _has_stage(audio)) == (True, True, False)
+
+
 @pytest.mark.parametrize(
     ("since_save", "allow_stage", "has_stage"),
     [
