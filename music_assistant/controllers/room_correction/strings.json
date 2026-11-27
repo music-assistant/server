@@ -16,6 +16,8 @@
     "unknown_variant": "This room correction version is not offered.",
     "too_few_spots": "Measure at least one spot first.",
     "session_exists": "This player already has a room correction measurement.",
-    "no_pair_cancel": "The speaker pair has no bass mode it can cancel."
+    "no_pair_cancel": "The speaker pair has no bass mode it can cancel.",
+    "not_adjustable": "This room correction profile cannot be changed.",
+    "unsaved_result": "Save or discard the unsaved measurement of this player first."
   }
 }
