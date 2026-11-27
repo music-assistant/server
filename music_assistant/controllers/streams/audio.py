@@ -1480,13 +1480,10 @@ class StreamsAudio:
             dsp_config_id = protocol_id
             dsp = self._get_dsp_config(protocol_id)
         room_correction: StoredProfile | None = None
-        if self._room_correction_plays(dsp_config_id, player) and (
-            profile := self.mass.room_correction.playing_profile(dsp_config_id)
-        ):
-            stage = self.mass.room_correction.correction_stage(profile)
-            if room_correction_filters := room_correction_params(stage, input_format):
-                room_correction = profile
-                filter_params.extend(room_correction_filters)
+        correction = self._room_correction_filters(dsp_config_id, player, input_format)
+        if correction is not None:
+            filter_params.extend(correction[0])
+            room_correction = correction[1]
         if (
             player
             and not dsp.enabled
@@ -5603,6 +5600,26 @@ class StreamsAudio:
         if self.mass.room_correction.playing_profile(dsp_config_id) is None:
             return False
         return player is None or not is_grouping_preventing_dsp(player)
+
+    def _room_correction_filters(
+        self, dsp_config_id: str, player: PlayerProtocol | None, input_format: AudioFormat
+    ) -> tuple[list[str | ComplexFilter], StoredProfile] | None:
+        """
+        Return the filter params of the room correction a stream plays, None when it plays none.
+
+        :param dsp_config_id: The player whose room correction it is.
+        :param player: The protocol that streams.
+        :param input_format: The PCM format entering the player's DSP.
+        :return: The params and the stored profile they play.
+        """
+        if not self._room_correction_plays(dsp_config_id, player):
+            return None
+        profile = self.mass.room_correction.playing_profile(dsp_config_id)
+        assert profile is not None
+        params = room_correction_params(
+            self.mass.room_correction.correction_stage(profile), input_format
+        )
+        return (params, profile) if params else None
 
     def _get_dsp_config(self, dsp_config_id: str) -> DSPConfig:
         """Return the DSP config a player streams with: its stored one, off while bypassed."""
