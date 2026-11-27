@@ -666,7 +666,8 @@ A stream can run the player's DSP filters in a filter process of its own, the li
 of the process that encodes the stream. A stream with the stage plays a DSP change without a
 restart. Any other stream runs in one process as before, and a DSP change restarts it. The
 player's room correction runs in that process too, ahead of the filters, and a change of what
-it plays counts as a DSP change.
+it plays counts as a DSP change. A room correction session can switch it and the DSP off in
+memory for a test signal (`set_dsp_bypass`).
 
 A correction can push audio at full scale over full scale, measured up to +1.5 dBFS for a level
 only version, +2.8 dBFS with the bass timing and +4.4 dBFS with the full timing corrected. So

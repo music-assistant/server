@@ -7,6 +7,8 @@ from typing import TYPE_CHECKING, Any, Final
 from music_assistant_models.room_correction import (
     RoomCorrectionCapturePlatform,
     RoomCorrectionErrorCode,
+    RoomCorrectionMode,
+    RoomCorrectionSpotHint,
     RoomCorrectionState,
 )
 
@@ -14,6 +16,7 @@ if TYPE_CHECKING:
     from music_assistant_models.errors import MusicAssistantError
 
 ROOM_CORRECTION_DIRNAME: Final = "room_correction"
+SESSIONS_DIRNAME: Final = "sessions"
 PROFILES_DIRNAME: Final = "profiles"
 PROFILE_FILENAME: Final = "profile.json"
 # the taps a profile plays, at the rate they were designed at
@@ -29,6 +32,8 @@ CAPTURE_ROUTE: Final = "/room_correction/capture"
 # the files of a profile are downloaded here, on the authenticated webserver
 PROFILES_ROUTE_PREFIX: Final = "/room_correction/profiles"
 EQUALIZER_APO_FILENAME: Final = "equalizer_apo.txt"
+# test signals are served from the stream server, which players can reach without credentials
+SIGNAL_ROUTE_PREFIX: Final = "/room_correction"
 
 ANALYSIS_SAMPLE_RATE: Final = 48000
 MIN_CAPTURE_SAMPLE_RATE: Final = 8000
@@ -63,9 +68,69 @@ CAPTURE_WAIT_TIMEOUT: Final = 10.0
 LEVEL_MESSAGES_PER_SECOND: Final = 10
 LEVEL_METER_INTERVAL_SECONDS: Final = 1.0
 
+# silence served ahead of every test signal
+SIGNAL_LEAD_IN_SECONDS: Final = 1.0
+# how long the player may take to report it stopped before it gets its volume back
+PLAYER_STOP_TIMEOUT_SECONDS: Final = 3.0
+# the seat's quieter sweep plays this many volume steps under the test volume, set this long
+# into the silence before it, and the player may take this long to report the new volume
+LEVEL_CHECK_VOLUME_STEPS: Final = 10
+LEVEL_CHECK_VOLUME_AT_SECONDS: Final = 1.0
+LEVEL_CHECK_SETTLE_SECONDS: Final = 1.5
+# a session starts quiet, the user raises the volume on the volume step
+QUIET_START_VOLUME: Final = 1
+# the highest test volume a session starts with, the volume step may go higher
+TEST_VOLUME_CAP: Final = 50
+# the phone check calls the test volume too loud when it turned the sweeps down at least this much
+VOLUME_LOWER_ADVICE_DB: Final = 12.0
+# until a recording told how long the player takes to start, the recording runs on for as long
+# as the analysis searches for the signal: a player may start 10.5 s late, which is that search
+# less the head margin and the lead-in
+SIGNAL_TAIL_SECONDS: Final = 12.0
+# once recordings told how long the player takes to start, the recording covers that and this
+SIGNAL_TAIL_AFTER_DELAY_SECONDS: Final = 1.0
+# how long the recording waits for the player to ask for the signal before it starts anyway
+SIGNAL_FETCH_WAIT_SECONDS: Final = 5.0
+SIGNAL_HEAD_MARGIN_SECONDS: Final = 0.5
+QUIET_CHECK_SECONDS: Final = 3.0
+# the live level step: pink noise plays while the user sets the test volume
+LIVE_LEVEL_SECONDS: Final = 60.0
+LIVE_LEVEL_FLOOR_SECONDS: Final = 1.5
+# the room is sampled this long into the lead-in silence, after the player stopped what it played
+LIVE_LEVEL_FLOOR_OFFSET_SECONDS: Final = 1.0
+LIVE_LEVEL_LEAD_IN_SECONDS: Final = 3.0
+LIVE_LEVEL_WINDOW_SECONDS: Final = 1.0
+LIVE_LEVEL_UPDATE_SECONDS: Final = 0.5
+SHUTDOWN_RESTORE_TIMEOUT: Final = 5.0
 # a session that gets no command for this long is closed
 IDLE_CLOSE_SECONDS: Final = 30 * 60
 
+# the first progress estimate takes a spot's analysis this long, later ones scale it by how
+# long this server took for the last spot
+REFERENCE_SPOT_ANALYSIS_SECONDS: Final = 26.0
+PROGRESS_UPDATE_SECONDS: Final = 1.0
+
+# per session mode: the spots a full result asks for, and the spot after which it is computed
+SPOTS_RECOMMENDED: Final = {RoomCorrectionMode.SEAT: 5, RoomCorrectionMode.ROOM: 3}
+SPOTS_MAX: Final = {RoomCorrectionMode.SEAT: 5, RoomCorrectionMode.ROOM: 8}
+# seat spots stay within arm's reach of the seat, room spots are other places people listen
+SPOT_HINTS: Final = {
+    RoomCorrectionMode.SEAT: (
+        RoomCorrectionSpotHint.SEAT,
+        RoomCorrectionSpotHint.LEFT,
+        RoomCorrectionSpotHint.RIGHT,
+        RoomCorrectionSpotHint.FORWARD,
+        RoomCorrectionSpotHint.BACK,
+    ),
+    RoomCorrectionMode.ROOM: (RoomCorrectionSpotHint.SEAT,),
+}
+
+# the title players show while a test signal plays
+SIGNAL_TITLE: Final = "Room correction"
+
+
+# how long the user takes to move to the next spot and hold the phone still there
+MOVE_SECONDS: Final = 15.0
 
 SessionState = RoomCorrectionState
 
@@ -82,9 +147,12 @@ TRANSLATION_OWNER: Final = "core.room_correction"
 # the English message of each error a command raises, translated under "errors" in strings.json
 ERROR_MESSAGES: Final[dict[ErrorCode, str]] = {
     ErrorCode.UNKNOWN_PROFILE: "This room correction profile does not exist.",
+    ErrorCode.NO_VOLUME_CONTROL: "Room correction needs a player whose volume can be set.",
     ErrorCode.GROUPED_PLAYER: (
         "Ungroup the player first, room correction works on a player that plays alone."
     ),
+    ErrorCode.NO_CAPTURE: "No microphone is connected to the measurement.",
+    ErrorCode.INVALID_STATE: "The measurement cannot do this right now.",
     ErrorCode.UNKNOWN_SESSION: "This measurement does not exist.",
     ErrorCode.SESSION_EXISTS: "This player already has a room correction measurement.",
 }

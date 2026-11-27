@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
-from .session_base import SessionBase, StepError
+from .measuring import Measuring
+from .session_base import StepError
 
 __all__ = ["RoomCorrectionSession", "StepError"]
 
 
-class RoomCorrectionSession(SessionBase):
-    """One measurement session of one player, with its capture client."""
+class RoomCorrectionSession(Measuring):
+    """One measurement of one player, from the phone check to the last spot."""

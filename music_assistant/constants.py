@@ -195,6 +195,7 @@ CONF_IDLE_POWER_OFF: Final[str] = "idle_power_off"
 CONF_POWER_CONTROL_CUTS_POWER: Final[str] = "power_control_cuts_power"
 CONF_POWER_ON_STARTUP_TIME: Final[str] = "power_on_startup_time"
 CONF_PLAY_MEDIA_OVERRIDES_GROUP: Final[str] = "play_media_overrides_group"
+CONF_ROOM_CORRECTION_MONO: Final[str] = "room_correction_mono"
 CONF_GROUP_MEMBERS: Final[str] = "group_members"
 CONF_DYNAMIC_GROUP_MEMBERS: Final[str] = "dynamic_members"
 CONF_HIDE_IN_UI: Final[str] = "hide_in_ui"
@@ -531,6 +532,14 @@ CONF_ENTRY_PLAY_MEDIA_OVERRIDES_GROUP = ConfigEntry(
     default_value=True,
     category="generic",
     advanced=False,
+)
+
+CONF_ENTRY_ROOM_CORRECTION_MONO = ConfigEntry(
+    key=CONF_ROOM_CORRECTION_MONO,
+    type=ConfigEntryType.BOOLEAN,
+    default_value=False,
+    category="room_correction",
+    advanced=True,
 )
 
 CONF_ENTRY_MIN_VOLUME = ConfigEntry(
