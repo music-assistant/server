@@ -52,6 +52,7 @@ from music_assistant.helpers.room_correction.models import (
     Issue,
     LiveLevel,
     PEQBand,
+    RoomChannel,
     ScheduleSpec,
 )
 from music_assistant.helpers.room_correction.models import FIRDesign as FIRVariantDesign
@@ -357,7 +358,7 @@ class Engine(Protocol):
         The timing versions keep the all-pass designed for the default target with the same
         options.
 
-        :param state: `RoomResult.state`.
+        :param state: `RoomResult.state`, or what `load_room` returned.
         :param variants: The versions to design.
         :param target: The target to correct to.
         :param options: The design options.
@@ -369,7 +370,7 @@ class Engine(Protocol):
         """
         Return the room state of a result as JSON-safe data.
 
-        :param state: `RoomResult.state`.
+        :param state: `RoomResult.state`, or what `load_room` returned.
         :param options: The design options whose all-passes to keep, the others are left out.
         """
 
@@ -377,15 +378,18 @@ class Engine(Protocol):
         """
         Drop what the room state keeps for other design options than these and the defaults.
 
-        :param state: `RoomResult.state`.
+        :param state: `RoomResult.state`, or what `load_room` returned.
         :param options: The design options the result is designed for now.
         """
+
+    def load_room(self, data: dict[str, Any]) -> Any:
+        """Return the room state `dump_room` stored, raising ValueError when it is unusable."""
 
     def follows_speaker(self, state: Any, options: DesignOptions) -> bool:
         """
         Return True when Neutral, Warm and Bright follow the speaker's own slope.
 
-        :param state: `RoomResult.state`.
+        :param state: `RoomResult.state`, or what `load_room` returned.
         :param options: The design options.
         """
 
@@ -547,6 +551,14 @@ class RoomCorrectionEngine(Engine):
     @override
     def forget(self, state: Any, options: DesignOptions) -> None:
         cast("_RoomState", state).forget([options, DesignOptions()])
+
+    @override
+    def load_room(self, data: dict[str, Any]) -> Any:
+        try:
+            stored = StoredRoomState.from_dict(data)
+        except LookupError as err:
+            raise ValueError("unreadable room") from err
+        return _RoomState.load(stored)
 
     @override
     def follows_speaker(self, state: Any, options: DesignOptions) -> bool:
@@ -788,6 +800,59 @@ class _RoomState:
                 for key, taps in self.allpasses.items()
                 if key[:-1] == allpass_prefix
             ],
+        )
+
+    @classmethod
+    def load(cls, stored: StoredRoomState) -> _RoomState:
+        """Rebuild the state `dump` stored, raising ValueError when it is unusable."""
+        if stored.format_version != ROOM_ENGINE_FORMAT_VERSION:
+            raise ValueError("unknown room format")
+        freq_hz = _unpack(stored.room.freq_hz)
+        channels = {
+            channel: RoomChannel(
+                mag_db=_checked(_unpack(item.mag_db), len(freq_hz)),
+                confidence=_checked(_unpack(item.confidence), len(freq_hz)),
+                delay_s=item.delay_s,
+                level_db=item.level_db,
+                irs=[_unpack(ir) for ir in item.irs],
+                onset_index=item.onset_index,
+                spot_delays_s=item.spot_delays_s,
+                own_bass=(
+                    None
+                    if item.own_bass is None
+                    else _checked(_unpack(item.own_bass), len(freq_hz)) > 0
+                ),
+            )
+            for channel, item in stored.room.channels.items()
+        }
+        if not channels:
+            raise ValueError("a room without channels")
+        room = CombinedRoom(
+            freq_hz=freq_hz,
+            channels=channels,
+            spots_used=stored.room.spots_used,
+            spots_dropped=[],
+            fs=stored.room.fs,
+            mode="room" if stored.room.mode == "room" else "seat",
+            phase_usable=all(channel.irs for channel in channels.values()),
+        )
+        return cls(
+            room=room,
+            mic="native",
+            modes=stored.modes,
+            pairs=[
+                PairCancel(
+                    freq_hz=pair.freq_hz,
+                    feed={channel: _unpack(feed) for channel, feed in pair.feed.items()},
+                    cut=pair.cut,
+                    fraction=pair.fraction,
+                    spread_db=pair.spread_db,
+                    spread_deg=pair.spread_deg,
+                    stable=pair.stable,
+                )
+                for pair in stored.pairs
+            ],
+            allpasses={tuple(item.key): _unpack(item.taps) for item in stored.allpasses},
         )
 
 
@@ -1056,6 +1121,24 @@ def _pack(values: npt.ArrayLike, kind: str = "f8") -> str:
     """Return an array as base64 of little endian floats, prefixed with their kind."""
     raw = np.asarray(values, dtype=f"<{kind}").tobytes()
     return f"{kind}:{base64.b64encode(raw).decode()}"
+
+
+def _unpack(text: str) -> FloatArray:
+    """Return an array `_pack` stored, raising ValueError when it is not one."""
+    kind, payload = text.split(":", 1)
+    if kind not in ("f4", "f8"):
+        raise ValueError(f"unknown array kind {kind}")
+    values = np.frombuffer(base64.b64decode(payload, validate=True), dtype=f"<{kind}")
+    if not np.all(np.isfinite(values)):
+        raise ValueError("array with non-finite values")
+    return values.astype(np.float64)
+
+
+def _checked(values: FloatArray, length: int) -> FloatArray:
+    """Return `values`, raising ValueError when it does not have `length` entries."""
+    if len(values) != length:
+        raise ValueError(f"{len(values)} values where {length} were expected")
+    return values
 
 
 def _fir_design(design: FIRVariantDesign) -> FIRDesign:

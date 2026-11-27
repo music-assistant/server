@@ -32,6 +32,8 @@ class ProfileCorrection(DataClassDictMixin):
     sample_rate: int
     channels: int
     delay_samples: int
+    # counts the changes of the taps, which each get a new file
+    revision: int = 0
 
 
 @dataclass(kw_only=True)

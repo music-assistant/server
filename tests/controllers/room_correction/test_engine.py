@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from dataclasses import replace
 from typing import Any
 
@@ -405,3 +406,16 @@ def test_result_tells_that_a_speaker_processes_its_own_bass(level_dependent: boo
     result = _bass_result(level_dependent=level_dependent)
 
     assert result.data.speaker_bass is level_dependent
+
+
+def test_stored_room_keeps_the_own_bass_mark() -> None:
+    """room.json keeps where the speaker processes its bass."""
+    engine = RoomCorrectionEngine()
+    state = _bass_result(level_dependent=True).state
+    stored = json.loads(json.dumps(engine.dump_room(state, DesignOptions())))
+
+    loaded = engine.load_room(stored)
+
+    np.testing.assert_array_equal(
+        loaded.room.channels["FL"].own_bass, state.room.channels["FL"].own_bass
+    )

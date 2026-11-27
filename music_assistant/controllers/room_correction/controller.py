@@ -7,6 +7,7 @@ import os
 import re
 import secrets
 import shutil
+from collections import defaultdict
 from contextlib import aclosing
 from dataclasses import dataclass
 from functools import partial
@@ -48,12 +49,14 @@ from music_assistant.helpers.audio import get_mime_type
 from music_assistant.helpers.datetime import LOCAL_TIMEZONE, from_utc_timestamp, utc_timestamp
 from music_assistant.helpers.dsp import RoomCorrectionStage
 from music_assistant.helpers.ffmpeg import get_ffmpeg_stream
+from music_assistant.helpers.json import json_loads
 from music_assistant.helpers.util import import_module_in_thread
 from music_assistant.models.core_controller import CoreController
 
 from .constants import (
     CAPTURE_ROUTE,
     CORRECTION_FILENAME,
+    EDITS_DIRNAME,
     ENDED_STATES,
     EQUALIZER_APO_FILENAME,
     IDLE_CLOSE_SECONDS,
@@ -62,6 +65,7 @@ from .constants import (
     QUIET_START_VOLUME,
     RESULT_STATES,
     ROOM_CORRECTION_DIRNAME,
+    ROOM_FORMAT_VERSION,
     SESSIONS_DIRNAME,
     SHUTDOWN_RESTORE_TIMEOUT,
     SIGNAL_ROUTE_PREFIX,
@@ -71,10 +75,12 @@ from .constants import (
     SessionState,
     api_error,
 )
+from .models import StoredRoom
 from .profiles import ProfileStore, equalizer_apo
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Coroutine
+    from logging import Logger
 
     from aiohttp.abc import AbstractStreamWriter
     from music_assistant_models.config_entries import CoreConfig
@@ -83,12 +89,13 @@ if TYPE_CHECKING:
 
     from .capture import CaptureHandler
     from .engine import Engine
-    from .models import StoredProfile
+    from .models import ProfileDetails, StoredProfile
     from .session import RoomCorrectionSession
 
 # the codecs a player's output codec setting offers
 SIGNAL_CODECS = (ContentType.FLAC, ContentType.WAV, ContentType.MP3, ContentType.AAC)
 UNSAFE_FILENAME_CHARS = re.compile(r"[^A-Za-z0-9_.-]+")
+MEASURABLE_CHANNELS = ("FL", "FR", "ALL")
 SENT_RANGE = re.compile(r"bytes (\d+)-(\d+)/(\d+)")
 
 
@@ -133,8 +140,8 @@ class RoomCorrectionController(CoreController):
         self.profiles = ProfileStore(
             os.path.join(mass.storage_path, ROOM_CORRECTION_DIRNAME, PROFILES_DIRNAME)
         )
-        # keeps two commands from both finding no session of a player and both opening one
-        self._sessions_lock = asyncio.Lock()
+        # per player, keeps two commands from both finding no session of it and both opening one
+        self._session_locks: defaultdict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
         # one analysis, combination or design at a time on the server, whatever the session
         self.engine_lock = asyncio.Lock()
 
@@ -142,6 +149,7 @@ class RoomCorrectionController(CoreController):
         """Load the stored profiles and register the capture, download and test signal routes."""
         for entry, reason in (await self.profiles.load()).items():
             self.logger.warning("Skipping %s in the room correction profiles: %s", entry, reason)
+        await asyncio.to_thread(shutil.rmtree, self._edits_dir(), ignore_errors=True)
         await asyncio.to_thread(shutil.rmtree, self._sessions_dir(), ignore_errors=True)
         self._unregister = [
             self.mass.webserver.register_dynamic_route(CAPTURE_ROUTE, self._handle_capture, "GET"),
@@ -230,7 +238,7 @@ class RoomCorrectionController(CoreController):
             raise api_error(ActionUnavailable, ErrorCode.GROUPED_PLAYER)
         _validate_volume(volume)
         volume = QUIET_START_VOLUME if volume is None else min(volume, TEST_VOLUME_CAP)
-        async with self._sessions_lock:
+        async with self._session_locks[player_id]:
             existing = [s for s in self.sessions.values() if s.player_id == player_id]
             if not replace and (listed := [s for s in existing if _listed_session(s)]):
                 raise api_error(
@@ -259,6 +267,63 @@ class RoomCorrectionController(CoreController):
             EventType.ROOM_CORRECTION_SESSION_UPDATED, object_id=session_id, data=model
         )
         return model
+
+    @api_command("room_correction/profiles/edit", required_scope=Scope.CONFIG_PLAYERS_WRITE)
+    async def edit_profile(self, profile_id: str) -> SessionModel:
+        """
+        Open a saved profile to change its sound, version or design options.
+
+        Returns a session with its result, set to what the profile plays. Saving it changes the
+        profile in place.
+
+        :param profile_id: The profile to change.
+        """
+        session_class: type[RoomCorrectionSession] = (
+            await import_module_in_thread(".session", __package__)
+        ).RoomCorrectionSession
+        profile = self._get_profile(profile_id)
+        player_id = profile.player_id
+        if self.mass.players.get_player(player_id) is None:
+            raise PlayerUnavailableError(f"Player {player_id} is not available")
+        room_path = Path(self.profiles.room_path(profile_id))
+        room = await asyncio.to_thread(_read_room, room_path, self.logger)
+        if (
+            room is None
+            or room.format_version != ROOM_FORMAT_VERSION
+            or not _is_channel_list(room.channels)
+        ):
+            raise api_error(ActionUnavailable, ErrorCode.NOT_ADJUSTABLE)
+        async with self._session_locks[player_id]:
+            await self._replace_results(player_id)
+            session_id = secrets.token_hex(8)
+            session_dir = os.path.join(self._edits_dir(), session_id)
+            await asyncio.to_thread(os.makedirs, session_dir, exist_ok=True)
+            session = session_class(
+                self,
+                engine=await self._get_engine(),
+                session_id=session_id,
+                player_id=player_id,
+                mode=(
+                    RoomCorrectionMode.ROOM
+                    if room.mode == RoomCorrectionMode.ROOM
+                    else RoomCorrectionMode.SEAT
+                ),
+                channels=room.channels,
+                # an edit session never plays test signals
+                volume=0,
+                session_dir=session_dir,
+            )
+            try:
+                await session.edit(profile, room)
+            except ValueError as err:
+                await asyncio.to_thread(shutil.rmtree, session_dir, ignore_errors=True)
+                self.logger.warning(
+                    "Room correction profile %s cannot be changed: %s", profile_id, err
+                )
+                raise api_error(ActionUnavailable, ErrorCode.NOT_ADJUSTABLE) from err
+            self._add_session(session)
+            session.hold_dsp_live()
+        return session.snapshot()
 
     @api_command("room_correction/session/get", required_scope=Scope.CONFIG_PLAYERS_READ)
     def get_session(self, session_id: str) -> SessionModel:
@@ -444,19 +509,27 @@ class RoomCorrectionController(CoreController):
         version did in the preview. When playback fails to follow, the profile is stored and
         chosen all the same, its session ends and the error of the playback is raised.
 
+        A session of `profiles/edit` changes its profile instead, which stays on or off as it
+        was.
+
         :param session_id: The session whose result to store.
         :param variant: The version, `off` for no correction.
         :param name: The name, with the date added when the player has a profile of that name.
-            Without one, the profile is named after the mode and the day.
+            Without one, a new profile is named after the mode and the day, and an edit session
+            keeps the profile's name.
         :param options: Design options that differ from the result's, like in a preview.
         """
         session = self._get_session(session_id)
         name = (name or "").strip() or None
+        if session.profile_id is not None:
+            self._get_profile(session.profile_id)
         saved = await session.profile(variant, options)
         async with session.lock:
             # the session may have ended while the version was designed
             if self.sessions.get(session_id) is not session:
                 raise api_error(InvalidCommand, ErrorCode.UNKNOWN_SESSION)
+            if session.profile_id is not None:
+                return await self._save_edit(session, session.profile_id, name, *saved)
             player_id = self._owner_id(session.player_id)
             name = name or self._default_name(player_id, session.mode)
             profile = await self.profiles.add(player_id, name, *saved)
@@ -709,6 +782,35 @@ class RoomCorrectionController(CoreController):
         if signal is not None and signal.playing:
             del self._signals[token]
 
+    async def _save_edit(
+        self,
+        session: RoomCorrectionSession,
+        profile_id: str,
+        name: str | None,
+        details: ProfileDetails,
+        correction: bytes,
+        room: StoredRoom,
+    ) -> RoomCorrectionProfile:
+        """Store the result of an edit session in its profile and play it where it plays."""
+        try:
+            profile = await self.profiles.update(profile_id, details, correction, room, name)
+        except KeyError as err:
+            raise api_error(InvalidCommand, ErrorCode.UNKNOWN_PROFILE) from err
+        player_id = profile.player_id
+        try:
+            previewed = session.preview is not None
+            await session.end_preview(follow=False)
+            playing_profile = self.playing_profile(player_id)
+            playing = playing_profile is not None and playing_profile.profile_id == profile_id
+            if previewed or playing:
+                await self.mass.config.follow_dsp_change(player_id)
+        finally:
+            # the profile is changed, so its session ends also when playback failed to follow
+            await self._close_saved(session)
+            await asyncio.to_thread(shutil.rmtree, session.session_dir, ignore_errors=True)
+            self._signal_profiles(player_id)
+        return self._listed(profile)
+
     async def _close_saved(self, session: RoomCorrectionSession) -> None:
         """Close a session whose result was saved, so no command reaches it any more."""
         self.sessions.pop(session.session_id, None)
@@ -737,12 +839,29 @@ class RoomCorrectionController(CoreController):
                 session.error = reason
                 await session.cancel(resume_music)
             await session.remove_previews()
+            if session.profile_id is not None:
+                await asyncio.to_thread(shutil.rmtree, session.session_dir, ignore_errors=True)
+                return
             await session.delete_folder()
 
     async def _forget_player_sessions(self, player_id: str) -> None:
         """End the sessions of a player that is gone."""
         for session in [s for s in self.sessions.values() if s.player_id == player_id]:
             await self._end_session(session, resume_music=False)
+
+    async def _replace_results(self, player_id: str) -> None:
+        """
+        End the result sessions of a player, which an edited result replaces.
+
+        :raises InvalidCommand: While the player measures or has an unsaved result.
+        """
+        earlier = [session for session in self.sessions.values() if session.player_id == player_id]
+        if any(session.unsaved for session in earlier):
+            raise api_error(InvalidCommand, ErrorCode.UNSAVED_RESULT)
+        if any(session.state not in (*RESULT_STATES, *ENDED_STATES) for session in earlier):
+            raise api_error(InvalidCommand, ErrorCode.INVALID_STATE)
+        for session in earlier:
+            await self._end_session(session, ErrorCode.REPLACED)
 
     async def _get_engine(self) -> Engine:
         """Return the measurement engine, loaded when the first session needs it."""
@@ -893,6 +1012,10 @@ class RoomCorrectionController(CoreController):
             )
         raise web.HTTPNotFound
 
+    def _edits_dir(self) -> str:
+        """Return the folder the edit sessions keep their previews in."""
+        return os.path.join(self.mass.cache_path, ROOM_CORRECTION_DIRNAME, EDITS_DIRNAME)
+
     @staticmethod
     def _setting_key(player_id: str) -> str:
         """Return the config key of a player's room correction setting."""
@@ -951,3 +1074,19 @@ def _validate_volume(volume: int | None) -> None:
     """Raise when a test volume is given but is not a volume from 1 to 100."""
     if volume is not None and (not isinstance(volume, int) or not 1 <= volume <= 100):
         raise InvalidDataError(f"Invalid volume: {volume}")
+
+
+def _is_channel_list(channels: list[str]) -> bool:
+    """Return True for a list of speakers a session can measure."""
+    return bool(channels) and all(channel in MEASURABLE_CHANNELS for channel in channels)
+
+
+def _read_room(path: Path, logger: Logger) -> StoredRoom | None:
+    """Return the room.json in a file, None when it is missing or unreadable (blocking)."""
+    try:
+        return StoredRoom.from_dict(json_loads(path.read_text()))
+    except FileNotFoundError:
+        return None
+    except (OSError, LookupError, ValueError) as err:
+        logger.warning("Cannot read %s: %s", path, err)
+        return None
