@@ -1043,6 +1043,7 @@
   "core.players.manifest.description": "Configuration of the core player management module",
   "core.players.manifest.name": "Players",
   "core.room_correction.errors.grouped_player": "Ungroup the player first, room correction works on a player that plays alone.",
+  "core.room_correction.errors.invalid_calibration": "The microphone calibration file cannot be read.",
   "core.room_correction.errors.invalid_state": "The measurement cannot do this right now.",
   "core.room_correction.errors.no_capture": "No microphone is connected to the measurement.",
   "core.room_correction.errors.no_pair_cancel": "The speaker pair has no bass mode it can cancel.",

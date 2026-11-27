@@ -491,6 +491,7 @@ class Result(Measuring):
                 self._spots_ok,
                 capture.platform if capture else None,
                 self.mode,
+                calibration=self._calibration_curve,
                 on_designing=self._on_designing,
             )
         )
