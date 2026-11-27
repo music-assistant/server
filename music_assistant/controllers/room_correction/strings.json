@@ -5,7 +5,10 @@
   },
   "errors": {
     "unknown_profile": "This room correction profile does not exist.",
+    "no_volume_control": "Room correction needs a player whose volume can be set.",
     "grouped_player": "Ungroup the player first, room correction works on a player that plays alone.",
+    "no_capture": "No microphone is connected to the measurement.",
+    "invalid_state": "The measurement cannot do this right now.",
     "unknown_session": "This measurement does not exist.",
     "session_exists": "This player already has a room correction measurement."
   }

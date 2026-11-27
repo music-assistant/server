@@ -50,6 +50,7 @@ from music_assistant.constants import (
     CONF_ENTRY_PLAYER_ICON_GROUP,
     CONF_ENTRY_POWER_CONTROL_CUTS_POWER,
     CONF_ENTRY_POWER_ON_STARTUP_TIME,
+    CONF_ENTRY_ROOM_CORRECTION_MONO,
     CONF_ENTRY_SAMPLE_RATES,
     CONF_ENTRY_TTS_PRE_ANNOUNCE,
     CONF_EXPOSE_PLAYER_TO_HA,
@@ -1415,6 +1416,7 @@ class PlayerConfigMixin:
             CONF_ENTRY_ANNOUNCE_VOLUME_MAX,
             # play_media-on-self preference (only relevant to non-group players)
             CONF_ENTRY_PLAY_MEDIA_OVERRIDES_GROUP,
+            CONF_ENTRY_ROOM_CORRECTION_MONO,
         ]
         return entries
 
