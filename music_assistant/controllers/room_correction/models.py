@@ -11,6 +11,7 @@ from music_assistant_models.dsp import (  # noqa: TC002 - mashumaro resolves fie
     ParametricEQBand,
 )
 from music_assistant_models.room_correction import (
+    RoomCorrectionCalibration,
     RoomCorrectionCentering,
     RoomCorrectionChannelTiming,
     RoomCorrectionEarlySound,
@@ -114,3 +115,18 @@ class StoredRoom(DataClassDictMixin):
     loudness_reference_db: float
     # the engine's room state, which only the engine reads
     engine: dict[str, Any]
+
+
+@dataclass(kw_only=True)
+class StoredCalibration(DataClassDictMixin):
+    """A stored microphone calibration file."""
+
+    calibration_id: str
+    name: str
+    added_at: float
+    # (frequency in Hz, dB) points
+    curve: list[tuple[float, float]]
+
+    def to_model(self) -> RoomCorrectionCalibration:
+        """Return the calibration as the API sends it, without its curve."""
+        return RoomCorrectionCalibration(calibration_id=self.calibration_id, name=self.name)
