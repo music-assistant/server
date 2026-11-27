@@ -70,6 +70,7 @@ if TYPE_CHECKING:
 
     from .capture import CaptureConnection
     from .engine import Engine, LevelStepResult, StepResult, StimulusSignal
+    from .models import StoredCalibration
 
 
 class Measuring(PlayerControl):
@@ -80,6 +81,7 @@ class Measuring(PlayerControl):
         *args: Any,
         engine: Engine,
         channels: list[str],
+        calibration: StoredCalibration | None = None,
         **kwargs: Any,
     ) -> None:
         """
@@ -87,10 +89,13 @@ class Measuring(PlayerControl):
 
         :param engine: The measurement engine.
         :param channels: The speakers to measure.
+        :param calibration: The stored calibration of the microphone with its curve, None for a
+            microphone without one.
         """
         super().__init__(*args, **kwargs)
         self.engine = engine
         self.channels = channels
+        self.calibration = calibration
         # the spot to measure next
         self.next_spot = 0
         self.spots_recommended = SPOTS_RECOMMENDED[self.mode]
@@ -174,6 +179,7 @@ class Measuring(PlayerControl):
             can_continue_anyway=self.can_continue_anyway,
             volume=self.volume,
             measurement_seconds_left=self._measurement_seconds_left(),
+            calibration=self.calibration.to_model() if self.calibration else None,
             checks=self.checks,
             issues=self.issues,
             spots=self.spots,
@@ -212,6 +218,19 @@ class Measuring(PlayerControl):
         self.issues = []
         if self.state == SessionState.LEVEL:
             self.mass.create_task(self._set_test_volume())
+        self._notify()
+
+    def set_calibration(self, calibration: StoredCalibration | None) -> None:
+        """
+        Change the calibration of the microphone, before the first spot is kept.
+
+        :param calibration: The stored calibration with its curve, None for a microphone without
+            one.
+        """
+        self._require_state((SessionState.WAITING_FOR_MIC, SessionState.LEVEL, *IDLE_STATES))
+        if self._spots_kept:
+            raise api_error(InvalidCommand, ErrorCode.INVALID_STATE)
+        self.calibration = calibration
         self._notify()
 
     def start_level(self) -> None:
@@ -287,6 +306,11 @@ class Measuring(PlayerControl):
         """
         await self._stop(resume_music)
         await super().cancel()
+
+    @property
+    def _calibration_curve(self) -> list[tuple[float, float]] | None:
+        """Return the (frequency in Hz, dB) points of the microphone calibration, if any."""
+        return self.calibration.curve if self.calibration else None
 
     @property
     def _phone_check_refused(self) -> bool:

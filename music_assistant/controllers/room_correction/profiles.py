@@ -164,7 +164,7 @@ class ProfileStore:
             profile = self._index[profile_id]
             name = self._unique_name(profile.player_id, name, profile.created_at, profile_id)
             await asyncio.to_thread(
-                _write_json, self._profile_path(profile_id), replace(profile, name=name).to_dict()
+                write_json, self._profile_path(profile_id), replace(profile, name=name).to_dict()
             )
             # a delete that came in while writing removes the folder once the lock is free
             if profile_id not in self._index:
@@ -192,7 +192,7 @@ class ProfileStore:
         async with self._files_lock:
             if (profile := self._index.get(profile_id)) is not None:
                 await asyncio.to_thread(
-                    _write_json, self._profile_path(profile_id), profile.to_dict()
+                    write_json, self._profile_path(profile_id), profile.to_dict()
                 )
 
     async def delete_files(self, profile_ids: list[str]) -> None:
@@ -329,8 +329,8 @@ def _write_profile(
     Path(f"{correction_path}.tmp").write_bytes(correction)
     Path(f"{correction_path}.tmp").replace(correction_path)
     if room is not None:
-        _write_json(os.path.join(profile_dir, ROOM_FILENAME), room.to_dict())
-    _write_json(os.path.join(profile_dir, PROFILE_FILENAME), profile.to_dict())
+        write_json(os.path.join(profile_dir, ROOM_FILENAME), room.to_dict())
+    write_json(os.path.join(profile_dir, PROFILE_FILENAME), profile.to_dict())
     # the taps before these stay for a stream that is about to open them
     kept = {correction_path.name, _correction_filename(profile, before=1)}
     for taps in Path(profile_dir).glob("correction*.wav"):
@@ -349,7 +349,7 @@ def _correction_filename(profile: StoredProfile, before: int = 0) -> str:
     return CORRECTION_FILENAME if revision <= 0 else f"correction_{revision}.wav"
 
 
-def _write_json(path: str, data: dict[str, Any]) -> None:
+def write_json(path: str, data: dict[str, Any]) -> None:
     """Write JSON to a file through a temporary file, so a reader never sees half of it (blocking)."""
     Path(f"{path}.tmp").write_text(json_dumps(data), encoding="utf-8")
     Path(f"{path}.tmp").replace(path)

@@ -80,14 +80,14 @@ def _hold_profile_writes(
 ) -> tuple[threading.Event, threading.Event]:
     """Hold the next write of a profile.json until released, telling when it has started."""
     started, release = threading.Event(), threading.Event()
-    write_json = profiles_module._write_json
+    write_json = profiles_module.write_json
 
     def _write_held(path: str, data: dict[str, Any]) -> None:
         started.set()
         release.wait()
         write_json(path, data)
 
-    monkeypatch.setattr(profiles_module, "_write_json", _write_held)
+    monkeypatch.setattr(profiles_module, "write_json", _write_held)
     return started, release
 
 
