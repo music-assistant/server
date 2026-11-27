@@ -30,6 +30,7 @@ type IssueCode = Literal[
     "speaker_limiter",
     "level_dependent",
     "speaker_changed",
+    "same_spot",
 ]
 type EventKind = Literal["marker", "sweep", "end_marker", "noise_step"]
 type LevelHint = Literal["not_heard", "too_quiet", "good", "too_loud"]

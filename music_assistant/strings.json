@@ -271,6 +271,10 @@
       "label": "Play media overrides active group",
       "description": "When this player is part of a group, playing something new on it takes it out of the group and plays it on this player alone. Turn this off to play it on the whole group instead."
     },
+    "room_correction_mono": {
+      "label": "Measure room correction as one speaker",
+      "description": "Measure and correct this player as one channel even when its output is stereo, for a speaker that plays a stereo stream from one driver."
+    },
     "preview_note": {
       "label": "Please note that this feature/provider is still in early stages. \n\nFunctionality may still be limited and/or bugs may occur!"
     },
@@ -573,7 +577,8 @@
     "debug": "Debug",
     "server": "Server",
     "recommendations": "Recommendations",
-    "account_access": "Account access"
+    "account_access": "Account access",
+    "room_correction": "Room correction"
   },
   "media": {
     "genre": {

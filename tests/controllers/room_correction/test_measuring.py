@@ -1,0 +1,1455 @@
+"""Tests for the measuring steps of a room correction session and what they do with the player."""
+
+from __future__ import annotations
+
+import asyncio
+import threading
+from pathlib import Path
+from types import SimpleNamespace
+from typing import TYPE_CHECKING, Any, cast
+from unittest.mock import AsyncMock, MagicMock
+
+import numpy as np
+import pytest
+import soundfile as sf
+from aiohttp import ClientSession, web
+from aiohttp.test_utils import TestClient, TestServer
+from music_assistant_models.dsp import AudioChannel
+from music_assistant_models.enums import (
+    ChannelLayout,
+    ContentType,
+    EventType,
+    PlaybackState,
+    PlayerType,
+)
+from music_assistant_models.errors import ActionUnavailable, InvalidCommand
+from music_assistant_models.media_items import AudioFormat
+from music_assistant_models.player import PlayerMedia
+from music_assistant_models.room_correction import (
+    RoomCorrectionIssue,
+    RoomCorrectionIssueCode,
+    RoomCorrectionIssueSeverity,
+    RoomCorrectionMode,
+    RoomCorrectionSpot,
+    RoomCorrectionSpotStatus,
+    RoomCorrectionSweep,
+)
+
+from music_assistant.constants import CONF_PLAYERS, CONF_ROOM_CORRECTION_MONO
+from music_assistant.controllers.room_correction import controller as controller_module
+from music_assistant.controllers.room_correction import player_control as player_control_module
+from music_assistant.controllers.room_correction.constants import (
+    ERROR_MESSAGES,
+    MOVE_SECONDS,
+    SIGNAL_HEAD_MARGIN_SECONDS,
+    SIGNAL_LEAD_IN_SECONDS,
+    SIGNAL_ROUTE_PREFIX,
+    SIGNAL_TAIL_SECONDS,
+    ErrorCode,
+    SessionState,
+)
+from music_assistant.controllers.room_correction.engine import StepResult
+from music_assistant.helpers.room_correction.checks import MAX_LATENCY_S
+from music_assistant.helpers.room_correction.models import LiveLevel
+from tests.controllers.room_correction.common import (
+    ORIGINAL_VOLUME,
+    PLAYER_ID,
+    FakeCapture,
+    FakeEngine,
+    PlayerDouble,
+    add_second_player,
+    measure_step,
+    music_queue,
+    next_event,
+    patch_session,
+    record_spot,
+    start_session,
+)
+
+if TYPE_CHECKING:
+    from collections.abc import AsyncGenerator
+
+    from music_assistant.controllers.room_correction.controller import RoomCorrectionController
+    from music_assistant.mass import MusicAssistant
+
+
+PHONE_MOVED = RoomCorrectionIssue(
+    code=RoomCorrectionIssueCode.PHONE_MOVED, severity=RoomCorrectionIssueSeverity.REPEAT
+)
+SPEAKER_NOT_HEARD = RoomCorrectionIssue(
+    code=RoomCorrectionIssueCode.SPEAKER_NOT_HEARD, severity=RoomCorrectionIssueSeverity.REFUSE
+)
+CLIPPING = RoomCorrectionIssue(
+    code=RoomCorrectionIssueCode.CLIPPING, severity=RoomCorrectionIssueSeverity.REPEAT
+)
+SPEAKER_NOT_HEARD_REPEAT = RoomCorrectionIssue(
+    code=RoomCorrectionIssueCode.SPEAKER_NOT_HEARD, severity=RoomCorrectionIssueSeverity.REPEAT
+)
+SPEAKER_LIMITER = RoomCorrectionIssue(
+    code=RoomCorrectionIssueCode.SPEAKER_LIMITER, severity=RoomCorrectionIssueSeverity.REPEAT
+)
+
+
+async def test_test_signal_is_sent_in_the_codec_its_extension_names(
+    controller: RoomCorrectionController, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A signal is encoded to the codec its URL names, to another one asked for, or sent as WAV."""
+    path = tmp_path / "signal.wav"
+    sf.write(path, np.zeros((480, 1), dtype=np.float32), 48000, subtype="PCM_24")
+    wav_format = AudioFormat(
+        content_type=ContentType.WAV, sample_rate=48000, bit_depth=24, channels=1
+    )
+    signals = [controller.publish_signal(str(path), wav_format, ContentType.MP3) for _ in range(4)]
+    encoded: list[AudioFormat] = []
+
+    async def _encode(
+        audio_input: Any, output_format: AudioFormat, **_kwargs: Any
+    ) -> AsyncGenerator[bytes]:
+        assert audio_input == str(path)
+        encoded.append(output_format)
+        yield output_format.content_type.value.encode()
+
+    monkeypatch.setattr(controller_module, "get_ffmpeg_stream", _encode)
+    app = web.Application()
+    app.router.add_get(f"{SIGNAL_ROUTE_PREFIX}/{{name}}", controller._serve_signal)
+    responses = []
+    async with TestClient(TestServer(app)) as client:
+        for name in (
+            signals[0].url.rpartition("/")[2],
+            f"{signals[1].token}.aac",
+            f"{signals[2].token}.mp4",
+            f"{signals[3].token}.wav",
+        ):
+            response = await client.get(f"{SIGNAL_ROUTE_PREFIX}/{name}")
+            responses.append((response.headers["Content-Type"], await response.read()))
+
+    assert signals[0].url.endswith(f"/{signals[0].token}.mp3")
+    assert responses == [
+        ("audio/mpeg", b"mp3"),
+        ("audio/aac", b"aac"),
+        ("audio/mpeg", b"mp3"),
+        ("audio/wav", path.read_bytes()),
+    ]
+    assert encoded == [
+        AudioFormat(content_type=codec, sample_rate=48000, bit_depth=24, channels=1)
+        for codec in (ContentType.MP3, ContentType.AAC, ContentType.MP3)
+    ]
+
+
+async def test_spot_with_repeat_issue_is_measured_again(
+    controller: RoomCorrectionController,
+) -> None:
+    """A spot whose analysis asks for a repeat keeps the session at that spot."""
+    session = await start_session(controller)
+    await measure_step(session)
+    controller.engine.spot_issues = [PHONE_MOVED]  # type: ignore[union-attr]
+
+    await measure_step(session)
+
+    assert session.state == SessionState.SPOT_DONE
+    assert session.next_spot == 0
+    assert session.snapshot().spots == [
+        RoomCorrectionSpot(
+            index=0,
+            status=RoomCorrectionSpotStatus.REPEAT,
+            issues=[
+                RoomCorrectionIssue(
+                    code=RoomCorrectionIssueCode.PHONE_MOVED,
+                    severity=RoomCorrectionIssueSeverity.REPEAT,
+                )
+            ],
+        )
+    ]
+
+
+async def test_retry_of_a_spot_whose_pilots_faded_is_analyzed_as_faded_before(
+    controller: RoomCorrectionController,
+) -> None:
+    """Only the next attempt of the spot whose pilots faded learns that they faded before."""
+    session = await start_session(controller)
+    await measure_step(session)
+    engine = controller.engine
+    engine.spot_issues = [PHONE_MOVED]  # type: ignore[union-attr]
+    engine.faded = True  # type: ignore[union-attr]
+    await measure_step(session)
+    engine.spot_issues = []  # type: ignore[union-attr]
+    engine.faded = False  # type: ignore[union-attr]
+
+    await measure_step(session)
+    await measure_step(session)
+
+    assert engine.faded_before == [False, True, False]  # type: ignore[union-attr]
+
+
+async def test_kept_spot_measured_again_replaces_its_recording(
+    controller: RoomCorrectionController,
+) -> None:
+    """Measuring a kept spot again replaces it, compared only with the other spots."""
+    session = await start_session(controller)
+    await measure_step(session)
+    await measure_step(session)
+    await measure_step(session)
+
+    data = controller.measure_again(session.session_id, 0)
+    assert data.next_spot == 0
+    await measure_step(session)
+
+    assert [(item.index, item.status) for item in session.spots] == [(0, "ok"), (1, "ok")]
+    assert controller.engine.analyzed_after[-1] == [1]  # type: ignore[union-attr]
+    assert session.next_spot == 2
+
+
+async def test_kept_spot_asked_for_during_an_analysis_is_measured_after_a_refused_spot(
+    controller: RoomCorrectionController,
+) -> None:
+    """A spot refused by an analysis that ends later is measured first, then the kept spot."""
+    session = await start_session(controller)
+    await measure_step(session)
+    await measure_step(session)
+    await session.controller.engine_lock.acquire()
+    controller.engine.spot_issues = [PHONE_MOVED]  # type: ignore[union-attr]
+    await record_spot(session)
+    controller.measure_again(session.session_id, 0)
+    session.controller.engine_lock.release()
+    await asyncio.wait(session._analyses)
+    assert session.next_spot == 1
+    controller.engine.spot_issues = []  # type: ignore[union-attr]
+
+    await measure_step(session)
+
+    assert session.next_spot == 0
+
+
+async def test_skip_after_measure_again_keeps_the_spot(
+    controller: RoomCorrectionController,
+) -> None:
+    """Skipping a kept spot the user asked to measure again keeps it and goes to the next new spot."""
+    session = await start_session(controller)
+    await measure_step(session)
+    await measure_step(session)
+    await measure_step(session)
+    controller.measure_again(session.session_id, 0)
+
+    session.skip_spot()
+
+    assert [(item.index, item.status) for item in session.spots] == [(0, "ok"), (1, "ok")]
+    assert session.next_spot == 2
+
+
+async def test_spot_that_is_not_kept_cannot_be_measured_again(
+    controller: RoomCorrectionController,
+) -> None:
+    """Only a kept spot can be measured again, not one the user skipped."""
+    session = await start_session(controller)
+    await measure_step(session)
+    await measure_step(session)
+    session.skip_spot()
+
+    with pytest.raises(InvalidCommand):
+        controller.measure_again(session.session_id, 1)
+
+
+async def test_time_left_while_measuring_includes_the_analyses_still_waiting(
+    controller: RoomCorrectionController,
+) -> None:
+    """A spot is done once the analyses ahead of it and its own are, not when its recording ends."""
+    capture = FakeCapture()
+    session = await start_session(controller, capture)
+    await measure_step(session)
+    await session.controller.engine_lock.acquire()
+    await record_spot(session)
+    controller.spot_analysis_seconds = 10.0
+    capture.block.clear()
+    capture.recording.clear()
+
+    session.measure()
+    await capture.recording.wait()
+    progress = session.snapshot().progress
+    session.controller.engine_lock.release()
+    capture.block.set()
+    assert session._task is not None
+    await asyncio.wait([session._task])
+    await asyncio.wait(session._analyses)
+
+    assert progress is not None
+    assert (progress.stage, progress.seconds_left) == ("measuring", 20)
+
+
+async def test_measurement_time_left_counts_the_spots_still_to_measure(
+    controller: RoomCorrectionController,
+) -> None:
+    """Each measured spot takes its move and recording off the time left, which ends at 0."""
+    session = await start_session(controller, mode=RoomCorrectionMode.ROOM)
+    await measure_step(session)
+    await measure_step(session)
+    before = session.snapshot().measurement_seconds_left
+    await measure_step(session)
+    after = session.snapshot().measurement_seconds_left
+    while session.next_spot < session.spots_recommended:
+        await measure_step(session)
+
+    assert session._schedule is not None
+    assert before is not None
+    assert after is not None
+    spot_s = MOVE_SECONDS + session._schedule.duration + session._tail_s
+    assert before - after == pytest.approx(spot_s, abs=1)
+    assert session.snapshot().measurement_seconds_left == 0
+
+
+async def test_measurement_time_left_leaves_out_the_kept_spots_after_a_spot_measured_again(
+    controller: RoomCorrectionController,
+) -> None:
+    """Measuring a kept spot again adds only that spot to the time left."""
+    session = await start_session(controller, mode=RoomCorrectionMode.ROOM)
+    while session.next_spot < session.spots_recommended:
+        await measure_step(session)
+
+    session.measure_again(1)
+
+    assert session._schedule is not None
+    spot_s = MOVE_SECONDS + session._schedule.duration + session._tail_s
+    assert session.snapshot().measurement_seconds_left == pytest.approx(spot_s, abs=1)
+
+
+async def test_phone_check_continued_anyway_lets_spots_be_measured(
+    controller: RoomCorrectionController,
+) -> None:
+    """After a refused phone check the user can go on and measure spots at the level it found."""
+    controller.engine.level_issues = [SPEAKER_NOT_HEARD]  # type: ignore[union-attr]
+    session = await start_session(controller)
+    await measure_step(session)
+    assert session.snapshot().can_continue_anyway
+
+    controller.continue_anyway(session.session_id)
+    with pytest.raises(InvalidCommand, match=ERROR_MESSAGES[ErrorCode.INVALID_STATE]):
+        session.measure()
+    assert session._task is not None
+    await asyncio.wait([session._task])
+    await measure_step(session)
+
+    assert session.spots[0].status == "ok"
+
+
+async def test_volume_change_after_a_refused_phone_check_needs_a_new_check(
+    controller: RoomCorrectionController,
+) -> None:
+    """Continue anyway only goes past a check made at the current volume."""
+    controller.engine.level_issues = [SPEAKER_NOT_HEARD]  # type: ignore[union-attr]
+    session = await start_session(controller, volume=30)
+    await measure_step(session)
+
+    controller.set_volume(session.session_id, 35)
+
+    assert not session.snapshot().can_continue_anyway
+
+
+async def test_measure_clears_the_issues_of_the_previous_step(
+    controller: RoomCorrectionController,
+) -> None:
+    """Issues always belong to the step that runs or ran last."""
+    session = await start_session(controller)
+    await measure_step(session)
+    session.issues = [CLIPPING]
+
+    session.measure()
+
+    assert session.snapshot().issues == []
+
+
+async def test_mono_setting_measures_one_channel(controller: RoomCorrectionController) -> None:
+    """A stereo player with the mono setting is measured on one channel."""
+    controller.mass.config.set(
+        f"{CONF_PLAYERS}/{PLAYER_ID}/values/{CONF_ROOM_CORRECTION_MONO}", True
+    )
+
+    data = await controller.start_session(PLAYER_ID)
+
+    assert data.channels == ["ALL"]
+
+
+async def test_room_session_guides_through_room_spots(
+    controller: RoomCorrectionController,
+) -> None:
+    """A room session starts at the seat and leaves every later spot to the user."""
+    session = await start_session(controller, mode=RoomCorrectionMode.ROOM)
+    assert session.snapshot().spot_hint == "seat"
+    await measure_step(session)
+    await measure_step(session)
+
+    data = session.snapshot()
+    assert (data.spots_recommended, data.spots_max) == (3, 8)
+    assert data.spot_hint == "room_other"
+
+
+async def test_recording_runs_one_second_past_the_measured_start_delay(
+    controller: RoomCorrectionController,
+) -> None:
+    """Once the phone check heard how late the player starts, a spot records that plus a second."""
+    controller.engine.marker_offset_s = 2.0  # type: ignore[union-attr]
+    capture = FakeCapture()
+    session = await start_session(controller, capture)
+    await measure_step(session)
+
+    await measure_step(session)
+
+    start, end = capture.windows[-1]
+    assert session._seat_schedule is not None
+    assert end - start == pytest.approx(session._seat_schedule.duration + 2.0 + 1.0)
+
+
+async def test_second_measure_before_the_step_shows_is_refused(
+    controller: RoomCorrectionController,
+) -> None:
+    """Two measure commands in a row start one step, the second is refused."""
+    session = await start_session(controller)
+    session.measure()
+
+    with pytest.raises(InvalidCommand, match=ERROR_MESSAGES[ErrorCode.INVALID_STATE]):
+        session.measure()
+
+
+@pytest.mark.parametrize(("asked", "volume"), [(None, 1), (90, 50)])
+async def test_measurement_starts_quiet_and_never_above_the_cap(
+    controller: RoomCorrectionController,
+    player: PlayerDouble,
+    asked: int | None,
+    volume: int,
+) -> None:
+    """Test signals start at the lowest volume, a volume asked for at the start is capped."""
+    player.state.volume_level = 90
+
+    session = await start_session(controller, volume=asked)
+
+    assert session.volume == volume
+
+
+async def test_volume_step_raises_the_test_volume_above_the_cap(
+    controller: RoomCorrectionController,
+) -> None:
+    """The user may play the test signals louder than the cap on the volume step."""
+    session = await start_session(controller)
+
+    controller.set_volume(session.session_id, 70)
+
+    assert session.volume == 70
+
+
+async def test_flags_open_and_close_the_steps_of_a_measurement(
+    controller: RoomCorrectionController,
+) -> None:
+    """Measuring needs the phone, skipping the phone check, volume and level end at the first spot."""
+    data = await controller.start_session(PLAYER_ID)
+    session = controller.sessions[data.session_id]
+
+    def _flags() -> tuple[bool, ...]:
+        shown = controller.get_session(session.session_id)
+        return (
+            shown.phone_checked,
+            shown.can_measure,
+            shown.can_set_volume,
+            shown.can_start_level,
+            shown.can_skip,
+        )
+
+    waiting = _flags()
+    await session.attach_capture(FakeCapture())  # type: ignore[arg-type]
+    connected = _flags()
+    await measure_step(session)
+    checked = _flags()
+    await measure_step(session)
+
+    assert [waiting, connected, checked, _flags()] == [
+        (False, False, True, False, False),
+        (False, True, True, True, False),
+        (True, True, True, True, True),
+        (True, True, False, False, True),
+    ]
+
+
+async def test_new_test_volume_needs_the_phone_check_again(
+    mass: MusicAssistant, controller: RoomCorrectionController
+) -> None:
+    """Changing the volume after the phone check runs the check again at the new volume."""
+    session = await start_session(controller, volume=30)
+    await measure_step(session)
+    controller.set_volume(session.session_id, 20)
+    mass.players.cmd_volume_set.reset_mock()  # type: ignore[attr-defined]
+
+    await measure_step(session)
+
+    assert session.spots == []
+    assert session.checks.level is not None
+    levels = [call.args[1] for call in mass.players.cmd_volume_set.call_args_list]  # type: ignore[attr-defined]
+    assert levels == [20]
+
+
+async def test_quiet_check_shows_while_it_records_with_a_mark_from_an_earlier_check(
+    controller: RoomCorrectionController,
+) -> None:
+    """The quiet part has no mark on the first check, the next one marks the sweep level less 10 dB."""
+    engine = cast("FakeEngine", controller.engine)
+    engine.level_issues = [SPEAKER_NOT_HEARD_REPEAT]
+    capture = FakeCapture()
+    session = await start_session(controller, capture)
+    limits = []
+    for _ in range(2):
+        capture.block.clear()
+        capture.recording.clear()
+        session.measure()
+        await capture.recording.wait()
+        quiet_live = session.snapshot().checks.quiet_live
+        assert quiet_live is not None
+        limits.append(quiet_live.limit_dbfs)
+        capture.block.set()
+        assert session._task is not None
+        await asyncio.wait([session._task])
+        capture.windows.clear()
+        assert session.snapshot().checks.quiet_live is None
+
+    assert limits == [None, pytest.approx(-9.0 - 10.0)]
+
+
+@pytest.mark.parametrize("step", ["level", "phone_check"])
+async def test_room_is_sampled_only_once_the_player_reports_it_stopped(
+    mass: MusicAssistant,
+    controller: RoomCorrectionController,
+    player: PlayerDouble,
+    monkeypatch: pytest.MonkeyPatch,
+    step: str,
+) -> None:
+    """Music that still plays keeps the room sample of the live level and the quiet check waiting."""
+    capture = FakeCapture()
+    session = await start_session(controller, capture)
+    player.state.playback_state = PlaybackState.PLAYING
+    told_to_stop = asyncio.Event()
+    monkeypatch.setattr(
+        mass.players, "cmd_stop", AsyncMock(side_effect=lambda _player_id: told_to_stop.set())
+    )
+    if step == "level":
+        controller.start_level(session.session_id)
+    else:
+        session.measure()
+    await told_to_stop.wait()
+    sampled_while_playing = list(capture.windows)
+
+    player.state.playback_state = PlaybackState.IDLE
+    mass.signal_event(EventType.PLAYER_UPDATED, PLAYER_ID)
+    await capture.recording.wait()
+    await session.cancel()
+
+    assert sampled_while_playing == []
+
+
+async def test_live_level_waits_for_a_player_to_start_before_it_reports_not_heard(
+    mass: MusicAssistant, controller: RoomCorrectionController, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A speaker not heard yet gets no hint while the player may still start, then it is told."""
+    patch_session(monkeypatch, "LIVE_LEVEL_UPDATE_SECONDS", 0.0)
+    patch_session(monkeypatch, "SIGNAL_TAIL_SECONDS", 3600.0)
+    loop = asyncio.get_running_loop()
+    judged = [asyncio.Event() for _ in range(3)]
+    silent = LiveLevel(snr_db=0.0, hint="not_heard", level_dbfs=-60.0, peak_dbfs=-50.0)
+
+    def _live_level(*_args: Any) -> LiveLevel:
+        if waiting := [event for event in judged if not event.is_set()]:
+            loop.call_soon_threadsafe(waiting[0].set)
+        return silent
+
+    monkeypatch.setattr(controller.engine, "live_level", _live_level)
+    session = await start_session(controller)
+    controller.start_level(session.session_id)
+    for event in judged:
+        await event.wait()
+    still_starting = session.live_level
+    told = next_event(mass, lambda data: data.live_level is not None)
+
+    patch_session(monkeypatch, "SIGNAL_TAIL_SECONDS", 0.0)
+    await told
+
+    assert still_starting is None
+    assert session.live_level is not None
+    assert session.live_level.hint == "not_heard"
+    await session.cancel()
+
+
+async def test_measure_during_live_level_runs_the_phone_check(
+    mass: MusicAssistant, controller: RoomCorrectionController, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Continuing from the live level step stops the noise and runs the phone check."""
+    patch_session(monkeypatch, "LIVE_LEVEL_UPDATE_SECONDS", 0.01)
+    session = await start_session(controller)
+    heard = next_event(mass, lambda data: data.live_level is not None)
+    controller.start_level(session.session_id)
+    await heard
+
+    session.measure()
+    assert session._task is not None
+    await asyncio.wait([session._task])
+
+    assert session.checks.level is not None
+    assert session.snapshot().live_level is None
+    assert session.snapshot().state == SessionState.READY
+
+
+async def test_player_lost_while_playing_ends_the_step_with_its_code(
+    mass: MusicAssistant,
+    controller: RoomCorrectionController,
+    player: PlayerDouble,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A player that goes away during a step stops it, so the step can be measured again."""
+    patch_session(monkeypatch, "LIVE_LEVEL_UPDATE_SECONDS", 0.01)
+    session = await start_session(controller)
+    heard = next_event(mass, lambda data: data.live_level is not None)
+    controller.start_level(session.session_id)
+    await heard
+
+    player.state.available = False
+    mass.signal_event(EventType.PLAYER_UPDATED, object_id=PLAYER_ID, data=player.state)
+    assert session._task is not None
+    await asyncio.wait([session._task], timeout=5)
+
+    assert (session.state, session.error) == (SessionState.READY, ErrorCode.PLAYBACK_FAILED)
+
+
+async def test_test_volume_can_change_while_every_spot_was_refused(
+    controller: RoomCorrectionController,
+) -> None:
+    """A spot refused for the speaker's own limiter can be measured again at a lower volume."""
+    session = await start_session(controller, volume=30)
+    await measure_step(session)
+    controller.engine.spot_issues = [SPEAKER_LIMITER]  # type: ignore[union-attr]
+    await measure_step(session)
+
+    controller.set_volume(session.session_id, 20)
+
+    assert session.volume == 20
+
+
+async def test_test_volume_stays_once_a_spot_is_measured(
+    controller: RoomCorrectionController,
+) -> None:
+    """Spots of one measurement all play at the same volume."""
+    session = await start_session(controller)
+    await measure_step(session)
+    await measure_step(session)
+
+    with pytest.raises(InvalidCommand, match=ERROR_MESSAGES[ErrorCode.INVALID_STATE]):
+        controller.set_volume(session.session_id, 20)
+
+
+@pytest.mark.parametrize(
+    ("level", "hint"),
+    [
+        (-15.0, "too_loud"),
+        (0.0, "too_quiet"),
+        (-4.0, None),
+    ],
+)
+async def test_phone_check_advises_on_the_test_volume(
+    controller: RoomCorrectionController, level: float, hint: str | None
+) -> None:
+    """The phone check asks for a lower volume with plenty of margin, a higher one with too little."""
+    controller.engine.level_offset_db = level  # type: ignore[union-attr]
+    session = await start_session(controller)
+
+    await measure_step(session)
+
+    assert session.checks.level is not None
+    assert session.checks.level.hint == hint
+
+
+async def test_cancel_during_playback_restores_volume_and_dsp(
+    mass: MusicAssistant,
+    controller: RoomCorrectionController,
+    player: PlayerDouble,
+    overrides: list[Any],
+) -> None:
+    """Cancelling while a test signal plays stops it and puts volume and DSP back."""
+    capture = FakeCapture()
+    session = await start_session(controller, capture)
+    await measure_step(session)
+    mass.players.play_media.reset_mock()  # type: ignore[attr-defined]
+    overrides.clear()
+    capture.block.clear()
+    session.measure()
+    while not mass.players.play_media.called:  # type: ignore[attr-defined]
+        await asyncio.sleep(0)
+
+    await controller.cancel_session(session.session_id)
+
+    assert session.state == SessionState.CANCELLED
+    assert player.state.volume_level == ORIGINAL_VOLUME
+    assert overrides == [True, False]
+    assert session.session_id not in controller.sessions
+
+
+async def test_failed_step_restores_volume_and_dsp(
+    controller: RoomCorrectionController, player: PlayerDouble, overrides: list[Any]
+) -> None:
+    """An engine error fails the session after the player got its volume and DSP back."""
+    session = await start_session(controller)
+    controller.engine.level_step_error = RuntimeError("broken")  # type: ignore[union-attr]
+
+    await measure_step(session)
+
+    assert session.state == SessionState.FAILED
+    assert player.state.volume_level == ORIGINAL_VOLUME
+    assert overrides[-1] is False
+
+
+async def test_idle_measurement_is_closed_with_its_code(
+    mass: MusicAssistant,
+    controller: RoomCorrectionController,
+    monkeypatch: pytest.MonkeyPatch,
+    player: PlayerDouble,
+) -> None:
+    """A measurement nobody sends a command to ends as idle closed, its volume back, music off."""
+    user_volume = player.state.volume_level
+    queue = music_queue(PlaybackState.PLAYING)
+    monkeypatch.setattr(mass.player_queues, "get_active_queue", lambda _player_id: queue)
+    session = await start_session(controller, volume=35)
+    await measure_step(session)
+
+    await controller._idle_close(session.session_id)
+
+    assert session.session_id not in controller.sessions
+    assert (session.state, session.error) == (SessionState.CANCELLED, ErrorCode.IDLE_CLOSED)
+    assert player.state.volume_level == user_volume
+    mass.player_queues.play_index.assert_not_awaited()  # type: ignore[attr-defined]
+
+
+async def test_only_commands_keep_a_session_from_the_idle_close(
+    mass: MusicAssistant, controller: RoomCorrectionController, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A command starts the idle time again, reading the session does not."""
+    session = await start_session(controller)
+    timers = mass._tracked_timers
+    task_id = f"room_correction_idle_{session.session_id}"
+    first = timers[task_id].when()
+    loop = asyncio.get_running_loop()
+    real_time = loop.time
+    monkeypatch.setattr(loop, "time", lambda: real_time() + 60.0)
+
+    controller.get_session(session.session_id)
+    controller.list_sessions()
+    assert timers[task_id].when() == first
+
+    controller.set_volume(session.session_id, 40)
+    assert timers[task_id].when() > first
+
+
+async def test_player_grouped_during_a_session_plays_no_test_signal(
+    mass: MusicAssistant, controller: RoomCorrectionController, player: PlayerDouble
+) -> None:
+    """A step that would take the player out of its group is refused until it is ungrouped."""
+    session = await start_session(controller)
+    player.state.synced_to = "player-2"
+
+    for command in (controller.measure, controller.start_level):
+        with pytest.raises(ActionUnavailable, match=ERROR_MESSAGES[ErrorCode.GROUPED_PLAYER]):
+            command(session.session_id)
+
+    cast("AsyncMock", mass.players.play_media).assert_not_awaited()
+    cast("AsyncMock", mass.players.cmd_stop).assert_not_awaited()
+
+
+async def test_sweep_progress_is_signaled_while_measuring(
+    mass: MusicAssistant, controller: RoomCorrectionController
+) -> None:
+    """Each sweep shows up in the session while it plays and is gone once the spot is done."""
+    sweeps: list[Any] = []
+    mass.subscribe(
+        lambda event: sweeps.append(event.data.sweep),
+        EventType.ROOM_CORRECTION_SESSION_UPDATED,
+    )
+    capture = FakeCapture()
+    session = await start_session(controller, capture)
+    await measure_step(session)
+    capture.block.clear()
+    session.measure()
+    while RoomCorrectionSweep(channel=AudioChannel.FR, repeat=0, repeats=1) not in sweeps:
+        await asyncio.sleep(0)
+    capture.block.set()
+    assert session._task is not None
+    await asyncio.wait([session._task])
+    await asyncio.sleep(0)
+
+    shown = [sweep for sweep in sweeps if sweep is not None]
+    assert [sweep.channel for sweep in shown[:2]] == ["FL", "FR"]
+    assert session.state == SessionState.SPOT_DONE
+    assert sweeps[-1] is None
+
+
+async def test_other_media_started_during_a_test_signal_keeps_playing(
+    mass: MusicAssistant,
+    controller: RoomCorrectionController,
+    player: PlayerDouble,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A player that plays other media ends the step, and the session leaves it as it is."""
+    queue = music_queue(PlaybackState.PLAYING)
+    monkeypatch.setattr(mass.player_queues, "get_active_queue", lambda _player_id: queue)
+    capture = FakeCapture()
+    session = await start_session(controller, capture, volume=35)
+    await measure_step(session)
+    capture.block.clear()
+    capture.recording.clear()
+    session.measure()
+    await capture.recording.wait()
+    stops = cast("AsyncMock", mass.players.cmd_stop).await_count
+
+    player.state.current_media = PlayerMedia(uri="http://server/single/other.flac")
+    player.state.playback_state = PlaybackState.PLAYING
+    mass.signal_event(EventType.PLAYER_UPDATED, PLAYER_ID)
+    assert session._task is not None
+    await asyncio.wait([session._task])
+    error = session.error
+    await controller.cancel_session(session.session_id)
+
+    assert error == ErrorCode.PLAYBACK_FAILED
+    assert cast("AsyncMock", mass.players.cmd_stop).await_count == stops
+    cast("AsyncMock", mass.player_queues.play_index).assert_not_awaited()
+    assert player.state.volume_level == 35
+
+
+async def test_player_that_joins_a_group_during_a_test_signal_ends_the_step_as_grouped(
+    mass: MusicAssistant, controller: RoomCorrectionController, player: PlayerDouble
+) -> None:
+    """A player that is grouped while its signal plays is not stopped, and the step says why."""
+    capture = FakeCapture()
+    session = await start_session(controller, capture)
+    await measure_step(session)
+    capture.block.clear()
+    capture.recording.clear()
+    session.measure()
+    await capture.recording.wait()
+    stops = cast("AsyncMock", mass.players.cmd_stop).await_count
+
+    player.state.active_group = "group-1"
+    mass.signal_event(EventType.PLAYER_UPDATED, PLAYER_ID)
+    assert session._task is not None
+    await asyncio.wait([session._task])
+
+    assert session.error == ErrorCode.GROUPED_PLAYER
+    assert cast("AsyncMock", mass.players.cmd_stop).await_count == stops
+
+
+@pytest.mark.parametrize(
+    ("layout", "channels"),
+    [(ChannelLayout.LAYOUT_1_1, ["ALL"]), (ChannelLayout.STEREO, ["FL", "FR"])],
+)
+async def test_multi_channel_player_is_measured_by_the_speakers_it_has(
+    controller: RoomCorrectionController,
+    player: PlayerDouble,
+    layout: ChannelLayout,
+    channels: list[str],
+) -> None:
+    """A center with a subwoofer is one speaker to measure, a stereo pair two."""
+    player.type = PlayerType.MULTI_CHANNEL
+    player.state.channel_layout = layout
+
+    data = await controller.start_session(PLAYER_ID)
+
+    assert data.channels == channels
+
+
+async def test_switched_off_player_is_switched_on_to_measure_and_off_again(
+    mass: MusicAssistant,
+    controller: RoomCorrectionController,
+    player: PlayerDouble,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A player that is off takes the test volume only once it is on, and ends as it was."""
+    player.state.powered = False
+    commands: list[tuple[str, Any]] = []
+
+    async def _power(_player_id: str, powered: bool) -> None:
+        commands.append(("power", powered))
+        player.state.powered = powered
+
+    async def _set_volume(_player_id: str, volume_level: int) -> None:
+        commands.append(("volume", volume_level))
+        player.state.volume_level = volume_level
+
+    monkeypatch.setattr(mass.players, "cmd_power", AsyncMock(side_effect=_power))
+    monkeypatch.setattr(mass.players, "cmd_volume_set", AsyncMock(side_effect=_set_volume))
+    session = await start_session(controller, volume=35)
+    await measure_step(session)
+
+    await controller.cancel_session(session.session_id)
+
+    assert commands == [
+        ("power", True),
+        ("volume", 35),
+        ("volume", ORIGINAL_VOLUME),
+        ("power", False),
+    ]
+
+
+async def test_test_signal_is_played_with_its_length(
+    mass: MusicAssistant, controller: RoomCorrectionController
+) -> None:
+    """The player is told how long the signal is, so it does not treat it as an endless stream."""
+    session = await start_session(controller)
+
+    await measure_step(session)
+
+    media = cast("AsyncMock", mass.players.play_media).await_args_list[-1].args[1]
+    # a second of silence leads the few samples of the double in
+    assert media.duration == 2
+
+
+async def test_test_signal_is_withdrawn_once_it_was_sent_whole_to_be_played(
+    controller: RoomCorrectionController, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A player may look at the signal first, and finds nothing to play a second time."""
+    path = tmp_path / "signal.wav"
+    sf.write(path, np.zeros((480, 1), dtype=np.float32), 48000, subtype="PCM_24")
+    signal = controller.publish_signal(
+        str(path),
+        AudioFormat(content_type=ContentType.WAV, sample_rate=48000, bit_depth=24, channels=1),
+        ContentType.WAV,
+    )
+    app = web.Application()
+    app.router.add_get(f"{SIGNAL_ROUTE_PREFIX}/{{name}}", controller._serve_signal)
+    url = f"{SIGNAL_ROUTE_PREFIX}/{signal.token}.wav"
+    sent_whole = asyncio.Event()
+    signal_sent = controller._signal_sent
+
+    def _signal_sent(token: str) -> None:
+        signal_sent(token)
+        sent_whole.set()
+
+    monkeypatch.setattr(controller, "_signal_sent", _signal_sent)
+
+    async with TestClient(TestServer(app)) as client:
+        statuses = []
+        for playing, method, sent_range in (
+            (False, "HEAD", None),
+            (False, "GET", "bytes=0-99"),
+            # all of it before the play command returned is a look at the file
+            (False, "GET", None),
+            # so is its end
+            (True, "GET", "bytes=100-"),
+            (True, "GET", "bytes=0-"),
+            (True, "GET", None),
+        ):
+            signal.playing = playing
+            sent_whole.clear()
+            headers = {"Range": sent_range} if sent_range else {}
+            response = await client.request(method, url, headers=headers)
+            await response.read()
+            statuses.append(response.status)
+            whole = method == "GET" and sent_range in (None, "bytes=0-")
+            if whole and response.status != 404:
+                await sent_whole.wait()
+
+    assert statuses == [200, 206, 200, 206, 206, 404]
+
+
+async def test_failed_analysis_gives_the_player_back_before_the_session_ends(
+    mass: MusicAssistant,
+    controller: RoomCorrectionController,
+    overrides: list[Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An analysis that dies while the next spot plays lets that step put the DSP back first."""
+    capture = FakeCapture()
+    session = await start_session(controller, capture, volume=35)
+    await measure_step(session)
+    await session.controller.engine_lock.acquire()
+    await record_spot(session)
+    analyses = list(session._analyses)
+    monkeypatch.setattr(controller.engine, "analyze_spot", MagicMock(side_effect=RuntimeError))
+    capture.block.clear()
+    capture.recording.clear()
+    session.measure()
+    await capture.recording.wait()
+
+    async def _set_volume(_player_id: str, volume_level: int) -> None:
+        overrides.append(("volume", volume_level))
+
+    monkeypatch.setattr(mass.players, "cmd_volume_set", AsyncMock(side_effect=_set_volume))
+
+    session.controller.engine_lock.release()
+    await asyncio.wait(analyses)
+
+    assert session.state == SessionState.FAILED
+    assert overrides[-2:] == [False, ("volume", ORIGINAL_VOLUME)]
+
+
+async def test_recording_starts_when_the_player_asks_for_the_signal(
+    mass: MusicAssistant, controller: RoomCorrectionController, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The time a player takes until it asks for the signal is no part of the recording."""
+    capture = FakeCapture()
+    session = await start_session(controller, capture)
+    await measure_step(session)
+    patch_session(monkeypatch, "SIGNAL_FETCH_WAIT_SECONDS", 5.0)
+    loop = asyncio.get_running_loop()
+    asked: list[float] = []
+
+    async def _play(_player_id: str, media: PlayerMedia) -> None:
+        asked.append(loop.time())
+        async with ClientSession() as client, client.get(media.uri) as response:
+            await response.read()
+        asked.append(loop.time())
+
+    monkeypatch.setattr(mass.players, "play_media", AsyncMock(side_effect=_play))
+
+    await measure_step(session)
+
+    assert asked[0] < capture.windows[-1][0] <= asked[1]
+
+
+async def test_first_recording_runs_on_for_the_latest_start_the_analysis_finds(
+    controller: RoomCorrectionController, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Until a start delay is known, the recording covers every delay the analysis can place."""
+    patch_session(monkeypatch, "SIGNAL_TAIL_SECONDS", SIGNAL_TAIL_SECONDS)
+    capture = FakeCapture()
+    session = await start_session(controller, capture)
+
+    await measure_step(session)
+
+    start, end = capture.windows[-1]
+    assert end - start >= MAX_LATENCY_S - SIGNAL_HEAD_MARGIN_SECONDS - SIGNAL_LEAD_IN_SECONDS
+
+
+async def test_recording_runs_on_for_the_slowest_start_seen_and_the_spread(
+    controller: RoomCorrectionController,
+) -> None:
+    """A spot that started later than the phone check makes the next recording longer by both."""
+    engine = cast("FakeEngine", controller.engine)
+    engine.marker_offset_s = 2.0
+    capture = FakeCapture()
+    session = await start_session(controller, capture)
+    await measure_step(session)
+    engine.spot_marker_offset_s = 3.5
+    await measure_step(session)
+
+    await measure_step(session)
+
+    start, end = capture.windows[-1]
+    assert session._schedule is not None
+    assert end - start == pytest.approx(session._schedule.duration + 3.5 + 1.5 + 1.0)
+
+
+@pytest.mark.parametrize(
+    ("supported", "codec", "played"),
+    [
+        ([(44100, 16), (22050, 16)], "mp3", (44100, "PCM_16", "mp3")),
+        ([(44100, 24), (48000, 24), (96000, 24)], "flac", (48000, "PCM_24", "flac")),
+    ],
+)
+async def test_test_signal_has_a_format_the_player_takes(
+    mass: MusicAssistant,
+    controller: RoomCorrectionController,
+    player: PlayerDouble,
+    monkeypatch: pytest.MonkeyPatch,
+    supported: list[tuple[int, int]],
+    codec: str,
+    played: tuple[int, str, str],
+) -> None:
+    """A player gets the signal at a rate and depth it supports, in the codec it is set to."""
+    session = await start_session(controller)
+    player.resolve_output_protocol = lambda: SimpleNamespace(
+        get_supported_sample_rates=lambda: supported,
+        output_codec=ContentType.try_parse(codec),
+    )
+    formats: list[tuple[int, str, str]] = []
+
+    async def _play(_player_id: str, media: PlayerMedia) -> None:
+        info = sf.info(Path(session.session_dir, player_control_module.PLAYING_SIGNAL_FILENAME))
+        formats.append((info.samplerate, info.subtype, media.uri.rpartition(".")[2]))
+
+    monkeypatch.setattr(mass.players, "play_media", AsyncMock(side_effect=_play))
+
+    await measure_step(session)
+
+    assert formats == [played]
+
+
+async def test_step_that_fails_points_at_the_spot_refused_meanwhile(
+    mass: MusicAssistant, controller: RoomCorrectionController, player: PlayerDouble
+) -> None:
+    """A spot refused while the next one recorded is the next spot once that recording fails."""
+    capture = FakeCapture()
+    session = await start_session(controller, capture)
+    await measure_step(session)
+    await session.controller.engine_lock.acquire()
+    controller.engine.spot_issues = [PHONE_MOVED]  # type: ignore[union-attr]
+    await record_spot(session)
+    analyses = list(session._analyses)
+    capture.block.clear()
+    capture.recording.clear()
+    session.measure()
+    await capture.recording.wait()
+    session.controller.engine_lock.release()
+    await asyncio.wait(analyses)
+    while_recording = session.next_spot
+
+    player.state.available = False
+    mass.signal_event(EventType.PLAYER_UPDATED, PLAYER_ID)
+    assert session._task is not None
+    await asyncio.wait([session._task])
+
+    assert (while_recording, session.next_spot) == (1, 0)
+    assert session.error == ErrorCode.PLAYBACK_FAILED
+
+
+async def test_server_stop_gives_the_volume_back_but_no_music(
+    mass: MusicAssistant,
+    controller: RoomCorrectionController,
+    player: PlayerDouble,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A measurement the server stops in restores the player without starting playback."""
+    queue = music_queue(PlaybackState.PLAYING)
+    monkeypatch.setattr(mass.player_queues, "get_active_queue", lambda _player_id: queue)
+    session = await start_session(controller, volume=35)
+    await measure_step(session)
+    queue.state = PlaybackState.IDLE
+
+    await controller.close()
+
+    assert (session.state, player.state.volume_level) == (SessionState.CANCELLED, ORIGINAL_VOLUME)
+    cast("AsyncMock", mass.player_queues.play_index).assert_not_awaited()
+
+
+async def test_one_analysis_runs_at_a_time_on_the_whole_server(
+    mass: MusicAssistant,
+    controller: RoomCorrectionController,
+    player: PlayerDouble,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A spot of a second player waits until the analysis of another session is done."""
+    entered = threading.Event()
+    release = threading.Event()
+    calls: list[int] = []
+
+    def _analyze(*_args: Any) -> StepResult:
+        calls.append(len(calls))
+        entered.set()
+        release.wait()
+        return StepResult(data={"pilot_gate": {}}, issues=[])
+
+    sessions = []
+    add_second_player(mass, player, monkeypatch)
+    for player_id in (PLAYER_ID, "player-2"):
+        data = await controller.start_session(player_id)
+        session = controller.sessions[data.session_id]
+        await session.attach_capture(FakeCapture())  # type: ignore[arg-type]
+        await measure_step(session)
+        sessions.append(session)
+    monkeypatch.setattr(controller.engine, "analyze_spot", _analyze)
+
+    for session in sessions:
+        await record_spot(session)
+    await asyncio.to_thread(entered.wait)
+    started = len(calls)
+    release.set()
+    await asyncio.wait([task for session in sessions for task in session._analyses])
+
+    assert (started, len(calls)) == (1, 2)
+
+
+async def test_spot_is_analyzed_against_the_spots_kept_before_it(
+    controller: RoomCorrectionController,
+) -> None:
+    """A spot recorded while the one before it still waits is analyzed once that one is kept."""
+    session = await start_session(controller)
+    await measure_step(session)
+    await controller.engine_lock.acquire()
+    await record_spot(session)
+    await record_spot(session)
+
+    controller.engine_lock.release()
+    await asyncio.wait(session._analyses)
+
+    assert controller.engine.analyzed_after == [[], [0]]  # type: ignore[union-attr]
+
+
+async def test_cancelled_analysis_keeps_its_turn_until_its_thread_is_done(
+    controller: RoomCorrectionController, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Nothing stops the thread of an analysis, so no other starts while it still runs."""
+    entered = threading.Event()
+    release = threading.Event()
+
+    def _analyze(*_args: Any) -> StepResult:
+        entered.set()
+        release.wait()
+        return StepResult(data={"pilot_gate": {}}, issues=[])
+
+    session = await start_session(controller)
+    await measure_step(session)
+    monkeypatch.setattr(controller.engine, "analyze_spot", _analyze)
+    await record_spot(session)
+    await asyncio.to_thread(entered.wait)
+
+    await controller.cancel_session(session.session_id)
+    held = controller.engine_lock.locked()
+    release.set()
+    async with controller.engine_lock:
+        pass
+
+    assert held
+
+
+async def test_phone_check_is_analyzed_in_its_turn(
+    controller: RoomCorrectionController, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The checks of the phone check count as an analysis on the server."""
+    in_turn: list[bool] = []
+    quiet_check = FakeEngine.quiet_check
+
+    def _quiet_check(*args: Any) -> StepResult:
+        in_turn.append(controller.engine_lock.locked())
+        return quiet_check(cast("FakeEngine", controller.engine), *args)
+
+    monkeypatch.setattr(controller.engine, "quiet_check", _quiet_check)
+    session = await start_session(controller)
+
+    await measure_step(session)
+
+    assert in_turn == [True]
+
+
+async def test_muted_player_is_unmuted_to_measure_and_muted_again(
+    mass: MusicAssistant,
+    controller: RoomCorrectionController,
+    player: PlayerDouble,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A mute would leave the test signals unheard, so it is lifted until measuring ends."""
+    player.state.volume_muted = True
+    # the player has no mute of its own, so it is parked at volume 0 while muted
+    player.state.volume_level = 0
+    commands: list[tuple[str, Any]] = []
+
+    async def _mute(_player_id: str, muted: bool) -> None:
+        commands.append(("mute", muted))
+        player.state.volume_muted = muted
+        player.state.volume_level = 0 if muted else ORIGINAL_VOLUME
+
+    async def _set_volume(_player_id: str, volume_level: int) -> None:
+        commands.append(("volume", volume_level))
+        player.state.volume_level = volume_level
+
+    async def _stop(_player_id: str) -> None:
+        commands.append(("stop", None))
+
+    monkeypatch.setattr(mass.players, "cmd_volume_mute", AsyncMock(side_effect=_mute))
+    monkeypatch.setattr(mass.players, "cmd_volume_set", AsyncMock(side_effect=_set_volume))
+    monkeypatch.setattr(mass.players, "cmd_stop", AsyncMock(side_effect=_stop))
+    session = await start_session(controller, volume=35)
+    await measure_step(session)
+
+    await controller.cancel_session(session.session_id)
+
+    # the music of a muted player that plays would burst through an unmute ahead of the stop
+    assert commands[0] == ("stop", None)
+    assert [command for command in commands if command[0] != "stop"] == [
+        ("mute", False),
+        ("volume", 35),
+        ("volume", ORIGINAL_VOLUME),
+        ("mute", True),
+    ]
+
+
+async def test_music_someone_starts_between_spots_is_left_as_it_is(
+    mass: MusicAssistant,
+    controller: RoomCorrectionController,
+    player: PlayerDouble,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Whoever plays on the player after a spot keeps it: its music, volume and mute."""
+    queue = music_queue(PlaybackState.PLAYING)
+    monkeypatch.setattr(mass.player_queues, "get_active_queue", lambda _player_id: queue)
+    player.state.volume_muted = True
+    muted: list[bool] = []
+
+    async def _mute(_player_id: str, mute: bool) -> None:
+        muted.append(mute)
+        player.state.volume_muted = mute
+
+    monkeypatch.setattr(mass.players, "cmd_volume_mute", AsyncMock(side_effect=_mute))
+    session = await start_session(controller, volume=35)
+    await measure_step(session)
+    await measure_step(session)
+    stops = cast("AsyncMock", mass.players.cmd_stop).await_count
+
+    player.state.current_media = PlayerMedia(uri="http://server/single/other.flac")
+    player.state.playback_state = PlaybackState.PLAYING
+    mass.signal_event(EventType.PLAYER_UPDATED, PLAYER_ID)
+    await asyncio.sleep(0)
+    await controller.cancel_session(session.session_id)
+
+    assert cast("AsyncMock", mass.players.cmd_stop).await_count == stops
+    cast("AsyncMock", mass.player_queues.play_index).assert_not_awaited()
+    assert (player.state.volume_level, muted) == (35, [False])
+
+
+async def test_music_restarted_during_a_test_signal_is_not_taken_for_the_signal(
+    mass: MusicAssistant,
+    controller: RoomCorrectionController,
+    player: PlayerDouble,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A player that named the signal and then names its earlier music again plays that music."""
+    queue = music_queue(PlaybackState.PLAYING)
+    monkeypatch.setattr(mass.player_queues, "get_active_queue", lambda _player_id: queue)
+    music = PlayerMedia(uri="http://server/single/music.flac")
+    player.state.current_media = music
+    capture = FakeCapture()
+    session = await start_session(controller, capture)
+    await measure_step(session)
+    capture.block.clear()
+    capture.recording.clear()
+    session.measure()
+    await capture.recording.wait()
+    assert session._task is not None
+
+    player.state.playback_state = PlaybackState.PLAYING
+    player.state.current_media = (
+        cast("AsyncMock", mass.players.play_media).await_args_list[-1].args[1]
+    )
+    mass.signal_event(EventType.PLAYER_UPDATED, PLAYER_ID)
+    await asyncio.sleep(0)
+    player.state.current_media = music
+    mass.signal_event(EventType.PLAYER_UPDATED, PLAYER_ID)
+    await asyncio.wait([session._task], timeout=1)
+    capture.block.set()
+    await asyncio.wait([session._task])
+    error = session.error
+    await controller.cancel_session(session.session_id)
+
+    assert error == ErrorCode.PLAYBACK_FAILED
+    cast("AsyncMock", mass.player_queues.play_index).assert_not_awaited()
+
+
+async def test_recording_starts_at_the_play_command_for_a_player_that_never_asks(
+    mass: MusicAssistant, controller: RoomCorrectionController, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Without a request for the signal the wait for one is no part of the recording."""
+    capture = FakeCapture()
+    session = await start_session(controller, capture)
+    await measure_step(session)
+    wait_s = 0.05
+    patch_session(monkeypatch, "SIGNAL_FETCH_WAIT_SECONDS", wait_s)
+    loop = asyncio.get_running_loop()
+    returned: list[float] = []
+
+    async def _play(_player_id: str, _media: PlayerMedia) -> None:
+        returned.append(loop.time())
+
+    monkeypatch.setattr(mass.players, "play_media", AsyncMock(side_effect=_play))
+
+    await measure_step(session)
+
+    assert returned[-1] <= capture.windows[-1][0] < returned[-1] + wait_s
+
+
+async def test_player_grouped_while_a_step_prepares_is_neither_stopped_nor_played_on(
+    mass: MusicAssistant,
+    controller: RoomCorrectionController,
+    player: PlayerDouble,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A player that joins a group after its command was accepted is left to that group."""
+    session = await start_session(controller)
+    build_level_step = FakeEngine.build_level_step
+
+    def _build(channels: list[str]) -> Any:
+        player.state.active_group = "group-1"
+        return build_level_step(cast("FakeEngine", controller.engine), channels)
+
+    monkeypatch.setattr(controller.engine, "build_level_step", _build)
+
+    await measure_step(session)
+
+    assert session.error == ErrorCode.GROUPED_PLAYER
+    cast("AsyncMock", mass.players.cmd_stop).assert_not_awaited()
+    cast("AsyncMock", mass.players.play_media).assert_not_awaited()
+
+
+async def test_player_grouped_while_it_is_made_ready_plays_no_test_signal(
+    mass: MusicAssistant,
+    controller: RoomCorrectionController,
+    player: PlayerDouble,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Playing would take a player out of the group it joined while its volume was set."""
+
+    async def _set_volume(_player_id: str, volume_level: int) -> None:
+        player.state.volume_level = volume_level
+        player.state.active_group = "group-1"
+
+    monkeypatch.setattr(mass.players, "cmd_volume_set", AsyncMock(side_effect=_set_volume))
+    session = await start_session(controller, volume=35)
+
+    await measure_step(session)
+
+    assert session.error == ErrorCode.GROUPED_PLAYER
+    cast("AsyncMock", mass.players.play_media).assert_not_awaited()
+
+
+async def test_muted_player_that_is_off_is_unmuted_once_it_is_on(
+    mass: MusicAssistant,
+    controller: RoomCorrectionController,
+    player: PlayerDouble,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A player whose power is cut takes no unmute before it is switched on."""
+    player.state.powered = False
+    player.state.volume_muted = True
+    commands: list[tuple[str, bool]] = []
+
+    async def _power(_player_id: str, powered: bool) -> None:
+        commands.append(("power", powered))
+        player.state.powered = powered
+
+    async def _mute(_player_id: str, muted: bool) -> None:
+        commands.append(("mute", muted))
+        player.state.volume_muted = muted
+
+    monkeypatch.setattr(mass.players, "cmd_power", AsyncMock(side_effect=_power))
+    monkeypatch.setattr(mass.players, "cmd_volume_mute", AsyncMock(side_effect=_mute))
+    session = await start_session(controller, volume=ORIGINAL_VOLUME)
+    await measure_step(session)
+
+    await controller.cancel_session(session.session_id)
+
+    assert commands == [("power", True), ("mute", False), ("mute", True), ("power", False)]
+
+
+async def test_volume_the_session_never_changed_is_not_written_back(
+    mass: MusicAssistant, controller: RoomCorrectionController
+) -> None:
+    """A player that already is at the test volume gets no volume from the session at all."""
+    session = await start_session(controller, volume=ORIGINAL_VOLUME)
+    await measure_step(session)
+
+    await controller.cancel_session(session.session_id)
+
+    cast("AsyncMock", mass.players.cmd_volume_set).assert_not_awaited()
+
+
+async def test_last_spot_leaves_nothing_to_measure_or_skip(
+    controller: RoomCorrectionController,
+) -> None:
+    """After the last spot the session offers no further spot."""
+    session = await start_session(controller)
+    await measure_step(session)
+    for _ in range(session.spots_max):
+        await measure_step(session)
+
+    shown = controller.get_session(session.session_id)
+    with pytest.raises(InvalidCommand):
+        controller.measure(session.session_id)
+    with pytest.raises(InvalidCommand):
+        controller.skip_spot(session.session_id)
+
+    assert (shown.next_spot, shown.can_measure, shown.can_skip) == (shown.spots_max, False, False)

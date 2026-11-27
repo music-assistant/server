@@ -8,17 +8,28 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import AsyncMock
 
+import numpy as np
 import orjson
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 from music_assistant_models.auth import UserRole
-from music_assistant_models.enums import EventType, PlaybackState
+from music_assistant_models.enums import EventType, MediaType, PlaybackState
 from music_assistant_models.room_correction import (
     RoomCorrectionCapture,
     RoomCorrectionCapturePlatform,
+    RoomCorrectionIssue,
 )
 
+from music_assistant.controllers.room_correction import measuring as measuring_module
+from music_assistant.controllers.room_correction import player_control as player_control_module
 from music_assistant.controllers.room_correction.constants import CAPTURE_ROUTE
+from music_assistant.controllers.room_correction.engine import (
+    LevelStepResult,
+    StepResult,
+    StimulusSignal,
+    SweepEvent,
+)
+from music_assistant.helpers.room_correction.models import LiveLevel
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable
@@ -36,7 +47,97 @@ if TYPE_CHECKING:
 PLAYER_ID = "player-1"
 
 
+# the modules the session is made of, a test patches a name in each one that uses it
+SESSION_MODULES = (player_control_module, measuring_module)
+
+
 ORIGINAL_VOLUME = 30
+
+
+def patch_session(monkeypatch: pytest.MonkeyPatch, name: str, value: Any) -> None:
+    """Set a name in every module of the session that uses it."""
+    for module in SESSION_MODULES:
+        if hasattr(module, name):
+            monkeypatch.setattr(module, name, value)
+
+
+class FakeEngine:
+    """Engine double with instant, fixed results."""
+
+    def __init__(self) -> None:
+        """Initialize the double."""
+        self.spot_issues: list[RoomCorrectionIssue] = []
+        self.level_step_error: Exception | None = None
+        self.level_offset_db: float | None = None
+        self.level_issues: list[RoomCorrectionIssue] = []
+        self.level_checks: list[bool] = []
+        self.marker_offset_s: float | None = None
+        self.spot_marker_offset_s: float | None = None
+        self.analyzed_after: list[list[int]] = []
+        self.faded = False
+        self.faded_before: list[bool] = []
+
+    def build_schedule(
+        self, channels: list[str], level_step: LevelStepResult, level_check: bool
+    ) -> StimulusSignal:
+        """Return a tiny schedule with one sweep per channel."""
+        return StimulusSignal(
+            np.zeros((10, len(channels)), dtype=np.float32),
+            48000,
+            {"level_check": level_check},
+            sweeps=[SweepEvent(0.0, channel, 0) for channel in channels],
+            repeats=1,
+            level_check_s=0.0 if level_check else None,
+        )
+
+    def build_level_step(self, channels: list[str]) -> StimulusSignal:
+        """Return a tiny level step."""
+        return StimulusSignal(np.zeros((10, len(channels)), dtype=np.float32), 48000, {})
+
+    def build_live_noise(self, channels: list[str], seconds: float) -> StimulusSignal:
+        """Return silence of the asked length."""
+        return StimulusSignal(
+            np.zeros((round(seconds * 48000), len(channels)), dtype=np.float32), 48000, {}
+        )
+
+    def live_level(self, floor: Any, recording: Any, sample_rate: int) -> LiveLevel:
+        """Hear the noise well."""
+        return LiveLevel(snr_db=30.0, hint="good", level_dbfs=-30.0, peak_dbfs=-18.0)
+
+    def quiet_check(self, recording: Any, sample_rate: int) -> StepResult:
+        """Pass the quiet check."""
+        return StepResult(data={}, issues=[])
+
+    def level_step_check(self, recording: Any, sample_rate: int, signal: Any) -> LevelStepResult:
+        """Pass the level step, or fail it when told to."""
+        if self.level_step_error is not None:
+            raise self.level_step_error
+        return LevelStepResult(
+            data={},
+            issues=self.level_issues,
+            sweep_level_dbfs=-9.0,
+            sweep_level_offset_db=self.level_offset_db,
+            marker_offset_s=self.marker_offset_s,
+        )
+
+    def analyze_spot(
+        self,
+        recording: Any,
+        sample_rate: int,
+        schedule: Any,
+        earlier: dict[int, StepResult],
+        faded_before: bool = False,
+    ) -> StepResult:
+        """Return the configured issues, noting whether the schedule carried the level check."""
+        self.level_checks.append(schedule.description["level_check"])
+        self.analyzed_after.append(sorted(earlier))
+        self.faded_before.append(faded_before)
+        return StepResult(
+            data={"pilot_gate": {}},
+            issues=self.spot_issues,
+            faded=self.faded,
+            marker_offset_s=self.spot_marker_offset_s,
+        )
 
 
 class FakeCapture:
@@ -48,13 +149,25 @@ class FakeCapture:
         self.platform = RoomCorrectionCapturePlatform.ANDROID
         self.model = "Pixel 8"
         self.sent: list[dict[str, Any]] = []
+        self.block = asyncio.Event()
+        self.block.set()
+        # set whenever a recording is asked for
+        self.recording = asyncio.Event()
         self.closed = False
+        self.windows: list[tuple[float, float]] = []
 
     def snapshot(self) -> RoomCorrectionCapture:
         """Return the client as the session sends it."""
         return RoomCorrectionCapture(
             connected=self.connected, platform=self.platform, model=self.model
         )
+
+    async def record(self, start: float, end: float) -> Any:
+        """Return silence, once recording is allowed to finish."""
+        self.windows.append((start, end))
+        self.recording.set()
+        await self.block.wait()
+        return np.zeros(10, dtype=np.float32)
 
     async def send(self, message: dict[str, Any]) -> None:
         """Keep a sent message as the client receives it."""
@@ -88,6 +201,22 @@ async def start_session(
     return session
 
 
+async def measure_step(session: RoomCorrectionSession) -> None:
+    """Run the next step to its end, with the analysis of its spot."""
+    session.measure()
+    assert session._task is not None
+    await asyncio.wait([session._task])
+    if session._analyses:
+        await asyncio.wait(session._analyses)
+
+
+async def record_spot(session: RoomCorrectionSession) -> None:
+    """Record the next spot, leaving its analysis to run."""
+    session.measure()
+    assert session._task is not None
+    await asyncio.wait([session._task])
+
+
 def next_event(
     mass: MusicAssistant, wanted: Callable[[SessionModel], bool]
 ) -> asyncio.Future[SessionModel]:
@@ -101,6 +230,16 @@ def next_event(
 
     unsubscribe = mass.subscribe(_on_update, EventType.ROOM_CORRECTION_SESSION_UPDATED)
     return found
+
+
+def music_queue(state: PlaybackState) -> SimpleNamespace:
+    """Return a queue double that plays a track, or holds it in another state."""
+    return SimpleNamespace(
+        queue_id="queue-1",
+        state=state,
+        current_item=SimpleNamespace(queue_item_id="item-1", media_type=MediaType.TRACK),
+        corrected_elapsed_time=42.7,
+    )
 
 
 def capture_hello(session_id: str, **changes: Any) -> dict[str, Any]:
