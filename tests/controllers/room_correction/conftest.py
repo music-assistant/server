@@ -52,10 +52,10 @@ def player() -> PlayerDouble:
 
 @pytest.fixture
 def overrides(mass: MusicAssistant, monkeypatch: pytest.MonkeyPatch) -> list[Any]:
-    """Record what the session streams in place of the stored DSP: a bypass (bool)."""
+    """Record what the session streams in place of the stored DSP: a bypass (bool) or a preview."""
     calls: list[Any] = []
     audio = mass.streams.audio
-    for name in ("set_dsp_bypass",):
+    for name in ("set_dsp_bypass", "set_room_correction_preview"):
         original = getattr(audio, name)
 
         def record_spot(dsp_config_id: str, value: Any, original: Any = original) -> None:

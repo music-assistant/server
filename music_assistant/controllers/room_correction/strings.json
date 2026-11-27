@@ -1,15 +1,21 @@
 {
   "manifest": {
     "name": "Room correction",
-    "description": "Corrects how a player sounds in its room."
+    "description": "Measures a room with a phone and corrects how a player sounds in it."
   },
   "errors": {
     "unknown_profile": "This room correction profile does not exist.",
     "no_volume_control": "Room correction needs a player whose volume can be set.",
     "grouped_player": "Ungroup the player first, room correction works on a player that plays alone.",
+    "room_mode": "This version is only offered for a measurement of one seat.",
+    "quick": "This version needs more measured spots.",
+    "phase_unusable": "The measured timing is not reliable enough for this version.",
     "no_capture": "No microphone is connected to the measurement.",
     "invalid_state": "The measurement cannot do this right now.",
     "unknown_session": "This measurement does not exist.",
-    "session_exists": "This player already has a room correction measurement."
+    "unknown_variant": "This room correction version is not offered.",
+    "too_few_spots": "Measure at least one spot first.",
+    "session_exists": "This player already has a room correction measurement.",
+    "no_pair_cancel": "The speaker pair has no bass mode it can cancel."
   }
 }

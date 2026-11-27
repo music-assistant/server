@@ -28,9 +28,7 @@ from .constants import (
 from .models import StoredProfile
 
 if TYPE_CHECKING:
-    from mashumaro import DataClassDictMixin
-
-    from .models import ProfileDetails
+    from .models import ProfileDetails, StoredRoom
 
 PROFILE_ID_RE: Final = re.compile(r"[0-9a-f]{16}")
 # afir takes one impulse response per channel, one for every channel, or four true stereo paths
@@ -79,7 +77,7 @@ class ProfileStore:
         name: str,
         details: ProfileDetails,
         correction: bytes,
-        room: DataClassDictMixin | None = None,
+        room: StoredRoom | None = None,
     ) -> StoredProfile:
         """
         Store a new profile and return it.
@@ -273,7 +271,7 @@ def _read_profile(folder: Path) -> StoredProfile:
 
 
 def _write_profile(
-    profile_dir: str, profile: StoredProfile, correction: bytes, room: DataClassDictMixin | None
+    profile_dir: str, profile: StoredProfile, correction: bytes, room: StoredRoom | None
 ) -> None:
     """Write a profile folder, profile.json last so a listed profile has the rest (blocking)."""
     Path(profile_dir).mkdir(parents=True, exist_ok=True)

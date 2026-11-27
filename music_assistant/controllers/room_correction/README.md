@@ -89,6 +89,9 @@ A session that gets no command for `IDLE_CLOSE_SECONDS` is closed and ends with 
 | `phone_check` | The quiet check and the level step run. |
 | `measuring` | A test signal plays at the current spot. |
 | `spot_done` | A spot is done (recorded, refused or skipped), waiting for the next command. |
+| `computing` | The spots still analyzed finish, then the spots are combined and the versions designed. |
+| `result` | The versions can be previewed, changed and saved. |
+| `applied` | A version of this session was saved as a profile. |
 | `failed`, `cancelled` | The session ended. Its `error` says why. |
 
 ### Capture clients
@@ -128,6 +131,7 @@ The first spot (index 0) is the seat. The session sends a `spot_hint` for the sp
 | `can_start_level` | No spot is kept yet, a capture client is connected and the session is idle. |
 | `can_skip` | The phone check passed and the session is idle. |
 | `can_continue_anyway` | The phone check or the current spot was refused and the session is idle. |
+| `can_finish` | At least one spot is kept, none waits for a repeat and the session is idle or waits for a microphone. |
 
 ### Steps and what the user does
 
@@ -135,8 +139,9 @@ The first spot (index 0) is the seat. The session sends a `spot_hint` for the sp
 2. **Live level step (optional).** `room_correction/session/level/start` plays pink noise on all speakers for up to `LIVE_LEVEL_SECONDS`. Every `LIVE_LEVEL_UPDATE_SECONDS` the server judges the last `LIVE_LEVEL_WINDOW_SECONDS` of recording against a sample of the room of `LIVE_LEVEL_FLOOR_SECONDS` taken before the noise, and reports it in `live_level` with its `snr_db` and a `hint`: `too_loud`, `not_heard`, `too_quiet` or `good` (`live_level_check` in `checks.py` holds the limits). Until the speaker is first heard, no hint is reported for as long as a recording runs past its signal (see [Start delay](#what-happens-on-the-player-during-a-step)), as the player may still be starting. The user changes the test volume with `room_correction/session/set_volume` while it plays. The noise stops when its time is up (`timed_out`), on `level/stop`, or when the user sends `measure`, which then runs the phone check.
 3. **Phone check.** The first `room_correction/session/measure` runs it. Once the player reports it stopped what it played, the phone records `QUIET_CHECK_SECONDS` of silence (the quiet check). While it records, the session shows `checks.quiet_live` with, once an earlier check measured the sweep level, a mark below it (`limit_dbfs`) that the noise should stay under. Then the player plays the level step: a timing marker, then the same stretch of pink noise at the levels of `LEVEL_STEPS_DB`. From this the server checks that the recording follows the played levels (the gain control self-test), measures the signal to noise ratio (SNR) per octave, sets the sweep level and picks the pilot tone frequencies. The session reports `checks.quiet`, `checks.level` with a `hint` of `too_loud` or `too_quiet` when another test volume would measure better, and `checks.self_test`. When an issue asks for a repeat, the user can change the volume and measure again, or go on with `continue_anyway`.
 4. **Spots.** Each further `measure` plays the test signal at the current spot. While it plays, the session reports which sweep plays (`sweep`). Once the recording ends, the spot is `analyzing` and the session moves on to `spot_done`, so the user can measure the next spot while the server analyzes this one. Analyses run one at a time in recording order, each against the spots kept before it. After its analysis the spot is either kept (`ok`) or marked `repeat`, with the spot's issues in `issues`. A `repeat` spot comes first: `next_spot` points at the lowest one once nothing records, and the user measures it again, skips it with `skip_spot` (status `dropped`) or keeps going with `continue_anyway` (status `failed`). Only the seat plays an extra quieter sweep per speaker, the level check. `room_correction/session/measure_again(index)` makes a kept spot the one to measure next while no spot waits for a repeat, for example after a `phone_unsteady` note. Its next measurement replaces it.
+5. **Finish.** `finish` is possible while no spot waits for a repeat and at least one spot is kept or analyzing, also after the capture client disconnected. In `computing` the session first waits for the analyses still running. When one of them asks for a repeat, the session goes back to `spot_done` at that spot, with the test volume still set. Otherwise the player gets its volume and its music back, and the session combines the kept spots and designs the versions, and moves to `result`. Reaching the last spot (`spots_max`) finishes the same way.
 
-After the last spot (`spots_max`) nothing is left to measure: `can_measure` and `can_skip` are false, and `measure` and `skip_spot` are refused with `invalid_state`. `session/cancel` then ends the session and gives the player back.
+After the last spot (`spots_max`) nothing is left to measure: `can_measure` and `can_skip` are false, and `measure` and `skip_spot` are refused with `invalid_state`. The result is computed then, see [Result](#result).
 
 The test volume can change until the first spot is recorded and not refused. Changing the volume clears the phone check, so it runs again. Nothing changes the volume between spots.
 
@@ -214,9 +219,184 @@ The URL of a signal is withdrawn once a player was sent the whole file, or the w
 
 Only the players themselves can show three things, which are still to be tested by hand: whether a DLNA renderer that downloads the whole file while its transport URI is set asks for it again on play (it is served then), whether a renderer downloads the whole file once more after the play command, as a look at it (its next request is refused then), and whether a Sonos speaker that was sent the whole AAC stream before its load command returned asks again at the end (that request is served once).
 
+## Result
+
+`room_correction/session/finish` computes the result from the spots measured so far, and reaching the last spot (`spots_max`) does so on its own. One measured spot is enough (`MIN_SPOTS_FOR_RESULT`). The spots are combined and every version is designed, which takes about `REFERENCE_COMBINE_SECONDS` and `REFERENCE_DESIGN_SECONDS` with every core busy, one such computation at a time on the whole server. The session's `progress` then names the stages `combining` and `designing`, with the fraction of the whole computation and `step_seconds_left` for the current stage. Designing also runs while music plays: the versions the user is likely to pick next are designed in the background of a result, and a change of the sound or the options designs again during a preview.
+
+Once the result is computed, the capture client gets `done` and is closed, and a capture client that connects to a session with a result is refused with `invalid_state`. `session/cancel` is refused with `invalid_state` on a session that holds a result: `room_correction/session/discard` gives the result up, in any state of the session, and every client gets the update with state `cancelled`. An idle close leaves a result alone and only ends its preview. In `result`, grouping the player ends the preview and sets the session's `error` to `grouped_player` until the player plays alone again, and `session/preview` is refused with `grouped_player` meanwhile. Saving stays possible.
+
+### Combining spots
+
+`combine_spots` in `combine.py` turns the kept spots into one room response per speaker:
+
+- Spots with a blocking issue are skipped. From 3 spots on, a spot whose response shape (normalized to its 500 Hz to 2 kHz level) strays far from the median shape between 100 Hz and 5 kHz is dropped as an outlier, and the session shows it with the status `dropped`.
+- The rest are brought to the same 500 Hz to 2 kHz level, one gain per spot for all its channels, and power averaged after 1/6 octave smoothing. Each frequency skips the spots whose SNR there is under 10 dB, unless no spot reaches it, so a spot noisy only in the treble still counts in the bass. The seat counts double in seat mode. From 5 spots on, the highest and lowest spot are left out at each frequency, never the seat in seat mode.
+- Delay and level come from the seat, or the median of the spots when the seat was not kept.
+
+Each frequency gets a **confidence** from 0 to 1, the product of four parts:
+
+| Part | Full at | Zero at |
+|---|---|---|
+| SNR, worst spot counted at that frequency | 25 dB | 10 dB |
+| Spread of the response shape over the spots counted there | 3 dB | 6 dB |
+| Microphone trust for the capture path (table below) | | |
+| Linearity from the seat's level check, where measured | same response at both levels | 3 dB difference in shape |
+
+| Capture path | Used when | Trusted fully | Corrected up to |
+|---|---|---|---|
+| `native` | Phone or desktop | 60 Hz to 4 kHz, fading to 0.3 at 6 kHz and 0 at 8 kHz, 0.5 at 30 Hz | 8 kHz |
+| `ignore_mic_limits` | The `ignore_mic_limits` option | 20 Hz to 20 kHz | 20 kHz |
+
+The correction follows the confidence: at confidence 0.5 a frequency gets half its correction. A frequency counts as **corrected** when every channel gets at least half its correction there, after the confidence and the taper at the ends of the range. The result's `summary` gives, for the selected version, the first and last corrected frequency as `corrected_range_hz` and the runs inside it that are not corrected as `unchanged_ranges_hz`, each given by the corrected frequencies on either side of it. `off` corrects nothing, so its `corrected_range_hz` is null. With fewer than 3 combined spots, the spread cannot tell a peak at one seat from a room mode, so the result is **quick** (`quick` in the result): confidence above 300 Hz is set to 0 and only the bass is corrected. The `full_range` and `strong_correction` options lift that limit.
+
+### What it corrects
+
+#### Target curve
+
+The correction aims for a target curve, not a flat line: a low shelf of +3 dB at 105 Hz (Q 0.7) and a tilt of -0.6 dB per octave around 1 kHz. The target is moved up or down to the confidence-weighted level of the measured response from 300 Hz to 3 kHz. A result measured with a phone, without `ignore_mic_limits`, takes that level from 300 Hz to 1 kHz instead, and above 1 kHz its target follows the measured response's 1 octave mean, faded in up to 1.6 kHz. A phone's capture path can read the broad treble a few dB off, so there only what is narrower than about an octave is corrected, and the broad balance is left to the treble setting. The measured response is smoothed first, at 1/6 octave up to 300 Hz, widening to 1/2 octave from 1 kHz.
+
+**Sound setting.** The result's `design.sound` picks the target: a preset and a bass and treble gain on top. The presets differ in tilt only. `reference` is the target above. `neutral` keeps the speaker's own slope above 300 Hz instead: the slope all channels share from 400 Hz to 4 kHz, limited to -1.5 to 0 dB per octave. `warm` and `bright` follow that slope 0.4 dB per octave darker and brighter. They follow it only in a result of 3 spots or more designed with `ignore_mic_limits`, since a phone's own tilt reads as the speaker's slope. Otherwise they keep a fixed tilt of -0.6, -1.0 and -0.2 dB per octave, and `neutral` designs the same as `reference`. A phone's mic reads the broad treble a few dB off, so above 1 kHz its target follows the measured response's 1 octave mean and a tilt there changes nothing. With a phone's mic `warm` and `bright` therefore design like `neutral` with a tilt of -0.4 and +0.4 dB per octave on top: a low shelf at 150 Hz and a high shelf at 3 kHz (both Q 0.5) of 1.7 dB and opposite gains, which play like the bass and treble shelves below. The result's `follows_speaker` says which applies for the current options. While it is false, `reference` turns into `neutral`, also when a stored result or profile opens with it, so clients offer one of the two. The tilts stay within the 0 to 8 dB bass to treble fall listeners preferred in Toole's and Olive's in-room tests. Their preferred curve (about +6 dB of bass shelf and -2 dB of treble shelf) lies within about 1 dB of `reference`. `bass_db` adds a low shelf at 100 Hz and `treble_db` a high shelf at 8 kHz (both Q 0.7), each from -15 to +15 dB in steps of 1.5 dB. They are plain shelves on top of the correction, not part of the target: the limits below and the trusted range do not hold them back, and the level the target is moved to is taken without them. A bass boost stops at the speaker's low limit: a second low shelf of the opposite gain (Q 1.0) at the limit undoes it. A bass boost is left out on a speaker that processes its own bass, or whose low limit lies above 100 Hz. A bass cut is never left out. The headroom covers their boost like any other, the treble shelf up to its full gain above 20 kHz, so a setting above about 6 dB plays quieter than the other versions even after the level match.
+
+The low end of the corrected range is found by walking down from 2 kHz until the response stays more than 6 dB below its 200 Hz to 2 kHz level for a full octave, which is where the speaker rolls off (a dip from a reflection recovers within an octave). A small speaker stops playing far above the bass, so the search starts that high. The range never goes below 25 Hz. The range ends at the top frequency of the capture path. The correction fades out at both ends.
+
+| Range | Deepest cut | Largest boost |
+|---|---|---|
+| Below 300 Hz, where room modes dominate | -12 dB | +3 dB |
+| From 300 Hz | -3 dB | +2 dB |
+| From 300 Hz with `strong_correction` | -8 dB | +3 dB |
+| A dip lifted with `dip_lift` | as above | +6 dB |
+
+**Dip lift.** With the `dip_lift` option a dip may be lifted by up to 6 dB where it is at least 3 dB below the response's own level over 2 octaves around it, for at least a third of an octave, with a confidence of 0.8 or more. The boost there is the dip's depth minus 3 dB. A narrow dip, or one the spots disagree on, keeps the usual limit. It needs 3 spots or more, otherwise it changes nothing.
+
+#### Versions
+
+| Version | What it changes | Filter | Latency |
+|---|---|---|---|
+| `off` | Nothing | none | 0 |
+| `parametric` | Level per frequency | Parametric EQ | 0 |
+| `detailed` | Level per frequency, closer to the measurement | FIR, minimum phase | 0 |
+| `bass_timing` | As `detailed`, plus the bass arrives in time with the rest | FIR with all-pass | 60 ms |
+| `full_timing` | As `detailed`, plus timing over almost the whole range | FIR with all-pass | 60 ms |
+
+The API, the stored profiles, the stored results and the engine name a version by its `RoomCorrectionVariant`.
+
+**`parametric`** fits peaking bands per speaker to the desired correction: up to 10 bands placed one by one where the weighted error is largest, kept while each cuts the error by at least 1 % of where it started, then refined together. Below 300 Hz cuts may be narrow (Q 0.5 to 8) and boosts stay broad (Q 0.5 to 2). From 300 Hz every band stays broad (Q 0.4 to 1.4). When the corrected range ends at the speaker's roll-off, the refinement holds the bands' sum at 0 dB or below under it, so the skirt of a boost does not reach where the speaker cannot play. Bands under 0.5 dB are dropped. The preamp takes back the largest boost of any speaker as headroom. A profile stores it as the impulse response of its bands, see [Profiles](#profiles).
+
+**`detailed`** is a **finite impulse response (FIR)** filter, a filter given as a list of samples the audio is convolved with, here 16384 taps. It is **minimum phase**: of all filters with this level response, it delays the sound the least, so it adds no latency and no sound before the original. It follows the desired correction exactly instead of fitting it with bands.
+
+**`bass_timing`** and **`full_timing`** add one **all-pass** filter after the detailed one, a filter that changes timing without changing the level. It removes the group delay (how late each frequency arrives) that all spots and both speakers share, relative to 2 to 8 kHz: from 35 to 150 Hz for the bass timing, from 35 Hz to 16 kHz for the full timing. The same all-pass is used for every speaker, which keeps them in phase with each other. It works with a 60 ms **modeling delay**, a fixed delay built into the filter so it can act on sound that arrives late, which is why the timing versions delay the audio by 60 ms. The playback stage takes that delay out again, see [The room correction stage](#the-room-correction-stage). Sound before the main pulse (pre-ringing) is limited to 2 periods per frequency. The result's `timing` reports per speaker how late the 40 to 150 Hz bass arrives after 2 to 8 kHz, before (`before_ms`) and with each timing version (`after_ms`).
+
+In the FIR versions the taps carry the headroom for the largest boost. No version raises a frequency above 0 dB, yet a correction changes the shape of the waveform, so audio at full scale can peak above full scale behind it: measured on hard limited noise and a 50 Hz square wave up to +1.5 dBFS for a version that corrects the level only, +2.8 dBFS for the bass timing and +4.4 dBFS for the full timing. The playback stage limits after the correction, see [The room correction stage](#the-room-correction-stage).
+
+**When the timing versions are offered.** They are offered whenever the room allows them. The result's `variants` says for each version why it is not offered, in `not_allowed`, checked in this order:
+
+| Code | When |
+|---|---|
+| `room_mode` | A room session, since an all-pass only helps near the seat it was designed for. |
+| `quick` | A quick result from fewer than 3 spots, without `full_range` or `strong_correction`. |
+| `phase_unusable` | No combined spot had usable phase, so the timing versions were not designed at all. |
+
+A `room_mode` or `quick` refusal also leaves the `timing` field empty. `off`, `parametric` and `detailed` are always offered.
+
+#### Centering at the seat
+
+Each speaker's correction aims for the target at that speaker's own level, so a speaker that plays 2 dB louder at the seat still plays 2 dB louder after the correction, and the phantom center between the two speakers sits off center. About 3 dB, or 0.23 ms in arrival, moves it a quarter of the way toward one speaker.
+
+In a `seat` session that measures `FL` and `FR`, every version except `off` cuts the louder speaker by the level difference the correction leaves: the difference between the two speakers' target levels (the confidence-weighted level from 300 Hz to 3 kHz, or to 1 kHz for a phone, that the target is moved to). The quieter speaker is never boosted. `parametric` carries the cut as the preamp of that speaker (`per_channel_preamp`), the FIR versions in their taps, and pair cancel keeps it. A `room` session has no one seat to center on, so each speaker keeps its own level there.
+
+In a `seat` session every version except `off` also holds the speaker that arrives first back by the arrival difference, rounded to whole samples, when that difference is from 0.1 ms to 3 ms. A larger difference is taken as a measuring error. The delay is added to the taps before any pair cancel feed and is not part of the exports.
+
+The result's `centering` field reports what was found, `null` unless the session measured just `FL` and `FR`:
+
+| Key | Meaning |
+|---|---|
+| `level_db` | FR minus FL level in the combined response before centering, in dB, positive when FR plays louder. |
+| `delay_ms` | FR minus FL arrival at the seat, in ms, positive when FR arrives later. |
+| `delay_applied` | Whether the versions hold the earlier speaker back by `delay_ms`. |
+
+#### Cutting ringing bass modes
+
+A **room mode** is a bass frequency at which the room resonates, so it plays louder and keeps sounding after the music stops. `modes.py` finds modes that ring alike at every spot and gives each a narrow cut, used by every version except `off` while the `ringing_correction` option is on (the default).
+
+A channel needs at least 3 spots, since a peak found at one or two spots is often specific to that seat. A peak between 30 and 300 Hz then qualifies when:
+
+- it stands at least 6 dB out of the averaged spots (searched on a 0.05 Hz grid, peaks at least 3 Hz apart),
+- its frequency agrees at every spot within 0.3 Hz or a quarter of its bandwidth, whichever is wider, unless another channel's mode lies within 2 Hz. In a `room` session, whose spots lie far apart, a whole bandwidth is enough, and the bandwidth is the median of each spot's own peak, since averaging spots whose peaks differ widens it,
+- below 70 Hz it also stands 6 dB over the bass median at every spot, so a dip next to it at one seat does not read as a mode,
+- its decay time from the peak's bandwidth and from the measured decay slope agree within 25 %,
+- it rings longer than 0.3 seconds (T60, the time to fall 60 dB),
+- and the cut actually shortens its decay at the spots.
+
+The cut is a peaking band that replaces the mode's decay with a 0.2 second one: its gain is 20 log10(0.2 / T60), at most -12 dB, with a Q set by the decay. `parametric` adds it as a band with exactly that Q, and the FIR versions take it into their level exactly. The rest of the correction is fitted to what the cut leaves. The modes come from every combined spot's IR, also when phase is unusable. The result's `ringing` list has one entry per mode, the same mode of both speakers (within 2 Hz) merged: the frequency (`freq_hz`), the speakers (`channels`) and the longest median time to fall 20 dB before and after the cut (`before_s`, `after_s`). The list stays the same when `ringing_correction` is off.
+
+#### Pair cancel
+
+`pair_cancel.py` looks for modes the two speakers of a stereo pair could cancel together: a band-passed copy (Q 4 at the mode) of one speaker's input is also played by the other speaker, with the level and delay that cancel the mode's ringing at the spots. It needs:
+
+- both `FL` and `FR`, with at least 3 spots with usable phase, the same count for each,
+- a mode found for `FL` with a mode for `FR` within 2 Hz,
+- and a stable relation between the two speakers at that frequency: over the spots, the ratio of their mode tails (0.15 to 0.35 s after the direct sound) varies by at most 1 dB and 10 degrees.
+
+For each speaker it tries feeding 0, 50, 70, 85 or 100 % of the cancelling signal, each with a cut made shallower by what the cancelling removed, and keeps the best score: the time the mode takes to fall 20 dB, minus 10 ms per percentage point of 20 to 300 Hz energy that arrives within 20 ms of the direct sound. A mode counts when the design is stable, some share is above 0 and the cancelling feed is at most 3 dB louder than its input at any frequency (`MAX_FEED_GAIN_DB`), since a louder feed costs more level than the cancelled mode is worth.
+
+Pair cancel is the `pair_cancel` design option, listed in `available_options` while the result holds such a mode. It is refused with `no_pair_cancel` when the result found no such mode (always the case for a one-channel measurement). A version is then designed with the shallower joint cut at each cancelled mode instead of its full cut. The all-pass of the pair's timing versions is designed while the result is computed, so it is ready when asked for. The version's taps and the cross-feed become one 4-channel "true stereo" impulse response, with the paths left to left, right to right, right into the left speaker and left into the right speaker. Each path is the correction of the speaker it starts from, followed by a unit impulse on the direct paths or the cancelling feed on the cross paths, so a cross path carries the same alignment delay as its source. The version's response after correction, and with it the level match, includes what the cross-feed changes at the measured spots, each speaker alone, power averaged over the spots at 1/6 octave. `off` stays fully off, pair cancel never plays alone.
+
+#### What a filter cannot fix
+
+Some problems are the room's, and a filter cannot fix them. `advice.py` finds them, and the result carries what its model has a place for:
+
+- **`reflections`:** a reflection between 0.7 and 20 ms after the direct sound (500 Hz to 8 kHz), at most 10 dB below the direct sound and 6 dB over its surroundings, at half of the spots or more, from at least 3 spots. Its delay may shift by up to 1.2 ms between spots, since it moves with the microphone. Spots whose early sound is not at least 15 dB below the direct sound in the median are skipped. Each entry gives the extra path length in cm (`extra_cm`, 34.3 cm per ms), the speakers it follows (`channels`: one of `FL` and `FR` when it is 6 dB stronger there, else every measured speaker) and how many of the spots showed it (`spots` of `spots_total`), at most 4 surfaces, the strongest first. Reflections come only from the desktop app and the phone apps, hand-held spots included.
+- **`speaker_bass`:** true when the speaker was seen to process its own bass: the seat's quieter sweep changed the response shape in the bass, or a limiter in the speaker ducked the pilots. The `respect_speaker_bass` option then decides whether the bass is lifted there.
+
+The result also carries `early_sound`: per speaker the 500 Hz to 8 kHz energy at the first kept spot, usually the seat, from 0 to 25 ms after the direct sound in 0.1 ms steps (`ms`, `db`), in dB relative to the direct sound.
+
+### Design options
+
+The result's `design.options` change how every version is designed. They start at their defaults (`default_options` in the result) and are chosen on the result, not per player. A command that names an option the server does not know is refused. The result's `available_options` lists the options that can change its design now, in the order clients show them: `full_range` only below 3 spots, `strong_correction` and `ignore_mic_limits` always, `ringing_correction` only with ringing modes, `dip_lift` only from 3 spots, `pair_cancel` only with modes the pair can cancel while the player is not grouped, and `respect_speaker_bass` only when `speaker_bass` is true.
+
+| Key | Default | Effect |
+|---|---|---|
+| `full_range` | `false` | Correct above 300 Hz even from 1 or 2 spots, which also lets the timing versions be offered. |
+| `strong_correction` | `false` | Correct every frequency the measurement reached fully, whatever its confidence, with wider limits above 300 Hz (-8 to +3 dB). Also lifts the quick limit. |
+| `ignore_mic_limits` | `false` | Trust the microphone fully from 20 Hz to 20 kHz and correct up to 20 kHz. Meant for a microphone the user knows to be flat, so clients show it as an advanced option. |
+| `ringing_correction` | `true` | Cut the ringing bass modes, see [Cutting ringing bass modes](#cutting-ringing-bass-modes). |
+| `dip_lift` | `false` | Lift broad dips every spot agrees on by up to 6 dB, see [Target curve](#target-curve). |
+| `pair_cancel` | `false` | Let the stereo pair cancel the modes it can, see [Pair cancel](#pair-cancel). |
+| `respect_speaker_bass` | `true` | Lift no bass where the speaker was seen to process its own bass. Only matters when `speaker_bass` is true. |
+
+`room_correction/session/design(session_id, sound, options)` changes the design of a result. `sound` is a whole `RoomCorrectionSound` (preset, `bass_db`, `treble_db`) that replaces the result's, and is left as it is when omitted. `options` names only the options to change. The command waits until the selected version (`selected`, the version last previewed without options, `parametric` at first) is designed for the new design, switches a running preview to it and designs the other versions in the background, sending the session as each one is done: `quieter_db` holds the versions designed so far. A preview of `off` stays on `off`. Sending the current design changes nothing. The combined room is kept with the result, so a design takes no new analysis: about 0.03 to 0.2 seconds per version. Once a result exists, the presets are designed ahead for the selected version. The result's `recommended` version is `parametric`. Unknown option names in a stored result are left out, and a value that is not a bool is refused. The result's `summary` follows the selected version with the current design. The result's `about_room` shows the room before and after the selected version with the current design: `freq_hz` and per channel `before_db` and `after_db`. Its `after_db` leaves out the broadband gain of the version (the headroom, the centering cut), the median of the change outside the corrected range without the shelves on top, so before and after meet outside the corrected range except where the bass and treble setting or a phone's tilt plays.
+
+### Preview
+
+**Preview.** `room_correction/session/preview(session_id, variant, options)` lets the player play its normal audio through a version without storing it, and with `variant` null ends the preview. The version plays in place of the player's room correction, in memory only (`set_room_correction_preview`), also while the player's DSP is switched off, and the user's own DSP filters play as they do without the preview. The session's `preview` names the version that plays.
+
+**The selected version plays by itself.** Once a result exists, the session previews `selected` on its own: on the music that resumes after measuring, and on music that starts while the result shows and no preview plays. `session/preview` with no version ends that until the next preview command, and a player that is grouped gets none. The session names as `selected` what such a preview plays: a design that finishes late, or a preview that a newer one overtook, never changes the selection.
+
+Every preview, design change or option override reaches playback as a change of the room correction does (`follow_dsp_change`): the clients get `player_dsp_config_updated` with the unchanged DSP config and then `player_dsp_applied` with the seconds until the switch is heard. A stream with the live DSP stage hands over to the new version without a restart (see [Changing the DSP while a stream plays](../streams/README.md#changing-the-dsp-while-a-stream-plays)). A stage cancels its own delay (see [The room correction stage](#the-room-correction-stage)), so the versions line up at the exact sample: a switch between a version without delay and a timing version with its 60 ms keeps every sound at its place and the stream at its length. Ending the preview gives the player its stored room correction back the same way.
+
+**Keeping the switches seamless.** A session holds the player's DSP live (`hold_dsp_live`) from its start and again with every command, until its result is saved, it ends, or an unsaved result closes as idle or is left without a preview by `session/preview` with no version. So the music that resumes after measuring and every stream that starts while the user works on the result get the live DSP stage, and a Sendspin session buffers about 2 s ahead instead of 30 s. Playback restarts once only for a stream that started before the hold, such as music that already played when its session began, and for every switch on a provider that builds its own stream from the DSP filters and takes no handover (AirPlay, Snapcast, universal groups, MSX).
+
+**When a switch is heard.** A switch is heard once the audio the player holds ahead has played. No stream is paced closer to real time for a preview: about 10 s on a player that fetches its stream over HTTP, which gets a 10 s head start, about 2 s on Sendspin, and on AirPlay after the whole lead of the stream that the restart starts, about 9 s. `player_dsp_applied` tells the seconds for the player at hand. The session's `preview_switching` is true from a preview or design switch until that event has come and its seconds have passed, and the session is sent again then. There is no mark in the audio at the switch.
+
+**Option overrides.** A preview may pass `options` that differ from the result's for that preview only, such as `{"ringing_correction": false}`. Switching to such a design and back is seamless. A preview with `options`, also `{}`, leaves `selected` alone. The session does not tell which options a preview plays with, the client that asked for them knows.
+
+**Loudness matching.** Every version plays at the same loudness, at the same level in the preview and once saved. Loudness is the K-weighted (ITU-R BS.1770) power of the corrected response from 20 Hz to 20 kHz with equal weight per octave, as pink noise plays it, averaged over the speakers. A bass peak the correction cuts then counts about as much as listeners hear it, so `off` does not play quieter in the midrange than the corrected versions. The reference is fixed when the result is computed: the quietest version designed for the defaults. Each design gets the gain that brings it to the reference, or plays at its own level when it is quieter (the `level_match_db` of its profile). In the preview, `off` plays as loud as the selected version and follows it when the design changes. The result's `quieter_db` gives per designed version how many dB quieter it plays once saved than the player plays without room correction, 0 for `off`. A design is never raised above unity gain, one that falls below the reference logs a warning. A profile keeps the reference in its `room.json` under `loudness_reference_db` so an edit plays at the same level.
+
+**The limiter in a preview.** While the player's DSP is off, every version of a preview plays through the limiter that follows a correction (see [The room correction stage](#the-room-correction-stage)), `off` too. While the DSP is on, no version gets one. So a switch never adds or removes it. The loudness match is worked out from the responses and does not know the limiter. On audio that peaks above the limiter's ceiling of -2 dBFS behind the correction, the limiter takes more off a version that overshoots more, so a timing version can lose more of its peaks than a version that corrects the level only.
+
+### Saving a version
+
+`room_correction/profiles/save(session_id, variant, name, options)` stores a version of a session's result, with the result's sound setting and options (and option overrides like a preview), as a profile of the session's player under a name, and turns the player's room correction on with it. It returns the profile as a `RoomCorrectionProfile` model. Saving closes the session: it is sent once more with state `applied`, and every later command on it fails with `unknown_session`. When playback fails to follow the new profile, the profile is stored and chosen all the same and its session closes, and the command returns the error of the playback. Without a name, or with a blank one, the profile is named after its mode and day in the server's time zone, such as `Seat, 5 Mar`, with the time added (`Seat, 5 Mar, 14:30`) when the player has a profile of that name. There is no limit on the number of profiles. A profile saved from a result also holds the `sound` setting and the design `options` that were chosen.
 ## Limits
 
+- **Dips.** Boosts stay small (+3 dB in the bass, +2 dB above, +6 dB for a broad dip with `dip_lift`) while cuts may go deep (-12 dB in the bass), so a dip is only partly filled.
+- **Below the speaker's roll-off.** The range stops where the response stays 6 dB down for an octave, and nothing below it is corrected.
+- **High frequencies from a phone.** A phone microphone is trusted only up to about 4 kHz and not corrected above 8 kHz, and above 1 kHz only what is narrower than about an octave is corrected, unless `ignore_mic_limits` says otherwise.
+- **Few spots.** With fewer than 3 spots the correction stays below 300 Hz, since the spread cannot tell a seat-specific peak from a room mode.
+- **Timing away from the seat.** The timing versions correct timing for the seat they were designed at, so a room session never offers them.
+- **Ringing and reflections.** The mode cuts aim for a 0.2 second decay, only at modes that ring alike at every spot, and reflections are not corrected at all.
 - **Level-dependent chains.** A speaker or phone that changes its tone with level is only measured right at the test level (`level_dependent`).
+- **Peaks over full scale.** A correction can push audio at full scale over full scale, more so with the timing corrected, and the limiter behind it takes those peaks off while the player's DSP is off. With the DSP on, that is left to the user's own filters.
 
 ## Code map
 
@@ -228,7 +408,8 @@ Only the players themselves can show three things, which are still to be tested 
 - `session_base.py`: what every session is: its player, its state, its capture client and its events.
 - `capture.py`: the capture WebSocket, the ring buffer and the clock mapping.
 - `constants.py`: file names, limits, states and error codes.
-- `audio_utils.py`: numeric helpers for taps and audio files.
 - `player_control.py`: what a session does with its player: test signals, volume, power, mute and the music.
 - `measuring.py`: the measuring steps: phone check, live level, spots, analysis and progress.
 - `engine.py`: the bridge from the session to the helpers in `music_assistant/helpers/room_correction/`.
+- `audio_utils.py`: filter responses, taps, loudness and audio files.
+- `result.py`: the result of a session: design, preview, level match and what a profile is saved from.
