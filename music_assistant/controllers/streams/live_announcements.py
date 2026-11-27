@@ -33,16 +33,9 @@ from music_assistant_models.errors import MusicAssistantError, PlayerCommandFail
 from music_assistant_models.media_items import AudioFormat
 from orjson import dumps
 
-from music_assistant.constants import HOMEASSISTANT_SYSTEM_USER
-from music_assistant.controllers.webserver.helpers.auth_middleware import (
-    get_authenticated_user,
-    has_scope,
-    is_request_from_ingress,
-    is_request_from_ingress_proxy,
-    set_current_user,
-)
+from music_assistant.controllers.webserver.helpers.auth_middleware import set_current_user
+from music_assistant.controllers.webserver.helpers.ws_handshake import WebsocketHandshake
 from music_assistant.helpers.audio import create_streaming_wave_header
-from music_assistant.helpers.json import JSON_DECODE_EXCEPTIONS, json_loads
 
 from .announcements import MAX_ANNOUNCEMENT_SECONDS, MAX_CLIP_SECONDS
 
@@ -72,8 +65,6 @@ MAX_CHANNELS = 2
 # otherwise a trickle of frames could hold the player forever.
 IDLE_TIMEOUT = 10
 MAX_SESSION_SECONDS = MAX_ANNOUNCEMENT_SECONDS
-# Maximum time to wait for the handshake messages that precede the audio.
-HANDSHAKE_TIMEOUT = 10
 # Live announcements are spoken one at a time by a person, so a handful of sessions is
 # already generous; the cap bounds the audio that can be buffered at once.
 MAX_CONCURRENT_SESSIONS = 4
@@ -81,8 +72,6 @@ MAX_CONCURRENT_SESSIONS = 4
 # a player that is switched off at its power control needs to start up. A player provider
 # that never returns would otherwise hold one of the session slots until a restart.
 ANNOUNCEMENT_TIMEOUT = MAX_CLIP_SECONDS + 60
-# A close frame carries 125 bytes, two of which are taken by the status code.
-MAX_CLOSE_REASON_BYTES = 123
 
 
 class LiveAnnouncementStart(NamedTuple):
@@ -170,6 +159,7 @@ class LiveAnnouncementManager:
         """
         self.mass = mass
         self.logger = logger.getChild("live_announcements")
+        self._handshake = WebsocketHandshake(mass, self.logger, "live announcement")
         self._sessions: dict[str, LiveAnnouncementSession] = {}
         self._connections: set[web.WebSocketResponse] = set()
         self._unregister: Callable[[], None] | None = None
@@ -232,12 +222,18 @@ class LiveAnnouncementManager:
         await ws.prepare(request)
         self._connections.add(ws)
         try:
-            if not await self._authenticate(request, ws):
+            user = await self._handshake.authenticate(
+                request, ws, Scope.PLAYERS_CONTROL, "Not allowed to control players"
+            )
+            if user is None:
                 return ws
+            # the announcement is dispatched as a task, which inherits this context, so the
+            # player command it runs sees the user and applies their player restrictions
+            set_current_user(user)
             if (start := await self._read_start_message(request, ws)) is None:
                 return ws
             if len(self._sessions) >= MAX_CONCURRENT_SESSIONS:
-                await self._reject(request, ws, "Too many live announcements in progress")
+                await self._handshake.reject(request, ws, "Too many live announcements in progress")
                 return ws
             await self._run_session(ws, start)
         finally:
@@ -381,64 +377,29 @@ class LiveAnnouncementManager:
         self._sessions[session_id] = session
         return session
 
-    async def _authenticate(self, request: web.Request, ws: web.WebSocketResponse) -> bool:
-        """
-        Authenticate a client connection, mirroring the visualizer relay handshake.
-
-        Ingress requests are authenticated by Home Assistant via headers; everything
-        else must send `{"type": "auth", "token": ...}` first.
-
-        :param request: The incoming HTTP request.
-        :param ws: The prepared WebSocket response.
-        :return: True when the client may announce.
-        """
-        is_ingress = is_request_from_ingress_proxy(request)
-        if is_ingress:
-            user = await get_authenticated_user(request)
-        elif (message := await self._read_message(request, ws, "auth")) is None:
-            return False
-        elif not (token := message.get("token")):
-            return await self._reject(request, ws, "Auth message without a token")
-        else:
-            user = await self.mass.webserver.auth.authenticate_with_token(str(token))
-        if user is None:
-            return await self._reject(request, ws, "Authentication failed")
-        if not is_request_from_ingress(request) and user.username == HOMEASSISTANT_SYSTEM_USER:
-            # the token of the Home Assistant system user is only meant to travel over
-            # the ingress connection, mirroring the policy of the websocket api
-            return await self._reject(
-                request, ws, "Home Assistant system user not allowed on regular webserver"
-            )
-        if not has_scope(user, Scope.PLAYERS_CONTROL):
-            return await self._reject(request, ws, "Not allowed to control players")
-        # the announcement is dispatched as a task, which inherits this context, so the
-        # player command it runs sees the user and applies their player restrictions
-        set_current_user(user)
-        return True
-
     async def _read_start_message(
         self, request: web.Request, ws: web.WebSocketResponse
     ) -> LiveAnnouncementStart | None:
         """Read and validate the start message, returning None when it is unusable."""
-        if (message := await self._read_message(request, ws, "start")) is None:
+        if (message := await self._handshake.read_message(request, ws, "start")) is None:
             return None
         player_id = message.get("player_id")
         player = self.mass.players.get_player(player_id) if isinstance(player_id, str) else None
         # an unavailable player silently drops the command downstream, which would
         # otherwise be reported to the client as an announcement that played
         if not isinstance(player_id, str) or player is None or not player.available:
-            await self._reject(request, ws, f"Unknown or unavailable player: {player_id}")
+            await self._handshake.reject(request, ws, f"Unknown or unavailable player: {player_id}")
             return None
         sample_rate = message.get("sample_rate")
         if (
             not isinstance(sample_rate, int)
             or not MIN_SAMPLE_RATE <= sample_rate <= MAX_SAMPLE_RATE
         ):
-            await self._reject(request, ws, f"Unsupported sample rate: {sample_rate}")
+            await self._handshake.reject(request, ws, f"Unsupported sample rate: {sample_rate}")
             return None
         channels = message.get("channels", 1)
         if not isinstance(channels, int) or not 1 <= channels <= MAX_CHANNELS:
-            await self._reject(request, ws, f"Unsupported channel count: {channels}")
+            await self._handshake.reject(request, ws, f"Unsupported channel count: {channels}")
             return None
         pre_announce = message.get("pre_announce")
         volume_level = message.get("volume_level")
@@ -453,45 +414,6 @@ class LiveAnnouncementManager:
             pre_announce=pre_announce if isinstance(pre_announce, bool) else None,
             volume_level=volume_level if isinstance(volume_level, int) else None,
         )
-
-    async def _read_message(
-        self, request: web.Request, ws: web.WebSocketResponse, expected_type: str
-    ) -> dict[str, object] | None:
-        """Read one json message of the expected type, returning None when it is not."""
-        try:
-            async with asyncio.timeout(HANDSHAKE_TIMEOUT):
-                msg = await ws.receive()
-        except TimeoutError:
-            await self._reject(request, ws, f"Timeout waiting for the {expected_type} message")
-            return None
-        if msg.type != WSMsgType.TEXT:
-            await self._reject(request, ws, f"Expected a {expected_type} message")
-            return None
-        try:
-            data = json_loads(msg.data)
-        except JSON_DECODE_EXCEPTIONS:
-            await self._reject(request, ws, f"Invalid JSON in the {expected_type} message")
-            return None
-        if not isinstance(data, dict) or data.get("type") != expected_type:
-            await self._reject(request, ws, f"Expected a {expected_type} message")
-            return None
-        return data
-
-    async def _reject(self, request: web.Request, ws: web.WebSocketResponse, reason: str) -> bool:
-        """
-        Close a connection that may not (or cannot) announce, and log why.
-
-        The reason travels in the close frame, where the client reads it to tell the
-        user what went wrong instead of showing a bare disconnect.
-        """
-        self.logger.warning("Rejected live announcement from %s: %s", request.remote, reason)
-        # a close frame carries at most 125 bytes, 2 of which are the status code, and a
-        # reason quoting client input can exceed that - which the browser drops entirely.
-        # the decode/encode round trip drops a character the cut landed in the middle of,
-        # since an invalid utf-8 reason would be rejected just the same.
-        message = reason.encode()[:MAX_CLOSE_REASON_BYTES].decode(errors="ignore").encode()
-        await ws.close(code=4001, message=message)
-        return False
 
     async def _send(self, ws: web.WebSocketResponse, message: dict[str, object]) -> None:
         """Send one json message, ignoring a client that already went away."""
