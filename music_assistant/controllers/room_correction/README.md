@@ -55,3 +55,53 @@ Everything lives under `room_correction/` in the Music Assistant storage folder.
 | `profiles/<profile id>/room.json` | What the profile can be designed again from. |
 
 The setting lives in the Music Assistant config under `room_correction/<player id>/setting`, removed with the player. The profiles are read once when the server starts. An entry is skipped with a warning that names the reason when its `profile.json` is unusable or of a newer `format_version`, or when its `correction.wav` is missing, unreadable, of another format than `profile.json` names, longer than 20 s, silent or holds values that are no numbers.
+
+## Measurement sessions
+
+A session measures one player with a microphone, usually the one in a phone. A client (the Music Assistant frontend or the companion app) starts it, follows it through its events and sends its commands, and a capture client streams the microphone to the server. A command that changes something needs the `config.players.write` scope, one that only reads the `config.players.read` scope.
+
+### Starting a session
+
+`room_correction/session/start` returns the session as a `RoomCorrectionSession` model. Every session command returns it, and every `room_correction_session_updated` event carries it, with the session id as its object id. The start sends the first one. A user who is limited to some players gets the events of the sessions of those players only. The start takes:
+
+- `player_id`: a session measures one player that plays alone. A group player, a player that is grouped or synced with others and a player whose streams take the DSP settings of another player fail with `grouped_player`: ungroup the player first. A multi-channel player, such as a stereo pair that is one player, is measured as one player.
+- `mode`: `seat` or `room`.
+- `replace`: a player that has a session refuses the start with `session_exists` and the session's `session_id` in the error data. With `replace` the start ends that session instead, which reports `replaced`.
+
+### Clients that drive a session
+
+Any number of clients may send the commands of one session, and each follows it through its events.
+An error of a command carries its `RoomCorrectionErrorCode` in the error data as `code`. `room_correction/session/get` returns a session. `room_correction/session/list` returns the sessions that have not ended, optionally only those of one `player_id`, so a client can find a session another client started. `room_correction/session/cancel` ends a session.
+
+The deep link `musicassistant://room-correction?session_id=<id>` opens the full wizard in the companion app, joined to that session.
+
+A session that gets no command for `IDLE_CLOSE_SECONDS` is closed and ends with `idle_closed`. `session/get` and `session/list` do not count.
+
+### Session states
+
+| State | Meaning |
+|---|---|
+| `waiting_for_mic` | No capture client is connected. |
+| `ready` | Connected and waiting for the next command, nothing measured yet. |
+| `failed`, `cancelled` | The session ended. Its `error` says why. |
+
+### Capture clients
+
+A capture client holds an authenticated WebSocket on `/room_correction/capture` of the Music Assistant webserver and streams mono audio for as long as the session runs. The server keeps the last `CAPTURE_RING_SECONDS` of it in a ring buffer and maps its own clock to sample positions, so the client never decides when a recording starts. A session has one capture client: a new one takes over and the earlier one is closed. No more than `CAPTURE_MAX_CLIENTS` capture at a time on the server, a client beyond that is refused. When the client of a waiting session disconnects, the session goes back to `waiting_for_mic`. A client that disconnects gives up the audio it sent at once, so only connected clients hold any.
+
+- **Platforms:** `android` and `ios` (the companion app) and `desktop` (the desktop app). Any other platform is refused.
+- **Handshake:** an `auth` message with a token (left out for Home Assistant Ingress connections), then `hello` with the session id, the sample rate (`MIN_CAPTURE_SAMPLE_RATE` to `MAX_CAPTURE_SAMPLE_RATE`), `channels: 1`, the format (`f32le` or `s16le`), the platform and the device model, of which `CAPTURE_MODEL_MAX_CHARS` characters are kept. A session that has ended is refused with `unknown_session`. The server answers `ready`. The user needs the `config.players.write` scope. A refused client is closed with code 4001 and the reason.
+- **Timing:** the server maps its clock to samples by the earliest arrival of recent frames (those of the last `CAPTURE_ANCHOR_WINDOW_SECONDS`, `CAPTURE_ANCHORS_MAX` at most), since network delay only makes frames late. A client that sends `"timestamps": true` prefixes every frame with its capture time. The server then fills a gap of `CAPTURE_GAP_MIN_SECONDS` or more with silence (a buffer the capture pipeline dropped).
+- **Audio:** the server sends `level` messages to the client `LEVEL_MESSAGES_PER_SECOND` times a second and updates the session's level meter (`capture.level_dbfs`) every `LEVEL_METER_INTERVAL_SECONDS`. The client also gets every session update as a `session` message, and `done` once the session is cancelled. After that the server closes the connection and lets go of the audio it held.
+
+
+## Code map
+
+`music_assistant/controllers/room_correction/`:
+
+- `controller.py`: the `RoomCorrectionController` core controller: API commands, routes and what it stores.
+- `profiles.py`: the profile store, kept in memory so a stream never waits on the disk.
+- `session.py`: the session class, made of the layers below.
+- `session_base.py`: what every session is: its player, its state, its capture client and its events.
+- `capture.py`: the capture WebSocket, the ring buffer and the clock mapping.
+- `constants.py`: file names, limits, states and error codes.
