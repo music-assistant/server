@@ -4,6 +4,9 @@
     "description": "Corrects how a player sounds in its room."
   },
   "errors": {
-    "unknown_profile": "This room correction profile does not exist."
+    "unknown_profile": "This room correction profile does not exist.",
+    "grouped_player": "Ungroup the player first, room correction works on a player that plays alone.",
+    "unknown_session": "This measurement does not exist.",
+    "session_exists": "This player already has a room correction measurement."
   }
 }
