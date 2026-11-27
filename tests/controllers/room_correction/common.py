@@ -258,6 +258,13 @@ class FakeEngine:
         """Return whether the targets follow the speaker, here only when the mic limits are off."""
         return options.ignore_mic_limits
 
+    def load_room(self, data: dict[str, Any]) -> Any:
+        """Return a stored room state, refusing anything but what dump_room returned."""
+        try:
+            return int(data["spots"])
+        except (KeyError, TypeError) as err:
+            raise ValueError("unusable room") from err
+
     def _result(self, spots: int) -> RoomResult:
         """Return a result of this many spots, every version it allows designed."""
         channel = ResultChannel(before_db=[0.0, 0.0, 0.0])
