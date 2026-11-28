@@ -261,7 +261,8 @@ class ThrottlerManager:
     Rate limiter with a shared cooldown and the retry settings of throttle_with_retries.
 
     Take a slot with acquire(), or decorate a method with throttle_with_retries to also
-    retry it. A cooldown, set when the server rate limits a call, holds back every caller.
+    retry it. A cooldown, set when the server rate limits a call, makes the calls that
+    follow wait or fail; playback does not wait out one of up to MAX_WAIT_TIME.
     """
 
     def __init__(
