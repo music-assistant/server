@@ -308,7 +308,10 @@ class IHeartRadioApiClient:
         for start in range(0, len(track_ids), CATALOG_TRACKS_BATCH):
             batch = ",".join(track_ids[start : start + CATALOG_TRACKS_BATCH])
             payload = await self.get_json(PATH_CATALOG_TRACK.format(track_id=batch))
-            for track in json_items(payload.get("tracks")) if isinstance(payload, dict) else []:
+            # an answer without a track list is not taken for unknown tracks, as it would be cached
+            if not isinstance(payload, dict) or not isinstance(payload.get("tracks"), list):
+                raise InvalidDataError("iHeartRadio returned no track list for a playlist")
+            for track in json_items(payload["tracks"]):
                 found[str(track.get("id"))] = track
         return [found[track_id] for track_id in track_ids if track_id in found]
 

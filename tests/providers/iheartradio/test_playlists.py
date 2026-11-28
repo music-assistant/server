@@ -7,7 +7,7 @@ from unittest.mock import Mock
 
 import pytest
 from music_assistant_models.enums import MediaType, ProviderFeature
-from music_assistant_models.errors import MediaNotFoundError
+from music_assistant_models.errors import InvalidDataError, MediaNotFoundError
 
 from music_assistant.constants import CONF_USERNAME
 from music_assistant.providers.iheartradio.auth import IHeartRadioSession
@@ -87,12 +87,22 @@ async def test_library_playlists(provider: IHeartRadioProvider, api: FakeApi) ->
 
 
 @pytest.mark.parametrize("payload", [None, {}, {"data": {}}])
-async def test_library_playlists_empty_without_a_list(
+async def test_library_playlists_reject_an_answer_without_a_list(
     provider: IHeartRadioProvider, api: FakeApi, payload: Any
 ) -> None:
-    """An answer without a list of playlists yields none."""
+    """An answer without a list of playlists is rejected, not taken for an empty library."""
     _sign_in(provider)
     api.responses[PATH_COLLECTIONS.format(profile_id=PROFILE_ID)] = payload
+    with pytest.raises(InvalidDataError):
+        [playlist async for playlist in provider.get_library_playlists()]
+
+
+async def test_library_playlists_accept_an_empty_list(
+    provider: IHeartRadioProvider, api: FakeApi
+) -> None:
+    """An account without playlists answers with an empty list."""
+    _sign_in(provider)
+    api.responses[PATH_COLLECTIONS.format(profile_id=PROFILE_ID)] = {"data": []}
     assert [playlist async for playlist in provider.get_library_playlists()] == []
 
 
@@ -184,3 +194,12 @@ async def test_catalog_tracks_are_asked_for_in_batches(
         _catalog_path(3, 2),
         _catalog_path(1),
     ]
+
+
+async def test_catalog_tracks_reject_an_answer_without_a_track_list(
+    provider: IHeartRadioProvider, api: FakeApi
+) -> None:
+    """An answer without a track list is rejected, so it is not cached as unknown tracks."""
+    api.responses[_catalog_path(1)] = {}
+    with pytest.raises(InvalidDataError):
+        await provider.api.get_catalog_tracks(("1",))

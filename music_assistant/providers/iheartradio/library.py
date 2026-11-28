@@ -81,7 +81,11 @@ class IHeartRadioLibraryManager:
         )
         # the endpoint answers with one list and no paging details; the limit is well above
         # the account's own playlists plus the three weekly ones it makes
-        for collection in json_items(payload.get("data")) if isinstance(payload, dict) else []:
+        # an answer without a playlist list is not taken for an empty library, which a sync
+        # would act on by removing the synced playlists
+        if not isinstance(payload, dict) or not isinstance(payload.get("data"), list):
+            raise InvalidDataError("iHeartRadio returned no playlist list")
+        for collection in json_items(payload["data"]):
             if playlist := parse_playlist(collection, self.instance_id, self.domain):
                 yield playlist
 
