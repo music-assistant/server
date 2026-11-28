@@ -78,6 +78,7 @@ def _bind_player(mass: MusicAssistant | MagicMock) -> tuple[SonosPlayer, MagicMo
     player._taken_over_item_id = None
     player.cloud_queue_item_generation = 0
     player._window_item_ids = {}
+    player._window_open_end = None
     player._served_bindings = {}
     player._loaded_session_id = None
     player._ran_dry = (None, set())
