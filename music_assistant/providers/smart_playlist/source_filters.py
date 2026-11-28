@@ -31,11 +31,11 @@ class SourceFilters:
     excluded_album_keys: set[ItemKey]
     folder_ids: set[str]
     genre_matches: dict[int, set[ItemKey]]
+    known_genres: set[ItemKey]
     genre_names: dict[int, str]
     excluded_genres: set[ItemKey]
     excluded_genre_names: set[str]
-    allowed_album_ids: set[int]
-    excluded_album_ids: set[int]
+    library_album_types: dict[int, AlbumType]
 
     def matches(self, track: Track, library: Track | None) -> bool:
         """Return whether the track passes all applicable rules."""
@@ -68,7 +68,9 @@ class SourceFilters:
                 if key in self.genre_matches[genre_id]:
                     checks.append(True)
                 elif library is not None:
-                    checks.append(False if library.metadata.genres else None)
+                    checks.append(
+                        False if library.metadata.genres or key in self.known_genres else None
+                    )
                 elif name and name in genres:
                     checks.append(True)
                 elif genres and name:
@@ -91,7 +93,7 @@ class SourceFilters:
         if rules.folder_paths:
             conditions.append(library.item_id in self.folder_ids if library else None)
         if rules.favorites_only:
-            conditions.append(track.favorite is True if library else track.favorite)
+            conditions.append(track.favorite is True)
         if not conditions:
             return True
         if rules.logic == LOGIC_AND:
@@ -103,7 +105,9 @@ class SourceFilters:
         effective = library or track
         key = (track.provider, track.item_id)
         genres = {genre.lower() for genre in track.metadata.genres or set()}
-        if track.uri in rules.excluded_track_uris:
+        if track.uri in rules.excluded_track_uris or (
+            library is not None and library.uri in rules.excluded_track_uris
+        ):
             return False
         if self._matches_entity(list(effective.artists), self.excluded_artist_keys) is True:
             return False
@@ -142,21 +146,15 @@ class SourceFilters:
                 return False
             if rules.year_to is not None and year > rules.year_to:
                 return False
+        album_type: AlbumType | None = None
         if library and library.album and library.album.provider == "library":
-            album_id = int(library.album.item_id)
-            if rules.album_types and album_id not in self.allowed_album_ids:
+            album_type = self.library_album_types.get(int(library.album.item_id))
+        elif isinstance(effective.album, Album):
+            album_type = effective.album.album_type
+        if album_type and album_type != AlbumType.UNKNOWN:
+            if rules.album_types and album_type.value not in rules.album_types:
                 return False
-            if album_id in self.excluded_album_ids:
-                return False
-        elif (
-            isinstance(effective.album, Album)
-            and effective.album.album_type
-            and effective.album.album_type != AlbumType.UNKNOWN
-        ):
-            album_type = effective.album.album_type.value
-            if rules.album_types and album_type not in rules.album_types:
-                return False
-            if album_type in rules.excluded_album_types:
+            if album_type.value in rules.excluded_album_types:
                 return False
         duration = effective.duration or track.duration
         if duration:

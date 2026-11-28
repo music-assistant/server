@@ -203,6 +203,7 @@ class SmartPlaylistProvider(PluginProvider):
     _descriptions_store: dict[str, str]
     _unregister_handles: list[Callable[[], None]]
     _flush_lock: asyncio.Lock
+    _rules_update_lock: asyncio.Lock
 
     async def get_config_entries(self) -> tuple[ConfigEntry, ...]:
         """Return Config entries to configure this provider."""
@@ -225,6 +226,7 @@ class SmartPlaylistProvider(PluginProvider):
         self._descriptions_store = {}
         self._unregister_handles = []
         self._flush_lock = asyncio.Lock()
+        self._rules_update_lock = asyncio.Lock()
         self._rules_dir = os.path.join(self.mass.storage_path, "smart_playlists")
         if not await asyncio.to_thread(os.path.exists, self._rules_dir):
             await asyncio.to_thread(os.makedirs, self._rules_dir, exist_ok=True)
@@ -489,11 +491,12 @@ class SmartPlaylistProvider(PluginProvider):
         for mapping in item.provider_mappings:
             if mapping.provider_instance == self.instance_id:
                 prov_id = mapping.item_id
-                self._rules_store.pop(prov_id, None)
-                self._names_store.pop(prov_id, None)
-                self._descriptions_store.pop(prov_id, None)
-                await self._invalidate_dynamic_sample_cache(prov_id)
-                await self._flush_rules_to_disk()
+                async with self._rules_update_lock:
+                    self._rules_store.pop(prov_id, None)
+                    self._names_store.pop(prov_id, None)
+                    self._descriptions_store.pop(prov_id, None)
+                    await self._invalidate_dynamic_sample_cache(prov_id)
+                    await self._flush_rules_to_disk()
                 self.signal_provider_event({"event": EVENT_RECOMMENDATIONS_UPDATED})
                 break
 
@@ -615,55 +618,54 @@ class SmartPlaylistProvider(PluginProvider):
         :param playlist_id: Provider playlist id (UUID) or library DB id (integer string).
         :param rules: Updated SmartPlaylistRules fields as dict.
         """
-        prov_id = await self._resolve_to_provider_id(playlist_id)
-        if prov_id is None:
-            msg = f"Smart playlist {playlist_id} not found"
-            raise MediaNotFoundError(msg)
-        existing = self._rules_store.get(prov_id)
-        parsed_rules = SmartPlaylistRules.from_dict(rules)
-        await self._validate_source_playlists(parsed_rules)
-        if existing is not None:
-            parsed_rules.is_dynamic = existing.is_dynamic
-            stored = existing.folder_paths
-            submitted = parsed_rules.folder_paths
-            visible = self._visible_folders(stored)
-            # the user never got the folders on sources hidden from them, so those stay
-            hidden = [folder for folder in stored if folder not in visible]
-            # in the stored order, so an unchanged save does not count as a rule change
-            kept = [folder for folder in stored if folder in hidden or folder in submitted]
-            added = [folder for folder in submitted if folder not in stored]
-            parsed_rules.folder_paths = kept + added
-            visible_sources = (await self._for_current_user(existing)).source_uris
-            hidden_sources = [uri for uri in existing.source_uris if uri not in visible_sources]
-            parsed_rules.source_uris = list(
-                dict.fromkeys([*hidden_sources, *parsed_rules.source_uris])
-            )
-            parsed_rules.source_names.update(
-                {
-                    uri: existing.source_names[uri]
-                    for uri in hidden_sources
-                    if uri in existing.source_names
-                }
-            )
-        self._validate_rules(parsed_rules)
-
-        rules_changed = existing is None or existing.to_dict() != parsed_rules.to_dict()
-
-        # Drop the stale AI description before saving so it is invalidated on disk in the
-        # same flush as the rule change, not left behind until the background refresh runs.
-        self._descriptions_store.pop(prov_id, None)
-        await self._save_rules(prov_id, parsed_rules)
-
-        library_item = await self.mass.music.playlists.get_library_item_by_prov_id(
-            prov_id, self.instance_id
-        )
-        if library_item:
-            await self._update_playlist_description(
-                library_item.item_id,
-                self._description_for(prov_id, parsed_rules),
-                is_dynamic=parsed_rules.is_dynamic and not parsed_rules.preserve_source_order,
-            )
-            if rules_changed:
+        async with self._rules_update_lock:
+            prov_id = await self._resolve_to_provider_id(playlist_id)
+            if prov_id is None:
+                msg = f"Smart playlist {playlist_id} not found"
+                raise MediaNotFoundError(msg)
+            existing = self._rules_store.get(prov_id)
+            parsed_rules = SmartPlaylistRules.from_dict(rules)
+            hidden_sources: list[str] = []
+            if existing is not None:
+                parsed_rules.is_dynamic = existing.is_dynamic
+                stored = existing.folder_paths
+                submitted = parsed_rules.folder_paths
+                visible = self._visible_folders(stored)
+                # the user never got the folders on sources hidden from them, so those stay
+                hidden = [folder for folder in stored if folder not in visible]
+                # in the stored order, so an unchanged save does not count as a rule change
+                kept = [folder for folder in stored if folder in hidden or folder in submitted]
+                added = [folder for folder in submitted if folder not in stored]
+                parsed_rules.folder_paths = kept + added
+                visible_sources = (await self._for_current_user(existing)).source_uris
+                hidden_sources = [uri for uri in existing.source_uris if uri not in visible_sources]
+                if (
+                    hidden_sources
+                    and parsed_rules.preserve_source_order
+                    and not existing.preserve_source_order
+                ):
+                    raise InsufficientPermissions(
+                        "Source track ordering cannot be enabled while some sources are hidden"
+                    )
+                parsed_rules.source_uris = list(
+                    dict.fromkeys([*hidden_sources, *parsed_rules.source_uris])
+                )
+                parsed_rules.source_names.update(
+                    {
+                        uri: existing.source_names[uri]
+                        for uri in hidden_sources
+                        if uri in existing.source_names
+                    }
+                )
+            self._validate_rules(parsed_rules)
+            validation_rules = SmartPlaylistRules.from_dict(parsed_rules.to_dict())
+            validation_rules.source_uris = [
+                uri for uri in parsed_rules.source_uris if uri not in hidden_sources
+            ]
+            await self._validate_source_playlists(validation_rules)
+            rules_changed = existing is None or existing.to_dict() != parsed_rules.to_dict()
+            library_item = await self._save_rules_update(prov_id, parsed_rules)
+            if library_item and rules_changed:
                 # by uri, so the refresh loads the item with the new description: the
                 # item fetched above still holds the old one and would write it back
                 self.mass.call_later(
@@ -673,7 +675,7 @@ class SmartPlaylistProvider(PluginProvider):
                     task_id=f"smart_playlist_metadata_refresh_{prov_id}",
                     force_refresh=True,
                 )
-        self._schedule_ai_description_refresh(prov_id)
+            self._schedule_ai_description_refresh(prov_id)
 
     async def list_smart_playlists(self) -> list[dict[str, Any]]:
         """Return list of all smart playlist IDs and their rule summaries."""
@@ -1093,6 +1095,12 @@ class SmartPlaylistProvider(PluginProvider):
             genre_id: await self.mass.music.genres.tracks_in_genres([genre_id], tracks)
             for genre_id in rules.genre_ids
         }
+        known_genres: set[tuple[str, str]] = set()
+        if rules.genre_ids:
+            genres = await self.mass.music.genres.library_items(limit=0, hide_empty=False)
+            known_genres = await self.mass.music.genres.tracks_in_genres(
+                [int(genre.item_id) for genre in genres], tracks
+            )
         genre_names = dict(rules.genre_names)
         for genre_id in rules.genre_ids:
             if genre_id not in genre_names:
@@ -1102,13 +1110,12 @@ class SmartPlaylistProvider(PluginProvider):
         excluded_genres = await self.mass.music.genres.tracks_in_genres(
             rules.excluded_genre_ids, tracks
         )
-        allowed_album_ids = (
-            await self._get_album_ids_for_types(rules.album_types) if rules.album_types else set()
-        )
-        excluded_album_ids = (
-            await self._get_album_ids_for_types(rules.excluded_album_types)
-            if rules.excluded_album_types
-            else set()
+        library_album_types = (
+            await self._source_album_types(
+                [library for track in tracks if (library := library_track(track))]
+            )
+            if rules.album_types or rules.excluded_album_types
+            else {}
         )
         excluded_genre_names = await self._resolve_excluded_genre_names(rules)
 
@@ -1120,11 +1127,11 @@ class SmartPlaylistProvider(PluginProvider):
             excluded_album_keys=excluded_album_keys,
             folder_ids=folder_ids,
             genre_matches=genre_matches,
+            known_genres=known_genres,
             genre_names=genre_names,
             excluded_genres=excluded_genres,
             excluded_genre_names=excluded_genre_names,
-            allowed_album_ids=allowed_album_ids,
-            excluded_album_ids=excluded_album_ids,
+            library_album_types=library_album_types,
         )
 
         result: list[Track] = []
@@ -1775,7 +1782,7 @@ class SmartPlaylistProvider(PluginProvider):
     async def _update_playlist_description(
         self,
         library_item_id: int | str,
-        description: str,
+        description: str | None,
         is_dynamic: bool | None = None,
     ) -> None:
         """Update the library playlist description and optional dynamic state."""
@@ -1858,20 +1865,23 @@ class SmartPlaylistProvider(PluginProvider):
             return
         name = self._names_store.get(playlist_id, playlist_id)
         description = await self._generate_ai_description(name, rules)
-        previous = self._descriptions_store.get(playlist_id)
-        if description:
-            self._descriptions_store[playlist_id] = description
-        else:
-            self._descriptions_store.pop(playlist_id, None)
-        if self._descriptions_store.get(playlist_id) != previous:
-            await self._flush_rules_to_disk()
-        library_item = await self.mass.music.playlists.get_library_item_by_prov_id(
-            playlist_id, self.instance_id
-        )
-        if library_item:
-            await self._update_playlist_description(
-                library_item.item_id, self._description_for(playlist_id, rules)
+        async with self._rules_update_lock:
+            if self._rules_store.get(playlist_id) is not rules:
+                return
+            previous = self._descriptions_store.get(playlist_id)
+            if description:
+                self._descriptions_store[playlist_id] = description
+            else:
+                self._descriptions_store.pop(playlist_id, None)
+            if self._descriptions_store.get(playlist_id) != previous:
+                await self._flush_rules_to_disk()
+            library_item = await self.mass.music.playlists.get_library_item_by_prov_id(
+                playlist_id, self.instance_id
             )
+            if library_item:
+                await self._update_playlist_description(
+                    library_item.item_id, self._description_for(playlist_id, rules)
+                )
 
     async def _generate_ai_description(self, name: str, rules: SmartPlaylistRules) -> str | None:
         """
@@ -1959,6 +1969,77 @@ class SmartPlaylistProvider(PluginProvider):
             ):
                 self._descriptions_store[playlist_id] = description
 
+    async def _source_album_types(self, tracks: list[Track]) -> dict[int, AlbumType]:
+        """Return album types for the given library tracks in bounded batches."""
+        album_ids = sorted(
+            {
+                int(track.album.item_id)
+                for track in tracks
+                if track.album and track.album.provider == "library"
+            }
+        )
+        controller = self.mass.music.albums
+        result: dict[int, AlbumType] = {}
+        for start in range(0, len(album_ids), 500):
+            albums = await controller.get_library_items_by_query(
+                limit=0,
+                extra_query_parts=[f"{controller.db_table}.item_id IN :source_album_ids"],
+                extra_query_params={"source_album_ids": tuple(album_ids[start : start + 500])},
+            )
+            result.update((int(album.item_id), album.album_type) for album in albums)
+        return result
+
+    async def _save_rules_update(
+        self, playlist_id: str, rules: SmartPlaylistRules
+    ) -> Playlist | None:
+        """Persist updated rules and synchronize the library playlist, restoring both on failure."""
+        existing = self._rules_store.get(playlist_id)
+        library_item = await self.mass.music.playlists.get_library_item_by_prov_id(
+            playlist_id, self.instance_id
+        )
+        library_description = library_item.metadata.description if library_item else None
+        library_dynamic = library_item.is_dynamic if library_item else None
+        previous_description = self._descriptions_store.get(playlist_id)
+        saved = False
+        library_update_attempted = False
+        try:
+            # Drop the stale AI description in the same flush as the rule change.
+            self._descriptions_store.pop(playlist_id, None)
+            await self._save_rules(playlist_id, rules)
+            if library_item:
+                library_update_attempted = True
+                await self._update_playlist_description(
+                    library_item.item_id,
+                    self._description_for(playlist_id, rules),
+                    is_dynamic=rules.is_dynamic and not rules.preserve_source_order,
+                )
+            saved = True
+        finally:
+            # Rules and the library row are separate stores; restore both on failure,
+            # including when the library write committed before a callback failed.
+            if not saved:
+                if existing is None:
+                    self._rules_store.pop(playlist_id, None)
+                else:
+                    self._rules_store[playlist_id] = existing
+                if previous_description is None:
+                    self._descriptions_store.pop(playlist_id, None)
+                else:
+                    self._descriptions_store[playlist_id] = previous_description
+                try:
+                    await self._flush_rules_to_disk()
+                finally:
+                    try:
+                        if library_update_attempted and library_item:
+                            await self._update_playlist_description(
+                                library_item.item_id,
+                                library_description,
+                                is_dynamic=library_dynamic,
+                            )
+                    finally:
+                        await self._invalidate_dynamic_sample_cache(playlist_id)
+        return library_item
+
     async def _save_rules(self, playlist_id: str, rules: SmartPlaylistRules) -> None:
         """Persist rules to disk and update in-memory store."""
         self._rules_store[playlist_id] = rules
@@ -1985,4 +2066,10 @@ class SmartPlaylistProvider(PluginProvider):
                 }
                 for pid, r in self._rules_store.items()
             }
-            await write_json(rules_file, data)
+            write_task = asyncio.create_task(write_json(rules_file, data))
+            try:
+                await asyncio.shield(write_task)
+            except asyncio.CancelledError:
+                # Keep the lock until the atomic writer finishes before allowing rollback.
+                await write_task
+                raise

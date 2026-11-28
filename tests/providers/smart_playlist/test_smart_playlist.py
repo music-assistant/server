@@ -937,6 +937,7 @@ async def test_selected_source_filters_keep_unknown_metadata() -> None:
     mass.music.genres.tracks_in_genres = AsyncMock(
         side_effect=lambda ids, _tracks: {("library", "1")} if ids else set()
     )
+    mass.music.genres.library_items = AsyncMock(return_value=[])
     rules = SmartPlaylistRules(
         artist_ids=[10], genre_ids=[5], genre_names={5: "Rock"}, logic=LOGIC_AND
     )
@@ -968,6 +969,7 @@ async def test_selected_library_track_missing_metadata_remains_eligible() -> Non
     rules = SmartPlaylistRules(
         artist_ids=[10], album_ids=[20], genre_ids=[5], genre_names={5: "Rock"}
     )
+    mass.music.genres.library_items = AsyncMock(return_value=[])
     assert await plugin._filter_source_tracks([track], rules, None) == [track]
 
 
@@ -1334,8 +1336,89 @@ async def test_selected_source_prefers_library_genre_over_provider_metadata() ->
     library.metadata.genres = {"Pop"}
     mass.music.tracks.get_library_items_by_prov_id = AsyncMock(return_value=[library])
     mass.music.genres.tracks_in_genres = AsyncMock(return_value=set())
+    mass.music.genres.library_items = AsyncMock(return_value=[])
     rules = SmartPlaylistRules(genre_ids=[5], genre_names={5: "Rock"})
     assert await plugin._filter_source_tracks([external], rules, None) == []
+
+
+@pytest.mark.asyncio
+async def test_selected_sources_require_a_positive_favorite(tmp_path: Any) -> None:
+    """Unrated provider tracks do not satisfy the favorites-only condition."""
+    plugin = _make_ai_plugin(tmp_path, ai_enabled=False)
+    mass = cast("Any", plugin.mass)
+    mass.music.tracks.get_library_items_by_prov_id = AsyncMock(return_value=[])
+    mass.music.genres.tracks_in_genres = AsyncMock(return_value=set())
+    track = Track(item_id="1", provider="service--1", name="Track", provider_mappings=set())
+    rules = SmartPlaylistRules(favorites_only=True)
+    assert await plugin._filter_source_tracks([track], rules, None) == []
+    track.favorite = True
+    assert await plugin._filter_source_tracks([track], rules, None) == [track]
+
+
+@pytest.mark.asyncio
+async def test_selected_sources_exclude_resolved_library_track(tmp_path: Any) -> None:
+    """An excluded library URI also excludes the provider version of the track."""
+    plugin = _make_ai_plugin(tmp_path, ai_enabled=False)
+    mass = cast("Any", plugin.mass)
+    mapping = ProviderMapping(
+        item_id="1", provider_instance="service--1", provider_domain="service"
+    )
+    external = Track(item_id="1", provider="service--1", name="Track", provider_mappings={mapping})
+    library = Track(item_id="7", provider="library", name="Track", provider_mappings={mapping})
+    mass.music.tracks.get_library_items_by_prov_id = AsyncMock(return_value=[library])
+    mass.music.genres.tracks_in_genres = AsyncMock(return_value=set())
+    assert library.uri is not None
+    rules = SmartPlaylistRules(excluded_track_uris=[library.uri])
+    assert await plugin._filter_source_tracks([external], rules, None) == []
+
+
+@pytest.mark.asyncio
+async def test_selected_sources_distinguish_album_genres_from_unknown(tmp_path: Any) -> None:
+    """Known nonmatching DB album genres reject tracks even without track metadata."""
+    plugin = _make_ai_plugin(tmp_path, ai_enabled=False)
+    mass = cast("Any", plugin.mass)
+    known, unknown = _library_track("1"), _library_track("2")
+    mass.music.genres.library_items = AsyncMock(
+        return_value=[
+            Genre(item_id="5", provider="library", name="Rock", provider_mappings=set()),
+            Genre(item_id="6", provider="library", name="Pop", provider_mappings=set()),
+        ]
+    )
+    mass.music.genres.tracks_in_genres = AsyncMock(
+        side_effect=lambda ids, _tracks: {("library", "1")} if 6 in ids else set()
+    )
+    rules = SmartPlaylistRules(genre_ids=[5], genre_names={5: "Rock"})
+    assert await plugin._filter_source_tracks([known, unknown], rules, None) == [unknown]
+    mass.music.genres.library_items.assert_awaited_once_with(limit=0, hide_empty=False)
+
+
+@pytest.mark.asyncio
+async def test_selected_sources_apply_library_album_types_best_effort(tmp_path: Any) -> None:
+    """Known library types are filtered while unknown types remain eligible."""
+    plugin = _make_ai_plugin(tmp_path, ai_enabled=False)
+    mass = cast("Any", plugin.mass)
+    albums = [
+        Album(
+            item_id=str(index),
+            provider="library",
+            name=album_type.value,
+            album_type=album_type,
+            provider_mappings=set(),
+        )
+        for index, album_type in enumerate(
+            [AlbumType.ALBUM, AlbumType.SINGLE, AlbumType.UNKNOWN], 1
+        )
+    ]
+    tracks = [_library_track(album.item_id) for album in albums]
+    for track, album in zip(tracks, albums, strict=True):
+        track.album = ItemMapping.from_item(album)
+    mass.music.albums.get_library_items_by_query = AsyncMock(return_value=albums)
+    mass.music.genres.tracks_in_genres = AsyncMock(return_value=set())
+    rules = SmartPlaylistRules(
+        album_types=[AlbumType.ALBUM.value], excluded_album_types=[AlbumType.SINGLE.value]
+    )
+    assert await plugin._filter_source_tracks(tracks, rules, None) == [tracks[0], tracks[2]]
+    mass.music.albums.get_library_items_by_query.assert_awaited_once()
 
 
 @pytest.mark.asyncio
@@ -2469,6 +2552,31 @@ async def test_rules_hide_folders_on_hidden_music_sources(
 
 
 @pytest.mark.asyncio
+async def test_rules_cannot_enable_ordering_with_hidden_sources(
+    tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A mode switch cannot validate a hidden dynamic playlist on behalf of another user."""
+    plugin = _make_ai_plugin(tmp_path, ai_enabled=False)
+    await plugin.handle_async_init()
+    hidden_uri = "library://playlist/9"
+    source_uri = "service--1://track/1"
+    stored = SmartPlaylistRules(source_uris=[hidden_uri, source_uri])
+    await plugin._save_rules("abc", stored)
+    monkeypatch.setattr(
+        plugin,
+        "_for_current_user",
+        AsyncMock(return_value=SmartPlaylistRules(source_uris=[source_uri])),
+    )
+    with pytest.raises(InsufficientPermissions):
+        await plugin.update_smart_playlist_rules(
+            "abc", {"source_uris": [source_uri], "preserve_source_order": True}
+        )
+    assert plugin._rules_store["abc"] is stored
+    await plugin.update_smart_playlist_rules("abc", {"source_uris": [source_uri]})
+    assert plugin._rules_store["abc"].source_uris == [hidden_uri, source_uri]
+
+
+@pytest.mark.asyncio
 async def test_count_tracks_returns_count_and_duration(tmp_path: Any) -> None:
     """count_tracks returns a dict with count and duration_seconds."""
     mass = MagicMock()
@@ -3419,6 +3527,155 @@ async def test_create_smart_playlist_schedules_ai_generation(tmp_path: Any) -> N
     kwargs = mass.create_task.call_args.kwargs
     assert kwargs["task_id"].startswith("smart_playlist_ai_desc_")
     assert kwargs["abort_existing"] is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("commit_first", "error_type"),
+    [
+        (False, MediaNotFoundError),
+        (True, MediaNotFoundError),
+        (True, RuntimeError),
+        (True, asyncio.CancelledError),
+    ],
+)
+async def test_failed_rule_update_restores_both_stores(
+    tmp_path: Any, commit_first: bool, error_type: type[BaseException]
+) -> None:
+    """A failed mode change restores persisted rules, AI text and the library state."""
+    plugin = _make_ai_plugin(tmp_path, ai_enabled=False)
+    await plugin.handle_async_init()
+    source_uri = "service--1://track/1"
+    previous = SmartPlaylistRules(source_uris=[source_uri])
+    plugin._descriptions_store["abc"] = "Previous AI description."
+    await plugin._save_rules("abc", previous)
+    library = Playlist(
+        item_id="7", provider="library", name="Playlist", provider_mappings=set(), is_dynamic=True
+    )
+    mass = cast("Any", plugin.mass)
+    mass.music.playlists.get_library_item_by_prov_id = AsyncMock(return_value=library)
+    mass.music.playlists.get_library_item = AsyncMock(return_value=library)
+    attempted = False
+
+    async def update(_item_id: str, updated: Playlist, *, overwrite: bool) -> None:
+        nonlocal attempted
+        assert overwrite is True
+        if attempted or commit_first:
+            library.is_dynamic = updated.is_dynamic
+            library.metadata.description = updated.metadata.description
+        if not attempted:
+            attempted = True
+            raise error_type("Library update failed")
+
+    mass.music.playlists.update_item_in_library = AsyncMock(side_effect=update)
+    with pytest.raises(error_type):
+        await plugin.update_smart_playlist_rules(
+            "abc", {"source_uris": [source_uri], "preserve_source_order": True}
+        )
+    assert plugin._rules_store["abc"] is previous
+    assert library.is_dynamic is True
+    assert library.metadata.description is None
+    assert plugin._descriptions_store["abc"] == "Previous AI description."
+    persisted = json.loads((tmp_path / "smart_playlists" / RULES_FILENAME).read_text())
+    assert persisted["abc"]["rules"] == previous.to_dict()
+    assert persisted["abc"]["ai_description"] == "Previous AI description."
+    mass.call_later.assert_not_called()
+    mass.create_task.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_failed_rules_file_write_restores_previous_rules(
+    tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A failed file write does not leave tentative rules or discard the AI text."""
+    plugin = _make_ai_plugin(tmp_path, ai_enabled=False)
+    await plugin.handle_async_init()
+    previous = SmartPlaylistRules(favorites_only=True)
+    plugin._descriptions_store["abc"] = "Previous AI description."
+    await plugin._save_rules("abc", previous)
+    original_flush = plugin._flush_rules_to_disk
+    failed = False
+
+    async def flush() -> None:
+        nonlocal failed
+        if not failed:
+            failed = True
+            raise OSError("Disk write failed")
+        await original_flush()
+
+    monkeypatch.setattr(plugin, "_flush_rules_to_disk", flush)
+    with pytest.raises(OSError, match="Disk write failed"):
+        await plugin.update_smart_playlist_rules("abc", {"favorites_only": False})
+    assert plugin._rules_store["abc"] is previous
+    persisted = json.loads((tmp_path / "smart_playlists" / RULES_FILENAME).read_text())
+    assert persisted["abc"]["rules"] == previous.to_dict()
+    assert persisted["abc"]["ai_description"] == "Previous AI description."
+
+
+@pytest.mark.asyncio
+async def test_cancelled_rules_write_finishes_before_rollback(
+    tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Cancellation cannot race an in-flight writer against the restored file."""
+    plugin = _make_ai_plugin(tmp_path, ai_enabled=False)
+    await plugin.handle_async_init()
+    previous = SmartPlaylistRules(source_uris=["service--1://track/1"])
+    await plugin._save_rules("abc", previous)
+    started, finish = asyncio.Event(), asyncio.Event()
+    written_orders: list[bool] = []
+
+    async def delayed_write(path: str, data: dict[str, Any]) -> None:
+        if not started.is_set():
+            started.set()
+            await finish.wait()
+        await write_json(path, data)
+        written_orders.append(data["abc"]["rules"]["preserve_source_order"])
+
+    monkeypatch.setattr("music_assistant.providers.smart_playlist.write_json", delayed_write)
+    task = asyncio.create_task(
+        plugin.update_smart_playlist_rules(
+            "abc", {"source_uris": previous.source_uris, "preserve_source_order": True}
+        )
+    )
+    try:
+        await asyncio.wait_for(started.wait(), 5)
+        task.cancel()
+    finally:
+        finish.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert written_orders == [True, False]
+    assert plugin._rules_store["abc"] is previous
+    persisted = json.loads((tmp_path / "smart_playlists" / RULES_FILENAME).read_text())
+    assert persisted["abc"]["rules"] == previous.to_dict()
+
+
+@pytest.mark.asyncio
+async def test_stale_ai_description_cannot_overwrite_updated_rules(
+    tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An AI result generated for old rules is discarded after an edit."""
+    plugin = _make_ai_plugin(tmp_path, ai_enabled=False)
+    await plugin.handle_async_init()
+    await plugin._save_rules("abc", SmartPlaylistRules(favorites_only=True))
+    started, finish = asyncio.Event(), asyncio.Event()
+
+    async def generate(_name: str, _rules: SmartPlaylistRules) -> str:
+        started.set()
+        await finish.wait()
+        return "Stale AI description."
+
+    monkeypatch.setattr(plugin, "_generate_ai_description", generate)
+    task = asyncio.create_task(plugin._refresh_ai_description("abc"))
+    try:
+        await asyncio.wait_for(started.wait(), 5)
+        await plugin.update_smart_playlist_rules("abc", {"favorites_only": False})
+    finally:
+        finish.set()
+        await task
+    assert "abc" not in plugin._descriptions_store
+    persisted = json.loads((tmp_path / "smart_playlists" / RULES_FILENAME).read_text())
+    assert persisted["abc"]["ai_description"] is None
 
 
 @pytest.mark.asyncio
