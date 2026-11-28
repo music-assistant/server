@@ -752,3 +752,25 @@ async def test_country_marker_omitted_when_geofence_unknown() -> None:
     )
     assert await rejected._get_data(SHOWS_URL) == SAMPLE_SHOWS
     assert "params" not in get.call_args_list[1].kwargs
+
+
+async def test_expired_geofence_is_not_reused() -> None:
+    """Test that an expired verdict gives way to the retry delay when it cannot be refreshed."""
+    provider, get = make_provider(
+        make_page('{"isOn":false}'),
+        FakeResponse(data=SAMPLE_SHOWS),
+        FakeResponse(data=SAMPLE_SHOWS),
+        in_canada=None,
+    )
+
+    async def expired_verdict(
+        *_args: Any, include_expired: bool = False, **_kwargs: Any
+    ) -> tuple[Any, bool, bool]:
+        """Mimic a cache whose only entry is an expired Canadian verdict."""
+        return (True, False, True) if include_expired else (None, False, False)
+
+    provider.mass.cache.get_with_freshness = expired_verdict  # type: ignore[method-assign]
+    assert await provider._get_data(SHOWS_URL) == SAMPLE_SHOWS
+    assert await provider._get_data(SHOWS_URL) == SAMPLE_SHOWS
+    assert [call.args[0] for call in get.call_args_list] == [GEOFENCE_URL, SHOWS_URL, SHOWS_URL]
+    assert all("params" not in call.kwargs for call in get.call_args_list)
