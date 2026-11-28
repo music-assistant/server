@@ -114,6 +114,7 @@ if TYPE_CHECKING:
     )
     from aiosonos.api.models import DiscoveryInfo as SonosDiscoveryInfo
     from aiosonos.group import SonosGroup
+    from music_assistant_models.player_queue import PlayerQueue
     from music_assistant_models.queue_item import QueueItem
 
     from music_assistant.models.player import Player
@@ -1218,7 +1219,7 @@ class SonosPlayer(PlayerProtocol):
         else:
             self.logger.debug("Refreshed the cloud queue for session %s", group.active_session_id)
 
-    async def build_cloud_queue_window(  # noqa: PLR0915
+    async def build_cloud_queue_window(
         self,
         item_id: str | None,
         max_previous: int = PREVIOUS_ITEMS,
@@ -1253,26 +1254,7 @@ class SonosPlayer(PlayerProtocol):
             # nothing to describe: both ends flagged, or the speaker holds what it cached
             return SonosQueueWindow(includes_beginning=True, includes_end=True)
         loaded = self.cloud_queue_item_generation
-
-        if not item_id:
-            # an omitted or empty itemId asks for the start of the queue
-            center_index = 0
-        elif (binding := self._served_bindings.get(item_id)) is not None:
-            # the speaker names the item it cached for the position it plays, which a queue
-            # edit may have moved: centre on that position, whatever sits there now
-            center_index = binding[0]
-        elif (
-            found := self.mass.player_queues.index_by_id(queue_id, self.bare_item_id(item_id))
-        ) is not None:
-            center_index = found
-        else:
-            # an item the queue no longer holds: answer around the playing one (not
-            # index_in_buffer, which runs an item ahead with crossfade)
-            center_index = (
-                queue.current_index
-                if queue.current_index is not None
-                else (queue.index_in_buffer or 0)
-            )
+        center_index = self._window_center_index(queue_id, queue, item_id)
         # the speaker discards a window without the id it asked about and plays on out of the
         # one it holds: the position it asked about goes out under that id, whatever sits there
         asked = (center_index, item_id) if item_id and self.from_current_load(item_id) else None
@@ -2257,6 +2239,31 @@ class SonosPlayer(PlayerProtocol):
         if self.player is None or self.player.stop_called:
             return False
         return self._plays_file(group)
+
+    def _window_center_index(self, queue_id: str, queue: PlayerQueue, item_id: str | None) -> int:
+        """
+        Return the queue position a cloud queue window centres on.
+
+        :param queue_id: The id of the queue the window describes.
+        :param queue: The queue the window describes.
+        :param item_id: The id the speaker asked about, as it reports it.
+        """
+        if not item_id:
+            # an omitted or empty itemId asks for the start of the queue
+            return 0
+        if (binding := self._served_bindings.get(item_id)) is not None:
+            # the speaker names the item it cached for the position it plays, which a queue
+            # edit may have moved: centre on that position, whatever sits there now
+            return binding[0]
+        if (
+            found := self.mass.player_queues.index_by_id(queue_id, self.bare_item_id(item_id))
+        ) is not None:
+            return found
+        # an item the queue no longer holds: answer around the playing one (not
+        # index_in_buffer, which runs an item ahead with crossfade)
+        if queue.current_index is not None:
+            return queue.current_index
+        return queue.index_in_buffer or 0
 
     def _wire_id_at(
         self,
