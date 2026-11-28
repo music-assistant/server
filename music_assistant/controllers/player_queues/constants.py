@@ -196,7 +196,7 @@ NEXT_ITEM_REPLACE_MARGIN = 5
 # this close to the end of it: position reports are not exact down to the last audio frame.
 FLOW_PLAYED_OUT_MARGIN = 0.5
 
-# Seconds: a fully streamed flow session reported this close to its start, on another item than
+# Seconds: a fully streamed flow session reported this close to its start, on an earlier item than
 # the queue's, is the player playing it again (Sonos reports 0 s, then fails about 3 s later).
 FLOW_STARTED_OVER_POSITION = 5
 
