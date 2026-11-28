@@ -1149,18 +1149,31 @@ class AlbumsController(MediaControllerBase[Album]):
 
     async def _assemble_versions(
         self, item_id: str, provider_instance_id_or_domain: str
-    ) -> UniqueList[Album]:
+    ) -> Listing[Album]:
         """Return all versions of an album we can find on all providers."""
         album = await self.get_provider_item(item_id, provider_instance_id_or_domain)
         result: UniqueList[Album] = UniqueList()
+        failed = False
         for provider_id in self.mass.music.get_unique_providers():
             provider = self.mass.music.get_visible_provider(provider_id)
             if not isinstance(provider, MusicProvider):
                 continue
             if MediaType.ALBUM not in provider.supported_media_types:
                 continue
-            result.extend(await self._versions_on_provider(album, provider))
-        return result
+            # a provider that fails leaves the versions of the other providers listed
+            try:
+                result.extend(await self._versions_on_provider(album, provider))
+            except PROVIDER_FETCH_ERRORS as err:
+                failed = True
+                self.logger.log(
+                    provider_fetch_log_level(err),
+                    "Could not list the versions of %s on %s: %s",
+                    album.name,
+                    provider.name,
+                    err,
+                )
+        # a listing missing a provider is not kept, so the next request asks it again
+        return Listing(result, complete=not failed)
 
     async def _versions_on_provider(
         self, album: Album, provider: MusicProvider, limit: int = 25

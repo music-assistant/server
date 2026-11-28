@@ -3577,7 +3577,7 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
         self,
         item_id: str,
         provider_instance_id_or_domain: str,
-        assemble: Callable[[str], Awaitable[Sequence[ItemCls]]],
+        assemble: Callable[[str], Awaitable[Listing[ItemCls] | Sequence[ItemCls]]],
         *,
         search: str | None,
         sort_field: SortField | None,
@@ -3595,7 +3595,8 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
         :param item_id: The item id on the provider, or its library id.
         :param provider_instance_id_or_domain: The provider the id belongs to, or "library".
         :param assemble: Searches the providers for the versions of the item, looked up on the
-            given provider instance (or "library").
+            given provider instance (or "library"): a Listing, or just its items when the
+            search is always complete.
         :param search: Only list the versions whose name, album name or artist name contains
             this text.
         :param sort_field: Sort field, the order the providers list them in (ORIGINAL) when

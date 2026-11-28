@@ -2,14 +2,19 @@
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import AsyncMock, Mock, patch
 
 from music_assistant_models.enums import MediaType, ProviderFeature
+from music_assistant_models.errors import ProviderUnavailableError
 
 from music_assistant.controllers.music.media.albums import AlbumsController
 from music_assistant.models.music_provider import MusicProvider
 
 from .helpers import create_album
+
+if TYPE_CHECKING:
+    from music_assistant_models.media_items import Album
 
 
 def _make_provider(
@@ -192,3 +197,33 @@ async def test_versions_returns_variants_from_both_search_and_specialized_versio
 
     assert len(versions) == 2
     assert {v.item_id for v in versions} == {"ytm_deluxe", "ytm_remaster"}
+
+
+async def test_versions_of_the_other_providers_stay_listed_when_one_fails() -> None:
+    """A provider whose search fails leaves the versions the other providers list."""
+    failing_provider = _make_provider("tidal_1", domain="tidal", features={ProviderFeature.SEARCH})
+    spotify_provider = _make_provider(
+        "spotify_1", domain="spotify", features={ProviderFeature.SEARCH}
+    )
+    ctrl = _make_controller([failing_provider, spotify_provider])
+    ctrl.logger = Mock()
+
+    base_album = create_album("spotify_1", "album_1", name="Test Album", artist_name="Test Artist")
+    other_version = create_album(
+        "spotify_1", "album_2", name="Test Album (Deluxe)", artist_name="Test Artist"
+    )
+
+    async def _search(_query: str, provider_instance_id: str, *_args: Any) -> list[Album]:
+        if provider_instance_id == "tidal_1":
+            raise ProviderUnavailableError("Tidal is down")
+        return [base_album, other_version]
+
+    with (
+        patch.object(ctrl, "get_provider_item", AsyncMock(return_value=base_album)),
+        patch.object(ctrl, "search", AsyncMock(side_effect=_search)),
+    ):
+        versions = await ctrl.versions("album_1", "spotify_1")
+
+    assert [version.item_id for version in versions] == ["album_2"]
+    # a listing missing a provider is not kept
+    cast("AsyncMock", ctrl.mass.cache.set).assert_not_awaited()
