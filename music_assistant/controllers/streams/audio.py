@@ -215,7 +215,11 @@ from music_assistant.helpers.util import (
     remove_file,
 )
 from music_assistant.models.media_capabilities import AudioStreamMixin
-from music_assistant.models.music_provider import MusicProvider, ProviderStreamLimitError
+from music_assistant.models.music_provider import (
+    MusicProvider,
+    ProviderPlayingElsewhereError,
+    ProviderStreamLimitError,
+)
 
 if TYPE_CHECKING:
     from music_assistant_models.media_items import MediaItemType, ProviderMapping
@@ -4544,7 +4548,7 @@ class StreamsAudio:
         )
         return streamdetails
 
-    async def _get_audio_buffer(
+    async def _get_audio_buffer(  # noqa: C901, PLR0912
         self,
         queue_item: QueueItem,
         seek_position_ms: int,
@@ -4608,6 +4612,9 @@ class StreamsAudio:
 
         deadline = loop.time() + capacity_wait_timeout
         busy_instances: set[str] = set()
+        # the busy candidates whose account plays outside Music Assistant, which can start
+        # at once if their provider lets the stream take the account over
+        playing_elsewhere_instances: set[str] = set()
         final_pass = False
         last_capacity_error: ProviderStreamLimitError | None = None
         last_failed_streamdetails: StreamDetails | None = None
@@ -4724,6 +4731,10 @@ class StreamsAudio:
                 else None
             )
             try:
+                if not resumes:
+                    await self._refuse_source_playing_elsewhere(
+                        streamdetails.provider, alternative_available=not last_resort
+                    )
                 return await AudioBuffer.get_buffer(
                     mass=self.mass,
                     streamdetails=streamdetails,
@@ -4755,6 +4766,11 @@ class StreamsAudio:
                     # the other queue gave its slot up and it comes free: wait for it here
                     final_pass = True
                     continue
+                if isinstance(err, ProviderPlayingElsewhereError):
+                    if last_resort:
+                        # its provider was told that no other source can play the item
+                        raise
+                    playing_elsewhere_instances.add(err.provider_instance)
                 busy_instances.add(err.provider_instance)
                 if final_pass or loop.time() >= deadline:
                     raise
@@ -4782,8 +4798,12 @@ class StreamsAudio:
                     if discovered:
                         all_candidate_instances.update(discovered)
                     else:
-                        # every candidate is saturated: one last blocking wait on the best one
-                        busy_instances.clear()
+                        # every candidate is saturated: one last blocking wait on the best one,
+                        # or one last try on the best one that plays outside Music Assistant
+                        if playing_elsewhere_instances:
+                            busy_instances -= playing_elsewhere_instances
+                        else:
+                            busy_instances.clear()
                         final_pass = True
                 queue_item.streamdetails = None
             except AudioError:
@@ -4950,6 +4970,25 @@ class StreamsAudio:
             ):
                 users.append(f"{claim.name} (claims it)")
         return users
+
+    async def _refuse_source_playing_elsewhere(
+        self, provider_instance: str, alternative_available: bool
+    ) -> None:
+        """
+        Raise when a provider asks not to take its account from a device outside Music Assistant.
+
+        :param provider_instance: The provider instance a source is about to open on.
+        :param alternative_available: Whether another source can still play the item.
+        :raises ProviderPlayingElsewhereError: Naming the device the account plays on.
+        """
+        provider = self.mass.get_provider(provider_instance, return_unavailable=True)
+        if not isinstance(provider, MusicProvider):
+            return
+        # nothing depends on the answer, so it waits out a cooldown instead of sending into it
+        with request_priority(RequestPriority.NORMAL):
+            device_name = await provider.playing_elsewhere(alternative_available)
+        if device_name is not None:
+            raise ProviderPlayingElsewhereError(provider, device_name)
 
     async def _take_over_stream_slot(
         self, provider_instance: str, queue_id: str, deadline: float

@@ -305,6 +305,12 @@ class SoloistBackend(SpotifyPlaybackBackend):
         """Soloist delivers at playback pace (~1.1x ceiling): no read-ahead."""
         return True
 
+    @property
+    def run_active(self) -> bool:
+        """Return whether an engine run is up, which makes Music Assistant the account's device."""
+        run = self._run
+        return run is not None and not run.stopped
+
     def session_normalizes(self, streamdetails: StreamDetails) -> bool | None:
         """
         Return whether the session serving this item's queue is normalizing.
