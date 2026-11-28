@@ -19,6 +19,7 @@ from music_assistant_models.enums import (
     ArtistType,
     ListingType,
     MediaType,
+    ProviderFeature,
     SortDirection,
     SortField,
 )
@@ -99,6 +100,8 @@ class ResolvedItem:
 
     item: MediaItemType
     origin: QueueItemOrigin | None = None
+    # a track its own service can not play, which is looked up when it is about to play
+    look_up_when_played: bool = False
 
 
 def _start_item_matches(start_item: str, item: Any) -> bool:
@@ -351,6 +354,7 @@ class MediaResolver:
         sort_field: SortField | None = None,
         sort_direction: SortDirection | None = None,
         keep_preceding_items: bool = False,
+        keep_unplayable_tracks: bool = False,
     ) -> list[PlaylistPlayableItem]:
         """
         Return tracks for given playlist, based on user preference.
@@ -363,9 +367,19 @@ class MediaResolver:
         :param sort_direction: Sort direction, the field's default when omitted.
         :param keep_preceding_items: Move the tracks before start_item behind the rest instead
             of dropping them, so the full playlist is returned with start_item first.
+        :param keep_unplayable_tracks: Also return the tracks the service that lists them can not
+            play, when another streaming service or a library copy may play them.
         :raises InvalidDataError: When the sort field is not offered for playlist tracks.
         """
         result: list[PlaylistPlayableItem] = []
+
+        async def _keep(playlist_track: PlaylistPlayableItem) -> bool:
+            return playlist_track.available or (
+                keep_unplayable_tracks
+                and isinstance(playlist_track, Track)
+                and await self._can_play_elsewhere(playlist_track)
+            )
+
         self.logger.info(
             "Fetching tracks to play for playlist %s",
             playlist.name,
@@ -388,7 +402,7 @@ class MediaResolver:
                 force_refresh=force_refresh,
                 allow_dynamic_tracks=playlist.is_dynamic,
             ):
-                if not playlist_track.available:
+                if not await _keep(playlist_track):
                     continue
                 if start_item is not None and _start_item_matches(start_item, playlist_track):
                     start_item_found = True
@@ -404,7 +418,7 @@ class MediaResolver:
                 force_refresh=force_refresh,
                 allow_dynamic_tracks=playlist.is_dynamic,
             ):
-                if not playlist_track.available:
+                if not await _keep(playlist_track):
                     continue
                 result.append(playlist_track)
         else:
@@ -420,7 +434,7 @@ class MediaResolver:
                     sort_direction=sort_direction,
                     limit=None,
                 )
-                if playlist_track.available
+                if await _keep(playlist_track)
             ]
         if start_item is not None:
             for idx, track in enumerate(result):
@@ -970,9 +984,13 @@ class MediaResolver:
                 sort_field=sort_field,
                 sort_direction=sort_direction,
                 keep_preceding_items=keep_preceding_items,
+                keep_unplayable_tracks=True,
             )
             self._mark_container_played(media_item, playlist_tracks, userid, queue_id)
-            return self._played_from(media_item, playlist_tracks)
+            return [
+                replace(resolved, look_up_when_played=not resolved.item.available)
+                for resolved in self._played_from(media_item, playlist_tracks)
+            ]
         if media_item.media_type == MediaType.ARTIST:
             media_item = cast("Artist", media_item)
             artist_items: list[Audiobook] | list[Track]
@@ -1115,7 +1133,7 @@ class MediaResolver:
                     origin = replace(origin, container=container)
                 # any other container in the folder, such as a plain subfolder or a playlist,
                 # stays the origin of its entries
-                items.append(ResolvedItem(entry.item, origin))
+                items.append(replace(entry, origin=origin))
         return items
 
     async def _resolve_album(
@@ -1291,6 +1309,22 @@ class MediaResolver:
                 container, userid=userid, queue_id=queue_id, user_initiated=True
             )
         )
+
+    async def _can_play_elsewhere(self, track: Track) -> bool:
+        """Return whether a track its own service can not play may play from another source."""
+        own_domains = {mapping.provider_domain for mapping in track.provider_mappings}
+        if any(
+            provider.available
+            and provider.is_streaming_provider
+            and ProviderFeature.SEARCH in provider.supported_features
+            and MediaType.TRACK in provider.supported_media_types
+            and provider.domain not in own_domains
+            for provider in self.mass.music.providers
+        ):
+            return True
+        # without another streaming service only a copy in the library can stand in
+        library_match = await self.mass.music.tracks.get_library_match(track)
+        return library_match is not None and library_match.available
 
     def _played_from(
         self, container: MediaItemType, items: Iterable[MediaItemType], *, pin: bool = True

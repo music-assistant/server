@@ -75,6 +75,8 @@ _FEATURED_ARTIST_SPLITTER = re.compile(
 )
 # Split structured artist lists conservatively; '&' and 'with' often belong to band names.
 _ARTIST_LIST_SPLITTER = re.compile(r"\s*,\s*")
+# a leading "The" that one provider writes and another leaves out
+_LEADING_THE = re.compile(r"^the\s+", re.IGNORECASE)
 
 # retail suffixes a provider (notably Apple Music) appends to an EP/single title.
 # Entries must be a single ASCII alphanumeric word: album_retail_suffix_sql_match matches
@@ -1290,7 +1292,7 @@ def _track_version(track: Track) -> str:
 
 
 def _track_artist_credits_match(base_track: Track, compare_track: Track) -> bool:
-    """Return whether credited artists agree or one provider omitted credits."""
+    """Return whether credited artists agree, one provider omitted some or named only the first."""
     if not base_track.artists or not compare_track.artists:
         return False
     # Always compare full credit groups; list-level artist matches are too weak here.
@@ -1300,7 +1302,14 @@ def _track_artist_credits_match(base_track: Track, compare_track: Track) -> bool
         _artist_credit_groups_cover(base_credits, compare_credits, base_list_groups)
         or _artist_credit_groups_cover(compare_credits, base_credits, compare_list_groups)
     ):
-        return False
+        # one provider may credit only the first name of a combined credit, such as "Tom Petty"
+        # for "Tom Petty and the Heartbreakers"; the title and duration still have to agree
+        base_name, compare_name = base_track.artists[0].name, compare_track.artists[0].name
+        return (
+            len(base_credits) == len(compare_credits) == 1
+            and len(base_track.artists) == len(compare_track.artists) == 1
+            and (_act_led_by(compare_name, base_name) or _act_led_by(base_name, compare_name))
+        )
     # Shared featured artists are not enough without matching primary artists.
     return _artist_credited(base_track.artists[0].name, compare_credits) and _artist_credited(
         compare_track.artists[0].name, base_credits
@@ -1366,6 +1375,12 @@ def _artist_credit_groups_cover(
     return True
 
 
+def _act_led_by(act_name: str, artist_name: str) -> bool:
+    """Return whether a combined act credit names the given artist first."""
+    members = [member for member in _FEATURED_ARTIST_SPLITTER.split(act_name) if member]
+    return len(members) > 1 and _artist_credit_key(members[0]) == _artist_credit_key(artist_name)
+
+
 def _artist_credited(name: str, credit_groups: set[frozenset[str]]) -> bool:
     """Return whether an artist name is represented, alone or within a group, among credits."""
     key = _artist_credit_key(name)
@@ -1381,6 +1396,8 @@ def _artist_credited(name: str, credit_groups: set[frozenset[str]]) -> bool:
 
 def _artist_credit_key(name: str) -> str:
     """Return a stable key for an artist credit."""
+    # "The Traveling Wilburys" and "Traveling Wilburys" are one credit
+    name = _LEADING_THE.sub("", name.strip()) or name
     return create_safe_string(name, True, True) or "".join(name.split()).casefold()
 
 

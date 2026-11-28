@@ -141,6 +141,7 @@ from music_assistant.controllers.streams.constants import (
     STREAM_SLOT_WAIT_TIMEOUT,
     STREAMDETAILS_INBAND_TITLE_HANDOFF_KEY,
     STREAMDETAILS_INBAND_TITLE_KEY,
+    UNPLAYABLE_TRACK_MATCH_TIMEOUT,
     VOICE_OVER_RAMP,
 )
 from music_assistant.controllers.streams.ogg_handler import get_chained_ogg_stream
@@ -178,7 +179,7 @@ from music_assistant.helpers.audio import (
     resample_pcm_audio,
     resolve_output_player_ids,
 )
-from music_assistant.helpers.compare import compare_item_ids
+from music_assistant.helpers.compare import TrackMatchConfidence, compare_item_ids
 from music_assistant.helpers.dsp import ComplexFilter, filter_to_ffmpeg_params
 from music_assistant.helpers.ffmpeg import (
     FFMpeg,
@@ -4428,6 +4429,33 @@ class StreamsAudio:
                     msg = f"{queue_item.name} is not available on any music source of this user"
                     raise MediaNotFoundError(msg, translation_key="media_not_available_for_user")
             if (
+                not candidates
+                # a reselection around a source at its stream limit has searched already
+                and not excluded_provider_instances
+                and isinstance(media_item, Track)
+                and await self._discover_alternative_provider_mappings(
+                    queue_item,
+                    set(),
+                    UNPLAYABLE_TRACK_MATCH_TIMEOUT,
+                    allowed,
+                    preferred_providers,
+                    "none of its own copies can be played",
+                    # any release of the same recording will do, as the track plays nowhere else
+                    minimum_confidence=TrackMatchConfidence.LIKELY,
+                )
+            ):
+                # a track none of its own copies can play, such as a playlist entry its service
+                # only lists, plays from another streaming service when one has it
+                candidates = self._get_streamdetail_candidates(
+                    media_item.provider_mappings,
+                    preferred_providers,
+                    excluded_provider_instances,
+                    allowed,
+                    policy,
+                    pinned=pinned,
+                    stand_ins=sources.stand_ins,
+                )
+            if (
                 policy.upgrade_below is not None
                 # a reselection around a source at its stream limit wants any copy that plays
                 and not excluded_provider_instances
@@ -4746,7 +4774,7 @@ class StreamsAudio:
                             discovered = await self._discover_alternative_provider_mappings(
                                 queue_item,
                                 busy_instances,
-                                max(deadline - loop.time(), 0),
+                                min(STREAM_SLOT_MATCH_TIMEOUT, max(deadline - loop.time(), 0)),
                                 allowed,
                                 preferred,
                                 "all known sources are at their stream limit",
@@ -5139,6 +5167,7 @@ class StreamsAudio:
         preferred: list[str],
         reason: str,
         min_tier: QualityTier | None = None,
+        minimum_confidence: TrackMatchConfidence | None = None,
     ) -> set[str]:
         """
         Search other streaming providers for the queue item's track and widen its mappings.
@@ -5159,6 +5188,8 @@ class StreamsAudio:
         :param reason: Why the search runs, for the log.
         :param min_tier: The quality a match is searched for, or None for any match a
             provider can stream right now.
+        :param minimum_confidence: The lowest confidence a match on another release may have,
+            or None to accept only the strict match the library links tracks with.
         :return: Provider instances able to serve the discovered mappings.
         """
         media_item = queue_item.media_item
@@ -5170,9 +5201,14 @@ class StreamsAudio:
             for provider in self.mass.music.providers
             if self._is_match_candidate_provider(provider, known_domains, allowed)
             and provider.instance_id not in excluded
-            # a copy that rescues this playback has to stream right now, while a better copy
-            # waits for a free slot like any other copy
-            and (min_tier is not None or provider.has_available_stream_slot)
+            # a copy that rescues this playback has to stream right now, while a better copy, or
+            # the only copy of a track none of whose own copies can play, waits for a free slot
+            # like any other copy
+            and (
+                min_tier is not None
+                or minimum_confidence is not None
+                or provider.has_available_stream_slot
+            )
         ]
         if not eligible:
             return set()
@@ -5193,15 +5229,24 @@ class StreamsAudio:
         matches: list[ProviderMapping] = []
         try:
             # one time budget for the whole search, whatever the number of providers
-            async with asyncio.timeout(min(STREAM_SLOT_MATCH_TIMEOUT, remaining)):
+            async with asyncio.timeout(remaining):
                 for provider in candidates:
                     if library_track and await self._had_no_match(media_item, provider):
                         continue
                     # one failing provider must not end the search on the others
                     try:
-                        found = await self.mass.music.tracks.match_provider(
-                            media_item, provider, strict=True, ref_albums=ref_albums
-                        )
+                        if minimum_confidence is None:
+                            found = await self.mass.music.tracks.match_provider(
+                                media_item, provider, strict=True, ref_albums=ref_albums
+                            )
+                        else:
+                            result = await self.mass.music.tracks.find_provider_match(
+                                media_item,
+                                provider,
+                                minimum_confidence=minimum_confidence,
+                                base_album=ref_albums[0] if ref_albums else None,
+                            )
+                            found = [result.match.mapping] if result.match else []
                     except Exception as err:  # noqa: BLE001 - one failing provider must not end the search
                         self.logger.debug("Searching a match on %s failed: %s", provider.name, err)
                         continue
@@ -5229,7 +5274,8 @@ class StreamsAudio:
             ]
         )
         media_item.provider_mappings.update(usable)
-        if media_item.provider == "library":
+        # the library only links what the strict match finds; a looser match serves this play
+        if media_item.provider == "library" and minimum_confidence is None:
             # persist in the background so future plays have the mapping ahead of time;
             # cancellation of this playback must never interrupt the library write
             self.mass.create_task(

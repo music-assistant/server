@@ -424,6 +424,18 @@ class QueueLoaderMixin(_PlayerQueuesBase):
                     queue_item.media_item.provider,
                 ):
                     queue_item.media_item = cast("Track", library_item)
+                elif (
+                    not queue_item.media_item.available
+                    and (
+                        library_match := await self.mass.music.tracks.get_library_match(
+                            queue_item.media_item
+                        )
+                    )
+                    and library_match.available
+                ):
+                    # a track its own service can not play plays as the library's copy of the
+                    # same song, found without asking any music service
+                    replace_media_item(queue_item, library_match)
                 elif not queue_item.media_item.image or queue_item.media_item.provider.startswith(
                     "ytmusic"
                 ):
@@ -1290,7 +1302,7 @@ class QueueLoaderMixin(_PlayerQueuesBase):
                 origin=resolved.origin,
             )
             for resolved in media_items
-            if can_be_enqueued(resolved.item)
+            if resolved.look_up_when_played or can_be_enqueued(resolved.item)
         ]
 
         if not queue_items:

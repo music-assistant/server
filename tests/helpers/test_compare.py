@@ -164,6 +164,45 @@ def _recording(
     return track
 
 
+def _credited_pair(
+    base_artists: tuple[str, ...],
+    compare_artists: tuple[str, ...],
+    *,
+    base_name: str = "Track",
+    compare_name: str = "Track",
+    base_duration: int = 241,
+    compare_duration: int = 241,
+) -> tuple[media_items.Track, media_items.Track]:
+    """
+    Build two copies of a track on different albums that differ only in their artist credits.
+
+    :param base_artists: The artists credited by the first copy.
+    :param compare_artists: The artists credited by the second copy.
+    :param base_name: The title of the first copy.
+    :param compare_name: The title of the second copy.
+    :param base_duration: The duration of the first copy.
+    :param compare_duration: The duration of the second copy.
+    """
+    return (
+        _provider_track(
+            "base",
+            "provider_a",
+            name=base_name,
+            duration=base_duration,
+            album_name="Original",
+            artist_names=base_artists,
+        ),
+        _provider_track(
+            "candidate",
+            "provider_b",
+            name=compare_name,
+            duration=compare_duration,
+            album_name="Greatest Hits",
+            artist_names=compare_artists,
+        ),
+    )
+
+
 def test_compare_version() -> None:
     """Test the version compare helper."""
     assert compare.compare_version("Remaster", "remaster") is True
@@ -1908,6 +1947,91 @@ def test_compare_track_evidence_rejects_unrelated_separate_artists_matching_band
         compare.compare_track_evidence(band_credit, solo_artists_credit)
         == compare.TrackMatchConfidence.NO_MATCH
     )
+
+
+@pytest.mark.parametrize(
+    "act_name", ["Tom Petty and the Heartbreakers", "Tom Petty & The Heartbreakers"]
+)
+def test_compare_track_evidence_matches_frontman_credit(act_name: str) -> None:
+    """A provider crediting only the frontman of an act still matches the act's credit."""
+    frontman, act = _credited_pair(("Tom Petty",), (act_name,))
+
+    assert compare.compare_track_evidence(frontman, act) == compare.TrackMatchConfidence.LIKELY
+    assert compare.compare_track_evidence(act, frontman) == compare.TrackMatchConfidence.LIKELY
+
+
+@pytest.mark.parametrize(
+    ("artist_name", "act_name"),
+    [
+        ("Heartbreakers", "Tom Petty and the Heartbreakers"),
+        ("Fire", "Earth, Wind & Fire"),
+        ("Queen", "Queen Latifah"),
+    ],
+)
+def test_compare_track_evidence_rejects_artist_not_leading_the_act(
+    artist_name: str, act_name: str
+) -> None:
+    """Only the first named member of an act stands in for the act."""
+    artist, act = _credited_pair((artist_name,), (act_name,))
+
+    assert compare.compare_track_evidence(artist, act) == compare.TrackMatchConfidence.NO_MATCH
+    assert compare.compare_track_evidence(act, artist) == compare.TrackMatchConfidence.NO_MATCH
+
+
+def test_compare_track_evidence_frontman_rule_needs_a_single_credit_on_both_sides() -> None:
+    """The frontman rule does not apply when either copy credits two artists."""
+    frontman, act = _credited_pair(("Tom Petty", "Guest"), ("Tom Petty and the Heartbreakers",))
+    two_on_act_side = _credited_pair(("Tom Petty",), ("Tom Petty and the Heartbreakers", "Guest"))
+
+    assert compare.compare_track_evidence(frontman, act) == compare.TrackMatchConfidence.NO_MATCH
+    assert compare.compare_track_evidence(*two_on_act_side) == compare.TrackMatchConfidence.NO_MATCH
+
+
+def test_compare_track_evidence_frontman_rule_skips_featured_title_credit() -> None:
+    """The frontman rule does not apply when a title carries a featured credit."""
+    frontman, act = _credited_pair(
+        ("Tom Petty",), ("Tom Petty and the Heartbreakers",), base_name="Track (feat. Guest)"
+    )
+
+    assert compare.compare_track_evidence(frontman, act) == compare.TrackMatchConfidence.NO_MATCH
+    assert compare.compare_track_evidence(act, frontman) == compare.TrackMatchConfidence.NO_MATCH
+
+
+def test_compare_track_evidence_frontman_credit_still_needs_matching_duration() -> None:
+    """A frontman credit does not match the act's copy of a much longer recording."""
+    frontman, act = _credited_pair(
+        ("Tom Petty",), ("Tom Petty and the Heartbreakers",), compare_duration=300
+    )
+
+    assert compare.compare_track_evidence(frontman, act) == compare.TrackMatchConfidence.NO_MATCH
+
+
+def test_compare_track_evidence_frontman_credit_with_an_orchestra_is_likely() -> None:
+    """A solo credit matches the same title and duration credited with an orchestra."""
+    # accepted: with one credit each side, the title and duration decide
+    solo, with_orchestra = _credited_pair(
+        ("Elvis Presley",), ("Elvis Presley & The Royal Philharmonic Orchestra",)
+    )
+
+    assert (
+        compare.compare_track_evidence(solo, with_orchestra) == compare.TrackMatchConfidence.LIKELY
+    )
+
+
+def test_compare_track_evidence_ignores_a_leading_the() -> None:
+    """An artist name with and without a leading 'The' is one credit."""
+    with_the, without_the = _credited_pair(("The Traveling Wilburys",), ("Traveling Wilburys",))
+
+    assert (
+        compare.compare_track_evidence(with_the, without_the) == compare.TrackMatchConfidence.LIKELY
+    )
+
+
+def test_compare_track_evidence_keeps_an_artist_named_the_the() -> None:
+    """An artist called 'The The' still matches its own credit."""
+    base, candidate = _credited_pair(("The The",), ("The The",))
+
+    assert compare.compare_track_evidence(base, candidate) == compare.TrackMatchConfidence.LIKELY
 
 
 def test_compare_track_evidence_ranks_recording_identifiers() -> None:
