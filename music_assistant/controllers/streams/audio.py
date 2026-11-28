@@ -4984,7 +4984,8 @@ class StreamsAudio:
         provider = self.mass.get_provider(provider_instance, return_unavailable=True)
         if not isinstance(provider, MusicProvider):
             return
-        with request_priority(RequestPriority.HIGH):
+        # nothing depends on the answer, so it waits out a cooldown instead of sending into it
+        with request_priority(RequestPriority.NORMAL):
             device_name = await provider.playing_elsewhere(alternative_available)
         if device_name is not None:
             raise ProviderPlayingElsewhereError(provider, device_name)

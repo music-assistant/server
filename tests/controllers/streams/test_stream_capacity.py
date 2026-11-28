@@ -32,7 +32,11 @@ from music_assistant_models.streamdetails import StreamDetails
 
 from music_assistant.controllers.streams.audio import StreamsAudio
 from music_assistant.controllers.streams.audio_buffer import AudioBuffer
-from music_assistant.helpers.throttle_retry import RequestPriority, current_priority
+from music_assistant.helpers.throttle_retry import (
+    RequestPriority,
+    current_priority,
+    request_priority,
+)
 from music_assistant.models.music_provider import (
     MusicProvider,
     ProviderPlayingElsewhereError,
@@ -472,16 +476,18 @@ async def test_an_account_playing_elsewhere_hands_the_play_to_an_account_set_to_
     get_buffer = AsyncMock(return_value=expected_buffer)
     monkeypatch.setattr(AudioBuffer, "get_buffer", get_buffer)
 
-    result = await audio.get_audio_buffer(
-        queue_item, reason="streaming", capacity_wait_timeout=AMPLE_BUDGET
-    )
+    with request_priority(RequestPriority.HIGH):
+        result = await audio.get_audio_buffer(
+            queue_item, reason="streaming", capacity_wait_timeout=AMPLE_BUDGET
+        )
 
     assert result is expected_buffer
     assert queue_item.streamdetails is not None
     assert queue_item.streamdetails.provider == FALLBACK_INSTANCE
-    # asked at playback priority, and told that the account to step in can play the item
+    # asked below playback priority, so a Spotify cooldown is waited out rather than sent
+    # into, and told that the account to step in can play the item
     own.playing_elsewhere.assert_awaited_once_with(True)
-    assert priorities == [RequestPriority.HIGH]
+    assert priorities == [RequestPriority.NORMAL]
     # the own account opened no source
     probed = [call.kwargs["streamdetails"].provider for call in get_buffer.await_args_list]
     assert probed == [FALLBACK_INSTANCE]
