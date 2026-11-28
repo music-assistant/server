@@ -84,6 +84,7 @@ from music_assistant.controllers.webserver.helpers.auth_middleware import (
 )
 from music_assistant.helpers.audio import get_probed_duration, store_probed_duration
 from music_assistant.helpers.provider_access import (
+    playback_sources,
     playback_sources_for,
     playback_user_or_stand_in,
     resolve_playback_user,
@@ -431,7 +432,11 @@ class QueueLoaderMixin(_PlayerQueuesBase):
                             queue_item.media_item
                         )
                     )
-                    and library_match.available
+                    # only a copy the stream selection would play for the playback user
+                    and self.mass.streams.audio.get_stream_candidates(
+                        library_match.provider_mappings,
+                        (await playback_sources(self.mass, queue_item)).usable,
+                    )
                 ):
                     # a track its own service can not play plays as the library's copy of the
                     # same song, found without asking any music service

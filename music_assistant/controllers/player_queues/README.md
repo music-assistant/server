@@ -430,11 +430,12 @@ looked up it is on no music source: it still counts as enqueueable
 not be saved as a playlist.
 
 A playlist entry its own service can not play, for example a catalogue track on a free
-iHeartRadio account, goes onto the queue when it may play from elsewhere: the user has
-another streaming service, or the library a playable copy of the same song
-(`ResolvedItem.look_up_when_played`). It is resolved when the queue loads it: the library
-copy is swapped in when there is one, otherwise the streams controller searches the other
-services when it looks for a copy to stream (see its README). Without either, such an entry
+iHeartRadio account, goes onto the queue when it may play from elsewhere: among the music
+sources the playback user may use there is another streaming service, or the library has a
+copy of the same song that plays from one of them (`ResolvedItem.look_up_when_played`). It
+is resolved when the queue loads it: such a library copy is swapped in when there is one,
+otherwise the streams controller searches the other services when it looks for a copy to
+stream (see its README). Without either, such an entry
 is left out. Radio seeds, autoplay and the managed pool leave all of them out.
 
 ## Queue Item Origin

@@ -267,3 +267,30 @@ async def test_only_a_strict_match_for_a_library_track_is_stored(
         )
     else:
         mass.music.tracks.add_unclaimed_provider_mappings.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ("allowed", "album_sources"),
+    [(None, None), ([IHEART, SPOTIFY], {IHEART, SPOTIFY})],
+    ids=["every source", "some sources"],
+)
+async def test_a_looser_match_only_reads_albums_from_the_sources_the_user_may_use(
+    allowed: list[str] | None, album_sources: set[str] | None
+) -> None:
+    """The albums a looser match compares come from the playback user's music sources only."""
+    mass = _mass([_provider(IHEART), _provider(SPOTIFY)])
+    mass.music.tracks.find_provider_match = AsyncMock(return_value=_found(_spotify_mapping()))
+    audio = StreamsAudio(mass)
+
+    await audio._discover_alternative_provider_mappings(
+        _queue_item(),
+        set(),
+        UNPLAYABLE_TRACK_MATCH_TIMEOUT,
+        allowed,
+        [],
+        "testing",
+        minimum_confidence=TrackMatchConfidence.LIKELY,
+    )
+
+    search = mass.music.tracks.find_provider_match.await_args
+    assert search.kwargs["allowed_provider_instances"] == album_sources

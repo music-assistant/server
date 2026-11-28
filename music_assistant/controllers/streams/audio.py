@@ -5246,6 +5246,10 @@ class StreamsAudio:
                                 provider,
                                 minimum_confidence=minimum_confidence,
                                 base_album=ref_albums[0] if ref_albums else None,
+                                # the albums it compares are read from the same sources only
+                                allowed_provider_instances=(
+                                    set(allowed) if allowed is not None else None
+                                ),
                             )
                             found = [result.match.mapping] if result.match else []
                     except Exception as err:  # noqa: BLE001 - one failing provider must not end the search

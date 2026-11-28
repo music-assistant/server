@@ -7,11 +7,12 @@ When the queue loads it, a playable copy of the same song in the library plays i
 
 from __future__ import annotations
 
+from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock, Mock
 
 import pytest
-from music_assistant_models.enums import ImageType, QueueOption
+from music_assistant_models.enums import ImageType, ProviderType, QueueOption
 from music_assistant_models.errors import MediaNotFoundError
 from music_assistant_models.media_items import (
     MediaItemImage,
@@ -27,10 +28,31 @@ from music_assistant_models.queue_item import QueueItem
 from music_assistant.controllers.player_queues.controller import PlayerQueuesController
 from music_assistant.controllers.player_queues.media_resolver import ResolvedItem
 from music_assistant.controllers.player_queues.state import PlayerQueueData
+from music_assistant.controllers.streams.audio import StreamsAudio
+from music_assistant.helpers.provider_access import PlaybackSources
 
 QUEUE_ID = "queue-1"
 IHEART = "iheartradio--abc"
 SPOTIFY = "spotify--def"
+
+
+def _allow(monkeypatch: pytest.MonkeyPatch, allowed: list[str] | None) -> None:
+    """
+    Let the playback user play from the given music sources.
+
+    :param monkeypatch: The pytest monkeypatch fixture.
+    :param allowed: The music sources the playback user may use, None for all of them.
+    """
+    monkeypatch.setattr(
+        "music_assistant.controllers.player_queues.queue_loader.playback_sources",
+        AsyncMock(return_value=PlaybackSources(allowed, [])),
+    )
+
+
+@pytest.fixture(autouse=True)
+def _playback_sources(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Let the playback user play from every music source."""
+    _allow(monkeypatch, None)
 
 
 def _track(item_id: str, instance: str, *, available: bool = True) -> Track:
@@ -139,6 +161,14 @@ def _load_controller(
     mass.music.get_library_item_by_prov_id = AsyncMock(return_value=library_item)
     mass.music.tracks.get_library_match = AsyncMock(return_value=library_match)
     mass.streams.audio.get_stream_details = AsyncMock(return_value=MagicMock(duration=None))
+    # every music source is loaded
+    mass.get_provider = Mock(
+        side_effect=lambda instance_id, **_kwargs: SimpleNamespace(
+            instance_id=instance_id, available=True, type=ProviderType.MUSIC
+        )
+    )
+    # the stream selection itself says which copy may play
+    mass.streams.audio.get_stream_candidates = StreamsAudio(mass).get_stream_candidates
     controller.mass = mass
     mass.player_queues = controller
     return controller
@@ -202,6 +232,20 @@ async def test_unplayable_track_loads_as_its_playable_library_copy() -> None:
     assert (item.media_item.provider, item.media_item.item_id) == ("library", "5")
     get_library_match = cast("AsyncMock", controller.mass.music.tracks.get_library_match)
     get_library_match.assert_awaited_once()
+
+
+async def test_library_copy_on_a_source_the_user_may_not_use_is_not_swapped_in(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A library copy only on a music source the playback user may not use is left alone."""
+    _allow(monkeypatch, [IHEART])
+    track = _track("t1", IHEART, available=False)
+    item = _queue_item(track)
+    controller = _load_controller(item, library_item=None, library_match=_track("5", "library"))
+
+    await controller._load_item(item)
+
+    assert item.media_item is track
 
 
 async def test_unplayable_track_keeps_itself_when_the_library_copy_is_unavailable() -> None:

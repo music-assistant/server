@@ -13,10 +13,13 @@ from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import AsyncMock, Mock
 
-from music_assistant_models.enums import MediaType, ProviderFeature
+import pytest
+from music_assistant_models.enums import MediaType, ProviderFeature, ProviderType
 from music_assistant_models.media_items import Playlist, ProviderMapping, Track
 
 from music_assistant.controllers.player_queues.media_resolver import MediaResolver
+from music_assistant.controllers.streams.audio import StreamsAudio
+from music_assistant.helpers.provider_access import PlaybackSources
 
 IHEART = "iheartradio--abc"
 OTHER_IHEART = "iheartradio--def"
@@ -96,8 +99,37 @@ def _resolver(
     resolver.mass.create_task = Mock(side_effect=lambda coro: coro)
     resolver.mass.music.mark_item_played = Mock()
     resolver.mass.music.providers = providers
+    resolver.mass.providers = providers
     resolver.mass.music.tracks.get_library_match = AsyncMock(return_value=library_match)
+    resolver.mass.webserver.auth.get_user = AsyncMock(return_value=None)
+    # every music source is loaded
+    resolver.mass.get_provider = Mock(
+        side_effect=lambda instance_id, **_kwargs: SimpleNamespace(
+            instance_id=instance_id, available=True, type=ProviderType.MUSIC
+        )
+    )
+    # the stream selection itself says what may play
+    resolver.mass.streams.audio = StreamsAudio(resolver.mass)
     return resolver
+
+
+def _allow(monkeypatch: pytest.MonkeyPatch, allowed: list[str] | None) -> None:
+    """
+    Let the playback user play from the given music sources.
+
+    :param monkeypatch: The pytest monkeypatch fixture.
+    :param allowed: The music sources the playback user may use, None for all of them.
+    """
+    monkeypatch.setattr(
+        "music_assistant.controllers.player_queues.media_resolver.playback_sources_for",
+        Mock(return_value=PlaybackSources(allowed, [])),
+    )
+
+
+@pytest.fixture(autouse=True)
+def _playback_sources(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Let the playback user play from every music source."""
+    _allow(monkeypatch, None)
 
 
 def _serve(resolver: MediaResolver, tracks: list[Track]) -> None:
@@ -146,6 +178,30 @@ async def test_unplayable_track_is_dropped_when_the_other_service_can_not_search
     resolved = await resolver._resolve_media_items(_playlist())
 
     assert [x.item.item_id for x in resolved] == ["t1"]
+
+
+async def test_unplayable_track_is_dropped_when_the_user_may_not_use_the_other_service(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Another streaming service the playback user may not play from can not stand in."""
+    _allow(monkeypatch, [IHEART])
+    resolver = _resolver([_provider(IHEART), _provider(SPOTIFY)])
+    _serve(resolver, [_track("t1"), _track("t2", available=False)])
+
+    resolved = await resolver._resolve_media_items(_playlist())
+
+    assert [x.item.item_id for x in resolved] == ["t1"]
+
+
+async def test_unplayable_track_is_dropped_when_the_user_may_not_use_the_library_copy(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A library copy only on a music source the playback user may not use can not stand in."""
+    _allow(monkeypatch, [IHEART])
+    resolver = _resolver([_provider(IHEART)], library_match=_track("1", SPOTIFY))
+    _serve(resolver, [_track("t2", available=False)])
+
+    assert await resolver._resolve_media_items(_playlist()) == []
 
 
 async def test_unplayable_track_is_kept_with_a_playable_library_copy() -> None:

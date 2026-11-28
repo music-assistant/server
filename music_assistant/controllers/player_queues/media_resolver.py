@@ -19,7 +19,6 @@ from music_assistant_models.enums import (
     ArtistType,
     ListingType,
     MediaType,
-    ProviderFeature,
     SortDirection,
     SortField,
 )
@@ -72,7 +71,11 @@ from music_assistant.helpers.collections import (
     get_collection_item_id,
     get_collection_item_media_type_from_item_id,
 )
-from music_assistant.helpers.provider_access import playback_instance_for, playback_sources_for
+from music_assistant.helpers.provider_access import (
+    PlaybackSources,
+    playback_instance_for,
+    playback_sources_for,
+)
 from music_assistant.helpers.util import is_disc_dir
 from music_assistant.models.music_provider import (
     PROVIDER_FETCH_ERRORS,
@@ -355,6 +358,7 @@ class MediaResolver:
         sort_direction: SortDirection | None = None,
         keep_preceding_items: bool = False,
         keep_unplayable_tracks: bool = False,
+        userid: str | None = None,
     ) -> list[PlaylistPlayableItem]:
         """
         Return tracks for given playlist, based on user preference.
@@ -369,15 +373,21 @@ class MediaResolver:
             of dropping them, so the full playlist is returned with start_item first.
         :param keep_unplayable_tracks: Also return the tracks the service that lists them can not
             play, when another streaming service or a library copy may play them.
+        :param userid: The user the playback is for, whose music sources may play such tracks.
         :raises InvalidDataError: When the sort field is not offered for playlist tracks.
         """
         result: list[PlaylistPlayableItem] = []
+        sources: PlaybackSources | None = None
+        if keep_unplayable_tracks:
+            # not the queue's user: the queue takes on the playback user once the play is resolved
+            user = await self.mass.webserver.auth.get_user(userid) if userid else None
+            sources = playback_sources_for(self.mass, user)
 
         async def _keep(playlist_track: PlaylistPlayableItem) -> bool:
             return playlist_track.available or (
-                keep_unplayable_tracks
+                sources is not None
                 and isinstance(playlist_track, Track)
-                and await self._can_play_elsewhere(playlist_track)
+                and await self._can_play_elsewhere(playlist_track, sources)
             )
 
         self.logger.info(
@@ -985,6 +995,7 @@ class MediaResolver:
                 sort_direction=sort_direction,
                 keep_preceding_items=keep_preceding_items,
                 keep_unplayable_tracks=True,
+                userid=userid,
             )
             self._mark_container_played(media_item, playlist_tracks, userid, queue_id)
             return [
@@ -1310,21 +1321,16 @@ class MediaResolver:
             )
         )
 
-    async def _can_play_elsewhere(self, track: Track) -> bool:
+    async def _can_play_elsewhere(self, track: Track, sources: PlaybackSources) -> bool:
         """Return whether a track its own service can not play may play from another source."""
-        own_domains = {mapping.provider_domain for mapping in track.provider_mappings}
-        if any(
-            provider.available
-            and provider.is_streaming_provider
-            and ProviderFeature.SEARCH in provider.supported_features
-            and MediaType.TRACK in provider.supported_media_types
-            and provider.domain not in own_domains
-            for provider in self.mass.music.providers
-        ):
+        audio = self.mass.streams.audio
+        if audio.has_alternative_match_providers(track, sources.allowed):
             return True
         # without another streaming service only a copy in the library can stand in
         library_match = await self.mass.music.tracks.get_library_match(track)
-        return library_match is not None and library_match.available
+        return library_match is not None and bool(
+            audio.get_stream_candidates(library_match.provider_mappings, sources.usable)
+        )
 
     def _played_from(
         self, container: MediaItemType, items: Iterable[MediaItemType], *, pin: bool = True
