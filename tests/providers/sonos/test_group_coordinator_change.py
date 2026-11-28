@@ -140,6 +140,7 @@ class _Household:
         player._flow_media = None
         player.cloud_queue_item_generation = 1
         player._window_item_ids = {}
+        player._window_open_end = None
         player._served_bindings = {}
         player._evicted_cloud_queue = None
         player._queue_session_id = "session1"

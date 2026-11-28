@@ -111,6 +111,7 @@ def _player_loading_our_queue(
     player._announcement_media = None
     player.cloud_queue_item_generation = 0
     player._window_item_ids = {}
+    player._window_open_end = None
     player._served_bindings = {}
     player.cloud_queue_version = 1.0
     cast("MagicMock", player.mass).streams.base_url = "http://192.168.1.10:8097"
