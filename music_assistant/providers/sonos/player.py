@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import logging
 import re
 import time
 from collections import deque
@@ -160,6 +161,8 @@ REPORTED_ERROR_HISTORY = 16
 # session it does that before a warning names it.
 RAN_DRY_REASONS = ("ERROR_BUFFERING", "ERROR_LSE")
 RAN_DRY_WARNING_AT = 3
+# the reason a speaker gives for losing its connection to an item
+LOST_CONNECTION_REASON = "ERROR_LOST_CONNECTION"
 
 # seconds for a woken speaker's radio to come up, and for a queue load to start it playing
 WAKE_TIMEOUT = 15
@@ -1092,6 +1095,21 @@ class SonosPlayer(PlayerProtocol):
         )
         self._served_bindings[held_id] = (queue_index, queue_item_id)
 
+    def lost_connection_to_file(self, reason: object, wire_item_id: str) -> bool:
+        """
+        Return whether the speaker reported losing its connection to an item it fetches as a file.
+
+        It asks the rest of such a file again by itself. An MP3 file that ends short of its
+        declared size, as one does whose end goes into a crossfade, gets this report too while
+        it plays to its end.
+
+        :param reason: The reason the speaker gave for the failure.
+        :param wire_item_id: The failed item's id as the speaker reports it.
+        """
+        return reason == LOST_CONNECTION_REASON and self.is_served_as_file(
+            self.served_item_id(wire_item_id)
+        )
+
     def note_failure(self, reason: object, wire_item_id: str) -> None:
         """
         Warn once per playback session about a speaker that keeps running out of audio.
@@ -1953,14 +1971,18 @@ class SonosPlayer(PlayerProtocol):
                 error.get("itemId"),
             )
             return
-        self.logger.warning(
-            "Speaker %s could not play %s and reported %s (%s)",
+        reason = error.get("reason")
+        self.logger.log(
+            logging.DEBUG
+            if self.lost_connection_to_file(reason, error.get("itemId", ""))
+            else logging.WARNING,
+            "Speaker %s reported %s (%s) for %s",
             self.display_name,
-            error.get("trackName") or error.get("itemId"),
             error["errorCode"],
-            error.get("reason", "no reason given"),
+            reason or "no reason given",
+            error.get("trackName") or error.get("itemId"),
         )
-        self.note_failure(error.get("reason"), error.get("itemId", ""))
+        self.note_failure(reason, error.get("itemId", ""))
         if item_id := error.get("itemId"):
             self.release_failed_item(item_id)
 
