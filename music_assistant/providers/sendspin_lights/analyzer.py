@@ -458,6 +458,9 @@ class AudioAnalyzer:
         # New track: draw a fresh colour sequence and hue rotation.
         self._party_sequence = []
         self._party_hue_shift = self._rng.random()
+        # The peak walker keeps counting onsets while beats drive the colours: start
+        # the no-beat fallback from there instead of racing to catch up.
+        self._party_peak_position = self._peak_palette_position
 
     def clear_beats(self) -> None:
         """Drop the entire beat schedule + pending peaks (seek / stream end)."""
@@ -502,6 +505,7 @@ class AudioAnalyzer:
         pulse = self._compute_pulse(now_us, prior, next_beat, segment)
         if self._mode.party:
             colors = self._party_beat_colors(prior, next_beat, now_us, segment)
+            self._party_peak_position = self._peak_palette_position
         else:
             colors = self._per_channel_colors(palette, prior, next_beat, now_us, segment)
         return self._fill_per_channel(colors, base_brightness * pulse, channel_mults)
@@ -642,6 +646,10 @@ class AudioAnalyzer:
         shift = self._party_hue_shift
         if self._party_palette_cache is None or self._party_palette_cache[0] != shift:
             colors = [colorsys.hsv_to_rgb((hue + shift) % 1.0, 1.0, 1.0) for hue in _PARTY_HUES]
+            # Same headroom and ceiling as the album palette, so the beat pulse
+            # brightens the colour instead of clipping it towards another hue.
+            max_pulse = max(self._mode.pulse_peak, self._mode.downbeat_pulse_peak)
+            colors = _equalize_palette(colors, max_pulse, self._palette_ceiling)
             self._party_palette_cache = (shift, colors)
         return self._party_palette_cache[1]
 

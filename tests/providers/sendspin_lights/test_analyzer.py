@@ -377,6 +377,49 @@ class TestPartyMode:
                 )
                 assert step < 0.3
 
+    def test_palette_respects_ceiling_and_leaves_pulse_headroom(self) -> None:
+        """The party colours are equalized like the album palette, ceiling included."""
+        analyzer = AudioAnalyzer(
+            _make_channels(1), color_mode="party", palette_ceiling=0.85, seed=1
+        )
+        assert max(max(c) for c in analyzer._party_palette()) == pytest.approx(0.85 / 1.45)
+        analyzer.push_beats(
+            [_beat(1_000_000 + i * 500_000, downbeat=i % 4 == 0) for i in range(40)]
+        )
+        # Even on the downbeat pulse no channel goes past the ceiling, so it is never clipped.
+        peaks = [max(rgb) for frame in _frames(analyzer, 1_000_000, 200, 10_000) for rgb in frame]
+        assert max(peaks) <= int(0.85 * 65535) + 1
+
+    def test_fallback_after_beats_does_not_race(self) -> None:
+        """Peaks counted while beats drive the colours don't make the fallback race."""
+        analyzer = _party()
+        # Onsets keep coming during the 40 beats (20 s), moving the peak walker far ahead.
+        for i in range(200):
+            analyzer.apply_peak(255, 1_000_000 + i * 100_000)
+        _frames(analyzer, 1_000_000, 400)
+        # Past the last beat the analyzer falls back to the peak path: no colour jumps.
+        frames = _frames(analyzer, 21_500_000, 20)
+
+        def normalised(rgb: tuple[int, int, int]) -> tuple[float, ...]:
+            peak = max(rgb) or 1
+            return tuple(v / peak for v in rgb)
+
+        for before, after in itertools.pairwise(frames):
+            for first, second in zip(before, after, strict=True):
+                step = max(
+                    abs(a - b) for a, b in zip(normalised(first), normalised(second), strict=True)
+                )
+                assert step < 0.3
+
+    def test_new_track_starts_fallback_from_the_peak_walker(self) -> None:
+        """A track change leaves the no-beat fallback where the peak walker is."""
+        analyzer = _party()
+        for i in range(50):
+            analyzer.apply_peak(255, 1_000_000 + i * 100_000)
+        _frames(analyzer, 1_000_000, 120)
+        analyzer.clear_beat_schedule()
+        assert analyzer._party_peak_position == analyzer._peak_palette_position
+
 
 def _channel_sum(command: LightColor) -> int:
     """Total 16-bit energy across a command's RGB channels."""
