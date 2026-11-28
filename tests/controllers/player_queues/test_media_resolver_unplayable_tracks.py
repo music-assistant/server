@@ -74,6 +74,7 @@ def _provider(
     return SimpleNamespace(
         instance_id=instance,
         domain=instance.split("--", maxsplit=1)[0],
+        available=True,
         is_streaming_provider=streaming,
         supported_features={ProviderFeature.SEARCH} if features is None else features,
         supported_media_types={MediaType.TRACK},
