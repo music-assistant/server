@@ -117,6 +117,7 @@ def _make_player(items: list[QueueItem], current_index: int = 0) -> tuple[SonosP
     player.cloud_queue_version = 1.0
     player.cloud_queue_item_generation = 0
     player._window_item_ids = {}
+    player._window_open_end = None
     player._served_bindings = {}
     player._ran_dry = (None, set())
     player._announcement_media = None
@@ -1559,3 +1560,57 @@ async def test_a_window_read_before_the_current_load_is_not_received() -> None:
     assert not player.has_received_next_item(items[1])
     await _read_window(player, player.wire_item_id("track0") or "")
     assert player.has_received_next_item(items[1])
+
+
+async def test_the_item_right_after_a_window_that_goes_on_is_received() -> None:
+    """The speaker reads on at the end of its window as early as it fetches any next item."""
+    items = [_make_queue_item(f"track{i}") for i in range(13)]
+    player, _ = _make_player(items)
+    await _read_window(player, "track0@0")
+
+    assert player.has_received_next_item(items[11])
+    assert not player.has_received_next_item(items[12])
+
+
+async def test_an_item_after_a_window_that_reached_the_end_is_not_received() -> None:
+    """A window that said the queue ends leaves the speaker nothing to read on for."""
+    player, queues = _make_player([_make_queue_item(f"track{i}") for i in range(11)])
+    await _read_window(player, "track0@0")
+    queues.items.append(_make_queue_item("track11"))
+
+    assert not player.has_received_next_item(queues.items[11])
+
+
+async def test_an_item_after_a_window_that_ends_before_a_flow_stream_is_not_received() -> None:
+    """A flow stream is a load of its own: the window before it is the end of the cloud queue."""
+    items = [_make_queue_item(f"track{i}") for i in range(5)]
+    player, _ = _make_player(items)
+    cast("AsyncMock", player.mass.streams.resolve_stream_url).side_effect = (
+        lambda _player_id, media, **_kwargs: (
+            "http://ma/flow/abc.mp3" if media.queue_item_id == "track3" else media.uri
+        )
+    )
+    await _read_window(player, "track0@0")
+
+    assert not player.has_received_next_item(items[3])
+
+
+async def test_the_end_of_a_window_read_before_the_current_load_does_not_count() -> None:
+    """Only a window the speaker read since the current load tells where it reads on."""
+    items = [_make_queue_item(f"track{i}") for i in range(13)]
+    player, _ = _make_player(items)
+    await _read_window(player, "track0@0")
+    player.cloud_queue_item_generation += 1
+
+    assert not player.has_received_next_item(items[11])
+    await _read_window(player, player.wire_item_id("track0") or "")
+    assert player.has_received_next_item(items[11])
+
+
+async def test_the_first_item_after_a_window_that_ends_on_repeat_all_is_received() -> None:
+    """On repeat all, the speaker reads on from the last track of the queue to the first."""
+    player = _make_player_on_real_queues(13, RepeatMode.ALL)
+    items = player.mass.player_queues._queue_data[QUEUE_ID].items
+    await _read_window(player, "track2@0")
+
+    assert player.has_received_next_item(items[0])

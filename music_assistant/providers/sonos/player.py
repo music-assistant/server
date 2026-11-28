@@ -259,6 +259,9 @@ class SonosPlayer(PlayerProtocol):
         # speaker reports that id for the position, while the audio it fetches there is
         # whatever the queue holds at that position by then
         self._window_item_ids: dict[int, str] = {}
+        # the position and id of that window's last item, when it said the queue goes on: the
+        # speaker reads on from there as it nears the end of that item
+        self._window_open_end: tuple[int, str] | None = None
         # (position, queue item served) by the id the speaker held for that position when it
         # fetched it: kept across window rebuilds, which move the items to other positions
         self._served_bindings: dict[str, tuple[int, str]] = {}
@@ -1215,7 +1218,7 @@ class SonosPlayer(PlayerProtocol):
         else:
             self.logger.debug("Refreshed the cloud queue for session %s", group.active_session_id)
 
-    async def build_cloud_queue_window(
+    async def build_cloud_queue_window(  # noqa: PLR0915
         self,
         item_id: str | None,
         max_previous: int = PREVIOUS_ITEMS,
@@ -1293,6 +1296,7 @@ class SonosPlayer(PlayerProtocol):
         upcoming_positions: dict[int, str] = {}
         last_index: int | str = center_index
         last_position = center_index
+        window_end: tuple[int, str] | None = None
         ends_before_flow = False
         for _ in range(min(UPCOMING_ITEMS, max_upcoming)):
             next_item = self.mass.player_queues.get_next_item(queue_id, last_index)
@@ -1318,6 +1322,7 @@ class SonosPlayer(PlayerProtocol):
             # the speaker fetches ahead of the item it plays: a position this window lists
             # again in a later round is fetched for the round it reaches first
             upcoming_positions.setdefault(next_index, wire_ids[-1])
+            window_end = (next_index, wire_ids[-1])
             if next_item.queue_item_id in (x.queue_item_id for x in items[-3:-1]):
                 # a track or a pair that repeats itself gets one more round, not a window
                 # full: the speaker is never refused the track it plays or the one before
@@ -1330,12 +1335,15 @@ class SonosPlayer(PlayerProtocol):
             items=items,
             wire_ids=wire_ids,
             includes_beginning=offset == 0,
-            # check after the loop in case the window filled exactly up to the last item
-            includes_end=self.mass.player_queues.get_next_item(queue_id, last_index) is None,
+            # check after the loop in case the window filled exactly up to the last item;
+            # the cloud queue ends where a flow stream follows
+            includes_end=ends_before_flow
+            or self.mass.player_queues.get_next_item(queue_id, last_index) is None,
         )
         if self.cloud_queue_item_generation == loaded:
             # not once the queue was loaded anew or went to another speaker meanwhile
             self._window_item_ids = positions | upcoming_positions
+            self._window_open_end = None if window.includes_end else window_end
         self.logger.log(
             VERBOSE_LOG_LEVEL,
             "Serving Sonos queue window for %s on player %s: %s",
@@ -1343,24 +1351,32 @@ class SonosPlayer(PlayerProtocol):
             self.protocol_id,
             [x.title for x in window.items],
         )
-        # the cloud queue ends where a flow stream follows
-        return replace(window, includes_end=True) if ends_before_flow else window
+        return window
 
     def has_received_next_item(self, queue_item: QueueItem) -> bool:
         """
-        Return whether the last cloud queue window the speaker read holds the item's position.
+        Return whether the speaker gets the item's position in time for a crossfade into it.
 
-        Only a window served for the current load counts.
+        That is a position in the last cloud queue window the speaker read, or the one right
+        after a window that said the queue goes on. Only a window served for the current load
+        counts.
 
         :param queue_item: The queue item that follows the one playing out.
         """
         # a refresh is only a nudge: after a load the speaker may not re-read its queue
-        # until it has fetched all audio of its window, and then fetches the next item cold
+        # until it has fetched all audio of its window
         index = self.mass.player_queues.index_by_id(queue_item.queue_id, queue_item.queue_item_id)
-        if index is None or (wire_id := self._window_item_ids.get(index)) is None:
+        if index is None:
             return False
-        # whichever item it read there: a held position gets the audio the queue has there now
-        return self.from_current_load(wire_id)
+        if (wire_id := self._window_item_ids.get(index)) is not None:
+            # whichever item it read there: a held position gets the audio the queue has there now
+            return self.from_current_load(wire_id)
+        # at the end of a window that said the queue goes on, the speaker reads on as early as
+        # it fetches any next item, and gets whatever follows that window's last position then
+        if (open_end := self._window_open_end) is None or not self.from_current_load(open_end[1]):
+            return False
+        next_item = self.mass.player_queues.get_next_item(queue_item.queue_id, open_end[0])
+        return next_item is not None and next_item.queue_item_id == queue_item.queue_item_id
 
     async def set_members(
         self,
@@ -2977,6 +2993,7 @@ class SonosPlayer(PlayerProtocol):
         new_coordinator.cloud_queue_version = self.cloud_queue_version
         new_coordinator.cloud_queue_item_generation = self.cloud_queue_item_generation
         new_coordinator._window_item_ids = self._window_item_ids
+        new_coordinator._window_open_end = self._window_open_end
         new_coordinator._served_bindings = self._served_bindings
         new_coordinator._taken_over_item_id = item_id
         new_coordinator._announcement_media = None
@@ -2995,6 +3012,7 @@ class SonosPlayer(PlayerProtocol):
         self._loaded_session_id = None
         self._queue_session_id = None
         self._window_item_ids = {}
+        self._window_open_end = None
         self._served_bindings = {}
         # the ids of the load went with it: a late report on one is not about this speaker
         self.cloud_queue_item_generation += 1

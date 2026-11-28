@@ -493,6 +493,7 @@ def _kept(speaker: SonosPlayer) -> dict[str, object]:
         "version": speaker.cloud_queue_version,
         "generation": speaker.cloud_queue_item_generation,
         "window_item_ids": speaker._window_item_ids,
+        "window_open_end": speaker._window_open_end,
         "served_bindings": speaker._served_bindings,
     }
 
@@ -504,6 +505,7 @@ CLEAN: dict[str, object] = {
     "version": 12.5,
     "generation": GENERATION + 1,
     "window_item_ids": {},
+    "window_open_end": None,
     "served_bindings": {},
 }
 
@@ -583,6 +585,21 @@ async def test_a_leader_that_steps_out_hands_its_cloud_queue_to_the_new_coordina
     assert kept["served_bindings"]
     assert _kept(home.kitchen) == CLEAN
     assert home.study.cloud_queue_id is None
+
+
+async def test_the_new_coordinator_answers_for_the_item_after_the_window_the_group_read(
+    home: _Household,
+) -> None:
+    """Test the speaker that takes the group over knows where the window it holds goes on."""
+    items = home.queues._queues[QUEUE_ID].items
+    items.extend(_make_media_queue_item(f"track{i}", MediaType.TRACK) for i in range(3, 13))
+    await home.window(QUEUE_ID, f"track0@{GENERATION}")
+
+    await _step_out(home)
+
+    assert home.bathroom.has_received_next_item(items[11])
+    assert not home.bathroom.has_received_next_item(items[12])
+    assert _kept(home.kitchen) == CLEAN
 
 
 async def test_the_new_coordinator_forgets_a_flow_stream_it_played_itself(
