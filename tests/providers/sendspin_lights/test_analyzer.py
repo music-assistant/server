@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import colorsys
+import itertools
 from dataclasses import dataclass
 
 import pytest
@@ -301,6 +302,80 @@ class TestPaletteCeiling:
     def test_ceiling_caps_palette(self) -> None:
         """A lower ceiling caps the brightest channel of every palette color."""
         assert self._peak(0.85) == pytest.approx(0.85)
+
+
+def _party(seed: int = 1, channels: int = 3) -> AudioAnalyzer:
+    """Party-mode analyzer with a steady 120 BPM beat schedule."""
+    analyzer = AudioAnalyzer(_make_channels(channels), color_mode="party", seed=seed)
+    analyzer.push_beats([_beat(1_000_000 + i * 500_000, downbeat=i % 4 == 0) for i in range(40)])
+    return analyzer
+
+
+def _frames(
+    analyzer: AudioAnalyzer, start_us: int, count: int, step_us: int = 50_000
+) -> list[list[tuple[int, int, int]]]:
+    """Render ``count`` frames and return each channel's RGB."""
+    return [
+        [(c.red, c.green, c.blue) for c in analyzer.render(start_us + i * step_us)]
+        for i in range(count)
+    ]
+
+
+class TestPartyMode:
+    """Tests for the party mode (random vivid colors, ignoring the album palette)."""
+
+    def test_reproducible_with_a_seed(self) -> None:
+        """The same seed renders the same sequence."""
+        assert _frames(_party(seed=7), 1_000_000, 60) == _frames(_party(seed=7), 1_000_000, 60)
+
+    def test_ignores_album_palette_and_changes_color(self) -> None:
+        """Colors keep changing and neighbouring lights differ."""
+        analyzer = _party()
+        analyzer.apply_color_palette({"primary": (255, 0, 0)})
+        frames = _frames(analyzer, 1_000_000, 80)
+        assert len({frame[0] for frame in frames}) > 3
+        assert any(len(set(frame)) > 1 for frame in frames)
+
+    def test_holds_color_between_changes(self) -> None:
+        """Early in a beat segment the color is held (only brightness pulses)."""
+        analyzer = _party()
+        a = analyzer.render(1_100_000)
+        b = analyzer.render(1_150_000)
+        hues = [[c.red / max(1, c.red + c.green + c.blue) for c in cmds] for cmds in (a, b)]
+        assert hues[0] == pytest.approx(hues[1], abs=0.02)
+
+    def test_new_track_rotates_hues(self) -> None:
+        """A new beat schedule (track change) rotates the party palette."""
+        analyzer = _party()
+        palette_before = list(analyzer._party_palette())
+        analyzer.clear_beat_schedule()
+        assert analyzer._party_palette() != palette_before
+
+    def test_falls_back_to_peaks_without_beats(self) -> None:
+        """Without a beat schedule, onset peaks still move the colors."""
+        analyzer = AudioAnalyzer(_make_channels(3), color_mode="party", seed=3)
+        before = analyzer.render(1_000_000)
+        for i in range(3):
+            analyzer.apply_peak(255, 1_000_000 + i * 200_000)
+        after = [analyzer.render(1_000_000 + t * 50_000) for t in range(1, 40)][-1]
+        assert before != after
+
+    def test_fades_gradually(self) -> None:
+        """Ignoring brightness and beat frames, no light jumps color within one frame."""
+        frames = _frames(_party(), 1_000_000, 80)
+
+        def normalised(rgb: tuple[int, int, int]) -> tuple[float, ...]:
+            peak = max(rgb) or 1
+            return tuple(v / peak for v in rgb)
+
+        for index, (before, after) in enumerate(itertools.pairwise(frames)):
+            if index % 10 in (9, 0):
+                continue
+            for first, second in zip(before, after, strict=True):
+                step = max(
+                    abs(a - b) for a, b in zip(normalised(first), normalised(second), strict=True)
+                )
+                assert step < 0.3
 
 
 def _channel_sum(command: LightColor) -> int:
