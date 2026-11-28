@@ -28,16 +28,19 @@ from .constants import (
     API_LOCALE,
     API_TIMEOUT,
     CACHE_CATEGORY_CATALOG,
+    CACHE_CATEGORY_PLAYLISTS,
     CACHE_CATEGORY_PODCASTS,
     CACHE_CATEGORY_RECS,
     CACHE_CATEGORY_SEARCH,
     CACHE_CATEGORY_STATIONS,
     CACHE_TTL_CATALOG,
     CACHE_TTL_EPISODES,
+    CACHE_TTL_PLAYLIST,
     CACHE_TTL_PODCAST,
     CACHE_TTL_RECS,
     CACHE_TTL_SEARCH,
     CACHE_TTL_STATION,
+    CATALOG_TRACKS_BATCH,
     EPISODE_PAGE_LIMIT,
     HEADER_HOST_NAME,
     HEADER_LOCALE,
@@ -46,6 +49,7 @@ from .constants import (
     PATH_ARTIST_PROFILE,
     PATH_CATALOG_ALBUM,
     PATH_CATALOG_TRACK,
+    PATH_COLLECTION,
     PATH_GENRES,
     PATH_LIVE_STATION,
     PATH_LIVE_STATIONS,
@@ -291,6 +295,35 @@ class IHeartRadioApiClient:
         payload = await self.get_json(PATH_CATALOG_TRACK.format(track_id=track_id))
         tracks = json_items(payload.get("tracks")) if isinstance(payload, dict) else []
         return tracks[0] if tracks else None
+
+    @use_cache(CACHE_TTL_CATALOG, category=CACHE_CATEGORY_CATALOG)
+    async def get_catalog_tracks(self, track_ids: tuple[str, ...]) -> list[dict[str, Any]]:
+        """
+        Return the catalog payloads of the given tracks in the given order, leaving out unknown ones.
+
+        :param track_ids: The iHeartRadio track ids.
+        """
+        found: dict[str, dict[str, Any]] = {}
+        # the catalog answers for several tracks in one request
+        for start in range(0, len(track_ids), CATALOG_TRACKS_BATCH):
+            batch = ",".join(track_ids[start : start + CATALOG_TRACKS_BATCH])
+            payload = await self.get_json(PATH_CATALOG_TRACK.format(track_id=batch))
+            for track in json_items(payload.get("tracks")) if isinstance(payload, dict) else []:
+                found[str(track.get("id"))] = track
+        return [found[track_id] for track_id in track_ids if track_id in found]
+
+    @use_cache(CACHE_TTL_PLAYLIST, category=CACHE_CATEGORY_PLAYLISTS)
+    async def get_collection(self, owner_id: str, collection_id: str) -> dict[str, Any] | None:
+        """
+        Return a playlist with the ids of its tracks, or None when it does not exist.
+
+        :param owner_id: The profile id of the account the playlist belongs to.
+        :param collection_id: The iHeartRadio playlist id.
+        """
+        payload = await self.get_json(
+            PATH_COLLECTION.format(owner_id=owner_id, collection_id=collection_id)
+        )
+        return payload if isinstance(payload, dict) and payload else None
 
     @use_cache(CACHE_TTL_CATALOG, category=CACHE_CATEGORY_CATALOG)
     async def get_catalog_album(self, album_id: str) -> dict[str, Any] | None:

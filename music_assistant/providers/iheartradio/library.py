@@ -11,8 +11,11 @@ from music_assistant_models.errors import (
     MusicAssistantError,
 )
 
+from .api import json_items
 from .constants import (
+    COLLECTIONS_PAGE_LIMIT,
     FOLLOWS_PAGE_LIMIT,
+    PATH_COLLECTIONS,
     PATH_FOLLOWS_ARTIST,
     PATH_FOLLOWS_ARTIST_ITEM,
     PATH_FOLLOWS_LIVE,
@@ -24,6 +27,7 @@ from .constants import (
 from .parsers import (
     parse_artist_radio,
     parse_live_station,
+    parse_playlist,
     parse_podcast,
     split_artist_radio_item_id,
 )
@@ -31,7 +35,7 @@ from .parsers import (
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
 
-    from music_assistant_models.media_items import MediaItemType, Podcast, Radio
+    from music_assistant_models.media_items import MediaItemType, Playlist, Podcast, Radio
 
     from .provider import IHeartRadioProvider
 
@@ -60,6 +64,26 @@ class IHeartRadioLibraryManager:
         for entry in await self._follow_entries(PATH_FOLLOWS_ARTIST):
             if radio := parse_artist_radio(entry, self.instance_id, self.domain):
                 yield radio
+
+    async def get_library_playlists(self) -> AsyncGenerator[Playlist]:
+        """Yield the account's own playlists and the ones iHeartRadio makes for it each week."""
+        auth = self.provider.auth
+        if auth is None or not auth.is_account:
+            return
+        payload = await self.provider.api.request(
+            "GET",
+            PATH_COLLECTIONS.format(profile_id=auth.profile_id),
+            params={
+                "limit": COLLECTIONS_PAGE_LIMIT,
+                "includePersonalized": "true",
+                "playlistFilter": "all",
+            },
+        )
+        # the endpoint answers with one list and no paging details; the limit is well above
+        # the account's own playlists plus the three weekly ones it makes
+        for collection in json_items(payload.get("data")) if isinstance(payload, dict) else []:
+            if playlist := parse_playlist(collection, self.instance_id, self.domain):
+                yield playlist
 
     async def get_library_podcasts(self) -> AsyncGenerator[Podcast]:
         """Yield the followed podcasts."""

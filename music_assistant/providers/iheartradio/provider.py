@@ -36,12 +36,14 @@ from .parsers import (
     parse_artist,
     parse_artist_radio,
     parse_live_station,
+    parse_playlist,
     parse_podcast,
     parse_podcast_episode,
     parse_track,
     split_artist_radio_item_id,
     split_catalog_track_item_id,
     split_episode_item_id,
+    split_playlist_item_id,
 )
 from .stations import IHeartRadioStationManager
 from .streaming import IHeartRadioStreamingManager
@@ -57,6 +59,7 @@ if TYPE_CHECKING:
         BrowseFolder,
         ItemMapping,
         MediaItemType,
+        Playlist,
         Podcast,
         PodcastEpisode,
         Radio,
@@ -70,6 +73,7 @@ SUPPORTED_FEATURES = {
 }
 # Library features and recommendations, available with a signed-in account only.
 ACCOUNT_FEATURES = {
+    ProviderFeature.LIBRARY_PLAYLISTS,
     ProviderFeature.LIBRARY_RADIOS,
     ProviderFeature.LIBRARY_RADIOS_EDIT,
     ProviderFeature.LIBRARY_PODCASTS,
@@ -102,7 +106,7 @@ class IHeartRadioProvider(MusicProvider):
         """Return the media types this provider can serve."""
         # Without library support the base implementation would report none, which would
         # keep the provider out of search-based lookups.
-        return {MediaType.RADIO, MediaType.PODCAST, MediaType.PODCAST_EPISODE}
+        return {MediaType.RADIO, MediaType.PODCAST, MediaType.PODCAST_EPISODE, MediaType.PLAYLIST}
 
     async def get_config_entries(self) -> tuple[ConfigEntry, ...]:
         """Return the (options) config entries for this provider instance."""
@@ -123,6 +127,11 @@ class IHeartRadioProvider(MusicProvider):
         """Retrieve the followed live stations and artist radios."""
         async for radio in self.library_manager.get_library_radios():
             yield radio
+
+    async def get_library_playlists(self) -> AsyncGenerator[Playlist]:
+        """Retrieve the account's own playlists and its weekly made for you playlists."""
+        async for playlist in self.library_manager.get_library_playlists():
+            yield playlist
 
     async def get_library_podcasts(self) -> AsyncGenerator[Podcast]:
         """Retrieve the followed podcasts."""
@@ -246,6 +255,41 @@ class IHeartRadioProvider(MusicProvider):
                 )
             )
         ]
+
+    async def get_playlist(self, prov_playlist_id: str) -> Playlist:
+        """
+        Get full playlist details by id.
+
+        :param prov_playlist_id: The playlist item id, its owner and its own id.
+        """
+        collection = await self._collection(prov_playlist_id)
+        if (playlist := parse_playlist(collection, self.instance_id, self.domain)) is None:
+            raise MediaNotFoundError(f"Playlist {prov_playlist_id} not found")
+        return playlist
+
+    async def get_playlist_tracks(self, prov_playlist_id: str, page: int = 0) -> list[Track]:
+        """
+        Get the tracks of a playlist, listed but not playable.
+
+        :param prov_playlist_id: The playlist item id, its owner and its own id.
+        :param page: The page to return; a playlist comes on the first page as a whole.
+        """
+        if page > 0:
+            return []
+        collection = await self._collection(prov_playlist_id)
+        track_ids = tuple(
+            str(entry["trackId"])
+            for entry in json_items(collection.get("tracks"))
+            if entry.get("trackId")
+        )
+        # playing a track on demand needs iHeartRadio's All Access tier, which this provider
+        # does not stream, so the tracks are shown but marked unavailable
+        tracks: list[Track] = []
+        for payload in await self.api.get_catalog_tracks(track_ids):
+            if track := parse_track(payload, self.instance_id, self.domain, catalog=True):
+                track.position = len(tracks) + 1
+                tracks.append(track)
+        return tracks
 
     async def get_podcast(self, prov_podcast_id: str) -> Podcast:
         """
@@ -456,6 +500,14 @@ class IHeartRadioProvider(MusicProvider):
             # the user marked the item as unplayed; nothing was heard
             return
         await self.stations.report_stopped(prov_item_id, fully_played, position)
+
+    async def _collection(self, prov_playlist_id: str) -> dict[str, Any]:
+        """Return the collection payload of a playlist item id, raising when there is none."""
+        if (ids := split_playlist_item_id(prov_playlist_id)) is None or (
+            collection := await self.api.get_collection(*ids)
+        ) is None:
+            raise MediaNotFoundError(f"Playlist {prov_playlist_id} not found")
+        return collection
 
     @property
     def _signed_in(self) -> bool:
