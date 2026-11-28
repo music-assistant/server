@@ -156,6 +156,11 @@ class SonosQueueWindow:
 # the whole batch until it gives up on the item.
 REPORTED_ERROR_HISTORY = 16
 
+# The reasons a speaker gives for running out of audio, and on how many items of one playback
+# session it does that before a warning names it.
+RAN_DRY_REASONS = ("ERROR_BUFFERING", "ERROR_LSE")
+RAN_DRY_WARNING_AT = 3
+
 # seconds for a woken speaker's radio to come up, and for a queue load to start it playing
 WAKE_TIMEOUT = 15
 WAKE_PLAY_KICK_TIMEOUT = 2
@@ -259,6 +264,8 @@ class SonosPlayer(PlayerProtocol):
         self._served_bindings: dict[str, tuple[int, str]] = {}
         # failures already logged, so the speaker's resends are not logged again
         self.reported_playback_errors: deque[str] = deque(maxlen=REPORTED_ERROR_HISTORY)
+        # the playback session and the items in it the speaker ran out of audio on
+        self._ran_dry: tuple[str | None, set[str]] = (None, set())
         self._announcement_media: PlayerMedia | None = None
         # the queue a session eviction released, and when (time.monotonic)
         self._evicted_cloud_queue: tuple[str, float] | None = None
@@ -968,6 +975,9 @@ class SonosPlayer(PlayerProtocol):
         if self._flow_queue_id or self._flow_media is not None:
             # the speaker plays one stream and holds no cloud queue to read a next item from
             return
+        if self._stepping_out:
+            # the cloud queue went to the speaker that leads the group now
+            return
         if media.source_id:
             self.cloud_queue_id = media.source_id
             self._loaded_session_id = media.queue_session_id
@@ -1039,16 +1049,15 @@ class SonosPlayer(PlayerProtocol):
             and self.served_item_id(wire_item_id) == self.current_media.queue_item_id
         )
 
-    def counts_from_take_over(self, wire_item_id: str) -> bool:
+    @property
+    def reports_own_play_time(self) -> bool:
         """
-        Return whether the speaker reports its position in an item from where it took it over.
+        Return whether the speaker reports the time it played itself as its position in an item.
 
-        A speaker that takes a playing group over counts the position it reports for the
-        item that plays from that moment, not from the start of the item.
-
-        :param wire_item_id: The id as the speaker reports it.
+        A speaker that took a playing group over does so until the queue is loaded on it
+        anew: where it is in an item is in its playback status.
         """
-        return wire_item_id == self._taken_over_item_id
+        return self._taken_over_item_id is not None
 
     def is_served_as_file(self, queue_item_id: str | None) -> bool:
         """
@@ -1080,11 +1089,31 @@ class SonosPlayer(PlayerProtocol):
         )
         self._served_bindings[held_id] = (queue_index, queue_item_id)
 
+    def note_failure(self, reason: object, wire_item_id: str) -> None:
+        """
+        Warn once per playback session about a speaker that keeps running out of audio.
+
+        :param reason: The reason the speaker gave for a failure.
+        :param wire_item_id: The failed item's id as the speaker reports it.
+        """
+        if reason not in RAN_DRY_REASONS:
+            return
+        if self._ran_dry[0] != self._loaded_session_id:
+            self._ran_dry = (self._loaded_session_id, set())
+        self._ran_dry[1].add(wire_item_id)
+        if len(self._ran_dry[1]) == RAN_DRY_WARNING_AT:
+            self.logger.warning(
+                "%s keeps running out of audio: a lower playback quality needs less of its "
+                "network connection",
+                self.display_name,
+            )
+
     def release_failed_item(self, wire_item_id: str) -> None:
         """
         Hand the source of a queue item the speaker failed to play over to the next track.
 
         A queue in flow mode has no next track on the speaker: its stream restarts instead.
+        Nothing is released while the queue restarts the load the item is from.
 
         :param wire_item_id: The failed item's id as the speaker reports it.
         """
@@ -1101,6 +1130,15 @@ class SonosPlayer(PlayerProtocol):
         if self._plays_flow_item_as(wire_item_id):
             # a speaker that fails on the stream stops, as on its own play after a pause
             self._restart_flow_stream()
+            return
+        queue_data = self.mass.player_queues.queue_data_or_none(queue_id)
+        if (
+            queue_data is not None
+            and self._loaded_session_id is not None
+            and queue_data.flow_restarted_session_id == self._loaded_session_id
+        ):
+            # a lost radio or live stream that the queue restarts: what its source holds now
+            # may be the restart's own
             return
         # the speaker moves on to the next track by itself, while the failed track's
         # source may still be filling its buffer and holding the stream slot that
@@ -1119,7 +1157,7 @@ class SonosPlayer(PlayerProtocol):
 
     def on_cloud_queue_read(self, reason: str | None, wire_item_id: str | None) -> None:
         """
-        Act on why the speaker reads its cloud queue, while it plays a queue in flow mode.
+        Act on why the speaker reads its cloud queue, for a stream without an end that it plays.
 
         :param reason: The reason the speaker gives for the request.
         :param wire_item_id: The item it asks about, as the speaker reports it.
@@ -1127,9 +1165,12 @@ class SonosPlayer(PlayerProtocol):
         if (
             not wire_item_id
             or not self.from_current_load(wire_item_id)
-            or not self._plays_flow_item_as(wire_item_id)
             or not (queue_id := self.cloud_queue_id)
         ):
+            return
+        if not self._plays_flow_item_as(wire_item_id):
+            if reason == "queueCompleted":
+                self._restart_endless_item(queue_id, self.served_item_id(wire_item_id))
             return
         if reason == "queueCompleted":
             # the stream ended, was cut or stalled, and the speaker does not ask for it
@@ -1903,6 +1944,7 @@ class SonosPlayer(PlayerProtocol):
             error["errorCode"],
             error.get("reason", "no reason given"),
         )
+        self.note_failure(error.get("reason"), error.get("itemId", ""))
         if item_id := error.get("itemId"):
             self.release_failed_item(item_id)
 
@@ -1942,8 +1984,8 @@ class SonosPlayer(PlayerProtocol):
             )
             return
         generation = self.cloud_queue_item_generation
-        if self._sync_group_plays_on(new_coordinator):
-            # the member asks for its part of the track within a fraction of a second,
+        if self._sync_group_plays_on():
+            # the speaker asks for its part of the track within a fraction of a second,
             # which is answered from what is kept for the queue
             members = self._other_group_members()
             item_id = self._playing_wire_id(self.group_controller)
@@ -2065,6 +2107,15 @@ class SonosPlayer(PlayerProtocol):
             ),
         )
         unsubscribe_queue = self.mass.subscribe(_check, EventType.QUEUE_UPDATED, queue_id)
+        # the speaker is asked for its role as well: its own groups event can be seconds late
+        leads = new_coordinator.client.player
+        asked = asyncio.ensure_future(
+            self._poll_groups(
+                (new_coordinator,),
+                lambda: leads.is_coordinator,
+                time.monotonic() + MOVED_GROUP_TIMEOUT,
+            )
+        )
         try:
             _check()
             async with asyncio.timeout(MOVED_GROUP_TIMEOUT):
@@ -2077,6 +2128,7 @@ class SonosPlayer(PlayerProtocol):
             )
             return False
         finally:
+            asked.cancel()
             unsubscribe_speaker()
             unsubscribe_queue()
         return True
@@ -2367,6 +2419,20 @@ class SonosPlayer(PlayerProtocol):
         if flow_media is not None and queue_id and flow_media.queue_session_id:
             self.mass.player_queues.restart_lost_flow_stream(queue_id, flow_media.queue_session_id)
 
+    def _restart_endless_item(self, queue_id: str, queue_item_id: str) -> None:
+        """Restart a radio station or live source the speaker played its cloud queue out on."""
+        # such a stream never ends by itself: the speaker lost it (it stops reading an
+        # uncompressed stream after 4 GB) and pauses once it played what it holds
+        queue_item = self.mass.player_queues.get_item(queue_id, queue_item_id)
+        if (
+            queue_item is not None
+            and queue_item.media_type in (MediaType.RADIO, MediaType.AUDIO_SOURCE)
+            and self._loaded_session_id
+        ):
+            self.mass.player_queues.restart_lost_flow_stream(
+                queue_id, self._loaded_session_id, queue_item_id=queue_item_id
+            )
+
     def _awaits_flow_resume(self, group: SonosGroup, was_playing: bool) -> bool:
         """
         Return whether the speaker waits for the queue to resume a flow stream it was paused in.
@@ -2454,9 +2520,11 @@ class SonosPlayer(PlayerProtocol):
         self._forget_queue()
         flow_queue_id = media.source_id if media.source_id and media.queue_item_id else None
         self._flow_queue_id = flow_queue_id
-        # enforce AAC here because Sonos really does not support FLAC streams without duration
         stream_url = await self.provider.mass.streams.resolve_stream_url(self.protocol_id, media)
-        stream_url = stream_url.replace(".flac", ".aac").replace(".wav", ".aac")
+        if media.media_type == MediaType.AUDIO_SOURCE:
+            # the speaker plays no lossless stream without an end from its stream url,
+            # so a live source is asked for as MP3
+            stream_url = stream_url.replace(".flac", ".mp3").replace(".wav", ".mp3")
         if media.source_id and media.queue_item_id:
             object_id = f"mass:{media.source_id}:{media.queue_item_id}"
         else:
@@ -2741,31 +2809,23 @@ class SonosPlayer(PlayerProtocol):
             and member.connected
         ]
 
-    def _sync_group_plays_on(self, new_coordinator: SonosPlayer) -> bool:
-        """
-        Return whether the sync group this speaker led plays on, led by one of its members.
-
-        :param new_coordinator: The speaker that coordinates the former group of this speaker.
-        """
+    def _sync_group_plays_on(self) -> bool:
+        """Return whether the sync group this speaker led can play on, led by another speaker."""
         queue_id, group = self.group_queue_id, self.client.player.group
-        if queue_id is None or group is None or (player := new_coordinator.player) is None:
+        if queue_id is None or group is None:
             return False
-        # the member asks for the rest of the track it plays, which only a track that is
+        # the speaker asks for the rest of the track it plays, which only a track that is
         # served as a file answers; it takes a paused group over paused and asks for nothing
         playing = PLAYBACK_STATE_MAP.get(group.playback_state) == PlaybackState.PLAYING
-        if not playing or not self._plays_file(group):
-            return False
-        group_player = self.mass.players.get_player(queue_id)
-        sync_group = group_player.own_protocol if group_player is not None else None
-        return sync_group is not None and sync_group.counts_in(player.player_id)
+        return playing and self._plays_file(group)
 
     async def _follow_moved_group(
         self, new_coordinator: SonosPlayer, queue_id: str, members: list[SonosPlayer]
     ) -> None:
         """
-        Let the sync group this speaker led play on, led by the member the speakers moved it to.
+        Let the sync group this speaker led play on, led by the speaker its group moved to.
 
-        :param new_coordinator: The member, which holds what is kept for the queue of the group.
+        :param new_coordinator: That speaker, which holds what is kept for the queue of the group.
         :param queue_id: The queue of the sync group.
         :param members: The speakers that were in the group with this one.
         """
@@ -2786,11 +2846,11 @@ class SonosPlayer(PlayerProtocol):
 
     async def _sync_group_follows(self, queue_id: str, new_coordinator: SonosPlayer) -> bool:
         """
-        Tell the sync group of a queue which member holds its session, now this speaker left it.
+        Tell the sync group of a queue which speaker holds its session, now this speaker left it.
 
         :param queue_id: The queue of the sync group.
-        :param new_coordinator: The member that holds the session.
-        :return: Whether the group follows that member.
+        :param new_coordinator: The speaker that holds the session.
+        :return: Whether the group follows that speaker.
         """
         group_player = self.mass.players.get_player(queue_id)
         if group_player is None or (sync_group := group_player.own_protocol) is None:
