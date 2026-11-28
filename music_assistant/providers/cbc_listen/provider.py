@@ -419,7 +419,7 @@ class CBCListenProvider(MusicProvider):
         self._geofence_failed_at = None
         return in_canada
 
-    @use_cache(GEOFENCE_CACHE_SECONDS)
+    @use_cache(GEOFENCE_CACHE_SECONDS, allow_bypass=False)
     async def _get_geofence(self) -> bool:
         """Return the geofence verdict CBC Listen hands to its own web player."""
         match = GEOFENCE_PATTERN.search(await self._get_page(GEOFENCE_URL))

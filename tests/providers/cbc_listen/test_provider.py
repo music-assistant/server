@@ -30,6 +30,7 @@ from music_assistant.constants import (
     CONF_ENTRY_UNOFFICIAL_PROVIDER,
     DEFAULT_AUDIOBOOK_PODCAST_GENRE,
 )
+from music_assistant.controllers.cache import BYPASS_CACHE
 from music_assistant.helpers.throttle_retry import ThrottlerManager
 from music_assistant.providers.cbc_listen import SUPPORTED_FEATURES, setup
 from music_assistant.providers.cbc_listen.constants import (
@@ -774,3 +775,32 @@ async def test_expired_geofence_is_not_reused() -> None:
     assert await provider._get_data(SHOWS_URL) == SAMPLE_SHOWS
     assert [call.args[0] for call in get.call_args_list] == [GEOFENCE_URL, SHOWS_URL, SHOWS_URL]
     assert all("params" not in call.kwargs for call in get.call_args_list)
+
+
+async def test_forced_refresh_keeps_geofence() -> None:
+    """Test that a forced refresh reuses the cached verdict instead of fetching the page again."""
+    provider, get = make_provider(
+        FakeResponse(data=SAMPLE_SHOWS),
+        FakeResponse(data=SAMPLE_SHOWS),
+        in_canada=None,
+    )
+
+    async def cached_verdict(
+        *_args: Any, allow_bypass: bool | None = None, **_kwargs: Any
+    ) -> tuple[Any, bool, bool]:
+        """Mimic a cache holding a fresh Canadian verdict that a forced refresh may skip."""
+        if allow_bypass and BYPASS_CACHE.get():
+            return None, False, False
+        return True, True, True
+
+    provider.mass.cache.get_with_freshness = cached_verdict  # type: ignore[method-assign]
+    token = BYPASS_CACHE.set(True)
+    try:
+        assert await provider._get_data(SHOWS_URL) == SAMPLE_SHOWS
+        assert await provider._get_data(SHOWS_URL) == SAMPLE_SHOWS
+    finally:
+        BYPASS_CACHE.reset(token)
+    assert [call.args[0] for call in get.call_args_list] == [SHOWS_URL, SHOWS_URL]
+    assert all(
+        call.kwargs["params"] == {COUNTRY_PARAM: COUNTRY_CANADA} for call in get.call_args_list
+    )
