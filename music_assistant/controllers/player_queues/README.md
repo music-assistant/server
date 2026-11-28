@@ -476,9 +476,12 @@ already queued, as it ignores their pins at playback. The upgrade threshold is a
 playback, so it reaches them as well.
 
 An album outside the library that lists tracks but can play none of them, such as a catalogue
-album on a free account, plays the copy another streaming service has, matched as strictly as when
-the album is linked in the library (`AlbumsController.playable_copy`). The queue then records the
-copy as the album played. Only an album played on its own is searched for, never the albums of an
+album on a free account, plays the copy another streaming service has
+(`AlbumsController.playable_copy`). Each service is tried in turn: first with the strict match the
+library links albums with, then, when that finds nothing, with the first version of the album on
+that service that lists the same number of tracks (the versions the album page lists). The play
+request still names the album that was asked for, while its tracks play from the copy and are
+recorded as played from it. Only an album played on its own is searched for, never the albums of an
 artist, genre or folder, and what a service was found to have is cached so playing it again does
 not search.
 
