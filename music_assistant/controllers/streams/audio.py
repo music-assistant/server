@@ -5225,7 +5225,8 @@ class StreamsAudio:
         # the track's own album is free, sufficient evidence for the strict compare and
         # avoids match_provider's multi-provider album lookup on every call
         ref_albums = [media_item.album] if isinstance(media_item.album, Album) else []
-        library_track = media_item.provider == "library"
+        # what the strict search found nothing for is remembered; a looser search may still find it
+        library_track = media_item.provider == "library" and minimum_confidence is None
         matches: list[ProviderMapping] = []
         try:
             # one time budget for the whole search, whatever the number of providers
