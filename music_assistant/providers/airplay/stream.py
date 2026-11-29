@@ -826,15 +826,6 @@ class AirPlayStream:
             abort_existing=True,
         )
 
-    async def forget_delivered_metadata(self) -> None:
-        """Make the next metadata push send everything again, for a receiver that dropped it."""
-        async with self._metadata_lock:
-            self._metadata_text_checksum = ""
-            self._metadata_artwork_checksum = ""
-            self._metadata_item_identity = ""
-            self._pending_metadata_checksum = ""
-            self._metadata_generation += 1
-
     def rebase_position(self, position_ms: int) -> None:
         """
         Re-map reported progress onto a start instant that moved after the command.

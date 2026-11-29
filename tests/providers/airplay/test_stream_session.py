@@ -3632,7 +3632,6 @@ def _live_session() -> tuple[AirPlayStreamSession, Any]:
     player: Any = session.sync_clients[0]
     stream = player.stream
     stream.flush = AsyncMock(return_value=True)
-    stream.forget_delivered_metadata = AsyncMock()
     stream.announce_position_at = MagicMock()
     session.media.media_type = MediaType.AUDIO_SOURCE
     # anchored a short lead out unless a test says otherwise
@@ -3669,8 +3668,7 @@ async def test_live_resync_keeps_the_source_and_reanchors_on_a_short_lead() -> N
     stream.flush.assert_awaited_once_with()
     start_ffmpeg.assert_awaited_once_with(player, session.media, stream)
     stream.start.assert_awaited_once_with(100_000 + AIRPLAY_START_LEAD_MS, 62_100)
-    # the receiver is told its new position and given its now-playing info again
-    stream.forget_delivered_metadata.assert_awaited_once()
+    # the receiver is told its new position
     stream.announce_position_at.assert_called_once_with(session.start_unix_ms)
     assert not source_task.done()
     source_task.cancel()

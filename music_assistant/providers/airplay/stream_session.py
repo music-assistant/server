@@ -1685,15 +1685,6 @@ class AirPlayStreamSession:
             # member left without ffmpeg would never see the end of the stream
             await asyncio.shield(self._restart_missing_member_ffmpeg())
             raise
-        # a receiver can drop its now-playing info across the flush; done outside the
-        # session lock, since it waits for an artwork render still in progress
-        await asyncio.gather(
-            *[
-                player.stream.forget_delivered_metadata()
-                for player in self.sync_clients
-                if player.stream is not None
-            ]
-        )
         await self._wait_members_audio_present()
         await self._start_members(position_ms, self._anchor_start_unix_ms(warm=True))
 

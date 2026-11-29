@@ -3866,24 +3866,6 @@ def test_current_metadata_of_a_live_source_is_what_it_plays() -> None:
 
 
 @pytest.mark.asyncio
-async def test_forgetting_delivered_metadata_makes_the_next_push_send_it_again() -> None:
-    """After a receiver dropped its now-playing info, the same metadata is sent again."""
-    player = _make_player()
-    stream = AirPlayStream(player)
-    stream._metadata_text_checksum = "item|title|artist|album"
-    stream._metadata_artwork_checksum = "art"
-    stream._metadata_item_identity = "item"
-    generation = stream._metadata_generation
-
-    await stream.forget_delivered_metadata()
-
-    assert stream._metadata_text_checksum == ""
-    assert stream._metadata_artwork_checksum == ""
-    assert stream._metadata_item_identity == ""
-    assert stream._metadata_generation == generation + 1
-
-
-@pytest.mark.asyncio
 async def test_deferred_artwork_followup_does_not_block_the_metadata_push() -> None:
     """
     A render that misses the bundle budget cannot hold up the connect-time push.
