@@ -432,6 +432,21 @@ shifted alike stay in sync and are left alone. A late joiner counts from the gro
 it was mapped onto. Restarts back off (`AIRPLAY_STALL_RESYNC_HOLDOFF`, doubling), so a
 source that keeps stalling cannot restart the group in a loop.
 
+### Live Source Re-sync
+
+A live source that counts audio as played when it is read (Spotify Connect) runs ahead
+of what is heard by the audio already queued for the receivers. After a seek, its plugin
+calls `resync_live_source()` on the player, and `AirPlayStreamSession.resync_live()`
+drops that queued audio: it flushes the members, restarts their ffmpeg on the same
+source, which keeps feeding, and re-anchors them on a short lead at the source's
+position. The receivers are then sent their new position. A start is not re-synced,
+since that would drop the first seconds of the track. RAOP members, which keep no
+receiver queue of their own, are re-synced once.
+
+The progress shown on the receiver is resent whenever it drifts more than
+`PROGRESS_RESEND_DRIFT_S` from the position MA reports, counted on from the last
+progress sent.
+
 ## DACP (Digital Audio Control Protocol)
 
 ### Purpose
@@ -472,6 +487,24 @@ Handled in `_handle_dacp_request()` in [provider.py](provider.py):
 | `dmcp.device-volume=X` | Volume changed at the device |
 | `device-prevent-playback=1` | Device switched to another source or powered off |
 | `device-prevent-playback=0` | Device ready for playback again |
+
+### Receiver Remote Commands
+
+A native AirPlay 2 receiver (such as an Apple TV, HomePod or HomeView) sends its own
+transport controls over MediaRemote. The binary reports each one on stdout as
+`[EVENT] remote command=<command>`, and `_parse_remote_event()` in [stream.py](stream.py)
+passes it to `handle_remote_command()` in [provider.py](provider.py):
+
+| Command | Action |
+|---------|--------|
+| `play`, `pause`, `play_pause` | Resume, pause or toggle playback |
+| `next`, `previous` | Next or previous track |
+| `seek position_ms=<ms>` | Scrubbing on the receiver: seeks the player once the drag settles (`AIRPLAY_REMOTE_SEEK_SETTLE_SECONDS`) |
+| `skip interval_ms=<ms>` | A skip forward or back, for example asked of Siri; negative skips back |
+
+MediaRemote re-sends a command it sees no result for at about 10 Hz, so only one
+command per short window is honored. A seek to the same target within
+`AIRPLAY_REMOTE_SEEK_REPEAT_SECONDS` of the last report is a repeat, not a new scrub.
 
 ### Volume Ownership
 
@@ -741,7 +774,10 @@ keeps the way they are combined with the other protocols of the device stable.
    on Apple receivers), so keeping it is an accepted trade-off. It is most
    noticeable on pause, where playback is expected to stop at once. On a
    receiver that needs a deep queue to render at all, the delay cannot be tuned
-   away without silencing it
+   away without silencing it. For a live source a seek is re-synced instead (see
+   [Live Source Re-sync](#live-source-re-sync)): the audio MA queued ahead is
+   dropped, and only the receiver's own short queue plays out before the seek is
+   heard
 
 ## Development Notes
 
