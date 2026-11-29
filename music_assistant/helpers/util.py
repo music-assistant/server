@@ -884,9 +884,11 @@ def infer_album_type(title: str, version: str) -> AlbumType:
     return AlbumType.UNKNOWN
 
 
-_DISC_WORDS = r"(?:disc|disk|cd|dvd|vol(?:ume)?)"
-_DISC_DIR_RE = re.compile(rf"^{_DISC_WORDS}[\s._-]*\d+\b", re.IGNORECASE)
-_DISC_MARKER_RE = re.compile(rf"(?<![a-z]){_DISC_WORDS}(?![a-z])", re.IGNORECASE)
+_DISC_DIR_RE = re.compile(r"^(?:disc|disk|cd|dvd|vol(?:ume)?)[\s._-]*\d+\b", re.IGNORECASE)
+# cd and dvd only count with a number, as on their own they label the release format
+_DISC_MARKER_RE = re.compile(
+    r"(?<![a-z])(?:(?:disc|disk|vol(?:ume)?)(?![a-z])|(?:cd|dvd)[\s._-]*\d)", re.IGNORECASE
+)
 
 
 def is_disc_dir(name: str) -> bool:
