@@ -397,6 +397,8 @@ class StreamsController(CoreController):
         # Per queue, the session and the items whose GET requests ended in it since the
         # player last asked for another item, which that next request checks
         self._ended_item_streams: dict[str, tuple[str, set[str]]] = {}
+        # Per queue, the session and the items whose audio went out to a player in full in it
+        self._items_served_to_end: dict[str, tuple[str, set[str]]] = {}
         # Per player, the path of the flow stream it got last and the bytes sent of it, which a
         # player that lost the connection asks to continue after
         self._flow_bytes_sent: dict[str, tuple[str, int]] = {}
@@ -956,6 +958,17 @@ class StreamsController(CoreController):
         """
         return self._requested_item_ids(queue_id, session_id)
 
+    def served_to_end(self, queue_id: str, session_id: str, queue_item_id: str) -> bool:
+        """
+        Return whether all of the audio of a queue item went out to a player in a playback session.
+
+        :param queue_id: The queue the item belongs to.
+        :param session_id: The playback session the item was streamed in.
+        :param queue_item_id: The queue item.
+        """
+        record = self._items_served_to_end.get(queue_id)
+        return record is not None and record[0] == session_id and queue_item_id in record[1]
+
     def restart_lost_stream(self, stream_url: str) -> bool:
         """
         Restart the queue of a stream a player gave up on, at the position that plays now.
@@ -1478,6 +1491,12 @@ class StreamsController(CoreController):
                 self._watch_lost_stream(
                     request, pq_data, session_id, player, queue_item.queue_item_id
                 )
+            if (
+                stream_completed
+                and first_chunk_received
+                and not queue_item.streamdetails.stream_error
+            ):
+                self._mark_served_to_end(queue_id, session_id, queue_item_id)
             if stream_failure is not None or queue_item.streamdetails.stream_error:
                 # every stage in between replaces the message with one of its own, so
                 # the reason worth reporting is the one at the bottom of the chain
@@ -2718,6 +2737,15 @@ class StreamsController(CoreController):
                                 queue_item.queue_id, queue_item.queue_item_id
                             )
                 yield chunk
+            else:
+                if (
+                    served
+                    and session_id is not None
+                    and not (queue_item.streamdetails and queue_item.streamdetails.stream_error)
+                ):
+                    self._mark_served_to_end(
+                        queue_item.queue_id, session_id, queue_item.queue_item_id
+                    )
 
     async def _serve_file(
         self,
@@ -2938,6 +2966,9 @@ class StreamsController(CoreController):
                 player.display_name,
                 _root_cause(stream_failure) if stream_failure else "see the preceding log",
             )
+        elif offset >= file.size:
+            # the audio ran up to the end of the file, its real size once it ended short
+            self._mark_served_to_end(queue_item.queue_id, session_id, queue_item.queue_item_id)
         return offset
 
     async def _encode_file(
@@ -3376,6 +3407,20 @@ class StreamsController(CoreController):
         if record is None or record[0] != session_id:
             record = self._ended_item_streams[queue_id] = (session_id, set())
         return record[1]
+
+    def _mark_served_to_end(self, queue_id: str, session_id: str, queue_item_id: str) -> None:
+        """
+        Record that all of the audio of a queue item went out to a player.
+
+        :param queue_id: The queue the item belongs to.
+        :param session_id: The playback session the item was streamed in; what an earlier
+            session recorded is dropped.
+        :param queue_item_id: The queue item.
+        """
+        record = self._items_served_to_end.get(queue_id)
+        if record is None or record[0] != session_id:
+            record = self._items_served_to_end[queue_id] = (session_id, set())
+        record[1].add(queue_item_id)
 
     async def _release_abandoned_item_sources(
         self, queue_id: str, session_id: str, queue_data: PlayerQueueData

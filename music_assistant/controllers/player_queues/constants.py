@@ -188,6 +188,10 @@ SLEEP_TIMER_NATURAL_END_MARGIN = 5
 # this close to its duration: the last report lags the end and is truncated to whole seconds.
 PLAYED_TO_END_MARGIN = 2
 
+# A player that got all of the audio of an item and stopped with its last reported position
+# this close to the length of the item stopped at its end: reports lag and lengths are rounded.
+END_OF_ITEM_MARGIN = 5
+
 # A player that can replace its next item gets an edit of it about a second later. The next item
 # stays in place once it starts within this many seconds, where the edit would come too late.
 NEXT_ITEM_REPLACE_MARGIN = 5

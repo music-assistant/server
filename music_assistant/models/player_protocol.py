@@ -166,6 +166,8 @@ class PlayerProtocol(ABC):
     # Set this on players that can drop the item handed over to play next, also once its
     # audio was sent, and play another one in its place.
     _attr_replaces_enqueued_media: bool = False
+    # Set this on players that may stop at the end of an item instead of playing the next one.
+    _attr_end_of_item_advance_delay: float | None = None
 
     def __init__(self, provider: PlayerProvider, protocol_id: str) -> None:
         """Initialize the protocol object."""
@@ -577,6 +579,17 @@ class PlayerProtocol(ABC):
         into it is prepared, and hands over the item that follows instead.
         """
         return self._attr_replaces_enqueued_media
+
+    @property
+    def end_of_item_advance_delay(self) -> float | None:
+        """
+        Return the seconds after which the queue plays on for a player that stopped at an item end.
+
+        A player that stopped at the end of an item while a next one is pending gets that much
+        time to play on by itself, also when it was handed the next item, before the queue
+        starts that item on it. None leaves the player alone.
+        """
+        return self._attr_end_of_item_advance_delay
 
     @property
     def group_members(self) -> list[str]:
