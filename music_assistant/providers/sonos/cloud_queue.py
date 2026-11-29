@@ -8,6 +8,7 @@ https://docs.sonos.com/reference/cloud-queue-api
 
 from __future__ import annotations
 
+import logging
 from typing import TYPE_CHECKING, Any
 
 from aiohttp import web
@@ -330,14 +331,17 @@ class SonosCloudQueue:
             if player.current_media and player.reports_current_item(wire_id)
             else wire_id
         )
-        # nothing else tells us. Playback stops while Music Assistant still believes
-        # the track is playing
-        self.logger.warning(
-            "Speaker %s could not play %s and reported %s (%s)",
+        # nothing else tells us of a real failure. Playback stops while Music Assistant
+        # still believes the track is playing
+        self.logger.log(
+            logging.DEBUG
+            if player.lost_connection_to_file(error.get("status"), wire_id)
+            else logging.WARNING,
+            "Speaker %s reported %s (%s) for %s",
             player.display_name,
-            title,
             error.get("status", "an unknown error"),
             error.get("type", "unknown"),
+            title,
         )
         player.note_failure(error.get("status"), wire_id)
         if wire_id:

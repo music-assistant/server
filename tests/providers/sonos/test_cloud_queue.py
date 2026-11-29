@@ -1319,6 +1319,11 @@ def _player_for_error_reports() -> MagicMock:
     player.current_media.title = "A Strange Happening"
     player.display_name = "Huiskamer"
     player.reported_playback_errors = deque(maxlen=16)
+    player.served_item_id = lambda wire_item_id: SonosPlayer.bare_item_id(wire_item_id)
+    player.is_served_as_file.return_value = False
+    player.lost_connection_to_file = lambda reason, wire_item_id: (
+        SonosPlayer.lost_connection_to_file(player, reason, wire_item_id)
+    )
     return player
 
 
@@ -1344,6 +1349,34 @@ async def test_a_speaker_giving_up_on_an_item_is_reported(
     assert "A Strange Happening" in caplog.text
     player.note_failure.assert_called_once_with("ERROR_LSE", "track0@3")
     player.update_elapsed_time.assert_not_called()
+
+
+@pytest.mark.parametrize("served_as_file", [True, False], ids=["file", "stream"])
+async def test_a_lost_connection_is_only_reported_as_a_warning_on_a_stream(
+    caplog: pytest.LogCaptureFixture, served_as_file: bool
+) -> None:
+    """
+    A speaker asks the rest of a file again by itself after a lost connection.
+
+    It reports one at the end of every MP3 file that ends short of its declared size, and
+    plays that file to its end, so only a lost stream is worth a warning.
+    """
+    player = _player_for_error_reports()
+    player.is_served_as_file.return_value = served_as_file
+    cloud_queue = _make_cloud_queue()
+    lost = {**_error_report(), "error": {"type": "transport", "status": "ERROR_LOST_CONNECTION"}}
+    request = MagicMock()
+    request.json = AsyncMock(return_value={"items": [lost]})
+
+    with caplog.at_level(logging.DEBUG, logger="test.sonos.cloud_queue"):
+        await cloud_queue._handle_sonos_queue_time_played(player, request)
+
+    player.is_served_as_file.assert_called_once_with("track0")
+    warnings = [record for record in caplog.records if record.levelno >= logging.WARNING]
+    assert len(warnings) == (0 if served_as_file else 1)
+    assert "Huiskamer reported ERROR_LOST_CONNECTION (transport) for A Strange Happening" in (
+        caplog.text
+    )
 
 
 async def test_the_speakers_retry_of_a_failure_is_not_reported_again(
