@@ -1124,7 +1124,7 @@ class SpotifyProvider(MusicProvider):
 
             # Calculate total duration and convert to seconds for StreamDetails
             total_duration_ms = sum(chapter.get("duration_ms", 0) for chapter in chapters_data)
-            duration_seconds = total_duration_ms // 1000
+            duration_seconds = total_duration_ms / 1000
 
             # Create chapter URIs for streaming
             chapter_uris = []
@@ -1896,7 +1896,7 @@ class SpotifyProvider(MusicProvider):
                     total_duration_seconds += duration_seconds
 
                 audiobook.metadata.chapters = chapters
-                audiobook.duration = int(total_duration_seconds)
+                audiobook.duration = total_duration_seconds
 
         except (MediaNotFoundError, ResourceTemporarilyUnavailable, ProviderUnavailableError) as e:
             self.logger.warning("Failed to get chapters for audiobook %s: %s", audiobook.item_id, e)
