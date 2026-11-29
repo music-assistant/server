@@ -58,6 +58,7 @@ from music_assistant.providers.airplay.helpers import (
     generate_active_remote_id,
     get_cli_binary,
     get_decoded_property,
+    media_progress,
     serialize_txt_records,
 )
 
@@ -1985,7 +1986,7 @@ class AirPlayStream:
         metadata = self._current_metadata()
         if not metadata:
             return
-        progress = round(metadata.corrected_elapsed_time or 0)
+        progress = media_progress(metadata, self.player.playback_state == PlaybackState.PLAYING)
         await self.send_metadata(
             progress,
             metadata,

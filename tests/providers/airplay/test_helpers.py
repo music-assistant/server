@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from aiohttp import ClientError
+from music_assistant_models.player import PlayerMedia
 
 from music_assistant.helpers.timeline_clock import TimelineClock, rate_term_ns
 from music_assistant.providers.airplay.constants import (
@@ -25,6 +26,7 @@ from music_assistant.providers.airplay.helpers import (
     get_model_info,
     is_apple_device,
     is_apple_tv,
+    media_progress,
     parse_set_membership,
     probe_audio_formats,
     serialize_txt_records,
@@ -421,3 +423,13 @@ def test_a_homepod_of_a_pair_that_an_apple_tv_uses_belongs_to_its_set() -> None:
     )
 
     assert parse_set_membership(record) == SetMembership(_SET_ID, 1, 3, "Study")
+
+
+@pytest.mark.parametrize(("playing", "expected"), [(True, 100), (False, 90)])
+def test_media_progress_counts_on_only_while_playing(playing: bool, expected: int) -> None:
+    """A player that still shows paused does not add the pause to the position it sends."""
+    media = PlayerMedia(
+        uri="spotify://track", elapsed_time=90, elapsed_time_last_updated=time.time() - 10
+    )
+
+    assert media_progress(media, playing) == expected

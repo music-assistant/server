@@ -86,6 +86,7 @@ from .helpers import (
     get_decoded_property,
     get_sync_offset_ms,
     is_macos_device,
+    media_progress,
     parse_airplay_features,
     parse_set_membership,
     player_id_to_mac_address,
@@ -1450,7 +1451,7 @@ class AirPlayPlayer(PlayerProtocol):
         metadata = owner.player.current_media if owner and owner.player else None
         if not metadata:
             return
-        progress = round(metadata.corrected_elapsed_time or 0)
+        progress = media_progress(metadata, self.playback_state == PlaybackState.PLAYING)
         self.mass.create_task(self.stream.send_metadata(progress, metadata))
 
     async def _stop_locked(self) -> None:
