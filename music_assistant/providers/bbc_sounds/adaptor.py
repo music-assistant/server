@@ -9,9 +9,7 @@ This adaptor maps those objects to the most sensible type for MA.
 """
 
 from abc import ABC, abstractmethod
-from contextlib import suppress
 from dataclasses import dataclass
-from datetime import datetime as dt
 from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 from auntie_sounds.models import (
@@ -52,7 +50,6 @@ from music_assistant_models.streamdetails import StreamDetails, StreamMetadata
 from music_assistant_models.unique_list import UniqueList
 
 from music_assistant.constants import DEFAULT_AUDIOBOOK_PODCAST_GENRE, VERBOSE_LOG_LEVEL
-from music_assistant.helpers import datetime
 from music_assistant.providers.bbc_sounds.constants import Constants, ValidMenuIDs
 from music_assistant.providers.bbc_sounds.live_rewind import LiveProgrammeId
 from music_assistant.providers.bbc_sounds.naming import (
@@ -70,15 +67,6 @@ if TYPE_CHECKING:
 
 def _audio_format(stream: str) -> AudioFormat:
     return AudioFormat(content_type=ContentType.try_parse(stream))
-
-
-def _release_date(item: PodcastEpisode | RadioShow | RadioClip) -> dt | None:
-    """Return the release date of an item, or when it became available if it has none."""
-    for details, key in ((item.release, "date"), (item.availability, "from")):
-        if details and (value := details.get(key)):
-            with suppress(TypeError, ValueError):
-                return datetime.from_iso_string(value)
-    return None
 
 
 class ConversionError(MusicAssistantError):
