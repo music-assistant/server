@@ -29,6 +29,7 @@ from music_assistant.controllers.config.migrations import (
     _migrate_bose_soundtouch_presets,
     _migrate_drop_fixed_content_length,
     _migrate_drop_http_profile,
+    _migrate_drop_ugp_output_format,
     _migrate_emby_album_artists_heal,
     _migrate_milkdrop_drop_color_tint,
     _migrate_nicovideo_drop_mail_login,
@@ -386,6 +387,80 @@ def test_migrate_drop_fixed_content_length_tolerates_malformed_data(tree: str) -
     assert data[tree]["a"] == "broken"
     assert "values" not in data[tree]["b"]
     assert data[tree]["d"]["values"] == {}
+
+
+def test_migrate_drop_ugp_output_format_drops_every_stored_value() -> None:
+    """The output format of a universal group is dropped from every record, in any shape."""
+    data: dict[str, Any] = {
+        "players": {
+            # a player holding a copy of its protocol's value under a prefixed key
+            "pl_ugp_a": {
+                "provider": "universal_group",
+                "values": {"ugp_a||protocol||ugp_output_format": "mp3", "hide_in_ui": True},
+            },
+            "pl_sonos": {"provider": "sonos", "values": {"hide_in_ui": False}},
+        },
+        "player_protocols": {
+            "ugp_a": {
+                "provider": "universal_group",
+                "values": {"ugp_output_format": "flac_48000_24", "group_members": ["pl_sonos"]},
+            },
+            # a value no version offered, and one that is no string
+            "ugp_b": {"provider": "universal_group", "values": {"ugp_output_format": "opus"}},
+            "ugp_c": {"provider": "universal_group", "values": {"ugp_output_format": None}},
+            # a group that kept the default stores no value
+            "ugp_d": {"provider": "universal_group", "values": {"dynamic_members": True}},
+        },
+    }
+
+    assert _migrate_drop_ugp_output_format(data) is True
+    assert data["players"]["pl_ugp_a"]["values"] == {"hide_in_ui": True}
+    assert data["players"]["pl_sonos"]["values"] == {"hide_in_ui": False}
+    assert data["player_protocols"]["ugp_a"]["values"] == {"group_members": ["pl_sonos"]}
+    assert data["player_protocols"]["ugp_b"]["values"] == {}
+    assert data["player_protocols"]["ugp_c"]["values"] == {}
+    assert data["player_protocols"]["ugp_d"]["values"] == {"dynamic_members": True}
+    assert _migrate_drop_ugp_output_format(data) is False
+
+
+async def test_migrate_drops_the_ugp_output_format_of_a_config_from_before_the_split() -> None:
+    """A universal group stored before the split keeps no output format after it."""
+    data: dict[str, Any] = {
+        "players": {
+            "ugp_a": {
+                "provider": "universal_group",
+                "player_type": "group",
+                "values": {"ugp_output_format": "flac_44100_16", "group_members": []},
+            },
+        }
+    }
+
+    assert await migrate(data) is True
+
+    records = [*data["players"].values(), *data["player_protocols"].values()]
+    assert not [key for record in records for key in record["values"] if "ugp_output_format" in key]
+    assert data["player_protocols"]["ugp_a"]["values"] == {"group_members": []}
+    assert await migrate(data) is False
+
+
+@pytest.mark.parametrize("tree", ["players", "player_protocols"])
+def test_migrate_drop_ugp_output_format_tolerates_malformed_data(tree: str) -> None:
+    """Missing or non-dict records and values are skipped without raising."""
+    assert _migrate_drop_ugp_output_format({}) is False
+    assert _migrate_drop_ugp_output_format({tree: "broken"}) is False
+    data: dict[str, Any] = {
+        tree: {
+            "a": "broken",
+            "b": {"provider": "universal_group"},
+            "c": {"provider": "universal_group", "values": None},
+        }
+    }
+    assert _migrate_drop_ugp_output_format(data) is False
+    assert data[tree] == {
+        "a": "broken",
+        "b": {"provider": "universal_group"},
+        "c": {"provider": "universal_group", "values": None},
+    }
 
 
 def test_migrate_output_codec_moves_every_codec_to_its_playback_quality() -> None:

@@ -860,9 +860,21 @@ class StreamsController(CoreController):
             whatever the queue holds at that position when the player fetches it.
         :return: The resolved stream URL as a string.
         """
-        if media.media_type in (MediaType.ANNOUNCEMENT, MediaType.FLOW_STREAM):
+        if media.media_type == MediaType.ANNOUNCEMENT:
             return media.uri
         protocol_player = self.mass.players.get_output_protocol(player_id)
+        if media.media_type == MediaType.FLOW_STREAM:
+            if (
+                protocol_player is not None
+                and media.source_id
+                and (source_player := self.mass.players.get_player(media.source_id))
+                and (source_protocol := source_player.own_protocol) is not None
+                and (url := source_protocol.get_shared_stream_url(media, protocol_player))
+            ):
+                # a member of a group that renders one stream for all its members fetches
+                # that stream in the codec of the protocol that plays it
+                return url
+            return media.uri
         if protocol_player is not None:
             # a position-based url plays whatever the queue holds there once it is fetched,
             # so it is not tied to the station of the item there now

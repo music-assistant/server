@@ -313,14 +313,22 @@ async def test_a_live_source_on_the_speaker_itself_plays_its_stream_as_mp3(
     )
 
 
-async def test_a_universal_group_stream_keeps_the_codec_of_its_group(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize(
+    ("extension", "asked_as"), [("flac", "mp3"), ("wav", "mp3"), ("mp3", "mp3"), ("aac", "aac")]
+)
+async def test_a_lossless_universal_group_stream_is_asked_for_as_mp3(
+    monkeypatch: pytest.MonkeyPatch, extension: str, asked_as: str
 ) -> None:
-    """The stream of a universal group the speaker is a member of plays as its group sends it."""
+    """The stream of a universal group has no end, so a lossless one goes as MP3."""
     player, group = _make_speaker(monkeypatch)
-    ugp_url = f"{BASE_URL}/ugp/ugp_group.flac?player_id=sonos_player"
+    # the group gives the speaker the url of its stream in the codec of the speaker
+    group_protocol = MagicMock()
+    group_protocol.get_shared_stream_url.side_effect = lambda media, _protocol: media.uri
+    cast("MagicMock", player.mass).players.get_player.return_value = MagicMock(
+        own_protocol=group_protocol
+    )
     media = PlayerMedia(
-        uri=ugp_url,
+        uri=f"{BASE_URL}/ugp/ugp_group.{extension}?player_id=sonos_player",
         media_type=MediaType.FLOW_STREAM,
         title="Group",
         source_id="ugp_group",
@@ -330,7 +338,34 @@ async def test_a_universal_group_stream_keeps_the_codec_of_its_group(
     await player.play_media(media)
 
     group.play_cloud_queue.assert_not_awaited()
-    assert group.play_stream_url.await_args.args[0] == ugp_url
+    assert group.play_stream_url.await_args.args[0] == (
+        f"{BASE_URL}/ugp/ugp_group.{asked_as}?player_id=sonos_player"
+    )
+
+
+async def test_a_lossless_announcement_keeps_its_codec(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An announcement has an end: it plays out of the cloud queue in the codec it comes in."""
+    player, group = _make_speaker(monkeypatch)
+    cast("MagicMock", player.mass).streams.get_announcement_duration = AsyncMock(return_value=3)
+
+    await player.play_media(
+        PlayerMedia(uri=f"{BASE_URL}/announcement/x.flac", media_type=MediaType.ANNOUNCEMENT)
+    )
+
+    group.play_stream_url.assert_not_awaited()
+    window = await player.build_cloud_queue_window(None)
+    assert [x.uri for x in window.items] == [f"{BASE_URL}/announcement/x.flac"]
+
+
+async def test_a_lossless_track_keeps_its_codec(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A track has an end: it plays out of the cloud queue in the codec of its quality."""
+    player, group = _make_speaker(monkeypatch, "lossless_compressed")
+
+    await player.play_media(_media(MediaType.TRACK))
+
+    group.play_stream_url.assert_not_awaited()
+    window = await player.build_cloud_queue_window(None)
+    assert window.items[0].uri.endswith(".flac")
 
 
 async def test_an_announcement_at_the_compressed_level_plays_out_of_the_cloud_queue(

@@ -2545,6 +2545,15 @@ class SonosPlayer(PlayerProtocol):
         """Return whether a stream url is the one stream of a queue in flow mode."""
         return urlparse(stream_url).path.startswith("/flow/")
 
+    @staticmethod
+    def _compressed_stream_url(stream_url: str) -> str:
+        """Return the stream url, asking for MP3 where it asks for a lossless codec."""
+        parsed = urlparse(stream_url)
+        path, _, extension = parsed.path.rpartition(".")
+        if not path or not ContentType.try_parse(extension).is_lossless():
+            return stream_url
+        return parsed._replace(path=f"{path}.mp3").geturl()
+
     async def _flow_item_media(self, media: PlayerMedia) -> PlayerMedia:
         """Return the one cloud queue item a queue in flow mode plays as, from its first item."""
         return replace(
@@ -2574,6 +2583,9 @@ class SonosPlayer(PlayerProtocol):
         flow_queue_id = media.source_id if media.source_id and media.queue_item_id else None
         self._flow_queue_id = flow_queue_id
         stream_url = await self.provider.mass.streams.resolve_stream_url(self.protocol_id, media)
+        # the speaker plays no lossless stream without an end from its stream url, and no
+        # stream that plays here has an end: a lossless one is asked for as MP3
+        stream_url = self._compressed_stream_url(stream_url)
         if media.source_id and media.queue_item_id:
             object_id = f"mass:{media.source_id}:{media.queue_item_id}"
         else:

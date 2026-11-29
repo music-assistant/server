@@ -91,6 +91,9 @@ LEGACY_HTTP_PROFILE_KEY = "http_profile"
 # removed player fixed content length config key, only referenced by its migration
 LEGACY_FIXED_CONTENT_LENGTH_KEY = "requires_fixed_content_length"
 
+# removed universal group output format config key, only referenced by its migration
+LEGACY_UGP_OUTPUT_FORMAT_KEY = "ugp_output_format"
+
 # removed player output codec config key, only referenced by its migration
 LEGACY_OUTPUT_CODEC_KEY = "output_codec"
 
@@ -750,6 +753,12 @@ async def migrate(data: dict[str, Any]) -> bool:  # noqa: C901, PLR0912, PLR0915
     if _migrate_drop_fixed_content_length(data):
         changed = True
 
+    # Drop the stored value of the removed output format setting from every universal group:
+    # each member follows its own playback quality.
+    # TODO: remove after 2.13 release
+    if _migrate_drop_ugp_output_format(data):
+        changed = True
+
     return changed
 
 
@@ -1317,6 +1326,14 @@ def _migrate_drop_fixed_content_length(data: dict[str, Any]) -> bool:
         LOGGER.info(
             "Dropped the removed fixed content length setting from the player configuration(s)"
         )
+    return changed
+
+
+def _migrate_drop_ugp_output_format(data: dict[str, Any]) -> bool:
+    """Drop the stored value of the removed output format setting from every universal group."""
+    changed = _drop_player_setting(data, LEGACY_UGP_OUTPUT_FORMAT_KEY)
+    if changed:
+        LOGGER.info("Dropped the removed output format from the universal group configuration(s)")
     return changed
 
 
