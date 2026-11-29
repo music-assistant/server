@@ -32,6 +32,7 @@ from music_assistant.constants import (
     CONF_ICON,
     CONF_LIVE_SOURCE_PLAYBACK_QUALITY,
     CONF_MUTE_CONTROL,
+    CONF_OUTPUT_CHANNELS,
     CONF_PLAYBACK_QUALITY,
     CONF_PLAYER_DSP,
     CONF_PLAYER_PROTOCOLS,
@@ -774,6 +775,12 @@ async def migrate(data: dict[str, Any]) -> bool:  # noqa: C901, PLR0912, PLR0915
     # split before.
     # TODO: remove after 2.13 release
     if _migrate_sendspin_format_to_playback_quality(data):
+        changed = True
+
+    # Drop the stored output channels of every protocol that rides on another one: it plays
+    # the output channels of that protocol.
+    # TODO: remove after 2.13 release
+    if _migrate_drop_derived_protocol_output_channels(data):
         changed = True
 
     return changed
@@ -2184,6 +2191,50 @@ def _migrate_sendspin_format_to_playback_quality(data: dict[str, Any]) -> bool:
     if changed:
         LOGGER.info(
             "Moved the Sendspin audio format to the playback quality in the player configuration(s)"
+        )
+    return changed
+
+
+def _migrate_drop_derived_protocol_output_channels(data: dict[str, Any]) -> bool:
+    """Drop the stored output channels of every protocol that rides on another protocol."""
+    protocols = data.get(CONF_PLAYER_PROTOCOLS)
+    if not isinstance(protocols, dict):
+        return False
+    derived_ids = {
+        protocol_id
+        for protocol_id, record in protocols.items()
+        if isinstance(record, dict)
+        and isinstance(values := record.get("values"), dict)
+        and isinstance(values.get(CONF_UNDERLYING_PLAYER_ID), str)
+        and values[CONF_UNDERLYING_PLAYER_ID]
+    }
+    # a player record can hold a copy of a protocol's value under a prefixed key, like the
+    # removed output codec
+    derived_keys = {
+        f"{protocol_id}{CONF_PROTOCOL_KEY_SPLITTER}{CONF_OUTPUT_CHANNELS}"
+        for protocol_id in derived_ids
+    }
+    changed = False
+    for tree in (CONF_PLAYERS, CONF_PLAYER_PROTOCOLS):
+        records = data.get(tree)
+        if not isinstance(records, dict):
+            continue
+        for record_id, record in records.items():
+            if not isinstance(record, dict):
+                continue
+            values = record.get("values")
+            if not isinstance(values, dict):
+                continue
+            drop_keys = derived_keys
+            if tree == CONF_PLAYER_PROTOCOLS and record_id in derived_ids:
+                drop_keys = {*derived_keys, CONF_OUTPUT_CHANNELS}
+            for key in drop_keys & values.keys():
+                del values[key]
+                changed = True
+    if changed:
+        LOGGER.info(
+            "Dropped the output channels of the protocol(s) that ride on another protocol, "
+            "they play the output channels of that protocol"
         )
     return changed
 

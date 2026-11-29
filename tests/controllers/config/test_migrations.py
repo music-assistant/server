@@ -27,6 +27,7 @@ from music_assistant.controllers.config.migrations import (
     _migrate_artist_catalogue_selection,
     _migrate_bluesound_http_profile,
     _migrate_bose_soundtouch_presets,
+    _migrate_drop_derived_protocol_output_channels,
     _migrate_drop_fixed_content_length,
     _migrate_drop_http_profile,
     _migrate_drop_ugp_output_format,
@@ -2490,4 +2491,107 @@ async def test_migrate_moves_the_sendspin_format_of_a_split_config() -> None:
     assert await migrate(data) is True
 
     assert data["player_protocols"]["sp_a"]["values"] == {"playback_quality": "lossless_compressed"}
+    assert await migrate(data) is False
+
+
+def test_migrate_drops_the_output_channels_of_a_protocol_that_rides_on_another() -> None:
+    """Only a protocol that rides on another one loses its output channels, and its copies."""
+    data: dict[str, Any] = {
+        "players": {
+            "pl_1": {
+                "values": {
+                    "spb_1||protocol||output_channels": "right",
+                    "ap_1||protocol||output_channels": "left",
+                    "output_channels": "mono",
+                    "hide_in_ui": True,
+                }
+            },
+        },
+        "player_protocols": {
+            "spb_1": {
+                "provider": "sendspin",
+                "values": {"underlying_player_id": "ap_1", "output_channels": "right"},
+            },
+            "ap_1": {
+                "provider": "airplay",
+                "values": {"underlying_player_id": None, "output_channels": "left"},
+            },
+            "sp_1": {"provider": "sendspin", "values": {"output_channels": "mono"}},
+        },
+    }
+
+    assert _migrate_drop_derived_protocol_output_channels(data) is True
+
+    assert data["players"]["pl_1"]["values"] == {
+        "ap_1||protocol||output_channels": "left",
+        "output_channels": "mono",
+        "hide_in_ui": True,
+    }
+    protocols = data["player_protocols"]
+    assert protocols["spb_1"]["values"] == {"underlying_player_id": "ap_1"}
+    assert protocols["ap_1"]["values"] == {
+        "underlying_player_id": None,
+        "output_channels": "left",
+    }
+    assert protocols["sp_1"]["values"] == {"output_channels": "mono"}
+    migrated = deepcopy(data)
+    assert _migrate_drop_derived_protocol_output_channels(data) is False
+    assert data == migrated
+
+
+def test_migrate_drop_derived_protocol_output_channels_tolerates_malformed_data() -> None:
+    """Missing or non-dict trees, records and values are skipped without raising."""
+    assert _migrate_drop_derived_protocol_output_channels({}) is False
+    assert _migrate_drop_derived_protocol_output_channels({"player_protocols": "broken"}) is False
+    data: dict[str, Any] = {
+        "players": {"p1": "broken", "p2": {"values": None}},
+        "player_protocols": {
+            "s1": "broken",
+            "s2": {"values": None},
+            "s3": {"values": {"underlying_player_id": 5, "output_channels": "left"}},
+            "s4": {"values": {"underlying_player_id": "", "output_channels": "left"}},
+            "s5": {"values": {"underlying_player_id": "ap_1", "output_channels": None}},
+        },
+    }
+
+    assert _migrate_drop_derived_protocol_output_channels(data) is True
+
+    assert data["players"]["p1"] == "broken"
+    protocols = data["player_protocols"]
+    assert protocols["s3"]["values"] == {"underlying_player_id": 5, "output_channels": "left"}
+    assert protocols["s4"]["values"] == {"underlying_player_id": "", "output_channels": "left"}
+    assert protocols["s5"]["values"] == {"underlying_player_id": "ap_1"}
+
+
+async def test_migrate_drops_the_output_channels_of_a_bridge_in_a_split_config() -> None:
+    """A split config loses the output channels its Sendspin bridge stored."""
+    data: dict[str, Any] = {
+        CONF_PLAYER_SPLIT_SESSION_ONLY: True,
+        CONF_PLAYER_SPLIT_TREE: True,
+        "players": {"pl_a": {"player_id": "pl_a", "provider": "airplay", "values": {}}},
+        "player_protocols": {
+            "ap_a": {
+                "protocol_id": "ap_a",
+                "provider": "airplay",
+                "player_id": "pl_a",
+                "role": "native",
+                "enabled": True,
+                "values": {"output_channels": "left"},
+            },
+            "spb_a": {
+                "protocol_id": "spb_a",
+                "provider": "sendspin",
+                "player_id": "pl_a",
+                "role": "audio",
+                "enabled": True,
+                "values": {"underlying_player_id": "ap_a", "output_channels": "right"},
+            },
+        },
+    }
+
+    assert await migrate(data) is True
+
+    protocols = data["player_protocols"]
+    assert protocols["ap_a"]["values"] == {"output_channels": "left"}
+    assert protocols["spb_a"]["values"] == {"underlying_player_id": "ap_a"}
     assert await migrate(data) is False

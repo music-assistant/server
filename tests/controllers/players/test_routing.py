@@ -1101,7 +1101,7 @@ async def test_output_channels_of_the_player_apply_to_the_output_that_renders(
 async def test_a_bridge_takes_the_output_channels_of_the_output_it_rides_on(
     scenario: Scenario,
 ) -> None:
-    """A bridge plays the channel set on the output it rides on, unless it has its own."""
+    """A bridge plays the channel set on the output it rides on, whatever it stores itself."""
     bridge = await _bridge_on_airplay(scenario, with_native=False)
     streams = scenario.mass.streams.audio
 
@@ -1114,9 +1114,23 @@ async def test_a_bridge_takes_the_output_channels_of_the_output_it_rides_on(
     assert plan.output_details.source_channel == AudioChannel.FL
     assert "pan=stereo|c0=FL|c1=FL" in plan.filter_params
 
+    # a value an older version stored on the bridge itself
     scenario.mass.config.set_protocol_value("spb_kitchen", CONF_OUTPUT_CHANNELS, "right")
 
-    assert streams._get_output_channels(bridge, "spb_kitchen") == "right"
+    assert streams._get_output_channels(bridge, "spb_kitchen") == "left"
+
+
+async def test_a_bridge_offers_no_output_channels_of_its_own(scenario: Scenario) -> None:
+    """The output channel setting is offered on the output a bridge rides on, not on the bridge."""
+    bridge = await _bridge_on_airplay(scenario, with_native=False)
+    airplay = scenario.mass.players.get_protocol("ap_kitchen")
+    assert airplay is not None
+
+    bridge_entries = await scenario.mass.config._get_protocol_config_entries(bridge)
+    airplay_entries = await scenario.mass.config._get_protocol_config_entries(airplay)
+
+    assert CONF_OUTPUT_CHANNELS not in {entry.key for entry in bridge_entries}
+    assert CONF_OUTPUT_CHANNELS in {entry.key for entry in airplay_entries}
 
 
 async def test_the_output_a_bridge_rides_on_ranks_above_the_own_protocol(
