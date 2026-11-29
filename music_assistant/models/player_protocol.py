@@ -258,6 +258,19 @@ class PlayerProtocol(ABC):
         return False
 
     @property
+    def requires_complete_files(self) -> bool:
+        """
+        Return if the player needs every file to have the length it declared.
+
+        A file (see `fetches_files`) declares its length before its audio is known to the
+        end, and can end before it. Set this for a player that takes the answer to a request
+        past the end of a file as an error instead of as the end of the track. A file that
+        misses a little is filled up with silence to its declared length for it, and a track
+        that is mixed with its neighbours is no file for it.
+        """
+        return False
+
+    @property
     def requires_content_length(self) -> bool:
         """
         Return if the player needs a Content-Length on a stream that has no length.

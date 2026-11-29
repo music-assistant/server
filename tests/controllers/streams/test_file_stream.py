@@ -23,6 +23,7 @@ from music_assistant.controllers.streams.file_stream import (
     mp3_frame_at,
     mp3_frame_count,
     mp3_frame_offset,
+    mp3_silent_frame,
     parse_range,
 )
 from music_assistant.helpers.ffmpeg import get_ffmpeg_args
@@ -800,6 +801,57 @@ def test_audio_that_ends_early_sets_the_real_size() -> None:
 
     file.end_at(declared - 400)
     assert file.size == declared - 400
+
+
+@pytest.mark.parametrize(
+    ("sample_rate", "channels", "frame", "header", "size"),
+    [
+        # the first frame of the 49 the padding comes round in has no padding
+        (44100, 2, 0, "fffbe064", 1044),
+        (44100, 2, 1, "fffbe264", 1045),
+        (44100, 2, 49, "fffbe064", 1044),
+        (44100, 1, 1, "fffbe2c4", 1045),
+        (48000, 2, 7, "fffbe464", 960),
+        (48000, 1, 7, "fffbe4c4", 960),
+    ],
+)
+def test_a_silent_frame_of_an_mp3_is_a_header_and_no_audio_data(
+    sample_rate: int, channels: int, frame: int, header: str, size: int
+) -> None:
+    """A silent frame has the size and the padding of the frame at its place in the file."""
+    silent_frame = mp3_silent_frame(frame, sample_rate, channels)
+
+    assert silent_frame[:4].hex() == header
+    assert len(silent_frame) == size
+    assert not any(silent_frame[4:])
+
+
+@pytest.mark.parametrize("output_format", [WAV_FORMAT, MP3_44K, MP3_48K])
+def test_the_silence_of_a_file_is_the_same_bytes_from_every_offset(
+    output_format: AudioFormat,
+) -> None:
+    """Silence is cut from what the file has at its offsets, up to the size it declared."""
+    rate = output_format.sample_rate
+    file = _file(5 * rate, output_format)
+    is_mp3 = output_format.content_type == ContentType.MP3
+    # two seconds into the file, which in an MP3 is inside a frame
+    start = file.header_size + 2 * file.byte_rate + 2
+
+    silence = b"".join(file.silence(start))
+
+    assert len(silence) == file.size - start
+    if is_mp3:
+        first = mp3_frame_at(start, rate)
+        frames = b"".join(
+            mp3_silent_frame(frame, rate, 2) for frame in range(first, mp3_frame_count(5 * rate))
+        )
+        assert silence == frames[start - mp3_frame_offset(first, rate) :]
+    else:
+        assert not any(silence)
+    for offset in (start + 1, start + 1044, start + 60001, file.size - 1, file.size):
+        assert b"".join(file.silence(offset)) == silence[offset - start :]
+    # in pieces of a second at most
+    assert max(len(chunk) for chunk in file.silence(start)) == file.byte_rate
 
 
 def test_a_decoded_track_declares_its_exact_length() -> None:

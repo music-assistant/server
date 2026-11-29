@@ -171,6 +171,7 @@ class _Rig:
             protocol_id=PLAYER_ID,
             group_members=[],
             fetches_files=True,
+            requires_complete_files=False,
             supported_features={PlayerFeature.GAPLESS_PLAYBACK},
         )
 
@@ -665,6 +666,26 @@ async def test_a_track_ends_where_its_mix_ends(rig: _Rig) -> None:
     # the end was kept: none of this read the track, or ran a pass
     assert len(rig.opened) == reads
     assert rig.passes == [None]
+
+
+async def test_a_mixed_track_is_never_filled_up_to_its_declared_size(rig: _Rig) -> None:
+    """A file with a mix ends where the mix takes over, whoever renders it."""
+    declared = rig.offset(TRACK_SECONDS)
+    real = rig.offset(TRACK_SECONDS - TRIMMED)
+    head, _ = await rig.fetch("a", method="HEAD")
+    # a protocol that needs complete files renders the file from here on, as the new leader
+    # of a group does
+    rig.player.requires_complete_files = True
+    rig.player.supported_features = set()
+
+    resp, body = await rig.fetch("a")
+
+    assert head.content_length == resp.content_length == declared
+    assert len(body) == real
+    assert rig.file("a").audio_end is None
+    with pytest.raises(web.HTTPRequestRangeNotSatisfiable) as refusal:
+        await rig.fetch("a", f"bytes={real}-")
+    assert refusal.value.headers["Content-Range"] == f"bytes */{real}"
 
 
 async def test_every_part_of_a_mixed_track_is_paced(
