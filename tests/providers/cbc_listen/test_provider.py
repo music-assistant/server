@@ -41,9 +41,9 @@ from music_assistant.providers.cbc_listen.constants import (
     CLIPS_URL,
     COUNTRY_CANADA,
     COUNTRY_PARAM,
+    DEFAULT_HEADERS,
     DEFAULT_IMAGE_URL,
     GEOFENCE_URL,
-    IMAGE_HEADERS,
     NETWORK_LOGOS,
     SHOW_URL,
     SHOWS_URL,
@@ -716,7 +716,7 @@ async def test_country_marker_follows_geofence() -> None:
     assert await provider._get_data(SHOWS_URL) == SAMPLE_SHOWS
     page_call, api_call = get.call_args_list
     assert page_call.args[0] == GEOFENCE_URL
-    assert page_call.kwargs == {"headers": IMAGE_HEADERS, "timeout": API_TIMEOUT}
+    assert page_call.kwargs == {"headers": DEFAULT_HEADERS, "timeout": API_TIMEOUT}
     assert api_call.args[0] == SHOWS_URL
     assert api_call.kwargs == {
         "headers": API_HEADERS,

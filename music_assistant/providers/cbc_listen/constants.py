@@ -27,7 +27,7 @@ COUNTRY_CANADA = "CA"
 # CBC's Akamai WAF drops requests whose User-Agent contains a URL (such as MASS_USER_AGENT),
 # so identify with the plain application name instead.
 API_HEADERS = {"Accept": "application/json", "User-Agent": APPLICATION_NAME}
-IMAGE_HEADERS = {"User-Agent": APPLICATION_NAME}
+DEFAULT_HEADERS = {"User-Agent": APPLICATION_NAME}
 API_TIMEOUT = aiohttp.ClientTimeout(total=15)
 API_RATE_LIMIT = 5
 API_RATE_PERIOD = 1.0

@@ -50,13 +50,13 @@ from .constants import (
     CLIPS_URL,
     COUNTRY_CANADA,
     COUNTRY_PARAM,
+    DEFAULT_HEADERS,
     DEFAULT_IMAGE_URL,
     FREE_TIER,
     GEOFENCE_CACHE_SECONDS,
     GEOFENCE_PATTERN,
     GEOFENCE_RETRY_SECONDS,
     GEOFENCE_URL,
-    IMAGE_HEADERS,
     MAX_PAGES,
     NOW_PLAYING_CACHE_SECONDS,
     PAGE_SIZE,
@@ -255,7 +255,7 @@ class CBCListenProvider(MusicProvider):
         """Return raw image bytes for ``url``, or ``None`` on a 4xx/5xx HTTP status."""
         try:
             async with self.mass.http_session.get(
-                url, headers=IMAGE_HEADERS, timeout=API_TIMEOUT
+                url, headers=DEFAULT_HEADERS, timeout=API_TIMEOUT
             ) as response:
                 if response.status >= HTTPStatus.BAD_REQUEST:
                     return None
@@ -412,7 +412,7 @@ class CBCListenProvider(MusicProvider):
             return False
         try:
             in_canada = await self._get_geofence()
-        except (MediaNotFoundError, ProviderUnavailableError, RetriesExhausted) as err:
+        except (ProviderUnavailableError, RetriesExhausted) as err:
             self.logger.debug("Could not read the CBC Listen geofence: %s", err)
             self._geofence_failed_at = time.monotonic()
             return False
@@ -432,7 +432,7 @@ class CBCListenProvider(MusicProvider):
         """Return the HTML of a CBC Listen web page."""
         try:
             async with self.mass.http_session.get(
-                url, headers=IMAGE_HEADERS, timeout=API_TIMEOUT
+                url, headers=DEFAULT_HEADERS, timeout=API_TIMEOUT
             ) as response:
                 if response.status == HTTPStatus.TOO_MANY_REQUESTS:
                     raise RateLimited(
