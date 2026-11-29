@@ -574,9 +574,8 @@ class SpotifyConnectProvider(PluginProvider):
         # real level. Not awaited: go-librespot can only answer once something
         # reads its audio, and that reader is the stream this call holds up.
         self.mass.create_task(self._sync_player_volume_to_spotify(daemon, active_player_id))
-        # a start from Music Assistant queues the same cold-start lead as one from the
-        # Spotify app; the re-sync waits for the player's stream to come up
-        self._schedule_player_resync(daemon, 0)
+        # no re-sync at a start: it would drop the audio read while the speaker starts
+        # up, so the track's first seconds. Only a seek re-syncs the player.
 
     async def on_source_unselected(
         self, source_id: str, owner_player_id: str, stream_session_id: str

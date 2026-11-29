@@ -1609,8 +1609,8 @@ async def test_a_seek_reported_only_as_a_position_after_metadata_resyncs(
     resync.assert_awaited_once_with(80.0)
 
 
-async def test_selecting_the_source_in_music_assistant_resyncs_the_player() -> None:
-    """A start from Music Assistant drops the cold-start lead like one from the app."""
+async def test_selecting_the_source_does_not_resync_the_player() -> None:
+    """A start keeps the audio read while the speaker starts up, so the intro is heard."""
     backend = QueueControlFakeBackend()
     provider, _daemon, mass = _make_provider(backend, playing=True, session_active=True)
     _player_with_volume(mass, 25)
@@ -1619,7 +1619,7 @@ async def test_selecting_the_source_in_music_assistant_resyncs_the_player() -> N
     await provider.on_source_selected(_PLAYER_ID, "proto1", "queue1", "sess1")
     await _let_the_resync_run()
 
-    resync.assert_awaited_once()
+    resync.assert_not_awaited()
 
 
 async def test_a_new_track_starting_from_zero_is_not_a_seek() -> None:
@@ -1665,8 +1665,10 @@ async def test_a_player_without_a_lead_is_asked_once() -> None:
     resync.assert_awaited_once()
 
 
-async def test_starting_playback_resyncs_the_player(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A cold start drops the long lead the player queued before it is heard."""
+async def test_starting_playback_does_not_resync_the_player(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A start from the Spotify app plays the track from its start, without a re-sync."""
     monkeypatch.setattr(provider_mod, "PLAY_MEDIA_DEBOUNCE_S", 0.01)
     provider, daemon, mass = _make_provider(
         FakeBackend(), session_active=True, active_player_id="player1"
@@ -1686,8 +1688,7 @@ async def test_starting_playback_resyncs_the_player(monkeypatch: pytest.MonkeyPa
     await _let_the_resync_run()
 
     mass.player_queues.play_media.assert_called_once_with("player1", _SOURCE_URI)
-    # once, by the selection: a second re-sync would flush the first halfway
-    resync.assert_awaited_once()
+    resync.assert_not_awaited()
 
 
 async def test_a_repeated_track_is_not_a_seek(monkeypatch: pytest.MonkeyPatch) -> None:
