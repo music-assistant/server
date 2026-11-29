@@ -62,6 +62,24 @@ from music_assistant.providers.smart_playlist.helpers import (
 )
 from tests.common import set_music_source_access, use_real_create_task
 
+
+def _mock_current_user(monkeypatch: pytest.MonkeyPatch, get_user: Any) -> None:
+    """Set the current user for each module that evaluates smart playlists."""
+    for module in ("provider", "evaluator", "source_evaluator"):
+        monkeypatch.setattr(
+            f"music_assistant.providers.smart_playlist.{module}.get_current_user", get_user
+        )
+
+
+def _mock_visible_sources(monkeypatch: pytest.MonkeyPatch, visible_sources: Any) -> None:
+    """Set source visibility for the provider and source evaluator."""
+    for module in ("provider", "source_evaluator"):
+        monkeypatch.setattr(
+            f"music_assistant.providers.smart_playlist.{module}.visible_music_sources",
+            visible_sources,
+        )
+
+
 # ---------------------------------------------------------------------------
 # SmartPlaylistRules unit tests
 # ---------------------------------------------------------------------------
@@ -98,6 +116,20 @@ class TestSmartPlaylistRules:
                     seed_track_uris=["library://track/1"],
                 )
             )
+
+    def test_folder_sources_round_trip_and_validation(self) -> None:
+        """Folder sources are additive and cannot be combined with discovery."""
+        assert SmartPlaylistRules.from_dict({}).source_folder_paths == []
+        rules = SmartPlaylistRules(
+            source_folder_paths=["filesystem_local--abc://Books"], preserve_source_order=True
+        )
+        validate_rules(rules)
+        assert SmartPlaylistRules.from_dict(rules.to_dict()) == rules
+        rules.seed_track_uris = ["library://track/1"]
+        with pytest.raises(InvalidDataError):
+            validate_rules(rules)
+        with pytest.raises(InvalidDataError):
+            validate_rules(SmartPlaylistRules(source_folder_paths=["spotify--abc://Books"]))
 
     def test_preserve_source_order_round_trip(self) -> None:
         """Existing rules keep their mode and an ordered source rule survives storage."""
@@ -813,9 +845,11 @@ async def test_ordered_sources_keep_all_tracks_and_filter_without_shuffling(
     mass.music.playlists.visible_to_caller.return_value = True
     mass.music.playlists.tracks = AsyncMock(return_value=[tracks[1], *tracks[1100:]])
     mass.music.genres.tracks_in_genres = AsyncMock(return_value=set())
-    monkeypatch.setattr("music_assistant.providers.smart_playlist.get_current_user", lambda: None)
+    _mock_current_user(monkeypatch, lambda: None)
     shuffle_sources = MagicMock(side_effect=lambda sources: sources.reverse())
-    monkeypatch.setattr("music_assistant.providers.smart_playlist.random.shuffle", shuffle_sources)
+    monkeypatch.setattr(
+        "music_assistant.providers.smart_playlist.evaluator.random.shuffle", shuffle_sources
+    )
     rules = SmartPlaylistRules(
         source_uris=["library://track/0", "service://album/a", "library://playlist/1"],
         preserve_source_order=True,
@@ -835,6 +869,136 @@ async def test_ordered_sources_keep_all_tracks_and_filter_without_shuffling(
     )
     preview = await plugin.preview_tracks(rules.to_dict(), limit=2)
     assert [track["item_id"] for track in preview] == ["1", "1100"]
+
+
+@pytest.mark.asyncio
+async def test_folder_sources_keep_album_order_and_filename_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Shuffle albums, keeping only selected folder tracks and fallback folder order."""
+    mass = MagicMock()
+    manifest = MagicMock()
+    manifest.domain = "smart_playlist"
+    config = MagicMock()
+    config.get_value.return_value = "GLOBAL"
+    plugin = SmartPlaylistProvider(mass, manifest, config, set())
+    album = ItemMapping(media_type=MediaType.ALBUM, item_id="1", provider="library", name="Album")
+
+    def track(
+        item_id: str, filename: str, position: int = 0, album_item: ItemMapping | None = None
+    ) -> Track:
+        return Track(
+            item_id=item_id,
+            provider="library",
+            name=item_id,
+            uri=f"library://track/{item_id}",
+            album=album_item,
+            track_number=position,
+            provider_mappings={
+                ProviderMapping(
+                    item_id=filename,
+                    provider_instance="filesystem_local--abc",
+                    provider_domain="filesystem_local",
+                )
+            },
+        )
+
+    first = track("1", "Books/Album/02.mp3", 1, album)
+    second = track("2", "Books/Album/01.mp3", 2, album)
+    second.disc_number = 2
+    fallback_first = track("3", "Books/Untagged/01.mp3")
+    fallback_second = track("4", "Books/Untagged/02.mp3")
+    cast("Any", plugin)._folder_tracks = AsyncMock(
+        return_value=[second, fallback_second, first, fallback_first]
+    )
+    mass.music.albums.get_library_items_by_query = AsyncMock(
+        return_value=[
+            Album(
+                item_id="1",
+                provider="library",
+                name="Album",
+                provider_mappings={
+                    ProviderMapping(
+                        item_id="Books/Album",
+                        provider_instance="filesystem_local--abc",
+                        provider_domain="filesystem_local",
+                        url="Books/Album",
+                    )
+                },
+            )
+        ]
+    )
+    cast("Any", plugin)._filter_source_tracks = AsyncMock(side_effect=lambda tracks, *_: tracks)
+    _mock_current_user(monkeypatch, lambda: None)
+    monkeypatch.setattr(
+        "music_assistant.providers.smart_playlist.evaluator.random.shuffle", lambda x: x.reverse()
+    )
+    rules = SmartPlaylistRules(
+        source_folder_paths=["filesystem_local--abc://Books"], preserve_source_order=True
+    )
+    assert await plugin._evaluate_rules(rules) == [fallback_first, fallback_second, first, second]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reason", ["other_folder", "missing_disc"])
+async def test_folder_sources_use_filenames_when_album_order_is_uncertain(
+    monkeypatch: pytest.MonkeyPatch, reason: str
+) -> None:
+    """Keep uncertain albums together by disc folder and filename."""
+    mass = MagicMock()
+    manifest = MagicMock()
+    manifest.domain = "smart_playlist"
+    config = MagicMock()
+    config.get_value.return_value = "GLOBAL"
+    plugin = SmartPlaylistProvider(mass, manifest, config, set())
+    album = ItemMapping(media_type=MediaType.ALBUM, item_id="1", provider="library", name="Album")
+    tracks = [
+        Track(
+            item_id=str(item_id),
+            provider="library",
+            name=str(item_id),
+            album=album,
+            disc_number=0 if reason == "missing_disc" and item_id == 1 else disc,
+            track_number=position,
+            provider_mappings={
+                ProviderMapping(
+                    item_id=f"Books/Album/{filename}.mp3",
+                    provider_instance="filesystem_local--abc",
+                    provider_domain="filesystem_local",
+                )
+            },
+        )
+        for item_id, filename, position, disc in [
+            (1, "CD1/01", 2, 1),
+            (2, "CD1/02", 1, 1),
+            (3, "CD2/01", 3, 2),
+            (4, "CD10/01", 4, 10),
+        ]
+    ]
+    cast("Any", plugin)._folder_tracks = AsyncMock(return_value=tracks[::-1])
+    cast("Any", plugin)._filter_source_tracks = AsyncMock(side_effect=lambda items, *_: items)
+    mass.music.albums.get_library_items_by_query = AsyncMock(
+        return_value=[
+            Album(
+                item_id="1",
+                provider="library",
+                name="Album",
+                provider_mappings={
+                    ProviderMapping(
+                        item_id="Other/Album" if reason == "other_folder" else "Books/Album",
+                        provider_instance="filesystem_local--abc",
+                        provider_domain="filesystem_local",
+                        url="Other/Album" if reason == "other_folder" else "Books/Album",
+                    )
+                },
+            )
+        ]
+    )
+    _mock_current_user(monkeypatch, lambda: None)
+    rules = SmartPlaylistRules(
+        source_folder_paths=["filesystem_local--abc://Books"], preserve_source_order=True
+    )
+    assert await plugin._evaluate_rules(rules) == tracks
 
 
 @pytest.mark.asyncio
@@ -1237,12 +1401,12 @@ async def test_source_cache_not_served_after_playlist_access_changes(
     config = MagicMock()
     config.get_value.return_value = "GLOBAL"
     plugin = SmartPlaylistProvider(mass, manifest, config, set())
-    monkeypatch.setattr(
-        "music_assistant.providers.smart_playlist.get_current_user",
+    _mock_current_user(
+        monkeypatch,
         lambda: MagicMock(user_id="user"),
     )
-    monkeypatch.setattr(
-        "music_assistant.providers.smart_playlist.visible_music_sources",
+    _mock_visible_sources(
+        monkeypatch,
         lambda _mass, _user: None,
     )
     rules = SmartPlaylistRules(source_uris=["library://playlist/1", "library://playlist/2"])
@@ -1266,12 +1430,12 @@ async def test_selected_sources_recheck_nested_sources_on_each_sample(
     config = MagicMock()
     config.get_value.return_value = "GLOBAL"
     plugin = SmartPlaylistProvider(mass, manifest, config, set())
-    monkeypatch.setattr(
-        "music_assistant.providers.smart_playlist.get_current_user",
+    _mock_current_user(
+        monkeypatch,
         lambda: MagicMock(user_id="user"),
     )
-    monkeypatch.setattr(
-        "music_assistant.providers.smart_playlist.visible_music_sources",
+    _mock_visible_sources(
+        monkeypatch,
         lambda _mass, _user: None,
     )
     rules = SmartPlaylistRules(source_uris=["library://playlist/1"])
@@ -1517,7 +1681,7 @@ async def test_folder_rule_is_the_base_in_and_and_a_source_in_or(
     }
 
     # a folder holding more tracks than the cap keeps a sparse favorite
-    monkeypatch.setattr("music_assistant.providers.smart_playlist.FETCH_LIMIT", 1)
+    monkeypatch.setattr("music_assistant.providers.smart_playlist.evaluator.FETCH_LIMIT", 1)
     result = await plugin._evaluate_and(
         SmartPlaylistRules(folder_paths=folders, favorites_only=True, limit=10)
     )
@@ -1536,7 +1700,9 @@ async def test_folder_rule_is_the_base_in_and_and_a_source_in_or(
 
     # a track the artist filter keeps is found after the genre matches in earlier batches
     genres_mock.side_effect = lambda tracks, _genre_ids: tracks
-    monkeypatch.setattr("music_assistant.providers.smart_playlist.random.shuffle", lambda _x: None)
+    monkeypatch.setattr(
+        "music_assistant.providers.smart_playlist.evaluator.random.shuffle", lambda _x: None
+    )
     artist_track = _make_mock_track("4", uri="library://track/4", artist_ids=["7"])
     folder_mock.return_value = [folder_track, other_folder_track, artist_track]
     result = await plugin._evaluate_and(
@@ -2421,8 +2587,8 @@ async def test_get_playlist_tracks_favorites_only_sample_is_keyed_on_the_user(
     cached_dynamic_sample_mock = AsyncMock(return_value=[])
     monkeypatch.setattr(plugin, "_cached_dynamic_sample", cached_dynamic_sample_mock)
     set_music_source_access(mass, {})
-    monkeypatch.setattr(
-        "music_assistant.providers.smart_playlist.get_current_user",
+    _mock_current_user(
+        monkeypatch,
         lambda: User(user_id="user-a", username="a", role=UserRole.USER),
     )
 
@@ -2449,7 +2615,7 @@ async def test_get_playlist_tracks_serves_a_cached_sample_with_the_asking_users_
     cached.favorite = True
     monkeypatch.setattr(plugin, "_cached_dynamic_sample", AsyncMock(return_value=[cached]))
     set_music_source_access(mass, {})
-    monkeypatch.setattr("music_assistant.providers.smart_playlist.get_current_user", lambda: None)
+    _mock_current_user(monkeypatch, lambda: None)
 
     result = await plugin.get_playlist_tracks("abc", 0)
 
@@ -2485,13 +2651,13 @@ async def test_get_playlist_tracks_dynamic_cache_key_differs_by_music_sources(
     )
 
     # Call once with no user (no restriction)
-    monkeypatch.setattr("music_assistant.providers.smart_playlist.get_current_user", lambda: None)
+    _mock_current_user(monkeypatch, lambda: None)
     await plugin.get_playlist_tracks("abc")
 
     # Call again with a user that only owns two of the three music sources
     restricted_user = User(user_id="user-a", username="user-a", role=UserRole.USER)
-    monkeypatch.setattr(
-        "music_assistant.providers.smart_playlist.get_current_user",
+    _mock_current_user(
+        monkeypatch,
         lambda: restricted_user,
     )
     await plugin.get_playlist_tracks("abc")
@@ -2505,8 +2671,8 @@ async def test_get_playlist_tracks_dynamic_cache_key_differs_by_music_sources(
 
     # a user who sees no source at all gets nothing, not the unrestricted sample
     no_source_user = User(user_id="user-c", username="user-c", role=UserRole.USER)
-    monkeypatch.setattr(
-        "music_assistant.providers.smart_playlist.get_current_user",
+    _mock_current_user(
+        monkeypatch,
         lambda: no_source_user,
     )
     assert await plugin.get_playlist_tracks("abc") == []
@@ -2535,7 +2701,7 @@ async def test_rules_hide_folders_on_hidden_music_sources(
         },
     )
     guest = User(user_id="user-b", username="user-b", role=UserRole.GUEST)
-    monkeypatch.setattr("music_assistant.providers.smart_playlist.get_current_user", lambda: guest)
+    _mock_current_user(monkeypatch, lambda: guest)
 
     rules = await plugin.get_smart_playlist_rules("abc")
     assert rules is not None
@@ -2549,6 +2715,45 @@ async def test_rules_hide_folders_on_hidden_music_sources(
     assert plugin._rules_store["abc"].folder_paths == [private, shared]
     await plugin.update_smart_playlist_rules("abc", {"folder_paths": []})
     assert plugin._rules_store["abc"].folder_paths == [private]
+
+
+@pytest.mark.asyncio
+async def test_folder_sources_hide_and_preserve_inaccessible_sources(
+    tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Source folders obey visibility without deleting hidden choices on save."""
+    plugin = _make_ai_plugin(tmp_path)
+    await plugin.handle_async_init()
+    mass = cast("Any", plugin.mass)
+    mass.music.playlists.get_library_item_by_prov_id = AsyncMock(return_value=None)
+    shared = "filesystem_local--shared://Music"
+    private = "filesystem_local--private://Books"
+    plugin._rules_store["abc"] = SmartPlaylistRules(source_folder_paths=[shared, private])
+    set_music_source_access(
+        mass,
+        {
+            "filesystem_local--shared": None,
+            "filesystem_local--private": ProviderAccess(
+                owner="user-a", sharing=ProviderSharing.PRIVATE
+            ),
+        },
+    )
+    guest = User(user_id="user-b", username="user-b", role=UserRole.GUEST)
+    _mock_current_user(monkeypatch, lambda: guest)
+    rules = await plugin.get_smart_playlist_rules("abc")
+    assert rules is not None
+    assert rules["source_folder_paths"] == [shared]
+    with pytest.raises(InsufficientPermissions):
+        await plugin.update_smart_playlist_rules(
+            "abc", {"source_folder_paths": [shared], "preserve_source_order": True}
+        )
+    await plugin.update_smart_playlist_rules("abc", {"source_folder_paths": [shared]})
+    assert plugin._rules_store["abc"].source_folder_paths == [shared, private]
+    plugin._rules_store["abc"].source_folder_paths = [private]
+    with pytest.raises(InsufficientPermissions):
+        await plugin.get_smart_playlist_rules("abc")
+    with pytest.raises(MediaNotFoundError):
+        await plugin._evaluate_rules(plugin._rules_store["abc"])
 
 
 @pytest.mark.asyncio
@@ -2866,7 +3071,7 @@ async def test_enrich_tracks_with_db_genres_looks_up_up_to_the_cap_at_a_time(
     config = MagicMock()
     config.get_value.return_value = "GLOBAL"
     plugin = SmartPlaylistProvider(mass, manifest, config, set())
-    monkeypatch.setattr("music_assistant.providers.smart_playlist.FETCH_LIMIT", 2)
+    monkeypatch.setattr("music_assistant.providers.smart_playlist.evaluator.FETCH_LIMIT", 2)
     tracks = [_library_track(str(i)) for i in range(5)]
     rock_genre = Genre(item_id="1", provider="library", name="Rock", provider_mappings=set())
     running = 0
@@ -3235,7 +3440,9 @@ async def test_generate_ai_description_stalled_provider_returns_none(
     tmp_path: Any, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     """A stalled AI provider gives up instead of leaving the task pending forever."""
-    monkeypatch.setattr("music_assistant.providers.smart_playlist.AI_QUERY_TIMEOUT_SECONDS", 0.01)
+    monkeypatch.setattr(
+        "music_assistant.providers.smart_playlist.provider.AI_QUERY_TIMEOUT_SECONDS", 0.01
+    )
 
     async def _answers_too_late(*_args: Any, **_kwargs: Any) -> str:
         await asyncio.sleep(5)
@@ -3631,7 +3838,9 @@ async def test_cancelled_rules_write_finishes_before_rollback(
         await write_json(path, data)
         written_orders.append(data["abc"]["rules"]["preserve_source_order"])
 
-    monkeypatch.setattr("music_assistant.providers.smart_playlist.write_json", delayed_write)
+    monkeypatch.setattr(
+        "music_assistant.providers.smart_playlist.provider.write_json", delayed_write
+    )
     task = asyncio.create_task(
         plugin.update_smart_playlist_rules(
             "abc", {"source_uris": previous.source_uris, "preserve_source_order": True}
@@ -4187,7 +4396,7 @@ async def test_exclude_favorites_uses_personal_state_for_every_source(
     config.get_value.return_value = "GLOBAL"
     plugin = SmartPlaylistProvider(mass, manifest, config, set())
     user = User(user_id="user-a", username="a", role=UserRole.USER)
-    monkeypatch.setattr("music_assistant.providers.smart_playlist.get_current_user", lambda: user)
+    _mock_current_user(monkeypatch, lambda: user)
     tracks = [
         Track(
             item_id=str(i),
@@ -4247,8 +4456,10 @@ async def test_exclude_favorites_resolves_provider_mappings_before_limit(
     config.get_value.return_value = "GLOBAL"
     plugin = SmartPlaylistProvider(mass, manifest, config, set())
     user = User(user_id="user-a", username="a", role=UserRole.USER)
-    monkeypatch.setattr("music_assistant.providers.smart_playlist.get_current_user", lambda: user)
-    monkeypatch.setattr("music_assistant.providers.smart_playlist.random.shuffle", lambda _: None)
+    _mock_current_user(monkeypatch, lambda: user)
+    monkeypatch.setattr(
+        "music_assistant.providers.smart_playlist.evaluator.random.shuffle", lambda _: None
+    )
     tracks = [
         Track(
             item_id=str(i),
@@ -4298,9 +4509,7 @@ async def test_exclude_favorites_dynamic_cache_rechecks_likes_and_keys_on_user(
     sample_mock = AsyncMock(return_value=[track])
     monkeypatch.setattr(plugin, "_cached_dynamic_sample", sample_mock)
     current_user = User(user_id="user-a", username="a", role=UserRole.USER)
-    monkeypatch.setattr(
-        "music_assistant.providers.smart_playlist.get_current_user", lambda: current_user
-    )
+    _mock_current_user(monkeypatch, lambda: current_user)
     set_music_source_access(mass, {})
     rows_mock = AsyncMock(return_value=[])
     mass.music.database.get_rows_from_query = rows_mock
@@ -4329,7 +4538,7 @@ async def test_exclude_favorites_count_and_preview(monkeypatch: pytest.MonkeyPat
     config.get_value.return_value = "GLOBAL"
     plugin = SmartPlaylistProvider(mass, manifest, config, set())
     user = User(user_id="user-a", username="a", role=UserRole.USER)
-    monkeypatch.setattr("music_assistant.providers.smart_playlist.get_current_user", lambda: user)
+    _mock_current_user(monkeypatch, lambda: user)
     tracks = [
         Track(
             item_id=str(i),
