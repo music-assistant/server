@@ -308,13 +308,6 @@ CACHE_PROVIDER: Final[str] = "audio"
 CACHE_CATEGORY_NO_TRACK_MATCH: Final[int] = 101
 NO_TRACK_MATCH_EXPIRATION: Final[int] = 24 * 3600
 
-# The media types a radio station clearly states a lossy codec with. Ogg, HLS and the
-# like can carry lossless audio, so they tell nothing.
-RADIO_LOSSY_MEDIA_TYPES: Final[dict[str, ContentType]] = {
-    "audio/mpeg": ContentType.MP3,
-    "audio/aac": ContentType.AAC,
-    "audio/aacp": ContentType.AAC,
-}
 # The codecs a radio station is known to send lossy audio in. A container that can also
 # hold lossless audio (Ogg, MP4) is none of them.
 LOSSY_RADIO_CODECS: Final[frozenset[ContentType]] = frozenset(

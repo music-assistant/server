@@ -1395,6 +1395,7 @@ def _migrate_prefer_wav_to_live_source_quality(data: dict[str, Any]) -> bool:
     # a player record can hold a copy of a protocol's value under a prefixed key, like the
     # removed output codec above
     protocol_key_suffix = f"{CONF_PROTOCOL_KEY_SPLITTER}{LEGACY_PREFER_WAV_FOR_LIVE_SOURCES_KEY}"
+    protocols = data.get(CONF_PLAYER_PROTOCOLS)
     changed = False
     for tree in (CONF_PLAYERS, CONF_PLAYER_PROTOCOLS):
         records = data.get(tree)
@@ -1415,6 +1416,14 @@ def _migrate_prefer_wav_to_live_source_quality(data: dict[str, Any]) -> bool:
                 enabled = values.pop(key)
                 changed = True
                 if not isinstance(enabled, bool):
+                    continue
+                # a Sonos speaker plays a live source compressed only, whatever its switch
+                # said, so that value has nothing to move to
+                owner: Any = record
+                if key != LEGACY_PREFER_WAV_FOR_LIVE_SOURCES_KEY:
+                    protocol_id = key.removesuffix(protocol_key_suffix)
+                    owner = protocols.get(protocol_id) if isinstance(protocols, dict) else None
+                if _provider_domain(data, owner) == "sonos":
                     continue
                 quality_key = (
                     key.removesuffix(LEGACY_PREFER_WAV_FOR_LIVE_SOURCES_KEY)

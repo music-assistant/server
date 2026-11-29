@@ -136,7 +136,6 @@ from music_assistant.controllers.streams.constants import (
     NO_TRACK_MATCH_EXPIRATION,
     NORMALIZATION_LIMITER_CEILING_DB,
     OUTCOME_ONLY_NORMALIZATION_MODES,
-    RADIO_LOSSY_MEDIA_TYPES,
     STREAM_SLOT_MATCH_TIMEOUT,
     STREAM_SLOT_PLAYBACK_WAIT_TIMEOUT,
     STREAM_SLOT_WAIT_TIMEOUT,
@@ -1155,28 +1154,23 @@ class StreamsAudio:
             async for chunk in media_stream:
                 yield chunk
 
-    async def resolve_radio_stream(self, url: str) -> tuple[str, StreamType, ContentType]:
+    async def resolve_radio_stream(self, url: str) -> tuple[str, StreamType]:
         """
         Resolve a streaming radio URL.
 
         Unwraps playlists and determines stream type (ICY, HLS, SHOUTCAST, IN_BAND, HTTP).
 
         :param url: Radio stream URL to resolve
-        :return: The URL to stream, its stream type and the lossy codec the station states
-            it sends, UNKNOWN when it does not state one clearly.
         """
         mass = self.mass
-        cache = await mass.cache.get(
+        if cache := await mass.cache.get(
             key=url, provider=CACHE_PROVIDER, category=CACHE_CATEGORY_RESOLVED_RADIO_URL
-        )
-        # a result cached without the station's codec is resolved again
-        if cache and len(cache) == 3:
+        ):
             if TYPE_CHECKING:
-                cache = cast("tuple[str, str, str]", cache)
-            return (cache[0], StreamType(cache[1]), ContentType(cache[2]))
+                cache = cast("tuple[str, str]", cache)
+            return (cache[0], StreamType(cache[1]))
 
         stream_type = StreamType.HTTP
-        station_codec = ContentType.UNKNOWN
         timeout = ClientTimeout(total=None, connect=10, sock_read=5)
         playlist_data: bytes | None = None
         playlist_charset: str | None = None
@@ -1191,9 +1185,6 @@ class StreamsAudio:
                     raise InvalidDataError("no headers found")
                 # media types are case insensitive, the comparisons below are all lower case
                 content_type = headers.get("content-type", "").lower()
-                station_codec = RADIO_LOSSY_MEDIA_TYPES.get(
-                    content_type.split(";", 1)[0].strip(), ContentType.UNKNOWN
-                )
                 # a server declaring HLS settles it: a media playlist is free to carry none
                 # of the tags the parser recognises an HLS playlist by
                 is_hls = any(hls_type in content_type for hls_type in HLS_CONTENT_TYPES)
@@ -1261,7 +1252,7 @@ class StreamsAudio:
         except aiohttp.ClientError as err:
             return await self._handle_client_error_for_radio_stream(url, err, stream_type)
 
-        return await self._cache_radio_result(url, stream_type, station_codec=station_codec)
+        return await self._cache_radio_result(url, stream_type)
 
     async def get_icy_radio_stream(
         self, url: str, streamdetails: StreamDetails
@@ -4296,10 +4287,9 @@ class StreamsAudio:
         url: str,
         stream_type: StreamType,
         resolved_url: str | None = None,
-        station_codec: ContentType = ContentType.UNKNOWN,
-    ) -> tuple[str, StreamType, ContentType]:
+    ) -> tuple[str, StreamType]:
         """Cache and return a radio stream resolution result."""
-        result = (resolved_url or url, stream_type, station_codec)
+        result = (resolved_url or url, stream_type)
         await self.mass.cache.set(
             url,
             result,
@@ -4311,7 +4301,7 @@ class StreamsAudio:
 
     async def _handle_client_error_for_radio_stream(
         self, url: str, err: aiohttp.ClientError, fallback_stream_type: StreamType
-    ) -> tuple[str, StreamType, ContentType]:
+    ) -> tuple[str, StreamType]:
         """Handle aiohttp client errors during radio stream resolution."""
         # Prefer the final post-redirect URL: aiohttp follows redirects before raising,
         # but the original url may just point at a redirector rather than the ICY endpoint.
@@ -4348,7 +4338,7 @@ class StreamsAudio:
         # a connection that failed, such as a DNS lookup, says nothing about the stream itself,
         # so it is probed again on the next start rather than streamed without metadata for hours
         if isinstance(err, aiohttp.ClientConnectionError):
-            return (validate_url, fallback_stream_type, ContentType.UNKNOWN)
+            return (validate_url, fallback_stream_type)
         return await self._cache_radio_result(url, fallback_stream_type, resolved_url=validate_url)
 
     async def _get_stream_details(
@@ -5802,14 +5792,9 @@ class StreamsAudio:
             and isinstance(streamdetails.path, str)
         ):
             return
-        resolved_url, stream_type, station_codec = await self.resolve_radio_stream(
-            streamdetails.path
-        )
+        resolved_url, stream_type = await self.resolve_radio_stream(streamdetails.path)
         streamdetails.path = resolved_url
         streamdetails.stream_type = stream_type
-        # what the station states it sends, ahead of ffmpeg filling it in once it plays
-        if streamdetails.audio_format.content_type == ContentType.UNKNOWN:
-            streamdetails.audio_format.content_type = station_codec
         # Set up metadata monitoring callback for HLS radio streams, if not already set
         if stream_type == StreamType.HLS and not streamdetails.stream_metadata_update_callback:
             streamdetails.stream_metadata_update_callback = partial(self._update_hls_radio_metadata)

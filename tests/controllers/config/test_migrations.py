@@ -480,7 +480,7 @@ def test_migrate_prefer_wav_moves_the_switch_to_the_live_source_quality() -> Non
                     "hide_in_ui": True,
                 },
             },
-            "sonos_player": {"provider": "sonos", "values": {"prefer_wav_for_live_sources": True}},
+            "heos_player": {"provider": "heos", "values": {"prefer_wav_for_live_sources": True}},
         },
         "player_protocols": {
             "cast_1": {"provider": "chromecast", "values": {"prefer_wav_for_live_sources": True}},
@@ -495,7 +495,7 @@ def test_migrate_prefer_wav_moves_the_switch_to_the_live_source_quality() -> Non
         "dlna_1||protocol||live_source_playback_quality": "same_as_playback_quality",
         "hide_in_ui": True,
     }
-    assert data["players"]["sonos_player"]["values"] == {
+    assert data["players"]["heos_player"]["values"] == {
         "live_source_playback_quality": "lossless_uncompressed"
     }
     protocols = data["player_protocols"]
@@ -508,6 +508,35 @@ def test_migrate_prefer_wav_moves_the_switch_to_the_live_source_quality() -> Non
     migrated = deepcopy(data)
     assert _migrate_prefer_wav_to_live_source_quality(data) is False
     assert data == migrated
+
+
+def test_migrate_prefer_wav_drops_the_switch_of_a_sonos_speaker() -> None:
+    """A Sonos speaker only plays a live source compressed, so its switch moves nowhere."""
+    data: dict[str, Any] = {
+        "players": {
+            "up_1": {
+                "provider": "universal_player",
+                "values": {
+                    "sonos_1||protocol||prefer_wav_for_live_sources": False,
+                    "s1_1||protocol||prefer_wav_for_live_sources": False,
+                },
+            },
+        },
+        "player_protocols": {
+            "sonos_1": {"provider": "sonos", "values": {"prefer_wav_for_live_sources": False}},
+            "s1_1": {"provider": "sonos_s1", "values": {"prefer_wav_for_live_sources": False}},
+        },
+    }
+
+    assert _migrate_prefer_wav_to_live_source_quality(data) is True
+
+    assert data["players"]["up_1"]["values"] == {
+        "s1_1||protocol||live_source_playback_quality": "same_as_playback_quality",
+    }
+    assert data["player_protocols"]["sonos_1"]["values"] == {}
+    assert data["player_protocols"]["s1_1"]["values"] == {
+        "live_source_playback_quality": "same_as_playback_quality"
+    }
 
 
 def test_migrate_prefer_wav_drops_odd_values_and_keeps_a_set_choice() -> None:

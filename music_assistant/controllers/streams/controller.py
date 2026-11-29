@@ -3529,7 +3529,8 @@ class StreamsController(CoreController):
         if media.media_type != MediaType.RADIO or not media.source_id or not media.queue_item_id:
             return False
         queue_item = self.mass.player_queues.get_item(media.source_id, media.queue_item_id)
-        # the stream details of an item are loaded once it starts or is up next
+        # the stream details of an item are loaded once it starts or is up next; an item
+        # that starts has been probed by then, so the codec it really sends is known
         if queue_item is None or queue_item.streamdetails is None:
             return False
         audio_format = queue_item.streamdetails.audio_format
