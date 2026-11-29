@@ -461,19 +461,23 @@ class PodcastsController(MediaControllerBase[Podcast]):
         self._apply_resume_row(episode, rows[0] if rows else None)
 
     @staticmethod
-    def episode_count_to_store(stored: int, provided: int | None, linked_services: int) -> int:
+    def episode_count_to_store(
+        stored: int, provided: int | None, provider_mappings: Iterable[ProviderMapping]
+    ) -> int:
         """
         Return the episode count to store for a library podcast.
 
         :param stored: The episode count the library holds now, 0 when unknown.
         :param provided: The episode count a music service gives, None or 0 when unknown.
-        :param linked_services: The number of music services the podcast is linked to.
+        :param provider_mappings: The podcast's provider mappings.
         """
         if not provided:
             return stored
         # services count a podcast's episodes their own way: the highest count wins, so the
-        # number does not flip between them
-        return provided if linked_services <= 1 else max(stored, provided)
+        # number does not flip between them; accounts on one service count as one
+        if len({mapping.provider_domain for mapping in provider_mappings}) <= 1:
+            return provided
+        return max(stored, provided)
 
     async def _assemble_versions(
         self, item_id: str, provider_instance_id_or_domain: str
@@ -551,7 +555,7 @@ class PodcastsController(MediaControllerBase[Podcast]):
                 "total_episodes": self.episode_count_to_store(
                     cur_item.total_episodes or 0,
                     update.total_episodes,
-                    len(provider_mappings),
+                    provider_mappings,
                 ),
                 "search_name": create_safe_string(name, True, True),
                 "search_sort_name": create_safe_string(sort_name or "", True, True),

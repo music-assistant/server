@@ -2325,7 +2325,7 @@ class MusicProvider(MediaCatalogMixin, RecommendationsMixin, AudioStreamMixin, P
                         or self.mass.music.podcasts.episode_count_to_store(
                             sync_details.total_episodes,
                             prov_item.total_episodes,
-                            len(sync_details.provider_mappings),
+                            sync_details.provider_mappings,
                         )
                         != sync_details.total_episodes
                     ):

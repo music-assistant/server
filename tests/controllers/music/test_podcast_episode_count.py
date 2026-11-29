@@ -24,6 +24,7 @@ from music_assistant.models.music_provider import MusicProvider
 
 RSS = "podcastfeed--abc"
 SPOTIFY = "spotify--def"
+OTHER_SPOTIFY_ACCOUNT = "spotify--ghi"
 ADDED = datetime(2026, 1, 1, tzinfo=UTC)
 
 
@@ -49,16 +50,17 @@ def _podcast(total_episodes: int | None, *instances: str, provider: str = "libra
 
 
 @pytest.mark.parametrize(
-    ("stored", "provided", "linked_services", "expected"),
+    ("stored", "provided", "instances", "expected"),
     [
-        (40, 100, 1, 100),
-        (100, 90, 1, 90),
-        (40, None, 1, 40),
-        (40, 0, 1, 40),
-        (0, 100, 1, 100),
-        (261, 255, 2, 261),
-        (255, 261, 2, 261),
-        (261, None, 2, 261),
+        (40, 100, (RSS,), 100),
+        (100, 90, (RSS,), 90),
+        (40, None, (RSS,), 40),
+        (40, 0, (RSS,), 40),
+        (0, 100, (RSS,), 100),
+        (261, 255, (RSS, SPOTIFY), 261),
+        (255, 261, (RSS, SPOTIFY), 261),
+        (261, None, (RSS, SPOTIFY), 261),
+        (100, 90, (SPOTIFY, OTHER_SPOTIFY_ACCOUNT), 90),
     ],
     ids=[
         "new episodes published",
@@ -69,13 +71,15 @@ def _podcast(total_episodes: int | None, *instances: str, provider: str = "libra
         "lower count from a second service",
         "higher count from a second service",
         "second service does not know the count",
+        "two accounts on one service",
     ],
 )
 def test_episode_count_to_store(
-    stored: int, provided: int | None, linked_services: int, expected: int
+    stored: int, provided: int | None, instances: tuple[str, ...], expected: int
 ) -> None:
     """A service's count replaces the stored one; with two services the highest count wins."""
-    assert PodcastsController.episode_count_to_store(stored, provided, linked_services) == expected
+    mappings = [_mapping(instance) for instance in instances]
+    assert PodcastsController.episode_count_to_store(stored, provided, mappings) == expected
 
 
 def _podcasts_controller(stored: Podcast) -> tuple[PodcastsController, AsyncMock]:
@@ -168,6 +172,11 @@ def _sync_details(total_episodes: int, *instances: str) -> PodcastSyncDetails:
         (_sync_details(40, RSS), _podcast(None, RSS, provider=RSS), False),
         (_sync_details(261, RSS, SPOTIFY), _podcast(255, RSS, provider=RSS), False),
         (_sync_details(255, RSS, SPOTIFY), _podcast(261, RSS, provider=RSS), True),
+        (
+            _sync_details(100, SPOTIFY, OTHER_SPOTIFY_ACCOUNT),
+            _podcast(90, SPOTIFY, provider=SPOTIFY),
+            True,
+        ),
     ],
     ids=[
         "new episodes published",
@@ -175,6 +184,7 @@ def _sync_details(total_episodes: int, *instances: str) -> PodcastSyncDetails:
         "count unknown",
         "lower count from a second service",
         "higher count from a second service",
+        "episodes removed on one service with two accounts",
     ],
 )
 async def test_library_sync_saves_a_changed_episode_count(
