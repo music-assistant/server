@@ -541,7 +541,7 @@ class QueueLoaderMixin(_PlayerQueuesBase):
         streamdetails = queue_item.streamdetails
         if streamdetails is None or not streamdetails.duration:
             return
-        duration = int(streamdetails.duration)
+        duration = streamdetails.duration
         if not self._set_missing_duration(queue_item, duration):
             return
         if uri := getattr(queue_item.media_item, "uri", None):
@@ -619,7 +619,7 @@ class QueueLoaderMixin(_PlayerQueuesBase):
                 # a chapter timer pinned before the chapters were known stops at the item end
                 self._repin_sleep_timer(queue_item.queue_id)
 
-    def _set_missing_duration(self, queue_item: QueueItem, duration: int) -> bool:
+    def _set_missing_duration(self, queue_item: QueueItem, duration: float) -> bool:
         """
         Fill in the duration of a queue item and its media item, leaving known ones alone.
 

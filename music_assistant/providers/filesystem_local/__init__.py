@@ -1243,7 +1243,7 @@ class LocalFileSystemProvider(MusicProvider):
             track = await self.get_track(file_path)
             title = sanitize_m3u_value(track.name)
             playlist_data += (
-                f"\n#EXTINF:{track.duration or 0},{title}\n{sanitize_m3u_value(file_path)}\n"
+                f"\n#EXTINF:{round(track.duration)},{title}\n{sanitize_m3u_value(file_path)}\n"
             )
 
         # write playlist file (always in utf-8)

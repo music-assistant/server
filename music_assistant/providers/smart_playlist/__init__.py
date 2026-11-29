@@ -653,7 +653,7 @@ class SmartPlaylistProvider(PluginProvider):
         # Override limit so count reflects all matching tracks, not just the playback limit.
         parsed_rules.limit = FETCH_LIMIT
         tracks = await self._evaluate_rules(parsed_rules)
-        duration = sum(t.duration or 0 for t in tracks)
+        duration = round(sum(t.duration or 0 for t in tracks))
         return {"count": len(tracks), "duration_seconds": duration}
 
     async def preview_tracks(

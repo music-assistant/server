@@ -52,6 +52,7 @@ from music_assistant.providers.msx_bridge.http_server import MSXHTTPServer
 from music_assistant.providers.msx_bridge.mappers import map_track_to_msx
 from music_assistant.providers.msx_bridge.player import MSXPlayer
 from music_assistant.providers.msx_bridge.provider import MSXBridgeProvider
+from music_assistant.providers.msx_bridge.queue_handshake import queue_items_to_tracks
 
 from .factories import album as make_album
 from .factories import artist as make_artist
@@ -2460,6 +2461,48 @@ def test_format_msx_track_duration_only(provider: MSXBridgeProvider) -> None:
     item = map_track_to_msx(track, "http://localhost", "msx_test", provider, context_uri=track.uri)
     assert item.title_header == "{txt:msx-white:Test Track}"
     assert item.title_footer == "3:00"
+
+
+@pytest.mark.parametrize(
+    ("duration", "footer", "seconds"),
+    [
+        (180, "Test Artist · 3:00", 180),
+        (180.0, "Test Artist · 3:00", 180),
+        (180.6, "Test Artist · 3:01", 181),
+    ],
+)
+def test_format_msx_track_shows_whole_seconds(
+    provider: MSXBridgeProvider, duration: float, footer: str, seconds: int
+) -> None:
+    """A whole duration reads as before, one with a fraction as the nearest second."""
+    track = _make_track()
+    track.duration = duration
+    assert track.uri is not None
+
+    item = map_track_to_msx(track, "http://localhost", "msx_test", provider, context_uri=track.uri)
+
+    assert item.title_footer == footer
+    assert item.duration == seconds
+    assert type(item.duration) is int
+
+
+@pytest.mark.parametrize(("duration", "seconds"), [(180, 180), (180.0, 180), (180.6, 181)])
+def test_track_api_and_native_playlist_hold_whole_seconds(
+    provider: MSXBridgeProvider, duration: float, seconds: int
+) -> None:
+    """The TV gets a whole duration as it is, one with a fraction as the nearest second."""
+    queue_item = _make_queue_item("library://track/1")
+    queue_item.duration = duration
+    assert isinstance(queue_item.media_item, Track)
+    queue_item.media_item.duration = duration
+
+    (playlist_track,) = queue_items_to_tracks([queue_item])
+    formatted = MSXHTTPServer(provider, 0)._format_track(queue_item.media_item)["duration"]
+
+    assert playlist_track.duration == seconds
+    assert type(playlist_track.duration) is int
+    assert formatted == seconds
+    assert type(formatted) is int
 
 
 # --- Async iteration helpers for stream mocking ---

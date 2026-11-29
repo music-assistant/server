@@ -9,6 +9,7 @@ provides a full MusicAssistant instance with a real cache database.
 
 from __future__ import annotations
 
+import pytest
 from music_assistant_models.enums import MediaType
 from music_assistant_models.media_items import ItemMapping, PodcastEpisode, ProviderMapping
 
@@ -44,14 +45,18 @@ def _uri(episode: PodcastEpisode) -> str:
     return episode.uri
 
 
-async def test_probed_duration_is_restored_on_a_durationless_episode(mass: MusicAssistant) -> None:
+@pytest.mark.parametrize("duration", [2700, 2700.4])
+async def test_probed_duration_is_restored_on_a_durationless_episode(
+    mass: MusicAssistant, duration: float
+) -> None:
     """An episode without a duration gets the one probed during an earlier playback."""
     episode = _episode("ep-restore")
-    await store_probed_duration(mass, _uri(episode), 2700)
+    await store_probed_duration(mass, _uri(episode), duration)
 
     await mass.music.podcasts._restore_probed_duration(episode)
 
-    assert episode.duration == 2700
+    assert episode.duration == duration
+    assert type(episode.duration) is type(duration)
 
 
 async def test_probed_duration_does_not_replace_the_feeds_duration(mass: MusicAssistant) -> None:
