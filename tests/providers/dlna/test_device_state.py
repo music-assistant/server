@@ -375,7 +375,12 @@ async def _play_media(player: DLNAPlayer, device: MagicMock) -> None:
     player.mass.streams.stream_url_serves_as_file = MagicMock(  # type: ignore[method-assign]
         return_value=False
     )
-    for command in ("async_stop", "async_set_transport_uri", "async_wait_for_can_play"):
+    for command in (
+        "async_stop",
+        "async_set_next_transport_uri",
+        "async_set_transport_uri",
+        "async_wait_for_can_play",
+    ):
         setattr(device, command, AsyncMock())
     device.async_play = AsyncMock()
     with patch.object(DLNAPlayer, "update_state"):
