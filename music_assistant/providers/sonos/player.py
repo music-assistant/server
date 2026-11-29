@@ -71,6 +71,7 @@ from music_assistant.models.player_protocol import AnnouncementFeature, PlayerPr
 from music_assistant.providers.sonos.const import (
     AMP_MODEL,
     AUDIO_IN_SERVICE,
+    CONF_EAC3_PASSTHROUGH,
     CONF_SHOW_DEVICE_SETTINGS,
     DEVICE_FEATURE_PORTABLE,
     DEVICE_FEATURE_WAKEABLE,
@@ -518,7 +519,31 @@ class SonosPlayer(PlayerProtocol):
                 type=ConfigEntryType.BOOLEAN,
                 default_value=False,
             ),
+            *(
+                [
+                    ConfigEntry(
+                        key=CONF_EAC3_PASSTHROUGH,
+                        type=ConfigEntryType.BOOLEAN,
+                        default_value=False,
+                        advanced=True,
+                    )
+                ]
+                if self.is_home_theater
+                else []
+            ),
         ]
+
+    @property
+    def is_home_theater(self) -> bool:
+        """Return whether the speaker is a home theater speaker (it plays TV audio)."""
+        return SonosCapability.HT_PLAYBACK in self.discovery_info["device"].get("capabilities", [])
+
+    @property
+    def eac3_passthrough_enabled(self) -> bool:
+        """Return whether local E-AC-3 files go to this speaker untouched."""
+        enabled = self.mass.config.get_protocol_value(self.protocol_id, CONF_EAC3_PASSTHROUGH)
+        # opt-in only: anything but an explicit True leaves every track on the regular path
+        return enabled is True and self.is_home_theater
 
     async def on_detach(self) -> None:
         """Handle logic when the protocol is detached from its player."""
@@ -921,10 +946,14 @@ class SonosPlayer(PlayerProtocol):
             cloud_queue_url = (
                 f"{self.mass.streams.base_url}/sonos_queue/{self._queue_url_id()}/v2.3/"
             )
+            start_position_millis = (
+                None if self._flow_media else await self._untouched_start_position(media)
+            )
             try:
                 await self.group_controller.play_cloud_queue(
                     cloud_queue_url,
                     item_id=self.wire_item_id(loaded_item_id),
+                    position_millis=start_position_millis,
                     on_session=_load_starts,
                 )
             except (Exception, asyncio.CancelledError) as err:
@@ -2636,7 +2665,30 @@ class SonosPlayer(PlayerProtocol):
         media.uri = await self.mass.streams.resolve_stream_url(
             self._queue_url_id(), media, queue_index=queue_index
         )
+        # a flow stream carries more than one track, which no single file can stand in for
+        if (
+            self.eac3_passthrough_enabled
+            and not self._is_flow_url(media.uri)
+            and (
+                passthrough_url := await cast(
+                    "SonosPlayerProvider", self._provider
+                ).passthrough.passthrough_url(self, queue_item, queue_index)
+            )
+        ):
+            media.uri = passthrough_url
         return media
+
+    async def _untouched_start_position(self, media: PlayerMedia) -> int | None:
+        """Return where the speaker starts in the untouched file of loaded media, if not at 0."""
+        if not self.eac3_passthrough_enabled or not media.source_id:
+            return None
+        if (
+            queue_item := self.mass.player_queues.get_item(media.source_id, media.queue_item_id)
+        ) is None:
+            return None
+        return await cast("SonosPlayerProvider", self._provider).passthrough.take_start_position(
+            self, queue_item
+        )
 
     def _airplay_output(self) -> PlayerProtocol | None:
         """

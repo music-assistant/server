@@ -1,5 +1,9 @@
 {
   "config_entries": {
+    "eac3_passthrough": {
+      "label": "Play local Dolby Atmos (E-AC-3) files untouched (experimental)",
+      "description": "Hand local E-AC-3 tracks in an M4A/MP4 file to the speaker as they are, so it decodes the Dolby Atmos layer itself. Volume normalization, DSP and crossfade do not apply to these tracks."
+    },
     "live_source_playback_quality": {
       "disabled_reasons": {
         "same_as_playback_quality": "This speaker can only play live sources compressed.",

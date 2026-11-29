@@ -2883,6 +2883,8 @@
   "provider.sonic_similarity.config_entries.similar_tracks_preset.options.vibe": "Vibe (mood + timbre)",
   "provider.sonic_similarity.errors.clap_index_unavailable": "The Character index is not available; check the provider logs and reload the provider before rebuilding.",
   "provider.sonic_similarity.manifest.description": "Powers library-wide Similar Tracks, radio mode, and a discover-page row using local audio signatures. Requires both sonic_analysis (perceptual scalars + CLAP embedding) and smart_fades (BPM + musical key) — vector assembly skips tracks missing either signal.",
+  "provider.sonos.config_entries.eac3_passthrough.description": "Hand local E-AC-3 tracks in an M4A/MP4 file to the speaker as they are, so it decodes the Dolby Atmos layer itself. Volume normalization, DSP and crossfade do not apply to these tracks.",
+  "provider.sonos.config_entries.eac3_passthrough.label": "Play local Dolby Atmos (E-AC-3) files untouched (experimental)",
   "provider.sonos.config_entries.live_source_playback_quality.disabled_reasons.lossless_compressed": "This speaker can only play live sources compressed.",
   "provider.sonos.config_entries.live_source_playback_quality.disabled_reasons.lossless_uncompressed": "This speaker can only play live sources compressed.",
   "provider.sonos.config_entries.live_source_playback_quality.disabled_reasons.same_as_playback_quality": "This speaker can only play live sources compressed.",
