@@ -103,7 +103,7 @@ transformers==5.23.0
 usearch==2.26.6
 uv>=0.8.0
 websocket-client==1.9.2
-wiim==0.3.1
+wiim==0.4.1
 xmltodict==1.0.4
 ya-dialogs-api==2.4.0
 ya-passport-auth[ma]==2.2.0
