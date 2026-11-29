@@ -1563,7 +1563,7 @@ def test_remote_seek_settles_before_seeking() -> None:
     """A scrub on the receiver seeks the player once the drag settled, in whole seconds."""
     prov, airplay_player = _remote_command_player(None)
 
-    prov.handle_remote_command(airplay_player, AirPlayRemoteCommand.SEEK, 83_600)
+    prov.handle_remote_command(airplay_player, AirPlayRemoteCommand.SEEK, position_ms=83_600)
 
     mass = cast("MagicMock", prov.mass)
     mass.call_later.assert_called_once_with(

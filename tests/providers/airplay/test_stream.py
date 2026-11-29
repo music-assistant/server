@@ -820,7 +820,7 @@ async def test_stdout_reader_dispatches_remote_events_once() -> None:
 
     assert player.provider.handle_remote_command.call_args_list == [
         *(call(player, command) for command in commands),
-        call(player, AirPlayRemoteCommand.SEEK, 83250),
+        call(player, AirPlayRemoteCommand.SEEK, position_ms=83250),
         call(player, AirPlayRemoteCommand.SKIP, interval_ms=30000),
     ]
 
@@ -863,8 +863,8 @@ def test_a_repeated_remote_seek_is_dispatched_once() -> None:
     stream._parse_remote_event("[EVENT] remote command=seek position_ms=90000")
 
     assert player.provider.handle_remote_command.call_args_list == [
-        call(player, AirPlayRemoteCommand.SEEK, 83250),
-        call(player, AirPlayRemoteCommand.SEEK, 90000),
+        call(player, AirPlayRemoteCommand.SEEK, position_ms=83250),
+        call(player, AirPlayRemoteCommand.SEEK, position_ms=90000),
     ]
 
 
@@ -882,8 +882,8 @@ def test_a_remote_seek_that_keeps_repeating_is_dispatched_once() -> None:
             stream._parse_remote_event("[EVENT] remote command=seek position_ms=83250")
 
     assert player.provider.handle_remote_command.call_args_list == [
-        call(player, AirPlayRemoteCommand.SEEK, 83250),
-        call(player, AirPlayRemoteCommand.SEEK, 83250),
+        call(player, AirPlayRemoteCommand.SEEK, position_ms=83250),
+        call(player, AirPlayRemoteCommand.SEEK, position_ms=83250),
     ]
 
 

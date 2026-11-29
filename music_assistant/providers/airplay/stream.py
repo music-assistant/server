@@ -1473,7 +1473,9 @@ class AirPlayStream:
         if position_ms == last_target and now - last_at < AIRPLAY_REMOTE_SEEK_REPEAT_SECONDS:
             return
         prov = cast("AirPlayProvider", self.prov)
-        prov.handle_remote_command(self.player, AirPlayRemoteCommand.SEEK, int(position_ms))
+        prov.handle_remote_command(
+            self.player, AirPlayRemoteCommand.SEEK, position_ms=int(position_ms)
+        )
 
     def _parse_remote_skip(self, arguments: list[str]) -> None:
         """Dispatch a skip forward or back asked of the receiver."""
