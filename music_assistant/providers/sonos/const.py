@@ -123,6 +123,8 @@ SUB_CROSSOVER_RANGE = OptionRange(50, 110)
 SURROUND_LEVEL_RANGE = OptionRange(-15, 15)
 # player config: offer the options the speaker sends no events for, which are polled
 CONF_SHOW_DEVICE_SETTINGS = "show_device_settings"
+# player config: hand local E-AC-3 (Dolby Atmos) files to a home theater speaker untouched
+CONF_EAC3_PASSTHROUGH = "eac3_passthrough"
 
 # UPnP requests to a speaker stop after this many timeouts in a row, until a reconnect:
 # the player poll loop of all players waits for each request

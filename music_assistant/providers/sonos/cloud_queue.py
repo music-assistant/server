@@ -17,6 +17,7 @@ from music_assistant_models.errors import InvalidDataError
 from music_assistant.constants import MASS_LOGO_ONLINE, VERBOSE_LOG_LEVEL
 from music_assistant.helpers.audio import get_mime_type
 
+from .passthrough import PASSTHROUGH_CONTENT_TYPE, is_passthrough_url
 from .player import SonosPlayer, SonosQueueWindow
 
 if TYPE_CHECKING:
@@ -256,12 +257,15 @@ class SonosCloudQueue:
         # the speaker tracks its position within the audio we serve, which is
         # shorter than the media item when playback starts at a seek position
         duration = media.stream_duration or media.duration
+        is_passthrough = is_passthrough_url(media.uri)
         item: dict[str, Any] = {
             "id": wire_id or media.uri,
             "track": {
                 "type": "track",
                 "mediaUrl": media.uri,
-                "contentType": get_mime_type(media.uri.split(".")[-1]),
+                "contentType": PASSTHROUGH_CONTENT_TYPE
+                if is_passthrough
+                else get_mime_type(media.uri.split(".")[-1]),
                 "service": {"name": "Music Assistant", "id": "mass"},
                 "name": media.title,
                 "imageUrl": media.image_url,
@@ -278,7 +282,7 @@ class SonosCloudQueue:
                 else None,
             },
         }
-        if player.is_served_as_file(media.queue_item_id):
+        if is_passthrough or player.is_served_as_file(media.queue_item_id):
             item["policies"] = {"canSeek": True}
         return item
 
