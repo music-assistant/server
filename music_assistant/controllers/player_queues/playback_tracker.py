@@ -472,8 +472,11 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
         if queue_data.flow_started_over == session_id:
             return True
         if (
-            player.corrected_elapsed_time or 0
-        ) >= FLOW_STARTED_OVER_POSITION or reported_index == queue.current_index:
+            (player.corrected_elapsed_time or 0) >= FLOW_STARTED_OVER_POSITION
+            or reported_index is None
+            or queue.current_index is None
+            or reported_index >= queue.current_index
+        ):
             return False
         # a player that treats the flow stream as a radio station plays it again from 0 s
         # once it ran out, before its request for more of it fails
