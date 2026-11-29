@@ -232,10 +232,26 @@ def test_player_plays_live_sources_uncompressed_by_default(
     assert protocol.default_live_source_quality is PlaybackQuality.LOSSLESS_UNCOMPRESSED
 
 
-def test_sonos_plays_live_sources_as_mp3_only() -> None:
-    """A Sonos speaker plays no lossless stream without an end from its stream url."""
+def test_sonos_plays_live_sources_as_wav_or_mp3() -> None:
+    """A Sonos speaker plays a live source uncompressed by default, or compressed: never as FLAC."""
     protocol = SonosPlayer.__new__(SonosPlayer)
 
-    assert protocol.live_source_codecs == {PlaybackQuality.COMPRESSED: ContentType.MP3}
-    assert protocol.default_live_source_quality is PlaybackQuality.COMPRESSED
+    assert protocol.live_source_codecs == {
+        PlaybackQuality.LOSSLESS_UNCOMPRESSED: ContentType.WAV,
+        PlaybackQuality.COMPRESSED: ContentType.MP3,
+    }
+    assert protocol.default_live_source_quality is PlaybackQuality.LOSSLESS_UNCOMPRESSED
     assert protocol.live_sources_can_follow_playback_quality is False
+
+
+@pytest.mark.parametrize(
+    ("codec", "head_start"),
+    [(ContentType.WAV, 1), (ContentType.PCM_S16LE, 1), (ContentType.MP3, 0)],
+)
+def test_sonos_starts_a_lossless_live_stream_a_second_ahead(
+    codec: ContentType, head_start: float
+) -> None:
+    """A speaker gives up on a lossless stream with nothing ahead; MP3 is left as it comes."""
+    protocol = SonosPlayer.__new__(SonosPlayer)
+
+    assert protocol.live_stream_head_start(codec) == head_start

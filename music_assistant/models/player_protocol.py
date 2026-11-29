@@ -373,6 +373,19 @@ class PlayerProtocol(ABC):
             return self._radio_codec(station_is_lossy)
         return self.output_codec
 
+    def live_stream_head_start(self, codec: ContentType) -> float:
+        """
+        Return the seconds of silence a live stream in the given codec starts with for this player.
+
+        A live stream, such as that of a live source, has no audio ahead of itself when it
+        starts. A player that needs some gets this much silence first, and silence again
+        whenever the stream falls under half of that ahead of real time. The default, 0, sends a
+        live stream as it comes.
+
+        :param codec: The codec the player is streamed in.
+        """
+        return 0
+
     def has_received_next_item(self, queue_item: QueueItem) -> bool:
         """
         Return whether the player already holds the given queue item as the one it plays next.
