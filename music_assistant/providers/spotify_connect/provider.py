@@ -1533,6 +1533,14 @@ class SpotifyConnectProvider(PluginProvider):
         """
         was_playing = daemon.playing
         daemon.set_playing(playing)
+        if playing != was_playing and (
+            player_id := daemon.in_use_by_player or daemon.active_player_id
+        ):
+            # the player keeps its own copy of the position until told it changed:
+            # counted on from the pause, a resume would add the paused time to it. A
+            # pause that stopped the player dropped the stream's claim, so a resume
+            # finds the player as the active one
+            self.mass.players.trigger_player_update(player_id)
         if not playing:
             # a re-sync waits for audio a paused source no longer delivers; it stays owed
             self.mass.cancel_task(f"spotify_connect_resync_{daemon.player_id}")

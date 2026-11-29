@@ -12,7 +12,7 @@ import asyncio
 import contextlib
 import time
 from typing import TYPE_CHECKING, Any, cast
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import pytest
 from music_assistant_models.enums import (
@@ -1695,6 +1695,28 @@ async def test_selecting_the_source_does_not_resync_the_player() -> None:
     await _let_the_resync_run()
 
     resync.assert_not_awaited()
+
+
+async def test_a_pause_and_a_resume_refresh_the_players_position() -> None:
+    """The player is told the position moved, so a resume does not count the paused time."""
+    provider, daemon, mass = _make_provider(FakeBackend(), playing=True, active_player_id="player1")
+    daemon.in_use_by_player = "player1"
+
+    provider._set_play_state(daemon, playing=False)
+    provider._set_play_state(daemon, playing=True)
+    provider._set_play_state(daemon, playing=True)
+
+    assert mass.players.trigger_player_update.call_args_list == [call("player1"), call("player1")]
+
+
+async def test_a_resume_after_a_pause_stop_refreshes_the_active_player() -> None:
+    """A pause that stopped the player dropped the stream's claim; the active player is told."""
+    provider, daemon, mass = _make_provider(FakeBackend(), active_player_id="player1")
+    daemon.in_use_by_player = None
+
+    provider._set_play_state(daemon, playing=True)
+
+    mass.players.trigger_player_update.assert_called_once_with("player1")
 
 
 async def test_a_start_settles_a_resync_owed_from_a_seek_while_paused() -> None:
