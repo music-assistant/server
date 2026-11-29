@@ -103,7 +103,7 @@ async def test_playlist_is_unwrapped_from_the_probe_response(
 
     result = await audio.resolve_radio_stream("http://radio.example.com/station.pls")
 
-    assert result == ("http://radio.example.com/stream", StreamType.ICY)
+    assert result == ("http://radio.example.com/stream", StreamType.ICY, ContentType.UNKNOWN)
     assert requested == [
         "http://radio.example.com/station.pls",
         "http://radio.example.com/stream",
@@ -120,7 +120,7 @@ async def test_hls_playlist_resolves_as_hls(monkeypatch: pytest.MonkeyPatch) -> 
 
     result = await audio.resolve_radio_stream("http://radio.example.com/live")
 
-    assert result == ("http://radio.example.com/live", StreamType.HLS)
+    assert result == ("http://radio.example.com/live", StreamType.HLS, ContentType.UNKNOWN)
     cast("MagicMock", audio.mass).http_session.get.assert_not_called()
 
 
@@ -145,7 +145,7 @@ async def test_hls_without_version_tag_still_resolves_as_hls(
 
     result = await audio.resolve_radio_stream(url)
 
-    assert result == (url, StreamType.HLS)
+    assert result == (url, StreamType.HLS, ContentType.UNKNOWN)
 
 
 @pytest.mark.asyncio
@@ -159,7 +159,7 @@ async def test_content_type_is_matched_case_insensitively(
 
     result = await audio.resolve_radio_stream("http://radio.example.com/live")
 
-    assert result == ("http://radio.example.com/live", StreamType.HLS)
+    assert result == ("http://radio.example.com/live", StreamType.HLS, ContentType.UNKNOWN)
 
 
 @pytest.mark.asyncio
@@ -237,7 +237,7 @@ async def test_failed_connection_streams_directly_without_caching(
 
     result = await audio.resolve_radio_stream("http://radio.example.com/stream")
 
-    assert result == ("http://radio.example.com/stream", StreamType.HTTP)
+    assert result == ("http://radio.example.com/stream", StreamType.HTTP, ContentType.UNKNOWN)
     assert cast("MagicMock", audio.mass).cache.set.called is cached
 
 
@@ -319,3 +319,89 @@ async def test_resumed_station_keeps_its_stored_details_when_the_check_fails(
     assert result is stored
     assert result.stream_type == StreamType.HTTP
     assert result.path == _RADIO_URL
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("content_type", "codec"),
+    [
+        ("audio/mpeg", ContentType.MP3),
+        ("Audio/AACP", ContentType.AAC),
+        ("audio/aac; charset=utf-8", ContentType.AAC),
+        ("audio/ogg", ContentType.UNKNOWN),
+        ("audio/flac", ContentType.UNKNOWN),
+        ("application/octet-stream", ContentType.UNKNOWN),
+    ],
+)
+async def test_station_codec_comes_from_a_clear_lossy_media_type(
+    monkeypatch: pytest.MonkeyPatch, content_type: str, codec: ContentType
+) -> None:
+    """Only a media type that clearly names a lossy codec tells what the station sends."""
+    audio = _streams_audio()
+    response = _FakeConnCtx({"content-type": content_type, "icy-metaint": "16000"})
+    monkeypatch.setattr(audio, "_connect_radio_stream", lambda *_args, **_kwargs: response)
+
+    result = await audio.resolve_radio_stream(_RADIO_URL)
+
+    assert result == (_RADIO_URL, StreamType.ICY, codec)
+    cache_set = cast("MagicMock", audio.mass).cache.set
+    assert cache_set.await_args.args[1] == (_RADIO_URL, StreamType.ICY, codec)
+
+
+@pytest.mark.asyncio
+async def test_cached_station_keeps_its_codec(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A station resolved before answers from the cache, codec included."""
+    audio = _streams_audio()
+    cast("MagicMock", audio.mass).cache.get = AsyncMock(return_value=[_RADIO_URL, "icy", "mp3"])
+    connect = MagicMock()
+    monkeypatch.setattr(audio, "_connect_radio_stream", connect)
+
+    result = await audio.resolve_radio_stream(_RADIO_URL)
+
+    assert result == (_RADIO_URL, StreamType.ICY, ContentType.MP3)
+    connect.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_station_cached_without_its_codec_is_resolved_again(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A cached result that holds no codec is checked against the station once more."""
+    audio = _streams_audio()
+    cast("MagicMock", audio.mass).cache.get = AsyncMock(return_value=[_RADIO_URL, "icy"])
+    response = _FakeConnCtx({"content-type": "audio/mpeg", "icy-metaint": "16000"})
+    monkeypatch.setattr(audio, "_connect_radio_stream", lambda *_args, **_kwargs: response)
+
+    result = await audio.resolve_radio_stream(_RADIO_URL)
+
+    assert result == (_RADIO_URL, StreamType.ICY, ContentType.MP3)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("declared", "expected"),
+    [
+        (ContentType.UNKNOWN, ContentType.MP3),
+        (ContentType.FLAC, ContentType.FLAC),
+    ],
+)
+async def test_station_codec_fills_in_only_what_the_provider_left_unknown(
+    monkeypatch: pytest.MonkeyPatch, declared: ContentType, expected: ContentType
+) -> None:
+    """The codec the station states is kept on stream details that declare none of their own."""
+    audio = _streams_audio()
+    response = _FakeConnCtx({"content-type": "audio/mpeg", "icy-metaint": "16000"})
+    monkeypatch.setattr(audio, "_connect_radio_stream", lambda *_args, **_kwargs: response)
+    streamdetails = StreamDetails(
+        provider="tunein",
+        item_id="station",
+        audio_format=AudioFormat(content_type=declared),
+        media_type=MediaType.RADIO,
+        stream_type=StreamType.HTTP,
+        path=_RADIO_URL,
+    )
+
+    await audio._resolve_radio_stream_details(streamdetails)
+
+    assert streamdetails.stream_type == StreamType.ICY
+    assert streamdetails.audio_format.content_type == expected

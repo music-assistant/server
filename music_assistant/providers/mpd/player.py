@@ -23,7 +23,6 @@ from music_assistant_models.errors import PlayerCommandFailed
 from music_assistant_models.player import DeviceInfo, PlayerMedia
 
 from music_assistant.constants import (
-    CONF_ENTRY_PREFER_WAV_FOR_LIVE_SOURCES_DEFAULT_ENABLED,
     CONF_PASSWORD,
     PlaybackQuality,
 )
@@ -140,13 +139,10 @@ class MPDPlayer(PlayerProtocol):
         """Return the playback quality level to use when the user picked none."""
         return PlaybackQuality.COMPRESSED
 
-    async def get_config_entries(self) -> list[ConfigEntry]:
-        """
-        Return player-level config entries.
-
-        :return: List of ConfigEntry objects for this player.
-        """
-        return [CONF_ENTRY_PREFER_WAV_FOR_LIVE_SOURCES_DEFAULT_ENABLED]
+    @property
+    def default_live_source_quality(self) -> PlaybackQuality:
+        """Return the uncompressed level, which plays a live source with the shortest delay."""
+        return PlaybackQuality.LOSSLESS_UNCOMPRESSED
 
     async def on_config_updated(self) -> None:
         """Reconnect to MPD when player configuration changes."""

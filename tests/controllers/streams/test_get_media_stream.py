@@ -1515,8 +1515,8 @@ def _radio_refresh_setup(
     audio = _make_audio_controller()
     cast("MagicMock", audio.mass).get_provider.return_value = provider
 
-    async def _resolve_radio_stream(url: str) -> tuple[str, StreamType]:
-        return url.replace("fresh", "fresh-resolved"), StreamType.HLS
+    async def _resolve_radio_stream(url: str) -> tuple[str, StreamType, ContentType]:
+        return url.replace("fresh", "fresh-resolved"), StreamType.HLS, ContentType.UNKNOWN
 
     monkeypatch.setattr(audio, "resolve_radio_stream", _resolve_radio_stream)
     fake_media_stream, opened_paths = _radio_runs(*runs)

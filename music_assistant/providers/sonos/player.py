@@ -58,7 +58,6 @@ from music_assistant_models.errors import PlayerCommandFailed, PlayerUnavailable
 from music_assistant_models.player import PlayerMedia, PlayerOptionValueType
 
 from music_assistant.constants import (
-    CONF_ENTRY_PREFER_WAV_FOR_LIVE_SOURCES_DEFAULT_ENABLED,
     EXTERNAL_PAUSE_IDLE_TIMEOUT,
     MASS_LOGO_ONLINE,
     VERBOSE_LOG_LEVEL,
@@ -346,6 +345,16 @@ class SonosPlayer(PlayerProtocol):
         return PlaybackQuality.LOSSLESS_UNCOMPRESSED
 
     @property
+    def live_source_codecs(self) -> dict[PlaybackQuality, ContentType]:
+        """Return MP3 only: the speaker plays no endless lossless stream from its stream url."""
+        return {PlaybackQuality.COMPRESSED: ContentType.MP3}
+
+    @property
+    def default_live_source_quality(self) -> PlaybackQuality:
+        """Return the compressed level, the only one the speaker plays a live source in."""
+        return PlaybackQuality.COMPRESSED
+
+    @property
     def can_hand_over_session(self) -> bool:
         """Return whether the sync group this speaker leads plays on when the speaker leaves it."""
         if not self.connected or not self.group_queue_id or not self.client.player.is_coordinator:
@@ -498,7 +507,6 @@ class SonosPlayer(PlayerProtocol):
         # when the user selects fewer rates.
         hi_res = self._attr_device_info.model not in NON_HIRES_MODELS
         return [
-            CONF_ENTRY_PREFER_WAV_FOR_LIVE_SOURCES_DEFAULT_ENABLED,
             create_sample_rates_config_entry(
                 supported_sample_rates=[44100, 48000],
                 supported_bit_depths=[16, 24] if hi_res else [16],
@@ -2525,8 +2533,8 @@ class SonosPlayer(PlayerProtocol):
         is_flow = self._is_flow_url(stream_url)
         if not is_flow and media.media_type not in (MediaType.RADIO, MediaType.AUDIO_SOURCE):
             return SonosRoute.CLOUD_QUEUE
-        # a stream without an end goes by the codec it really gets: a live source can be
-        # sent uncompressed by a setting of its own
+        # a stream without an end goes by the codec it really gets: a radio station or live
+        # source has a playback quality setting of its own
         codec = ContentType.try_parse(urlparse(stream_url).path.rsplit(".", 1)[-1])
         if not codec.is_lossless():
             return SonosRoute.STREAM_URL
@@ -2566,10 +2574,6 @@ class SonosPlayer(PlayerProtocol):
         flow_queue_id = media.source_id if media.source_id and media.queue_item_id else None
         self._flow_queue_id = flow_queue_id
         stream_url = await self.provider.mass.streams.resolve_stream_url(self.protocol_id, media)
-        if media.media_type == MediaType.AUDIO_SOURCE:
-            # the speaker plays no lossless stream without an end from its stream url,
-            # so a live source is asked for as MP3
-            stream_url = stream_url.replace(".flac", ".mp3").replace(".wav", ".mp3")
         if media.source_id and media.queue_item_id:
             object_id = f"mass:{media.source_id}:{media.queue_item_id}"
         else:

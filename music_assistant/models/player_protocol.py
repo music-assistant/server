@@ -49,8 +49,11 @@ from propcache import under_cached_property as cached_property
 from music_assistant.constants import (
     CONF_CACHED_ARP_MAC,
     CONF_FLOW_MODE,
+    CONF_LIVE_SOURCE_PLAYBACK_QUALITY,
     CONF_PLAYBACK_QUALITY,
+    CONF_RADIO_PLAYBACK_QUALITY,
     CONF_SAMPLE_RATES,
+    SAME_AS_PLAYBACK_QUALITY,
     PlaybackQuality,
 )
 
@@ -305,6 +308,55 @@ class PlayerProtocol(ABC):
         if isinstance(conf_quality, str) and conf_quality in codecs:
             return codecs[PlaybackQuality(conf_quality)]
         return codecs.get(self.default_playback_quality) or next(iter(codecs.values()))
+
+    @property
+    def live_source_codecs(self) -> dict[PlaybackQuality, ContentType]:
+        """
+        Return the codec the player is streamed a live source in, for each level it can play one in.
+
+        A live source is a source such as Spotify Connect or AirPlay Receiver that plays on the
+        player. A level left out is listed as unavailable in the setting for live sources. The
+        default is the levels of `playback_quality_codecs` plus uncompressed audio as WAV.
+        """
+        return {
+            PlaybackQuality.LOSSLESS_UNCOMPRESSED: ContentType.WAV,
+            **self.playback_quality_codecs,
+        }
+
+    @property
+    def default_live_source_quality(self) -> PlaybackQuality | None:
+        """
+        Return the playback quality level for a live source when the user picked none.
+
+        None plays a live source in the playback quality of the player, which only a protocol
+        whose `live_source_codecs` hold all of its `playback_quality_codecs` can do.
+        """
+        return None
+
+    @property
+    @final
+    def live_sources_can_follow_playback_quality(self) -> bool:
+        """Return whether a live source can be streamed at every playback quality level."""
+        return self.playback_quality_codecs.items() <= self.live_source_codecs.items()
+
+    @final
+    def output_codec_for(
+        self, media_type: MediaType, station_is_lossy: bool = False
+    ) -> ContentType:
+        """
+        Return the codec the player is streamed a kind of media in.
+
+        A live source and a radio station follow a playback quality setting of their own,
+        anything else the playback quality of the player (see `output_codec`).
+
+        :param media_type: The type of the media to stream.
+        :param station_is_lossy: Whether the radio station is known to send lossy audio.
+        """
+        if media_type == MediaType.AUDIO_SOURCE:
+            return self._live_source_codec()
+        if media_type == MediaType.RADIO:
+            return self._radio_codec(station_is_lossy)
+        return self.output_codec
 
     def has_received_next_item(self, queue_item: QueueItem) -> bool:
         """
@@ -1715,6 +1767,43 @@ class PlayerProtocol(ABC):
         """Trigger a (debounced) state update of the player this protocol is attached to."""
         if self._player is not None:
             self.mass.players.trigger_player_update(self._player.player_id)
+
+    @final
+    def _live_source_codec(self) -> ContentType:
+        """Return the codec the player is streamed a live source in, from its setting for them."""
+        codecs = self.live_source_codecs
+        choice = self._config.get_value(CONF_LIVE_SOURCE_PLAYBACK_QUALITY)
+        if isinstance(choice, str) and choice in codecs:
+            return codecs[PlaybackQuality(choice)]
+        follows = (
+            choice == SAME_AS_PLAYBACK_QUALITY and self.live_sources_can_follow_playback_quality
+        )
+        # a stored value the protocol does not offer falls back to its default
+        default = self.default_live_source_quality
+        if not follows and default is not None and default in codecs:
+            return codecs[default]
+        return self.output_codec
+
+    @final
+    def _radio_codec(self, station_is_lossy: bool) -> ContentType:
+        """
+        Return the codec the player is streamed a radio station in, from its setting for radio.
+
+        :param station_is_lossy: Whether the station is known to send lossy audio.
+        """
+        codecs = self.playback_quality_codecs
+        choice = self._config.get_value(CONF_RADIO_PLAYBACK_QUALITY)
+        if isinstance(choice, str) and choice in codecs:
+            return codecs[PlaybackQuality(choice)]
+        # following the station is the default, also for a stored value the protocol no
+        # longer offers
+        if (
+            choice != SAME_AS_PLAYBACK_QUALITY
+            and station_is_lossy
+            and PlaybackQuality.COMPRESSED in codecs
+        ):
+            return codecs[PlaybackQuality.COMPRESSED]
+        return self.output_codec
 
 
 __all__ = [

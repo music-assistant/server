@@ -235,9 +235,50 @@
         "compressed": "This player cannot play this level."
       }
     },
-    "prefer_wav_for_live_sources": {
-      "label": "Send live sources uncompressed",
-      "description": "Send live sources such as Spotify Connect and AirPlay Receiver without compression to reduce the playback delay. Turn this off if the player cannot play them this way; they then follow the playback quality."
+    "live_source_playback_quality": {
+      "label": "Playback quality for live sources",
+      "description": "How Music Assistant sends live sources, such as Spotify Connect and AirPlay Receiver, to this player.",
+      "options": {
+        "same_as_playback_quality": "Same as playback quality",
+        "lossless_uncompressed": "Lossless, uncompressed",
+        "lossless_compressed": "Lossless, compressed",
+        "compressed": "High quality, compressed"
+      },
+      "option_descriptions": {
+        "same_as_playback_quality": "Live sources play at the level set under playback quality.",
+        "lossless_uncompressed": "Full quality without compression, with the shortest delay. Pick another level if the player cannot play live sources this way.",
+        "lossless_compressed": "Full quality in a smaller size.",
+        "compressed": "Much smaller, with a quality loss that is hard to hear."
+      },
+      "disabled_reasons": {
+        "same_as_playback_quality": "This player cannot play live sources at every playback quality level.",
+        "lossless_uncompressed": "This player cannot play live sources at this level.",
+        "lossless_compressed": "This player cannot play live sources at this level.",
+        "compressed": "This player cannot play live sources at this level."
+      }
+    },
+    "radio_playback_quality": {
+      "label": "Playback quality for radio",
+      "description": "How Music Assistant sends radio stations to this player.",
+      "options": {
+        "follow_station": "Follow the station",
+        "same_as_playback_quality": "Same as playback quality",
+        "lossless_uncompressed": "Lossless, uncompressed",
+        "lossless_compressed": "Lossless, compressed",
+        "compressed": "High quality, compressed"
+      },
+      "option_descriptions": {
+        "follow_station": "A station that is known to send compressed audio plays compressed. Any other station plays at the level set under playback quality.",
+        "same_as_playback_quality": "Every station plays at the level set under playback quality.",
+        "lossless_uncompressed": "Full quality without compression.",
+        "lossless_compressed": "Full quality in a smaller size.",
+        "compressed": "Much smaller, with a quality loss that is hard to hear."
+      },
+      "disabled_reasons": {
+        "lossless_uncompressed": "This player cannot play this level.",
+        "lossless_compressed": "This player cannot play this level.",
+        "compressed": "This player cannot play this level."
+      }
     },
     "play_media_overrides_group": {
       "label": "Play media overrides active group",

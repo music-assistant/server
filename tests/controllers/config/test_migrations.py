@@ -35,6 +35,7 @@ from music_assistant.controllers.config.migrations import (
     _migrate_output_codec_to_playback_quality,
     _migrate_player_icons,
     _migrate_player_setup_data,
+    _migrate_prefer_wav_to_live_source_quality,
     _migrate_raumfeld_icy_basic,
     _migrate_remove_retired_builtin_providers,
     _migrate_stereo_pair_player_type,
@@ -464,6 +465,96 @@ def test_migrate_output_codec_tolerates_malformed_data() -> None:
     assert data["players"]["p1"] == "broken"
     assert "values" not in data["players"]["p2"]
     assert data["players"]["p4"]["values"] == {"playback_quality": "lossless_compressed"}
+
+
+def test_migrate_prefer_wav_moves_the_switch_to_the_live_source_quality() -> None:
+    """On becomes uncompressed and off the playback quality, in both trees and prefixed copies."""
+    data: dict[str, Any] = {
+        "players": {
+            # a universal player keeps a copy of a protocol's value under a prefixed key
+            "up_1": {
+                "provider": "universal_player",
+                "values": {
+                    "cast_1||protocol||prefer_wav_for_live_sources": True,
+                    "dlna_1||protocol||prefer_wav_for_live_sources": False,
+                    "hide_in_ui": True,
+                },
+            },
+            "sonos_player": {"provider": "sonos", "values": {"prefer_wav_for_live_sources": True}},
+        },
+        "player_protocols": {
+            "cast_1": {"provider": "chromecast", "values": {"prefer_wav_for_live_sources": True}},
+            "dlna_1": {"provider": "dlna", "values": {"prefer_wav_for_live_sources": False}},
+        },
+    }
+
+    assert _migrate_prefer_wav_to_live_source_quality(data) is True
+
+    assert data["players"]["up_1"]["values"] == {
+        "cast_1||protocol||live_source_playback_quality": "lossless_uncompressed",
+        "dlna_1||protocol||live_source_playback_quality": "same_as_playback_quality",
+        "hide_in_ui": True,
+    }
+    assert data["players"]["sonos_player"]["values"] == {
+        "live_source_playback_quality": "lossless_uncompressed"
+    }
+    protocols = data["player_protocols"]
+    assert protocols["cast_1"]["values"] == {
+        "live_source_playback_quality": "lossless_uncompressed"
+    }
+    assert protocols["dlna_1"]["values"] == {
+        "live_source_playback_quality": "same_as_playback_quality"
+    }
+    migrated = deepcopy(data)
+    assert _migrate_prefer_wav_to_live_source_quality(data) is False
+    assert data == migrated
+
+
+def test_migrate_prefer_wav_drops_odd_values_and_keeps_a_set_choice() -> None:
+    """A value that is no switch state is dropped, and a choice already made is kept."""
+    data: dict[str, Any] = {
+        "player_protocols": {
+            "dlna_text": {"provider": "dlna", "values": {"prefer_wav_for_live_sources": "true"}},
+            "dlna_number": {"provider": "dlna", "values": {"prefer_wav_for_live_sources": 1}},
+            "dlna_none": {"provider": "dlna", "values": {"prefer_wav_for_live_sources": None}},
+            "dlna_set": {
+                "provider": "dlna",
+                "values": {
+                    "prefer_wav_for_live_sources": True,
+                    "live_source_playback_quality": "compressed",
+                },
+            },
+        },
+    }
+
+    assert _migrate_prefer_wav_to_live_source_quality(data) is True
+
+    protocols = data["player_protocols"]
+    assert protocols["dlna_text"]["values"] == {}
+    assert protocols["dlna_number"]["values"] == {}
+    assert protocols["dlna_none"]["values"] == {}
+    assert protocols["dlna_set"]["values"] == {"live_source_playback_quality": "compressed"}
+
+
+def test_migrate_prefer_wav_tolerates_malformed_data() -> None:
+    """Missing or non-dict trees, records and values are skipped without raising."""
+    assert _migrate_prefer_wav_to_live_source_quality({}) is False
+    assert _migrate_prefer_wav_to_live_source_quality({"player_protocols": "broken"}) is False
+    data: dict[str, Any] = {
+        "players": {
+            "p1": "broken",
+            "p2": {"provider": "dlna"},
+            "p3": {"provider": "dlna", "values": None},
+            "p4": {"values": {"prefer_wav_for_live_sources": False}},
+        },
+    }
+    assert _migrate_prefer_wav_to_live_source_quality(data) is True
+    assert data["players"]["p1"] == "broken"
+    assert "values" not in data["players"]["p2"]
+    assert data["players"]["p3"]["values"] is None
+    assert data["players"]["p4"]["values"] == {
+        "live_source_playback_quality": "same_as_playback_quality"
+    }
 
 
 def test_migrate_airplay_apple_power_control_flips_stale_default() -> None:

@@ -182,6 +182,11 @@ class ChromecastPlayer(PlayerProtocol):
         """Return the playback quality level to use when the user picked none."""
         return PlaybackQuality.COMPRESSED
 
+    @property
+    def default_live_source_quality(self) -> PlaybackQuality:
+        """Return the uncompressed level, which plays a live source with the shortest delay."""
+        return PlaybackQuality.LOSSLESS_UNCOMPRESSED
+
     async def get_config_entries(self) -> list[ConfigEntry]:
         """Return all (provider/player specific) Config Entries for the given player (if any)."""
         if self.type == PlayerType.GROUP:
