@@ -1300,10 +1300,11 @@ class PlayerConfigMixin:
             default_entries = []
         else:
             # default output/audio related entries
-            default_entries = [
-                # output channel is always configurable per player(protocol)
-                CONF_ENTRY_OUTPUT_CHANNELS
-            ]
+            default_entries = []
+            if not player.underlying_protocol_id:
+                # output channel is configurable per player(protocol), a protocol that rides
+                # on another one plays the output channels of that protocol
+                default_entries.append(CONF_ENTRY_OUTPUT_CHANNELS)
             if player.playback_quality_codecs:
                 default_entries.append(create_playback_quality_config_entry(player))
             if is_http_based_player_protocol:
