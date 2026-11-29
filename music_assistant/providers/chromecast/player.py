@@ -316,7 +316,7 @@ class ChromecastPlayer(PlayerProtocol):
                 continue
             next_item_id = item["itemId"]
             # check if the next queue item isn't already queued
-            if item.get("media", {}).get("customData", {}).get("uri") == stream_url:
+            if item.get("media", {}).get("contentId") == stream_url:
                 return
         queuedata = {
             "type": "QUEUE_INSERT",
