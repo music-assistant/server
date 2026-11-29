@@ -220,7 +220,7 @@ async def test_live_source_entry_of_a_compressed_only_protocol(
 
 
 def test_sonos_explains_why_it_plays_no_live_source_lossless_compressed() -> None:
-    """Every option a Sonos speaker disables for live sources has a reason of its own."""
+    """The level a Sonos speaker disables for live sources has a reason of its own."""
     strings_path = (
         Path(__file__).parents[3] / "music_assistant" / "providers" / "sonos" / "strings.json"
     )
@@ -230,7 +230,7 @@ def test_sonos_explains_why_it_plays_no_live_source_lossless_compressed() -> Non
     disabled = {level.value for level in PlaybackQuality if level not in speaker.live_source_codecs}
 
     assert disabled == {"lossless_compressed"}
-    assert set(reasons) == {"same_as_playback_quality", *disabled}
+    assert set(reasons) == disabled
 
 
 async def test_radio_entry_follows_the_station_by_default(mass_minimal: MusicAssistant) -> None:
