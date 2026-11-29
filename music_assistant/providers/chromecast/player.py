@@ -178,6 +178,11 @@ class ChromecastPlayer(PlayerProtocol):
         return True
 
     @property
+    def requires_complete_files(self) -> bool:
+        """Return True: a Nest Hub or Home Mini stops with an error on a file that ends early."""
+        return True
+
+    @property
     def default_playback_quality(self) -> PlaybackQuality:
         """Return the playback quality level to use when the user picked none."""
         return PlaybackQuality.COMPRESSED

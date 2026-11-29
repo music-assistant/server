@@ -1029,6 +1029,15 @@ class StreamsController(CoreController):
             or self.audio.fade_into_pending(queue.queue_id, queue_item.queue_item_id)
         ):
             return False
+        # a file with a mix ends where the mix takes over, short of the size it declared
+        if player.requires_complete_files and (
+            self.audio.fade_into_pending(queue.queue_id, queue_item.queue_item_id)
+            or (
+                PlayerFeature.GAPLESS_PLAYBACK in player.supported_features
+                and self.get_crossfade_mode(queue) != CrossfadeMode.DISABLED
+            )
+        ):
+            return False
         streamdetails = queue_item.streamdetails
         return streamdetails is None or (
             streamdetails.allow_seek
@@ -2987,7 +2996,8 @@ class StreamsController(CoreController):
         """
         Encode a file from an offset to the end of its audio.
 
-        Audio that ends before the declared size of the file sets its real size.
+        Audio that ends before the declared size of the file sets its real size. For a
+        player that needs its files complete it is followed by silence up to that size.
 
         :param request: The request the encode runs for.
         :param file: The file to encode.
@@ -2996,6 +3006,11 @@ class StreamsController(CoreController):
         :param offset: Offset in the file of the first byte to deliver, past the header.
         """
         assert queue_item.streamdetails is not None
+        if file.audio_end is not None and offset >= file.audio_end:
+            # the audio ended before this part: there is none to read and encode
+            for chunk in file.silence(offset):
+                yield chunk
+            return
         session_id = request.match_info["session_id"]
         start_ms, run_in = file.encode_start(offset)
         if file.mix is not None:
@@ -3045,13 +3060,21 @@ class StreamsController(CoreController):
             buffer = queue_item.streamdetails.buffer
             read_out = buffer is not None and buffer.eof and not buffer.has_error
         if is_connected(request) and read_out and position < file.size:
+            # a mix ends its file on purpose: the end of the track is in the next file
+            fill = file.mix is None and player.requires_complete_files
             self.logger.debug(
-                "%s ends at byte %s of the %s its file declared",
+                "%s ends at byte %s of the %s its file declared%s",
                 queue_item.name,
                 position,
                 file.size,
+                ", the rest is silence" if fill else "",
             )
-            file.end_at(position)
+            if not fill:
+                file.end_at(position)
+                return
+            file.audio_end = position
+            for chunk in file.silence(offset):
+                yield chunk
 
     def _served_by(self, queue_item: QueueItem | None, provider_instance: str) -> bool:
         """
