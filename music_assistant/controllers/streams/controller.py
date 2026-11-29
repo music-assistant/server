@@ -113,6 +113,7 @@ from music_assistant.controllers.streams.constants import (
 )
 from music_assistant.controllers.streams.file_stream import (
     FILE_CODECS,
+    MAX_FILL_SECONDS,
     MAX_MIXED_FILES_PER_PLAYER,
     FileKey,
     FileStream,
@@ -2997,7 +2998,8 @@ class StreamsController(CoreController):
         Encode a file from an offset to the end of its audio.
 
         Audio that ends before the declared size of the file sets its real size. For a
-        player that needs its files complete it is followed by silence up to that size.
+        player that needs its files complete it is followed by silence up to that size,
+        unless more is missing than a file is filled up with.
 
         :param request: The request the encode runs for.
         :param file: The file to encode.
@@ -3061,7 +3063,11 @@ class StreamsController(CoreController):
             read_out = buffer is not None and buffer.eof and not buffer.has_error
         if is_connected(request) and read_out and position < file.size:
             # a mix ends its file on purpose: the end of the track is in the next file
-            fill = file.mix is None and player.requires_complete_files
+            fill = (
+                file.mix is None
+                and player.requires_complete_files
+                and file.size - position <= MAX_FILL_SECONDS * file.byte_rate
+            )
             self.logger.debug(
                 "%s ends at byte %s of the %s its file declared%s",
                 queue_item.name,

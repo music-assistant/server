@@ -264,9 +264,9 @@ class PlayerProtocol(ABC):
 
         A file (see `fetches_files`) declares its length before its audio is known to the
         end, and can end before it. Set this for a player that takes the answer to a request
-        past the end of a file as an error instead of as the end of the track. Its files are
-        filled up with silence to their declared length, and a track that is mixed with its
-        neighbours is no file for it.
+        past the end of a file as an error instead of as the end of the track. A file that
+        misses a little is filled up with silence to its declared length for it, and a track
+        that is mixed with its neighbours is no file for it.
         """
         return False
 

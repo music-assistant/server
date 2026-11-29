@@ -33,6 +33,7 @@ from music_assistant.controllers.streams import file_stream
 from music_assistant.controllers.streams.audio_buffer import AudioBuffer
 from music_assistant.controllers.streams.controller import StreamsController
 from music_assistant.controllers.streams.file_stream import (
+    MAX_FILL_SECONDS,
     FileStream,
     FileStreams,
     mp3_frame_count,
@@ -709,6 +710,45 @@ async def test_an_encode_that_ends_for_another_reason_is_not_filled_up(
     assert not resp.keep_alive
     assert rig.file.size == declared
     assert rig.file.audio_end is None
+
+
+@pytest.mark.usefixtures("passthrough_encoder")
+async def test_a_file_that_misses_too_much_is_not_filled_up() -> None:
+    """A track that is far shorter than its item lists ends where its audio does."""
+    rig = _Rig(_tone(12), duration=12 + MAX_FILL_SECONDS)
+    rig.player.requires_complete_files = True
+    await rig.decode(finished=False)
+    declared = HEADER_SIZE + (13 + MAX_FILL_SECONDS) * BYTES_PER_SECOND
+    real = HEADER_SIZE + len(rig.pcm)
+
+    head, _ = await rig.fetch(method="HEAD")
+    await rig.buffer._set_eof()
+    resp, body = await rig.fetch()
+
+    assert head.content_length == resp.content_length == declared
+    assert body[HEADER_SIZE:] == rig.pcm
+    assert rig.file.audio_end is None
+    with pytest.raises(web.HTTPRequestRangeNotSatisfiable) as refusal:
+        await rig.fetch(f"bytes={real}-")
+    assert refusal.value.headers["Content-Range"] == f"bytes */{real}"
+
+
+@pytest.mark.usefixtures("passthrough_encoder")
+async def test_a_file_that_misses_the_most_it_is_filled_up_with() -> None:
+    """A file that misses exactly as much as is filled up still reaches its declared size."""
+    rig = _Rig(_tone(12), duration=11 + MAX_FILL_SECONDS)
+    rig.player.requires_complete_files = True
+    await rig.decode(finished=False)
+    declared = HEADER_SIZE + (12 + MAX_FILL_SECONDS) * BYTES_PER_SECOND
+    real = HEADER_SIZE + len(rig.pcm)
+
+    await rig.fetch(method="HEAD")
+    await rig.buffer._set_eof()
+    resp, body = await rig.fetch()
+
+    assert resp.content_length == len(body) == declared
+    assert body[real:] == bytes(declared - real)
+    assert rig.file.audio_end == real
 
 
 @pytest.mark.usefixtures("passthrough_encoder")

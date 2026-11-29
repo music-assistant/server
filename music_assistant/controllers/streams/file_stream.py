@@ -76,6 +76,12 @@ _MP3_SAMPLE_RATES: Final = (44100, 48000, 32000)
 # The last bytes of an MP3 file, where a renderer looks for an ID3v1 tag.
 ID3V1_TAG_SIZE: Final[int] = 128
 
+# The most silence a file is filled up with, in seconds. Ending a file early costs a player
+# that needs its files complete the audio it still holds, which is about that much, so a file
+# that misses less is filled up. One that misses more ends where its audio does: its item
+# lists far more than the audio that plays has, as a preview of a track does.
+MAX_FILL_SECONDS: Final[int] = 10
+
 # The track that plays and its neighbours.
 MAX_FILES_PER_PLAYER: Final[int] = 3
 
