@@ -1106,7 +1106,9 @@ class SendspinSqueezeliteBridge:
                 "title": media.title,
                 "album": media.album,
                 "artist": media.artist,
-                "image_url": media.image_url,
+                # the same conversion as for a stream of the protocol itself: an https cover is
+                # never fetched by a SqueezePlay, so it goes through this server's image proxy
+                "image_url": self.protocol.player_artwork_url(media.image_url),
                 "duration": media.duration,
             },
         )
