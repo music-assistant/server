@@ -2274,7 +2274,7 @@ class SendspinPlayer(SendspinBasePlayer):
 
             if (controller_role := self._controller_role) is not None:
                 duration = _known_duration(current_media)
-                controller_role.set_seek_max_ms(round(duration * 1000) if duration else None)
+                controller_role.set_seek_max_ms(int(duration * 1000) if duration else None)
             if (metadata_role := self._metadata_role) is not None:
                 metadata_role.set_metadata(metadata, timestamp_us=timestamp_us)
                 self._published_item = (current_media.uri, current_media.queue_item_id)
@@ -2538,7 +2538,7 @@ class SendspinPlayer(SendspinBasePlayer):
                 queue and queue.current_item and queue.current_item.duration
             ):
                 # Clamp in case track duration changed after we advertised the seek range.
-                duration_ms = round(queue.current_item.duration * 1000)
+                duration_ms = int(queue.current_item.duration * 1000)
                 await self.mass.player_queues.seek(
                     queue.queue_id, max(0, min(position_ms, duration_ms)) // 1000
                 )
@@ -2547,7 +2547,7 @@ class SendspinPlayer(SendspinBasePlayer):
             ):
                 # Clamp current position + offset to the 0..duration range.
                 target_ms = int(queue.corrected_elapsed_time * 1000) + offset_ms
-                duration_ms = round(queue.current_item.duration * 1000)
+                duration_ms = int(queue.current_item.duration * 1000)
                 await self.mass.player_queues.seek(
                     queue.queue_id, max(0, min(target_ms, duration_ms)) // 1000
                 )
