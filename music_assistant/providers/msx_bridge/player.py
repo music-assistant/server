@@ -383,12 +383,13 @@ class MSXPlayer(PlayerProtocol):
             start_index = queue.current_index if queue and queue.current_index is not None else 0
             provider.notify_play_playlist(self.protocol_id, start_index, queue_id=source_id)
             return
+        duration = media.stream_duration or media.duration
         provider.notify_play_started(
             self.protocol_id,
             title=media.title,
             artist=media.artist,
             image_url=media.image_url,
-            duration=media.stream_duration or media.duration,
+            duration=None if duration is None else round(duration),
             next_action=f"execute:/api/next/{self.protocol_id}",
             prev_action=f"execute:/api/previous/{self.protocol_id}",
         )

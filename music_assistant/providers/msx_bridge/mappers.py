@@ -241,7 +241,7 @@ def map_track_to_msx(
     context_start: int = 0,
 ) -> MsxItem:
     """Map a MA Track to an MSX Item."""
-    duration = 0 if isinstance(track, ItemMapping) else track.duration or 0
+    duration = 0 if isinstance(track, ItemMapping) else round(track.duration or 0)
     duration_str = f"{duration // 60}:{duration % 60:02d}" if duration else ""
     artist = track.artist_str if isinstance(track, Track) else ""
     image_url = get_image_url(track, provider)
@@ -328,7 +328,7 @@ def map_tracks_to_msx_playlist(
         nav = queue_nav_properties(player_id, prefix)
         served_duration = duration
         if current_media and track.queue_item_id == current_media.queue_item_id:
-            served_duration = current_media.stream_duration or duration
+            served_duration = round(current_media.stream_duration or duration)
         if served_duration > 0:
             nav["video:duration"] = str(served_duration)
         nav["button:rewind:icon"] = "default"

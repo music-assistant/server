@@ -1107,7 +1107,7 @@ class SendspinSqueezeliteBridge:
                 "album": media.album,
                 "artist": media.artist,
                 "image_url": media.image_url,
-                "duration": media.duration,
+                "duration": None if media.duration is None else round(media.duration),
             },
         )
         if (session := self._session) is not None:

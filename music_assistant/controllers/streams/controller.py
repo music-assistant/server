@@ -2310,7 +2310,7 @@ class StreamsController(CoreController):
 
     async def get_announcement_duration(
         self, announcement: PlayerMedia, timeout: float = DEFAULT_RENDER_TIMEOUT
-    ) -> int | None:
+    ) -> float | None:
         """
         Get the exact duration (in seconds) of an announcement, once it finished rendering.
 

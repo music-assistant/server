@@ -2231,9 +2231,9 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
                 and not isinstance(
                     media_item, Album | Artist | Genre | Playlist | Podcast | MediaCollection
                 )
-                and isinstance(media_item.duration, int)  # for Radio duration can be None
+                and media_item.duration is not None  # for Radio duration can be None
             ):
-                seconds_played = media_item.duration
+                seconds_played = int(media_item.duration)
 
         # forward to provider(s) to sync resume state (e.g. for audiobooks)
         await self._forward_play_report(

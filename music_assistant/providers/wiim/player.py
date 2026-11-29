@@ -866,7 +866,7 @@ class WiimPlayer(PlayerProtocol):
             anchor=queue.elapsed_time,
             anchor_at=queue.elapsed_time_last_updated,
             speed=queue.playback_speed,
-            duration=queue.current_item.duration,
+            duration=int(queue.current_item.duration),
         )
 
     async def _resume_after_join_restart(self) -> None:

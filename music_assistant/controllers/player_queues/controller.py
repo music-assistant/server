@@ -2651,16 +2651,17 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
         :param queue_item: The queue item to create media from.
         """
         queue_data = self._queue_data[queue_item.queue_id]
-        stream_duration: int | None = None
+        stream_duration: float | None = None
         if queue_item.streamdetails:
             # prefer netto duration
             duration = queue_item.streamdetails.duration or queue_item.duration
             if duration and queue_item.streamdetails.seek_position:
                 # the audio handed to the player starts at the seek position, so it is
-                # shorter than the media item itself. seeking to (or past) the end
-                # leaves no stream to describe, so the full length is kept instead.
-                remaining = int(duration - queue_item.streamdetails.seek_position)
-                stream_duration = remaining if remaining > 0 else None
+                # shorter than the media item itself. seeking into the last second (or
+                # past the end) leaves no stream to describe, so the full length is kept
+                # instead.
+                remaining = duration - queue_item.streamdetails.seek_position
+                stream_duration = remaining if remaining >= 1 else None
         else:
             duration = queue_item.duration
         if queue_data.session_id is None:
@@ -3250,7 +3251,7 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
             return max(elapsed_time, prev_state["last_playing_elapsed_time"])
         return elapsed_time
 
-    def _clamp_skip_target(self, target: float, duration: int) -> float:
+    def _clamp_skip_target(self, target: float, duration: float) -> float:
         """
         Clamp a relative skip target into the current item's playable range.
 

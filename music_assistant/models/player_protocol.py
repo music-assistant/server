@@ -1675,7 +1675,7 @@ class PlayerProtocol(ABC):
         artist: str | None = None,
         album: str | None = None,
         image_url: str | None = None,
-        duration: int | None = None,
+        duration: float | None = None,
         source_id: str | None = None,
         queue_item_id: str | None = None,
         custom_data: dict[str, Any] | None = None,

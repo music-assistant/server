@@ -768,7 +768,7 @@ class YoutubeMusicProvider(RecommendationPayloadMixin, MusicProvider):
             if int(episode_obj.get("progressPercentage") or 0) >= 100:
                 # the episode page only shows a rounded duration, the (cached) video details the exact one
                 duration = (await self.get_track(video_id)).duration
-                return True, duration * 1000, None
+                return True, round(duration * 1000), None
             start_seconds = await get_episode_start_seconds(
                 video_id, headers=self._headers, user=self._yt_user
             )

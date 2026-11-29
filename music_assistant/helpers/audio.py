@@ -757,7 +757,7 @@ PROBED_DURATION_CACHE_PROVIDER = "audio"
 PROBED_DURATION_CACHE_EXPIRATION = 365 * 86400  # 1 year
 
 
-async def get_probed_duration(mass: MusicAssistant, uri: str) -> int | None:
+async def get_probed_duration(mass: MusicAssistant, uri: str) -> float | None:
     """
     Get the duration determined during an earlier playback of the given item, if any.
 
@@ -768,7 +768,7 @@ async def get_probed_duration(mass: MusicAssistant, uri: str) -> int | None:
     :param uri: The media item URI (e.g. "overcast--1://podcast_episode/abc").
     :return: The duration in seconds, or None if the item was never played.
     """
-    duration: int | None = await mass.cache.get(
+    duration: float | None = await mass.cache.get(
         uri,
         provider=PROBED_DURATION_CACHE_PROVIDER,
         category=PROBED_DURATION_CACHE_CATEGORY,
@@ -776,7 +776,7 @@ async def get_probed_duration(mass: MusicAssistant, uri: str) -> int | None:
     return duration
 
 
-async def store_probed_duration(mass: MusicAssistant, uri: str, duration: int) -> None:
+async def store_probed_duration(mass: MusicAssistant, uri: str, duration: float) -> None:
     """
     Store the duration of an item that was determined while streaming it.
 

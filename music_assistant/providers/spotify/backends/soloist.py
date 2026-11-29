@@ -824,7 +824,7 @@ class _Item:
         """
         self.media_key = streamdetails.uri
         if streamdetails.duration:
-            self.duration_ms = streamdetails.duration * 1000
+            self.duration_ms = round(streamdetails.duration * 1000)
         self.streaming = True
         self.unclaimed_since = None
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any, NamedTuple
 from unittest.mock import AsyncMock, MagicMock, Mock
 
+import pytest
 from music_assistant_models.enums import ContentType, MediaType, StreamType
 from music_assistant_models.media_items import (
     AudioFormat,
@@ -37,15 +38,16 @@ class _Harness(NamedTuple):
     cache_get: AsyncMock
     cache_set: AsyncMock
 
-    async def stored_duration(self) -> int | None:
+    async def stored_duration(self) -> float | None:
         """Run the fire and forget cache write and return the value it stored."""
         if not self.create_task.called:
             return None
         await self.create_task.call_args[0][0]
-        return int(_await_args(self.cache_set).args[1])
+        stored: float = _await_args(self.cache_set).args[1]
+        return stored
 
 
-def _harness(stored: int | None = None) -> _Harness:
+def _harness(stored: float | None = None) -> _Harness:
     ctrl = PlayerQueuesController.__new__(PlayerQueuesController)
     signal_update = Mock()
     ctrl.signal_update = signal_update  # type: ignore[method-assign]
@@ -56,7 +58,7 @@ def _harness(stored: int | None = None) -> _Harness:
     return _Harness(ctrl, signal_update, mass.create_task, mass.cache.get, mass.cache.set)
 
 
-def _streamdetails(media_type: MediaType, duration: int | None) -> StreamDetails:
+def _streamdetails(media_type: MediaType, duration: float | None) -> StreamDetails:
     return StreamDetails(
         provider="overcast--1",
         item_id="feed1 ep1",
@@ -116,18 +118,21 @@ def _queue_item(media_item: Any, streamdetails: StreamDetails, duration: int = 0
     )
 
 
-async def test_probed_duration_is_applied_and_stored() -> None:
+@pytest.mark.parametrize("duration", [2700, 2700.4])
+async def test_probed_duration_is_applied_and_stored(duration: float) -> None:
     """A duration from the stream lands on the queue item, its media item and the store."""
     harness = _harness()
     episode = _episode()
-    queue_item = _queue_item(episode, _streamdetails(MediaType.PODCAST_EPISODE, 2700))
+    queue_item = _queue_item(episode, _streamdetails(MediaType.PODCAST_EPISODE, duration))
 
     harness.ctrl._apply_probed_duration(queue_item)
 
-    assert queue_item.duration == 2700
-    assert episode.duration == 2700
+    assert queue_item.duration == duration
+    assert episode.duration == duration
     harness.signal_update.assert_called_once_with(QUEUE_ID, items_changed=True)
-    assert await harness.stored_duration() == 2700
+    stored = await harness.stored_duration()
+    assert stored == duration
+    assert type(stored) is type(duration)
     assert _await_args(harness.cache_set).kwargs["persistent"] is True
 
 
@@ -172,16 +177,17 @@ async def test_probed_duration_without_a_result_does_nothing() -> None:
     harness.signal_update.assert_not_called()
 
 
-async def test_stored_duration_is_restored_on_a_stale_item() -> None:
+@pytest.mark.parametrize("duration", [2700, 2700.4])
+async def test_stored_duration_is_restored_on_a_stale_item(duration: float) -> None:
     """An item played from a listing fetched before its duration was known still gets one."""
-    harness = _harness(stored=2700)
+    harness = _harness(stored=duration)
     episode = _episode()
     queue_item = _queue_item(episode, _streamdetails(MediaType.PODCAST_EPISODE, None))
 
     await harness.ctrl._restore_probed_duration(queue_item)
 
-    assert queue_item.duration == 2700
-    assert episode.duration == 2700
+    assert queue_item.duration == duration
+    assert episode.duration == duration
     assert _await_args(harness.cache_get).args[0] == EPISODE_URI
     harness.signal_update.assert_called_once_with(QUEUE_ID, items_changed=True)
 

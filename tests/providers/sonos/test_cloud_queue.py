@@ -1647,3 +1647,32 @@ async def test_the_first_item_after_a_window_that_ends_on_repeat_all_is_received
     await _read_window(player, "track2@0")
 
     assert player.has_received_next_item(items[0])
+
+
+@pytest.mark.parametrize(
+    ("duration", "stream_duration", "millis"),
+    [
+        (180, None, 180000),
+        (180.0, None, 180000),
+        (256.013, None, 256013),
+        (256.013, 120.013, 120013),
+    ],
+    ids=["whole", "whole_as_float", "fraction", "fraction_after_a_seek"],
+)
+def test_a_track_duration_is_told_in_whole_milliseconds(
+    duration: float, stream_duration: float | None, millis: int
+) -> None:
+    """The speaker gets the length it is served in milliseconds, the fraction included."""
+    player = MagicMock(spec=SonosPlayer)
+    player.is_served_as_file.return_value = False
+    media = PlayerMedia(
+        uri="http://127.0.0.1:8097/single/s1/q1/track0/p1.flac",
+        duration=duration,
+        stream_duration=stream_duration,
+        queue_item_id="track0",
+    )
+
+    item = _make_cloud_queue()._parse_sonos_queue_item(player, media, "track0@0")
+
+    assert item["track"]["durationMillis"] == millis
+    assert type(item["track"]["durationMillis"]) is int
