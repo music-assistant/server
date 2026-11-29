@@ -45,6 +45,7 @@ from music_assistant.constants import (
 from music_assistant.controllers.music.favorites import without_disliked_tracks
 from music_assistant.controllers.player_queues.base import _PlayerQueuesBase
 from music_assistant.controllers.player_queues.constants import (
+    END_OF_ITEM_MARGIN,
     FLOW_STARTED_OVER_POSITION,
     PLAYED_TO_END_MARGIN,
     SLEEP_TIMER_NATURAL_END_MARGIN,
@@ -599,6 +600,8 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
                 queue.elapsed_time = 0
                 queue.elapsed_time_last_updated = time.time()
                 queue.resume_pos = 0
+            elif sleep_timer_stopped_target is None:
+                self._schedule_end_of_item_advance(queue, prev_state)
             return
         # check if we had a previous item playing
         if prev_state["current_item_id"] is None:
@@ -809,6 +812,104 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
             return
         self.logger.info("End of queue reached for %s, marking it as ended", queue.display_name)
         self.mark_ended(queue.queue_id)
+
+    def _schedule_end_of_item_advance(self, queue: PlayerQueue, prev_state: CompareState) -> None:
+        """
+        Start the next item after a while when the player stopped at the end of the one it played.
+
+        Only for a player whose protocol asks for it, see `end_of_item_advance_delay`.
+
+        :param queue: The queue whose player went idle while a next item is pending.
+        :param prev_state: The state of the queue while its player still played.
+        """
+        queue_id = queue.queue_id
+        queue_data = self._queue_data[queue_id]
+        item = prev_state["current_item"]
+        # the playback that went idle, which neither a stop nor a play replaced since
+        session_id = queue_data.played_session_id
+        if (
+            prev_state["state"] != PlaybackState.PLAYING
+            or item is None
+            or item.media_type in UNENDABLE_MEDIA_TYPES
+            or session_id is None
+            or session_id != queue_data.session_id
+            or (delay := self._end_of_item_advance_delay(queue)) is None
+            or not self.mass.streams.served_to_end(queue_id, session_id, item.queue_item_id)
+        ):
+            return
+        length = (item.streamdetails.duration if item.streamdetails else None) or item.duration
+        if length and prev_state["last_playing_elapsed_time"] < length - END_OF_ITEM_MARGIN:
+            # stopped before its end with all of its audio in hand
+            return
+        self.mass.create_task(
+            self._advance_past_ended_item(queue, item.queue_item_id, session_id, delay),
+            task_name=f"advance_past_ended_item_{queue_id}",
+            task_id=f"advance_past_ended_item_{queue_id}",
+            abort_existing=True,
+        )
+
+    async def _advance_past_ended_item(
+        self, queue: PlayerQueue, item_id: str, session_id: str, delay: float
+    ) -> None:
+        """
+        Play the item after the given one, when the player still stands at its end after a while.
+
+        :param queue: The queue the item belongs to.
+        :param item_id: The queue item the player stopped at the end of.
+        :param session_id: The playback session the item played in.
+        :param delay: Seconds the player gets to play on by itself.
+        """
+        queue_id = queue.queue_id
+        queue_data = self._queue_data[queue_id]
+        await asyncio.sleep(delay)
+        # a command that holds the player (a play action, a stop) is done first
+        try:
+            async with self.mass.players.get_group_and_player_lock(queue_id):
+                pass
+        except ResourceBusyError:
+            return
+        if (
+            self._queue_data.get(queue_id) is not queue_data
+            or queue.state != PlaybackState.IDLE
+            or queue_data.halted_by_command
+            or queue_data.session_id != session_id
+            or queue.current_item is None
+            or queue.current_item.queue_item_id != item_id
+            or self._end_of_item_advance_delay(queue) is None
+            or (next_item := self.get_next_item(queue_id, item_id)) is None
+            or (next_index := self.index_by_id(queue_id, next_item.queue_item_id)) is None
+        ):
+            return
+        self.logger.info(
+            "%s stopped at the end of %s, starting the next item",
+            queue.display_name,
+            queue.current_item.name,
+        )
+        with self.mass.players.without_member_power_on():
+            await self.play_index(queue_id, next_index)
+
+    def _end_of_item_advance_delay(self, queue: PlayerQueue) -> float | None:
+        """
+        Return the seconds the player of a queue gets to play on by itself after an item ended.
+
+        None when the queue leaves its player alone: its protocol does not ask for it, or the
+        player does not play the queue by itself right now.
+
+        :param queue: The queue.
+        """
+        player = self.mass.players.get_player(queue.queue_id)
+        if (
+            player is None
+            or not queue.active
+            or queue.flow_mode
+            or player.offline_by_power_control
+            # a member of a group plays the queue of that group
+            or player.synced_to is not None
+            or player.active_group is not None
+            or (protocol := player.resolve_output_protocol()) is None
+        ):
+            return None
+        return protocol.end_of_item_advance_delay
 
     def _handle_sleep_timer(
         self, queue: PlayerQueue, prev_state: CompareState, new_state: CompareState

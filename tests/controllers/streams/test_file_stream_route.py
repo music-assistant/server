@@ -678,6 +678,58 @@ async def test_a_request_of_a_player_that_has_gone_keeps_the_size(
     assert body == rig.pcm[-5000:]
 
 
+@pytest.mark.usefixtures("passthrough_encoder")
+async def test_a_file_fetched_to_its_end_was_served_to_its_end(rig: _Rig) -> None:
+    """A player that got the last byte of the file got all of the track."""
+    await rig.decode()
+
+    # a player that pauses halfway hangs up
+    await rig.fetch(wanted=HEADER_SIZE + 6 * BYTES_PER_SECOND)
+    rig.ctrl._mark_served_to_end.assert_not_called()
+
+    # the rest of it, as a player asks for it after a pause
+    await rig.fetch(f"bytes={HEADER_SIZE + len(rig.pcm) - 5000}-")
+    rig.ctrl._mark_served_to_end.assert_called_once_with(QUEUE_ID, SESSION_ID, ITEM_ID)
+
+
+@pytest.mark.usefixtures("passthrough_encoder")
+async def test_a_file_whose_audio_ends_short_was_served_to_its_real_end(rig: _Rig) -> None:
+    """A track that ends before its declared length was all sent once its audio ran out."""
+    rig.pcm = rig.pcm[: round(11.6 * BYTES_PER_SECOND)]
+    await rig.decode()
+
+    await rig.fetch()
+
+    rig.ctrl._mark_served_to_end.assert_called_once_with(QUEUE_ID, SESSION_ID, ITEM_ID)
+
+
+@pytest.mark.usefixtures("passthrough_encoder")
+async def test_a_file_whose_source_failed_was_not_served_to_its_end(rig: _Rig) -> None:
+    """Audio that breaks off is no end of the track."""
+    await rig.decode()
+
+    async def _failing_stream(**_kwargs: Any) -> AsyncGenerator[bytes]:
+        yield rig.pcm[:BYTES_PER_SECOND]
+        raise AudioError("the source broke off")
+
+    rig.ctrl.audio.get_queue_item_stream = MagicMock(side_effect=_failing_stream)
+
+    await rig.fetch()
+
+    rig.ctrl._mark_served_to_end.assert_not_called()
+
+
+@pytest.mark.usefixtures("unpaced_encoder")
+async def test_a_look_for_a_tag_at_the_end_of_an_mp3_is_no_end_of_the_track() -> None:
+    """The last bytes of an MP3 that a renderer reads before it plays carry none of the audio."""
+    rig = _Rig(_tone(12), duration=12, output_format=MP3_44K)
+    size = mp3_frame_offset(mp3_frame_count(13 * 44100), 44100)
+
+    await rig.fetch(f"bytes={size - 128}-")
+
+    rig.ctrl._mark_served_to_end.assert_not_called()
+
+
 async def test_a_track_that_stops_before_its_end_keeps_its_declared_size(rig: _Rig) -> None:
     """Audio that is taken away is not the end of the track."""
     await rig.decode(finished=False)

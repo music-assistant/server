@@ -76,6 +76,8 @@ class DLNAPlayer(PlayerProtocol):
 
     # no vendor has native DLNA support in MA
     _attr_role = ProtocolRole.AUDIO
+    # a renderer that starts its next track by itself plays it within this many seconds
+    _attr_end_of_item_advance_delay = 5
 
     def __init__(
         self,
@@ -336,12 +338,11 @@ class DLNAPlayer(PlayerProtocol):
         title = media.title or media.uri
         try:
             await self.device.async_set_next_transport_uri(url, title, didl_metadata)
-        except UpnpError:
-            self.logger.error(
-                "Enqueuing the next track failed for player %s - "
-                "the player probably doesn't support this. "
-                "Enable 'flow mode' for this player.",
+        except UpnpError as err:
+            self.logger.warning(
+                "%s did not accept the next track (%s), it is started when the current track ends",
                 self.display_name,
+                err,
             )
 
     @catch_request_errors
@@ -608,11 +609,12 @@ class DLNAPlayer(PlayerProtocol):
         # Passive speakers (like stereo pair satellites) don't have play capability
         if self.device.has_play_media:
             supported_features.add(PlayerFeature.PLAY_MEDIA)
-            # there is no way to check if a dlna player support enqueuing
-            # so we simply assume it does and if it doesn't
-            # you'll find out at playback time and we log a warning
-            supported_features.add(PlayerFeature.ENQUEUE)
-            supported_features.add(PlayerFeature.GAPLESS_PLAYBACK)
+            # a renderer without the action to set its next track plays a queue in flow mode.
+            # One that lists it may still refuse it or stop at the end of a track: the queue
+            # then starts the next track on it (see end_of_item_advance_delay)
+            if self.device.has_next_transport_uri:
+                supported_features.add(PlayerFeature.ENQUEUE)
+                supported_features.add(PlayerFeature.GAPLESS_PLAYBACK)
 
         if self.device.has_volume_level:
             supported_features.add(PlayerFeature.VOLUME_SET)
