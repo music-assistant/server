@@ -1027,6 +1027,27 @@ class TestMemberCodec:
 
         assert url == f"http://test/ugp/{GROUP_PROTOCOL_ID}.{extension}?player_id=m1"
 
+    def test_a_member_that_plays_through_a_linked_protocol_gets_the_codec_of_that_protocol(
+        self,
+    ) -> None:
+        """The setting of the protocol that plays counts, not the one of the member's own."""
+        mass = _make_mock_mass()
+        ugp = _make_ugp(mass)
+        member = _make_member(mass, "m1")
+        _set_playback_quality(member, PlaybackQuality.LOSSLESS_UNCOMPRESSED)
+        ugp.stream = MagicMock(done=False, session_id="session-1")
+        # the member plays this start through another protocol, set to the compressed level
+        linked_protocol = MagicMock(output_codec=ContentType.MP3)
+
+        url = ugp.get_shared_stream_url(ugp._member_media(member), linked_protocol)
+
+        assert url == f"http://test/ugp/{GROUP_PROTOCOL_ID}.mp3?player_id=m1"
+        own_protocol = member.resolve_output_protocol()
+        assert own_protocol is not None
+        assert ugp.get_shared_stream_url(ugp._member_media(member), own_protocol) == (
+            f"http://test/ugp/{GROUP_PROTOCOL_ID}.wav?player_id=m1"
+        )
+
     def test_a_protocol_in_a_codec_the_group_does_not_serve_gets_mp3(self) -> None:
         """A codec without a route of the group, such as ALAC, keeps the url that asks MP3."""
         mass = _make_mock_mass()
