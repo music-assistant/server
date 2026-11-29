@@ -1305,7 +1305,7 @@ class PlayerConfigMixin:
                 CONF_ENTRY_OUTPUT_CHANNELS
             ]
             if player.playback_quality_codecs:
-                default_entries.append(_create_playback_quality_config_entry(player))
+                default_entries.append(create_playback_quality_config_entry(player))
             if is_http_based_player_protocol:
                 # for http based players we can add the http streaming related entries
                 live_source_codecs = player.live_source_codecs
@@ -1984,7 +1984,7 @@ class PlayerConfigMixin:
         return values
 
 
-def _create_playback_quality_config_entry(player: PlayerProtocol) -> ConfigEntry:
+def create_playback_quality_config_entry(player: PlayerProtocol) -> ConfigEntry:
     """
     Return the playback quality entry of a protocol, listing the levels it cannot play as disabled.
 

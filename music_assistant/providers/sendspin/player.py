@@ -99,8 +99,10 @@ from music_assistant.constants import (
     CONF_ALLOW_AUDIO_ANALYSIS,
     CONF_ENTRY_CROSSFADE_DIFFERENT_SAMPLE_RATES,
     CONF_ENTRY_FLOW_MODE_SAMPLE_RATE,
+    CONF_PLAYBACK_QUALITY,
     PlaybackQuality,
 )
+from music_assistant.controllers.config.players import create_playback_quality_config_entry
 from music_assistant.controllers.streams.audio import bit_depth_of_source
 from music_assistant.controllers.streams.audio_analysis import SMART_FADES_ANALYSIS_DOMAIN
 from music_assistant.helpers.util import is_valid_mac_address
@@ -192,9 +194,6 @@ _CONTROL_FEATURES = {
 # A player that accepts either command takes the configured delay.
 _OUTPUT_DELAY_COMMANDS = frozenset({PlayerCommand.SET_OUTPUT_DELAY, PlayerCommand.SET_STATIC_DELAY})
 
-# Config constants for Sendspin audio format
-CONF_PREFERRED_SENDSPIN_FORMAT = "preferred_sendspin_format"
-SENDSPIN_FORMAT_AUTOMATIC = "automatic"
 # A crossfade is mixed at one sample rate before it reaches a Sendspin client.
 _CROSSFADE_DIFFERENT_SAMPLE_RATES_HIDDEN = ConfigEntry.from_dict(
     {**CONF_ENTRY_CROSSFADE_DIFFERENT_SAMPLE_RATES.to_dict(), "hidden": True}
@@ -206,49 +205,6 @@ SOURCE_AUTOSTART_TARGET_TYPES = {
     PlayerType.MULTI_CHANNEL,
     PlayerType.GROUP,
 }
-
-
-def format_to_option_value(fmt: SupportedAudioFormat) -> str:
-    """Convert SupportedAudioFormat to "codec:sample_rate:bit_depth:channels"."""
-    return f"{fmt.codec.value}:{fmt.sample_rate}:{fmt.bit_depth}:{fmt.channels}"
-
-
-def option_value_to_format(value: str) -> tuple[AudioCodec, SendspinAudioFormat] | None:
-    """
-    Parse option value back to (AudioCodec, SendspinAudioFormat).
-
-    :param value: Option value in format "codec:sample_rate:bit_depth:channels".
-    :return: Tuple of (AudioCodec, SendspinAudioFormat) or None if parsing fails.
-    """
-    try:
-        codec_str, sample_rate_str, bit_depth_str, channels_str = value.split(":")
-        codec = AudioCodec(codec_str)
-        audio_format = SendspinAudioFormat(
-            sample_rate=int(sample_rate_str),
-            bit_depth=int(bit_depth_str),
-            channels=int(channels_str),
-        )
-        return (codec, audio_format)
-    except ValueError, KeyError:
-        return None
-
-
-def format_to_display_string(fmt: SupportedAudioFormat) -> str:
-    """Convert to display string like "FLAC 48kHz/24bit stereo"."""
-    codec_name = fmt.codec.name
-    sample_rate_khz = fmt.sample_rate / 1000
-    # Format sample rate: show as integer if whole number, otherwise one decimal
-    if sample_rate_khz == int(sample_rate_khz):
-        sample_rate_str = f"{int(sample_rate_khz)}kHz"
-    else:
-        sample_rate_str = f"{sample_rate_khz:.1f}kHz"
-    if fmt.channels == 2:
-        channels_str = "stereo"
-    elif fmt.channels == 1:
-        channels_str = "mono"
-    else:
-        channels_str = f"{fmt.channels}ch"
-    return f"{codec_name} {sample_rate_str}/{fmt.bit_depth}bit {channels_str}"
 
 
 _MANAGEMENT_ACTIONS = {
@@ -369,6 +325,12 @@ def _known_duration(media: PlayerMedia) -> int | None:
     """Return the duration of the media in seconds, or None when the player does not know it."""
     # some players report a duration of -1 for a stream without a known length
     return media.duration if media.duration and media.duration > 0 else None
+
+
+def _content_type(codec: AudioCodec) -> ContentType:
+    """Return the content type of a Sendspin codec."""
+    # every codec the server encodes (PCM, FLAC, Opus) has a content type of the same value
+    return ContentType(codec.value)
 
 
 if TYPE_CHECKING:
@@ -524,8 +486,20 @@ class SendspinBasePlayer(PlayerProtocol):
 
     @property
     def playback_quality_codecs(self) -> dict[PlaybackQuality, ContentType]:
-        """Return no playback quality levels: Sendspin picks its format with its own settings."""
-        return {}
+        """Return the codec of each playback quality level the client offers, while connected."""
+        if (player_role := self._player_role) is None:
+            return {}
+        codecs = [_content_type(fmt.codec) for fmt in player_role.get_supported_formats() or []]
+        return {PlaybackQuality.from_codec(codec): codec for codec in codecs}
+
+    @property
+    def default_playback_quality(self) -> PlaybackQuality:
+        """Return the level of the codec the client prefers, the one of its first format."""
+        if (player_role := self._player_role) is not None and (
+            formats := player_role.get_supported_formats()
+        ):
+            return PlaybackQuality.from_codec(_content_type(formats[0].codec))
+        return super().default_playback_quality
 
     @property
     def needs_setup(self) -> bool:
@@ -1561,7 +1535,7 @@ class SendspinPlayer(SendspinBasePlayer):
     control_features_pinned: bool = False
     # stops taking the volume reports of the client before the protocol follows it itself
     _stop_taking_volume_reports: Callable[[], None] | None = None
-    # sample rate an automatic Sendspin format follows, set by the item the session sends
+    # sample rate the Sendspin format follows, set by the item the session sends
     _session_sample_rate: int | None = None
     # bit depth a lossless output of that session has, None when it has no first item: a
     # bridge reads it
@@ -1609,25 +1583,8 @@ class SendspinPlayer(SendspinBasePlayer):
         """Return the (sample_rate, bit_depth) tuples of the Sendspin formats this player plays."""
         # not cached: the player role / reported formats can change after the
         # client (re)registers, so we always re-resolve from the live role state
-        config_value = cast(
-            "str",
-            self.config.get_value(CONF_PREFERRED_SENDSPIN_FORMAT, SENDSPIN_FORMAT_AUTOMATIC),
-        )
         if (player_role := self._player_role) is not None:
-            if config_value != SENDSPIN_FORMAT_AUTOMATIC and (
-                parsed := option_value_to_format(config_value)
-            ):
-                codec, audio_format = parsed
-                # a format the client no longer lists falls back to the client's default
-                if any(
-                    fmt.codec == codec
-                    and fmt.sample_rate == audio_format.sample_rate
-                    and fmt.bit_depth == audio_format.bit_depth
-                    and fmt.channels == audio_format.channels
-                    for fmt in player_role.get_supported_formats() or []
-                ):
-                    return [(audio_format.sample_rate, audio_format.bit_depth)]
-            formats = self._top_codec_formats(player_role)
+            formats = self._codec_formats(player_role)
             rates = sorted({(fmt.sample_rate, fmt.bit_depth) for fmt in formats})
             if rates:
                 return rates
@@ -1987,12 +1944,11 @@ class SendspinPlayer(SendspinBasePlayer):
         later_item: bool = False,
     ) -> None:
         """
-        Match an automatic Sendspin format to the sample rate of the item the session sends.
+        Match the Sendspin format to the sample rate of the item the session sends.
 
-        The rate follows the player's sample rate setting for that item.
-        Without an item, the client's own default format is used.
-        An explicitly configured Sendspin format keeps its sample rate; a bridge may play it
-        in fewer bits when the audio of the session has no more.
+        The rate follows the player's sample rate setting for that item, in the codec of its
+        playback quality setting. Without an item, the client plays its own first format in
+        that codec.
 
         :param item_streamdetails: Stream details of the item the session sends, if any.
         :param crossfade_enabled: Whether the session blends the audio of its items.
@@ -2039,14 +1995,9 @@ class SendspinPlayer(SendspinBasePlayer):
         Return the Sendspin format and codec this player plays in a session starting with an item.
 
         :param start_streamdetails: Stream details of the first item of the session.
-        :return: The format and codec, or None when the format of this player does not follow
-            the session: an explicitly configured format, or a client without a player role.
+        :return: The format and codec, or None for a client without a player role.
         """
-        player_role = self._player_role
-        config_value = self.config.get_value(
-            CONF_PREFERRED_SENDSPIN_FORMAT, SENDSPIN_FORMAT_AUTOMATIC
-        )
-        if player_role is None or config_value != SENDSPIN_FORMAT_AUTOMATIC:
+        if (player_role := self._player_role) is None:
             return None
         pcm_format = await self.mass.streams.audio.select_flow_pcm_format(
             self, start_streamdetails=start_streamdetails
@@ -2347,35 +2298,16 @@ class SendspinPlayer(SendspinBasePlayer):
         """Return all (provider/player specific) Config Entries for the player."""
         entries: list[ConfigEntry] = []
         entries.extend(await super().get_config_entries())
-        # Build dynamic format options from player's supported formats
         player_role = self._player_role
-        if player_role is not None:
-            supported_formats = player_role.get_supported_formats()
-            if supported_formats:
-                format_options = [
-                    ConfigValueOption(SENDSPIN_FORMAT_AUTOMATIC),
-                ]
-                for fmt in supported_formats:
-                    format_options.append(
-                        ConfigValueOption(
-                            format_to_option_value(fmt), title=format_to_display_string(fmt)
-                        )
-                    )
-                entries.append(
-                    ConfigEntry(
-                        key=CONF_PREFERRED_SENDSPIN_FORMAT,
-                        type=ConfigEntryType.STRING,
-                        category="protocol_generic",
-                        default_value=SENDSPIN_FORMAT_AUTOMATIC,
-                        options=format_options,
-                        advanced=True,
-                    )
-                )
-                # an automatic format follows the session sample rate picked by this setting
-                sample_rate_entry = deepcopy(CONF_ENTRY_FLOW_MODE_SAMPLE_RATE)
-                sample_rate_entry.depends_on = CONF_PREFERRED_SENDSPIN_FORMAT
-                sample_rate_entry.depends_on_value = SENDSPIN_FORMAT_AUTOMATIC
-                entries.append(sample_rate_entry)
+        if self.playback_quality_codecs:
+            # a new level applies to the stream that plays, which a restart would only cut off
+            quality_entry = create_playback_quality_config_entry(self)
+            quality_entry.requires_reload = False
+            entries.append(quality_entry)
+            # the format follows the session sample rate picked by this setting
+            sample_rate_entry = deepcopy(CONF_ENTRY_FLOW_MODE_SAMPLE_RATE)
+            sample_rate_entry.depends_on = None
+            entries.append(sample_rate_entry)
         entries.append(_CROSSFADE_DIFFERENT_SAMPLE_RATES_HIDDEN)
 
         if player_role is not None and not _OUTPUT_DELAY_COMMANDS.isdisjoint(
@@ -2786,39 +2718,13 @@ class SendspinPlayer(SendspinBasePlayer):
             pending.cancel()
 
     async def _apply_preferred_format(self) -> None:
-        """Read config and set/clear the players preferred format."""
+        """Set the client's format for the playback quality setting and the session sample rate."""
         player_role = self._player_role
         if player_role is None:
             return
-
-        config_value = cast(
-            "str",
-            self.config.get_value(CONF_PREFERRED_SENDSPIN_FORMAT, SENDSPIN_FORMAT_AUTOMATIC),
+        player_role.set_preferred_format(
+            *self._session_format(player_role, self._session_sample_rate)
         )
-        if config_value == SENDSPIN_FORMAT_AUTOMATIC:
-            # Automatic mode: follow the session sample rate, else let the client decide.
-            player_role.set_preferred_format(
-                *self._session_format(player_role, self._session_sample_rate)
-            )
-            return
-
-        parsed = option_value_to_format(config_value)
-        if parsed is None:
-            self.logger.warning(
-                "Invalid audio format config value '%s' for player %s",
-                config_value,
-                self.display_name,
-            )
-            return
-
-        codec, audio_format = parsed
-        if not player_role.set_preferred_format(audio_format, codec):
-            self.logger.warning(
-                "Failed to set preferred audio format %s %s for player %s",
-                codec.name,
-                audio_format,
-                self.display_name,
-            )
 
     def _played_session_format(
         self, player_role: PlayerRoleProtocol, session_sample_rate: int
@@ -2850,19 +2756,28 @@ class SendspinPlayer(SendspinBasePlayer):
         """
         Return the client's format for a session sample rate, or (None, None) for its default.
 
-        Only formats in the codec of the client's own top choice are considered.
+        Only formats in the codec the client is streamed in are considered (see
+        `_codec_formats`). Without one at the session sample rate, the first format in that
+        codec is used.
 
         :param player_role: The player role of this client.
         :param session_sample_rate: The sample rate the session follows, None for none.
         """
-        formats = self._top_codec_formats(player_role)
-        if not formats or session_sample_rate in (None, formats[0].sample_rate):
+        supported = player_role.get_supported_formats() or []
+        formats = self._codec_formats(player_role)
+        if not formats:
             return None, None
         default = formats[0]
         candidates = [fmt for fmt in formats if fmt.sample_rate == session_sample_rate]
-        if not candidates:
+        if candidates and session_sample_rate != default.sample_rate:
+            best = max(
+                candidates, key=lambda fmt: (fmt.channels == default.channels, fmt.bit_depth)
+            )
+        elif default == supported[0]:
+            # the client's own top choice, which it plays while the server sets none
             return None, None
-        best = max(candidates, key=lambda fmt: (fmt.channels == default.channels, fmt.bit_depth))
+        else:
+            best = default
         audio_format = SendspinAudioFormat(
             sample_rate=best.sample_rate, bit_depth=best.bit_depth, channels=best.channels
         )
@@ -2902,15 +2817,20 @@ class SendspinPlayer(SendspinBasePlayer):
                 )
             return None
 
-    @staticmethod
-    def _top_codec_formats(player_role: PlayerRoleProtocol) -> list[SupportedAudioFormat]:
+    def _codec_formats(self, player_role: PlayerRoleProtocol) -> list[SupportedAudioFormat]:
         """
-        Return the client's formats in the codec of its own top choice, in client priority order.
+        Return the client's formats in the codec it is streamed in, in client priority order.
+
+        That is the codec of the playback quality setting when the client offers it, else the
+        codec of the client's own top choice.
 
         :param player_role: The player role of this client.
         """
         formats = player_role.get_supported_formats() or []
-        return [fmt for fmt in formats if fmt.codec == formats[0].codec]
+        level = self.config.get_value(CONF_PLAYBACK_QUALITY)
+        return [
+            fmt for fmt in formats if PlaybackQuality.from_codec(_content_type(fmt.codec)) == level
+        ] or [fmt for fmt in formats if fmt.codec == formats[0].codec]
 
     async def _apply_static_delay(self) -> None:
         """Read config and send the output delay command if supported."""

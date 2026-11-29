@@ -39,6 +39,7 @@ from music_assistant.controllers.config.migrations import (
     _migrate_prefer_wav_to_live_source_quality,
     _migrate_raumfeld_icy_basic,
     _migrate_remove_retired_builtin_providers,
+    _migrate_sendspin_format_to_playback_quality,
     _migrate_stereo_pair_player_type,
     _migrate_unrenamed_player_names,
     migrate,
@@ -2381,3 +2382,112 @@ def test_migrate_ai_default_engines_repairs_a_stored_block_without_domain() -> N
 
     assert data["core"]["ai"]["domain"] == "ai"
     assert data["core"]["ai"]["values"]["text_engine"] == "hass--1/ai_task.a"
+
+
+def test_migrate_sendspin_format_moves_each_codec_to_its_playback_quality() -> None:
+    """Each codec moves to its level in both trees and on a prefixed copy, the rest is dropped."""
+    data: dict[str, Any] = {
+        "players": {
+            # a player keeps a copy of a protocol's value under a prefixed key
+            "pl_1": {
+                "provider": "airplay",
+                "values": {
+                    "sp_1||protocol||preferred_sendspin_format": "opus:48000:16:2",
+                    "hide_in_ui": True,
+                },
+            },
+            # a record from before the split holds its own value
+            "sp_old": {
+                "provider": "sendspin",
+                "values": {"preferred_sendspin_format": "automatic"},
+            },
+        },
+        "player_protocols": {
+            "sp_flac": {
+                "provider": "sendspin",
+                "values": {"preferred_sendspin_format": "flac:48000:24:2", "flow_mode": True},
+            },
+            "sp_pcm": {
+                "provider": "sendspin",
+                "values": {"preferred_sendspin_format": "pcm:96000:24:2"},
+            },
+            "sp_auto": {
+                "provider": "sendspin",
+                "values": {"preferred_sendspin_format": "automatic"},
+            },
+            "sp_unknown": {
+                "provider": "sendspin",
+                "values": {"preferred_sendspin_format": "aac:48000:16:2"},
+            },
+            "sp_number": {"provider": "sendspin", "values": {"preferred_sendspin_format": 3}},
+            "sp_garbage": {"provider": "sendspin", "values": {"preferred_sendspin_format": "flac"}},
+            "sp_set": {
+                "provider": "sendspin",
+                "values": {
+                    "preferred_sendspin_format": "opus:48000:16:2",
+                    "playback_quality": "lossless_uncompressed",
+                },
+            },
+        },
+    }
+
+    assert _migrate_sendspin_format_to_playback_quality(data) is True
+
+    assert data["players"]["pl_1"]["values"] == {
+        "sp_1||protocol||playback_quality": "compressed",
+        "hide_in_ui": True,
+    }
+    assert data["players"]["sp_old"]["values"] == {}
+    protocols = data["player_protocols"]
+    assert protocols["sp_flac"]["values"] == {
+        "playback_quality": "lossless_compressed",
+        "flow_mode": True,
+    }
+    assert protocols["sp_pcm"]["values"] == {"playback_quality": "lossless_uncompressed"}
+    assert protocols["sp_auto"]["values"] == {}
+    assert protocols["sp_unknown"]["values"] == {}
+    assert protocols["sp_number"]["values"] == {}
+    assert protocols["sp_garbage"]["values"] == {}
+    assert protocols["sp_set"]["values"] == {"playback_quality": "lossless_uncompressed"}
+    assert _migrate_sendspin_format_to_playback_quality(data) is False
+
+
+def test_migrate_sendspin_format_tolerates_malformed_data() -> None:
+    """Missing or non-dict trees, records and values are skipped without raising."""
+    assert _migrate_sendspin_format_to_playback_quality({}) is False
+    assert _migrate_sendspin_format_to_playback_quality({"player_protocols": "broken"}) is False
+    data: dict[str, Any] = {
+        "players": {"p1": "broken", "p2": {"provider": "sendspin"}},
+        "player_protocols": {
+            "s1": {"provider": "sendspin", "values": None},
+            "s2": {"provider": None, "values": {"preferred_sendspin_format": None}},
+        },
+    }
+    assert _migrate_sendspin_format_to_playback_quality(data) is True
+    assert data["players"]["p1"] == "broken"
+    assert "values" not in data["players"]["p2"]
+    assert data["player_protocols"]["s2"]["values"] == {}
+
+
+async def test_migrate_moves_the_sendspin_format_of_a_split_config() -> None:
+    """A split config gets the playback quality of the Sendspin format it stored."""
+    data: dict[str, Any] = {
+        CONF_PLAYER_SPLIT_SESSION_ONLY: True,
+        CONF_PLAYER_SPLIT_TREE: True,
+        "players": {"pl_a": {"player_id": "pl_a", "provider": "sendspin", "values": {}}},
+        "player_protocols": {
+            "sp_a": {
+                "protocol_id": "sp_a",
+                "provider": "sendspin",
+                "player_id": "pl_a",
+                "role": "native",
+                "enabled": True,
+                "values": {"preferred_sendspin_format": "flac:48000:24:2"},
+            }
+        },
+    }
+
+    assert await migrate(data) is True
+
+    assert data["player_protocols"]["sp_a"]["values"] == {"playback_quality": "lossless_compressed"}
+    assert await migrate(data) is False
