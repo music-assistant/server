@@ -17,6 +17,7 @@ from music_assistant.constants import (
     CONF_RADIO_PLAYBACK_QUALITY,
     PlaybackQuality,
 )
+from music_assistant.providers.sonos.player import SonosPlayer
 from tests.common import MockProtocol
 
 from .helpers import attach_on_config
@@ -64,7 +65,7 @@ class _UncompressedLiveProtocol(MockProtocol):
 
 
 class _CompressedLiveProtocol(MockProtocol):
-    """A protocol that plays a live source compressed only, like a Sonos speaker."""
+    """A protocol that plays a live source compressed only."""
 
     @property
     def live_source_codecs(self) -> dict[PlaybackQuality, ContentType]:
@@ -218,19 +219,18 @@ async def test_live_source_entry_of_a_compressed_only_protocol(
     assert entry.default_value == "compressed"
 
 
-def test_sonos_explains_why_live_sources_play_compressed() -> None:
-    """Every option a Sonos speaker disables for live sources has a reason of its own."""
+def test_sonos_explains_why_it_plays_no_live_source_lossless_compressed() -> None:
+    """The level a Sonos speaker disables for live sources has a reason of its own."""
     strings_path = (
         Path(__file__).parents[3] / "music_assistant" / "providers" / "sonos" / "strings.json"
     )
     strings = json.loads(strings_path.read_text(encoding="utf-8"))
     reasons = strings["config_entries"][CONF_LIVE_SOURCE_PLAYBACK_QUALITY]["disabled_reasons"]
+    speaker = SonosPlayer.__new__(SonosPlayer)
+    disabled = {level.value for level in PlaybackQuality if level not in speaker.live_source_codecs}
 
-    assert set(reasons) == {
-        "same_as_playback_quality",
-        "lossless_uncompressed",
-        "lossless_compressed",
-    }
+    assert disabled == {"lossless_compressed"}
+    assert set(reasons) == disabled
 
 
 async def test_radio_entry_follows_the_station_by_default(mass_minimal: MusicAssistant) -> None:

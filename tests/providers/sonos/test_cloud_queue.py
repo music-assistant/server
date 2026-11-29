@@ -124,6 +124,9 @@ def _make_player(items: list[QueueItem], current_index: int = 0) -> tuple[SonosP
     player._woken_from_sleep = False
     player._flow_queue_id = None
     player._flow_media = None
+    player._stream_media = None
+    player._stream_restart_times = []
+    player._stream_restarted_generation = None
     player._queue_session_id = None
     player._evicted_cloud_queue = None
     return player, queues
@@ -1394,7 +1397,7 @@ async def test_the_speakers_retry_of_a_failure_is_not_reported_again(
         await cloud_queue._handle_sonos_queue_time_played(player, request)
 
     assert caplog.text.count("ERROR_LSE") == 1
-    player.release_failed_item.assert_called_once_with("track0@3")
+    player.release_failed_item.assert_called_once_with("track0@3", playing_on=True)
 
 
 async def test_a_failure_reported_only_through_the_cloud_queue_releases_the_item() -> None:
@@ -1406,7 +1409,7 @@ async def test_a_failure_reported_only_through_the_cloud_queue_releases_the_item
 
     await cloud_queue._handle_sonos_queue_time_played(player, request)
 
-    player.release_failed_item.assert_called_once_with("track0@3")
+    player.release_failed_item.assert_called_once_with("track0@3", playing_on=True)
 
 
 async def test_a_batch_of_failures_resent_together_is_not_reported_again(

@@ -2,9 +2,7 @@
   "config_entries": {
     "live_source_playback_quality": {
       "disabled_reasons": {
-        "same_as_playback_quality": "This speaker can only play live sources compressed.",
-        "lossless_uncompressed": "This speaker can only play live sources compressed.",
-        "lossless_compressed": "This speaker can only play live sources compressed."
+        "lossless_compressed": "At this level this speaker plays a live source several seconds behind."
       }
     },
     "show_device_settings": {

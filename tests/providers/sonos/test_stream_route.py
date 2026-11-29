@@ -105,6 +105,17 @@ def _media(media_type: MediaType, item_id: str = "item0") -> PlayerMedia:
     )
 
 
+def _live_source_media() -> PlayerMedia:
+    """Return the media of a live source that plays on the speaker itself."""
+    return PlayerMedia(
+        uri="plugin://audio_source/line_in",
+        media_type=MediaType.AUDIO_SOURCE,
+        title="Line-in",
+        source_id="line_in",
+        queue_session_id="source-session",
+    )
+
+
 def _set_queue(player: SonosPlayer, *media_types: MediaType) -> None:
     """Let the queue of the speaker hold one item of each given media type, in that order."""
     queues = cast("Any", player.mass.player_queues)
@@ -122,7 +133,7 @@ async def test_a_compressed_item_without_an_end_plays_over_the_stream_url(
     monkeypatch: pytest.MonkeyPatch, media_type: MediaType
 ) -> None:
     """A radio station or live source in a compressed codec is one stream in that codec."""
-    player, group = _make_speaker(monkeypatch, "compressed")
+    player, group = _make_speaker(monkeypatch, "compressed", live_source_quality="compressed")
 
     await player.play_media(_media(media_type))
 
@@ -278,39 +289,60 @@ async def test_a_compressed_queue_in_flow_mode_plays_over_the_stream_url(
     assert player._playing_queue_id() == QUEUE_ID
 
 
-@pytest.mark.parametrize(
-    ("playback_quality", "live_source_quality"),
-    [
-        (None, None),
-        # stored before the speaker offered compressed only
-        (None, "lossless_uncompressed"),
-        ("lossless_compressed", "same_as_playback_quality"),
-        ("compressed", "compressed"),
-    ],
-)
-async def test_a_live_source_on_the_speaker_itself_plays_its_stream_as_mp3(
-    monkeypatch: pytest.MonkeyPatch,
-    playback_quality: str | None,
-    live_source_quality: str | None,
+@pytest.mark.parametrize("playback_quality", [None, "lossless_compressed", "compressed"])
+async def test_a_compressed_live_source_on_the_speaker_itself_plays_its_stream_as_mp3(
+    monkeypatch: pytest.MonkeyPatch, playback_quality: str | None
 ) -> None:
-    """A live source that plays on the player itself goes over the stream url as MP3."""
-    player, group = _make_speaker(
-        monkeypatch, playback_quality, live_source_quality=live_source_quality
-    )
-    media = PlayerMedia(
-        uri="plugin://audio_source/line_in",
-        media_type=MediaType.AUDIO_SOURCE,
-        title="Line-in",
-        source_id="line_in",
-        queue_session_id="source-session",
-    )
+    """A live source picked compressed goes over the stream url as MP3, as before."""
+    player, group = _make_speaker(monkeypatch, playback_quality, live_source_quality="compressed")
 
-    await player.play_media(media)
+    await player.play_media(_live_source_media())
 
     group.play_cloud_queue.assert_not_awaited()
     assert group.play_stream_url.await_args.args[0] == (
         f"{BASE_URL}/source/source-session/line_in/sonos_player.mp3"
     )
+    assert player._stream_media is None
+
+
+@pytest.mark.parametrize(
+    ("playback_quality", "live_source_quality"),
+    [
+        (None, None),
+        ("compressed", None),
+        (None, "lossless_uncompressed"),
+        # FLAC is no level for a live source, so following the playback quality falls back
+        ("lossless_compressed", "same_as_playback_quality"),
+    ],
+)
+async def test_a_lossless_live_source_on_the_speaker_itself_is_the_one_cloud_queue_item(
+    monkeypatch: pytest.MonkeyPatch,
+    playback_quality: str | None,
+    live_source_quality: str | None,
+) -> None:
+    """A live source goes out as WAV, the only item of a cloud queue under the speaker's id."""
+    player, group = _make_speaker(
+        monkeypatch, playback_quality, live_source_quality=live_source_quality
+    )
+
+    await player.play_media(_live_source_media())
+
+    group.play_stream_url.assert_not_awaited()
+    group.play_cloud_queue.assert_awaited_once()
+    assert group.play_cloud_queue.await_args.args[0] == (
+        f"{BASE_URL}/sonos_queue/sonos_player/v2.3/"
+    )
+    generation = player.cloud_queue_item_generation
+    assert group.play_cloud_queue.await_args.kwargs["item_id"] == f"stream@{generation}"
+    # no queue of ours plays
+    assert player.cloud_queue_id is None
+    assert player._playing_queue_id() is None
+    window = await player.build_cloud_queue_window(f"stream@{generation}")
+    assert window.wire_ids == [f"stream@{generation}"]
+    assert (window.includes_beginning, window.includes_end) == (True, True)
+    [item] = window.items
+    assert item.uri == f"{BASE_URL}/source/source-session/line_in/sonos_player.wav"
+    assert (item.duration, item.stream_duration) == (None, None)
 
 
 @pytest.mark.parametrize(
