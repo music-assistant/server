@@ -776,7 +776,6 @@ def _start_request(
     """
     player = MagicMock()
     player.stop_called = False
-    player.needs_gapless_burst = False
     player.requires_content_length = False
     rig.mass.players.get_output_protocol.return_value = player
     rig.audio.select_pcm_format = AsyncMock(return_value=PCM_FORMAT)  # type: ignore[method-assign]
@@ -834,6 +833,7 @@ def _direct_pcm_stream(rig: SlotRig, queue_item: QueueItem) -> AsyncGenerator[by
     ctrl.audio = rig.audio
     ctrl.logger = Mock()
     ctrl._active_output_streams = 0
+    ctrl._items_served_to_end = {}
     ctrl._flow_mode_owners = {}
     ctrl._boundary_mix_owners = {}
     ctrl._get_live_audio_source_session = Mock(return_value=None)

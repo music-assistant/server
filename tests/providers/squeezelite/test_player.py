@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import time
-from collections.abc import AsyncIterator
 from typing import TYPE_CHECKING, cast
 from unittest.mock import AsyncMock, MagicMock, call, patch
 
@@ -25,11 +24,8 @@ from music_assistant_models.errors import PlayerUnavailableError
 from music_assistant_models.media_items import AudioFormat
 from music_assistant_models.player import PlayerMedia
 
-from music_assistant.constants import (
-    CONF_ENTRY_PREFER_WAV_FOR_LIVE_SOURCES_DEFAULT_ENABLED,
-    CONF_PREFER_WAV_FOR_LIVE_SOURCES,
-)
-from music_assistant.controllers.streams.constants import REALTIME_BURST
+from music_assistant.constants import PlaybackQuality
+from music_assistant.controllers.streams.constants import STREAM_HEAD_START, PacingProfile
 from music_assistant.providers.squeezelite.constants import (
     CONF_ENTRY_DISPLAY,
     CONF_ENTRY_VISUALIZATION,
@@ -49,24 +45,19 @@ if TYPE_CHECKING:
 PLAIN_TONE_FLAC_KB_PER_SECOND = 15
 
 
-async def test_squeezelite_prefers_wav_for_live_sources_by_default() -> None:
+def test_squeezelite_plays_live_sources_as_wav_by_default() -> None:
     """Squeezelite players default to the known-compatible low-latency WAV path."""
-
-    async def _no_library_items(*_args: object, **_kwargs: object) -> AsyncIterator[object]:
-        return
-        yield  # pragma: no cover - makes this an async generator
-
     player = SqueezelitePlayer.__new__(SqueezelitePlayer)
-    player.mass = mass = MagicMock()
-    mass.music.playlists.iter_library_items = _no_library_items
-    mass.music.radio.iter_library_items = _no_library_items
+    player._config = MagicMock(get_value=MagicMock(return_value=None))
 
-    entries = await player.get_config_entries()
-    entry = next(entry for entry in entries if entry.key == CONF_PREFER_WAV_FOR_LIVE_SOURCES)
+    assert player.output_codec_for(MediaType.AUDIO_SOURCE) == ContentType.WAV
 
-    assert (
-        entry.default_value == CONF_ENTRY_PREFER_WAV_FOR_LIVE_SOURCES_DEFAULT_ENABLED.default_value
-    )
+
+def test_a_player_defaults_to_lossless_uncompressed() -> None:
+    """A player the user picked no playback quality for is streamed lossless, uncompressed."""
+    player = SqueezelitePlayer.__new__(SqueezelitePlayer)
+
+    assert player.default_playback_quality is PlaybackQuality.LOSSLESS_UNCOMPRESSED
 
 
 def _player_with_mocked_mass() -> tuple[SqueezelitePlayer, MagicMock]:
@@ -125,7 +116,8 @@ async def test_a_quiet_track_fills_the_stream_buffer_from_its_head_start() -> No
     )
 
     stream_threshold_kb = slimplayer.play_url.call_args.kwargs["stream_threshold"]
-    assert stream_threshold_kb <= REALTIME_BURST * PLAIN_TONE_FLAC_KB_PER_SECOND
+    head_start = STREAM_HEAD_START[PacingProfile.BUFFERED]
+    assert stream_threshold_kb <= head_start * PLAIN_TONE_FLAC_KB_PER_SECOND
 
 
 @pytest.mark.parametrize(

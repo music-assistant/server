@@ -1573,3 +1573,13 @@ def test_remote_seek_settles_before_seeking() -> None:
         84,
         task_id="airplay_remote_seek_plc43875e9e53a",
     )
+
+
+@pytest.mark.parametrize(("interval_ms", "seconds"), [(30_000, 30), (-15_000, -15)])
+def test_remote_skip_skips_within_what_plays(interval_ms: int, seconds: int) -> None:
+    """A skip asked of the receiver skips on its player, in whole seconds."""
+    prov, airplay_player = _remote_command_player(None)
+
+    prov.handle_remote_command(airplay_player, AirPlayRemoteCommand.SKIP, interval_ms=interval_ms)
+
+    cast("MagicMock", prov.mass).players.cmd_skip.assert_called_once_with("plc43875e9e53a", seconds)

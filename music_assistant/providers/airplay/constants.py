@@ -31,6 +31,7 @@ class AirPlayRemoteCommand(StrEnum):
     NEXT = "next"
     PREVIOUS = "previous"
     SEEK = "seek"
+    SKIP = "skip"
 
 
 # How long a scrub on the receiver must settle before its seek is sent on: a

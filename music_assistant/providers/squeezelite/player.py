@@ -23,9 +23,9 @@ from music_assistant_models.enums import (
 from music_assistant_models.errors import MusicAssistantError
 
 from music_assistant.constants import (
-    CONF_ENTRY_PREFER_WAV_FOR_LIVE_SOURCES_DEFAULT_ENABLED,
     CONF_ENTRY_SYNC_ADJUST,
     VERBOSE_LOG_LEVEL,
+    PlaybackQuality,
 )
 from music_assistant.helpers.audio import get_mime_type
 from music_assistant.models.player import DeviceInfo, PlayerMedia
@@ -121,6 +121,16 @@ class SqueezelitePlayer(PlayerProtocol):
             for bd in (16, 24)
         ]
 
+    @property
+    def default_playback_quality(self) -> PlaybackQuality:
+        """Return the playback quality level to use when the user picked none."""
+        return PlaybackQuality.LOSSLESS_UNCOMPRESSED
+
+    @property
+    def default_live_source_quality(self) -> PlaybackQuality:
+        """Return the uncompressed level, which plays a live source with the shortest delay."""
+        return PlaybackQuality.LOSSLESS_UNCOMPRESSED
+
     async def on_config_updated(self) -> None:
         """Handle logic when the PlayerConfig is first loaded or updated."""
         # set presets and display
@@ -194,7 +204,6 @@ class SqueezelitePlayer(PlayerProtocol):
             CONF_ENTRY_SYNC_ADJUST,
             CONF_ENTRY_DISPLAY,
             CONF_ENTRY_VISUALIZATION,
-            CONF_ENTRY_PREFER_WAV_FOR_LIVE_SOURCES_DEFAULT_ENABLED,
         ]
 
     async def volume_set(self, volume_level: int) -> None:
@@ -387,7 +396,7 @@ class SqueezelitePlayer(PlayerProtocol):
         )
         output_threshold = 1 if low_latency_stream else 20
         # the stream buffer (KB) has to fill from the audio a stream hands over at once when
-        # it starts (REALTIME_BURST), also for a quiet passage in FLAC, or the player only
+        # it starts (STREAM_HEAD_START), also for a quiet passage in FLAC, or the player only
         # starts seconds later
         stream_threshold = 64
         await self.client.play_url(

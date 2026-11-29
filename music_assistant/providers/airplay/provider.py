@@ -215,6 +215,7 @@ class AirPlayProvider(PlayerProvider):
         player: AirPlayPlayer,
         command: AirPlayRemoteCommand,
         position_ms: int | None = None,
+        interval_ms: int | None = None,
     ) -> None:
         """
         Dispatch a transport command received from an AirPlay receiver.
@@ -222,6 +223,7 @@ class AirPlayProvider(PlayerProvider):
         :param player: The player whose receiver sent the command.
         :param command: The command received.
         :param position_ms: The target of a seek, in milliseconds.
+        :param interval_ms: The distance of a skip, in milliseconds; negative skips back.
         """
         # a speaker of a set controls its set
         if (owner := player.owner) is None:
@@ -257,6 +259,10 @@ class AirPlayProvider(PlayerProvider):
                     player_id,
                     round(position_ms / 1000),
                     task_id=f"airplay_remote_seek_{player_id}",
+                )
+            case AirPlayRemoteCommand.SKIP if interval_ms:
+                self.mass.create_task(
+                    self.mass.players.cmd_skip(player_id, round(interval_ms / 1000))
                 )
 
     def get_set_carrier(self, set_id: str) -> AirPlayPlayer | None:

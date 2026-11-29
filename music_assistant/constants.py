@@ -71,7 +71,7 @@ PLAYLIST_MEDIA_TYPES: Final[tuple[MediaType, ...]] = (
 # a new enum value or error code, a change in what an existing field holds, or a command that
 # only the bundled frontend uses: the frontend ships in lockstep with the server and never
 # gates on this.
-API_SCHEMA_VERSION: Final[int] = 127
+API_SCHEMA_VERSION: Final[int] = 128
 
 # MIN_SCHEMA_VERSION is the minimum API schema version that the current server
 # version can work with. Only bump when there are breaking changes to existing
@@ -255,7 +255,8 @@ CONF_PROTOCOL_OFF_BY_DEFAULT: Final[str] = "protocol_off_by_default"
 CONF_CACHED_ARP_MAC: Final[str] = "cached_arp_mac"  # cached ARP-resolved MAC for fast restart
 CONF_REPORTED_MAC: Final[str] = "reported_mac"  # original MAC reported by provider (before ARP)
 CONF_PLAYBACK_QUALITY: Final[str] = "playback_quality"
-CONF_PREFER_WAV_FOR_LIVE_SOURCES: Final[str] = "prefer_wav_for_live_sources"
+CONF_LIVE_SOURCE_PLAYBACK_QUALITY: Final[str] = "live_source_playback_quality"
+CONF_RADIO_PLAYBACK_QUALITY: Final[str] = "radio_playback_quality"
 CONF_ALLOW_AUDIO_CACHE: Final[str] = "allow_audio_cache"
 CONF_SMART_FADES_MODE: Final[str] = "smart_fades_mode"  # legacy; consumed by one-time migration
 CONF_CROSSFADE_MODE: Final[str] = "crossfade_mode"
@@ -632,17 +633,9 @@ class PlaybackQuality(StrEnum):
         return cls.COMPRESSED
 
 
-CONF_ENTRY_PREFER_WAV_FOR_LIVE_SOURCES = ConfigEntry(
-    key=CONF_PREFER_WAV_FOR_LIVE_SOURCES,
-    type=ConfigEntryType.BOOLEAN,
-    default_value=False,
-    category="protocol_generic",
-    advanced=True,
-    requires_reload=True,
-)
-CONF_ENTRY_PREFER_WAV_FOR_LIVE_SOURCES_DEFAULT_ENABLED = ConfigEntry.from_dict(
-    {**CONF_ENTRY_PREFER_WAV_FOR_LIVE_SOURCES.to_dict(), "default_value": True}
-)
+# the choices the playback quality settings for radio and live sources offer besides a level
+SAME_AS_PLAYBACK_QUALITY: Final[str] = "same_as_playback_quality"
+FOLLOW_THE_STATION: Final[str] = "follow_station"
 
 
 CONF_ENTRY_SYNC_ADJUST = ConfigEntry(

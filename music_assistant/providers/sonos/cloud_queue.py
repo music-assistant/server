@@ -8,6 +8,7 @@ https://docs.sonos.com/reference/cloud-queue-api
 
 from __future__ import annotations
 
+import logging
 from typing import TYPE_CHECKING, Any
 
 from aiohttp import web
@@ -97,6 +98,7 @@ class SonosCloudQueue:
         queue_version = player.cloud_queue_version
         wire_generation = player.cloud_queue_item_generation
         wire_center = request.query.get("itemId")
+        player.on_cloud_queue_read(request.query.get("reason"), wire_center)
         # built from the queue as it is right now: the speaker fetches on its own schedule and
         # plays out of what it cached, so only a live answer keeps a track added mid-playback
         # from being played over. The beginning/end flags must be honest - signalling
@@ -239,8 +241,10 @@ class SonosCloudQueue:
                 continue
             # only a report on the playing item from the current load may update the
             # position: a report from before a same-track reload carries the old
-            # generation and its position, which the reload just seeked away from
-            if player.reports_current_item(item["id"]):
+            # generation and its position, which the reload just seeked away from.
+            # Neither does one of a speaker that took the session over, which counts what it
+            # played itself: the playback status of the speaker has its position
+            if player.reports_current_item(item["id"]) and not player.reports_own_play_time:
                 player.update_elapsed_time(item["positionMillis"] / 1000)
             break
         return web.Response(status=204)
@@ -327,14 +331,18 @@ class SonosCloudQueue:
             if player.current_media and player.reports_current_item(wire_id)
             else wire_id
         )
-        # nothing else tells us. Playback stops while Music Assistant still believes
-        # the track is playing
-        self.logger.warning(
-            "Speaker %s could not play %s and reported %s (%s)",
+        # nothing else tells us of a real failure. Playback stops while Music Assistant
+        # still believes the track is playing
+        self.logger.log(
+            logging.DEBUG
+            if player.lost_connection_to_file(error.get("status"), wire_id)
+            else logging.WARNING,
+            "Speaker %s reported %s (%s) for %s",
             player.display_name,
-            title,
             error.get("status", "an unknown error"),
             error.get("type", "unknown"),
+            title,
         )
+        player.note_failure(error.get("status"), wire_id)
         if wire_id:
             player.release_failed_item(wire_id)

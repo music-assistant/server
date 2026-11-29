@@ -16,11 +16,12 @@ from contextlib import asynccontextmanager
 from functools import partial
 from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch
+from urllib.parse import parse_qsl
 
 import pytest
 from aiohttp import HttpVersion, HttpVersion10, HttpVersion11, web
 from aiohttp.test_utils import make_mocked_request
-from music_assistant_models.config_entries import PlayerConfig
+from music_assistant_models.config_entries import ConfigEntry, PlayerConfig
 from music_assistant_models.constants import (
     PLAYER_CONTROL_FAKE,
     PLAYER_CONTROL_NATIVE,
@@ -28,7 +29,9 @@ from music_assistant_models.constants import (
 )
 from music_assistant_models.dsp import AudioChannel, DSPConfig
 from music_assistant_models.enums import (
+    ConfigEntryType,
     ContentType,
+    MediaType,
     PlaybackState,
     PlayerFeature,
     PlayerType,
@@ -43,8 +46,10 @@ from music_assistant_models.player_queue import PlayerQueue
 from music_assistant.constants import (
     CONF_GROUP_MEMBERS,
     CONF_PLAY_MEDIA_OVERRIDES_GROUP,
+    CONF_PLAYBACK_QUALITY,
     CONF_POWER_CONTROL,
     CONF_POWER_CONTROL_CUTS_POWER,
+    PlaybackQuality,
 )
 from music_assistant.controllers.player_queues import PlayerQueuesController
 from music_assistant.controllers.player_queues.helpers import handle_play_action
@@ -54,8 +59,11 @@ from music_assistant.controllers.players import locks as players_locks
 from music_assistant.controllers.players.constants import PlayerLockPurpose
 from music_assistant.controllers.streams.audio import StreamsAudio
 from music_assistant.controllers.streams.audio_processing import AudioOutputPlan
+from music_assistant.controllers.streams.constants import PacingProfile
+from music_assistant.helpers.audio import get_mime_type
 from music_assistant.mass import MusicAssistant
 from music_assistant.models.player import Player
+from music_assistant.providers.universal_group.constants import UGP_STREAM_CODECS
 from music_assistant.providers.universal_group.player import UniversalGroupPlayer
 from tests.common import (
     MockProvider,
@@ -72,6 +80,8 @@ GROUP_PROTOCOL_ID = "ugp_test"
 LOCK_BUDGET = 0.25
 # a group created after the player split: its player has an id of its own
 GROUP_PLAYER_ID = "pl_ugp_test"
+# the PCM a playing group shares with its members
+PIVOT_FORMAT = AudioFormat(content_type=ContentType.PCM_F32LE, sample_rate=44100, bit_depth=32)
 
 
 def _noop_context() -> AsyncMock:
@@ -221,6 +231,63 @@ def _group_members_of(mass: MagicMock, *members: Player) -> None:
     mass.players.iter_group_members.side_effect = lambda *_args, **_kwargs: iter(members)
 
 
+def _set_playback_quality(member: Player, quality: PlaybackQuality) -> None:
+    """Store a playback quality on the protocol that renders the member."""
+    protocol = member.resolve_output_protocol()
+    assert protocol is not None
+    protocol.config.values[CONF_PLAYBACK_QUALITY] = ConfigEntry(
+        key=CONF_PLAYBACK_QUALITY, type=ConfigEntryType.STRING, value=quality.value
+    )
+
+
+def _real_output_formats(mass: MagicMock) -> None:
+    """Let the streams controller work out output formats for real, every player in stereo."""
+    mass.streams.audio = StreamsAudio(mass)
+    mass.config.get_protocol_value.side_effect = lambda _protocol_id, _key, default=None: default
+
+
+async def _serve_member(
+    mass: MagicMock, ugp: UniversalGroupPlayer, url: str
+) -> tuple[AudioFormat, dict[str, str]]:
+    """
+    Serve the stream of a playing group for the given url and return what the member gets.
+
+    :param url: The path and query a member asks the stream for.
+    :return: The format the stream is encoded in and the headers of the response.
+    """
+    _real_output_formats(mass)
+    encoded: list[AudioFormat] = []
+
+    async def _audio(output_format: AudioFormat, **_kwargs: Any) -> AsyncIterator[bytes]:
+        encoded.append(output_format)
+        yield b"audio"
+
+    ugp.stream = MagicMock(
+        done=False,
+        input_format=PIVOT_FORMAT,
+        base_pcm_format=PIVOT_FORMAT,
+        queue_id=None,
+        session_id=None,
+        get_stream=_audio,
+    )
+    path, _, query = url.partition("?")
+    request = MagicMock(path=path, query=dict(parse_qsl(query)), method="GET")
+    with (
+        patch.object(
+            mass.streams.audio,
+            "get_player_output_plan",
+            return_value=MagicMock(filter_params=[]),
+        ),
+        patch(
+            "music_assistant.providers.universal_group.player.web.StreamResponse",
+            return_value=MagicMock(prepare=AsyncMock(), write=AsyncMock()),
+        ) as response,
+    ):
+        await ugp._serve_ugp_stream(request)
+    assert len(encoded) == 1
+    return encoded[0], response.call_args.kwargs["headers"]
+
+
 async def test_config_members_exclude_groups_and_unknown_players() -> None:
     """Only known non-group player types should be offered as universal group members."""
     mass = _make_mock_mass()
@@ -265,13 +332,14 @@ class TestStreamRoutes:
 
         await ugp.on_attach(ugp.player)
         routes = [call.args[0] for call in mass.streams.register_dynamic_route.call_args_list]
-        assert routes == [f"/ugp/{GROUP_PROTOCOL_ID}.flac", f"/ugp/{GROUP_PROTOCOL_ID}.mp3"]
+        # one route for each codec a member can ask the stream in
+        assert routes == [f"/ugp/{GROUP_PROTOCOL_ID}.{codec.value}" for codec in UGP_STREAM_CODECS]
 
         await ugp.on_detach()
         assert sorted(unregistered) == sorted(routes)
 
         await ugp.on_attach(ugp.player)
-        assert mass.streams.register_dynamic_route.call_count == 4
+        assert mass.streams.register_dynamic_route.call_count == 2 * len(UGP_STREAM_CODECS)
 
 
 class TestIsActiveSession:
@@ -336,8 +404,8 @@ class TestPowerlessLifecycle:
         for call in mass.players._handle_play_media.await_args_list:
             member_id, media = call.args
             assert media.queue_session_id == "session-1"
-            # the stream is served under the protocol id, the media belongs to the
-            # queue of the group's player
+            # the stream is served under the protocol id; the media belongs to the queue of
+            # the group's player
             assert media.uri == f"http://test/ugp/{GROUP_PROTOCOL_ID}.mp3?player_id={member_id}"
             assert media.source_id == GROUP_PLAYER_ID
         # the stream is fetched for the group protocol
@@ -348,6 +416,37 @@ class TestPowerlessLifecycle:
         mass.players.get_player_lock.assert_any_call("m2", PlayerLockPurpose.PLAYBACK)
         # power command was NOT used to capture the members
         mass.players.cmd_power.assert_not_awaited()
+
+    @pytest.mark.parametrize(
+        ("media_type", "pacing"),
+        [
+            (MediaType.FLOW_STREAM, PacingProfile.BUFFERED),
+            (MediaType.RADIO, PacingProfile.RADIO),
+            (MediaType.AUDIO_SOURCE, PacingProfile.LOW_LATENCY),
+        ],
+        ids=["queue", "radio", "live-source"],
+    )
+    async def test_play_media_paces_the_stream_by_the_kind_of_its_source(
+        self, media_type: MediaType, pacing: PacingProfile
+    ) -> None:
+        """The stream of the group gets the head start of what it plays."""
+        mass = _make_mock_mass()
+        ugp = _make_ugp(mass)
+        ugp._attr_static_group_members = ["m1"]
+        _group_members_of(mass, _make_member(mass, "m1"))
+
+        with patch.object(ugp, "update_state"):
+            await ugp.play_media(
+                MagicMock(
+                    uri="x://y",
+                    source_id="src",
+                    queue_session_id="session-1",
+                    media_type=media_type,
+                )
+            )
+
+        assert ugp.stream is not None
+        assert ugp.stream.pacing is pacing
 
     async def test_play_media_fails_when_no_member_can_play(self) -> None:
         """A play fails while every speaker is offline or switched off, also with a light to follow."""
@@ -862,8 +961,170 @@ class TestSupportedFeaturesFromMembers:
         assert ugp.player._mute_control == PLAYER_CONTROL_NONE
 
 
+class TestMemberCodec:
+    """A member gets the stream of the group in the codec of its own playback quality."""
+
+    async def test_each_member_is_handed_the_stream_of_the_group(self) -> None:
+        """The url each member is handed names the member and asks for MP3."""
+        mass = _make_mock_mass()
+        ugp = _make_ugp(mass)
+        ugp._attr_static_group_members = ["m1", "m2"]
+        members = [_make_member(mass, member_id) for member_id in ("m1", "m2")]
+        _set_playback_quality(members[0], PlaybackQuality.LOSSLESS_UNCOMPRESSED)
+        _group_members_of(mass, *members)
+
+        with patch.object(ugp, "update_state"):
+            await ugp.play_media(MagicMock(uri="track://x", source_id="src"))
+
+        uris = {
+            call.args[0]: call.args[1].uri
+            for call in mass.players._handle_play_media.await_args_list
+        }
+        # the codec is settled once the protocol that plays the member is picked
+        assert uris == {
+            "m1": f"http://test/ugp/{GROUP_PROTOCOL_ID}.mp3?player_id=m1",
+            "m2": f"http://test/ugp/{GROUP_PROTOCOL_ID}.mp3?player_id=m2",
+        }
+
+    async def test_a_member_that_joins_a_playing_group_is_handed_the_stream(self) -> None:
+        """A member added while the group plays is handed the stream of the session."""
+        mass = _make_mock_mass()
+        ugp = _make_ugp(mass, dynamic=True)
+        _make_member(mass, "m1")
+        ugp.stream = MagicMock(done=False, session_id="session-1")
+
+        with patch.object(ugp, "update_state"):
+            await ugp.set_members(player_ids_to_add=["m1"])
+
+        mass.players._handle_play_media.assert_awaited_once()
+        member_id, media = mass.players._handle_play_media.await_args.args
+        assert member_id == "m1"
+        assert media.uri == f"http://test/ugp/{GROUP_PROTOCOL_ID}.mp3?player_id=m1"
+        assert media.queue_session_id == "session-1"
+        assert media.source_id == GROUP_PLAYER_ID
+
+    @pytest.mark.parametrize(
+        ("quality", "extension"),
+        [
+            (PlaybackQuality.LOSSLESS_UNCOMPRESSED, "wav"),
+            (PlaybackQuality.LOSSLESS_COMPRESSED, "flac"),
+            (PlaybackQuality.COMPRESSED, "mp3"),
+        ],
+    )
+    def test_the_protocol_that_plays_gets_the_codec_of_its_playback_quality(
+        self, quality: PlaybackQuality, extension: str
+    ) -> None:
+        """The url of the stream asks for the codec of the protocol that plays the member."""
+        mass = _make_mock_mass()
+        ugp = _make_ugp(mass)
+        member = _make_member(mass, "m1")
+        _set_playback_quality(member, quality)
+        ugp.stream = MagicMock(done=False, session_id="session-1")
+        protocol = member.resolve_output_protocol()
+        assert protocol is not None
+
+        url = ugp.get_shared_stream_url(ugp._member_media(member), protocol)
+
+        assert url == f"http://test/ugp/{GROUP_PROTOCOL_ID}.{extension}?player_id=m1"
+
+    def test_a_member_that_plays_through_a_linked_protocol_gets_the_codec_of_that_protocol(
+        self,
+    ) -> None:
+        """The setting of the protocol that plays counts, not the one of the member's own."""
+        mass = _make_mock_mass()
+        ugp = _make_ugp(mass)
+        member = _make_member(mass, "m1")
+        _set_playback_quality(member, PlaybackQuality.LOSSLESS_UNCOMPRESSED)
+        ugp.stream = MagicMock(done=False, session_id="session-1")
+        # the member plays this start through another protocol, set to the compressed level
+        linked_protocol = MagicMock(output_codec=ContentType.MP3)
+
+        url = ugp.get_shared_stream_url(ugp._member_media(member), linked_protocol)
+
+        assert url == f"http://test/ugp/{GROUP_PROTOCOL_ID}.mp3?player_id=m1"
+        own_protocol = member.resolve_output_protocol()
+        assert own_protocol is not None
+        assert ugp.get_shared_stream_url(ugp._member_media(member), own_protocol) == (
+            f"http://test/ugp/{GROUP_PROTOCOL_ID}.wav?player_id=m1"
+        )
+
+    def test_a_protocol_in_a_codec_the_group_does_not_serve_gets_mp3(self) -> None:
+        """A codec without a route of the group, such as ALAC, keeps the url that asks MP3."""
+        mass = _make_mock_mass()
+        ugp = _make_ugp(mass)
+        member = _make_member(mass, "m1")
+        ugp.stream = MagicMock(done=False, session_id="session-1")
+        protocol = member.resolve_output_protocol()
+        assert protocol is not None
+
+        with patch.object(
+            type(protocol),
+            "playback_quality_codecs",
+            new_callable=PropertyMock,
+            return_value={PlaybackQuality.LOSSLESS_COMPRESSED: ContentType.ALAC},
+        ):
+            url = ugp.get_shared_stream_url(ugp._member_media(member), protocol)
+
+        assert url == f"http://test/ugp/{GROUP_PROTOCOL_ID}.mp3?player_id=m1"
+
+    def test_other_media_is_not_the_stream_of_the_group(self) -> None:
+        """Media that is not the stream of this group has no url of it."""
+        mass = _make_mock_mass()
+        ugp = _make_ugp(mass)
+        member = _make_member(mass, "m1")
+        protocol = member.resolve_output_protocol()
+        assert protocol is not None
+
+        assert ugp.get_shared_stream_url(MagicMock(uri="track://x"), protocol) is None
+        assert (
+            ugp.get_shared_stream_url(MagicMock(uri="http://test/ugp/ugp_other.mp3"), protocol)
+            is None
+        )
+
+
 class TestMemberStream:
     """The stream a member fetches is processed for the protocol that renders it."""
+
+    @pytest.mark.parametrize("codec", UGP_STREAM_CODECS, ids=lambda codec: codec.value)
+    async def test_the_stream_is_served_in_the_codec_of_the_url_for_the_member(
+        self, codec: ContentType
+    ) -> None:
+        """The url decides the codec, the member the sample rate and bit depth."""
+        mass = _make_mock_mass()
+        ugp = _make_ugp(mass, members=["m1"])
+        member = _make_member(mass, "m1")
+        protocol = member.resolve_output_protocol()
+        assert protocol is not None
+        protocol._attr_supported_sample_rates = [(48000, 24)]
+
+        output_format, headers = await _serve_member(
+            mass, ugp, f"/ugp/{GROUP_PROTOCOL_ID}.{codec.value}?player_id=m1"
+        )
+
+        assert output_format.content_type == codec
+        assert output_format.sample_rate == 48000
+        # a lossy codec gets no more than 16 bits
+        assert output_format.bit_depth == (24 if codec.is_lossless() else 16)
+        assert output_format.channels == 2
+        # like the flow route, WAV carries its format in the content type
+        assert headers["Content-Type"] == get_mime_type(output_format.output_format_str)
+        assert headers["Content-Type"].startswith(get_mime_type(codec.value))
+
+    @pytest.mark.parametrize("query", ["?player_id=ghost", ""], ids=["stale", "missing"])
+    async def test_an_unknown_member_gets_the_codec_of_the_url_in_the_format_of_the_group(
+        self, query: str
+    ) -> None:
+        """A member the group can not look up still gets a stream, at the rate of the group."""
+        mass = _make_mock_mass()
+        ugp = _make_ugp(mass, members=["m1"])
+
+        output_format, headers = await _serve_member(
+            mass, ugp, f"/ugp/{GROUP_PROTOCOL_ID}.flac{query}"
+        )
+
+        assert output_format.content_type == ContentType.FLAC
+        assert (output_format.sample_rate, output_format.bit_depth) == (44100, 16)
+        assert headers["Content-Type"] == get_mime_type("flac")
 
     async def test_a_pre_split_member_gets_the_output_of_its_audio_protocol(self) -> None:
         """A member whose player id is that of its own protocol, playing over AirPlay."""
@@ -893,7 +1154,12 @@ class TestMemberStream:
 
         pcm = AudioFormat(content_type=ContentType.PCM_F32LE, sample_rate=48000, bit_depth=32)
         ugp.stream = MagicMock(
-            done=False, input_format=pcm, queue_id=None, session_id=None, get_stream=_audio
+            done=False,
+            input_format=pcm,
+            base_pcm_format=pcm,
+            queue_id=None,
+            session_id=None,
+            get_stream=_audio,
         )
         request = MagicMock(
             path=f"/ugp/{GROUP_PROTOCOL_ID}.mp3",
@@ -1079,8 +1345,9 @@ class TestStreamContentLength:
     ) -> web.StreamResponse:
         """Serve a probe of the group stream to member_id and return the prepared response."""
         mass = _make_mock_mass()
+        _real_output_formats(mass)
         ugp = _make_ugp(mass, members=["m1"])
-        ugp.stream = MagicMock(done=False)
+        ugp.stream = MagicMock(done=False, base_pcm_format=PIVOT_FORMAT)
         # the protocol that renders the member's audio tells whether it needs a length
         _member, protocol = attach_mock(
             MockProvider("sonos", mass=mass), "proto_m1", player_id="m1"
