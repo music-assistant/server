@@ -2837,7 +2837,9 @@ class SendspinPlayer(SendspinBasePlayer):
         :param player_role: The player role of this client.
         """
         formats = player_role.get_supported_formats() or []
-        level = self.config.get_value(CONF_PLAYBACK_QUALITY)
+        # the stored level rather than the default of the entry: that default is worked out
+        # when the client attaches, before the client has said which format it asks for
+        level = self.mass.config.get_protocol_value(self.protocol_id, CONF_PLAYBACK_QUALITY)
         picked = [
             fmt for fmt in formats if PlaybackQuality.from_codec(_content_type(fmt.codec)) == level
         ]

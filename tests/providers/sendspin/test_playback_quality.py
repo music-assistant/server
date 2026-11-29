@@ -183,6 +183,22 @@ async def test_default_level_is_the_codec_the_client_asks_for() -> None:
     assert role.preferred_codec == AudioCodec.OPUS
 
 
+async def test_a_default_worked_out_before_the_client_asked_does_not_count_as_picked() -> None:
+    """The entry default of a client that attached before it asked for a format is no pick."""
+    player, role = _player([FLAC_48K, FLAC_44K, OPUS_48K])
+    # the config was built from the first format, before the client state came in
+    cast("MagicMock", player._config).get_value.side_effect = lambda key, default=None: (
+        "lossless_compressed" if key == CONF_PLAYBACK_QUALITY else default
+    )
+    _asks_for(role, OPUS_48K)
+    player._session_sample_rate = 48000
+
+    await player._apply_preferred_format()
+
+    assert role._state().preferred_format_override is None
+    assert role.preferred_codec == AudioCodec.OPUS
+
+
 async def test_a_picked_level_wins_over_the_codec_the_client_asks_for() -> None:
     """A level other than the client's own plays, also at the rate of its first format."""
     player, role = _player([FLAC_48K, FLAC_44K, OPUS_48K], playback_quality="lossless_compressed")

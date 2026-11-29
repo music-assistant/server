@@ -748,6 +748,9 @@ def _player(
     player.mass = MagicMock()
     player.mass.streams.audio = audio
     player.mass.players.get_player.return_value = player
+    player.mass.config.get_protocol_value.side_effect = lambda _protocol_id, key, default=None: (
+        config_values.get(key, default)
+    )
     return player, role
 
 

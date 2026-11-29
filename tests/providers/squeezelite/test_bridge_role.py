@@ -128,6 +128,9 @@ def _sendspin_player(role: SlimprotoBridgeRole, config: dict[str, str]) -> Any:
     player = MagicMock()
     player.api.roles_by_family.return_value = [role]
     player.config.get_value.side_effect = lambda key, default=None: config.get(key, default)
+    player.mass.config.get_protocol_value.side_effect = lambda _protocol_id, key, default=None: (
+        config.get(key, default)
+    )
     player._session_sample_rate = None
     player._player_role = SendspinPlayer._player_role.fget(player)  # type: ignore[attr-defined]
     for method in (
