@@ -78,6 +78,9 @@ class BBCSoundsProvider(RecommendationPayloadMixin, MusicProvider):
     """A MusicProvider class to interact with the BBC Sounds API via auntie-sounds."""
 
     recommendation_payload_ttl = 3600 * 3
+    username: str
+    password: str
+    client: SoundsClient
 
     @property
     def supported_media_types(self) -> set[MediaType]:
@@ -95,14 +98,14 @@ class BBCSoundsProvider(RecommendationPayloadMixin, MusicProvider):
 
     async def handle_async_init(self) -> None:
         """Handle async initialization of the provider."""
-        username = self.get_setup_value(CONF_USERNAME)
-        password = self.get_setup_value(CONF_PASSWORD)
+        self.username = str(self.get_setup_value(CONF_USERNAME) or "")
+        self.password = str(self.get_setup_value(CONF_PASSWORD) or "")
         log_level = self.logger.getEffectiveLevel()
-        if username and password:
+        if self.username and self.password:
             self.client = SoundsClient(
                 session=self.mass.http_session,
-                username=username or None,
-                password=password or None,
+                username=self.username,
+                password=self.password,
                 log_level=log_level,
                 cookie_file_location=Path(self.mass.storage_path)
                 / f"bbc_sounds_{self.instance_id}.jar",
@@ -260,7 +263,7 @@ class BBCSoundsProvider(RecommendationPayloadMixin, MusicProvider):
 
     async def get_library_podcasts(self) -> AsyncGenerator[Podcast]:
         """Retrieve the API's 'My Sounds > Subscribed' contents."""
-        if not self.client.is_signed_in:
+        if not self.password:
             return
         for programme in await self.client.personal.get_subscriptions():
             if isinstance(
