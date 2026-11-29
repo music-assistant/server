@@ -190,15 +190,14 @@ class BBCSoundsProvider(RecommendationPayloadMixin, MusicProvider):
             if isinstance(episode, EpisodeTypes)
         )
 
-        seasons = podcast.seasons or []
-        named = [season_number(season.titles.secondary) for season in seasons]
-        # Mixing named numbers with list positions could give two seasons one number
-        if None in named:
-            named = list(range(1, len(seasons) + 1))
-        for number, season in zip(named, seasons, strict=True):
+        # Seasons are numbered from their name, when present. It's then removed
+        # from the episode's title. A season with has no series number keeps its name in
+        # the episode title.
+        for season in podcast.seasons or []:
+            number = season_number(season.titles.secondary)
             listed.extend((number, episode) for episode in season.sub_items or [])
 
-        # Oldest first. Episodes released on the same day keep the API's sequential order
+        # Sorted by oldest first, any same day clashes stick with the API order
         positions = rank_episodes_by_date([release_date(episode) for _, episode in listed])
         for (season_num, episode), position in zip(listed, positions, strict=True):
             try:

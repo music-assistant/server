@@ -20,9 +20,11 @@ from auntie_sounds.models import (
     RadioShow,
     Schedule,
     ScheduleItem,
+    Season,
     Synopses,
     Titles,
 )
+from auntie_sounds.models import PodcastEpisode as SoundsPodcastEpisode
 from auntie_sounds.playback import PlayStatus
 from auntie_sounds.schedule import catch_up_dates, schedule_dates
 from music_assistant_models.enums import MediaType, QueueOption
@@ -234,6 +236,50 @@ class TestOnDemandEpisodes:
 
         with pytest.raises(Exception, match="Unexpected type Container for episode pid"):
             await provider.get_podcast_episode("pid")
+
+
+class TestPodcastSeasons:
+    """Tests for the season numbers of a podcast's episodes."""
+
+    @staticmethod
+    def _season(name: str, episode_pid: str, episode_title: str, released: str) -> Season:
+        """Return a season holding one numbered episode."""
+        episode = SoundsPodcastEpisode(
+            id=episode_pid,
+            pid=episode_pid,
+            titles=Titles(
+                primary="Curious Cases",
+                secondary=name,
+                tertiary=episode_title,
+                entity_title=episode_title,
+            ),
+            episode_number=1,
+            release={"date": released},
+            container=Podcast(id="brand_pid", titles=Titles(primary="Curious Cases")),
+        )
+        return Season(id=f"{name} pid", titles=Titles(secondary=name), sub_items=[episode])
+
+    async def test_seasons_are_numbered_from_their_names(self, provider: BBCSoundsProvider) -> None:
+        """Test "Series 25" is season 25 even when listed after a season with another name."""
+        _mock(provider.client.content).get_podcast.return_value = Podcast(
+            id="brand_pid",
+            titles=Titles(primary="Curious Cases"),
+            seasons=[
+                self._season(
+                    "Christmas Special", "special_pid", "Snowflakes", "2025-12-25T06:00:00Z"
+                ),
+                self._season("Series 25", "waves_pid", "Making Waves", "2026-10-10T06:00:00Z"),
+            ],
+        )
+
+        episodes = {
+            episode.item_id: episode async for episode in provider.get_podcast_episodes("brand_pid")
+        }
+
+        assert episodes["waves_pid"].season == 25
+        assert episodes["waves_pid"].name.startswith("Making Waves")
+        assert episodes["special_pid"].season is None
+        assert episodes["special_pid"].name.startswith("Christmas Special • Snowflakes")
 
 
 class TestResumePosition:
