@@ -11,10 +11,16 @@ from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from music_assistant_models.enums import MediaType
+from music_assistant_models.enums import ContentType, MediaType, StreamType
+from music_assistant_models.media_items import AudioFormat
 from music_assistant_models.player import PlayerMedia
+from music_assistant_models.streamdetails import StreamDetails
 
-from music_assistant.constants import CONF_PLAYBACK_QUALITY, CONF_PREFER_WAV_FOR_LIVE_SOURCES
+from music_assistant.constants import (
+    CONF_LIVE_SOURCE_PLAYBACK_QUALITY,
+    CONF_PLAYBACK_QUALITY,
+    CONF_RADIO_PLAYBACK_QUALITY,
+)
 from music_assistant.controllers.streams import StreamsController
 from music_assistant.providers.sonos.player import SonosPlayer
 from tests.providers.sonos.test_cloud_queue import (
@@ -37,7 +43,8 @@ def _make_speaker(
     playback_quality: str | None = None,
     *,
     flow_mode: bool = False,
-    live_sources_uncompressed: bool = False,
+    live_source_quality: str | None = None,
+    radio_quality: str | None = None,
 ) -> tuple[SonosPlayer, MagicMock]:
     """
     Create a speaker whose stream urls come from the real streams controller.
@@ -46,12 +53,15 @@ def _make_speaker(
     :param playback_quality: The playback quality level picked for the speaker, None for
         its default.
     :param flow_mode: Whether the speaker plays its queue in flow mode.
-    :param live_sources_uncompressed: Whether the speaker gets live sources uncompressed.
+    :param live_source_quality: The playback quality picked for live sources, None for its
+        default.
+    :param radio_quality: The playback quality picked for radio, None for its default.
     """
     player, _ = _make_player([_make_queue_item("item0")])
     settings = {
         CONF_PLAYBACK_QUALITY: playback_quality,
-        CONF_PREFER_WAV_FOR_LIVE_SOURCES: live_sources_uncompressed,
+        CONF_LIVE_SOURCE_PLAYBACK_QUALITY: live_source_quality,
+        CONF_RADIO_PLAYBACK_QUALITY: radio_quality,
     }
     cast("MagicMock", player.config).get_value = MagicMock(
         side_effect=lambda key, default=None: settings.get(key) or default
@@ -65,6 +75,7 @@ def _make_speaker(
     queue.crossfade_enabled = False
     queue.overlay_enabled = False
     mass.streams.resolve_stream_url = MethodType(StreamsController.resolve_stream_url, mass.streams)
+    mass.streams._station_is_lossy = MethodType(StreamsController._station_is_lossy, mass.streams)
     player._provider = MagicMock()
     player._provider.mass = mass
     group = MagicMock()
@@ -142,13 +153,34 @@ async def test_a_lossless_radio_station_plays_out_of_the_cloud_queue(
     assert window.items[0].uri.endswith(f".{extension}")
 
 
-async def test_a_live_source_sent_uncompressed_plays_out_of_the_cloud_queue(
+async def test_a_station_known_to_be_lossy_plays_over_the_stream_url(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A station that sends lossy audio follows the station: compressed, over the stream url."""
+    player, group = _make_speaker(monkeypatch)
+    queue_item = cast("Any", player.mass.player_queues).items[0]
+    queue_item.streamdetails = StreamDetails(
+        provider="radiobrowser",
+        item_id="station",
+        audio_format=AudioFormat(content_type=ContentType.MP3),
+        media_type=MediaType.RADIO,
+        stream_type=StreamType.ICY,
+        path="http://radio.example.com/stream",
+    )
+
+    await player.play_media(_media(MediaType.RADIO))
+
+    group.play_cloud_queue.assert_not_awaited()
+    assert group.play_stream_url.await_args.args[0] == f"{SINGLE_URL}.mp3"
+
+
+async def test_a_radio_station_sent_lossless_plays_out_of_the_cloud_queue(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The codec a stream really gets decides, not the playback quality level alone."""
-    player, group = _make_speaker(monkeypatch, "compressed", live_sources_uncompressed=True)
+    player, group = _make_speaker(monkeypatch, "compressed", radio_quality="lossless_uncompressed")
 
-    await player.play_media(_media(MediaType.AUDIO_SOURCE))
+    await player.play_media(_media(MediaType.RADIO))
 
     group.play_stream_url.assert_not_awaited()
     group.play_cloud_queue.assert_awaited_once()
@@ -247,21 +279,23 @@ async def test_a_compressed_queue_in_flow_mode_plays_over_the_stream_url(
 
 
 @pytest.mark.parametrize(
-    ("playback_quality", "live_sources_uncompressed"),
+    ("playback_quality", "live_source_quality"),
     [
-        (None, True),
-        ("lossless_compressed", False),
-        ("compressed", False),
+        (None, None),
+        # stored before the speaker offered compressed only
+        (None, "lossless_uncompressed"),
+        ("lossless_compressed", "same_as_playback_quality"),
+        ("compressed", "compressed"),
     ],
 )
 async def test_a_live_source_on_the_speaker_itself_plays_its_stream_as_mp3(
     monkeypatch: pytest.MonkeyPatch,
     playback_quality: str | None,
-    live_sources_uncompressed: bool,
+    live_source_quality: str | None,
 ) -> None:
     """A live source that plays on the player itself goes over the stream url as MP3."""
     player, group = _make_speaker(
-        monkeypatch, playback_quality, live_sources_uncompressed=live_sources_uncompressed
+        monkeypatch, playback_quality, live_source_quality=live_source_quality
     )
     media = PlayerMedia(
         uri="plugin://audio_source/line_in",

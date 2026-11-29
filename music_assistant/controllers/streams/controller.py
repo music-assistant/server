@@ -58,7 +58,6 @@ from music_assistant.constants import (
     CONF_ENTRY_VOLUME_NORMALIZATION_TARGET,
     CONF_LOG_LEVEL,
     CONF_PLAYER_QUEUES,
-    CONF_PREFER_WAV_FOR_LIVE_SOURCES,
     CONF_PUBLISH_IP,
     CONF_VALUE_AUTO,
     CONF_VOLUME_NORMALIZATION_FIXED_GAIN_RADIO,
@@ -102,6 +101,7 @@ from music_assistant.controllers.streams.constants import (
     FILE_HEAD_START,
     FLOW_STREAM_MAX_LEAD_OUT_SECONDS,
     ICY_WRITE_SIZE,
+    LOSSY_RADIO_CODECS,
     LOST_STREAM_GRACE,
     LOST_STREAM_POLL_SETTLE,
     OUTCOME_ONLY_NORMALIZATION_MODES,
@@ -863,18 +863,11 @@ class StreamsController(CoreController):
         if media.media_type in (MediaType.ANNOUNCEMENT, MediaType.FLOW_STREAM):
             return media.uri
         protocol_player = self.mass.players.get_output_protocol(player_id)
-        prefer_wav_for_live_sources = (
-            media.media_type == MediaType.AUDIO_SOURCE
-            and protocol_player is not None
-            and cast(
-                "bool",
-                protocol_player.config.get_value(CONF_PREFER_WAV_FOR_LIVE_SOURCES, default=False),
-            )
-        )
-        if prefer_wav_for_live_sources:
-            output_codec = ContentType.WAV
-        elif protocol_player is not None:
-            output_codec = protocol_player.output_codec
+        if protocol_player is not None:
+            # a position-based url plays whatever the queue holds there once it is fetched,
+            # so it is not tied to the station of the item there now
+            station_is_lossy = queue_index is None and self._station_is_lossy(media)
+            output_codec = protocol_player.output_codec_for(media.media_type, station_is_lossy)
         else:
             output_codec = ContentType.FLAC
         fmt = output_codec.value
@@ -3526,6 +3519,27 @@ class StreamsController(CoreController):
             and protocol_player is not None
             and not protocol_player.supports_feature(PlayerFeature.GAPLESS_PLAYBACK)
         )
+
+    def _station_is_lossy(self, media: PlayerMedia) -> bool:
+        """
+        Return whether the media is a radio station of a queue that is known to send lossy audio.
+
+        :param media: The media to stream.
+        """
+        if media.media_type != MediaType.RADIO or not media.source_id or not media.queue_item_id:
+            return False
+        queue_item = self.mass.player_queues.get_item(media.source_id, media.queue_item_id)
+        # the stream details of an item are loaded once it starts or is up next; an item
+        # that starts has been probed by then, so the codec it really sends is known
+        if queue_item is None or queue_item.streamdetails is None:
+            return False
+        audio_format = queue_item.streamdetails.audio_format
+        codec = (
+            audio_format.codec_type
+            if audio_format.codec_type != ContentType.UNKNOWN
+            else audio_format.content_type
+        )
+        return codec in LOSSY_RADIO_CODECS
 
     @staticmethod
     def _set_required(

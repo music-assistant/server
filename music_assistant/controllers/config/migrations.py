@@ -30,6 +30,7 @@ from music_assistant.constants import (
     CONF_ENABLE_ICY_METADATA,
     CONF_ENABLED,
     CONF_ICON,
+    CONF_LIVE_SOURCE_PLAYBACK_QUALITY,
     CONF_MUTE_CONTROL,
     CONF_PLAYBACK_QUALITY,
     CONF_PLAYER_DSP,
@@ -51,6 +52,8 @@ from music_assistant.constants import (
     CONF_VOLUME_CONTROL,
     CONF_VOLUME_NORMALIZATION,
     NON_HTTP_PROVIDERS,
+    SAME_AS_PLAYBACK_QUALITY,
+    PlaybackQuality,
 )
 from music_assistant.controllers.config.player_split import (
     LEGACY_LINKED_PROTOCOL_IDS,
@@ -99,6 +102,9 @@ LEGACY_OUTPUT_CODEC_PLAYBACK_QUALITY = {
     "mp3": "compressed",
     "aac": "compressed",
 }
+
+# removed player switch to send live sources uncompressed, only referenced by its migration
+LEGACY_PREFER_WAV_FOR_LIVE_SOURCES_KEY = "prefer_wav_for_live_sources"
 
 # domains of the removed builtin providers, whose stored configs nothing can load anymore
 RETIRED_BUILTIN_PROVIDER_DOMAINS = ("builtin_player", "universal_player", "sendspin_source")
@@ -703,6 +709,13 @@ async def migrate(data: dict[str, Any]) -> bool:  # noqa: C901, PLR0912, PLR0915
     # of that codec. It reads both trees, so it also reaches a config that was split before.
     # TODO: remove after 2.13 release
     if _migrate_output_codec_to_playback_quality(data):
+        changed = True
+
+    # Move the stored value of the removed switch to send live sources uncompressed to the
+    # playback quality for live sources. It reads both trees, so it also reaches a config
+    # that was split before.
+    # TODO: remove after 2.13 release
+    if _migrate_prefer_wav_to_live_source_quality(data):
         changed = True
 
     # Negate the stored sync adjust of every AirPlay player, whose positive value now plays
@@ -1374,6 +1387,59 @@ def _migrate_output_codec_to_playback_quality(data: dict[str, Any]) -> bool:
                     values[quality_key] = quality
     if changed:
         LOGGER.info("Moved the output codec to the playback quality in the player configuration(s)")
+    return changed
+
+
+def _migrate_prefer_wav_to_live_source_quality(data: dict[str, Any]) -> bool:
+    """Move the stored live sources switch of every player and protocol to its quality choice."""
+    # a player record can hold a copy of a protocol's value under a prefixed key, like the
+    # removed output codec above
+    protocol_key_suffix = f"{CONF_PROTOCOL_KEY_SPLITTER}{LEGACY_PREFER_WAV_FOR_LIVE_SOURCES_KEY}"
+    protocols = data.get(CONF_PLAYER_PROTOCOLS)
+    changed = False
+    for tree in (CONF_PLAYERS, CONF_PLAYER_PROTOCOLS):
+        records = data.get(tree)
+        if not isinstance(records, dict):
+            continue
+        for record in records.values():
+            if not isinstance(record, dict):
+                continue
+            values = record.get("values")
+            if not isinstance(values, dict):
+                continue
+            for key in [
+                key
+                for key in values
+                if key == LEGACY_PREFER_WAV_FOR_LIVE_SOURCES_KEY
+                or key.endswith(protocol_key_suffix)
+            ]:
+                enabled = values.pop(key)
+                changed = True
+                if not isinstance(enabled, bool):
+                    continue
+                # a Sonos speaker plays a live source compressed only, whatever its switch
+                # said, so that value has nothing to move to
+                owner: Any = record
+                if key != LEGACY_PREFER_WAV_FOR_LIVE_SOURCES_KEY:
+                    protocol_id = key.removesuffix(protocol_key_suffix)
+                    owner = protocols.get(protocol_id) if isinstance(protocols, dict) else None
+                if _provider_domain(data, owner) == "sonos":
+                    continue
+                quality_key = (
+                    key.removesuffix(LEGACY_PREFER_WAV_FOR_LIVE_SOURCES_KEY)
+                    + CONF_LIVE_SOURCE_PLAYBACK_QUALITY
+                )
+                if values.get(quality_key) is None:
+                    values[quality_key] = (
+                        PlaybackQuality.LOSSLESS_UNCOMPRESSED.value
+                        if enabled
+                        else SAME_AS_PLAYBACK_QUALITY
+                    )
+    if changed:
+        LOGGER.info(
+            "Moved the live sources switch to the playback quality for live sources in the "
+            "player configuration(s)"
+        )
     return changed
 
 
