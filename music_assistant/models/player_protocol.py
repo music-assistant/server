@@ -1055,6 +1055,19 @@ class PlayerProtocol(ABC):
         """
         return None
 
+    def plays_shared_stream(self, media: PlayerMedia) -> bool:
+        """
+        Return whether this group still plays the one stream it handed a member as this media.
+
+        Override in the protocol of a group that hands its members media of a stream it
+        produces itself. A member that lost that stream asks here whether to fetch it again.
+
+        :param media: The media a member was asked to play.
+        :return: Whether the stream the media belongs to still plays, with the member it was
+            handed to still in the group; False for any other media.
+        """
+        return False
+
     async def on_group_content_takeover(self) -> object | None:
         """Prepare a protocol group before a new content owner joins it."""
         return None

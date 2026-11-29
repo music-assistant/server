@@ -21,6 +21,7 @@ if TYPE_CHECKING:
 
 from music_assistant.constants import MASS_LOGGER_NAME
 from music_assistant.controllers.streams.constants import PacingProfile, output_pacing_args
+from music_assistant.helpers.audio import audio_source_head_start
 from music_assistant.helpers.ffmpeg import get_ffmpeg_stream
 from music_assistant.helpers.util import empty_queue
 from music_assistant.models.media_capabilities import AudioSourceRefusedError
@@ -104,12 +105,25 @@ class UGPStream:
             del queue
 
     async def get_stream(
-        self, output_format: AudioFormat, filter_params: Sequence[str | ComplexFilter] | None = None
+        self,
+        output_format: AudioFormat,
+        filter_params: Sequence[str | ComplexFilter] | None = None,
+        head_start_s: float = 0,
     ) -> AsyncGenerator[bytes]:
-        """Subscribe to the client specific audio stream."""
+        """
+        Subscribe to the client specific audio stream.
+
+        :param output_format: The format to encode the audio in.
+        :param filter_params: The filters to apply to the audio, if any.
+        :param head_start_s: Seconds of silence the stream starts with and keeps ahead of real
+            time (see `audio_source_head_start`); 0 sends the audio as it comes.
+        """
+        audio_input = self.subscribe_raw()
+        if head_start_s:
+            audio_input = audio_source_head_start(audio_input, self.base_pcm_format, head_start_s)
         # start the runner as soon as the (first) client connects
         async for chunk in get_ffmpeg_stream(
-            audio_input=self.subscribe_raw(),
+            audio_input=audio_input,
             input_format=self.base_pcm_format,
             output_format=output_format,
             filter_params=filter_params,

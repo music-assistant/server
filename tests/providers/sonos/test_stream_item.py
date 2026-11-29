@@ -1,9 +1,11 @@
 """
-Tests for a live source that a Sonos speaker plays as the one item of its cloud queue.
+Tests for a stream that a Sonos speaker plays as the one item of its cloud queue.
 
-A lossless live source is no item of a queue of ours: it is served as the only item of a cloud
-queue under the speaker's own id. The speaker does not come back to a stream it lost, gave up
-on or was paused in, so the stream is loaded again while the source is still selected.
+A lossless live source, or the lossless stream of a universal group the speaker is a member of,
+is no item of a queue of ours: it is served as the only item of a cloud queue under the
+speaker's own id. The speaker does not come back to a stream it lost, gave up on or was paused
+in, so the stream is loaded again while the source is still selected, or while the group still
+plays it to the speaker.
 """
 
 import json
@@ -28,6 +30,10 @@ from music_assistant.controllers.player_queues.constants import (
 from tests.providers.sonos.test_cloud_queue import _error_report, _make_cloud_queue
 from tests.providers.sonos.test_stream_route import (
     BASE_URL,
+    GROUP_ID,
+    GROUP_STREAM_URL,
+    _group_stream_media,
+    _join_group,
     _live_source_media,
     _make_speaker,
     _media,
@@ -40,13 +46,17 @@ RELOAD_TASK_ID = "sonos_reload_stream_item_sonos_player"
 class _Speaker:
     """A speaker that plays a lossless live source, with what the tests look at."""
 
-    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+    def __init__(
+        self, monkeypatch: pytest.MonkeyPatch, playback_quality: str | None = None
+    ) -> None:
         """
         Create the speaker, play the live source on it and keep the reloads it schedules.
 
         :param monkeypatch: The fixture that sets the flow mode of the speaker.
+        :param playback_quality: The playback quality level picked for the speaker, None for
+            its default.
         """
-        self.player, self.group = _make_speaker(monkeypatch)
+        self.player, self.group = _make_speaker(monkeypatch, playback_quality)
         self.media = _live_source_media()
         self.mass = cast("MagicMock", self.player.mass)
         # the source is selected on its player, under the session the media names
@@ -138,9 +148,36 @@ class _Speaker:
             await reload
 
 
+class _GroupMember(_Speaker):
+    """A speaker that plays the lossless stream of a universal group it is a member of."""
+
+    def __init__(
+        self, monkeypatch: pytest.MonkeyPatch, playback_quality: str | None = None
+    ) -> None:
+        """
+        Create the speaker as a member of a universal group that plays.
+
+        :param monkeypatch: The fixture that sets the flow mode of the speaker.
+        :param playback_quality: The playback quality level picked for the speaker, None for
+            its default.
+        """
+        super().__init__(monkeypatch, playback_quality)
+        self.media = _group_stream_media()
+        self.group_protocol = _join_group(self.player)
+
+
 async def _playing(monkeypatch: pytest.MonkeyPatch) -> _Speaker:
     """Return a speaker that plays a lossless live source."""
     speaker = _Speaker(monkeypatch)
+    await speaker.play()
+    return speaker
+
+
+async def _playing_group(
+    monkeypatch: pytest.MonkeyPatch, playback_quality: str | None = None
+) -> _GroupMember:
+    """Return a speaker that plays the lossless stream of a universal group it is a member of."""
+    speaker = _GroupMember(monkeypatch, playback_quality)
     await speaker.play()
     return speaker
 
@@ -399,3 +436,89 @@ async def test_a_queue_loaded_after_the_stream_item_is_a_cloud_queue_of_tracks_a
     assert speaker.player._stream_media is None
     window = await speaker.player.build_cloud_queue_window(speaker.player.wire_item_id("item0"))
     assert [x.queue_item_id for x in window.items] == ["item0"]
+
+
+@pytest.mark.parametrize(
+    ("playback_quality", "extension"), [(None, "wav"), ("lossless_compressed", "flac")]
+)
+async def test_the_stream_item_of_a_group_member_is_the_group_stream_in_its_own_codec(
+    monkeypatch: pytest.MonkeyPatch, playback_quality: str | None, extension: str
+) -> None:
+    """The one item is the stream of the group in the speaker's lossless codec, without an end."""
+    speaker = await _playing_group(monkeypatch, playback_quality)
+
+    body = await speaker.read_window("load")
+
+    assert (body["includesBeginningOfQueue"], body["includesEndOfQueue"]) == (True, True)
+    [item] = body["items"]
+    assert item["id"] == speaker.wire_id
+    assert item["track"]["mediaUrl"] == f"{GROUP_STREAM_URL}.{extension}?player_id=sonos_member"
+    assert item["track"]["contentType"] == f"audio/{extension}"
+    assert item["track"]["durationMillis"] == 0
+    assert item["track"]["name"] == "Group"
+    assert "policies" not in item
+    assert speaker.reloads == []
+
+
+async def test_a_group_stream_the_speaker_ran_out_of_is_loaded_again(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """While the group still plays its stream to the speaker, a lost stream is loaded again."""
+    speaker = await _playing_group(monkeypatch)
+    first_id = speaker.wire_id
+
+    await speaker.read_window("queueCompleted")
+
+    assert len(speaker.reloads) == 1
+    speaker.group_protocol.plays_shared_stream.assert_called_with(speaker.media)
+    await speaker.run_reloads()
+    # under the lock of the group, which stops it or plays it anew
+    assert speaker.locked == [GROUP_ID]
+    assert speaker.group.play_cloud_queue.await_count == 2
+    assert speaker.wire_id != first_id
+    assert speaker.player._stream_media is speaker.media
+
+
+@pytest.mark.parametrize("change", ["not_played_to_the_speaker", "group_gone"])
+async def test_a_group_stream_that_is_not_played_to_the_speaker_is_not_loaded_again(
+    monkeypatch: pytest.MonkeyPatch, change: str
+) -> None:
+    """The speaker plays out what it holds once the group stopped, left it out or plays anew."""
+    speaker = await _playing_group(monkeypatch)
+    if change == "not_played_to_the_speaker":
+        speaker.group_protocol.plays_shared_stream.return_value = False
+    else:
+        speaker.mass.players.get_player.return_value = None
+
+    await speaker.read_window("queueCompleted")
+    await speaker.report("final")
+
+    assert speaker.reloads == []
+
+
+async def test_the_reload_leaves_a_group_stream_that_ended_meanwhile(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A group that stopped while the reload waited for its lock is not played again."""
+    speaker = await _playing_group(monkeypatch)
+    await speaker.read_window("queueCompleted")
+    speaker.group_protocol.plays_shared_stream.return_value = False
+
+    await speaker.run_reloads()
+
+    assert speaker.group.play_cloud_queue.await_count == 1
+
+
+@pytest.mark.parametrize("plays", [True, False])
+async def test_a_group_member_that_plays_again_after_its_own_pause_has_the_stream_loaded_again(
+    monkeypatch: pytest.MonkeyPatch, plays: bool
+) -> None:
+    """Its own play has the stream loaded anew, while the group still plays it to the speaker."""
+    speaker = await _playing_group(monkeypatch)
+    speaker.reports_state("PAUSED", was_playing=True)
+    speaker.group_protocol.plays_shared_stream.return_value = plays
+
+    speaker.reports_state("PLAYING", was_playing=False)
+    await speaker.run_reloads()
+
+    assert speaker.group.play_cloud_queue.await_count == (2 if plays else 1)

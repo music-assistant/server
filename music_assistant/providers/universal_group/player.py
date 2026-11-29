@@ -7,7 +7,7 @@ from contextlib import suppress
 from copy import deepcopy
 from time import time
 from typing import TYPE_CHECKING, cast
-from urllib.parse import urlparse
+from urllib.parse import parse_qsl, urlparse
 
 from aiohttp import web
 from music_assistant_models.config_entries import ConfigEntry, ConfigValueOption
@@ -400,6 +400,24 @@ class UniversalGroupPlayer(PlayerProtocol):
         url = urlparse(media.uri)
         return url._replace(path=f"{route}{codec.value}").geturl()
 
+    def plays_shared_stream(self, media: PlayerMedia) -> bool:
+        """
+        Return whether this group still plays the stream it handed a member as this media.
+
+        :param media: The media a member was asked to play.
+        :return: Whether the stream the media belongs to still plays, with the member it was
+            handed to still in the group; False for any other media.
+        """
+        if not media.uri or f"/ugp/{self.protocol_id}." not in media.uri:
+            return False
+        member_id = dict(parse_qsl(urlparse(media.uri).query)).get("player_id")
+        return (
+            self.stream is not None
+            and not self.stream.done
+            and self.stream.session_id == media.queue_session_id
+            and member_id in self._attr_group_members
+        )
+
     async def set_members(
         self,
         player_ids_to_add: list[str] | None = None,
@@ -743,9 +761,17 @@ class UniversalGroupPlayer(PlayerProtocol):
                 session_id=self.stream.session_id,
             )
 
+        # the stream runs at real time: a member that joins late, or a live source the group
+        # plays, has no audio ahead of it
+        head_start = (
+            output_protocol.live_stream_head_start(output_format.content_type)
+            if output_protocol
+            else 0
+        )
         async for chunk in self.stream.get_stream(
             output_format,
             filter_params=output_plan.filter_params if output_plan else None,
+            head_start_s=head_start,
         ):
             try:
                 await resp.write(chunk)

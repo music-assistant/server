@@ -13,6 +13,7 @@ import asyncio
 import inspect
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from functools import partial
 from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch
@@ -247,19 +248,25 @@ def _real_output_formats(mass: MagicMock) -> None:
 
 
 async def _serve_member(
-    mass: MagicMock, ugp: UniversalGroupPlayer, url: str
+    mass: MagicMock,
+    ugp: UniversalGroupPlayer,
+    url: str,
+    stream_kwargs: dict[str, Any] | None = None,
 ) -> tuple[AudioFormat, dict[str, str]]:
     """
     Serve the stream of a playing group for the given url and return what the member gets.
 
     :param url: The path and query a member asks the stream for.
+    :param stream_kwargs: Collects the other arguments the stream of the member is asked with.
     :return: The format the stream is encoded in and the headers of the response.
     """
     _real_output_formats(mass)
     encoded: list[AudioFormat] = []
 
-    async def _audio(output_format: AudioFormat, **_kwargs: Any) -> AsyncIterator[bytes]:
+    async def _audio(output_format: AudioFormat, **kwargs: Any) -> AsyncIterator[bytes]:
         encoded.append(output_format)
+        if stream_kwargs is not None:
+            stream_kwargs.update(kwargs)
         yield b"audio"
 
     ugp.stream = MagicMock(
@@ -1082,6 +1089,67 @@ class TestMemberCodec:
         )
 
 
+class TestSharedStreamPlays:
+    """A member that lost the stream of the group asks whether the group still plays it."""
+
+    @staticmethod
+    def _playing_group() -> tuple[UniversalGroupPlayer, PlayerMedia]:
+        """Return a group that plays its stream, and the media it handed its member m1."""
+        mass = _make_mock_mass()
+        ugp = _make_ugp(mass, dynamic=True, members=["m1"])
+        member = _make_member(mass, "m1")
+        ugp._attr_group_members = ["m1"]
+        ugp.stream = MagicMock(done=False, session_id="session-1", stop=AsyncMock())
+        return ugp, ugp._member_media(member)
+
+    def test_the_stream_plays_while_the_group_plays_it_with_the_member(self) -> None:
+        """The member is still in the group, which plays the stream of the media."""
+        ugp, media = self._playing_group()
+
+        assert ugp.plays_shared_stream(media) is True
+
+    async def test_the_stream_does_not_play_once_the_group_stopped(self) -> None:
+        """A stopped group has no stream for its members any more."""
+        ugp, media = self._playing_group()
+
+        with patch.object(ugp, "update_state"):
+            await ugp.stop()
+
+        assert ugp.plays_shared_stream(media) is False
+
+    def test_the_stream_does_not_play_once_it_ended(self) -> None:
+        """A stream that ended by itself, at the end of the queue, is over for the member too."""
+        ugp, media = self._playing_group()
+        cast("MagicMock", ugp.stream).done = True
+
+        assert ugp.plays_shared_stream(media) is False
+
+    async def test_the_stream_does_not_play_for_a_member_that_was_removed(self) -> None:
+        """The group plays on without the member it was handed to."""
+        ugp, media = self._playing_group()
+
+        with patch.object(ugp, "update_state"):
+            await ugp.set_members(player_ids_to_remove=["m1"])
+
+        assert ugp.plays_shared_stream(media) is False
+        assert ugp.stream is not None
+
+    def test_the_stream_does_not_play_once_the_group_plays_another(self) -> None:
+        """The group started anew: its members are handed the media of the new stream."""
+        ugp, media = self._playing_group()
+        cast("MagicMock", ugp.stream).session_id = "session-2"
+
+        assert ugp.plays_shared_stream(media) is False
+
+    def test_other_media_is_no_stream_the_group_plays(self) -> None:
+        """Media that is not the stream of this group is not played by it."""
+        ugp, media = self._playing_group()
+
+        assert ugp.plays_shared_stream(replace(media, uri="track://x")) is False
+        other_group = media.uri.replace(f"/ugp/{GROUP_PROTOCOL_ID}.", "/ugp/ugp_other.")
+        assert ugp.plays_shared_stream(replace(media, uri=other_group)) is False
+
+
 class TestMemberStream:
     """The stream a member fetches is processed for the protocol that renders it."""
 
@@ -1125,6 +1193,50 @@ class TestMemberStream:
         assert output_format.content_type == ContentType.FLAC
         assert (output_format.sample_rate, output_format.bit_depth) == (44100, 16)
         assert headers["Content-Type"] == get_mime_type("flac")
+
+    @pytest.mark.parametrize(
+        ("codec", "head_start"),
+        [(ContentType.WAV, 1.0), (ContentType.FLAC, 1.0), (ContentType.MP3, 0)],
+        ids=lambda value: getattr(value, "value", str(value)),
+    )
+    async def test_a_member_that_asks_for_a_head_start_gets_it(
+        self, codec: ContentType, head_start: float
+    ) -> None:
+        """A protocol that gives up on a stream without audio ahead gets silence first."""
+        mass = _make_mock_mass()
+        ugp = _make_ugp(mass, members=["m1"])
+        member = _make_member(mass, "m1")
+        protocol = member.resolve_output_protocol()
+        assert protocol is not None
+        stream_kwargs: dict[str, Any] = {}
+
+        with patch.object(
+            type(protocol),
+            "live_stream_head_start",
+            lambda _self, codec: 1.0 if codec.is_lossless() else 0,
+        ):
+            await _serve_member(
+                mass,
+                ugp,
+                f"/ugp/{GROUP_PROTOCOL_ID}.{codec.value}?player_id=m1",
+                stream_kwargs,
+            )
+
+        assert stream_kwargs["head_start_s"] == head_start
+
+    @pytest.mark.parametrize("query", ["?player_id=m1", ""], ids=["member", "unknown"])
+    async def test_a_member_that_asks_for_no_head_start_gets_the_stream_as_it_comes(
+        self, query: str
+    ) -> None:
+        """Every other member gets no silence ahead of the stream of the group."""
+        mass = _make_mock_mass()
+        ugp = _make_ugp(mass, members=["m1"])
+        _make_member(mass, "m1")
+        stream_kwargs: dict[str, Any] = {}
+
+        await _serve_member(mass, ugp, f"/ugp/{GROUP_PROTOCOL_ID}.wav{query}", stream_kwargs)
+
+        assert stream_kwargs["head_start_s"] == 0
 
     async def test_a_pre_split_member_gets_the_output_of_its_audio_protocol(self) -> None:
         """A member whose player id is that of its own protocol, playing over AirPlay."""
