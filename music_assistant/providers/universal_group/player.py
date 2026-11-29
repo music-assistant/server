@@ -7,6 +7,7 @@ from contextlib import suppress
 from copy import deepcopy
 from time import time
 from typing import TYPE_CHECKING, cast
+from urllib.parse import urlparse
 
 from aiohttp import web
 from music_assistant_models.config_entries import ConfigEntry, ConfigValueOption
@@ -381,6 +382,24 @@ class UniversalGroupPlayer(PlayerProtocol):
             return self.stream.subscribe_raw()
         return self.stream.get_stream(output_format=pcm_format)
 
+    def get_shared_stream_url(self, media: PlayerMedia, protocol: PlayerProtocol) -> str | None:
+        """
+        Return the url of the stream of this group in the codec of a member's playback quality.
+
+        :param media: The media a member was asked to play.
+        :param protocol: The protocol of the member that plays the media.
+        :return: The url, or None for other media, such as the queue of the group itself.
+        """
+        route = f"/ugp/{self.protocol_id}."
+        if not media.uri or route not in media.uri:
+            return None
+        codec = protocol.output_codec
+        if codec not in UGP_STREAM_CODECS:
+            # a codec the group has no route for, such as ALAC
+            return media.uri
+        url = urlparse(media.uri)
+        return url._replace(path=f"{route}{codec.value}").geturl()
+
     async def set_members(
         self,
         player_ids_to_add: list[str] | None = None,
@@ -484,20 +503,16 @@ class UniversalGroupPlayer(PlayerProtocol):
         """
         Return the media that plays the stream of the group on a member.
 
-        The url asks for the codec of the member's playback quality, or for MP3 when the
-        member has no protocol to render it or its codec is not one the group serves.
+        The url asks for MP3. The protocol that plays it gets the url in the codec of its own
+        playback quality once it is picked (see `get_shared_stream_url`).
 
         :param member: The member to play the stream on.
         """
         assert self.stream is not None  # for type checking
-        output_protocol = member.resolve_output_protocol()
-        codec = output_protocol.output_codec if output_protocol else ContentType.MP3
-        if codec not in UGP_STREAM_CODECS:
-            codec = ContentType.MP3
         group_player_id = self._group_player.player_id
         return PlayerMedia(
             uri=(
-                f"{self.mass.streams.base_url}/ugp/{self.protocol_id}.{codec.value}"
+                f"{self.mass.streams.base_url}/ugp/{self.protocol_id}.{ContentType.MP3.value}"
                 f"?player_id={member.player_id}"
             ),
             media_type=MediaType.FLOW_STREAM,

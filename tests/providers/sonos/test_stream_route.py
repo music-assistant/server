@@ -321,6 +321,12 @@ async def test_a_lossless_universal_group_stream_is_asked_for_as_mp3(
 ) -> None:
     """The stream of a universal group has no end, so a lossless one goes as MP3."""
     player, group = _make_speaker(monkeypatch)
+    # the group gives the speaker the url of its stream in the codec of the speaker
+    group_protocol = MagicMock()
+    group_protocol.get_shared_stream_url.side_effect = lambda media, _protocol: media.uri
+    cast("MagicMock", player.mass).players.get_player.return_value = MagicMock(
+        own_protocol=group_protocol
+    )
     media = PlayerMedia(
         uri=f"{BASE_URL}/ugp/ugp_group.{extension}?player_id=sonos_player",
         media_type=MediaType.FLOW_STREAM,

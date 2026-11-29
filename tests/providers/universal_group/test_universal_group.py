@@ -404,9 +404,9 @@ class TestPowerlessLifecycle:
         for call in mass.players._handle_play_media.await_args_list:
             member_id, media = call.args
             assert media.queue_session_id == "session-1"
-            # the stream is served under the protocol id, in the codec of the member's default
-            # playback quality; the media belongs to the queue of the group's player
-            assert media.uri == f"http://test/ugp/{GROUP_PROTOCOL_ID}.flac?player_id={member_id}"
+            # the stream is served under the protocol id; the media belongs to the queue of
+            # the group's player
+            assert media.uri == f"http://test/ugp/{GROUP_PROTOCOL_ID}.mp3?player_id={member_id}"
             assert media.source_id == GROUP_PLAYER_ID
         # the stream is fetched for the group protocol
         assert mass.streams.get_stream.call_args.args[2] == GROUP_PROTOCOL_ID
@@ -964,14 +964,13 @@ class TestSupportedFeaturesFromMembers:
 class TestMemberCodec:
     """A member gets the stream of the group in the codec of its own playback quality."""
 
-    async def test_each_member_gets_the_codec_of_its_playback_quality(self) -> None:
-        """The url each member is handed asks for the codec of that member's setting."""
+    async def test_each_member_is_handed_the_stream_of_the_group(self) -> None:
+        """The url each member is handed names the member and asks for MP3."""
         mass = _make_mock_mass()
         ugp = _make_ugp(mass)
-        ugp._attr_static_group_members = ["m1", "m2", "m3"]
-        members = [_make_member(mass, member_id) for member_id in ("m1", "m2", "m3")]
+        ugp._attr_static_group_members = ["m1", "m2"]
+        members = [_make_member(mass, member_id) for member_id in ("m1", "m2")]
         _set_playback_quality(members[0], PlaybackQuality.LOSSLESS_UNCOMPRESSED)
-        _set_playback_quality(members[1], PlaybackQuality.COMPRESSED)
         _group_members_of(mass, *members)
 
         with patch.object(ugp, "update_state"):
@@ -981,21 +980,17 @@ class TestMemberCodec:
             call.args[0]: call.args[1].uri
             for call in mass.players._handle_play_media.await_args_list
         }
+        # the codec is settled once the protocol that plays the member is picked
         assert uris == {
-            "m1": f"http://test/ugp/{GROUP_PROTOCOL_ID}.wav?player_id=m1",
+            "m1": f"http://test/ugp/{GROUP_PROTOCOL_ID}.mp3?player_id=m1",
             "m2": f"http://test/ugp/{GROUP_PROTOCOL_ID}.mp3?player_id=m2",
-            # the default playback quality
-            "m3": f"http://test/ugp/{GROUP_PROTOCOL_ID}.flac?player_id=m3",
         }
 
-    async def test_a_member_that_joins_a_playing_group_gets_the_codec_of_its_playback_quality(
-        self,
-    ) -> None:
-        """A member added while the group plays is handed the stream in its own codec."""
+    async def test_a_member_that_joins_a_playing_group_is_handed_the_stream(self) -> None:
+        """A member added while the group plays is handed the stream of the session."""
         mass = _make_mock_mass()
         ugp = _make_ugp(mass, dynamic=True)
-        member = _make_member(mass, "m1")
-        _set_playback_quality(member, PlaybackQuality.COMPRESSED)
+        _make_member(mass, "m1")
         ugp.stream = MagicMock(done=False, session_id="session-1")
 
         with patch.object(ugp, "update_state"):
@@ -1008,34 +1003,62 @@ class TestMemberCodec:
         assert media.queue_session_id == "session-1"
         assert media.source_id == GROUP_PLAYER_ID
 
-    def test_a_member_in_a_codec_the_group_does_not_serve_gets_mp3(self) -> None:
-        """A codec without a route of the group, such as ALAC, is asked for as MP3."""
+    @pytest.mark.parametrize(
+        ("quality", "extension"),
+        [
+            (PlaybackQuality.LOSSLESS_UNCOMPRESSED, "wav"),
+            (PlaybackQuality.LOSSLESS_COMPRESSED, "flac"),
+            (PlaybackQuality.COMPRESSED, "mp3"),
+        ],
+    )
+    def test_the_protocol_that_plays_gets_the_codec_of_its_playback_quality(
+        self, quality: PlaybackQuality, extension: str
+    ) -> None:
+        """The url of the stream asks for the codec of the protocol that plays the member."""
+        mass = _make_mock_mass()
+        ugp = _make_ugp(mass)
+        member = _make_member(mass, "m1")
+        _set_playback_quality(member, quality)
+        ugp.stream = MagicMock(done=False, session_id="session-1")
+        protocol = member.resolve_output_protocol()
+        assert protocol is not None
+
+        url = ugp.get_shared_stream_url(ugp._member_media(member), protocol)
+
+        assert url == f"http://test/ugp/{GROUP_PROTOCOL_ID}.{extension}?player_id=m1"
+
+    def test_a_protocol_in_a_codec_the_group_does_not_serve_gets_mp3(self) -> None:
+        """A codec without a route of the group, such as ALAC, keeps the url that asks MP3."""
         mass = _make_mock_mass()
         ugp = _make_ugp(mass)
         member = _make_member(mass, "m1")
         ugp.stream = MagicMock(done=False, session_id="session-1")
+        protocol = member.resolve_output_protocol()
+        assert protocol is not None
 
         with patch.object(
-            type(member.resolve_output_protocol()),
+            type(protocol),
             "playback_quality_codecs",
             new_callable=PropertyMock,
             return_value={PlaybackQuality.LOSSLESS_COMPRESSED: ContentType.ALAC},
         ):
-            media = ugp._member_media(member)
+            url = ugp.get_shared_stream_url(ugp._member_media(member), protocol)
 
-        assert media.uri == f"http://test/ugp/{GROUP_PROTOCOL_ID}.mp3?player_id=m1"
+        assert url == f"http://test/ugp/{GROUP_PROTOCOL_ID}.mp3?player_id=m1"
 
-    def test_a_member_without_a_protocol_to_render_it_gets_mp3(self) -> None:
-        """A member that has no protocol to play the stream with is asked for MP3."""
+    def test_other_media_is_not_the_stream_of_the_group(self) -> None:
+        """Media that is not the stream of this group has no url of it."""
         mass = _make_mock_mass()
         ugp = _make_ugp(mass)
         member = _make_member(mass, "m1")
-        ugp.stream = MagicMock(done=False, session_id="session-1")
+        protocol = member.resolve_output_protocol()
+        assert protocol is not None
 
-        with patch.object(member, "resolve_output_protocol", return_value=None):
-            media = ugp._member_media(member)
-
-        assert media.uri == f"http://test/ugp/{GROUP_PROTOCOL_ID}.mp3?player_id=m1"
+        assert ugp.get_shared_stream_url(MagicMock(uri="track://x"), protocol) is None
+        assert (
+            ugp.get_shared_stream_url(MagicMock(uri="http://test/ugp/ugp_other.mp3"), protocol)
+            is None
+        )
 
 
 class TestMemberStream:

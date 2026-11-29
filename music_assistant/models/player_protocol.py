@@ -1001,6 +1001,21 @@ class PlayerProtocol(ABC):
         """
         return None
 
+    def get_shared_stream_url(self, media: PlayerMedia, protocol: PlayerProtocol) -> str | None:
+        """
+        Return the url of the one stream this group renders for all of its members.
+
+        Override in the protocol of a group that hands its members media of a stream it
+        produces itself. A member that fetches its audio over HTTP asks for the url here,
+        under the media it was handed (whose ``source_id`` is the id of the group player),
+        once the protocol that plays it is known.
+
+        :param media: The media a member was asked to play.
+        :param protocol: The protocol of the member that plays the media.
+        :return: The url, or None when the media is not that of such a shared stream.
+        """
+        return None
+
     async def on_group_content_takeover(self) -> object | None:
         """Prepare a protocol group before a new content owner joins it."""
         return None
