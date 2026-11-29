@@ -2,14 +2,19 @@
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
 from unittest.mock import MagicMock
 
 import pytest
 from music_assistant_models.enums import ContentType
 
 from music_assistant.constants import CONF_PLAYBACK_QUALITY, PlaybackQuality
+from music_assistant.providers.snapcast.constants import DEFAULT_SNAPCAST_FORMAT
 from music_assistant.providers.snapcast.player import SnapCastPlayer
 from music_assistant.providers.snapcast.provider import SnapCastProvider
+
+if TYPE_CHECKING:
+    from tests.scenarios.harness import Scenario
 
 
 @pytest.mark.parametrize(
@@ -35,6 +40,29 @@ def test_the_only_level_is_the_one_of_the_codec_of_the_builtin_server(
 def test_a_stored_level_changes_nothing_about_the_codec_of_the_player(stored: str | None) -> None:
     """The player stays in the codec of the Snapserver, whatever level was stored."""
     assert _player("opus", stored).output_codec == ContentType.OPUS
+
+
+async def test_the_settings_list_the_other_levels_as_unavailable(scenario: Scenario) -> None:
+    """The setting of a Snapcast player offers the level of the Snapserver, the others disabled."""
+    provider = await scenario.add_provider("snapcast")
+    provider.stream_audio_format = DEFAULT_SNAPCAST_FORMAT  # type: ignore[attr-defined]
+    provider.transport_codec = "flac"  # type: ignore[attr-defined]
+    snap_client = MagicMock(identifier="amp", friendly_name="Amp", connected=True, group=None)
+    snap_client._client = {"host": {"ip": "192.168.1.30", "mac": "b8:27:eb:11:22:33"}}
+    protocol = SnapCastPlayer(provider, "ma_amp", snap_client)  # type: ignore[arg-type]
+    protocol.setup()
+    await scenario.mass.players.register(protocol)
+    await scenario.settle()
+
+    entries = await scenario.mass.config._get_protocol_config_entries(protocol)
+    entry = next(entry for entry in entries if entry.key == CONF_PLAYBACK_QUALITY)
+
+    assert entry.default_value == PlaybackQuality.LOSSLESS_COMPRESSED.value
+    assert {option.value: option.disabled for option in entry.options} == {
+        PlaybackQuality.LOSSLESS_UNCOMPRESSED.value: True,
+        PlaybackQuality.LOSSLESS_COMPRESSED.value: False,
+        PlaybackQuality.COMPRESSED.value: True,
+    }
 
 
 def test_an_external_server_gives_no_playback_quality_setting() -> None:
