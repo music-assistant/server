@@ -17,6 +17,7 @@ from music_assistant.models.player_protocol import PlayerProtocol
 from music_assistant.providers.snapcast.constants import (
     SNAPCLIENT_LIVENESS_POLL_INTERVAL,
     SNAPCLIENT_STALE_THRESHOLD,
+    SNAPSERVER_CODEC_CONTENT_TYPES,
 )
 from music_assistant.providers.snapcast.ma_stream import SnapcastMAStream
 from music_assistant.providers.sync_group.constants import SGP_PREFIX
@@ -105,8 +106,21 @@ class SnapCastPlayer(PlayerProtocol):
 
     @property
     def playback_quality_codecs(self) -> dict[PlaybackQuality, ContentType]:
-        """Return no playback quality levels: the codec is a setting of the Snapcast provider."""
-        return {}
+        """
+        Return the playback quality level of the codec of the built-in Snapserver.
+
+        The codec is a setting of the Snapcast provider. With an external Snapserver, Music
+        Assistant does not know it, so there are no levels.
+        """
+        codec = SNAPSERVER_CODEC_CONTENT_TYPES.get(self.snap_provider.transport_codec or "")
+        if codec is None:
+            return {}
+        return {PlaybackQuality.from_codec(codec): codec}
+
+    @property
+    def default_playback_quality(self) -> PlaybackQuality:
+        """Return the playback quality level of the codec of the built-in Snapserver."""
+        return next(iter(self.playback_quality_codecs), super().default_playback_quality)
 
     @property
     def synced_to(self) -> str | None:
