@@ -219,6 +219,20 @@ report yet that it plays and when a stop ended it before that. So it never refil
 ends a queue on behalf of a playback that is no longer its last. It also gives up when the
 player is still held at the timeout of that lock.
 
+A queue whose player goes idle on an item that has a next one is left as it is: the player was
+handed that next item and plays it by itself. A protocol whose players may stop there instead
+sets `PlayerProtocol.end_of_item_advance_delay` (DLNA does: a renderer can refuse its next track,
+or stop at the end of one): its player gets that many seconds to play on, and the queue then
+starts the next item on it. The step is for the end of an item only: all of the item's audio went
+out to the player in that stream session (`StreamsController.served_to_end`), and the last
+position the queue saw while it played lies within `END_OF_ITEM_MARGIN` seconds of the item's
+length. A stop made on the player itself in those last seconds cannot be told from that end. The
+step leaves alone a queue halted by a command, the stop of a sleep timer, a queue in flow mode, an
+item without an end (radio, a live source), a queue that is not the active source of its player,
+a member of a group and a player that is switched off. Like the check above it runs in a task of
+its own, waits for the command that holds the player's playback lock, and gives up when the queue
+is not idle any more, moved to another item or started another stream session.
+
 Data flow: player state → diff against the previous snapshot → updated `PlayerQueue` fields →
 signalled events + cache write.
 
