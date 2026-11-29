@@ -575,7 +575,11 @@ class SpotifyConnectProvider(PluginProvider):
         # reads its audio, and that reader is the stream this call holds up.
         self.mass.create_task(self._sync_player_volume_to_spotify(daemon, active_player_id))
         # no re-sync at a start: it would drop the audio read while the speaker starts
-        # up, so the track's first seconds. Only a seek re-syncs the player.
+        # up, so the track's first seconds. Only a seek re-syncs the player. A start
+        # also settles a re-sync still owed from before it (a seek made while paused):
+        # the new stream already plays from Spotify's position.
+        daemon.resync_pending = False
+        self.mass.cancel_task(f"spotify_connect_resync_{daemon.player_id}")
 
     async def on_source_unselected(
         self, source_id: str, owner_player_id: str, stream_session_id: str

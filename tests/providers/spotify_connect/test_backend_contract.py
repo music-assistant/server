@@ -1697,6 +1697,22 @@ async def test_selecting_the_source_does_not_resync_the_player() -> None:
     resync.assert_not_awaited()
 
 
+async def test_a_start_settles_a_resync_owed_from_a_seek_while_paused() -> None:
+    """A seek made while paused is not re-synced on the new stream: it already plays from it."""
+    backend = QueueControlFakeBackend()
+    provider, daemon, mass = _make_provider(backend, playing=True, session_active=True)
+    _player_with_volume(mass, 25)
+    resync = _resync_output(mass)
+    daemon.resync_pending = True
+
+    await provider.on_source_selected(_PLAYER_ID, "proto1", "queue1", "sess1")
+    await _let_the_resync_run()
+
+    assert not daemon.resync_pending
+    mass.cancel_task.assert_any_call(f"spotify_connect_resync_{daemon.player_id}")
+    resync.assert_not_awaited()
+
+
 async def test_a_new_track_starting_from_zero_is_not_a_seek() -> None:
     """The position resetting for the next track does not re-sync the player."""
     provider, daemon, mass = _make_provider(FakeBackend(), playing=True, active_player_id="player1")
