@@ -23,6 +23,7 @@ from music_assistant_models.errors import MusicAssistantError, ProviderUnavailab
 from music_assistant_models.helpers import create_safe_string
 
 from music_assistant.constants import (
+    DB_TABLE_ALBUM_TRACKS,
     DB_TABLE_ALBUMS,
     DB_TABLE_ARTISTS,
     DB_TABLE_AUDIO_ANALYSIS,
@@ -1444,6 +1445,9 @@ async def migrate_database(  # noqa: C901, PLR0912, PLR0915
             if "duplicate column" not in str(err) and "no such table" not in str(err):
                 raise
 
+    if prev_version <= 74:
+        await _add_disc_subtitle_columns(database, logger)
+
     # (re)build the FTS search tables so they are in sync with the content tables;
     # this both populates them on first migration to the FTS-enabled schema and
     # repairs them after any migration that rewrote rows without the sync triggers active
@@ -1473,6 +1477,25 @@ async def migrate_database(  # noqa: C901, PLR0912, PLR0915
         await mass.cache.clear()
     except Exception as err:  # noqa: BLE001 - must not fail the migration, which resets the library
         logger.warning("Could not clear the cache after the migration: %s", err)
+
+
+async def _add_disc_subtitle_columns(database: DatabaseConnection, logger: logging.Logger) -> None:
+    """Add optional album-disc labels without replacing any existing relationship rows."""
+    try:
+        columns = {
+            row["name"]
+            for row in await database.get_rows_from_query(
+                f"PRAGMA table_info({DB_TABLE_ALBUM_TRACKS})", limit=0
+            )
+        }
+        if not columns:
+            return
+        if "disc_subtitle" not in columns:
+            await database.execute(
+                f"ALTER TABLE {DB_TABLE_ALBUM_TRACKS} ADD COLUMN disc_subtitle TEXT"
+            )
+    except sqlite3.Error as err:
+        logger.warning("Could not add album disc subtitles: %s", err)
 
 
 async def move_legacy_audio_analysis(
