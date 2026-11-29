@@ -762,37 +762,6 @@ class Adaptor:
         context = self._create_context(force_type=MAPodcastEpisode)
         return await LiveProgrammeConverter(context).convert(programme)
 
-    def _get_provider_mapping(self, item_id: str) -> ProviderMapping:
-        return ProviderMapping(
-            item_id=item_id,
-            provider_domain=self.provider.domain,
-            provider_instance=self.provider.instance_id,
-        )
-
-    def _create_context(
-        self,
-        path_parts: list[str] | None = None,
-        force_type: (
-            type[
-                Track
-                | Radio
-                | MAPodcast
-                | MAPodcastEpisode
-                | BrowseFolder
-                | RecommendationFolder
-                | RecommendedMenuItem
-            ]
-            | None
-        ) = None,
-        title_parts: TitleParts = TitleParts.LISTING,
-    ) -> Context:
-        return Context(
-            provider=self.provider,
-            path_parts=path_parts,
-            force_type=force_type,
-            title_parts=title_parts,
-        )
-
     async def new_streamable_object(self, source_obj: SoundsTypes | None) -> StreamDetails | None:
         """
         Get the stream details of an auntie-sounds object.
@@ -919,3 +888,34 @@ class Adaptor:
         self.logger.warning("No converter found for type %s", type(source_obj).__name__)
         self.logger.debug(source_obj)
         return None
+
+    def _get_provider_mapping(self, item_id: str) -> ProviderMapping:
+        return ProviderMapping(
+            item_id=item_id,
+            provider_domain=self.provider.domain,
+            provider_instance=self.provider.instance_id,
+        )
+
+    def _create_context(
+        self,
+        path_parts: list[str] | None = None,
+        force_type: (
+            type[
+                Track
+                | Radio
+                | MAPodcast
+                | MAPodcastEpisode
+                | BrowseFolder
+                | RecommendationFolder
+                | RecommendedMenuItem
+            ]
+            | None
+        ) = None,
+        title_parts: TitleParts = TitleParts.LISTING,
+    ) -> Context:
+        return Context(
+            provider=self.provider,
+            path_parts=path_parts,
+            force_type=force_type,
+            title_parts=title_parts,
+        )
