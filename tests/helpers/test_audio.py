@@ -58,6 +58,15 @@ def test_wav_content_length_counts_its_header() -> None:
     assert len(create_streaming_wave_header(wav)) == 44
 
 
+def test_uncompressed_length_of_a_duration_with_a_fraction_ends_on_a_frame() -> None:
+    """A length with a fraction of a second never ends inside a frame."""
+    pcm = AudioFormat(
+        content_type=ContentType.from_bit_depth(16), sample_rate=44100, bit_depth=16, channels=2
+    )
+    assert calculate_content_length(pcm, 275.243) == int(44100 * 275.243) * 4
+    assert calculate_content_length(pcm, 275.243) % 4 == 0
+
+
 def test_build_concat_filelist_plain_paths() -> None:
     """Paths without special characters are wrapped verbatim, one per line."""
     result = build_concat_filelist(["/music/a.mp3", "/music/b.mp3"])
