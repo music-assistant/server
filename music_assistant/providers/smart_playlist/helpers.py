@@ -17,6 +17,7 @@ from music_assistant.helpers.json import json_dumps, json_loads
 LOGIC_AND = "AND"
 LOGIC_OR = "OR"
 DEFAULT_TRACK_LIMIT = 100
+FETCH_LIMIT = 2000
 MAX_SEEDS = 10
 RULES_FILENAME = "smart_playlist_rules.json"
 
@@ -140,6 +141,7 @@ class SmartPlaylistRules:
     last_played_before_unit: str | None = None  # "hours", "days", "weeks", "months"
     exclude_favorites: bool = False
     source_uris: list[str] = field(default_factory=list)
+    source_folder_paths: list[str] = field(default_factory=list)
     source_names: dict[str, str] = field(default_factory=dict)
     preserve_source_order: bool = False
 
@@ -173,6 +175,7 @@ class SmartPlaylistRules:
             "seed_playlist_uris": self.seed_playlist_uris,
             "seed_names": self.seed_names,
             "source_uris": self.source_uris,
+            "source_folder_paths": self.source_folder_paths,
             "source_names": self.source_names,
             "preserve_source_order": self.preserve_source_order,
             "min_popularity": self.min_popularity,
@@ -224,6 +227,9 @@ class SmartPlaylistRules:
             ),
             seed_names=_coerce_str_keyed_dict(data.get("seed_names"), "seed_names"),
             source_uris=_coerce_str_list(data.get("source_uris"), "source_uris"),
+            source_folder_paths=_coerce_str_list(
+                data.get("source_folder_paths"), "source_folder_paths"
+            ),
             source_names=_coerce_str_keyed_dict(data.get("source_names"), "source_names"),
             preserve_source_order=preserve_source_order,
             min_popularity=_coerce_optional_int(data.get("min_popularity"), "min_popularity"),
@@ -295,8 +301,10 @@ class SmartPlaylistRules:
         if seed_uris:
             labels = [self.seed_names.get(uri, uri) for uri in seed_uris]
             parts.append(f"Similar to: {', '.join(labels)}")
-        if self.source_uris:
-            parts.append(f"Selected sources: {len(self.source_uris)}")
+        if self.source_uris or self.source_folder_paths:
+            parts.append(
+                f"Selected sources: {len(self.source_uris) + len(self.source_folder_paths)}"
+            )
             if self.preserve_source_order:
                 parts.append("Preserve source track order")
         if self.excluded_artist_ids:
@@ -368,7 +376,7 @@ def validate_rules(rules: SmartPlaylistRules) -> None:  # noqa: PLR0915
         raise InvalidDataError("exclude_favorites must be a boolean")
     if not isinstance(rules.preserve_source_order, bool):
         raise InvalidDataError("preserve_source_order must be a boolean")
-    if rules.preserve_source_order and not rules.source_uris:
+    if rules.preserve_source_order and not (rules.source_uris or rules.source_folder_paths):
         raise InvalidDataError("Preserving source order requires selected sources")
     if rules.favorites_only and rules.exclude_favorites:
         raise InvalidDataError("favorites_only and exclude_favorites cannot both be enabled")
@@ -391,7 +399,7 @@ def validate_rules(rules: SmartPlaylistRules) -> None:  # noqa: PLR0915
             f"{rules.year_from}>{rules.year_to}"
         )
         raise InvalidDataError(msg)
-    for folder_path in rules.folder_paths:
+    for folder_path in (*rules.folder_paths, *rules.source_folder_paths):
         prov_instance, sep, _ = folder_path.partition("://")
         if not sep or not prov_instance.startswith("filesystem_"):
             msg = (
@@ -403,7 +411,7 @@ def validate_rules(rules: SmartPlaylistRules) -> None:  # noqa: PLR0915
     if total_seeds > MAX_SEEDS:
         msg = f"Too many seeds: {total_seeds} > {MAX_SEEDS}"
         raise InvalidDataError(msg)
-    if rules.source_uris and rules.all_seed_uris():
+    if (rules.source_uris or rules.source_folder_paths) and rules.all_seed_uris():
         raise InvalidDataError("Selected sources cannot be combined with discovery seeds")
     valid_album_types = {t.value for t in AlbumType}
     for at in rules.album_types:
