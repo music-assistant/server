@@ -110,6 +110,13 @@ if TYPE_CHECKING:
 
 LOGGER = logging.getLogger(__name__)
 
+# the entries that lead the settings of a protocol, in this order
+LEADING_PROTOCOL_ENTRY_KEYS = (
+    CONF_PLAYBACK_QUALITY,
+    CONF_RADIO_PLAYBACK_QUALITY,
+    CONF_LIVE_SOURCE_PLAYBACK_QUALITY,
+)
+
 
 def _first_enabled_control_value(options: list[ConfigValueOption]) -> ConfigValueType:
     """
@@ -1331,7 +1338,16 @@ class PlayerConfigMixin:
         players_keys = {entry.key for entry in player_entries}
         # filter out any default entries that are already provided by the player
         default_entries = [entry for entry in default_entries if entry.key not in players_keys]
-        return [*player_entries, *default_entries]
+        entries = [*player_entries, *default_entries]
+        # the sort is stable, so every other entry keeps its place behind the leading ones
+        entries.sort(
+            key=lambda entry: (
+                LEADING_PROTOCOL_ENTRY_KEYS.index(entry.key)
+                if entry.key in LEADING_PROTOCOL_ENTRY_KEYS
+                else len(LEADING_PROTOCOL_ENTRY_KEYS)
+            )
+        )
+        return entries
 
     def _get_default_player_config_entries(self, player: Player) -> list[ConfigEntry]:
         """

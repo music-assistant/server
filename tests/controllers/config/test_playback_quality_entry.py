@@ -7,10 +7,12 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 import pytest
-from music_assistant_models.enums import ContentType, PlayerFeature
+from music_assistant_models.config_entries import ConfigEntry
+from music_assistant_models.enums import ConfigEntryType, ContentType, PlayerFeature
 
 from music_assistant.constants import (
     CONF_LIVE_SOURCE_PLAYBACK_QUALITY,
+    CONF_OUTPUT_CHANNELS,
     CONF_PLAYBACK_QUALITY,
     CONF_RADIO_PLAYBACK_QUALITY,
     PlaybackQuality,
@@ -20,8 +22,6 @@ from tests.common import MockProtocol
 from .helpers import attach_on_config
 
 if TYPE_CHECKING:
-    from music_assistant_models.config_entries import ConfigEntry
-
     from music_assistant.mass import MusicAssistant
 
 # PLAY_MEDIA is required for the audio/protocol config entries to be emitted.
@@ -93,6 +93,14 @@ class _UncompressedOnlyProtocol(MockProtocol):
     def playback_quality_codecs(self) -> dict[PlaybackQuality, ContentType]:
         """Return its one level."""
         return {PlaybackQuality.LOSSLESS_UNCOMPRESSED: ContentType.WAV}
+
+
+class _OwnEntryProtocol(MockProtocol):
+    """A protocol with a setting of its own."""
+
+    async def get_config_entries(self) -> list[ConfigEntry]:
+        """Return its own setting."""
+        return [ConfigEntry(key="own_entry", type=ConfigEntryType.BOOLEAN, label="Own entry")]
 
 
 async def _playback_quality_entry(
@@ -242,6 +250,27 @@ async def test_radio_entry_follows_the_station_by_default(mass_minimal: MusicAss
     assert entry.default_value == "follow_station"
     assert entry.advanced is True
     assert entry.requires_reload is True
+
+
+async def test_the_playback_quality_entries_lead_the_settings_of_a_protocol(
+    mass_minimal: MusicAssistant,
+) -> None:
+    """The playback quality comes first, then the one for radio and the one for live sources."""
+    _, protocol = attach_on_config(
+        mass_minimal, "dlna", "proto_1", features=set(FEATURES), protocol_class=_OwnEntryProtocol
+    )
+
+    entries = await mass_minimal.config._get_protocol_config_entries(protocol)
+
+    keys = [entry.key for entry in entries]
+    assert keys[:3] == [
+        CONF_PLAYBACK_QUALITY,
+        CONF_RADIO_PLAYBACK_QUALITY,
+        CONF_LIVE_SOURCE_PLAYBACK_QUALITY,
+    ]
+    # the entry of the protocol itself still comes before the shared ones
+    assert keys[3] == "own_entry"
+    assert keys.index("own_entry") < keys.index(CONF_OUTPUT_CHANNELS)
 
 
 @pytest.mark.parametrize(
