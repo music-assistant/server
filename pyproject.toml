@@ -69,7 +69,7 @@ test = [
   "pytest-timeout==2.4.0",
   "pytest-xdist==3.8.0",
   "syrupy==6.1.1",
-  "tomli==2.4.1",
+  "tomli==2.5.0",
   "ruff==0.16.5",
   # v1.7.7 fixes a coroutine reference leak while profiling; its PyPI upload failed upstream
   "yappi @ git+https://github.com/sumerc/yappi@d6593ea0bce0a13c65bd44511c3cee858b5985e8",
