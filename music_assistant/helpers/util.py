@@ -884,12 +884,19 @@ def infer_album_type(title: str, version: str) -> AlbumType:
     return AlbumType.UNKNOWN
 
 
-_DISC_DIR_RE = re.compile(r"^(?:disc|disk|cd|dvd|vol(?:ume)?)[\s._-]*\d+\b", re.IGNORECASE)
+_DISC_WORDS = r"(?:disc|disk|cd|dvd|vol(?:ume)?)"
+_DISC_DIR_RE = re.compile(rf"^{_DISC_WORDS}[\s._-]*\d+\b", re.IGNORECASE)
+_DISC_MARKER_RE = re.compile(rf"(?<![a-z]){_DISC_WORDS}(?![a-z])", re.IGNORECASE)
 
 
 def is_disc_dir(name: str) -> bool:
     """Return True when a folder name looks like a disc subfolder (e.g. ``Disc 1``, ``CD2``)."""
     return bool(_DISC_DIR_RE.match(name.strip()))
+
+
+def has_disc_marker(name: str) -> bool:
+    """Return True when a folder name mentions a disc anywhere (e.g. ``Album CD1``, ``Bonus Disc``)."""
+    return bool(_DISC_MARKER_RE.search(name))
 
 
 def strip_ads(line: str) -> str:

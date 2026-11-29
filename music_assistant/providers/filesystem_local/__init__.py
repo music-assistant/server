@@ -3945,7 +3945,12 @@ class LocalFileSystemProvider(MusicProvider):
         track_dir = os.path.dirname(track_path)
         # exact tier: an exact (normalized) plain-name folder match always wins, so a
         # validated album.nfo elsewhere never displaces an already-obvious folder
-        album_dir = get_album_dir(track_dir, track_tags.album, exact_only=True)
+        album_dir = get_album_dir(
+            track_dir,
+            track_tags.album,
+            exact_only=True,
+            album_artists=track_tags.album_artists or track_tags.artists,
+        )
         nfo_item: FileSystemItem | None = None
         nfo_root: dict[str, Any] | None = None
         # folders whose own album.nfo was already read and rejected by the validated NFO
