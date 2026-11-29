@@ -94,6 +94,16 @@ LEGACY_FIXED_CONTENT_LENGTH_KEY = "requires_fixed_content_length"
 # removed universal group output format config key, only referenced by its migration
 LEGACY_UGP_OUTPUT_FORMAT_KEY = "ugp_output_format"
 
+# removed Sendspin audio format config key, only referenced by its migration
+LEGACY_SENDSPIN_FORMAT_KEY = "preferred_sendspin_format"
+
+# the playback quality level of each codec a value of the removed Sendspin audio format names
+LEGACY_SENDSPIN_CODEC_PLAYBACK_QUALITY = {
+    "pcm": "lossless_uncompressed",
+    "flac": "lossless_compressed",
+    "opus": "compressed",
+}
+
 # removed player output codec config key, only referenced by its migration
 LEGACY_OUTPUT_CODEC_KEY = "output_codec"
 
@@ -757,6 +767,13 @@ async def migrate(data: dict[str, Any]) -> bool:  # noqa: C901, PLR0912, PLR0915
     # each member follows its own playback quality.
     # TODO: remove after 2.13 release
     if _migrate_drop_ugp_output_format(data):
+        changed = True
+
+    # Move the stored value of the removed Sendspin audio format setting to the playback
+    # quality level of its codec. It reads both trees, so it also reaches a config that was
+    # split before.
+    # TODO: remove after 2.13 release
+    if _migrate_sendspin_format_to_playback_quality(data):
         changed = True
 
     return changed
@@ -2130,6 +2147,45 @@ def _fold_sendspin_outputs(data: dict[str, Any], player_id: str, output_ids: lis
         kept_values.pop(_SENDSPIN_BRIDGE_STATIC_DELAYS, None)
     if _sendspin_carrier(data, protocols[kept_id])[0] not in ("chromecast", ""):
         kept_values.pop(CONF_PROTOCOL_EXPERIMENTAL_NOTE, None)
+
+
+def _migrate_sendspin_format_to_playback_quality(data: dict[str, Any]) -> bool:
+    """Move the stored Sendspin audio format of every player and protocol to its quality level."""
+    # a player record can hold a copy of a protocol's value under a prefixed key, like the
+    # removed output codec
+    protocol_key_suffix = f"{CONF_PROTOCOL_KEY_SPLITTER}{LEGACY_SENDSPIN_FORMAT_KEY}"
+    changed = False
+    for tree in (CONF_PLAYERS, CONF_PLAYER_PROTOCOLS):
+        records = data.get(tree)
+        if not isinstance(records, dict):
+            continue
+        for record in records.values():
+            if not isinstance(record, dict):
+                continue
+            values = record.get("values")
+            if not isinstance(values, dict):
+                continue
+            for key in [
+                key
+                for key in values
+                if key == LEGACY_SENDSPIN_FORMAT_KEY or key.endswith(protocol_key_suffix)
+            ]:
+                audio_format = values.pop(key)
+                changed = True
+                # "automatic" stores no level: the default is the codec the client prefers
+                if not isinstance(audio_format, str) or ":" not in audio_format:
+                    continue
+                codec = audio_format.split(":", 1)[0]
+                if (quality := LEGACY_SENDSPIN_CODEC_PLAYBACK_QUALITY.get(codec)) is None:
+                    continue
+                quality_key = key.removesuffix(LEGACY_SENDSPIN_FORMAT_KEY) + CONF_PLAYBACK_QUALITY
+                if values.get(quality_key) is None:
+                    values[quality_key] = quality
+    if changed:
+        LOGGER.info(
+            "Moved the Sendspin audio format to the playback quality in the player configuration(s)"
+        )
+    return changed
 
 
 def _read_feature_engine_picks(

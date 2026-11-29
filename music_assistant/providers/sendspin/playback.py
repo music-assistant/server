@@ -959,7 +959,7 @@ class SendspinPlaybackSession:
                 source_stream = await self.player.mass.streams.open_audio_source_stream(
                     media, self.player.protocol_id
                 )
-            # let automatic Sendspin formats follow the first item's sample rate, then
+            # let the Sendspin formats follow the first item's sample rate, then
             # refresh the session PCM format from the members' preferred outputs before
             # building any pipelines; member ffmpeg pipelines and pre-computed filter
             # params depend on this rate so the cache must also be cleared
