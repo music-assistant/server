@@ -33,8 +33,9 @@ Flag it in review, and never write it yourself, when a change would:
 Some guards in the codebase exist only for this reason and read as removable if you do not know
 that — the readrate pacing on the stream endpoints, the filesystem-only restriction on
 background audio analysis, and the artist tracks listing that stays empty for a provider without
-an artist tracks endpoint. Leave them in place. `DEVELOPMENT.md` carries the same rules for
-provider authors.
+an artist tracks endpoint. Leave them in place.
+[Rules for providers that stream](https://contributors.music-assistant.io/providers/streaming-rules/)
+carries the same rules for provider authors.
 
 ## Development Commands
 
