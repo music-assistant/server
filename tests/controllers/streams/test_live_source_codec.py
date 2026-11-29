@@ -165,6 +165,9 @@ async def test_track_url_takes_the_codec_of_the_playback_quality(
         (ContentType.MP3, ContentType.UNKNOWN, "mp3"),
         (ContentType.AAC, ContentType.UNKNOWN, "mp3"),
         (ContentType.OGG, ContentType.VORBIS, "mp3"),
+        # the provider said nothing, the codec comes from the stream itself once it started
+        (ContentType.UNKNOWN, ContentType.MP3, "mp3"),
+        (ContentType.UNKNOWN, ContentType.FLAC, "flac"),
         # a container that can also hold lossless audio tells nothing
         (ContentType.OGG, ContentType.UNKNOWN, "flac"),
         (ContentType.FLAC, ContentType.UNKNOWN, "flac"),
