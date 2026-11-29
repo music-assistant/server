@@ -135,6 +135,8 @@ def _sendspin_player(role: SlimprotoBridgeRole, config: dict[str, str]) -> Any:
         "_apply_preferred_format",
         "_session_format",
         "_codec_formats",
+        "_default_format",
+        "_requested_format",
     ):
         setattr(player, method, getattr(SendspinPlayer, method).__get__(player, SendspinPlayer))
     player.get_supported_sample_rates = lambda: SendspinPlayer.supported_sample_rates.fget(  # type: ignore[attr-defined]

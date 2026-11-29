@@ -1579,6 +1579,15 @@ class SendspinPlayer(SendspinBasePlayer):
                 self._sync_control_features(player_role.state_supported_commands)
 
     @property
+    def default_playback_quality(self) -> PlaybackQuality:
+        """Return the level of the codec the client picks itself, while the server sets none."""
+        if (player_role := self._player_role) is not None and (
+            own := self._default_format(player_role)
+        ) is not None:
+            return PlaybackQuality.from_codec(_content_type(own.codec))
+        return super().default_playback_quality
+
+    @property
     def supported_sample_rates(self) -> list[tuple[int, int]] | None:
         """Return the (sample_rate, bit_depth) tuples of the Sendspin formats this player plays."""
         # not cached: the player role / reported formats can change after the
@@ -2763,18 +2772,19 @@ class SendspinPlayer(SendspinBasePlayer):
         :param player_role: The player role of this client.
         :param session_sample_rate: The sample rate the session follows, None for none.
         """
-        supported = player_role.get_supported_formats() or []
         formats = self._codec_formats(player_role)
         if not formats:
             return None, None
         default = formats[0]
         candidates = [fmt for fmt in formats if fmt.sample_rate == session_sample_rate]
+        own = self._default_format(player_role)
         if candidates and session_sample_rate != default.sample_rate:
             best = max(
                 candidates, key=lambda fmt: (fmt.channels == default.channels, fmt.bit_depth)
             )
-        elif default == supported[0]:
-            # the client's own top choice, which it plays while the server sets none
+        elif own is not None and own.codec == default.codec:
+            # the codec the client picks itself: it plays its own format in it while the
+            # server sets none
             return None, None
         else:
             best = default
@@ -2822,15 +2832,19 @@ class SendspinPlayer(SendspinBasePlayer):
         Return the client's formats in the codec it is streamed in, in client priority order.
 
         That is the codec of the playback quality setting when the client offers it, else the
-        codec of the client's own top choice.
+        codec the client picks itself.
 
         :param player_role: The player role of this client.
         """
         formats = player_role.get_supported_formats() or []
         level = self.config.get_value(CONF_PLAYBACK_QUALITY)
-        return [
+        picked = [
             fmt for fmt in formats if PlaybackQuality.from_codec(_content_type(fmt.codec)) == level
-        ] or [fmt for fmt in formats if fmt.codec == formats[0].codec]
+        ]
+        if picked:
+            return picked
+        own = self._default_format(player_role)
+        return [fmt for fmt in formats if own is not None and fmt.codec == own.codec]
 
     async def _apply_static_delay(self) -> None:
         """Read config and send the output delay command if supported."""

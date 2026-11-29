@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
-from typing import cast
+from typing import TYPE_CHECKING, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from aiosendspin.models import AudioCodec
-from aiosendspin.models.player import SupportedAudioFormat
+from aiosendspin.models.core import ClientStatePayload
+from aiosendspin.models.player import PlayerStatePayload, SupportedAudioFormat
 from aiosendspin.server.audio import AudioFormat as SendspinAudioFormat
 from music_assistant_models.enums import ContentType
 
@@ -24,6 +25,9 @@ from tests.providers.sendspin.test_session_sample_rate import (
     OPUS_48K,
     _player,
 )
+
+if TYPE_CHECKING:
+    from aiosendspin.server.roles.player.v1 import PlayerV1Role
 
 PCM_48K = SupportedAudioFormat(codec=AudioCodec.PCM, channels=2, sample_rate=48000, bit_depth=16)
 PCM_44K = SupportedAudioFormat(codec=AudioCodec.PCM, channels=2, sample_rate=44100, bit_depth=24)
@@ -157,6 +161,37 @@ async def test_default_level_at_the_rate_of_its_first_format_sets_no_format() ->
     await player._apply_preferred_format()
 
     assert role._state().preferred_format_override is None
+    assert role.preferred_format == SendspinAudioFormat(48000, 16, 2)
+
+
+def _asks_for(role: PlayerV1Role, fmt: SupportedAudioFormat) -> None:
+    """Let a client ask for a format of its own in its state, as it does on connect."""
+    role.on_initial_client_state(ClientStatePayload(player=PlayerStatePayload(format=fmt)))
+
+
+async def test_default_level_is_the_codec_the_client_asks_for() -> None:
+    """A client that asks for another codec than it lists first has that level as its default."""
+    player, role = _player([FLAC_48K, FLAC_44K, OPUS_48K])
+    _asks_for(role, OPUS_48K)
+    player._session_sample_rate = 48000
+
+    assert player.default_playback_quality is PlaybackQuality.COMPRESSED
+    await player._apply_preferred_format()
+
+    # nothing is picked, so the client keeps the format it asks for
+    assert role._state().preferred_format_override is None
+    assert role.preferred_codec == AudioCodec.OPUS
+
+
+async def test_a_picked_level_wins_over_the_codec_the_client_asks_for() -> None:
+    """A level other than the client's own plays, also at the rate of its first format."""
+    player, role = _player([FLAC_48K, FLAC_44K, OPUS_48K], playback_quality="lossless_compressed")
+    _asks_for(role, OPUS_48K)
+    player._session_sample_rate = 48000
+
+    await player._apply_preferred_format()
+
+    assert role.preferred_codec == AudioCodec.FLAC
     assert role.preferred_format == SendspinAudioFormat(48000, 16, 2)
 
 
