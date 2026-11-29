@@ -16,6 +16,7 @@ from music_assistant_models.streamdetails import StreamDetails
 from music_assistant.controllers.streams import file_stream
 from music_assistant.controllers.streams.file_stream import (
     HEAD_SIZE,
+    PRECISE_LENGTH_MARGIN,
     FileKey,
     FileStream,
     FileStreams,
@@ -63,12 +64,12 @@ def _file(
 
 
 def _queue_item(
-    duration: int, seek_position: int = 0, buffer: MagicMock | None = None
+    duration: float, seek_position: int = 0, buffer: MagicMock | None = None
 ) -> QueueItem:
     """
     Build a queue item with resolved stream details.
 
-    :param duration: The duration of the item, in whole seconds as a provider gives it.
+    :param duration: The duration of the item as a provider gives it.
     :param seek_position: The position the item starts at.
     :param buffer: The buffer that holds the decoded audio of the item, if any.
     """
@@ -92,7 +93,7 @@ def _buffer(
     *,
     eof: bool = True,
     has_error: bool = False,
-    source_duration: int | None = None,
+    source_duration: float | None = None,
 ) -> MagicMock:
     """
     Build a buffer that holds decoded audio from the start of a track.
@@ -869,7 +870,7 @@ def test_a_decoded_track_declares_its_exact_length() -> None:
 def test_a_track_that_is_not_decoded_yet_declares_a_second_more_than_its_duration(
     buffer: MagicMock | None,
 ) -> None:
-    """Durations are whole seconds, so a second is added rather than music cut off."""
+    """A duration in whole seconds gets a second added rather than music cut off."""
     queue_item = _queue_item(duration=60, buffer=buffer)
 
     assert declared_frames(queue_item, 48000) == 61 * 48000
@@ -913,6 +914,57 @@ def test_a_track_declares_the_duration_of_its_stream_details_when_that_is_longer
     assert declared_frames(queue_item, 44100) == seconds * 44100
 
 
+@pytest.mark.parametrize(
+    ("duration", "stream_duration", "source_duration", "seconds"),
+    [
+        (215.487, 215.487, None, 215.487 + PRECISE_LENGTH_MARGIN),
+        (215, 215.487, None, 215.487 + PRECISE_LENGTH_MARGIN),
+        (215, 215, 215.48, 215.48 + PRECISE_LENGTH_MARGIN),
+        (216, 216, 215.6, 215.6 + PRECISE_LENGTH_MARGIN),
+        (266.3, 266.3, 387.67, 387.67 + PRECISE_LENGTH_MARGIN),
+        (215.487, 215.487, 5.02, 215.487 + PRECISE_LENGTH_MARGIN),
+    ],
+    ids=[
+        "milliseconds-of-the-service",
+        "milliseconds-in-the-stream-details-only",
+        "item-in-whole-seconds",
+        "item-rounded-up",
+        "source-longer-than-the-item",
+        "source-reports-its-first-fragment",
+    ],
+)
+def test_a_length_with_a_fraction_is_declared_with_a_small_margin(
+    duration: float, stream_duration: float, source_duration: float | None, seconds: float
+) -> None:
+    """A length that is known to a fraction of a second needs no second on top of it."""
+    buffer = _buffer(40.0, eof=False, source_duration=source_duration)
+    queue_item = _queue_item(duration=duration, buffer=buffer)
+    assert queue_item.streamdetails is not None
+    queue_item.streamdetails.duration = stream_duration
+
+    assert declared_frames(queue_item, 44100) == round(seconds * 44100)
+
+
+@pytest.mark.parametrize(
+    ("duration", "source_duration", "seconds"),
+    [(266, 262.3, 267), (216, 215.2, 217), (215, 5.02, 216), (215.0, 215.0, 216)],
+    ids=[
+        "item-lists-more-than-its-source-has",
+        "item-longer-than-rounding-explains",
+        "source-reports-its-first-fragment",
+        "fraction-of-zero",
+    ],
+)
+def test_a_length_in_whole_seconds_that_is_longer_keeps_its_second(
+    duration: float, source_duration: float, seconds: int
+) -> None:
+    """A length with a fraction does not stand when one in whole seconds says there is more."""
+    buffer = _buffer(40.0, eof=False, source_duration=source_duration)
+    queue_item = _queue_item(duration=duration, buffer=buffer)
+
+    assert declared_frames(queue_item, 44100) == seconds * 44100
+
+
 def test_a_track_from_a_position_declares_what_its_stream_details_have_left_of_it() -> None:
     """The duration in the stream details is that of the whole item, wherever the file starts."""
     queue_item = _queue_item(duration=266, seek_position=300)
@@ -939,6 +991,9 @@ def test_a_track_that_starts_at_a_position_declares_what_is_left_of_it() -> None
     longer = _buffer(20.0, eof=False, source_duration=387)
     queue_item = _queue_item(duration=266, seek_position=300, buffer=longer)
     assert declared_frames(queue_item, 44100) == 88 * 44100
+    # a length with a fraction leaves its fraction and the margin on top of it
+    precise = _queue_item(duration=60.4, seek_position=45)
+    assert declared_frames(precise, 44100) == round((15.4 + PRECISE_LENGTH_MARGIN) * 44100)
 
 
 def test_a_player_keeps_three_files_at_most() -> None:

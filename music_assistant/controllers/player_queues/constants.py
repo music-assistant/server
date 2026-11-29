@@ -169,7 +169,7 @@ CACHE_FORMAT_VERSION = 1
 
 # Media types that may reach us without a duration, so one determined while streaming is applied.
 # Radio and audio sources would wrongly become seekable. Tracks always carry a duration and a
-# rounded value would affect crossfade and gapless timing.
+# value that ffmpeg estimated would affect crossfade and gapless timing.
 PROBED_DURATION_MEDIA_TYPES = (
     MediaType.PODCAST_EPISODE,
     MediaType.AUDIOBOOK,

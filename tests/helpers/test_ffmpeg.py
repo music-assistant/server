@@ -667,9 +667,9 @@ def test_parse_stream_info_unknown_codec_still_yields_other_fields() -> None:
 
 
 def test_parse_duration_typical() -> None:
-    """Typical 'Duration: HH:MM:SS.ms' line yields total seconds (floor)."""
+    """Typical 'Duration: HH:MM:SS.ms' line yields total seconds, with their fraction."""
     line = "Duration: 00:03:25.78, start: 0.000000, bitrate: 320 kb/s"
-    assert parse_ffmpeg_duration(line) == 3 * 60 + 25
+    assert parse_ffmpeg_duration(line) == pytest.approx(3 * 60 + 25.78)
 
 
 def test_parse_duration_one_hour() -> None:
@@ -678,8 +678,16 @@ def test_parse_duration_one_hour() -> None:
 
 
 def test_parse_duration_under_one_second() -> None:
-    """Sub-second durations round down to 0."""
-    assert parse_ffmpeg_duration("Duration: 00:00:00.50, bitrate: 128 kb/s") == 0
+    """Sub-second durations keep their fraction."""
+    assert parse_ffmpeg_duration("Duration: 00:00:00.50, bitrate: 128 kb/s") == 0.5
+
+
+def test_parse_duration_whole_seconds() -> None:
+    """A duration without a fraction is a whole number."""
+    duration = parse_ffmpeg_duration("Duration: 00:03:35.00, start: 0.000000, bitrate: N/A")
+    assert duration == 215
+    assert duration is not None
+    assert duration.is_integer()
 
 
 def test_parse_duration_na_returns_none() -> None:

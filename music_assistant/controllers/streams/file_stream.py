@@ -76,6 +76,11 @@ _MP3_SAMPLE_RATES: Final = (44100, 48000, 32000)
 # The last bytes of an MP3 file, where a renderer looks for an ID3v1 tag.
 ID3V1_TAG_SIZE: Final[int] = 128
 
+# Seconds a file declares on top of a length that is known to a fraction of a second. A
+# source decodes to a little more audio than the length it reports or its service lists:
+# the padding of its last frame, and what a resampler adds.
+PRECISE_LENGTH_MARGIN: Final[float] = 0.2
+
 # The most silence a file is filled up with, in seconds. Ending a file early costs a player
 # that needs its files complete the audio it still holds, which is about that much, so a file
 # that misses less is filled up. One that misses more ends where its audio does: its item
@@ -119,9 +124,10 @@ def declared_frames(queue_item: QueueItem, sample_rate: int) -> int:
     Return the length a file declares for a queue item, in frames.
 
     Exact once the whole item has been decoded. Else the longest of the item's duration,
-    the duration in its stream details and the length its source reports, plus one second:
-    all are whole seconds, and a file that is declared too long only ends early while one
-    that is declared too short cuts music.
+    the duration in its stream details and the length its source reports, plus a margin: a
+    file that is declared too long only ends early while one that is declared too short
+    cuts music. The margin is small for a length that is known to a fraction of a second,
+    and a second for one in whole seconds.
 
     :param queue_item: The queue item, with its stream details resolved.
     :param sample_rate: Sample rate of the file.
@@ -136,7 +142,12 @@ def declared_frames(queue_item: QueueItem, sample_rate: int) -> int:
     else:
         # the item can list a shorter duration than the audio that plays has
         source_duration = buffer.source_duration if buffer is not None else None
-        seconds = max(queue_item.duration, streamdetails.duration or 0, source_duration or 0) + 1
+        lengths = (queue_item.duration, streamdetails.duration or 0, source_duration or 0)
+        longest = max(lengths)
+        # a length with a fraction is precise. It stands when no length in whole seconds is
+        # longer than rounding it to the nearest second explains
+        precise = max((length for length in lengths if length % 1), default=0)
+        seconds = precise + PRECISE_LENGTH_MARGIN if precise >= longest - 0.5 else longest + 1
     return max(round((seconds - int(streamdetails.seek_position)) * sample_rate), 0)
 
 
@@ -246,6 +257,8 @@ class FileStream:
         """
         self.pcm_format = pcm_format
         self.output_format = output_format
+        # the length of the audio the file declares, in seconds
+        self.seconds = frames / output_format.sample_rate
         self._is_mp3 = output_format.content_type == ContentType.MP3
         # the format an encode of the file is asked for, and the arguments of its encoder
         self.encode_format = copy(output_format)

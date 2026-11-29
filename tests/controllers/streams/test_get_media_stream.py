@@ -54,7 +54,7 @@ class _FakeFFMpeg:
         # which one the controller picked.
         self.input_format = input_format
         self._probed_codec_type = ContentType.FLAC  # arbitrary, distinct from PCM/OGG
-        self.parsed_duration: int | None = None
+        self.parsed_duration: float | None = None
         self.duration_estimated = False
         # mirrors the real FFMpeg: unset while the process runs, filled in on reap
         self.returncode: int | None = None
@@ -237,7 +237,7 @@ class _TwoMinuteFFMpeg(_FakeFFMpeg):
     """FFMpeg double that emits exactly two minutes of PCM at the format below."""
 
     seconds_emitted = 120
-    reported_duration: int | None = None
+    reported_duration: float | None = None
     reported_duration_estimated = False
 
     async def iter_chunked(self, _chunk_size: int) -> AsyncGenerator[bytes]:
@@ -809,7 +809,7 @@ async def test_get_media_stream_keeps_duration_when_a_seeked_source_serves_the_w
 
 async def _source_duration_at_first_audio(
     audio: StreamsAudio, streamdetails: StreamDetails, seek_position: int = 0
-) -> int | None:
+) -> float | None:
     """
     Return what the buffer a media stream fills knows of its source once the first audio is in.
 
@@ -830,15 +830,15 @@ async def _source_duration_at_first_audio(
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("reported", "estimated", "expected"),
-    [(387, False, 387), (387, True, None), (None, False, None)],
-    ids=["reported", "estimated", "not-reported"],
+    [(387, False, 387), (387.67, False, 387.67), (387.67, True, None), (None, False, None)],
+    ids=["reported", "reported-with-a-fraction", "estimated", "not-reported"],
 )
 async def test_get_media_stream_tells_its_buffer_the_length_the_source_reports(
     monkeypatch: pytest.MonkeyPatch,
     patch_two_minute_ffmpeg: type[_TwoMinuteFFMpeg],
-    reported: int | None,
+    reported: float | None,
     estimated: bool,
-    expected: int | None,
+    expected: float | None,
 ) -> None:
     """A buffer knows the length of its source from the first audio, unless ffmpeg guessed it."""
     monkeypatch.setattr(patch_two_minute_ffmpeg, "reported_duration", reported)
@@ -1739,6 +1739,38 @@ def test_delivered_media_covers_an_estimated_length_loosely(
         audio_mod._delivered_media_covers_item(streamdetails, delivered, estimated)  # type: ignore[arg-type]
         is False
     )
+
+
+@pytest.mark.parametrize(("estimated", "expected"), [(False, 215.48), (True, 215)])
+def test_a_source_length_that_ffmpeg_estimated_is_taken_in_whole_seconds(
+    estimated: bool, expected: float
+) -> None:
+    """An estimate is no precise length, so only a length ffmpeg read keeps its fraction."""
+    streamdetails = SimpleNamespace(duration=0)
+    ffmpeg_proc = SimpleNamespace(parsed_duration=215.48, duration_estimated=estimated)
+
+    assert (
+        audio_mod._take_source_length(streamdetails, ffmpeg_proc, approximate_seek=False)  # type: ignore[arg-type]
+        is estimated
+    )
+    assert streamdetails.duration == expected
+    assert float(streamdetails.duration).is_integer() is estimated
+
+
+def test_a_measured_length_keeps_its_fraction() -> None:
+    """The length of a full playthrough is stored in milliseconds."""
+    streamdetails = SimpleNamespace(duration=215)
+    queue_item = SimpleNamespace(duration=215)
+    play_log_entry = SimpleNamespace(duration=215)
+
+    audio_mod._store_measured_duration(
+        streamdetails,  # type: ignore[arg-type]
+        215.48657,
+        queue_item=queue_item,  # type: ignore[arg-type]
+        play_log_entry=play_log_entry,  # type: ignore[arg-type]
+    )
+
+    assert streamdetails.duration == queue_item.duration == play_log_entry.duration == 215.487
 
 
 @pytest.mark.parametrize(("estimated", "expected"), [(True, 120), (False, 150)])

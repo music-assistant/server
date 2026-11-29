@@ -2987,6 +2987,7 @@ class StreamsController(CoreController):
         elif offset >= file.size:
             # the audio ran up to the end of the file, its real size once it ended short
             self._mark_served_to_end(queue_item.queue_id, session_id, queue_item.queue_item_id)
+            self._log_cut_off(queue_item, file)
         return offset
 
     async def _encode_file(
@@ -3084,6 +3085,29 @@ class StreamsController(CoreController):
             file.audio_end = position
             for chunk in file.silence(offset):
                 yield chunk
+
+    def _log_cut_off(self, queue_item: QueueItem, file: FileStream) -> None:
+        """
+        Log how much more audio a queue item has than the file that was served to its end.
+
+        :param queue_item: The queue item the file carries.
+        :param file: The file.
+        """
+        assert queue_item.streamdetails is not None
+        buffer = queue_item.streamdetails.buffer
+        # a mix ends its file on purpose: the end of the track is in the next file
+        if buffer is None or file.mix is not None:
+            return
+        # the audio that is decoded is all of the item once its source is read out
+        decoded = buffer.first_buffered_chunk + buffer.duration_available
+        declared = int(queue_item.streamdetails.seek_position) + file.seconds
+        if (cut_off := round(decoded - declared, 3)) > 0:
+            self.logger.debug(
+                "%s has %s%s seconds more audio than its file declared, which is cut off",
+                queue_item.name,
+                "" if buffer.eof and not buffer.has_error else "at least ",
+                cut_off,
+            )
 
     def _served_by(self, queue_item: QueueItem | None, provider_instance: str) -> bool:
         """

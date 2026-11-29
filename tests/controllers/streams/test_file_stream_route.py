@@ -220,6 +220,7 @@ class _Rig:
             "_serve_file",
             "_send_file_part",
             "_encode_file",
+            "_log_cut_off",
         ):
             setattr(ctrl, name, MethodType(getattr(StreamsController, name), ctrl))
         ctrl.get_crossfade_mode.return_value = CrossfadeMode.DISABLED
@@ -766,6 +767,24 @@ async def test_more_audio_than_declared_is_cut_off() -> None:
 
     assert resp.content_length == len(body) == declared
     assert body[HEADER_SIZE:] == rig.pcm[: 11 * BYTES_PER_SECOND]
+    rig.ctrl.logger.debug.assert_any_call(
+        "%s has %s%s seconds more audio than its file declared, which is cut off",
+        ITEM_ID,
+        "",
+        1.0,
+    )
+
+
+@pytest.mark.usefixtures("passthrough_encoder")
+async def test_a_file_that_holds_all_of_its_audio_reports_nothing_cut_off(rig: _Rig) -> None:
+    """Only audio past the declared length is reported as cut off."""
+    await rig.decode()
+
+    await rig.fetch()
+
+    assert not any(
+        "cut off" in call.args[0] for call in rig.ctrl.logger.debug.call_args_list if call.args
+    )
 
 
 @pytest.mark.usefixtures("passthrough_encoder")
