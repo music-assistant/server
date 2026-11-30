@@ -23,7 +23,7 @@ from typing import Any
 from music_assistant_models.config_entries import ProviderError
 from music_assistant_models.errors import SetupFailedError
 
-from music_assistant.constants import CONF_PROVIDERS
+from music_assistant.constants import CONF_PROVIDERS, CONF_SMART_FADES_BELOW_RECOMMENDED_MIGRATED
 from music_assistant.controllers.config.migrations import migrate
 from music_assistant.mass import MusicAssistant
 
@@ -55,7 +55,8 @@ async def test_migrate_leaves_valid_provider_configs_alone() -> None:
                 "type": "music",
                 "instance_id": "filesystem_local--1",
             },
-        }
+        },
+        CONF_SMART_FADES_BELOW_RECOMMENDED_MIGRATED: True,
     }
     assert await migrate(data) is False
     assert "filesystem_local--1" in data[CONF_PROVIDERS]

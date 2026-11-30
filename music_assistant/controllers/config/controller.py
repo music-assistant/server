@@ -22,6 +22,7 @@ from music_assistant.constants import (
     CONF_ENCRYPTION_KEY_MIGRATED,
     CONF_ONBOARD_DONE,
     CONF_SERVER_ID,
+    CONF_SMART_FADES_BELOW_RECOMMENDED_MIGRATED,
     ENCRYPT_SUFFIX,
 )
 from music_assistant.controllers.config.constants import DEFAULT_SAVE_DELAY
@@ -308,6 +309,8 @@ class ConfigController(
             except JSON_DECODE_EXCEPTIONS:
                 LOGGER.exception("Error while reading persistent storage file %s", filename)
         LOGGER.debug("Started with empty storage: No persistent storage file found.")
+        # a new installation only sets Smart Fades up automatically on its recommended hardware
+        self._data[CONF_SMART_FADES_BELOW_RECOMMENDED_MIGRATED] = True
 
     def _start_save(self) -> None:
         """Start the save task, called by the save timer."""
