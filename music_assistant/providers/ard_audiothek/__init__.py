@@ -54,7 +54,7 @@ from music_assistant.controllers.streams.constants import (
 )
 from music_assistant.helpers.datetime import from_utc_timestamp, utc
 from music_assistant.helpers.podcast_parsers import rank_episodes_by_date
-from music_assistant.helpers.throttle_retry import Throttler
+from music_assistant.helpers.throttle_retry import Throttler, parse_retry_after
 from music_assistant.models.music_provider import MusicProvider
 from music_assistant.providers.ard_audiothek.auth import (
     PlayHistoryEntry,
@@ -79,6 +79,7 @@ from music_assistant.providers.ard_audiothek.database_queries import (
     show_query,
 )
 from music_assistant.providers.ard_audiothek.now_playing import (
+    FAILED_UPDATE_INTERVAL,
     LIVE_EDGE_LATENCY,
     NOW_PLAYING_CACHE_SECONDS,
     NOW_PLAYING_RATE_LIMIT,
@@ -821,6 +822,7 @@ class ARDAudiothek(MusicProvider):
         except (aiohttp.ClientError, TimeoutError, ValueError) as err:
             # says nothing about what plays, so the last known metadata stays
             self.logger.debug("Could not get what plays on %s: %s", stream_details.item_id, err)
+            stream_details.stream_metadata_update_interval = _failed_update_interval(err)
             return
         data = stream_details.data
         history: OnAirHistory = data.setdefault(ON_AIR_HISTORY_KEY, OnAirHistory())
@@ -893,6 +895,14 @@ class ARDAudiothek(MusicProvider):
         ):
             response.raise_for_status()
             return await response.json(content_type=None)
+
+
+def _failed_update_interval(err: Exception) -> int:
+    """Return the seconds to wait after a failed request, longer when the service asks for it."""
+    if isinstance(err, aiohttp.ClientResponseError) and err.headers:
+        retry_after = parse_retry_after(err.headers.get("Retry-After"))
+        return max(FAILED_UPDATE_INTERVAL, retry_after)
+    return FAILED_UPDATE_INTERVAL
 
 
 def _listener_delay(stream_details: StreamDetails) -> float:

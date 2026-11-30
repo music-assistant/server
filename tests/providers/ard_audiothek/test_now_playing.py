@@ -6,6 +6,7 @@ from unittest.mock import AsyncMock, Mock
 
 import aiohttp
 import pytest
+from multidict import CIMultiDict, CIMultiDictProxy
 from music_assistant_models.enums import ContentType, MediaType, StreamType
 from music_assistant_models.media_items import AudioFormat
 from music_assistant_models.streamdetails import StreamDetails, StreamMetadata
@@ -22,6 +23,7 @@ from music_assistant.providers.ard_audiothek import (
 )
 from music_assistant.providers.ard_audiothek.now_playing import (
     BETWEEN_SONGS_INTERVAL,
+    FAILED_UPDATE_INTERVAL,
     LIVE_EDGE_LATENCY,
     MAX_UPDATE_INTERVAL,
     MIN_UPDATE_INTERVAL,
@@ -160,6 +162,17 @@ def test_spoken_clip_shows_program(clip_type: str) -> None:
     assert on_air is not None
     assert not on_air.is_song
     assert on_air.title == PROGRAM
+
+
+def test_song_without_end_shows_program() -> None:
+    """A song without an end would stay through the talk after it, so the program shows."""
+    clip = _song()
+    del clip["end"]
+
+    on_air = _history(_entry(clip)).on_air(SONG_START + timedelta(minutes=30))
+
+    assert on_air is not None
+    assert not on_air.is_song
 
 
 def test_station_without_program_data() -> None:
@@ -320,6 +333,20 @@ async def test_update_keeps_metadata_when_the_service_fails() -> None:
     await provider._update_stream_metadata(stream_details, 0)
 
     assert _shown(stream_details) is shown
+    assert stream_details.stream_metadata_update_interval == FAILED_UPDATE_INTERVAL
+
+
+async def test_update_waits_as_long_as_the_service_asks() -> None:
+    """When the service asks to wait, the station is not asked again before that."""
+    too_many = aiohttp.ClientResponseError(
+        Mock(), (), status=429, headers=CIMultiDictProxy(CIMultiDict({"Retry-After": "300"}))
+    )
+    provider = _provider(error=too_many)
+    stream_details = _stream_details()
+
+    await provider._update_stream_metadata(stream_details, 0)
+
+    assert stream_details.stream_metadata_update_interval == 300
 
 
 def _real_stream_details(shown: StreamMetadata, shown_key: str) -> StreamDetails:

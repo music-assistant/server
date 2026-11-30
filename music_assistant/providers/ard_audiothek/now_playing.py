@@ -29,6 +29,8 @@ UPDATE_AFTER_CHANGE_SECONDS: Final[int] = 2
 # Between two songs the next one can start any moment; asking this often still shows it
 # before the listener, who is behind the studio, hears it.
 BETWEEN_SONGS_INTERVAL: Final[int] = 15
+# After a failed request, unless the service says how long to wait.
+FAILED_UPDATE_INTERVAL: Final[int] = MAX_UPDATE_INTERVAL
 # Items that ended this long before what the listener hears are forgotten.
 HISTORY_SECONDS: Final[int] = 300
 IMAGE_WIDTH: Final[int] = 600
@@ -197,10 +199,12 @@ def parse_on_air_items(entry: dict[str, Any] | None) -> list[OnAirItem]:
 
 
 def _parse_song(clip: dict[str, Any], program_image: str | None) -> OnAirItem | None:
-    """Return the song of a music clip, or None when it has no title or no start."""
+    """Return the song of a music clip, or None when it has no title, start or end."""
     title = _text(clip.get("title"))
     start = _parse_time(clip.get("start"))
-    if not title or start is None:
+    # without an end, a song would stay on display through the talk after it
+    end = _parse_time(clip.get("end"))
+    if not title or start is None or end is None:
         return None
     cover = _image_url(clip.get("image"))
     if cover is not None and _DEFAULT_COVER_PATH in cover:
@@ -215,7 +219,7 @@ def _parse_song(clip: dict[str, Any], program_image: str | None) -> OnAirItem | 
         image_url=cover or program_image,
         description=None,
         start=start,
-        end=_parse_time(clip.get("end")),
+        end=end,
     )
 
 
