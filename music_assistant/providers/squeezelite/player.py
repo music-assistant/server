@@ -262,6 +262,8 @@ class SqueezelitePlayer(PlayerProtocol):
             auto_play=False,
         )
         self._sync_elapsed_after_flush()
+        # the client's event for the new stream comes after the queue reads this media
+        self._update_current_media()
 
     async def enqueue_next_media(self, media: PlayerMedia) -> None:
         """Handle enqueuing next media item."""
@@ -344,23 +346,7 @@ class SqueezelitePlayer(PlayerProtocol):
             # Invalidate elapsed time interpolation to avoid jumps when resuming from pause/stop
             # We need this because some players (e.g. WiiM) keep sending increasing elapsed time
             self._attr_elapsed_time_last_updated = time.time()
-        # Update current media if available
-        if self.client.current_media and (metadata := self.client.current_media.metadata):
-            self._attr_current_media = PlayerMedia(
-                uri=metadata.get("item_id"),
-                title=metadata.get("title"),
-                album=metadata.get("album"),
-                artist=metadata.get("artist"),
-                image_url=metadata.get("image_url"),
-                duration=metadata.get("duration"),
-                source_id=cast("str | None", metadata.get("source_id")),
-                queue_item_id=cast("str | None", metadata.get("queue_item_id")),
-            )
-        else:
-            self._attr_current_media = None
-        if self._plays_for_bridge:
-            # the stream of the Sendspin bridge is no media of this protocol
-            self._attr_current_media = None
+        self._update_current_media()
 
     async def _handle_play_url_for_slimplayer(
         self,
@@ -615,6 +601,25 @@ class SqueezelitePlayer(PlayerProtocol):
         await self.client.configure_display(
             visualisation=SlimVisualisationType(visualization), disabled=not display_enabled
         )
+
+    def _update_current_media(self) -> None:
+        """Take the current media from the slim client."""
+        if self.client.current_media and (metadata := self.client.current_media.metadata):
+            self._attr_current_media = PlayerMedia(
+                uri=metadata.get("item_id"),
+                title=metadata.get("title"),
+                album=metadata.get("album"),
+                artist=metadata.get("artist"),
+                image_url=metadata.get("image_url"),
+                duration=metadata.get("duration"),
+                source_id=cast("str | None", metadata.get("source_id")),
+                queue_item_id=cast("str | None", metadata.get("queue_item_id")),
+            )
+        else:
+            self._attr_current_media = None
+        if self._plays_for_bridge:
+            # the stream of the Sendspin bridge is no media of this protocol
+            self._attr_current_media = None
 
     def _sync_elapsed_after_flush(self) -> None:
         """Drop an old-stream heartbeat that landed before the flush."""
