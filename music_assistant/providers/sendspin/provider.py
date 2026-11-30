@@ -9,7 +9,7 @@ from collections.abc import Callable
 from contextlib import aclosing, suppress
 from copy import deepcopy
 from dataclasses import dataclass, field
-from ipaddress import ip_address
+from ipaddress import IPv4Address, ip_address
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 from urllib.parse import urlsplit
@@ -78,6 +78,7 @@ from music_assistant.constants import (
     CONF_PROVIDERS,
     CONF_UNDERLYING_PLAYER_ID,
     VERBOSE_LOG_LEVEL,
+    WILDCARD_BIND_IPS,
 )
 from music_assistant.controllers.webserver.helpers.auth_middleware import get_current_user
 from music_assistant.helpers.guest_access import (
@@ -1557,6 +1558,14 @@ class SendspinProvider(AudioSourceMixin, PlayerProvider):
         self.sources.start()
         # the speakers of the stored multi-channel players are known before any of them connects
         self._restore_multi_channel_players()
+        interfaces = self.mass.discovery.zeroconf_interfaces
+        zeroconf_interfaces: list[str] | None = None
+        # a specific bind IP keeps the Sendspin mDNS on that address
+        if self.mass.streams.bind_ip in WILDCARD_BIND_IPS and isinstance(interfaces, list):
+            # the Sendspin server runs its mDNS on IPv4 only
+            zeroconf_interfaces = [
+                ip for ip in interfaces if isinstance(ip_address(ip), IPv4Address)
+            ] or None
         # Start server for handling incoming Sendspin connections from clients
         # and mDNS discovery of new clients
         try:
@@ -1564,6 +1573,7 @@ class SendspinProvider(AudioSourceMixin, PlayerProvider):
                 port=self.server_port,
                 host=self.mass.streams.bind_ip,
                 advertise_addresses=[self.mass.streams.publish_ip],
+                zeroconf_interfaces=zeroconf_interfaces,
             )
         except OSError as err:
             self._server_start_failed = True

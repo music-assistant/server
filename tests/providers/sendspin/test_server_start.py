@@ -8,7 +8,9 @@ import pathlib
 import socket
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import pytest
 from music_assistant_models.errors import SetupFailedError
+from zeroconf import InterfaceChoice
 
 from music_assistant.constants import CONF_ENTRY_MANUAL_DISCOVERY_IPS
 from music_assistant.controllers.webserver.controller import CONF_SERVER_NAME
@@ -121,6 +123,29 @@ async def test_server_rename_reaches_the_sendspin_server(tmp_path: pathlib.Path)
         async with asyncio.timeout(5):
             while sendspin.server_api.name != "Kitchen":
                 await asyncio.sleep(0.01)
+
+
+@pytest.mark.parametrize(
+    ("bind_ip", "discovery_interfaces", "expected"),
+    [
+        ("0.0.0.0", ["192.168.1.50", "fd00::5%3", "10.0.0.2"], ["192.168.1.50", "10.0.0.2"]),
+        ("0.0.0.0", InterfaceChoice.Default, None),
+        ("192.168.1.50", ["192.168.1.50", "10.0.0.2"], None),
+    ],
+)
+async def test_zeroconf_interfaces_follow_the_core_discovery(
+    bind_ip: str,
+    discovery_interfaces: list[str] | InterfaceChoice,
+    expected: list[str] | None,
+) -> None:
+    """The Sendspin mDNS runs on the IPv4 interfaces of the core discovery unless bound to one IP."""
+    provider, mass, server_api = _make_provider(AsyncMock())
+    mass.streams.bind_ip = bind_ip
+    mass.discovery.zeroconf_interfaces = discovery_interfaces
+
+    await provider.loaded_in_mass()
+
+    assert server_api.start_server.call_args.kwargs["zeroconf_interfaces"] == expected
 
 
 async def test_full_boot_does_not_depend_on_the_default_sendspin_port(
