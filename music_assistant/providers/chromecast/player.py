@@ -1144,6 +1144,7 @@ class ChromecastPlayer(PlayerProtocol):
         if (
             not media.duration
             or media.media_type in (MediaType.RADIO, MediaType.AUDIO_SOURCE)
+            or not self.config.get_value(CONF_USE_MASS_APP, True)
             or not self._plays_at_normal_speed(media)
         ):
             return {}
@@ -1185,9 +1186,14 @@ class ChromecastPlayer(PlayerProtocol):
             "title": media.title or "",
             "images": [{"url": media.image_url}] if media.image_url else None,
         }
-        # only the Music Assistant app moves the section on to the next track of a flow stream
-        follows_tracks = not is_flow or bool(self.config.get_value(CONF_USE_MASS_APP, True))
-        if has_end and media.duration and follows_tracks and self._plays_at_normal_speed(media):
+        # a receiver shows the progress of a single item from its length, and only the
+        # Music Assistant app moves the section on to the next track of a flow stream
+        if (
+            is_flow
+            and media.duration
+            and self.config.get_value(CONF_USE_MASS_APP, True)
+            and self._plays_at_normal_speed(media)
+        ):
             # after a seek the stream starts partway into the track
             skipped = media.duration - (media.stream_duration or media.duration)
             metadata |= _track_section(-skipped, media.duration)

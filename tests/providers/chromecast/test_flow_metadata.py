@@ -20,6 +20,8 @@ def _fake_flow_player() -> Any:
     # Typed as Any because the collaborators below are read back as the mocks they are.
     fake = cast("Any", ChromecastPlayer.__new__(ChromecastPlayer))
     fake.mass = MagicMock()
+    fake._config = MagicMock()
+    fake._config.get_value.return_value = True
     fake.mass.streams.base_url = "http://mass:8097"
     fake.mass.player_queues.queue_data_or_none.return_value.session_id = "s1"
     fake.mass.player_queues.get_item.return_value.extra_attributes = {}
@@ -123,18 +125,28 @@ async def test_flow_metadata_follows_a_track_that_starts_over() -> None:
 
 
 @pytest.mark.parametrize(
-    ("duration", "media_type", "speed"),
-    [(None, MediaType.TRACK, 1), (180, MediaType.RADIO, 1), (180, MediaType.PODCAST_EPISODE, 1.5)],
-    ids=["no_duration", "radio", "playback_speed"],
+    ("duration", "media_type", "speed", "use_mass_app"),
+    [
+        (None, MediaType.TRACK, 1, True),
+        (180, MediaType.RADIO, 1, True),
+        (180, MediaType.PODCAST_EPISODE, 1.5, True),
+        (180, MediaType.TRACK, 1, False),
+    ],
+    ids=["no_duration", "radio", "playback_speed", "default_receiver"],
 )
 async def test_flow_metadata_without_progress(
-    duration: int | None, media_type: MediaType, speed: float
+    duration: int | None, media_type: MediaType, speed: float, use_mass_app: bool
 ) -> None:
-    """Media whose position can't be read from the stream position has no progress."""
+    """
+    A track has no progress when its position can't be read from the stream position.
+
+    The default receiver can't follow the tracks of a flow stream, so it gets no progress.
+    """
     fake = _fake_flow_player()
     fake._player.current_media.duration = duration
     fake._player.current_media.media_type = media_type
     fake.mass.player_queues.get_item.return_value.extra_attributes = {"playback_speed": speed}
+    fake._config.get_value.return_value = use_mass_app
     (metadata,) = await _sent_metadata(fake)
     assert metadata["title"] == "Track 2"
     assert "sectionDuration" not in metadata

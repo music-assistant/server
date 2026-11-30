@@ -60,14 +60,13 @@ def test_only_media_without_an_end_is_live(
     assert _media_item(media, stream_path)["streamType"] == stream_type
 
 
-@pytest.mark.parametrize("stream_path", ["flow", "single"])
 @pytest.mark.parametrize(
     ("stream_duration", "start"), [(None, 0), (4, -194)], ids=["from_the_start", "after_a_seek"]
 )
-def test_a_track_tells_where_it_starts_in_the_stream(
-    stream_path: str, stream_duration: int | None, start: int
+def test_a_track_tells_where_it_starts_in_the_flow_stream(
+    stream_duration: int | None, start: int
 ) -> None:
-    """A receiver gets the progress of the track, which a seek starts partway."""
+    """A receiver gets the progress of the track in a flow stream, which a seek starts partway."""
     media = PlayerMedia(
         uri="library://track/1",
         media_type=MediaType.TRACK,
@@ -75,43 +74,45 @@ def test_a_track_tells_where_it_starts_in_the_stream(
         stream_duration=stream_duration,
     )
 
-    metadata = _media_item(media, stream_path)["metadata"]
+    metadata = _media_item(media, "flow")["metadata"]
     assert metadata["sectionStartTimeInMedia"] == start
     assert metadata["sectionDuration"] == 198
 
 
+@pytest.mark.parametrize("media_type", [MediaType.TRACK, MediaType.PODCAST_EPISODE])
+def test_a_single_item_gets_no_progress(media_type: MediaType) -> None:
+    """A single item has a length of its own, from which a receiver shows the progress itself."""
+    media = PlayerMedia(uri="library://item/1", media_type=media_type, duration=198)
+
+    metadata = _media_item(media, "single")["metadata"]
+    assert "sectionStartTimeInMedia" not in metadata
+    assert "sectionDuration" not in metadata
+
+
 @pytest.mark.parametrize(
-    ("media_type", "duration", "speed"),
-    [
-        (MediaType.TRACK, None, 1),
-        (MediaType.RADIO, 198, 1),
-        (MediaType.PODCAST_EPISODE, 198, 1.5),
-    ],
+    ("duration", "speed"), [(None, 1), (198, 1.5)], ids=["no_duration", "playback_speed"]
 )
-def test_media_without_progress(media_type: MediaType, duration: int | None, speed: float) -> None:
+def test_flow_media_without_progress(duration: int | None, speed: float) -> None:
     """A receiver gets no progress when its position does not run along with the media."""
     media = PlayerMedia(
         uri="library://item/1",
-        media_type=media_type,
+        media_type=MediaType.PODCAST_EPISODE,
         duration=duration,
         source_id="q1",
         queue_item_id="q2",
     )
 
-    metadata = _media_item(media, "single", speed)["metadata"]
+    metadata = _media_item(media, "flow", speed)["metadata"]
     assert "sectionStartTimeInMedia" not in metadata
     assert "sectionDuration" not in metadata
 
 
-@pytest.mark.parametrize(("stream_path", "has_progress"), [("flow", False), ("single", True)])
-def test_the_default_receiver_gets_no_progress_for_a_flow_stream(
-    stream_path: str, has_progress: bool
-) -> None:
+def test_the_default_receiver_gets_no_progress_for_a_flow_stream() -> None:
     """The default receiver can't follow the tracks of a flow stream, so it gets no progress."""
     media = PlayerMedia(uri="library://track/1", media_type=MediaType.TRACK, duration=198)
 
-    metadata = _media_item(media, stream_path, use_mass_app=False)["metadata"]
-    assert ("sectionDuration" in metadata) is has_progress
+    metadata = _media_item(media, "flow", use_mass_app=False)["metadata"]
+    assert "sectionDuration" not in metadata
 
 
 def _media_item(
