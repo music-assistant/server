@@ -45,7 +45,7 @@ def _player(media_type: MediaType, duration: float) -> MagicMock:
     player._build_current_media_metadata = partial(
         SendspinPlayer._build_current_media_metadata, player
     )
-    player._queue_repeat_shuffle = SendspinPlayer._queue_repeat_shuffle
+    player._repeat_shuffle = SendspinPlayer._repeat_shuffle
     player._publish_repeat_shuffle = partial(SendspinPlayer._publish_repeat_shuffle, player)
     return player
 

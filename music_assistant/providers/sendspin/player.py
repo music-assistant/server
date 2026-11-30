@@ -311,6 +311,7 @@ if TYPE_CHECKING:
     from aiosendspin.server.client import SendspinClient
     from music_assistant_models.event import MassEvent
     from music_assistant_models.media_items import MediaItemPalette
+    from music_assistant_models.player import PlayerSource
     from music_assistant_models.player_queue import PlayerQueue
     from music_assistant_models.queue_item import QueueItem
     from music_assistant_models.streamdetails import StreamDetails
@@ -2077,7 +2078,7 @@ class SendspinPlayer(SendspinBasePlayer):
             or not current_media.queue_item_id
         ):
             return
-        repeat, shuffle = self._queue_repeat_shuffle(queue)
+        repeat, shuffle = self._repeat_shuffle(queue)
         self._publish_repeat_shuffle(repeat, shuffle=shuffle)
         if self._published_held != (self._announcement_held_position_ms(queue) is not None):
             self.mass.create_task(
@@ -2169,7 +2170,7 @@ class SendspinPlayer(SendspinBasePlayer):
         if not self._metadata_publish_allowed(generation):
             return
         # Read only now, so a change published by on_queue_updated meanwhile is not undone.
-        repeat, shuffle = self._queue_repeat_shuffle(queue)
+        repeat, shuffle = self._repeat_shuffle(queue)
         self._publish_repeat_shuffle(repeat, shuffle=shuffle)
 
         # Send color palette derived from the cover art (already computed by
@@ -3123,14 +3124,16 @@ class SendspinPlayer(SendspinBasePlayer):
         self._last_beat_anchor_us = None
 
     @staticmethod
-    def _queue_repeat_shuffle(queue: PlayerQueue | None) -> tuple[SendspinRepeatMode, bool]:
-        """Return the queue's repeat mode and shuffle state in Sendspin terms."""
+    def _repeat_shuffle(
+        playing: PlayerQueue | PlayerSource | None,
+    ) -> tuple[SendspinRepeatMode, bool]:
+        """Return the repeat mode and shuffle state of a queue or source in Sendspin terms."""
         repeat = SendspinRepeatMode.OFF
-        if queue and queue.repeat_mode == RepeatMode.ALL:
+        if playing and playing.repeat_mode == RepeatMode.ALL:
             repeat = SendspinRepeatMode.ALL
-        elif queue and queue.repeat_mode == RepeatMode.ONE:
+        elif playing and playing.repeat_mode == RepeatMode.ONE:
             repeat = SendspinRepeatMode.ONE
-        return repeat, queue.shuffle_enabled if queue else False
+        return repeat, bool(playing and playing.shuffle_enabled)
 
     def _publish_repeat_shuffle(self, repeat: SendspinRepeatMode, *, shuffle: bool) -> None:
         """Push repeat/shuffle to the controller state."""
