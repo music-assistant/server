@@ -5,12 +5,13 @@ from __future__ import annotations
 import asyncio
 from contextlib import asynccontextmanager
 from copy import deepcopy
+from functools import partial
 from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import MagicMock
 
 import numpy as np
 import pytest
-from music_assistant_models.dsp import DSPConfig, GainFilter
+from music_assistant_models.dsp import DSPConfig, GainFilter, LoudnessFilter
 from music_assistant_models.enums import ContentType
 from music_assistant_models.media_items import AudioFormat
 
@@ -29,6 +30,7 @@ PCM_FORMAT = AudioFormat(
 # the tone below peaks at 0.5, and at about 0.25 with this gain
 GAIN = GainFilter(enabled=True, gain=-6.0)
 DSP = DSPConfig(enabled=True, filters=[GAIN])
+LOUDNESS = LoudnessFilter(enabled=True, reference_volume=40)
 
 
 def _audio(dsp: DSPConfig) -> tuple[StreamsAudio, list[DSPConfig]]:
@@ -114,14 +116,37 @@ async def test_only_a_stream_that_expects_dsp_changes_gets_the_stage(
     assert await _has_stage(audio, allow_stage) == has_stage
 
 
+@pytest.mark.parametrize(
+    ("dsp_enabled", "group_members", "has_stage"),
+    [(True, [], True), (False, [], False), (True, ["player-1", "player-2"], False)],
+    ids=["loudness_plays", "dsp_off", "group_without_dsp"],
+)
+async def test_a_stream_that_plays_loudness_gets_the_stage_without_a_save(
+    dsp_enabled: bool, group_members: list[str], has_stage: bool
+) -> None:
+    """A stream gets the stage when its plan plays loudness, not for a loudness that is silent."""
+    audio, _stored = _audio(DSPConfig(enabled=dsp_enabled, filters=[LOUDNESS]))
+    mass = cast("Any", audio.mass)
+    mass.players.get_player.return_value.state.volume_level = 20
+    mass.players.get_output_protocol.return_value.group_members = group_members
+
+    assert await _has_stage(audio) == has_stage
+
+
+def test_loudness_does_not_make_the_dsp_live() -> None:
+    """Only a recent save makes a player's DSP live, also while its loudness plays."""
+    audio, _stored = _audio(DSPConfig(enabled=True, filters=[LOUDNESS]))
+    cast("Any", audio.mass).players.get_player.return_value.state.volume_level = 20
+
+    assert not audio.is_dsp_live("player-1")
+
+
 async def test_a_stream_with_the_stage_plays_a_dsp_change_without_a_restart() -> None:
     """A stream that started on a live DSP plays a change, also one made long after."""
     audio, stored = _audio(DSPConfig(enabled=False, filters=[GAIN]))
     audio.mark_dsp_live("player-1")
 
-    def get_plan() -> Any:
-        return audio.get_player_output_plan("player-1", PCM_FORMAT, PCM_FORMAT)
-
+    get_plan = partial(audio.get_player_output_plan, "player-1", PCM_FORMAT, PCM_FORMAT)
     stream, _rest = audio.get_live_dsp_stream(_tone(), get_plan(), get_plan)
     async with _playing(stream) as received:
         assert await _peak_of_next(received) == pytest.approx(0.5, rel=0.01)
@@ -145,9 +170,7 @@ async def test_a_dsp_change_is_heard_when_the_player_plays_the_frame_it_starts_a
 
     monkeypatch.setattr(FilterHandover, "hand_over", _hand_over)
 
-    def get_plan() -> Any:
-        return audio.get_player_output_plan("player-1", PCM_FORMAT, PCM_FORMAT)
-
+    get_plan = partial(audio.get_player_output_plan, "player-1", PCM_FORMAT, PCM_FORMAT)
     stream, _rest = audio.get_live_dsp_stream(
         _tone(), get_plan(), get_plan, heard_at=lambda seconds: 500.0 + seconds
     )
@@ -177,7 +200,7 @@ async def test_a_dsp_change_is_heard_at_the_earliest_moment_a_stream_tells(
     for answer in answers:
 
         async def _answer(
-            _dsp_config_id: str, answer: LiveDspAnswer | None = answer
+            _dsp_config_id: str, _heard_late: bool, answer: LiveDspAnswer | None = answer
         ) -> LiveDspAnswer | None:
             return answer
 
@@ -193,9 +216,7 @@ async def test_a_stream_starts_with_a_dsp_change_made_after_its_output_plan() ->
     audio, stored = _audio(DSPConfig(enabled=False, filters=[GAIN]))
     audio.mark_dsp_live("player-1")
 
-    def get_plan() -> Any:
-        return audio.get_player_output_plan("player-1", PCM_FORMAT, PCM_FORMAT)
-
+    get_plan = partial(audio.get_player_output_plan, "player-1", PCM_FORMAT, PCM_FORMAT)
     stream, _rest = audio.get_live_dsp_stream(_tone(), get_plan(), get_plan)
     stored[0] = DSP
 
@@ -218,7 +239,7 @@ async def test_a_stream_cancelled_while_it_starts_closes_its_source(
     monkeypatch.setattr(FilterHandover, "hand_over", _never_done)
     plan = audio.get_player_output_plan("player-1", PCM_FORMAT, PCM_FORMAT)
     source = _tone()
-    stream, _rest = audio.get_live_dsp_stream(source, plan, lambda: plan)
+    stream, _rest = audio.get_live_dsp_stream(source, plan, lambda **_kwargs: plan)
     first_chunk = asyncio.create_task(anext(stream))
     await following.wait()
 
@@ -260,9 +281,7 @@ async def test_a_next_item_that_streams_without_the_stage_is_restarted(next_item
         await late_source.aclose()
     audio.mark_dsp_live("player-1")
 
-    def get_plan() -> Any:
-        return audio.get_player_output_plan("player-1", PCM_FORMAT, PCM_FORMAT)
-
+    get_plan = partial(audio.get_player_output_plan, "player-1", PCM_FORMAT, PCM_FORMAT)
     stream, _rest = audio.get_live_dsp_stream(
         _tone(), get_plan(), get_plan, ("queue-1", "session-1", "item-1")
     )

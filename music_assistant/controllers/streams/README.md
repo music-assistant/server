@@ -16,6 +16,7 @@ This document provides an overview of the Music Assistant Streams Controller arc
 - [Smart Fades](#smart-fades)
 - [Audio Overlay](#audio-overlay)
 - [Changing the DSP while a stream plays](#changing-the-dsp-while-a-stream-plays)
+- [DSP loudness filter](#dsp-loudness-filter)
 - [Stream Types](#stream-types)
 - [Configuration](#configuration)
 
@@ -371,12 +372,19 @@ Which stream gets the stage:
   after them runs in one process again.
 - A DSP change that is no save, as after a group change or a removed impulse response, starts
   no such 5 minutes.
+- A stream whose output plan plays the player's loudness (see
+  [DSP loudness filter](#dsp-loudness-filter)), also without a save. A group that cannot run
+  DSP plays no loudness, so its stream gets no stage for it.
 - A Sendspin session that starts within those 5 minutes for one of its members. Each member
   that runs filters gets a filter process of its own, so only the member whose DSP changed
   switches, and the other members play on untouched. The session buffers about 2 s ahead
   instead of 30 s while those 5 minutes last for one of its members. Once they are over for
   all of them it buffers 30 s ahead again until it ends, and restarts once on a change, as a
   session that started with the long buffer does.
+- A Sendspin member whose output plan plays loudness, also one that joins a running session.
+  Its filter process can switch, but loudness never makes the session buffer less. In a
+  session that buffers 30 s ahead, a DSP save still restarts playback once, and only a volume
+  step of the loudness is handed over.
 - Never: a mono stream, a live source with integer PCM, a track for a player that needs the
   gapless burst, and a provider that builds its own stream from the DSP filters (AirPlay,
   Snapcast, universal groups, MSX).
@@ -457,6 +465,51 @@ When a changed DSP config is heard:
 Pacing: a flow stream and a radio stream with the stage are paced by the encoding process as
 any other stream. A single buffered track with the stage is paced by the server between the two
 processes, at the same pace, and its pace starts when the track before it has played out.
+
+## DSP loudness filter
+
+The player's DSP config holds loudness as one filter of its list (`type: "loudness"` with
+`reference_volume`), at most one. It plays at its place in the list, and only while the DSP
+switch is on.
+
+- It adds bass as the player's volume drops below the reference volume: a first-order low shelf
+  with its half-gain point at 170 Hz (FFmpeg's `bass` with `p=1`, whose frequency is that point)
+  and a constant cut of every frequency by 8 dB, the largest boost, so the stream never rises
+  above full scale and the volume changes the level as it does without loudness. The boost is 0
+  at and above the reference and grows by 0.4 dB per dB of volume below it, up to +8 dB at
+  20 dB below. There is no treble boost.
+- The volume turns into dB by 33 dB per tenfold volume, which makes half the slider 10 dB
+  quieter.
+- A save after which loudness plays (the DSP and its loudness filter on) and that has no
+  reference volume stores one: the player's volume limited to 20 to 70. Without a stored one
+  it plays at 40. A preset without a reference volume plays the player's own and stays
+  selected whatever it is.
+- Each player's loudness follows its own volume, also as a member of a group that runs DSP per
+  player, and never the group volume. A group that cannot run DSP plays none.
+- The output details of a stream list the loudness filter with `bass_db`, the boost it plays,
+  and such an output is never reported bit perfect.
+- The output details of a stream show a changed DSP config or a new boost once that stream
+  plays it, so a save that a stream cannot take shows the old chain until the restart.
+
+How it follows the volume:
+
+- Loudness never makes a player's DSP live. A stream whose plan plays it gets the stage, which
+  costs one more ffmpeg process per stream of the player, and a Sendspin member a filter
+  process that can switch.
+- Once a player's volume has held for 0.4 s and the boost changed by at least 0.5 dB, its
+  playing streams hand over to the new boost as a DSP change does, a Sendspin group only for
+  that member, also while the group buffers 30 s ahead.
+- The new boost is heard once the audio the player holds ahead has played: about 10 s on HTTP
+  players, and on a Sendspin group the audio the group has buffered, up to 30 s, about 2 s
+  shortly after a DSP save.
+- A volume change stores no config, so it sends no `PLAYER_DSP_CONFIG_UPDATED` and no
+  `PLAYER_DSP_APPLIED`.
+- A volume change never restarts playback. When no stream takes the new boost, the next stream
+  plays it. A stream that started before loudness was switched on has no stage, and switching
+  it on is a save, which restarts playback as a first save does.
+- AirPlay, Snapcast, universal groups and MSX build their own stream from the DSP filters and
+  take no handover, so there the boost follows the volume at the next stream, as after a play,
+  a skip or a seek.
 
 ## Stream Types
 

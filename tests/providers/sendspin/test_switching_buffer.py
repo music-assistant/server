@@ -6,9 +6,10 @@ from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from music_assistant_models.dsp import DSPConfig, LoudnessFilter
 from music_assistant_models.enums import MediaType
 
-from music_assistant.controllers.streams.audio import LiveDspAnswer
+from music_assistant.controllers.streams.audio import LiveDspAnswer, StreamsAudio
 from music_assistant.providers.sendspin.constants import MULTI_CHANNEL_ID_PREFIX
 from music_assistant.providers.sendspin.playback import (
     _PRODUCER_BUFFER_LIMIT_US,
@@ -62,7 +63,7 @@ async def test_a_session_buffers_far_ahead_again_once_no_dsp_is_live(
     monkeypatch.setattr(
         session,
         "_read_pipeline_config",
-        lambda player_id: _PipelineConfig(False, (), dsp_config_id=player_id),
+        lambda player_id, **_kwargs: _PipelineConfig(False, (), dsp_config_id=player_id),
     )
     is_dsp_live = MagicMock(return_value=True)
     cast("Any", session.player).mass.streams.audio.is_dsp_live = is_dsp_live
@@ -96,6 +97,33 @@ async def test_a_session_that_started_with_the_long_buffer_keeps_it(
         await harness.start()
         await harness.commit(2)
         is_dsp_live.return_value = True
+        await harness.commit(2)
+
+        assert set(harness.buffer_limits_us) == {_PRODUCER_BUFFER_LIMIT_US}
+    finally:
+        await harness.close()
+
+
+async def test_a_session_with_a_member_that_plays_loudness_keeps_the_long_buffer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Loudness that follows a member's volume never makes its session buffer little."""
+    harness = _harness(monkeypatch, [LEADER_ID])
+    mass = MagicMock()
+    mass.config.get_player_dsp_config.return_value = DSPConfig(
+        enabled=True, filters=[LoudnessFilter(enabled=True, reference_volume=40)]
+    )
+    player = cast("Any", harness.session.player)
+    player.mass.streams.audio.is_dsp_live = StreamsAudio(mass).is_dsp_live
+    monkeypatch.setattr(
+        harness.session,
+        "_read_pipeline_config",
+        lambda player_id: _PipelineConfig(
+            True, ("volume=1.0",), dsp_config_id=player_id, follows_volume=True
+        ),
+    )
+    try:
+        await harness.start()
         await harness.commit(2)
 
         assert set(harness.buffer_limits_us) == {_PRODUCER_BUFFER_LIMIT_US}

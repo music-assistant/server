@@ -27,6 +27,7 @@ from music_assistant.constants import (
 from music_assistant.controllers.streams.audio import LiveDspAnswer, overlay_mixed_in
 from music_assistant.controllers.streams.audio_processing import get_media_session_id
 from music_assistant.helpers.audio import arriving_audio_format, iter_pcm_slices, resample_pcm_audio
+from music_assistant.helpers.dsp_loudness import plays_loudness
 from music_assistant.helpers.ffmpeg import FFMpeg
 from music_assistant.helpers.filter_handover import _HANDOVER_LAND_TIMEOUT_SECONDS, FilterHandover
 from music_assistant.helpers.util import import_module_in_thread
@@ -342,6 +343,8 @@ class _PipelineConfig:
     requires_transform: bool
     filter_params: tuple[str | ComplexFilter, ...]
     dsp_config_id: str | None = None
+    # the chain follows the player's volume, so it switches also in a session that buffers far
+    follows_volume: bool = False
 
     @property
     def signature(self) -> tuple[bool, tuple[str | ComplexFilter, ...]]:
@@ -778,8 +781,9 @@ class SendspinPlaybackSession:
         await self._stop_join_catchup(player_id)
 
         # read once, as a change made while the processor starts replaces the config
-        filter_params = pipeline.config.filter_params
-        ffmpeg_obj = self._create_member_ffmpeg(filter_params)
+        config = pipeline.config
+        filter_params = config.filter_params
+        ffmpeg_obj = self._create_member_ffmpeg(config)
         pcm_format = self._pcm_format
         processor = _BufferedFfmpegProcessor(ffmpeg_obj, pcm_format)
         await processor.start()
@@ -1961,7 +1965,7 @@ class SendspinPlaybackSession:
                 self._preassigned_channels.pop(player_id, None)
             processor: _BufferedFfmpegProcessor | None = None
             if config.requires_transform:
-                ffmpeg_obj = self._create_member_ffmpeg(config.filter_params)
+                ffmpeg_obj = self._create_member_ffmpeg(config)
                 processor = _BufferedFfmpegProcessor(ffmpeg_obj, self._pcm_format)
                 if self._push_stream is not None and not self.player.requires_flow_mode:
                     # a player switching format resumes from this cache where its sent audio ends
@@ -1991,11 +1995,14 @@ class SendspinPlaybackSession:
             await self._close_member_ffmpeg(release_processor)
         return pipeline
 
-    async def _hand_over_dsp(self, dsp_config_id: str) -> LiveDspAnswer | None:
+    async def _hand_over_dsp(
+        self, dsp_config_id: str, heard_late: bool = False
+    ) -> LiveDspAnswer | None:
         """
         Switch the members that play a changed DSP config to it without a gap.
 
         :param dsp_config_id: The player whose DSP config changed.
+        :param heard_late: Whether the change may be heard once the buffered audio has played.
         :return: None when no member plays it, else whether every member that does took it and
             the event loop time the first of them plays it.
         """
@@ -2014,12 +2021,12 @@ class SendspinPlaybackSession:
                     del self._pipeline_config_cache[player_id]
         if not player_ids:
             return None
-        if not self._short_buffer:
+        if not (self._short_buffer or heard_late):
             # the change would be heard only once the long buffer has played
             return LiveDspAnswer(taken=False)
         # together, so the speakers of a multi-channel player switch at about the same audio
         results = await asyncio.gather(
-            *(self._hand_over_member(player_id) for player_id in player_ids)
+            *(self._hand_over_member(player_id, heard_late) for player_id in player_ids)
         )
         answers = [result for result in results if result is not None]
         if not answers:
@@ -2031,11 +2038,15 @@ class SendspinPlaybackSession:
             ),
         )
 
-    async def _hand_over_member(self, player_id: str) -> LiveDspAnswer | None:
+    async def _hand_over_member(
+        self, player_id: str, heard_late: bool = False
+    ) -> LiveDspAnswer | None:
         """
         Switch one member to the filter chain its config names now, without a gap in its audio.
 
         :param player_id: The member whose DSP config changed.
+        :param heard_late: Whether the change may be heard once the buffered audio has played,
+            which is then told without a time.
         :return: None when its pipeline is gone, else whether the member plays that chain from
             now on and the event loop time it does, when that can be told.
         """
@@ -2044,13 +2055,14 @@ class SendspinPlaybackSession:
             return None
         # one change after the other, so the member ends on the newest one
         async with pipeline.hand_over_lock:
-            config = self._read_pipeline_config(player_id)
+            config = self._read_pipeline_config(player_id, publish=False)
             while True:
                 async with self._state_lock:
                     if self._member_pipelines.get(player_id) is not pipeline:
                         # the member left, or its next pipeline reads the config again
                         return None
                     if pipeline.config.signature == config.signature:
+                        self._read_pipeline_config(player_id)
                         # the chain may be one it took before and does not play yet
                         heard_at = pipeline.chain_heard_at
                         if heard_at is not None and heard_at <= self.player.mass.loop.time():
@@ -2084,6 +2096,11 @@ class SendspinPlaybackSession:
                         self._pipeline_config_cache[player_id] = config
                         break
             pipeline.chain_heard_at = None
+            # the playback details show a plan once its member plays it
+            self._read_pipeline_config(player_id)
+            if heard_late:
+                # the time is told from a commit, which the next change would have to wait for
+                return LiveDspAnswer(taken=True)
             if frame is not None and (push_stream := self._push_stream) is not None:
                 # a commit that does not come leaves the change without a time
                 with suppress(TimeoutError):
@@ -2108,8 +2125,14 @@ class SendspinPlaybackSession:
         self._pipeline_config_cache[player_id] = config
         return config
 
-    def _read_pipeline_config(self, player_id: str) -> _PipelineConfig:
-        """Read MA config and determine if member needs a dedicated DSP channel."""
+    def _read_pipeline_config(self, player_id: str, *, publish: bool = True) -> _PipelineConfig:
+        """
+        Read MA config and determine if member needs a dedicated DSP channel.
+
+        :param player_id: The member the config is for.
+        :param publish: False to keep its output plan out of the playback details, for a
+            config the member has not taken yet.
+        """
         provider = cast("SendspinProvider", self.player.provider)
         if provider.is_silent_client(player_id):
             # a client that renders nothing takes the audio as it is
@@ -2128,7 +2151,7 @@ class SendspinPlaybackSession:
         queue_item_id = (
             newest.queue_item_id if newest is not None and self._takes_handovers(newest) else None
         )
-        output_plan = self._get_output_plan(player_id, queue_item_id)
+        output_plan = self._get_output_plan(player_id, queue_item_id, publish=publish)
         filter_params = tuple(output_plan.filter_params) if output_plan is not None else ()
         # a ComplexFilter (e.g. convolution) is never a plain string, so it always counts
         custom_filter_graph = any(
@@ -2139,14 +2162,19 @@ class SendspinPlaybackSession:
             requires_transform=requires_transform,
             filter_params=filter_params,
             dsp_config_id=output_plan.dsp_config_id if output_plan is not None else None,
+            follows_volume=output_plan is not None
+            and plays_loudness(output_plan.output_details.dsp),
         )
 
-    def _get_output_plan(self, player_id: str, queue_item_id: str | None) -> AudioOutputPlan | None:
+    def _get_output_plan(
+        self, player_id: str, queue_item_id: str | None, *, publish: bool = True
+    ) -> AudioOutputPlan | None:
         """
         Return a player's output plan at the session format, and report it for a queue item.
 
         :param player_id: The player the plan is for.
         :param queue_item_id: The queue item the plan is reported for, or None for the session.
+        :param publish: False to return the plan without reporting it.
         """
         provider = cast("SendspinProvider", self.player.provider)
         if provider.is_silent_client(player_id):
@@ -2165,6 +2193,7 @@ class SendspinPlaybackSession:
                 queue_item_id=queue_item_id,
                 channel=channel,
                 with_subwoofer=with_subwoofer,
+                publish=publish,
             )
         except Exception as err:  # noqa: BLE001 - any failure means no dedicated dsp channel
             self.player.logger.debug("Could not build the output plan for %s: %s", player_id, err)
@@ -2378,17 +2407,15 @@ class SendspinPlaybackSession:
 
     # -- FFmpeg lifecycle ------------------------------------------------------
 
-    def _create_member_ffmpeg(
-        self, filter_params: tuple[str | ComplexFilter, ...]
-    ) -> FFMpeg | FilterHandover:
+    def _create_member_ffmpeg(self, config: _PipelineConfig) -> FFMpeg | FilterHandover:
         """Create per-member FFMpeg for DSP pipeline."""
-        if self._switching:
-            return FilterHandover(self._pcm_format, filter_params, self.player.logger)
+        if self._switching or config.follows_volume:
+            return FilterHandover(self._pcm_format, config.filter_params, self.player.logger)
         return FFMpeg(
             audio_input="-",
             input_format=self._pcm_format,
             output_format=self._pcm_format,
-            filter_params=list(filter_params),
+            filter_params=list(config.filter_params),
         )
 
     async def _transform_member_chunk(self, pipeline: _MemberPipeline, chunk: bytes) -> None:
