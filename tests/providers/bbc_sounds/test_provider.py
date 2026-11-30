@@ -17,6 +17,7 @@ from auntie_sounds.models import (
     Podcast,
     Progress,
     RadioClip,
+    RadioSeries,
     RadioShow,
     Schedule,
     ScheduleItem,
@@ -325,6 +326,36 @@ class TestResumePosition:
 
         with pytest.raises(NotImplementedError):
             await provider.get_resume_position(item_id, MediaType.PODCAST_EPISODE)
+
+
+class TestLibraryPodcasts:
+    """Tests for the signed-in listener's subscriptions appearing in the library."""
+
+    async def test_signed_out_has_no_subscriptions(self, provider: BBCSoundsProvider) -> None:
+        """Test subscriptions aren't requested without login details."""
+        provider.password = ""
+
+        podcasts = [podcast async for podcast in provider.get_library_podcasts()]
+
+        assert podcasts == []
+        _mock(provider.client.personal).get_subscriptions.assert_not_called()
+
+    async def test_subscriptions_are_returned_as_podcasts(
+        self, provider: BBCSoundsProvider
+    ) -> None:
+        """Test subscribed podcasts and radio series are both returned as podcasts."""
+        provider.password = "password"
+        _mock(provider.client.personal).get_subscriptions.return_value = [
+            Podcast(id="p02pc9pj", titles=Titles(primary="Curious Cases")),
+            RadioSeries(id="b006qykl", titles=Titles(primary="In Our Time")),
+        ]
+
+        podcasts = [podcast async for podcast in provider.get_library_podcasts()]
+
+        assert [(podcast.item_id, podcast.name) for podcast in podcasts] == [
+            ("p02pc9pj", "Curious Cases"),
+            ("b006qykl", "In Our Time"),
+        ]
 
 
 class TestMenuActionsListenFromStart:
