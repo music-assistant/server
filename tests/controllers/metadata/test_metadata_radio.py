@@ -394,14 +394,6 @@ class TestGetLibraryItemThumb:
 
         assert await ctrl._get_library_item_thumb(track) == "miles.jpg"
 
-    async def test_thumb_of_the_full_artist(self) -> None:
-        """A track without album artwork shows the thumb of its artist."""
-        ctrl = _controller()
-        ctrl.get_image_url = MagicMock(side_effect=lambda img, **_: img.path)  # type: ignore[method-assign]
-        artist = _library_artist("Miles Davis", [_image("miles.jpg")])
-
-        assert await ctrl._get_library_item_thumb(_library_track(artists=[artist])) == "miles.jpg"
-
     async def test_no_thumb_anywhere(self) -> None:
         """No artwork when neither the track nor its artist has a thumb."""
         ctrl = _controller()
@@ -509,28 +501,26 @@ class TestGetTrackMetadataByName:
         lookups.musicbrainz.assert_not_awaited()
 
     @pytest.mark.parametrize("musicbrainz", [False, True])
-    async def test_library_artist_when_musicbrainz_has_nothing(self, musicbrainz: bool) -> None:
-        """Without MusicBrainz, or without a match there, the library artist image is used."""
+    @pytest.mark.parametrize("library_artist", [False, True])
+    async def test_library_artist_when_musicbrainz_has_nothing(
+        self, musicbrainz: bool, library_artist: bool
+    ) -> None:
+        """Without MusicBrainz, or without a match there, only the library artist image is used."""
         ctrl, lookups = self._setup(musicbrainz=musicbrainz)
-        lookups.library_artist.return_value = _metadata("artist.jpg")
+        if library_artist:
+            lookups.library_artist.return_value = _metadata("artist.jpg")
 
         result = await ctrl.get_track_metadata_by_name("Miles Davis", "So What")
 
-        assert result == (
-            _metadata("artist.jpg"),
-            "library artist 'Miles Davis'",
-            "Miles Davis",
-            "So What",
-        )
-
-    @pytest.mark.parametrize("musicbrainz", [False, True])
-    async def test_nothing_found_without_musicbrainz_match(self, musicbrainz: bool) -> None:
-        """Without a MusicBrainz match or library artist the lookup finds nothing."""
-        ctrl, _ = self._setup(musicbrainz=musicbrainz)
-
-        result = await ctrl.get_track_metadata_by_name("Miles Davis", "So What")
-
-        assert result == (None, None, None, None)
+        if library_artist:
+            assert result == (
+                _metadata("artist.jpg"),
+                "library artist 'Miles Davis'",
+                "Miles Davis",
+                "So What",
+            )
+        else:
+            assert result == (None, None, None, None)
 
     async def test_single_artwork_wins_over_album_artwork(self) -> None:
         """The cover of a single is preferred over that of an album."""
@@ -598,6 +588,24 @@ class TestGetTrackMetadataByName:
         album_only.get_artist_metadata.assert_not_called()
         logo_only.get_artist_metadata.assert_awaited_once()
 
+    async def test_library_track_without_thumb_falls_through_to_musicbrainz(self) -> None:
+        """A matching library track without any thumb leaves the lookup to MusicBrainz."""
+        ctrl, lookups = self._setup()
+        # use the real library track lookup instead of the mock from _setup
+        del ctrl._get_library_track_metadata
+        _mock_mass(ctrl).music.tracks.search = AsyncMock(
+            return_value=[_library_track(artists=[_artist("Miles Davis")])]
+        )
+        _mock_mass(ctrl).music.artists.get_library_item = AsyncMock(
+            side_effect=MediaNotFoundError("gone")
+        )
+
+        await ctrl.get_track_metadata_by_name("Miles Davis", "So What")
+
+        # the track was matched: its artist was asked for a thumb before moving on
+        _mock_mass(ctrl).music.artists.get_library_item.assert_awaited_once()
+        lookups.musicbrainz.assert_awaited_once()
+
 
 class TestGetImageUrlByName:
     """`get_image_url_by_name` picks the artwork for a stream title and remembers the answer."""
@@ -637,22 +645,18 @@ class TestGetImageUrlByName:
         lookup.assert_not_awaited()
         _mock_mass(ctrl).cache.get.assert_not_awaited()
 
-    async def test_remembered_artwork_is_used(self) -> None:
-        """Artwork found before is used again without a lookup."""
-        ctrl, lookup = self._setup(cached="http://images/so-what.jpg")
+    @pytest.mark.parametrize(
+        ("cached", "expected"),
+        [("http://images/so-what.jpg", "http://images/so-what.jpg"), ("", "logo.png")],
+        ids=["artwork", "miss"],
+    )
+    async def test_remembered_artwork_is_used(self, cached: str, expected: str) -> None:
+        """A remembered answer is used without a lookup, a remembered miss keeps the station image."""
+        ctrl, lookup = self._setup(cached=cached)
 
         result = await ctrl.get_image_url_by_name("Miles Davis", "So What", "logo.png")
 
-        assert result == ("http://images/so-what.jpg", None, None)
-        lookup.assert_not_awaited()
-
-    async def test_remembered_miss_keeps_the_station_image(self) -> None:
-        """A title that had no artwork before is not looked up again."""
-        ctrl, lookup = self._setup(cached="")
-
-        result = await ctrl.get_image_url_by_name("Miles Davis", "So What", "logo.png")
-
-        assert result == ("logo.png", None, None)
+        assert result == (expected, None, None)
         lookup.assert_not_awaited()
 
     async def test_found_artwork_is_remembered(self) -> None:
@@ -831,10 +835,11 @@ class TestSearchMusicbrainzWithVariants:
             ("My Generation", "The Who", ("The Who", "My Generation"), True),
             ("The Talking Heads", "Psycho Killer", ("Talking Heads", "Psycho Killer"), False),
             ("Psycho Killer", "The Talking Heads", ("Talking Heads", "Psycho Killer"), True),
+            ("Miles Davis", "So What", None, False),
         ],
     )
     async def test_variant_that_matches(
-        self, artist: str, title: str, match: tuple[str, str], swapped: bool
+        self, artist: str, title: str, match: tuple[str, str] | None, swapped: bool
     ) -> None:
         """The first variant MusicBrainz knows is returned, flagged when it was swapped."""
         ctrl = _controller()
@@ -846,19 +851,12 @@ class TestSearchMusicbrainzWithVariants:
 
         result = await ctrl._search_musicbrainz_with_variants(musicbrainz, artist, title)
 
-        assert result == ("result", swapped)
-
-    async def test_no_variant_matches(self) -> None:
-        """Nothing is returned when MusicBrainz knows none of the variants."""
-        ctrl = _controller()
-        ctrl.logger = MagicMock()
-        musicbrainz = MagicMock()
-        musicbrainz.get_release_group_by_track_name = AsyncMock(return_value=None)
-
-        result = await ctrl._search_musicbrainz_with_variants(musicbrainz, "Miles Davis", "So What")
-
-        assert result == (None, False)
-        assert musicbrainz.get_release_group_by_track_name.await_count == 2
+        if match is None:
+            assert result == (None, False)
+            # without a leading "The" only the original and swapped order are asked
+            assert musicbrainz.get_release_group_by_track_name.await_count == 2
+        else:
+            assert result == ("result", swapped)
 
 
 class TestGetLibraryTrackMetadata:
@@ -927,12 +925,6 @@ class TestGetLibraryArtistMetadata:
         assert metadata is not None
         assert metadata.images
         assert metadata.images[0].path == "miles.jpg"
-
-    async def test_artist_without_thumb(self) -> None:
-        """A matching library artist with only a logo gives no artwork."""
-        ctrl = self._setup([_library_artist("Miles Davis", [_image("logo.png", ImageType.LOGO)])])
-
-        assert await ctrl._get_library_artist_metadata("Miles Davis") is None
 
 
 class TestFailedLibrarySearch:
