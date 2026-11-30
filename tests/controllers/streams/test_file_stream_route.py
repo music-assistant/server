@@ -34,6 +34,7 @@ from music_assistant.controllers.streams.audio_buffer import AudioBuffer
 from music_assistant.controllers.streams.controller import StreamsController
 from music_assistant.controllers.streams.file_stream import (
     MAX_FILL_SECONDS,
+    PRECISE_LENGTH_MARGIN,
     FileStream,
     FileStreams,
     mp3_frame_count,
@@ -220,6 +221,7 @@ class _Rig:
             "_serve_file",
             "_send_file_part",
             "_encode_file",
+            "_log_cut_off",
         ):
             setattr(ctrl, name, MethodType(getattr(StreamsController, name), ctrl))
         ctrl.get_crossfade_mode.return_value = CrossfadeMode.DISABLED
@@ -766,6 +768,24 @@ async def test_more_audio_than_declared_is_cut_off() -> None:
 
     assert resp.content_length == len(body) == declared
     assert body[HEADER_SIZE:] == rig.pcm[: 11 * BYTES_PER_SECOND]
+    rig.ctrl.logger.debug.assert_any_call(
+        "%s has %s%s seconds more audio than its file declared, which is cut off",
+        ITEM_ID,
+        "",
+        1.0,
+    )
+
+
+@pytest.mark.usefixtures("passthrough_encoder")
+async def test_a_file_that_holds_all_of_its_audio_reports_nothing_cut_off(rig: _Rig) -> None:
+    """Only audio past the declared length is reported as cut off."""
+    await rig.decode()
+
+    await rig.fetch()
+
+    assert not any(
+        "cut off" in call.args[0] for call in rig.ctrl.logger.debug.call_args_list if call.args
+    )
 
 
 @pytest.mark.usefixtures("passthrough_encoder")
@@ -787,6 +807,26 @@ async def test_a_track_that_is_longer_than_its_item_lists_plays_to_its_end() -> 
 
     assert resp.content_length == declared
     assert bytes(download.body[HEADER_SIZE:]) == rig.pcm
+    with pytest.raises(web.HTTPRequestRangeNotSatisfiable) as refusal:
+        await rig.fetch(f"bytes={real}-")
+    assert refusal.value.headers["Content-Range"] == f"bytes */{real}"
+
+
+@pytest.mark.usefixtures("passthrough_encoder")
+async def test_a_track_whose_source_reports_a_fraction_declares_little_more_than_it_has() -> None:
+    """A length with a fraction of a second gets a small margin instead of a second."""
+    rig = _Rig(_tone(12.4), duration=12)
+    rig.buffer.source_duration = 12.4
+    await rig.decode(finished=False)
+    declared = HEADER_SIZE + round((12.4 + PRECISE_LENGTH_MARGIN) * 44100) * 4
+    real = HEADER_SIZE + len(rig.pcm)
+
+    head, _ = await rig.fetch(method="HEAD")
+    await rig.buffer._set_eof()
+    resp, body = await rig.fetch()
+
+    assert head.content_length == resp.content_length == declared
+    assert body[HEADER_SIZE:] == rig.pcm
     with pytest.raises(web.HTTPRequestRangeNotSatisfiable) as refusal:
         await rig.fetch(f"bytes={real}-")
     assert refusal.value.headers["Content-Range"] == f"bytes */{real}"

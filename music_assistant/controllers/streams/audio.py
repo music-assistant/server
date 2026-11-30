@@ -463,7 +463,7 @@ def bit_depth_of_source(streamdetails: StreamDetails) -> int:
 def _delivered_media_covers_item(
     streamdetails: StreamDetails,
     delivered_seconds: float,
-    source_duration: int | None = None,
+    source_duration: float | None = None,
     *,
     duration_estimated: bool = False,
     resumed: bool = False,
@@ -527,7 +527,8 @@ def _take_source_length(
     if probed is None:
         return False
     if not streamdetails.duration:
-        streamdetails.duration = probed
+        # an estimate is no precise length, so it is kept in whole seconds
+        streamdetails.duration = int(probed) if ffmpeg_proc.duration_estimated else probed
         return ffmpeg_proc.duration_estimated
     if (
         approximate_seek
@@ -541,7 +542,7 @@ def _take_source_length(
     return False
 
 
-def _reported_source_length(ffmpeg_proc: FFMpeg) -> int | None:
+def _reported_source_length(ffmpeg_proc: FFMpeg) -> float | None:
     """
     Return the length ffmpeg read from the source, unless it is only ffmpeg's estimate.
 
@@ -552,7 +553,7 @@ def _reported_source_length(ffmpeg_proc: FFMpeg) -> int | None:
     return ffmpeg_proc.parsed_duration or None
 
 
-def _confirmed_source_length(ffmpeg_proc: FFMpeg, delivered_seconds: float) -> int | None:
+def _confirmed_source_length(ffmpeg_proc: FFMpeg, delivered_seconds: float) -> float | None:
     """
     Return the length ffmpeg read from the source, where a finished stream can be judged by it.
 
@@ -577,7 +578,7 @@ def _store_measured_duration(
     *,
     queue_item: QueueItem | None = None,
     play_log_entry: PlayLogEntry | None = None,
-    source_duration: int | None = None,
+    source_duration: float | None = None,
     duration_estimated: bool = False,
     resumed: bool = False,
 ) -> None:
@@ -600,7 +601,7 @@ def _store_measured_duration(
         resumed=resumed,
     ):
         return
-    streamdetails.duration = int(delivered_seconds)
+    streamdetails.duration = round(delivered_seconds, 3)
     # propagate accurate duration to queue_item so UI displays it
     if queue_item is not None:
         queue_item.duration = streamdetails.duration
@@ -5704,6 +5705,13 @@ class StreamsAudio:
                 and (ffmpeg_seek_position or not requested_seek_position)
             ):
                 delivered_seconds = ffmpeg_seek_position + seconds_received
+                logger.debug(
+                    "Decoded %s to its end: %.3f seconds, listed with %s, its source reports %s",
+                    streamdetails.uri,
+                    delivered_seconds,
+                    streamdetails.duration,
+                    ffmpeg_proc.parsed_duration,
+                )
                 _store_measured_duration(
                     streamdetails,
                     delivered_seconds,

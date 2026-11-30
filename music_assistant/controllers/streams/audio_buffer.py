@@ -209,7 +209,7 @@ class AudioBuffer:
         self.queue_id: str | None = None
         # seconds of audio the source reports for the whole item, once it has been opened
         # and when it reports a length that can be trusted
-        self.source_duration: int | None = None
+        self.source_duration: float | None = None
 
     # -- Properties --
 
