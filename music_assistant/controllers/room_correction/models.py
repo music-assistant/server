@@ -3,18 +3,26 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from typing import Any
 
 from mashumaro import DataClassDictMixin
-from music_assistant_models.dsp import (
-    ParametricEQBand,  # noqa: TC002 - mashumaro resolves field types at runtime
+from music_assistant_models.dsp import (  # noqa: TC002 - mashumaro resolves field types at runtime
+    AudioChannel,
+    ParametricEQBand,
 )
 from music_assistant_models.room_correction import (
+    RoomCorrectionCentering,
+    RoomCorrectionChannelTiming,
+    RoomCorrectionEarlySound,
+    RoomCorrectionMode,
     RoomCorrectionOption,
+    RoomCorrectionReflection,
+    RoomCorrectionRingingMode,
     RoomCorrectionSound,
     RoomCorrectionVariant,
 )
 
-from .constants import PROFILE_FORMAT_VERSION
+from .constants import PROFILE_FORMAT_VERSION, ROOM_FORMAT_VERSION
 
 
 @dataclass(kw_only=True)
@@ -62,3 +70,45 @@ class StoredProfile(ProfileDetails):
     # epoch seconds
     created_at: float
     format_version: int = PROFILE_FORMAT_VERSION
+
+
+@dataclass(kw_only=True)
+class ResultChannel(DataClassDictMixin):
+    """A speaker of a result as the spots measured it."""
+
+    # on the result's frequencies
+    before_db: list[float]
+
+
+@dataclass(kw_only=True)
+class ResultData(DataClassDictMixin):
+    """What a result shows that no design changes."""
+
+    freq_hz: list[float]
+    # by the speakers the session measured
+    channels: dict[str, ResultChannel]
+    # how many spots were combined
+    spots: int
+    phase_usable: bool
+    timing: dict[AudioChannel, RoomCorrectionChannelTiming] | None
+    ringing: list[RoomCorrectionRingingMode]
+    # the stereo pair can cancel modes
+    pair_cancel: bool
+    centering: RoomCorrectionCentering | None
+    reflections: list[RoomCorrectionReflection]
+    speaker_bass: bool
+    early_sound: dict[AudioChannel, RoomCorrectionEarlySound]
+
+
+@dataclass(kw_only=True)
+class StoredRoom(DataClassDictMixin):
+    """A profile's `room.json`, which the profile can be designed again from."""
+
+    format_version: int = ROOM_FORMAT_VERSION
+    mode: RoomCorrectionMode
+    channels: list[str]
+    result: ResultData
+    # K-weighted, a saved version plays at it
+    loudness_reference_db: float
+    # the engine's room state, which only the engine reads
+    engine: dict[str, Any]

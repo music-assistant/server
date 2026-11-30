@@ -10,6 +10,7 @@ from music_assistant_models.room_correction import (
     RoomCorrectionMode,
     RoomCorrectionSpotHint,
     RoomCorrectionState,
+    RoomCorrectionVariant,
 )
 
 if TYPE_CHECKING:
@@ -25,6 +26,7 @@ CORRECTION_FILENAME: Final = "correction.wav"
 CORRECTION_MAX_S: Final = 20.0
 # the room a profile can be designed again from
 ROOM_FILENAME: Final = "room.json"
+ROOM_FORMAT_VERSION: Final = 1
 PROFILE_FORMAT_VERSION: Final = 1
 
 # the client pushes microphone audio here, on the authenticated webserver
@@ -102,14 +104,17 @@ LIVE_LEVEL_LEAD_IN_SECONDS: Final = 3.0
 LIVE_LEVEL_WINDOW_SECONDS: Final = 1.0
 LIVE_LEVEL_UPDATE_SECONDS: Final = 0.5
 SHUTDOWN_RESTORE_TIMEOUT: Final = 5.0
-# a session that gets no command for this long is closed
+# a session that gets no command for this long is closed, an unsaved result only ends its preview
 IDLE_CLOSE_SECONDS: Final = 30 * 60
 
-# the first progress estimate takes a spot's analysis this long, later ones scale it by how
-# long this server took for the last spot
+# the first progress estimate takes a spot's analysis, combining the spots and designing the
+# versions this long, later ones scale them by how long this server took for the last spot
 REFERENCE_SPOT_ANALYSIS_SECONDS: Final = 26.0
+REFERENCE_COMBINE_SECONDS: Final = 18.0
+REFERENCE_DESIGN_SECONDS: Final = 36.0
 PROGRESS_UPDATE_SECONDS: Final = 1.0
 
+MIN_SPOTS_FOR_RESULT: Final = 1
 # per session mode: the spots a full result asks for, and the spot after which it is computed
 SPOTS_RECOMMENDED: Final = {RoomCorrectionMode.SEAT: 5, RoomCorrectionMode.ROOM: 3}
 SPOTS_MAX: Final = {RoomCorrectionMode.SEAT: 5, RoomCorrectionMode.ROOM: 8}
@@ -128,7 +133,26 @@ SPOT_HINTS: Final = {
 # the title players show while a test signal plays
 SIGNAL_TITLE: Final = "Room correction"
 
+# loudness is the K-weighted power of pink noise over this band
+LOUDNESS_MATCH_LOW_HZ: Final = 20.0
+LOUDNESS_MATCH_HIGH_HZ: Final = 20000.0
+# ITU-R BS.1770 K-weighting at 48 kHz as (b, a) biquads: the head shelf, then the high-pass
+K_WEIGHTING_48K: Final = (
+    (
+        (1.53512485958697, -2.69169618940638, 1.19839281085285),
+        (1.0, -1.69065929318241, 0.73248077421585),
+    ),
+    ((1.0, -2.0, 1.0), (1.0, -1.99004745483398, 0.99007225036621)),
+)
 
+# the bass and treble of the sound setting
+SOUND_STEP_DB: Final = 1.5
+SOUND_MAX_DB: Final = 15.0
+
+PHASE_VARIANTS: Final = (RoomCorrectionVariant.BASS_TIMING, RoomCorrectionVariant.FULL_TIMING)
+FIR_VARIANTS: Final = (RoomCorrectionVariant.DETAILED, *PHASE_VARIANTS)
+VARIANTS: Final = (RoomCorrectionVariant.OFF, RoomCorrectionVariant.PARAMETRIC, *FIR_VARIANTS)
+RECOMMENDED_VARIANT: Final = RoomCorrectionVariant.PARAMETRIC
 # how long the user takes to move to the next spot and hold the phone still there
 MOVE_SECONDS: Final = 15.0
 
@@ -151,10 +175,16 @@ ERROR_MESSAGES: Final[dict[ErrorCode, str]] = {
     ErrorCode.GROUPED_PLAYER: (
         "Ungroup the player first, room correction works on a player that plays alone."
     ),
+    ErrorCode.ROOM_MODE: "This version is only offered for a measurement of one seat.",
+    ErrorCode.QUICK: "This version needs more measured spots.",
+    ErrorCode.PHASE_UNUSABLE: "The measured timing is not reliable enough for this version.",
     ErrorCode.NO_CAPTURE: "No microphone is connected to the measurement.",
     ErrorCode.INVALID_STATE: "The measurement cannot do this right now.",
     ErrorCode.UNKNOWN_SESSION: "This measurement does not exist.",
+    ErrorCode.UNKNOWN_VARIANT: "This room correction version is not offered.",
+    ErrorCode.TOO_FEW_SPOTS: "Measure at least one spot first.",
     ErrorCode.SESSION_EXISTS: "This player already has a room correction measurement.",
+    ErrorCode.NO_PAIR_CANCEL: "The speaker pair has no bass mode it can cancel.",
 }
 
 
