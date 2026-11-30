@@ -458,13 +458,20 @@ async def test_the_queue_an_announcement_held_is_released_when_it_is_not_the_pla
     announcements.get_active_queue = Mock(  # type: ignore[method-assign]
         return_value=SimpleNamespace(queue_id=other_id)
     )
+    held_during_clip: list[bool] = []
+
+    async def _unreachable(*_args: object) -> None:
+        held_during_clip.append(bool(queue.extra_attributes.get(ATTR_ANNOUNCEMENT_IN_PROGRESS)))
+        raise PlayerCommandFailed("unreachable")
+
     announcements._handle_play_media = AsyncMock(  # type: ignore[method-assign]
-        side_effect=PlayerCommandFailed("unreachable")
+        side_effect=_unreachable
     )
 
     with pytest.raises(PlayerCommandFailed):
         await announcements._run_announcement(player, _announce_data(), None)
 
+    assert held_during_clip == [True]
     assert not queue.extra_attributes.get(ATTR_ANNOUNCEMENT_IN_PROGRESS)
 
 
