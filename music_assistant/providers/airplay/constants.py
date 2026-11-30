@@ -164,6 +164,9 @@ AIRPLAY_STOP_ACK_TIMEOUT: Final[float] = 2.0
 # settles. Keep its independently named bound aligned with the buffered retry
 # span too; command failures still answer either wait immediately.
 AIRPLAY_JOIN_START_ACK_TIMEOUT_MS: Final[int] = 7000
+# Seconds the binary keeps a parked session beyond the pause timeout: its own end of a
+# park is only a safety net, the stop at the pause timeout comes first.
+AIRPLAY_STANDBY_TIMEOUT_MARGIN: Final[int] = 90
 # How far the content a corrected anchor actually cut may fall short of the cut
 # it asked for before the reported media position is re-based and the shortfall
 # reported. The binary derives the cut it took from the bytes it discarded, so a
