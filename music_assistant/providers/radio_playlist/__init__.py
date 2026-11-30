@@ -189,7 +189,9 @@ class RadioPlaylistProvider(PluginProvider):
             )
         else:
             dynamic_tracks = await self._spread_similar_tracks(
-                base_tracks, preferred_provider_instances
+                base_tracks,
+                max(target_size, DYNAMIC_RADIO_DYNAMIC_TARGET),
+                preferred_provider_instances,
             )
 
         result: list[Track] = []
@@ -216,9 +218,16 @@ class RadioPlaylistProvider(PluginProvider):
     async def _spread_similar_tracks(
         self,
         base_tracks: list[Track],
+        pool_size: int,
         preferred_provider_instances: list[str] | None,
     ) -> set[Track]:
-        """Collect an even share of each base track's better-known eligible similar tracks."""
+        """
+        Collect an even share of each base track's better-known eligible similar tracks.
+
+        :param base_tracks: The sampled base tracks, each used as a seed.
+        :param pool_size: How many similar tracks to collect across all seeds.
+        :param preferred_provider_instances: Provider instance IDs preferred for similar lookups.
+        """
         active_filter = get_track_filter()
         eligible_per_seed: list[set[Track]] = []
         for base_track in base_tracks:
@@ -243,11 +252,13 @@ class RadioPlaylistProvider(PluginProvider):
                 if eligible_tracks:
                     eligible_per_seed.append(eligible_tracks)
                     break
+        if not eligible_per_seed:
+            return set()
         kept_tracks = _drop_least_popular(
             {track for eligible_tracks in eligible_per_seed for track in eligible_tracks}
         )
         # one seed's share is capped, so a single odd seed cannot dominate the batch
-        per_seed_limit = math.ceil(DYNAMIC_RADIO_DYNAMIC_TARGET / len(base_tracks))
+        per_seed_limit = math.ceil(pool_size / len(eligible_per_seed))
         dynamic_tracks: set[Track] = set()
         for eligible_tracks in eligible_per_seed:
             candidates = [

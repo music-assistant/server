@@ -23,7 +23,6 @@ from music_assistant_models.media_items import (
 )
 from music_assistant_models.unique_list import UniqueList
 
-from music_assistant.controllers.music.constants import DYNAMIC_RADIO_DYNAMIC_TARGET
 from music_assistant.controllers.music.recency import RecencySnapshot
 from music_assistant.providers.music_quiz import MusicQuizPlugin
 from music_assistant.providers.music_quiz.models import (
@@ -382,7 +381,7 @@ async def test_default_source_pool_does_not_request_similar_music() -> None:
 
 @pytest.mark.parametrize(
     ("round_count", "suggestion_count", "expected_target"),
-    [(1, 2, 25), (100, 12, DYNAMIC_RADIO_DYNAMIC_TARGET)],
+    [(1, 2, 25), (100, 12, 50)],
 )
 @pytest.mark.asyncio
 async def test_similar_music_uses_resolved_seeds_and_bounded_target(

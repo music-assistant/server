@@ -349,12 +349,46 @@ async def test_each_seed_supplies_at_most_its_share(base_count: int) -> None:
         _track(f"{item_id}-similar-{index}") for index in range(25)
     ]
 
-    result = await prov.get_dynamic_tracks([seed], target_size=50)
+    result = await prov.get_dynamic_tracks([seed], target_size=DYNAMIC_RADIO_DYNAMIC_TARGET)
 
     share = math.ceil(DYNAMIC_RADIO_DYNAMIC_TARGET / base_count)
     for item_id in base_ids:
-        assert sum(track.item_id.startswith(f"{item_id}-") for track in result) == share
-    assert len(result) == share * base_count
+        assert sum(track.item_id.startswith(f"{item_id}-") for track in result) <= share
+    assert len(result) == min(share * base_count, DYNAMIC_RADIO_DYNAMIC_TARGET)
+
+
+@pytest.mark.asyncio
+async def test_seeds_without_similar_tracks_leave_their_share_to_the_others() -> None:
+    """Seeds that find no similar tracks do not shrink the batch."""
+    seed = _seed(MediaType.PLAYLIST, "p1")
+    base_ids = [f"b{index}" for index in range(5)]
+    prov = _make_provider({"p1": [_track(item_id) for item_id in base_ids]}, [])
+    similar_tracks = cast("Any", prov.mass.music.tracks.similar_tracks)
+    similar_tracks.side_effect = lambda item_id, _provider, **_kwargs: (
+        [_track(f"{item_id}-similar-{index}") for index in range(25)]
+        if item_id in {"b0", "b1"}
+        else []
+    )
+
+    result = await prov.get_dynamic_tracks([seed], target_size=DYNAMIC_RADIO_DYNAMIC_TARGET)
+
+    assert len(result) == DYNAMIC_RADIO_DYNAMIC_TARGET
+
+
+@pytest.mark.asyncio
+async def test_larger_target_collects_a_larger_batch() -> None:
+    """A caller asking for more similar tracks than a batch holds gets a larger batch."""
+    seed = _seed(MediaType.PLAYLIST, "p1")
+    base_ids = [f"b{index}" for index in range(5)]
+    prov = _make_provider({"p1": [_track(item_id) for item_id in base_ids]}, [])
+    similar_tracks = cast("Any", prov.mass.music.tracks.similar_tracks)
+    similar_tracks.side_effect = lambda item_id, _provider, **_kwargs: [
+        _track(f"{item_id}-similar-{index}") for index in range(25)
+    ]
+
+    result = await prov.get_dynamic_tracks([seed], target_size=50)
+
+    assert len(result) == 50
 
 
 @pytest.mark.asyncio
