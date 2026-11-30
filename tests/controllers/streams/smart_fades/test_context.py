@@ -103,6 +103,17 @@ def _with_downbeats_before(analysis: AudioAnalysisData, end: float) -> AudioAnal
     return analysis
 
 
+def _kicked(bpm: float = 120.0) -> AudioAnalysisData:
+    """Build a 240 s track that kicks throughout."""
+    return _analysis_with_bands(0.5, 0.3, 0.3, 0.3, bpm=bpm)
+
+
+def _kick_from(start: float) -> AudioAnalysisData:
+    """Build a 240 s, 126 BPM track (1.9 s bars) whose kick enters at ``start`` seconds."""
+    t = np.arange(1800) * (240.0 / 1800)
+    return _analysis_with_bands(np.where(t < start, 0.02, 0.5), 0.3, 0.3, 0.3, bpm=126.0)
+
+
 def test_context_energy_only_when_vocal_data_missing() -> None:
     """Analyses without a stored vocal-activity timeline disable all vocal-aware masks."""
     context = _context(_analysis(120.0), _analysis(120.0))
@@ -186,6 +197,17 @@ def test_context_tier_full_blend_for_compatible_pair() -> None:
             id="tempo-before-grid",
         ),
         pytest.param(_analysis(120.0), _analysis(150.0), QuickFadeTrigger.TEMPO, id="tempo"),
+        pytest.param(
+            _analysis(120.0), _analysis(128.4), QuickFadeTrigger.TEMPO, id="tempo-past-6-percent"
+        ),
+        # a 5 % gap, and the incoming kick enters in its third bar
+        pytest.param(_kicked(), _kick_from(3.8), QuickFadeTrigger.INTRO, id="intro"),
+        pytest.param(
+            _with_irregular_downbeats(_kicked()),
+            _kick_from(3.8),
+            QuickFadeTrigger.BEAT_GRID,
+            id="grid-before-intro",
+        ),
     ],
 )
 def test_context_records_the_quick_fade_trigger(
@@ -197,10 +219,12 @@ def test_context_records_the_quick_fade_trigger(
     assert context.tier is TransitionTier.QUICK_FADE
     assert context.quick_fade_trigger is trigger
     # the candidate builders' tier call agrees with the context's
-    assert choose_tier(context.outgoing, context.incoming, context.default_anchor) == (
-        context.cross_meter,
-        context.tier,
-    )
+    assert choose_tier(
+        context.outgoing,
+        context.incoming,
+        context.default_anchor,
+        context.incoming_opens_on_beat,
+    ) == (context.cross_meter, context.tier)
 
 
 @pytest.mark.parametrize(
@@ -218,6 +242,32 @@ def test_context_blend_has_no_quick_fade_trigger(
 
     assert context.tier is tier
     assert context.quick_fade_trigger is None
+
+
+@pytest.mark.parametrize(
+    ("fade_out", "fade_in"),
+    [
+        pytest.param(_kicked(), _kick_from(0.0), id="kick-in-the-first-bar"),
+        pytest.param(_kicked(), _kick_from(1.9), id="kick-in-the-second-bar"),
+        # 126 vs 123 BPM is a 2.4 % gap
+        pytest.param(_kicked(123.0), _kick_from(3.8), id="late-kick-within-3-percent"),
+        pytest.param(_analysis(120.0), _analysis(126.0), id="no-band-data"),
+    ],
+)
+def test_context_blends_an_opening_beat_or_a_small_gap(
+    fade_out: AudioAnalysisData, fade_in: AudioAnalysisData
+) -> None:
+    """Above a 3 % gap an incoming kick in its first two bars keeps the blend; within 3 % any."""
+    context = _context(fade_out, fade_in)
+
+    assert context.tier is TransitionTier.FULL_BLEND
+    assert context.quick_fade_trigger is None
+    assert choose_tier(
+        context.outgoing,
+        context.incoming,
+        context.default_anchor,
+        context.incoming_opens_on_beat,
+    ) == (context.cross_meter, context.tier)
 
 
 def test_context_mix_out_anchor_is_downbeat_snapped() -> None:

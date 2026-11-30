@@ -169,10 +169,12 @@ class QueueControlFakeBackend(FakeBackend):
         self.calls.append(("request_queue", limit))
 
 
-def _create_task(coro_or_result: Any) -> Any:
-    """Run coroutines as real tasks; pass anything else through as a mock."""
+def _create_task(coro_or_result: Any, *, eager_start: bool = True) -> Any:
+    """Run coroutines as real tasks, started eagerly like mass.create_task; mock the rest."""
     if asyncio.iscoroutine(coro_or_result):
-        return asyncio.get_running_loop().create_task(coro_or_result)
+        return asyncio.Task(
+            coro_or_result, loop=asyncio.get_running_loop(), eager_start=eager_start
+        )
     return MagicMock()
 
 
@@ -688,6 +690,52 @@ async def test_source_control_commands_dispatch_to_backend() -> None:
     ]
 
 
+async def test_play_after_a_lost_session_takes_playback_back(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Play on a source whose session ended replays the last context on the player kept."""
+    monkeypatch.setattr(provider_mod, "PLAY_MEDIA_DEBOUNCE_S", 0.01)
+    backend = FakeBackend()
+    provider, daemon, mass = _make_provider(
+        backend,
+        playing=True,
+        session_active=True,
+        active_player_id="queue1",
+        in_use_by_queue="queue1",
+        active_session_id="sess1",
+        last_context_uri="spotify:playlist:ctx",
+        last_track_uri="spotify:track:tr",
+    )
+    _player_with_volume(mass, 25)
+    await provider._handle_backend_event(daemon, BackendEvent(BackendEventType.CONNECTION_LOST))
+    # the stream ends without audio, the player keeps the source
+    await provider.on_source_unselected(_PLAYER_ID, "queue1", "sess1")
+
+    with pytest.raises(AudioError, match="not the active Spotify playback device"):
+        await provider.on_source_control(_PLAYER_ID, SourceControl.PAUSE)
+    await provider.on_source_control(_PLAYER_ID, SourceControl.PLAY)
+    assert backend.calls == [("play", ("spotify:playlist:ctx", "spotify:track:tr"))]
+
+    # the backend reports the new session and its playback, which restarts the stream
+    await provider._handle_backend_event(daemon, BackendEvent(BackendEventType.SESSION_ACTIVE))
+    await provider._handle_backend_event(daemon, BackendEvent(BackendEventType.PLAYING))
+    task = daemon.pending_play_media_task
+    assert task is not None
+    await task
+    mass.player_queues.play_media.assert_called_once_with("queue1", _SOURCE_URI)
+
+
+async def test_play_without_session_or_last_context_is_refused() -> None:
+    """Play without an active session or a context to take back points to the Spotify app."""
+    backend = FakeBackend()
+    provider, _daemon, _mass = _make_provider(backend)
+
+    with pytest.raises(AudioError, match="not the active Spotify playback device"):
+        await provider.on_source_control(_PLAYER_ID, SourceControl.PLAY)
+
+    assert backend.calls == []
+
+
 async def test_on_volume_change_pushes_deduped_volume_to_backend() -> None:
     """on_volume_change pushes new volumes to the backend and skips unchanged ones."""
     backend = FakeBackend()
@@ -947,6 +995,41 @@ async def test_source_selected_resumes_active_session_via_backend() -> None:
     assert backend.calls == [("resume", None), ("set_volume", 25)]
 
 
+async def test_source_selected_does_not_wait_for_volume_push() -> None:
+    """Selecting the source returns while the backend still holds the volume push."""
+    backend = FakeBackend()
+    provider, daemon, mass = _make_provider(backend, session_active=True)
+    _player_with_volume(mass, 25)
+    volume_tasks: list[asyncio.Task[None]] = []
+    release = asyncio.Event()
+
+    def _track_task(coro: Any) -> Any:
+        task = _create_task(coro)
+        volume_tasks.append(task)
+        return task
+
+    def _mark_playing() -> None:
+        daemon.playing = True
+
+    async def _set_volume_until_released(volume: int) -> None:
+        # go-librespot answers only once the stream reads its audio
+        await release.wait()
+        backend.calls.append(("set_volume", volume))
+
+    mass.create_task.side_effect = _track_task
+    backend.on_acquire = _mark_playing
+    backend.set_volume = _set_volume_until_released  # type: ignore[method-assign]
+
+    async with asyncio.timeout(1):
+        await provider.on_source_selected(_PLAYER_ID, "proto1", "queue1", "sess1")
+    assert backend.calls == [("resume", None)]
+
+    release.set()
+    await asyncio.gather(*volume_tasks)
+    assert backend.calls == [("resume", None), ("set_volume", 25)]
+    assert daemon.last_volume_sent == 25
+
+
 @pytest.mark.parametrize(
     "session_active",
     [True, False],
@@ -1057,14 +1140,14 @@ async def test_stream_reopened_during_pause_stop_keeps_spotify_paused() -> None:
     _source_session(mass, "queue1", "pb1")
     stopped: list[str] = []
 
-    async def _cmd_stop(player_id: str) -> None:
+    async def _pause_audio_source(player_id: str, *_source: str) -> None:
         stopped.append(player_id)
         # the speaker drops its stream on the stop and requests it again at once
         await provider.on_source_unselected(_PLAYER_ID, "queue1", "sess1")
         await provider.on_source_selected(_PLAYER_ID, "proto1", "queue1", "sess2")
         await provider.on_source_unselected(_PLAYER_ID, "queue1", "sess2")
 
-    mass.players.cmd_stop = _cmd_stop
+    mass.players.pause_audio_source = _pause_audio_source
 
     await provider._handle_backend_event(daemon, BackendEvent(BackendEventType.PAUSED))
     for _ in range(3):
@@ -1220,6 +1303,35 @@ def test_translate_event_volume_without_value_is_other() -> None:
     assert event.volume is None
 
 
+@pytest.mark.parametrize("stage", ["load", "playback"])
+def test_translate_event_maps_playback_error_to_error(stage: str) -> None:
+    """A failed track load or output carries the daemon's message as a backend error."""
+    message = "failed creating stream for spotify:track:t1: media is restricted"
+    event = _make_backend()._translate_event(
+        "playback_error",
+        {
+            "context_uri": "spotify:playlist:ctx",
+            "uri": "spotify:track:t1",
+            "stage": stage,
+            "kind": "restricted",
+            "unplayable": True,
+            "message": message,
+        },
+    )
+    assert event.type is BackendEventType.ERROR
+    assert event.error == message
+    assert event.track_uri == "spotify:track:t1"
+
+
+def test_translate_event_maps_lost_session_to_connection_lost() -> None:
+    """A playback error for a session the daemon gave up on reports the connection as lost."""
+    event = _make_backend()._translate_event(
+        "playback_error",
+        {"stage": "session", "kind": "network", "message": "lost the connection to Spotify"},
+    )
+    assert event.type is BackendEventType.CONNECTION_LOST
+
+
 @pytest.mark.parametrize(
     ("stream_ends", "stopped_players"),
     [(True, []), (False, ["player-1"])],
@@ -1251,21 +1363,19 @@ async def test_stopped_only_stops_player_when_stream_does_not_end(
 
 
 async def test_paused_stops_player() -> None:
-    """A pause stops the consuming player actively, also on a backend whose stream ends."""
+    """A pause silences the consuming player at once, and leaves it paused on the source."""
     backend = FakeBackend()
     provider, daemon, mass = _make_provider(backend, playing=True, active_player_id="player-1")
-    stopped: list[str] = []
-
-    async def _cmd_stop(player_id: str) -> None:
-        stopped.append(player_id)
-
-    mass.players.cmd_stop = _cmd_stop
+    mass.players.pause_audio_source = AsyncMock()
+    mass.players.cmd_stop = AsyncMock()
 
     await provider._handle_backend_event(daemon, BackendEvent(BackendEventType.PAUSED))
     await asyncio.sleep(0)
 
     assert daemon.playing is False
-    assert stopped == ["player-1"]
+    mass.players.pause_audio_source.assert_awaited_once_with("player-1", _PLAYER_ID, _INSTANCE_ID)
+    # a stop would give up the source
+    mass.players.cmd_stop.assert_not_awaited()
     # the claim survives so the next 'playing' event can resume playback
     assert daemon.active_player_id == "player-1"
     # the finished stop task's handle is dropped again
@@ -1279,10 +1389,10 @@ async def test_duplicate_paused_events_stop_player_once() -> None:
     provider, daemon, mass = _make_provider(backend, playing=True, active_player_id="player-1")
     stopped: list[str] = []
 
-    async def _cmd_stop(player_id: str) -> None:
+    async def _pause_audio_source(player_id: str, *_source: str) -> None:
         stopped.append(player_id)
 
-    mass.players.cmd_stop = _cmd_stop
+    mass.players.pause_audio_source = _pause_audio_source
 
     await provider._handle_backend_event(daemon, BackendEvent(BackendEventType.PAUSED))
     await provider._handle_backend_event(daemon, BackendEvent(BackendEventType.PAUSED))
@@ -1300,12 +1410,12 @@ async def test_playing_cancels_pending_pause_stop() -> None:
     stop_started = asyncio.Event()
     stopped: list[str] = []
 
-    async def _cmd_stop(player_id: str) -> None:
+    async def _pause_audio_source(player_id: str, *_source: str) -> None:
         stop_started.set()
         await asyncio.sleep(3600)  # an unresponsive player holds the stop in flight
         stopped.append(player_id)
 
-    mass.players.cmd_stop = _cmd_stop
+    mass.players.pause_audio_source = _pause_audio_source
 
     await provider._handle_backend_event(daemon, BackendEvent(BackendEventType.PAUSED))
     task = daemon.pending_pause_stop_task
@@ -1338,10 +1448,10 @@ async def test_resume_before_the_stopped_stream_ends_restarts_playback(
         active_session_id="sess1",
     )
 
-    async def _cmd_stop(_player_id: str) -> None:
+    async def _pause_audio_source(*_args: str) -> None:
         await asyncio.sleep(stop_seconds)
 
-    mass.players.cmd_stop = _cmd_stop
+    mass.players.pause_audio_source = _pause_audio_source
 
     await provider._handle_backend_event(daemon, BackendEvent(BackendEventType.PAUSED))
     for _ in range(3):
@@ -1365,11 +1475,11 @@ async def test_released_source_cancels_pending_pause_stop() -> None:
     lock = asyncio.Lock()
     await lock.acquire()
 
-    async def _cmd_stop(player_id: str) -> None:
+    async def _pause_audio_source(player_id: str, *_source: str) -> None:
         async with lock:
             stopped.append(player_id)
 
-    mass.players.cmd_stop = _cmd_stop
+    mass.players.pause_audio_source = _pause_audio_source
 
     await provider._handle_backend_event(daemon, BackendEvent(BackendEventType.PAUSED))
     await asyncio.sleep(0)
@@ -1385,7 +1495,7 @@ async def test_paused_replaces_pending_pause_stop() -> None:
     """A new pause-stop supersedes a still-pending one instead of piling up."""
     backend = FakeBackend()
     provider, daemon, mass = _make_provider(backend, playing=True, active_player_id="player-1")
-    mass.players.cmd_stop = AsyncMock()
+    mass.players.pause_audio_source = AsyncMock()
     stale: Any = MagicMock()
     stale.done.return_value = False
     daemon.pending_pause_stop_task = stale
@@ -1398,6 +1508,7 @@ async def test_paused_replaces_pending_pause_stop() -> None:
     for _ in range(3):
         await asyncio.sleep(0)
     assert daemon.pending_pause_stop_task is None
+    mass.players.pause_audio_source.assert_awaited_once()
 
 
 async def test_handoff_kick_cannot_release_the_session() -> None:

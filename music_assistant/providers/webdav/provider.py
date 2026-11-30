@@ -107,18 +107,6 @@ class WebDAVFileSystemProvider(LocalFileSystemProvider):
         streamdetails.verify_ssl = self.verify_ssl
         return streamdetails
 
-    @property
-    def _auth_header(self) -> str | None:
-        """Return the WebDAV Authorization header value, or None when no credentials are set."""
-        if self.username:
-            return aiohttp.encode_basic_auth(self.username, self.password or "")
-        return None
-
-    @property
-    def _session(self) -> aiohttp.ClientSession:
-        """Get the appropriate HTTP session based on SSL verification setting."""
-        return self.mass.http_session if self.verify_ssl else self.mass.http_session_no_ssl
-
     async def handle_async_init(self) -> None:
         """Handle async initialization of the provider."""
         session = self._session
@@ -130,28 +118,6 @@ class WebDAVFileSystemProvider(LocalFileSystemProvider):
             timeout=10,
         )
         self.write_access = False
-
-    def _build_authenticated_url(self, file_path: str) -> str:
-        """Build authenticated WebDAV URL with properly encoded credentials."""
-        webdav_url = build_webdav_url(self.base_url, file_path)
-        if not (self.username and self.password):
-            return webdav_url
-
-        parsed = urlparse(webdav_url)
-        encoded_username = quote(self.username, safe="")
-        encoded_password = quote(self.password, safe="")
-        netloc = f"{encoded_username}:{encoded_password}@{parsed.netloc}"
-        return urlunparse(
-            (parsed.scheme, netloc, parsed.path, parsed.params, parsed.query, parsed.fragment)
-        )
-
-    def _normalize_path(self, path: str) -> str:
-        """Convert absolute URL to relative path if needed."""
-        if path.startswith("http"):
-            parsed = urlparse(path)
-            base_parsed = urlparse(self.base_url)
-            return parsed.path[len(base_parsed.path) :].strip("/")
-        return path
 
     async def exists(self, file_path: str) -> bool:
         """Check if WebDAV resource exists."""
@@ -197,6 +163,63 @@ class WebDAVFileSystemProvider(LocalFileSystemProvider):
             file_size=webdav_item.size,
             metadata_token=webdav_item.etag,
         )
+
+    async def resolve_image(self, path: str) -> str | bytes:
+        """Resolve image path to actual image data or URL."""
+        # drop the cache-busting suffix the parent appends to the image path
+        path = path.split("?cs=", 1)[0]
+        # Check if this is an audio file with embedded image
+        ext = path.rsplit(".", 1)[-1].lower() if "." in path else ""
+        if ext in SUPPORTED_EXTENSIONS:
+            # Use authenticated URL for ffmpeg to extract embedded image
+            auth_url = self._build_authenticated_url(path)
+            if img_data := await get_embedded_image(auth_url):
+                return img_data
+            raise MediaNotFoundError(f"No embedded image found: {path}")
+
+        # For actual image files, fetch the raw bytes
+        webdav_url = build_webdav_url(self.base_url, path)
+        session = self._session
+        auth_header = self._auth_header
+        headers = {"Authorization": auth_header} if auth_header else None
+        async with session.get(webdav_url, headers=headers) as resp:
+            if resp.status != 200:
+                raise MediaNotFoundError(f"Image not found: {path}")
+            return await resp.read()
+
+    @property
+    def _auth_header(self) -> str | None:
+        """Return the WebDAV Authorization header value, or None when no credentials are set."""
+        if self.username:
+            return aiohttp.encode_basic_auth(self.username, self.password or "")
+        return None
+
+    @property
+    def _session(self) -> aiohttp.ClientSession:
+        """Get the appropriate HTTP session based on SSL verification setting."""
+        return self.mass.http_session if self.verify_ssl else self.mass.http_session_no_ssl
+
+    def _build_authenticated_url(self, file_path: str) -> str:
+        """Build authenticated WebDAV URL with properly encoded credentials."""
+        webdav_url = build_webdav_url(self.base_url, file_path)
+        if not (self.username and self.password):
+            return webdav_url
+
+        parsed = urlparse(webdav_url)
+        encoded_username = quote(self.username, safe="")
+        encoded_password = quote(self.password, safe="")
+        netloc = f"{encoded_username}:{encoded_password}@{parsed.netloc}"
+        return urlunparse(
+            (parsed.scheme, netloc, parsed.path, parsed.params, parsed.query, parsed.fragment)
+        )
+
+    def _normalize_path(self, path: str) -> str:
+        """Convert absolute URL to relative path if needed."""
+        if path.startswith("http"):
+            parsed = urlparse(path)
+            base_parsed = urlparse(self.base_url)
+            return parsed.path[len(base_parsed.path) :].strip("/")
+        return path
 
     async def _scandir(self, path: str, use_cache: bool = True) -> list[FileSystemItem]:
         """List WebDAV directory contents with caching."""
@@ -303,29 +326,6 @@ class WebDAVFileSystemProvider(LocalFileSystemProvider):
                 )
             )
         return result
-
-    async def resolve_image(self, path: str) -> str | bytes:
-        """Resolve image path to actual image data or URL."""
-        # drop the cache-busting suffix the parent appends to the image path
-        path = path.split("?cs=", 1)[0]
-        # Check if this is an audio file with embedded image
-        ext = path.rsplit(".", 1)[-1].lower() if "." in path else ""
-        if ext in SUPPORTED_EXTENSIONS:
-            # Use authenticated URL for ffmpeg to extract embedded image
-            auth_url = self._build_authenticated_url(path)
-            if img_data := await get_embedded_image(auth_url):
-                return img_data
-            raise MediaNotFoundError(f"No embedded image found: {path}")
-
-        # For actual image files, fetch the raw bytes
-        webdav_url = build_webdav_url(self.base_url, path)
-        session = self._session
-        auth_header = self._auth_header
-        headers = {"Authorization": auth_header} if auth_header else None
-        async with session.get(webdav_url, headers=headers) as resp:
-            if resp.status != 200:
-                raise MediaNotFoundError(f"Image not found: {path}")
-            return await resp.read()
 
     async def _enumerate_files_for_sync(
         self,

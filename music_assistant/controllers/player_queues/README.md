@@ -202,12 +202,13 @@ streamed) to its end, is taken for ended 5 seconds later, unless it plays again 
 refilled from its dynamic source when it has one, and marked as ended otherwise. A pause or a
 stop is never that end. A queue whose playback a command halted (`halted_by_command`: set by a
 pause and by the common stop handler) keeps its place until it plays again, also when the
-command left its player idle (a player without a pause of its own is stopped, and a paused player
-is stopped once the pause timeout passes). Only the stop of a sleep timer that waited for the
-end of an item or a chapter ends the queue, at that point; a timer that runs out mid-track stops
-the queue like any other stop. The flag is cleared when the queue is seen playing, when its
-paused player is told to play on or when a play action starts a stream session, taken back by a
-pause or a stop that fails, and reset when the queue is cleared or marked as ended.
+command left its player idle (a player without a pause of its own is stopped, and shows as paused
+until the pause timeout, and a paused player is stopped once the pause timeout passes). Only the
+stop of a sleep timer that waited for the end of an item or a chapter ends the queue, at that
+point; a timer that runs out mid-track stops the queue like any other stop. The flag is cleared
+when the queue is seen playing, when its paused player is told to play on or when a play action
+starts a stream session, taken back by a pause or a stop that fails, and reset when the queue is
+cleared or marked as ended.
 
 That check runs in a task of its own, holds no lock, and belongs to the playback that went idle:
 it remembers the stream session the queue was last seen playing. After every wait (each of its
@@ -217,6 +218,20 @@ another stream session started last (`started_session_id`), also while its playe
 report yet that it plays and when a stop ended it before that. So it never refills, restarts or
 ends a queue on behalf of a playback that is no longer its last. It also gives up when the
 player is still held at the timeout of that lock.
+
+A queue whose player goes idle on an item that has a next one is left as it is: the player was
+handed that next item and plays it by itself. A protocol whose players may stop there instead
+sets `PlayerProtocol.end_of_item_advance_delay` (DLNA does: a renderer can refuse its next track,
+or stop at the end of one): its player gets that many seconds to play on, and the queue then
+starts the next item on it. The step is for the end of an item only: all of the item's audio went
+out to the player in that stream session (`StreamsController.served_to_end`), and the last
+position the queue saw while it played lies within `END_OF_ITEM_MARGIN` seconds of the item's
+length. A stop made on the player itself in those last seconds cannot be told from that end. The
+step leaves alone a queue halted by a command, the stop of a sleep timer, a queue in flow mode, an
+item without an end (radio, a live source), a queue that is not the active source of its player,
+a member of a group and a player that is switched off. Like the check above it runs in a task of
+its own, waits for the command that holds the player's playback lock, and gives up when the queue
+is not idle any more, moved to another item or started another stream session.
 
 Data flow: player state → diff against the previous snapshot → updated `PlayerQueue` fields →
 signalled events + cache write.
@@ -294,8 +309,9 @@ track prepared ahead of time) while it is open who keeps the slot (it is reserve
 or another queue's realtime source has it and no audio yet) waits in the provider's line, in the
 order it asked, within its budget. It looks again each time a source takes a slot or a holder gets
 its first audio: once a realtime source of another queue holds the slot with audio the start is
-refused, naming the player to a user who may control it, and a paused queue's source that got its
-audio hands its slot over as at any other moment. A source that is being given up holds nothing
+refused, naming the player to a user who may control it, and the source of a queue that gives its
+slot up (a paused one, or one that borrows the account, see below) hands it over once it got its
+audio, as at any other moment. A source that is being given up holds nothing
 here. When the slot comes free for the start
 it stays reserved for its queue, so its source takes it next, unless the queue no longer wants that
 track or its consumer is gone: then it goes on to whoever waits next.
@@ -317,11 +333,24 @@ itself while it plays the queue's stream, not for another source paused on the p
 watcher leaves the queue alone while a command still waits for players to start up before it
 acts on the player of the queue, and counts again from the end of that wait: only then can a
 pause outlast the buffer.
+A queue on a player without a pause of its own ends its session at the pause instead. The player
+shows as paused (`Player.fake_paused`) until the pause timeout of the player controller ends
+that, the queue keeps the position of the pause meanwhile, whatever the stopped player reports,
+and play starts it again from there.
 When playback on another queue finds no free provider stream slot and one of those buffers holds
 one, the paused queue is stopped right away. It resumes later from where it was paused, with a new
 source stream. Preparing the next track ahead of time never stops a paused queue. A player that
 could not be told to stop still shows paused on a stream its queue has ended, so play starts the
 queue again there rather than unpausing the player.
+
+The owner of a streaming account goes first. When playback for the user who owns the account finds
+no free slot of it, and a queue that plays it for someone else (another user, a guest, or anonymous
+playback) holds the slot with a source that delivers at playback pace, that queue gives way, whether
+or not the owner may control its player. It is stopped, and once the slot is kept for the owner's
+queue it resumes where it was on another source its own playback user may use that has a free
+slot; without one it stays stopped at its position. A play command of the owner is not refused over
+such a queue. The owner's own playback on another player keeps its slot as before, and preparing
+the next track ahead of time never makes a queue give way.
 
 Data flow: current index → next-item computation → stream-detail resolution → player enqueue-next.
 (Next-track audio-buffer warming is driven separately by the streams pipeline, relative to the
@@ -553,8 +582,9 @@ own local preferences. The config keys and their default values live in `constan
 
 Separately, the controller exposes **per-queue** config entries (via `get_queue_config_entries`,
 surfaced by the Config Controller) grouped into categories: *autoplay* (the refill mode and, for
-playlist mode, the playlist) and *crossfade* (mode and duration), plus volume normalization. Each
-group is introduced by a label entry. These are read back per queue when refilling or streaming.
+playlist mode, the playlist) and *crossfade* (mode and duration), plus volume normalization. The
+help text of each group's first setting explains the feature. These are read back per queue when
+refilling or streaming.
 
 ## Future Direction
 

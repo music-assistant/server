@@ -1904,6 +1904,13 @@ async def test_count_tracks_returns_count_and_duration(tmp_path: Any) -> None:
     assert result["count"] == 3
     assert result["duration_seconds"] == 600
 
+    # durations with a fraction add up to a total in whole seconds
+    for track in tracks:
+        track.duration = 200.4
+    result = await plugin.count_tracks(SmartPlaylistRules(limit=10).to_dict())
+    assert result["duration_seconds"] == 601
+    assert type(result["duration_seconds"]) is int
+
 
 # ---------------------------------------------------------------------------
 # album_type filter tests
