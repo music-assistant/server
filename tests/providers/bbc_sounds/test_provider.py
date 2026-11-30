@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, Any
 from unittest.mock import ANY, AsyncMock, Mock
 
 import pytest
+from auntie_sounds import exceptions
 from auntie_sounds.models import (
     Container,
     Duration,
@@ -21,6 +22,7 @@ from auntie_sounds.models import (
     Synopses,
     Titles,
 )
+from auntie_sounds.models import PodcastEpisode as SoundsPodcastEpisode
 from auntie_sounds.playback import PlayStatus
 from auntie_sounds.schedule import catch_up_dates, schedule_dates
 from music_assistant_models.enums import MediaType, QueueOption
@@ -233,6 +235,34 @@ class TestOnDemandEpisodes:
         with pytest.raises(Exception, match="Unexpected type Container for episode pid"):
             await provider.get_podcast_episode("pid")
 
+
+class TestPodcastEpisodePositions:
+    """Tests for the position of each episode within its podcast."""
+
+    async def test_positions_run_oldest_to_newest(self, provider: BBCSoundsProvider) -> None:
+        """Test episodes listed out of date order are positioned by their release dates."""
+        _mock(provider.client.content).get_podcast_episodes.return_value = [
+            SoundsPodcastEpisode(
+                id=pid,
+                pid=pid,
+                titles=Titles(primary="Curious Cases", tertiary=pid),
+                release={"date": released},
+                container=Podcast(id="brand_pid", titles=Titles(primary="Curious Cases")),
+            )
+            for pid, released in [
+                ("middle_pid", "2026-10-10T06:00:00Z"),
+                ("newest_pid", "2026-10-17T06:00:00Z"),
+                ("oldest_pid", "2026-10-03T06:00:00Z"),
+            ]
+        ]
+
+        episodes = [episode async for episode in provider.get_podcast_episodes("brand_pid")]
+
+        assert [(episode.item_id, episode.position) for episode in episodes] == [
+            ("middle_pid", 2),
+            ("newest_pid", 3),
+            ("oldest_pid", 1),
+        ]
 
 class TestMenuActionsListenFromStart:
     """Tests for the menu action that plays a station's currently on-air programme."""
