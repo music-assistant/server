@@ -130,6 +130,9 @@ async def test_session_that_mixes_audio_plays_in_the_bits_of_its_item(
         "_resolve_player_dsp_config",
         lambda _player: MagicMock(enabled=False),
     )
+    monkeypatch.setattr(
+        player.mass.streams.audio, "resolve_player_dsp_config_id", lambda _player: PLAYER_ID
+    )
     cast("MagicMock", player.mass).streams.flow_stream_blends_items.return_value = blends_items
     monkeypatch.setattr(
         "music_assistant.providers.sendspin.playback.overlay_mixed_in",
@@ -726,6 +729,7 @@ def _player(
     audio.mass.config.get_player_dsp_config = MagicMock(  # type: ignore[method-assign]
         return_value=MagicMock(enabled=False)
     )
+    cast("MagicMock", audio.mass).room_correction.playing_profile.return_value = None
     config_values = {
         CONF_PLAYBACK_QUALITY: playback_quality,
         CONF_FLOW_MODE_SAMPLE_RATE: flow_mode,

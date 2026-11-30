@@ -43,6 +43,7 @@ def _audio(dsp: DSPConfig) -> tuple[StreamsAudio, list[DSPConfig]]:
     mass.loop.time.return_value = 1000.0
     mass.players.get_output_protocol.return_value = protocol
     mass.config.get_player_dsp_config.side_effect = lambda _player_id: deepcopy(stored[0])
+    mass.room_correction.playing_profile.return_value = None
     mass.config.get_protocol_value.return_value = "stereo"
     return StreamsAudio(cast("Any", mass)), stored
 

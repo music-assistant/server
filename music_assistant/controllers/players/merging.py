@@ -219,9 +219,9 @@ class PlayerMergingMixin(_PlayerControllerBase):
         """
         Move what is stored about a player to the player it is merged into.
 
-        Its protocols, its group memberships and its ids follow; its name, its values and
-        its DSP and queue settings where the kept player has none. Its own config is
-        deleted last.
+        Its protocols, its group memberships, its ids and its room correction profiles follow;
+        its name, its values and its DSP and queue settings where the kept player has none. Its
+        own config is deleted last.
 
         :param keep_id: Id of the player that stays.
         :param absorb_id: Id of the player that goes.
@@ -274,6 +274,7 @@ class PlayerMergingMixin(_PlayerControllerBase):
         absorbed_dsp = config.get(f"{CONF_PLAYER_DSP}/{absorb_id}")
         if absorbed_dsp and not config.get(f"{CONF_PLAYER_DSP}/{keep_id}"):
             config.set(f"{CONF_PLAYER_DSP}/{keep_id}", deepcopy(absorbed_dsp))
+        self.mass.room_correction.move_player_profiles(absorb_id, keep_id)
         absorbed_queue = config.get(f"{CONF_PLAYER_QUEUES}/{absorb_id}")
         if isinstance(absorbed_queue, dict) and absorbed_queue.get("values"):
             kept_queue = deepcopy(config.get(f"{CONF_PLAYER_QUEUES}/{keep_id}") or {})

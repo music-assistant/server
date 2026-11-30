@@ -954,8 +954,8 @@ class PlayerLifecycleMixin(_PlayerControllerBase):
         """
         Permanently delete everything stored about a player.
 
-        That is its own config and those of its protocols and its DSP and queue settings,
-        so a device that returns starts out fresh. Any group that lists
+        That is its own config and those of its protocols, its DSP and queue settings and its
+        room correction profiles, so a device that returns starts out fresh. Any group that lists
         the player as a member loses the member, and so do the user access filters.
 
         :param player_id: Id of the player to delete the configuration of.
@@ -967,6 +967,7 @@ class PlayerLifecycleMixin(_PlayerControllerBase):
         for key in (f"{CONF_PLAYERS}/{player_id}", f"{CONF_PLAYER_QUEUES}/{player_id}"):
             self.mass.config.remove(key)
         self.mass.config.remove_player_dsp_config(player_id)
+        self.mass.room_correction.remove_player_profiles(player_id)
         self._build_legacy_id_index()
         # a user access filter is an allow-list of player ids, so it must not be left
         # pointing at a player whose config was just wiped

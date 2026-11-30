@@ -1298,6 +1298,7 @@ class TestMemberStream:
         )
         member.set_active_output_protocol("ap_m1")
         mass.config.get_player_dsp_config.return_value = DSPConfig(enabled=False)
+        mass.room_correction.playing_profile.return_value = None
         mass.config.get_protocol_value.side_effect = lambda protocol_id, _key, default: {
             "ap_m1": "left",
             "m1": "right",

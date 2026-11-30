@@ -309,17 +309,17 @@ class ConfigChangesMixin(_PlayerControllerBase):
                 if childs := new_group_members:
                     # We shrank the group from multiple players to a single player
                     # So the now only child will control the DSP
-                    dsp_enabled = self.mass.config.get_player_dsp_config(childs[0]).enabled
+                    dsp_enabled = self.mass.streams.audio.player_dsp_active(childs[0])
                 else:
                     dsp_enabled = False
             elif childs := prev_group_members:
                 # We grew the group from a single player to multiple players,
                 # let's see if the previous single player had DSP enabled
-                dsp_enabled = self.mass.config.get_player_dsp_config(childs[0]).enabled
+                dsp_enabled = self.mass.streams.audio.player_dsp_active(childs[0])
             else:
                 dsp_enabled = False
         else:
-            dsp_enabled = self.mass.config.get_player_dsp_config(player.player_id).enabled
+            dsp_enabled = self.mass.streams.audio.player_dsp_active(player.player_id)
 
         if dsp_enabled and not supports_multi_device_dsp:
             # We now know that the group configuration has changed so:
