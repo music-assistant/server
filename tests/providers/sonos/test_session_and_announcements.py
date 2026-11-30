@@ -15,6 +15,7 @@ from music_assistant_models.player import PlayerMedia
 
 from music_assistant.providers.sonos import player as player_module
 from music_assistant.providers.sonos.player import SonosPlayer
+from tests.providers.sonos.test_stream_item import _playing_group
 from tests.providers.sonos.test_stream_route import (
     GROUP_ID,
     _group_stream_media,
@@ -456,7 +457,7 @@ async def test_an_eviction_gives_up_the_live_source_without_commands(
     assert client.mock_calls == []
     # nothing loads the stream again
     assert player._stream_media is None
-    assert player._loaded_source is None
+    assert player._loaded_stream is None
 
 
 @pytest.mark.asyncio
@@ -494,20 +495,66 @@ async def test_an_eviction_keeps_a_live_source_selected_again_since_the_load(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("quality", "session_id"), SOURCE_ROUTES)
-async def test_an_eviction_keeps_a_universal_group_stream(
+async def test_an_eviction_leaves_the_stream_of_a_universal_group(
     monkeypatch: pytest.MonkeyPatch, quality: str | None, session_id: str
 ) -> None:
-    """A member taken over leaves the live source its universal group plays to the group."""
+    """A member taken over tells its universal group, and leaves the group its live source."""
     player, _ = _make_speaker(monkeypatch, quality)
-    _join_group(player)
+    group_protocol = _join_group(player)
     _select_live_source(player, selected_on=GROUP_ID)
-    await player.play_media(_group_stream_media())
-    stream_media = player._stream_media
+    media = _group_stream_media()
+    await player.play_media(media)
+    client = cast("MagicMock", player.client)
+    client.reset_mock()
 
     player._on_session_error(_session_error("ERROR_SESSION_EVICTED", session_id))
 
+    group_protocol.leave_shared_stream.assert_called_once_with(media)
     cast("MagicMock", player.mass).players.deselect_source.assert_not_called()
-    assert player._stream_media is stream_media
+    assert client.mock_calls == []
+    # nothing loads the stream again
+    assert player._stream_media is None
+    assert player._loaded_stream is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("quality", [quality for quality, _ in SOURCE_ROUTES])
+async def test_an_eviction_of_a_replaced_session_keeps_the_stream_of_a_universal_group(
+    monkeypatch: pytest.MonkeyPatch, quality: str | None
+) -> None:
+    """The session the stream of the group replaced being evicted does not end it."""
+    player, _ = _make_speaker(monkeypatch, quality)
+    group_protocol = _join_group(player)
+    media = _group_stream_media()
+    await player.play_media(media)
+
+    player._on_session_error(_session_error("ERROR_SESSION_EVICTED", "session1"))
+
+    group_protocol.leave_shared_stream.assert_not_called()
+    assert player._loaded_stream is media
+
+
+@pytest.mark.asyncio
+async def test_the_stream_of_a_universal_group_loaded_again_is_tied_to_its_new_session(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The speaker's own pause and play load the stream again, into the session it then has."""
+    speaker = await _playing_group(monkeypatch)
+    speaker.reports_state("PAUSED", was_playing=True)
+    speaker.reports_state("PLAYING", was_playing=False)
+
+    async def _load_again(*_args: object, **_kwargs: object) -> None:
+        speaker.group.active_session_id = "reloaded-session"
+
+    speaker.group.play_cloud_queue = AsyncMock(side_effect=_load_again)
+    await speaker.run_reloads()
+    speaker.player._on_session_error(_session_error("ERROR_SESSION_EVICTED", "loaded-session"))
+
+    speaker.group_protocol.leave_shared_stream.assert_not_called()
+
+    speaker.player._on_session_error(_session_error("ERROR_SESSION_EVICTED", "reloaded-session"))
+
+    speaker.group_protocol.leave_shared_stream.assert_called_once_with(speaker.media)
 
 
 def _clip_status(status: str) -> AudioClipStatusChangedEvent:

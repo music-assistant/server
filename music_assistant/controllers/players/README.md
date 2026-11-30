@@ -105,7 +105,7 @@ A player gives the final value of every field of its state under the name of tha
 `player.volume_level`, `player.group_members`, `player.available` are what it published last, the
 values of `player.state`. That is what code reads to know how the player is. What those values are
 derived from is private to the player, except where other code has to ask what is true of the
-device right now. Four of those questions have a final value next to them:
+device right now. Five of those questions have a final value next to them:
 
 | Final value | What is true right now |
 |---|---|
@@ -113,6 +113,7 @@ device right now. Four of those questions have a final value next to them:
 | `type`: the type it published | `reported_type`: the type its own protocol reports now, else the stored one; the attach, merge and removal code reads it, before a change is published, and it is the type that is stored |
 | `protocols`: all protocols that belong to it, attached or not (`PlayerProtocolInfo`) | `attached_protocols`: the protocol objects that are attached, by id |
 | `provider`: the provider instance id it published | `provider_id`: the instance id its attached protocols give it now, else the stored one |
+| `playback_state`: the state it published; playing while an announcement plays in place of its music | `device_playback_state`: the state its device reports; what a wait for a start or a stop of the device reads |
 
 What a player reports for its device comes from its `device_protocol`: its own protocol, else its
 most preferred audio protocol. Its device info also carries the identifiers its other protocols
@@ -491,7 +492,7 @@ comes with `mark_state_dirty()`; the controller does that on all its notificatio
 value at once calls `player.update_state()` first (`refresh_state()` when the change is not one of
 the player's own inputs). Code that has to know what is true of the device at this moment asks the
 member that says so: `available_for_playback`, `offline_by_power_control`, `attached_protocols`,
-`reported_type`, `resolve_output_protocol()`.
+`reported_type`, `device_playback_state`, `resolve_output_protocol()`.
 
 A change of the position anchor alone is published only when the position jumped. For a change
 that is published, the controller ([state_updates.py](state_updates.py)):
@@ -717,7 +718,9 @@ and still waits for another one, holds that off.
   or leads others: played as media, it takes the player out of its group, or the members off the
   leader, for the clip and puts them back afterwards. An announcement to a group player plays on all
   its members: it goes to each member when they can start it together, else the group plays it as
-  media. An announcement holds the player (and its group) for as long as it plays.
+  media. An announcement holds the player (and its group) for as long as it plays. A player whose
+  music stops for an announcement played as media stays published as playing, with its queue at
+  the position the music stopped at, until the music plays again.
 - **Audio sources** ([audio_sources.py](audio_sources.py)): a live source of a provider (an
   `AudioSource`, such as Spotify Connect) plays on a player independently of its queue. Any
   provider type can deliver them by mixing in `AudioSourceMixin`

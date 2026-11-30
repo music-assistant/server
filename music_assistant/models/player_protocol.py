@@ -1068,6 +1068,18 @@ class PlayerProtocol(ABC):
         """
         return False
 
+    def leave_shared_stream(self, media: PlayerMedia) -> None:
+        """
+        Let the member this group handed this media go, as it no longer plays it.
+
+        Override in the protocol of a group that hands its members media of a stream it
+        produces itself. A member that another app or source took over tells the group here,
+        so the group plays on without it.
+
+        :param media: The media a member was asked to play.
+        """
+        return
+
     async def on_group_content_takeover(self) -> object | None:
         """Prepare a protocol group before a new content owner joins it."""
         return None
