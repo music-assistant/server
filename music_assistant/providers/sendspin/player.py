@@ -3155,6 +3155,9 @@ class SendspinPlayer(SendspinBasePlayer):
         track_progress = self._compute_track_progress_ms(current_media, is_playing=is_playing)
         if track_duration_ms:
             track_progress = min(track_progress, track_duration_ms)
+        speed = (
+            float(queue_item.extra_attributes.get("playback_speed") or 1.0) if queue_item else 1.0
+        )
 
         return Metadata(
             title=current_media.title,
@@ -3166,7 +3169,7 @@ class SendspinPlayer(SendspinBasePlayer):
             track=track_number,
             track_duration=track_duration_ms,
             track_progress=track_progress,
-            playback_speed=1000 if is_playing else 0,
+            playback_speed=round(speed * 1000) if is_playing else 0,
         )
 
     async def _clear_current_media_metadata(self, *, generation: int | None = None) -> None:
