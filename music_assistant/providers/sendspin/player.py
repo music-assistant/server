@@ -2274,7 +2274,7 @@ class SendspinPlayer(SendspinBasePlayer):
 
             if (controller_role := self._controller_role) is not None:
                 duration = _known_duration(current_media)
-                controller_role.set_seek_max_ms(int(duration * 1000) if duration else None)
+                controller_role.set_seek_max_ms(round(duration * 1000) if duration else None)
             if (metadata_role := self._metadata_role) is not None:
                 metadata_role.set_metadata(metadata, timestamp_us=timestamp_us)
                 self._published_item = (current_media.uri, current_media.queue_item_id)
