@@ -672,6 +672,8 @@ class UniversalGroupPlayer(PlayerProtocol):
         self._idle_grace_task = None
         if self._attr_powered is True:
             return
+        # the members may have started playing again since the last poll
+        self._set_attributes()
         if self._attr_playback_state != PlaybackState.IDLE:
             return
         self.logger.info(

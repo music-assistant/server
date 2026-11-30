@@ -689,6 +689,56 @@ class TestIdleGraceTimer:
         prior.cancel.assert_called_once()
         assert ugp._idle_grace_task is None
 
+    async def test_grace_expiry_releases_idle_group(self) -> None:
+        """A group whose members are still idle when the grace expires is released."""
+        mass = _make_mock_mass()
+        ugp = _make_ugp(mass)
+        stream = self._idle_group_with_live_stream(ugp)
+        ugp._attr_static_group_members = ["m1"]
+        ugp._attr_group_members = ["m1", "m2"]
+        _group_members_of(mass, _make_member(mass, "m1", active_group=GROUP_PLAYER_ID))
+
+        await self._run_grace(ugp)
+
+        stream.stop.assert_awaited_once()
+        assert ugp.stream is None
+        assert ugp._attr_group_members == ["m1"]
+
+    async def test_grace_expiry_keeps_group_whose_member_plays_again(self) -> None:
+        """A member that plays again within the grace keeps the group together."""
+        mass = _make_mock_mass()
+        ugp = _make_ugp(mass)
+        stream = self._idle_group_with_live_stream(ugp)
+        playing = _make_member(
+            mass, "m1", playback_state=PlaybackState.PLAYING, active_group=GROUP_PLAYER_ID
+        )
+        _group_members_of(mass, playing)
+
+        await self._run_grace(ugp)
+
+        stream.stop.assert_not_awaited()
+        assert ugp.stream is stream
+        assert ugp._attr_playback_state == PlaybackState.PLAYING
+
+    @staticmethod
+    def _idle_group_with_live_stream(ugp: UniversalGroupPlayer) -> MagicMock:
+        """Give the group a live stream and the idle state its last poll found."""
+        stream = MagicMock()
+        stream.done = False
+        stream.stop = AsyncMock()
+        ugp.stream = stream
+        ugp._attr_playback_state = PlaybackState.IDLE
+        return stream
+
+    @staticmethod
+    async def _run_grace(ugp: UniversalGroupPlayer) -> None:
+        """Let the idle grace of the group expire."""
+        with (
+            patch("music_assistant.providers.universal_group.player.IDLE_GRACE_SECONDS", 0),
+            patch.object(ugp, "update_state"),
+        ):
+            await ugp._idle_grace_runner()
+
 
 class TestMemberPositionPropagation:
     """The group mirrors the playback position reported by its active member."""
