@@ -59,6 +59,8 @@ from music_assistant.providers.ard_audiothek.auth import (
     set_play_history_entry,
 )
 from music_assistant.providers.ard_audiothek.database_queries import (
+    editorial_categories_query,
+    editorial_category_shows_query,
     episode_asset_id_query,
     livestream_query,
     organizations_query,
@@ -106,6 +108,12 @@ ACCOUNT_ERRORS = (
     aiohttp.ClientError,
     TimeoutError,
 )
+
+# the browse folder with the categories of ARD Sounds, like Hörbuch, Hörspiel or Für Kinder
+BROWSE_CATEGORIES = "categories"
+CATEGORY_IMAGE_WIDTH = 600
+# ARD sends a category in one answer; the largest one had 315 shows in November 2026
+CATEGORY_SHOWS_LIMIT = 500
 
 SUPPORTED_FEATURES = {
     ProviderFeature.BROWSE,
@@ -418,16 +426,28 @@ class ARDAudiothek(MusicProvider):
         """
         Browse through the ARD Audiothek.
 
-        This supports browsing through Podcasts and Radio stations.
+        This supports browsing through Podcasts and Radio stations, by organization or by
+        category.
         :param path: The path to browse, (e.g. provider_id://artists).
         """
         part_parts = path.split("://")[1].split("/")
+        if part_parts[0] == BROWSE_CATEGORIES:
+            if len(part_parts) > 1 and part_parts[1]:
+                return await self.get_category_shows(part_parts[1])
+            return await self.get_categories(path)
         organization = part_parts[0] if part_parts else ""
         provider = part_parts[1] if len(part_parts) > 1 else ""
         radio_station = part_parts[2] if len(part_parts) > 2 else ""
 
         if not organization:
-            return await self.get_organizations(path)
+            categories = BrowseFolder(
+                item_id=BROWSE_CATEGORIES,
+                provider=self.domain,
+                path=path + BROWSE_CATEGORIES,
+                name="Categories",
+                translation_key=BROWSE_CATEGORIES,
+            )
+            return [categories, *await self.get_organizations(path)]
 
         if not provider:
             # list radios for specific organization
@@ -594,6 +614,63 @@ class ARDAudiothek(MusicProvider):
             ]
 
         return organizations
+
+    @use_cache(3600 * 24 * 7)  # cache for 7 days
+    async def get_categories(self, path: str) -> list[BrowseFolder]:
+        """
+        Create a list of the categories of ARD Sounds.
+
+        :param path: The browse path of the categories folder.
+        """
+        async with await self.get_client() as session:
+            result = (await session.execute(editorial_categories_query))["editorialCategories"][
+                "nodes"
+            ]
+        categories = []
+        for category in result:
+            if not category["coreId"] or not (title := (category["title"] or "").strip()):
+                continue
+            image = None
+            if image_url := _category_image_url(category["image"]):
+                image = MediaItemImage(
+                    type=ImageType.THUMB,
+                    path=image_url,
+                    provider=self.domain,
+                    remotely_accessible=True,
+                )
+            categories.append(
+                BrowseFolder(
+                    item_id=category["coreId"],
+                    provider=self.domain,
+                    path=path + "/" + category["coreId"],
+                    image=image,
+                    name=title,
+                )
+            )
+        return categories
+
+    @use_cache(3600 * 24)  # cache for 24 hours
+    async def get_category_shows(self, core_id: str) -> list[Podcast]:
+        """
+        Create a list of the shows in a category.
+
+        :param core_id: The core id of the category.
+        """
+        async with await self.get_client() as session:
+            editorial_category_shows_query.variable_values = {
+                "coreId": core_id,
+                "first": CATEGORY_SHOWS_LIMIT,
+            }
+            result = (await session.execute(editorial_category_shows_query))[
+                "editorialCategoryByCoreId"
+            ]
+        if not result:
+            raise MediaNotFoundError("Category not found.")
+        return [
+            _parse_podcast(self.domain, self.instance_id, show, show["coreId"])
+            for show in result["programSets"]["nodes"]
+            if show["coreId"] and show["items"]["totalCount"]
+        ]
 
     @use_cache(3600 * 24 * 7)  # cache for 7 days
     async def get_publication_services(self, path: str, core_id: str) -> list[BrowseFolder]:
@@ -930,6 +1007,16 @@ def create_media_image(domain: str, image_list: list[dict[str, str]]) -> MediaIt
         provider=domain,
         remotely_accessible=True,
     )
+
+
+def _category_image_url(image: dict[str, str | None] | None) -> str | None:
+    """Return the square picture of a category, or its wide one when it has no square one."""
+    if not image:
+        return None
+    url = image.get("url1X1") or image.get("url")
+    if not url:
+        return None
+    return url.replace("{width}", str(CATEGORY_IMAGE_WIDTH))
 
 
 def fix_url(url: str) -> str:
