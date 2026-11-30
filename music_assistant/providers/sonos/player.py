@@ -2471,8 +2471,10 @@ class SonosPlayer(PlayerProtocol):
 
     def _bind_loaded_stream(self, media: PlayerMedia) -> None:
         """Tie a live source or group stream to the playback session the speaker loaded it into."""
+        # a queue that plays as one stream carries a queue item, and is bound as a queue
         if (
             media.media_type in (MediaType.AUDIO_SOURCE, MediaType.FLOW_STREAM)
+            and not media.queue_item_id
             and media.source_id
             and media.queue_session_id
         ):
