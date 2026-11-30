@@ -11,7 +11,6 @@ from music_assistant_models.media_items import Artist, ItemMapping, Track, Uniqu
 
 from music_assistant.controllers.music.constants import (
     DYNAMIC_RADIO_BASE_SAMPLE_SIZE,
-    DYNAMIC_RADIO_DYNAMIC_TARGET,
     SIMILAR_ITEMS_LIMIT,
 )
 from music_assistant.providers.lastfm_recommendations import (
@@ -306,8 +305,8 @@ async def test_similar_artists_stop_once_enough_are_found() -> None:
 @pytest.mark.parametrize(
     ("on_service", "max_searches"),
     [
-        # every title found: the top-up stops once it collected its tracks
-        (set(range(1000)), DYNAMIC_RADIO_DYNAMIC_TARGET),
+        # every title found: each base track resolves one similar list
+        (set(range(1000)), DYNAMIC_RADIO_BASE_SAMPLE_SIZE * SIMILAR_ITEMS_LIMIT),
         # nothing found: each base track is asked twice, the second time with a lookup
         (set(), DYNAMIC_RADIO_BASE_SAMPLE_SIZE * 2 * SIMILAR_ITEMS_MISS_LIMIT),
     ],
