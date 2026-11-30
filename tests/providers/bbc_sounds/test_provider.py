@@ -26,7 +26,7 @@ from auntie_sounds.models import PodcastEpisode as SoundsPodcastEpisode
 from auntie_sounds.playback import PlayStatus
 from auntie_sounds.schedule import catch_up_dates, schedule_dates
 from music_assistant_models.enums import MediaType, QueueOption
-from music_assistant_models.errors import MediaNotFoundError
+from music_assistant_models.errors import MediaNotFoundError, MusicAssistantError
 from music_assistant_models.media_items import (
     BrowseFolder,
     PodcastEpisode,
@@ -263,6 +263,47 @@ class TestPodcastEpisodePositions:
             ("newest_pid", 3),
             ("oldest_pid", 1),
         ]
+
+
+@pytest.mark.usefixtures("cache_tasks")
+class TestLookupErrors:
+    """Tests for the API's errors being raised as Music Assistant's own when looking up an item."""
+
+    @pytest.mark.parametrize(
+        ("lookup", "service", "api_call"),
+        [
+            ("get_podcast", "content", "get_podcast"),
+            ("get_radio", "stations", "get_station"),
+            ("get_podcast_episode", "content", "get_by_pid"),
+        ],
+        ids=["podcast", "radio", "episode"],
+    )
+    @pytest.mark.parametrize(
+        ("api_error", "expected_error"),
+        [
+            (exceptions.NotFoundError("Not found"), MediaNotFoundError),
+            (exceptions.SoundsException("Server error"), MusicAssistantError),
+        ],
+        ids=["not_found", "other_error"],
+    )
+    async def test_api_errors_are_mapped(
+        self,
+        provider: BBCSoundsProvider,
+        lookup: str,
+        service: str,
+        api_call: str,
+        api_error: exceptions.SoundsException,
+        expected_error: type[MusicAssistantError],
+    ) -> None:
+        """Test a missing item is MediaNotFoundError, and any other API error MusicAssistantError."""
+        getattr(_mock(getattr(provider.client, service)), api_call).side_effect = api_error
+
+        with pytest.raises(MusicAssistantError) as raised:
+            await getattr(provider, lookup)("pid")
+
+        # MediaNotFoundError is a MusicAssistantError, so check the exact type
+        assert raised.type is expected_error
+
 
 class TestMenuActionsListenFromStart:
     """Tests for the menu action that plays a station's currently on-air programme."""
