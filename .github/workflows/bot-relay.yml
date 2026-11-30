@@ -1,7 +1,7 @@
 name: Bot relay
 
-# Tells music-assistant/pr-triage that someone may have written to Bot-MArley, so it answers now and not at its next poll.
-# It sends an event type and nothing else: pr-triage reads the comments itself.
+# Tells music-assistant/pr-triage that someone may have written to Bot-MArley, so it answers now and not at the next
+# poll. It sends an event type and nothing else: pr-triage reads the comments itself.
 
 on:  # yamllint disable-line rule:truthy
   issue_comment:
@@ -16,10 +16,13 @@ permissions: {}
 jobs:
   wake:
     name: Wake
-    # A comment on a pull request by a person (344840164 is Bot-MArley), naming the bot or by the pull request's author
+    # People only (344840164 is Bot-MArley). Conversation comments: on a pull request, naming the bot or by its author.
+    # Inline comments: any, through the PR review comment run, whose event and actor GitHub sets.
     if: >-
       github.repository_owner == 'music-assistant' && (
-        (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success') ||
+        (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success' &&
+         github.event.workflow_run.event == 'pull_request_review_comment' &&
+         github.event.workflow_run.actor.type == 'User' && github.event.workflow_run.actor.id != 344840164) ||
         (github.event_name == 'issue_comment' && github.event.issue.pull_request &&
          github.event.comment.user.type == 'User' && github.event.comment.user.id != 344840164 &&
          (contains(github.event.comment.body, '@bot-marley') ||
