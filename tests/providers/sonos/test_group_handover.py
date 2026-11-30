@@ -9,7 +9,7 @@ from collections.abc import AsyncGenerator, AsyncIterator, Callable, Coroutine
 from contextlib import asynccontextmanager
 from functools import partial
 from typing import Any, cast
-from unittest.mock import AsyncMock, MagicMock, PropertyMock
+from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch
 
 import pytest
 from aiosonos.client import SonosLocalApiClient
@@ -28,6 +28,7 @@ from music_assistant.providers.sonos.cloud_queue import SonosCloudQueue
 from music_assistant.providers.sonos.player import SonosPlayer
 from music_assistant.providers.sonos.provider import SonosPlayerProvider
 from music_assistant.providers.sync_group.player import SyncGroupPlayer
+from tests.common import virtual_loop_clock
 from tests.providers.sonos.test_cloud_queue import (
     QUEUE_ID,
     _FakeQueues,
@@ -1248,17 +1249,21 @@ async def test_the_new_coordinator_hands_the_group_over_in_its_turn(home: _House
     ids=["every speaker", "the new coordinator"],
 )
 async def test_a_speaker_that_was_asked_too_early_is_asked_again(
-    home: _Household, monkeypatch: pytest.MonkeyPatch, asked: tuple[str, ...]
+    home: _Household, asked: tuple[str, ...]
 ) -> None:
     """Test a speaker that still answers with the group it was in does not end the hand-over."""
-    monkeypatch.setattr(player_module, "GROUPS_POLL_INTERVAL", 0.01, raising=False)
-    monkeypatch.setattr(player_module, "MOVED_GROUP_TIMEOUT", 1)
     home.tells_of_move = False
     for player_id in asked:
         home.asked_too_early[player_id] = 2
+    loop = asyncio.get_running_loop()
 
-    await _step_out(home)
-    await asyncio.gather(*home.tasks)
+    # the polls and their deadline run on loop time, which a busy CI worker does not move
+    with (
+        virtual_loop_clock(),
+        patch("music_assistant.providers.sonos.player.time.monotonic", lambda: loop.time()),
+    ):
+        await _step_out(home)
+        await asyncio.gather(*home.tasks)
 
     assert home.bathroom.group_queue_id == QUEUE_ID
     assert _kept(home.kitchen) == CLEAN
