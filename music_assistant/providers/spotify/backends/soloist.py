@@ -764,7 +764,7 @@ class _Item:
         self.seek_target_ms = seek_target_ms
         self.media_key: str | None = None
         self.duration_ms: int | None = None
-        # the exact length the engine reports; the catalog only knows whole seconds
+        # the exact length the engine reports; the catalog's may be cut to whole seconds
         self.engine_duration_ms: int | None = None
         self.started = asyncio.Event()
         self.error: str | None = None
