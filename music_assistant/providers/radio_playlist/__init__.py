@@ -197,13 +197,14 @@ class RadioPlaylistProvider(PluginProvider):
         similar_tracks = random.sample(list(dynamic_tracks), len(dynamic_tracks))
         if include_base_tracks:
             # a consumer (e.g. the player queue) may publish a best-effort filter to pre-skip tracks
-            # it would discard anyway; a base track it rejects still served as a seed
+            # it would discard anyway; a base track it rejects still served as a seed, and the base
+            # tracks stay when nothing else would be returned (the consumer then repeats them)
             active_filter = get_track_filter()
             result_base_tracks = [
                 track
                 for track in base_tracks
                 if active_filter is None or active_filter.allows(track)
-            ]
+            ] or (base_tracks if not similar_tracks else [])
             for index, base_track in enumerate(result_base_tracks):
                 result.append(base_track)
                 if index > 0:

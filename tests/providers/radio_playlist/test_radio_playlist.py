@@ -324,6 +324,19 @@ async def test_filtered_base_tracks_stay_seeds_but_leave_the_result(rejected: se
     assert {f"{item_id}-similar" for item_id in base_ids} <= result_ids
 
 
+@pytest.mark.asyncio
+async def test_rejected_base_tracks_stay_when_nothing_else_is_left() -> None:
+    """Without similar tracks, base tracks the filter rejects are returned rather than nothing."""
+    seed = _seed(MediaType.ALBUM, "a1")
+    base_ids = [f"b{index}" for index in range(3)]
+    prov = _make_provider({"a1": [_track(item_id) for item_id in base_ids]}, [])
+
+    with track_filter(lambda _track: False):
+        result = await prov.get_dynamic_tracks([seed], include_base_tracks=True, target_size=25)
+
+    assert {track.item_id for track in result} == set(base_ids)
+
+
 @pytest.mark.parametrize("base_count", [5, 2])
 @pytest.mark.asyncio
 async def test_each_seed_supplies_at_most_its_share(base_count: int) -> None:
