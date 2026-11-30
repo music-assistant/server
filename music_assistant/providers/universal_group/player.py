@@ -6,7 +6,7 @@ import asyncio
 from contextlib import suppress
 from copy import deepcopy
 from time import time
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Any, cast
 from urllib.parse import parse_qsl, urlparse
 
 from aiohttp import web
@@ -104,6 +104,8 @@ class UniversalGroupPlayer(PlayerProtocol):
         self._attr_supported_sample_rates = [(UGP_SAMPLE_RATE, 16)]
         # task that releases members after the idle grace window expires
         self._idle_grace_task: asyncio.Task[None] | None = None
+        # whether a start is still handing the stream to the members
+        self._starting = False
         # unregister callbacks of the stream routes, which exist while the group is attached
         self._route_unregisters: list[Callable[[], None]] = []
         self._set_attributes()
@@ -217,31 +219,25 @@ class UniversalGroupPlayer(PlayerProtocol):
         """
         Handle STOP command.
 
-        An explicit stop releases the captured members immediately so they
-        return to individual control. The idle grace timer is only used for
-        natural end-of-queue transitions (see :meth:`_set_attributes`). Users
-        who want the group to stay 'active' across stops can assign Fake
-        power control and use that to pin the group.
+        Stops the members and releases them at once, so they return to individual control.
+        A group pinned with Fake power control keeps its members until it is powered off.
         """
         # an explicit stop overrides any pending idle-grace release
         self._cancel_idle_grace_timer()
+        members = self._stream_members()
+        # the stream goes first: a member that reports while it stops finds the group idle
+        stream, self.stream = self.stream, None
         async with TaskManager(self.mass) as tg:
-            for member in self.mass.players.iter_group_members(
-                self._group_player, active_only=True
-            ):
+            for member in members:
                 # Use internal handler to get protocol selection and avoid redirect
                 tg.create_task(self.mass.players._handle_cmd_stop(member.player_id))
-        # abort the stream session — this drops is_active_session to False so
-        # the (former) members will see active_group=None on their next state
-        # update and accept direct playback commands again.
-        if self.stream and not self.stream.done:
-            await self.stream.stop()
-            self.stream = None
-        # snap group_members back to the configured static set so we don't
-        # keep stale dynamic adds around once the session has ended.
-        if self._attr_powered is not True:
-            self._attr_group_members = self._attr_static_group_members.copy()
-        self._set_attributes()
+        if stream and not stream.done:
+            await stream.stop()
+        self._release_members()
+        # a member can go on reporting playing for a moment after it was told to stop,
+        # which must not keep the stopped group playing
+        self._attr_playback_state = PlaybackState.IDLE
+        self.update_state()
 
     async def power(self, powered: bool) -> None:
         """
@@ -336,31 +332,44 @@ class UniversalGroupPlayer(PlayerProtocol):
         self._attr_elapsed_time = 0
         self._attr_elapsed_time_last_updated = time() - 1
         self._attr_playback_state = PlaybackState.PLAYING
+        # the group plays from here on, while its members get the stream and start it
+        self._starting = True
         self.update_state()
 
         # forward to downstream play_media commands
         held_members: list[tuple[str, PlayerMedia]] = []
-        async with TaskManager(self.mass) as tg:
-            for member in self.mass.players.iter_group_members(
-                self._group_player, only_powered=True
-            ):
-                member_media = self._member_media(member)
-                if self.mass.players.holds_player_lock(member.player_id):
-                    # the command that plays the group holds this member (a play action on
-                    # the member's own queue): a task of its own would wait for that lock
-                    held_members.append((member.player_id, member_media))
-                    continue
-                # Use internal handler to get protocol selection and avoid redirect
-                tg.create_task(self._play_media_on_member(member.player_id, member_media))
-            for member_id, member_media in held_members:
-                try:
-                    await self._play_media_on_member(member_id, member_media)
-                except Exception as err:  # noqa: BLE001 - see the comment below
-                    # like a member played in a task of its own: one that fails does not stop
-                    # the others
-                    self.logger.warning(
-                        "Could not play %s on member %s: %s", self.display_name, member_id, err
-                    )
+        try:
+            async with TaskManager(self.mass) as tg:
+                for member in self.mass.players.iter_group_members(
+                    self._group_player, only_powered=True
+                ):
+                    member_media = self._member_media(member)
+                    if self.mass.players.holds_player_lock(member.player_id):
+                        # the command that plays the group holds this member (a play action
+                        # on the member's own queue): a task of its own would wait for that
+                        # lock
+                        held_members.append((member.player_id, member_media))
+                        continue
+                    # Use internal handler to get protocol selection and avoid redirect
+                    tg.create_task(self._play_media_on_member(member.player_id, member_media))
+                for member_id, member_media in held_members:
+                    try:
+                        await self._play_media_on_member(member_id, member_media)
+                    except Exception as err:  # noqa: BLE001 - see the comment below
+                        # like a member played in a task of its own: one that fails does not
+                        # stop the others
+                        self.logger.warning(
+                            "Could not play %s on member %s: %s",
+                            self.display_name,
+                            member_id,
+                            err,
+                        )
+        finally:
+            self._starting = False
+            # the members have the stream now, however long that took them. They get the idle
+            # grace to start playing it, and a start that none of them picks up is released.
+            if self._members_playback_state(self._stream_members()) == PlaybackState.IDLE:
+                self._schedule_idle_grace_timer()
 
     def get_shared_stream(
         self, media: PlayerMedia, pcm_format: AudioFormat
@@ -490,6 +499,13 @@ class UniversalGroupPlayer(PlayerProtocol):
         """Poll player for state updates."""
         self._set_attributes()
 
+    def on_group_member_updated(
+        self, member_player: Player, changed_values: dict[str, tuple[Any, Any]]
+    ) -> None:
+        """Handle callback when a group member of the group player is updated."""
+        self._set_attributes()
+        super().on_group_member_updated(member_player, changed_values)
+
     async def on_attach(self, player: Player) -> None:
         """
         Handle logic when the protocol is attached to its player.
@@ -616,44 +632,95 @@ class UniversalGroupPlayer(PlayerProtocol):
         ]
 
     def _set_attributes(self) -> None:
-        """Set attributes of the group player."""
+        """
+        Set the attributes of the group player from those of the members of its stream.
+
+        While its stream runs, the group plays while any member plays. With none playing,
+        it is paused while any member is paused, and idle otherwise. Once its stream has
+        ended, it plays while a member still plays the end of it. Without a stream it is idle.
+        """
         prev_state = self._attr_playback_state
-        # grab current media and state from one of the active players
-        # use state properties (not raw attributes) to account for protocol propagation
-        members = (
-            self.mass.players.iter_group_members(self.player, active_only=True)
-            if self.player
-            else ()
-        )
-        for child_player in members:
-            self._attr_playback_state = child_player.playback_state
-            # a position is only meaningful together with the timestamp it was taken at,
-            # so the pair is adopted as a whole or not at all. Position 0 is a valid
-            # position: members that anchor the group stream once report a fixed 0 and
-            # let the timestamp carry both the progression and their own buffer delay.
-            if (
-                child_player.elapsed_time is not None
-                and child_player.elapsed_time_last_updated is not None
-            ):
-                self._attr_elapsed_time = child_player.elapsed_time
-                self._attr_elapsed_time_last_updated = child_player.elapsed_time_last_updated
-            break
-        else:
-            self._attr_playback_state = PlaybackState.IDLE
-        # idle grace handling: schedule a debounced release when playback
-        # naturally transitions to IDLE (e.g. queue ended). Skipped if the
-        # user has pinned the group with Fake power control.
-        if (
-            self._attr_playback_state == PlaybackState.IDLE
-            and prev_state in (PlaybackState.PLAYING, PlaybackState.PAUSED)
-            and self._attr_powered is not True
-            and self.stream is not None
-            and not self.stream.done
-        ):
-            self._schedule_idle_grace_timer()
-        elif self._attr_playback_state in (PlaybackState.PLAYING, PlaybackState.PAUSED):
+        members = self._stream_members()
+        playback_state = self._members_playback_state(members)
+        if playback_state != PlaybackState.IDLE:
             self._cancel_idle_grace_timer()
+        elif self._starting or self._idle_grace_task is not None:
+            # the members get until the idle grace expires to start or resume
+            playback_state = prev_state
+        elif self.stream is not None and self.stream.done:
+            # no member plays the end of the stream any more
+            self.stream = None
+            self._release_members()
+        elif (
+            prev_state in (PlaybackState.PLAYING, PlaybackState.PAUSED)
+            and self.stream is not None
+            and self._attr_powered is not True
+        ):
+            # a live stream that no member plays is ended once the idle grace expires,
+            # unless the user has pinned the group with Fake power control
+            self._schedule_idle_grace_timer()
+        self._attr_playback_state = playback_state
+        # a position is only meaningful together with the timestamp it was taken at,
+        # so the pair is adopted as a whole or not at all. Position 0 is a valid
+        # position: members that anchor the group stream once report a fixed 0 and
+        # let the timestamp carry both the progression and their own buffer delay.
+        # A member that left the stream and came back reports its position from where
+        # it came back, so the position comes from the member furthest into the stream.
+        if positioned_members := [
+            member
+            for member in members
+            if member.playback_state == self._attr_playback_state
+            and member.corrected_elapsed_time is not None
+        ]:
+            furthest = max(
+                positioned_members, key=lambda member: cast("float", member.corrected_elapsed_time)
+            )
+            self._attr_elapsed_time = furthest.elapsed_time
+            self._attr_elapsed_time_last_updated = furthest.elapsed_time_last_updated
         self.update_state()
+
+    def _stream_members(self) -> list[Player]:
+        """Return the members that play the stream of the group, or have it to play."""
+        if self.stream is None or (group_player := self.player) is None:
+            return []
+        group_player_id = group_player.player_id
+        # use state properties (not raw attributes) to account for protocol propagation.
+        # The group no longer holds a member once its stream has ended, but a member that
+        # still plays the end of it still has the group as its source.
+        return [
+            member
+            for member in self.mass.players.iter_group_members(group_player)
+            if group_player_id in (member.active_group, member.active_source)
+        ]
+
+    def _members_playback_state(self, members: list[Player]) -> PlaybackState:
+        """
+        Return the playback state of the group that follows from that of its members.
+
+        :param members: The members of the stream of the group.
+        """
+        member_states = {member.playback_state for member in members}
+        # a stream that has ended can not be resumed, so a paused member no longer counts
+        counted_states = (
+            (PlaybackState.PLAYING, PlaybackState.PAUSED)
+            if self.stream is not None and not self.stream.done
+            else (PlaybackState.PLAYING,)
+        )
+        return next(
+            (state for state in counted_states if state in member_states), PlaybackState.IDLE
+        )
+
+    def _release_members(self) -> None:
+        """Release the members once the group's stream is gone, unless Fake power pins them."""
+        released_member_ids = self._attr_group_members
+        if self._attr_powered is not True:
+            # snap group_members back to the configured static set so we don't
+            # keep stale dynamic adds around once the session has ended.
+            self._attr_group_members = self._attr_static_group_members.copy()
+        # a member derives its active group from the session of this group, which no state
+        # change of the group needs to tell it about
+        for member_id in released_member_ids:
+            self.mass.players.trigger_player_update(member_id)
 
     @property
     def _group_player(self) -> Player:
@@ -662,7 +729,7 @@ class UniversalGroupPlayer(PlayerProtocol):
         return self.player
 
     def _schedule_idle_grace_timer(self) -> None:
-        """Schedule a debounced session release after the stream becomes idle."""
+        """Schedule the idle grace, after which a stream that no member plays is ended."""
         self._cancel_idle_grace_timer()
         self.logger.debug(
             "Scheduling idle-grace release for universal group %s in %ss",
@@ -679,7 +746,7 @@ class UniversalGroupPlayer(PlayerProtocol):
             self._idle_grace_task = None
 
     async def _idle_grace_runner(self) -> None:
-        """Wait the grace window, then release members if still idle."""
+        """Wait the grace window, then end the stream and release members if none plays."""
         try:
             await asyncio.sleep(IDLE_GRACE_SECONDS)
         except asyncio.CancelledError:
@@ -688,23 +755,19 @@ class UniversalGroupPlayer(PlayerProtocol):
         # may have powered the group on, or another path may have torn down
         # the session already.
         self._idle_grace_task = None
-        if self._attr_powered is True:
-            return
-        # the members may have started playing again since the last poll
+        if (
+            self._attr_powered is not True
+            and self._members_playback_state(self._stream_members()) == PlaybackState.IDLE
+        ):
+            self.logger.info(
+                "Idle-grace expired for universal group %s, releasing members",
+                self.display_name,
+            )
+            stream, self.stream = self.stream, None
+            if stream and not stream.done:
+                await stream.stop()
+            self._release_members()
         self._set_attributes()
-        if self._attr_playback_state != PlaybackState.IDLE:
-            return
-        self.logger.info(
-            "Idle-grace expired for universal group %s, releasing members",
-            self.display_name,
-        )
-        if self.stream and not self.stream.done:
-            await self.stream.stop()
-            self.stream = None
-        # snap group_members back to the configured static set; this drops
-        # is_active_session to False so children see active_group=None.
-        self._attr_group_members = self._attr_static_group_members.copy()
-        self.update_state()
 
     async def _serve_ugp_stream(self, request: web.Request) -> web.StreamResponse:
         """Serve the UGP (multi-client) flow stream audio to a player."""

@@ -515,6 +515,33 @@ async def test_the_role_follows_the_device_model(
     client.power.assert_not_awaited()
 
 
+@pytest.mark.parametrize(
+    ("max_sample_rate", "expected_rates"),
+    [
+        (11025, [8000, 11025]),
+        (32000, [8000, 11025, 12000, 16000, 22050, 24000, 32000]),
+        (44100, [44100]),
+        (96000, [44100, 48000, 88200, 96000]),
+        (384000, [44100, 48000, 88200, 96000, 176400, 192000]),
+    ],
+)
+def test_the_sample_rates_go_up_to_the_max_sample_rate_of_the_player(
+    max_sample_rate: int, expected_rates: list[int]
+) -> None:
+    """
+    A player is offered 44.1 kHz and up to its MaxSampleRate, in 16 and 24 bits.
+
+    A player that cannot play 44.1 kHz is offered the lower rates of slimproto instead.
+    """
+    provider = MagicMock(instance_id="squeezelite")
+    provider.mass.config.get_base_protocol_config.return_value = MagicMock()
+    client = MagicMock(device_model="SqueezeLite", max_sample_rate=max_sample_rate)
+
+    player = SqueezelitePlayer(provider, "aa:bb:cc:dd:ee:ff", client)
+
+    assert player.supported_sample_rates == [(sr, bd) for sr in expected_rates for bd in (16, 24)]
+
+
 def _connected_player(device_model: str = "SqueezeLite") -> tuple[SqueezelitePlayer, MagicMock]:
     """Return the protocol of a connected client alongside its mocked mass instance."""
     provider = MagicMock(instance_id="squeezelite")

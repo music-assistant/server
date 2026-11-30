@@ -763,9 +763,12 @@ class _Item:
         self.spotify_uri = spotify_uri
         self.seek_target_ms = seek_target_ms
         self.media_key: str | None = None
+        self.streamdetails: StreamDetails | None = None
         self.duration_ms: int | None = None
         # the exact length the engine reports; the catalog's may be cut to whole seconds
         self.engine_duration_ms: int | None = None
+        # a playing report gave that length, any other may round it to whole seconds
+        self.length_exact = False
         self.started = asyncio.Event()
         self.error: str | None = None
         cushion_chunks = max(2, int(_RUN_CUSHION_S * _BYTES_PER_SECOND / _READ_CHUNK_SIZE))
@@ -823,6 +826,7 @@ class _Item:
         :param streamdetails: The StreamDetails whose stream takes the item.
         """
         self.media_key = streamdetails.uri
+        self.streamdetails = streamdetails
         if streamdetails.duration:
             self.duration_ms = round(streamdetails.duration * 1000)
         self.streaming = True
@@ -899,8 +903,8 @@ class _EngineRun:
         self._fed: _FedEntry | None = None
         self._queue_uids: set[str] = set()
         self._engine_uri: str | None = None
-        # the exact length of the item the engine last described
-        self._engine_length: tuple[str, int] | None = None
+        # the length of the item the engine last described, and whether it is the exact one
+        self._engine_length: tuple[str, int, bool] | None = None
         self._client: SoloistClient | None = None
         self._sink: PipeSink | None = None
         self._proc: AsyncProcess | None = None
@@ -1010,8 +1014,7 @@ class _EngineRun:
         for item in (self._item, self._next):
             if item is None or item.media_key is not None or item.spotify_uri != spotify_uri:
                 continue
-            item.bind(streamdetails)
-            self.queue_id = streamdetails.queue_id
+            self._bind_item(item, streamdetails)
             self._cancel_idle_watch()
             if item is self._item or self._item.abandoned:
                 # the capture may be held for a request: this is the one (the
@@ -1130,6 +1133,7 @@ class _EngineRun:
                 if item.engine_duration_ms is None and previous.spotify_uri == spotify_uri:
                     # the engine may describe the track skipped through last
                     item.engine_duration_ms = previous.engine_duration_ms
+                    item.length_exact = previous.length_exact
                 # a seek can land just before its end, so once the move is done only
                 # a skip onto its start can still meet a refusal
                 item.fed = landed_on == spotify_uri and not seek_position_ms
@@ -1151,8 +1155,7 @@ class _EngineRun:
             # of the track it fell back to can confirm a short seek): Spotify refused it
             self._refuse(item)
         if streamdetails is not None:
-            item.bind(streamdetails)
-            self.queue_id = streamdetails.queue_id
+            self._bind_item(item, streamdetails)
         self._pace_reset = True
         await self._set_sink(running=True)
         self.logger.debug("Spotify session moved to %s at %d ms", spotify_uri, seek_position_ms)
@@ -2114,11 +2117,13 @@ class _EngineRun:
             # only a playing report carries the exact length, the others may round it
             # to whole seconds
             if announced or self._engine_length is None or self._engine_length[0] != uri:
-                self._engine_length = (uri, duration_ms)
+                self._engine_length = (uri, duration_ms, announced)
             for candidate in (self._next, self._item):
                 if candidate is not None and candidate.spotify_uri == uri:
                     if announced or candidate.engine_duration_ms is None:
                         candidate.engine_duration_ms = duration_ms
+                        candidate.length_exact = announced
+                        self._report_length(candidate)
                     break
         if self._moving:
             if announced and uri == self._move_target:
@@ -2288,8 +2293,36 @@ class _EngineRun:
             max_counted_lead_s=_MAX_SWITCH_GAP_S if switched else None,
         )
         if self._engine_length is not None and self._engine_length[0] == spotify_uri:
-            item.engine_duration_ms = self._engine_length[1]
+            _, item.engine_duration_ms, item.length_exact = self._engine_length
         return item
+
+    def _bind_item(self, item: _Item, streamdetails: StreamDetails) -> None:
+        """
+        Have the stream of the given details take an item of this run.
+
+        :param item: The item the stream takes.
+        :param streamdetails: The StreamDetails the audio is requested for.
+        """
+        item.bind(streamdetails)
+        self.queue_id = streamdetails.queue_id
+        self._report_length(item)
+
+    def _report_length(self, item: _Item) -> None:
+        """
+        Report the exact length of an item as the length of the audio of its stream.
+
+        :param item: The item, which reports nothing while its exact length or the
+            stream that takes it is not known.
+        """
+        if (
+            (streamdetails := item.streamdetails) is None
+            or (length_ms := item.engine_duration_ms) is None
+            or not item.length_exact
+            # a chapter is only a part of the audio of its audiobook
+            or streamdetails.media_type == MediaType.AUDIOBOOK
+        ):
+            return
+        self.mass.streams.report_source_length(streamdetails, length_ms / 1000)
 
     async def _observe_rewound_pause(self) -> None:
         """End the current item when the engine has run past the last item it was given."""

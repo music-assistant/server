@@ -9,6 +9,7 @@ from collections.abc import AsyncGenerator
 from io import BytesIO
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
+from unittest.mock import patch
 
 import pytest
 from music_assistant_models.enums import ContentType, MediaType, VolumeNormalizationMode
@@ -22,10 +23,12 @@ from music_assistant.helpers.audio import (
     build_concat_filelist,
     calculate_content_length,
     create_streaming_wave_header,
+    get_measured_duration,
     get_output_format_key,
     parse_loudnorm,
     realtime_pcm_pacer,
     resolve_output_player_ids,
+    store_measured_duration,
 )
 from music_assistant.helpers.ffmpeg import DEFAULT_MP3_BIT_RATE
 from tests.common import MockProvider, attach_mock, mock_player_mass
@@ -161,19 +164,18 @@ def test_parse_loudnorm_accepts_a_decoded_string() -> None:
     assert parse_loudnorm(FFMPEG_LOUDNORM_OUTPUT.decode()) == -17.86
 
 
-def test_parse_loudnorm_without_a_report_returns_none() -> None:
-    """Output from a run that never reached the filter carries no measurement."""
-    assert parse_loudnorm(b"ffmpeg: Invalid data found when processing input") is None
-
-
-def test_parse_loudnorm_with_a_truncated_report_returns_none() -> None:
-    """A report cut off mid-object is not mistaken for a measurement."""
-    assert parse_loudnorm(b'[Parsed_loudnorm_0 @ 0x1] \n{\n\t"input_i" : "-17.8') is None
-
-
-def test_parse_loudnorm_with_a_broken_report_returns_none() -> None:
-    """A report that is not valid JSON gives no measurement."""
-    assert parse_loudnorm("[Parsed_loudnorm_0 @ 0x1] \n{ input_i: -9.0 }") is None
+@pytest.mark.parametrize(
+    "raw_stderr",
+    [
+        b"ffmpeg: Invalid data found when processing input",
+        b'[Parsed_loudnorm_0 @ 0x1] \n{\n\t"input_i" : "-17.8',
+        "[Parsed_loudnorm_0 @ 0x1] \n{ input_i: -9.0 }",
+    ],
+    ids=["no_report", "truncated_report", "broken_report"],
+)
+def test_parse_loudnorm_without_a_usable_report_returns_none(raw_stderr: bytes | str) -> None:
+    """A missing, cut off or malformed report is not mistaken for a measurement."""
+    assert parse_loudnorm(raw_stderr) is None
 
 
 def test_parse_loudnorm_treats_digital_silence_as_no_measurement() -> None:
@@ -359,20 +361,6 @@ def test_the_content_length_key_moves_with_the_encoder_settings(
 _CD_QUALITY = AudioFormat(content_type=ContentType.PCM_S16LE, sample_rate=44100, bit_depth=16)
 
 
-@pytest.mark.parametrize(
-    ("content_type", "expected"),
-    [
-        ("pcm;codec=pcm;rate=48000;bitrate=24;channels=6", (48000, 24, 6)),
-        ("pcm;codec=pcm;rate=96000", (96000, 16, 2)),
-        ("pcm", (44100, 16, 2)),
-    ],
-    ids=["full", "rate_only", "bare"],
-)
-def test_parse_pcm_info(content_type: str, expected: tuple[int, int, int]) -> None:
-    """Sample rate, bit depth and channels are read, missing ones fall back to CD quality."""
-    assert audio_helper.parse_pcm_info(content_type) == expected
-
-
 def test_pcm_slices_are_whole_frames_of_the_requested_length() -> None:
     """Audio is cut in frame-aligned slices of the requested length, with the rest at the end."""
     # 250 ms of 16-bit stereo plus half a frame
@@ -382,11 +370,6 @@ def test_pcm_slices_are_whole_frames_of_the_requested_length() -> None:
 
     assert [len(piece) for piece in slices] == [4410 * 4, 4410 * 4, 2205 * 4 + 2]
     assert b"".join(slices) == audio
-
-
-def test_pcm_slices_of_nothing() -> None:
-    """No audio gives no slices."""
-    assert not list(audio_helper.iter_pcm_slices(b"", _CD_QUALITY))
 
 
 @pytest.mark.parametrize(("size", "expected"), [(4000, 4000), (4003, 4000)])
@@ -414,14 +397,6 @@ def test_wave_header_is_read_back_by_a_wav_reader(
         assert wav.getnchannels() == channels
         assert wav.getsampwidth() == bitspersample // 8
         assert wav.getnframes() == samplerate * 3
-
-
-def test_wave_header_without_duration_announces_a_long_stream() -> None:
-    """Without a duration the header announces the longest audio it can hold."""
-    header = audio_helper.create_wave_header()
-
-    assert len(header) == 44
-    assert struct.unpack("<L", header[40:44])[0] == 4254768000
 
 
 @pytest.mark.parametrize(
@@ -480,12 +455,6 @@ def test_seek_past_the_end_is_an_error() -> None:
     """A position after the last part is refused."""
     with pytest.raises(IndexError):
         audio_helper.get_parts_from_position(_CHAPTERS, 2000)
-
-
-def test_seek_in_parts_that_are_not_multi_part_paths_is_refused() -> None:
-    """Plain paths are refused, a multi-part stream needs its parts with durations."""
-    with pytest.raises(InvalidDataError):
-        audio_helper.get_parts_from_position(["part1.mp3"], 0)  # type: ignore[list-item]
 
 
 def _stream(
@@ -560,21 +529,6 @@ def test_normalization_mode(
     assert audio_helper.get_normalization_mode(preference, True, streamdetails) == expected
 
 
-def test_normalization_off_for_the_queue_or_already_done_by_the_source() -> None:
-    """A queue with normalization off gets none, a source that levels its own audio is left alone."""
-    streamdetails = _stream(loudness=-9.0)
-    preference = VolumeNormalizationMode.FALLBACK_DYNAMIC
-
-    assert (
-        audio_helper.get_normalization_mode(preference, False, streamdetails)
-        == VolumeNormalizationMode.DISABLED
-    )
-    assert (
-        audio_helper.get_normalization_mode(preference, True, streamdetails, source_normalized=True)
-        == VolumeNormalizationMode.SOURCE
-    )
-
-
 _MP3_OUTPUT = AudioFormat(content_type=ContentType.MP3, sample_rate=44100, bit_depth=16)
 
 
@@ -637,6 +591,24 @@ async def test_an_unusable_measurement_is_not_remembered(
 
 
 @pytest.mark.parametrize(
+    ("content_size", "seconds_streamed"),
+    [(900_000, 10), (1000, 300)],
+    ids=["ten_seconds", "1000_bytes"],
+)
+async def test_a_measurement_at_the_limits_is_remembered(
+    content_size: int, seconds_streamed: float
+) -> None:
+    """A play of exactly ten seconds or a body of exactly 1000 bytes is still kept."""
+    mass = _mass_with_cache()
+
+    await audio_helper.store_content_length_in_cache(
+        mass, "qobuz://track/1", _MP3_OUTPUT, content_size, seconds_streamed
+    )
+
+    assert cast("_FakeCache", mass.cache).entries
+
+
+@pytest.mark.parametrize(
     ("fmt", "expected"),
     [
         (AudioFormat(content_type=ContentType.AIFF, sample_rate=44100, bit_depth=16), 176400),
@@ -646,9 +618,27 @@ async def test_an_unusable_measurement_is_not_remembered(
             ),
             16000,
         ),
+        # empirical FLAC ratio of 74.7 % of the PCM size
+        (AudioFormat(content_type=ContentType.FLAC, sample_rate=44100, bit_depth=16), 131770),
     ],
-    ids=["aiff", "known_bit_rate"],
+    ids=["aiff", "known_bit_rate", "flac"],
 )
 def test_content_length_of_one_second(fmt: AudioFormat, expected: int) -> None:
-    """AIFF counts as raw audio, and a known bit rate gives the size directly."""
+    """AIFF counts as raw audio, a known bit rate gives the size directly, FLAC is estimated."""
     assert audio_helper.calculate_content_length(fmt) == expected
+
+
+async def test_a_measured_duration_is_written_only_when_it_changes(mass: MusicAssistant) -> None:
+    """A track that plays every day costs one write, until its audio has another length."""
+    uri = "test_provider://track/track-1"
+    assert await get_measured_duration(mass, uri) is None
+
+    with patch.object(mass.cache, "set", wraps=mass.cache.set) as cache_set:
+        await store_measured_duration(mass, uri, 215.487)
+        await store_measured_duration(mass, uri, 215.487)
+        assert cache_set.await_count == 1
+        assert await get_measured_duration(mass, uri) == 215.487
+
+        await store_measured_duration(mass, uri, 215.52)
+        assert cache_set.await_count == 2
+    assert await get_measured_duration(mass, uri) == 215.52

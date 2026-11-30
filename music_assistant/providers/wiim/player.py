@@ -23,6 +23,7 @@ from wiim.exceptions import WiimDeviceException, WiimException, WiimRequestExcep
 
 from music_assistant.constants import (
     EXTERNAL_PAUSE_IDLE_TIMEOUT,
+    PlaybackQuality,
     create_sample_rates_config_entry,
 )
 from music_assistant.helpers.upnp import create_didl_metadata
@@ -175,6 +176,11 @@ class WiimPlayer(PlayerProtocol):
     def supported_features(self) -> set[PlayerFeature]:
         """Return the supported features of the player."""
         return self._attr_supported_features
+
+    @property
+    def default_playback_quality(self) -> PlaybackQuality:
+        """Return the playback quality level to use when the user picked none."""
+        return PlaybackQuality.LOSSLESS_UNCOMPRESSED
 
     @property
     def native_available(self) -> bool:

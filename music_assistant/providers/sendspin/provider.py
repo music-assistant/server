@@ -9,7 +9,7 @@ from collections.abc import Callable
 from contextlib import aclosing, suppress
 from copy import deepcopy
 from dataclasses import dataclass, field
-from ipaddress import ip_address
+from ipaddress import IPv4Address, ip_address
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 from urllib.parse import urlsplit
@@ -77,7 +77,9 @@ from music_assistant.constants import (
     CONF_PLAYER_PROTOCOLS,
     CONF_PROVIDERS,
     CONF_UNDERLYING_PLAYER_ID,
+    CONF_ZEROCONF_INTERFACES,
     VERBOSE_LOG_LEVEL,
+    WILDCARD_BIND_IPS,
 )
 from music_assistant.controllers.webserver.helpers.auth_middleware import get_current_user
 from music_assistant.helpers.guest_access import (
@@ -88,6 +90,7 @@ from music_assistant.helpers.guest_access import (
 )
 from music_assistant.helpers.util import (
     format_ip_for_url,
+    get_zeroconf_args,
     is_locally_administered_mac,
     is_port_in_use,
     is_valid_mac_address,
@@ -563,6 +566,7 @@ class SendspinProvider(AudioSourceMixin, PlayerProvider):
             self.mass.subscribe(self._on_queue_updated, EventType.QUEUE_UPDATED),
             self.mass.subscribe(self._on_player_config_updated, EventType.PLAYER_CONFIG_UPDATED),
             self.mass.subscribe(self._on_player_removed, EventType.PLAYER_REMOVED),
+            self.mass.subscribe(self._on_core_state_updated, EventType.CORE_STATE_UPDATED),
         ]
         # seed the hass availability snapshot so the first (un)load is seen as a change
         hass = self.mass.get_provider("hass")
@@ -1556,6 +1560,22 @@ class SendspinProvider(AudioSourceMixin, PlayerProvider):
         self.sources.start()
         # the speakers of the stored multi-channel players are known before any of them connects
         self._restore_multi_channel_players()
+        zeroconf_interfaces: list[str] | None = None
+        # a specific bind IP keeps the Sendspin mDNS on that address
+        if self.mass.streams.bind_ip in WILDCARD_BIND_IPS:
+            use_all_interfaces = (
+                self.mass.config.get_raw_core_config_value(
+                    "discovery", CONF_ZEROCONF_INTERFACES, "default"
+                )
+                == "all"
+            )
+            # looked up on each load, so a reload picks up the current addresses
+            interfaces = get_zeroconf_args(use_all_interfaces)["interfaces"]
+            if isinstance(interfaces, list):
+                # the Sendspin server runs its mDNS on IPv4 only
+                zeroconf_interfaces = [
+                    ip for ip in interfaces if isinstance(ip_address(ip), IPv4Address)
+                ] or None
         # Start server for handling incoming Sendspin connections from clients
         # and mDNS discovery of new clients
         try:
@@ -1563,6 +1583,7 @@ class SendspinProvider(AudioSourceMixin, PlayerProvider):
                 port=self.server_port,
                 host=self.mass.streams.bind_ip,
                 advertise_addresses=[self.mass.streams.publish_ip],
+                zeroconf_interfaces=zeroconf_interfaces,
             )
         except OSError as err:
             self._server_start_failed = True
@@ -2611,6 +2632,12 @@ class SendspinProvider(AudioSourceMixin, PlayerProvider):
             return
         self.sources.on_player_config_updated(player_id)
         await evaluate_bridges_of_player(self.mass, player_id)
+
+    async def _on_core_state_updated(self, event: MassEvent) -> None:
+        """Rename the Sendspin server after the Music Assistant server was renamed."""
+        name = self.mass.webserver.server_name
+        if name != self.server_api.name:
+            await self.server_api.set_name(name)
 
     async def _on_player_removed(self, event: MassEvent) -> None:
         """Let the speakers go of a multi-channel player that is removed for good."""
