@@ -2821,6 +2821,18 @@ and shows as paused as a speaker without a pause of its own does; play plays the
   - `tests/providers/dlna/test_lifecycle.py::test_a_renderer_set_to_stop_for_a_pause_stops_on_a_pause`
   - `tests/providers/musiccast/test_player.py::test_a_zone_that_plays_from_music_assistant_stops_on_a_pause`
 
+### PAUSE-23 · A playing player stays playing through an announcement until its music is back
+
+A speaker plays a track of its queue with a sleep timer to the end of the track, and an
+announcement plays on it. The speaker takes a second and a half to start the music again after the
+clip. The player and its queue stay playing all along: clients never see them go idle, not for the
+clip and not while the music starts again, and the sleep timer stays set.
+
+- End-to-end: **possible with** a player of the lab that plays an announcement while it plays a
+  track of its queue.
+- Proven by:
+  `test_announcements.py::test_a_player_stays_playing_while_its_music_starts_again_after_an_announcement`
+
 ## A live source that pauses
 
 A live source of a plugin, such as Spotify Connect, has no audio while it is paused, so its stream
