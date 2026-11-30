@@ -241,7 +241,10 @@ class UniversalGroupPlayer(PlayerProtocol):
         # keep stale dynamic adds around once the session has ended.
         if self._attr_powered is not True:
             self._attr_group_members = self._attr_static_group_members.copy()
-        self._set_attributes()
+        # a member can go on reporting playing for a moment after it was told to stop,
+        # which must not keep the stopped group playing
+        self._attr_playback_state = PlaybackState.IDLE
+        self.update_state()
 
     async def power(self, powered: bool) -> None:
         """

@@ -580,6 +580,26 @@ class TestPowerlessLifecycle:
         # we keep the dynamic adds because the user is pinning this group
         assert "extra" in ugp._attr_group_members
 
+    async def test_stop_leaves_the_group_idle_while_a_member_still_reports_playing(self) -> None:
+        """A member that is slow to report its stop does not keep the stopped group playing."""
+        mass = _make_mock_mass()
+        ugp = _make_ugp(mass)
+        stream = MagicMock()
+        stream.done = False
+        stream.stop = AsyncMock()
+        ugp.stream = stream
+        ugp._attr_playback_state = PlaybackState.PLAYING
+        slow_member = _make_member(
+            mass, "m1", playback_state=PlaybackState.PLAYING, active_group=GROUP_PLAYER_ID
+        )
+        _group_members_of(mass, slow_member)
+
+        with patch.object(ugp, "update_state"):
+            await ugp.stop()
+
+        assert ugp._attr_playback_state == PlaybackState.IDLE
+        assert ugp._idle_grace_task is None
+
 
 class TestSetMembers:
     """Members of a dynamic group are added and removed by player id."""
