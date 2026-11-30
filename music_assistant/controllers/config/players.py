@@ -6,6 +6,7 @@ import asyncio
 import logging
 import time
 from copy import deepcopy
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Literal, cast, overload
 
 from music_assistant_models.auth import Scope
@@ -1409,7 +1410,10 @@ class PlayerConfigMixin:
         entries += [
             icon_entry,
             # add default entries for announce feature
-            CONF_ENTRY_ANNOUNCE_VOLUME_STRATEGY,
+            replace(
+                CONF_ENTRY_ANNOUNCE_VOLUME_STRATEGY,
+                default_value=self.mass.players.get_default_announcement_volume_strategy(player),
+            ),
             CONF_ENTRY_ANNOUNCE_VOLUME,
             CONF_ENTRY_ANNOUNCE_VOLUME_MIN,
             CONF_ENTRY_ANNOUNCE_VOLUME_MAX,

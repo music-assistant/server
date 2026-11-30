@@ -678,6 +678,8 @@ CONF_ENTRY_ANNOUNCE_VOLUME = ConfigEntry(
     default_value=85,
     category="announcements",
     advanced=True,
+    depends_on=CONF_ANNOUNCE_VOLUME_STRATEGY,
+    depends_on_value_not="none",
 )
 
 CONF_ENTRY_ANNOUNCE_VOLUME_MIN = ConfigEntry(
