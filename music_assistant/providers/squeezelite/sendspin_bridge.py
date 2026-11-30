@@ -849,11 +849,7 @@ class SendspinSqueezeliteBridge:
         Called for every new Sendspin stream this bridge is part of: playback that
         starts, seeks or resumes, new media, and the bridge joining a playing group.
         """
-        self.logger.debug(
-            "Sendspin stream start request for %s (reason=%s)",
-            self.protocol.display_name,
-            request.connection_reason,
-        )
+        self.logger.debug("Sendspin stream start request for %s", self.protocol.display_name)
         # Each Sendspin stream gets its own recovery budget: a failure on the previous
         # one says nothing about the player on this one.
         self._quick_failures = 0

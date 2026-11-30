@@ -277,11 +277,7 @@ class HueEntertainmentBridge:
 
     def _on_external_stream_start(self, request: ExternalStreamStartRequest) -> None:
         """Handle playback dialing this client."""
-        self.logger.debug(
-            "Sendspin stream start request for '%s' (reason=%s)",
-            self.target.name,
-            request.connection_reason,
-        )
+        self.logger.debug("Sendspin stream start request for '%s'", self.target.name)
 
     def _on_stream_start(self) -> None:
         """Handle stream start — start entertainment mode + DTLS proactively."""
