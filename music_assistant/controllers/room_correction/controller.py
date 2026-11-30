@@ -566,6 +566,70 @@ class RoomCorrectionController(CoreController):
             session.release_dsp_live()
         return session.snapshot()
 
+    @api_command("room_correction/blind/get", required_scope=Scope.CONFIG_PLAYERS_READ)
+    def get_blind(self, session_id: str) -> dict[str, Any] | None:
+        """
+        Return the blind block of a session, None when it has none.
+
+        :param session_id: The session whose block to return.
+        """
+        return self._get_session(session_id, command=False).blind_state()
+
+    @api_command("room_correction/blind/start", required_scope=Scope.CONFIG_PLAYERS_WRITE)
+    async def start_blind(
+        self, session_id: str, sounds: list[dict[str, Any]]
+    ) -> dict[str, Any] | None:
+        """
+        Start a blind block that compares two sounds of a result, labelled 1 and 2 per trial.
+
+        Returns the block once label 1 of the first trial is switched to. Neither the block nor
+        the session tells which sound a label plays until the block ends.
+
+        :param session_id: The session whose result to compare.
+        :param sounds: The two sounds, each {"variant": str, "options": dict | None} with the
+            design options that differ from the result's.
+        """
+        session = self._get_session(session_id)
+        await session.start_blind(sounds)
+        return session.blind_state()
+
+    @api_command("room_correction/blind/play", required_scope=Scope.CONFIG_PLAYERS_WRITE)
+    async def play_blind(self, session_id: str, label: str) -> dict[str, Any] | None:
+        """
+        Switch the running blind trial to a label and return the block.
+
+        :param session_id: The session that runs the block.
+        :param label: "1" or "2".
+        """
+        session = self._get_session(session_id)
+        await session.play_blind(label)
+        return session.blind_state()
+
+    @api_command("room_correction/blind/answer", required_scope=Scope.CONFIG_PLAYERS_WRITE)
+    async def answer_blind(self, session_id: str, answer: str) -> dict[str, Any] | None:
+        """
+        Answer the running blind trial and return the block, with its result after the last.
+
+        Refused with `listen_longer` until each label played long enough after its switch.
+
+        :param session_id: The session that runs the block.
+        :param answer: "1", "2" or "same".
+        """
+        session = self._get_session(session_id)
+        await session.answer_blind(answer)
+        return session.blind_state()
+
+    @api_command("room_correction/blind/stop", required_scope=Scope.CONFIG_PLAYERS_WRITE)
+    async def stop_blind(self, session_id: str) -> dict[str, Any] | None:
+        """
+        Stop the blind block of a session and return it with its result.
+
+        :param session_id: The session that runs the block.
+        """
+        session = self._get_session(session_id)
+        await session.stop_blind()
+        return session.blind_state()
+
     @api_command("room_correction/profiles/list", required_scope=Scope.CONFIG_PLAYERS_READ)
     def list_profiles(self, player_id: str) -> list[RoomCorrectionProfile]:
         """Return the room correction profiles of a player, newest first."""

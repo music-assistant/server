@@ -1003,6 +1003,8 @@ class StreamsAudio:
         )
         # the streams that follow a changed DSP config while they play
         self._live_dsp_handlers: set[Callable[[str, bool], Awaitable[LiveDspAnswer | None]]] = set()
+        # per handler, whether its stream plays a DSP config through a stage that takes changes
+        self._live_dsp_stages: dict[Any, Callable[[str], bool]] = {}
         # the event loop time of a player's last DSP save, by DSP config id
         self._dsp_saved_at: dict[str, float] = {}
         # who keeps a player's DSP live until they let go, by DSP config id
@@ -1175,7 +1177,9 @@ class StreamsAudio:
         )
 
     def add_live_dsp_handler(
-        self, handler: Callable[[str, bool], Awaitable[LiveDspAnswer | None]]
+        self,
+        handler: Callable[[str, bool], Awaitable[LiveDspAnswer | None]],
+        plays: Callable[[str], bool] | None = None,
     ) -> Callable[[], None]:
         """
         Let a stream follow DSP changes while it plays, until the returned callback is called.
@@ -1183,9 +1187,19 @@ class StreamsAudio:
         :param handler: Called with the player whose DSP config changed and whether the change
             may be heard late, as `hand_over_dsp` names it. Returns the stream's answer, None
             when the stream does not play that config.
+        :param plays: Tells whether the stream plays a DSP config and takes a change of it
+            while it plays, for `has_live_dsp_stage`.
         """
         self._live_dsp_handlers.add(handler)
-        return partial(self._live_dsp_handlers.discard, handler)
+        if plays is not None:
+            self._live_dsp_stages[handler] = plays
+        return partial(self._remove_live_dsp_handler, handler)
+
+    def has_live_dsp_stage(self, dsp_config_id: str) -> bool:
+        """Return whether the streams that play a player's DSP take a change of it as they play."""
+        return any(
+            plays(dsp_config_id) for plays in self._live_dsp_stages.values()
+        ) and not self._plays_without_stage(dsp_config_id)
 
     def player_dsp_active(self, dsp_config_id: str) -> bool:
         """Return whether a player's DSP is switched on or its room correction plays."""
@@ -6859,6 +6873,13 @@ class StreamsAudio:
         )
         return (params, profile) if params else None
 
+    def _remove_live_dsp_handler(
+        self, handler: Callable[[str, bool], Awaitable[LiveDspAnswer | None]]
+    ) -> None:
+        """Stop asking a stream that has ended to follow DSP changes."""
+        self._live_dsp_handlers.discard(handler)
+        self._live_dsp_stages.pop(handler, None)
+
     def _release_dsp_live(self, dsp_config_id: str, hold: object) -> None:
         """Let go of a hold that keeps a player's DSP live."""
         holds = self._dsp_live_holds.get(dsp_config_id, set())
@@ -6964,7 +6985,9 @@ class StreamsAudio:
         async def _hand_over(changed_id: str, _heard_late: bool) -> LiveDspAnswer | None:
             return await _follow_plan() if changed_id == dsp_config_id else None
 
-        remove_handler = self.add_live_dsp_handler(_hand_over)
+        remove_handler = self.add_live_dsp_handler(
+            _hand_over, lambda played_id: played_id == dsp_config_id
+        )
         try:
             try:
                 await handover.start()

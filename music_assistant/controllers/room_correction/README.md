@@ -370,7 +370,7 @@ The result's `design.options` change how every version is designed. They start a
 
 ### Preview
 
-**Preview.** `room_correction/session/preview(session_id, variant, options)` lets the player play its normal audio through a version without storing it, and with `variant` null ends the preview. The version plays in place of the player's room correction, in memory only (`set_room_correction_preview`), also while the player's DSP is switched off, and the user's own DSP filters play as they do without the preview. The session's `preview` names the version that plays.
+**Preview.** `room_correction/session/preview(session_id, variant, options)` lets the player play its normal audio through a version without storing it, and with `variant` null ends the preview. The version plays in place of the player's room correction, in memory only (`set_room_correction_preview`), also while the player's DSP is switched off, and the user's own DSP filters play as they do without the preview. The session's `preview` names the version that plays, `unknown` during a blind block.
 
 **The selected version plays by itself.** Once a result exists, the session previews `selected` on its own: on the music that resumes after measuring, and on music that starts while the result shows and no preview plays. `session/preview` with no version ends that until the next preview command, and a player that is grouped gets none. The session names as `selected` what such a preview plays: a design that finishes late, or a preview that a newer one overtook, never changes the selection.
 
@@ -416,6 +416,27 @@ A session started with `keep_recordings` writes what it records into its folder,
 | `sessions/<session id>/schedule.flac`, `schedule.json` | The seat's test signal and its description. |
 | `sessions/<session id>/check_quiet.*`, `check_level.*`, `live_level.*` | Recording (`.flac`) and analysis (`.json`) of the quiet check, level step and live level step. |
 | `sessions/<session id>/pos<N>.flac`, `pos<N>.json` | Recording and analysis of spot N. An earlier attempt is kept as `pos<N>_try<K>`. |
+## Blind comparison
+
+The blind comparison is experimental: it is meant for the test phase of room correction and may change or go away, so it has no models of its own and its commands take and return plain objects. A blind block compares two sounds of a result over labelled trials: the preference trials of `BLIND_TRIALS`, with each sound labelled 1 in half of them, plus its hidden trials, never the first, in which both labels play the same sound. `room_correction/blind/start(session_id, sounds)` takes the two sounds, each `{"variant", "options"}` with the design options that differ from the result's, and never `off` (`unknown_variant`). A grouped player refuses the start with `grouped_player`, as it refuses a preview. Both sounds are designed before the first trial plays, so a block restarts playback at most once, before its first trial. A block whose first label cannot play is dropped, and its preview ends with it. The server keeps which sound a label plays: meanwhile the session's `preview` is `unknown`. `blind/play(session_id, label)` switches between the labels `"1"` and `"2"`, one switch at a time, and returns once the player told when the switch is heard (after `BLIND_HEARD_WAIT_SECONDS` at the latest). `blind/answer(session_id, answer)` takes `"1"`, `"2"` or `"same"`, and is refused with `listen_longer` until each label played `BLIND_MIN_LISTEN_SECONDS` in one stretch after its switch was heard, and while a label switch is not heard yet. Listening time passes only while the player reports that it plays and never before the switch to the label is heard, so a paused or stopped player answers no trial. The player's position is not looked at, since a change of it sends no player event. The last answer ends the block and reveals its result, as `blind/stop(session_id)` does early with the verdict `incomplete`. Either way the player then previews `selected` again, as a `session/preview` of it does. A change of the sound or the options, a preview, ending the preview and grouping the player drop a block, and grouping ends the preview with it. A player whose stream takes no DSP change while it plays would pause the music at every label: a label switch on it is refused with `restarting_player`, and the block and its preview end. `blind/get` needs the `config.players.read` scope, the other blind commands `config.players.write`.
+
+A label switch reaches playback as every preview switch does, seamless on a stream with the live DSP stage, and nothing in the audio marks it. Each sound of a block is written to two files with the same taps, and a label switch always plays a file other than the one that plays. The files of a dropped block are deleted when the preview ends or another block plays, and with the session at the latest. So the stream hands over to a new filter also when both labels play the same sound, and the player's events and the delay they tell are the same for every label switch. The block's `switching` is true, as the session's `preview_switching` is, from the switch until the player's `player_dsp_applied` has come and its seconds have passed (see [Preview](#preview)), and a label's listening time counts from then. So on a player that fetches its stream over HTTP a listener waits about 10 s after each switch before the new label plays, about 2 s on Sendspin.
+
+Both sounds play as loud as the quieter of the two would in a preview, by the loudness match of the previews, and both are corrections, so both play through the same limiter. The limiter is not part of the match: on audio that peaks above its ceiling behind the correction it takes more off the sound that overshoots more, as it does once that sound is saved.
+
+The block is not part of the session. `room_correction/blind/get(session_id)` returns it, null without one, and every blind command returns it too. Every change of the block or its session sends a `provider_event` with object id `room_correction/blind` and the data `{"session_id", "player_id", "blind"}`, with `blind` null once the block is dropped. A user who is limited to some players gets the blocks of the sessions of those players only, as with the session events. The block holds:
+
+| Key | Content |
+|---|---|
+| `block_id` | 16 hex characters. |
+| `trial_index`, `block_size` | The trial that waits for an answer, from 0, and the number of trials. |
+| `playing_label` | `"1"`, `"2"` or null before a label is switched to. |
+| `min_listen_s` | How long each label has to play in a trial before an answer. |
+| `switching` | True from a label switch until the player plays it. |
+| `can_answer` | True while `blind/answer` takes an answer. The block is sent when it turns true. |
+| `done` | True once every trial is answered. |
+| `result` | Null until the block ends, then `sounds` (`variant` and `options` of each), `picks` per sound, `same`, `identical` (`trials` and `same`), `p` (the two-sided binomial p of the picks, since either sound could have been the preferred one), `verdict` (`prefers`, `no_preference` or `incomplete`), `preferred` (the index of the preferred sound or null) and `trials` (each `kind`, `sounds` and `answer`). |
+
 ## Limits
 
 - **Dips.** Boosts stay small (+3 dB in the bass, +2 dB above, +6 dB for a broad dip with `dip_lift`) while cuts may go deep (-12 dB in the bass), so a dip is only partly filled.
@@ -442,3 +463,5 @@ A session started with `keep_recordings` writes what it records into its folder,
 - `engine.py`: the bridge from the session to the helpers in `music_assistant/helpers/room_correction/`.
 - `audio_utils.py`: filter responses, taps, loudness and audio files.
 - `result.py`: the result of a session: design, preview, level match and what a profile is saved from.
+- `blind_session.py`: the blind block of a result: its label switches, answers and events.
+- `blind.py`: the trials and the verdict of a blind block.
