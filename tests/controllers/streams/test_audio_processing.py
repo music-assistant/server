@@ -2168,6 +2168,22 @@ def test_a_room_correction_the_stream_cannot_carry_is_not_reported() -> None:
     assert plan.output_details.dsp.room_correction_name is None
 
 
+def test_a_bypassed_player_streams_without_its_dsp_and_room_correction() -> None:
+    """A bypass leaves the DSP filters and the room correction out until it is switched back."""
+    audio = StreamsAudio(cast("Any", _room_correction_mass()))
+    pcm_format = _format(ContentType.PCM_F32LE, 48000, 32)
+
+    audio.set_dsp_bypass("player-1", True)
+    bypassed = audio.get_player_output_plan("player-1", pcm_format, pcm_format)
+    audio.set_dsp_bypass("player-1", False)
+    restored = audio.get_player_output_plan("player-1", pcm_format, pcm_format)
+
+    assert bypassed.filter_params == []
+    assert bypassed.output_details.dsp == AudioDSPDetails(state=DSPState.DISABLED)
+    assert restored.output_details.dsp.room_correction_name == "Sofa"
+    assert restored.output_details.dsp.filters == ROOM_CORRECTION_FILTERS
+
+
 @pytest.mark.asyncio
 async def test_stale_flow_generator_does_not_mutate_active_session() -> None:
     """A deferred flow generator exits before clearing newer session state."""

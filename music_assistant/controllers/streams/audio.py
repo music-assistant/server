@@ -1012,6 +1012,8 @@ class StreamsAudio:
         # the queue session that read a DSP config last and when its first output plan did,
         # by DSP config id
         self._dsp_read_at: dict[str, tuple[str, float]] = {}
+        # the players that stream without their DSP and their room correction, by DSP config id
+        self._dsp_bypassed: set[str] = set()
         self.dsp_loudness = PlayerDspLoudness(mass)
 
     def setup(self) -> None:
@@ -1038,6 +1040,20 @@ class StreamsAudio:
         :param dsp_config_id: The player whose DSP config a user saved.
         """
         self._dsp_saved_at[dsp_config_id] = self.mass.loop.time()
+
+    def set_dsp_bypass(self, dsp_config_id: str, bypassed: bool) -> None:
+        """
+        Stream a player without its DSP and its room correction, until switched back.
+
+        Nothing is stored, and only a stream that starts while it is set plays that way.
+
+        :param dsp_config_id: The player whose DSP config it is.
+        :param bypassed: Leave the DSP and the room correction out.
+        """
+        if bypassed:
+            self._dsp_bypassed.add(dsp_config_id)
+        else:
+            self._dsp_bypassed.discard(dsp_config_id)
 
     def get_live_dsp_stream(
         self,
@@ -1138,14 +1154,18 @@ class StreamsAudio:
 
     def player_dsp_active(self, dsp_config_id: str) -> bool:
         """Return whether a player's DSP is switched on or its room correction plays."""
-        return self.mass.config.get_player_dsp_config(
+        return self._get_dsp_config(dsp_config_id).enabled or self._room_correction_plays(
             dsp_config_id
-        ).enabled or self._room_correction_plays(dsp_config_id)
+        )
 
     def dsp_read_since(self, dsp_config_id: str, moment: float) -> bool:
         """Return whether a queue session started on a player's DSP config after a moment."""
         read = self._dsp_read_at.get(dsp_config_id)
         return read is not None and read[1] > moment
+
+    def get_output_channels(self, player: PlayerProtocol) -> str:
+        """Return the output channels configured for the protocol that renders a player's audio."""
+        return self._get_output_channels(player, player.protocol_id)
 
     def resolve_player_dsp_config_id(self, player: PlayerProtocol) -> str:
         """
@@ -1806,7 +1826,7 @@ class StreamsAudio:
             dsp = self._resolve_player_dsp_config(player)
         else:
             dsp_config_id = protocol_id
-            dsp = self.mass.config.get_player_dsp_config(protocol_id)
+            dsp = self._get_dsp_config(protocol_id)
         room_correction: StoredProfile | None = None
         if self._room_correction_plays(dsp_config_id, player) and (
             profile := self.mass.room_correction.playing_profile(dsp_config_id)
@@ -6723,7 +6743,7 @@ class StreamsAudio:
         :param player: The protocol that renders the audio to resolve DSP config for.
         """
         dsp_player_id = self.resolve_player_dsp_config_id(player)
-        dsp = self.mass.config.get_player_dsp_config(dsp_player_id)
+        dsp = self._get_dsp_config(dsp_player_id)
         if is_grouping_preventing_dsp(player):
             dsp.enabled = False
         elif player.provider.domain == "player_group" and (
@@ -6768,9 +6788,18 @@ class StreamsAudio:
         :param dsp_config_id: The player whose room correction it is.
         :param player: The protocol that streams, a group without per-player DSP pauses it.
         """
+        if dsp_config_id in self._dsp_bypassed:
+            return False
         if self.mass.room_correction.playing_profile(dsp_config_id) is None:
             return False
         return player is None or not is_grouping_preventing_dsp(player)
+
+    def _get_dsp_config(self, dsp_config_id: str) -> DSPConfig:
+        """Return the DSP config a player streams with: its stored one, off while bypassed."""
+        dsp = self.mass.config.get_player_dsp_config(dsp_config_id)
+        if dsp_config_id in self._dsp_bypassed:
+            dsp.enabled = False
+        return dsp
 
     def _note_stream_stage(
         self, dsp_config_id: str, playing: tuple[str, str, str | None], has_stage: bool
