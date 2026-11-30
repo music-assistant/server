@@ -70,7 +70,7 @@ def test_resume_from_pause_pushes_progress_and_refreshes_anchors() -> None:
         synced_to.return_value = None
         before = time.time()
         SendspinPlayer.group_event_cb(
-            player, Mock(), GroupStateChangedEvent(state=PlaybackStateType.PLAYING)
+            player, Mock(), GroupStateChangedEvent(playback_state=PlaybackStateType.PLAYING)
         )
         after = time.time()
 
@@ -88,26 +88,6 @@ def test_resume_from_pause_pushes_progress_and_refreshes_anchors() -> None:
     create_task.assert_called_once()
     assert create_task.call_args.kwargs["task_id"] == "sendspin_metadata_p1"
     assert create_task.call_args.kwargs["abort_existing"] is True
-
-
-def test_pause_pushes_progress_without_touching_anchors() -> None:
-    """Pausing schedules a progress push but does not rewrite either elapsed-time anchor."""
-    media = PlayerMedia(
-        uri="track-1", media_type=MediaType.TRACK, elapsed_time=14, elapsed_time_last_updated=1.0
-    )
-    player, _create_task, send_metadata = _player(
-        playback_state=PlaybackState.PLAYING, current_media=media
-    )
-
-    with patch.object(SendspinPlayer, "synced_to", new_callable=PropertyMock) as synced_to:
-        synced_to.return_value = None
-        SendspinPlayer.group_event_cb(
-            player, Mock(), GroupStateChangedEvent(state=PlaybackStateType.PAUSED)
-        )
-
-    assert player._attr_elapsed_time_last_updated == 1.0
-    assert media.elapsed_time_last_updated == 1.0
-    send_metadata.assert_called_once()
 
 
 def test_synced_follower_does_no_resume_work() -> None:
@@ -128,7 +108,7 @@ def test_synced_follower_does_no_resume_work() -> None:
     with patch.object(SendspinPlayer, "synced_to", new_callable=PropertyMock) as synced_to:
         synced_to.return_value = "leader-1"
         SendspinPlayer.group_event_cb(
-            player, Mock(), GroupStateChangedEvent(state=PlaybackStateType.PLAYING)
+            player, Mock(), GroupStateChangedEvent(playback_state=PlaybackStateType.PLAYING)
         )
 
     send_metadata.assert_not_called()
@@ -148,7 +128,7 @@ def test_fresh_play_from_idle_does_not_refresh_anchors() -> None:
     with patch.object(SendspinPlayer, "synced_to", new_callable=PropertyMock) as synced_to:
         synced_to.return_value = None
         SendspinPlayer.group_event_cb(
-            player, Mock(), GroupStateChangedEvent(state=PlaybackStateType.PLAYING)
+            player, Mock(), GroupStateChangedEvent(playback_state=PlaybackStateType.PLAYING)
         )
 
     assert player._attr_elapsed_time_last_updated == 1.0
@@ -167,7 +147,7 @@ def test_group_playing_without_its_player_playing_pushes_nothing() -> None:
 
     with patch.object(SendspinPlayer, "synced_to", new_callable=PropertyMock, return_value=None):
         SendspinPlayer.group_event_cb(
-            player, Mock(), GroupStateChangedEvent(state=PlaybackStateType.PLAYING)
+            player, Mock(), GroupStateChangedEvent(playback_state=PlaybackStateType.PLAYING)
         )
 
     send_metadata.assert_not_called()

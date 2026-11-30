@@ -387,12 +387,10 @@ class SendspinBasePlayer(PlayerProtocol):
             if not isinstance(event, (GroupMemberRemovedEvent, GroupStateChangedEvent)):
                 return
         match event:
-            case GroupStateChangedEvent(state=state):
-                match state:
+            case GroupStateChangedEvent(playback_state=playback_state):
+                match playback_state:
                     case PlaybackStateType.PLAYING:
                         self._attr_playback_state = PlaybackState.PLAYING
-                    case PlaybackStateType.PAUSED:
-                        self._attr_playback_state = PlaybackState.PAUSED
                     case PlaybackStateType.STOPPED:
                         self._attr_playback_state = PlaybackState.IDLE
                         self._attr_elapsed_time = 0
@@ -964,11 +962,9 @@ class SendspinBasePlayer(PlayerProtocol):
         :param new_group: The new group this player has been assigned to.
         """
         # Sync playback state from the new group
-        match new_group.state:
+        match new_group.playback_state:
             case PlaybackStateType.PLAYING:
                 self._attr_playback_state = PlaybackState.PLAYING
-            case PlaybackStateType.PAUSED:
-                self._attr_playback_state = PlaybackState.PAUSED
             case PlaybackStateType.STOPPED:
                 self._attr_playback_state = PlaybackState.IDLE
                 self._attr_elapsed_time = 0
@@ -1597,7 +1593,7 @@ class SendspinPlayer(SendspinBasePlayer):
         # refreshes exist to serve, so followers have nothing to do here.
         is_resume = (
             isinstance(event, GroupStateChangedEvent)
-            and event.state == PlaybackStateType.PLAYING
+            and event.playback_state == PlaybackStateType.PLAYING
             and self._attr_playback_state == PlaybackState.PAUSED
             and self.synced_to is None
         )
@@ -1617,10 +1613,8 @@ class SendspinPlayer(SendspinBasePlayer):
             # metadata push doesn't race ahead of that debounce with a stale value.
             media.elapsed_time_last_updated = time.time()
         match event:
-            case GroupStateChangedEvent(state=state) if (
-                self.synced_to is None
-                and state in (PlaybackStateType.PLAYING, PlaybackStateType.PAUSED)
-                and (state == PlaybackStateType.PAUSED or self._player_playing)
+            case GroupStateChangedEvent(playback_state=PlaybackStateType.PLAYING) if (
+                self.synced_to is None and self._player_playing
             ):
                 # Push progress explicitly: current_media's identity is unchanged across
                 # pause/resume so update_state() above won't debounce a metadata push
