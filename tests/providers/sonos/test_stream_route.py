@@ -2,8 +2,8 @@
 Tests for the route a Sonos speaker gets a queue item over.
 
 A queue item goes through the speaker's cloud queue. A stream without an end (a queue in
-flow mode, a radio station, a live source) follows its codec: lossless it is an item of the
-cloud queue, compressed it goes over the speaker's stream url.
+flow mode, a radio station, a live source, the stream of a universal group) follows its codec:
+lossless it is an item of the cloud queue, compressed it goes over the speaker's stream url.
 """
 
 from types import MethodType
@@ -36,6 +36,9 @@ if TYPE_CHECKING:
 BASE_URL = "http://192.168.1.10:8097"
 SINGLE_URL = f"{BASE_URL}/single/session-2/{QUEUE_ID}/item0/sonos_player"
 FLOW_URL = f"{BASE_URL}/flow/session-2/{QUEUE_ID}/item0/sonos_player"
+# the player of a universal group the speaker is a member of, and the stream it hands the speaker
+GROUP_ID = "ugp_group"
+GROUP_STREAM_URL = f"{BASE_URL}/ugp/{GROUP_ID}"
 
 
 def _make_speaker(
@@ -114,6 +117,35 @@ def _live_source_media() -> PlayerMedia:
         source_id="line_in",
         queue_session_id="source-session",
     )
+
+
+def _group_stream_media() -> PlayerMedia:
+    """Return the media a universal group hands the speaker as one of its members."""
+    return PlayerMedia(
+        uri=f"{GROUP_STREAM_URL}.mp3?player_id=sonos_member",
+        media_type=MediaType.FLOW_STREAM,
+        title="Group",
+        source_id=GROUP_ID,
+        queue_session_id="ugp-session",
+    )
+
+
+def _join_group(player: SonosPlayer) -> MagicMock:
+    """
+    Make the speaker a member of a universal group that plays, and return the group's protocol.
+
+    The group hands out its stream in the codec of the speaker's playback quality, and plays it
+    to the speaker for as long as its plays_shared_stream says so.
+    """
+    group_protocol = MagicMock()
+    group_protocol.get_shared_stream_url.side_effect = lambda media, protocol: media.uri.replace(
+        ".mp3?", f".{protocol.output_codec.value}?"
+    )
+    group_protocol.plays_shared_stream.return_value = True
+    cast("MagicMock", player.mass).players.get_player.return_value = MagicMock(
+        own_protocol=group_protocol
+    )
+    return group_protocol
 
 
 def _set_queue(player: SonosPlayer, *media_types: MediaType) -> None:
@@ -346,32 +378,70 @@ async def test_a_lossless_live_source_on_the_speaker_itself_is_the_one_cloud_que
 
 
 @pytest.mark.parametrize(
+    ("playback_quality", "extension"),
+    [(None, "wav"), ("lossless_uncompressed", "wav"), ("lossless_compressed", "flac")],
+)
+async def test_a_lossless_universal_group_stream_is_the_one_cloud_queue_item(
+    monkeypatch: pytest.MonkeyPatch, playback_quality: str | None, extension: str
+) -> None:
+    """A member plays the stream of its group in its own lossless codec, as a live source."""
+    player, group = _make_speaker(monkeypatch, playback_quality)
+    _join_group(player)
+
+    await player.play_media(_group_stream_media())
+
+    group.play_stream_url.assert_not_awaited()
+    group.play_cloud_queue.assert_awaited_once()
+    assert group.play_cloud_queue.await_args.args[0] == (
+        f"{BASE_URL}/sonos_queue/sonos_player/v2.3/"
+    )
+    generation = player.cloud_queue_item_generation
+    assert group.play_cloud_queue.await_args.kwargs["item_id"] == f"stream@{generation}"
+    assert player.cloud_queue_id is None
+    assert player._playing_queue_id() is None
+    window = await player.build_cloud_queue_window(f"stream@{generation}")
+    assert window.wire_ids == [f"stream@{generation}"]
+    assert (window.includes_beginning, window.includes_end) == (True, True)
+    [item] = window.items
+    assert item.uri == f"{GROUP_STREAM_URL}.{extension}?player_id=sonos_member"
+    assert (item.duration, item.stream_duration) == (None, None)
+
+
+async def test_a_compressed_universal_group_stream_plays_over_the_stream_url(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """At the compressed level a member plays the stream of its group as MP3, as before."""
+    player, group = _make_speaker(monkeypatch, "compressed")
+    _join_group(player)
+
+    await player.play_media(_group_stream_media())
+
+    group.play_cloud_queue.assert_not_awaited()
+    assert group.play_stream_url.await_args.args[0] == (
+        f"{GROUP_STREAM_URL}.mp3?player_id=sonos_member"
+    )
+    assert player._stream_media is None
+
+
+@pytest.mark.parametrize(
     ("extension", "asked_as"), [("flac", "mp3"), ("wav", "mp3"), ("mp3", "mp3"), ("aac", "aac")]
 )
-async def test_a_lossless_universal_group_stream_is_asked_for_as_mp3(
+async def test_a_lossless_stream_that_reaches_the_stream_url_is_asked_for_as_mp3(
     monkeypatch: pytest.MonkeyPatch, extension: str, asked_as: str
 ) -> None:
-    """The stream of a universal group has no end, so a lossless one goes as MP3."""
+    """A stream without a source has no cloud queue item, so a lossless one goes as MP3."""
     player, group = _make_speaker(monkeypatch)
-    # the group gives the speaker the url of its stream in the codec of the speaker
-    group_protocol = MagicMock()
-    group_protocol.get_shared_stream_url.side_effect = lambda media, _protocol: media.uri
-    cast("MagicMock", player.mass).players.get_player.return_value = MagicMock(
-        own_protocol=group_protocol
-    )
     media = PlayerMedia(
-        uri=f"{BASE_URL}/ugp/ugp_group.{extension}?player_id=sonos_player",
+        uri=f"{GROUP_STREAM_URL}.{extension}?player_id=sonos_player",
         media_type=MediaType.FLOW_STREAM,
         title="Group",
-        source_id="ugp_group",
-        queue_session_id="ugp-session",
     )
 
     await player.play_media(media)
 
     group.play_cloud_queue.assert_not_awaited()
     assert group.play_stream_url.await_args.args[0] == (
-        f"{BASE_URL}/ugp/ugp_group.{asked_as}?player_id=sonos_player"
+        f"{GROUP_STREAM_URL}.{asked_as}?player_id=sonos_player"
     )
 
 

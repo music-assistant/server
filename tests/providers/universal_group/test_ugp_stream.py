@@ -14,6 +14,7 @@ from music_assistant_models.media_items import AudioFormat
 from music_assistant.controllers.streams.constants import PacingProfile, output_pacing_args
 from music_assistant.models.media_capabilities import AudioSourceRefusedError
 from music_assistant.providers.universal_group.ugp_stream import UGPStream
+from tests.common import virtual_loop_clock
 
 
 @pytest.mark.parametrize("pacing", [None, *PacingProfile], ids=lambda pacing: str(pacing))
@@ -105,3 +106,54 @@ async def test_only_a_source_that_fails_is_logged_as_an_error(
     # the members still get the end of the stream
     assert chunks == []
     assert logger.error.called is logged
+
+
+@pytest.mark.parametrize("head_start", [0, 1.0])
+async def test_a_head_start_is_silence_in_the_pcm_ahead_of_the_encoder(head_start: float) -> None:
+    """A member that asks for a head start gets silence before the audio; any other none."""
+    pcm_format = AudioFormat(
+        content_type=ContentType.PCM_F32LE,
+        sample_rate=44100,
+        bit_depth=32,
+        channels=2,
+    )
+    audio = b"\x01" * 64
+    encoded: list[bytes] = []
+
+    async def fake_ffmpeg_stream(**kwargs: Any) -> AsyncGenerator[bytes]:
+        if "extra_input_args" in kwargs:
+            # the runner of the group, which hands its subscribers the audio of the source
+            async for chunk in kwargs["audio_input"]:
+                yield chunk
+            return
+        # the encoder of the member
+        assert kwargs["input_format"] == pcm_format
+        async for chunk in kwargs["audio_input"]:
+            encoded.append(chunk)
+        yield b"encoded"
+
+    async def audio_source() -> AsyncGenerator[bytes]:
+        yield audio
+
+    stream = UGPStream(
+        audio_source=audio_source(),
+        audio_format=pcm_format,
+        base_pcm_format=pcm_format,
+        queue_id="q",
+        session_id="s",
+    )
+    output_format = AudioFormat(content_type=ContentType.WAV, sample_rate=44100, bit_depth=16)
+    with (
+        patch(
+            "music_assistant.providers.universal_group.ugp_stream.get_ffmpeg_stream",
+            fake_ffmpeg_stream,
+        ),
+        virtual_loop_clock(),
+    ):
+        chunks = [
+            chunk async for chunk in stream.get_stream(output_format, head_start_s=head_start)
+        ]
+
+    assert chunks == [b"encoded"]
+    silence = bytes(int(head_start * pcm_format.sample_rate) * 8)
+    assert b"".join(encoded) == silence + audio

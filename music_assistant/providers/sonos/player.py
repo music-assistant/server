@@ -143,7 +143,8 @@ class SonosRoute(Enum):
     CLOUD_QUEUE = "cloud_queue"
     # the one stream of a queue in flow mode, as the only item of the cloud queue
     FLOW_ITEM = "flow_item"
-    # a stream that is no item of our queue (a live source), as the only item of the cloud queue
+    # a stream that is no item of our queue (a live source, or the stream of a universal group
+    # the speaker is a member of), as the only item of the cloud queue
     STREAM_ITEM = "stream_item"
     # one stream over the speaker's stream url, without a cloud queue
     STREAM_URL = "stream_url"
@@ -2618,7 +2619,8 @@ class SonosPlayer(PlayerProtocol):
         """Load the stream item again, unless it was loaded anew or is not wanted any more."""
         assert media.source_id is not None  # the route of a stream item
         async with self.mass.players.get_group_and_player_lock(media.source_id):
-            # a command that held or waited for the lock (a stop, another source) went first
+            # a command that held or waited for the lock (a stop, another source or stream)
+            # went first
             if (
                 self._stream_media is not media
                 or self.cloud_queue_item_generation != generation
@@ -2628,10 +2630,19 @@ class SonosPlayer(PlayerProtocol):
             await self.play_media(media)
 
     def _wants_stream_item(self, media: PlayerMedia) -> bool:
-        """Return whether a live source is still selected on its player, and not paused there."""
-        session = (
-            self.mass.players.get_audio_source_session(media.source_id) if media.source_id else None
-        )
+        """
+        Return whether the stream item is still wanted.
+
+        A live source is while it is selected on its player and not paused there, the stream of
+        a universal group while that group plays it with this speaker as one of its members.
+        """
+        if not media.source_id:
+            return False
+        if media.media_type == MediaType.FLOW_STREAM:
+            group = self.mass.players.get_player(media.source_id)
+            group_protocol = group.own_protocol if group is not None else None
+            return group_protocol is not None and group_protocol.plays_shared_stream(media)
+        session = self.mass.players.get_audio_source_session(media.source_id)
         return (
             session is not None
             and session.playback_session_id == media.queue_session_id
@@ -2641,7 +2652,8 @@ class SonosPlayer(PlayerProtocol):
     async def _route(self, media: PlayerMedia) -> SonosRoute:
         """Return the way the speaker gets media: out of its cloud queue or over its stream url."""
         if not media.source_id or (
-            not media.queue_item_id and media.media_type != MediaType.AUDIO_SOURCE
+            not media.queue_item_id
+            and media.media_type not in (MediaType.AUDIO_SOURCE, MediaType.FLOW_STREAM)
         ):
             return SonosRoute.STREAM_URL
         stream_url = await self.mass.streams.resolve_stream_url(self.protocol_id, media)
@@ -2653,7 +2665,8 @@ class SonosPlayer(PlayerProtocol):
         ):
             return SonosRoute.CLOUD_QUEUE
         # a stream without an end goes by the codec it really gets: a radio station or live
-        # source has a playback quality setting of its own
+        # source has a playback quality setting of its own, and the stream of a universal group
+        # comes in the playback quality of the speaker
         codec = ContentType.try_parse(urlparse(stream_url).path.rsplit(".", 1)[-1])
         if not codec.is_lossless():
             return SonosRoute.STREAM_URL
