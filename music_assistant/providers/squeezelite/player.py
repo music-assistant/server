@@ -38,8 +38,10 @@ from .constants import (
     CONF_ENTRY_VISUALIZATION,
     CONF_STORED_POWER,
     CONF_STORED_VOLUME,
+    LOW_SAMPLE_RATES,
     REPEATMODE_BY_LMS_VALUE,
     REPEATMODE_MAP,
+    SAMPLE_RATES,
     STATE_MAP,
 )
 
@@ -114,11 +116,11 @@ class SqueezelitePlayer(PlayerProtocol):
         else:
             self._attr_supported_features.add(PlayerFeature.POWER)
         max_sr = int(self.client.max_sample_rate)
+        # the lower rates only for a player that cannot play 44.1 kHz: every other player
+        # keeps getting lower rate sources resampled to 44.1 kHz and up
+        sample_rates = SAMPLE_RATES if max_sr >= 44100 else LOW_SAMPLE_RATES
         self._attr_supported_sample_rates = [
-            (sr, bd)
-            for sr in (44100, 48000, 88200, 96000, 176400, 192000)
-            if sr <= max_sr
-            for bd in (16, 24)
+            (sr, bd) for sr in sample_rates if sr <= max_sr for bd in (16, 24)
         ]
 
     @property
