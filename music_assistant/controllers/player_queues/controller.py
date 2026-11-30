@@ -62,6 +62,7 @@ from music_assistant_models.player_queue import PlayerQueue
 
 from music_assistant.constants import (
     ATTR_ANNOUNCEMENT_IN_PROGRESS,
+    ATTR_DEVICE_PLAYBACK_STATE,
     ATTR_PLAY_ACTION_IN_PROGRESS,
     CONF_PLAY_MEDIA_OVERRIDES_GROUP,
     MASS_LOGO_ONLINE,
@@ -3967,9 +3968,11 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
             # showing the command as in progress instead of falling back to a play button
             # for the time the player still needs to connect and start. The queue update
             # for the new item goes out first, so the item shows while it is starting.
+            # The device's own state counts: an announcement keeps the player published
+            # as playing until the music it resumes plays again.
             async with self.mass.players.wait_for_player_update(
                 queue_id,
-                attribute_name="playback_state",
+                attribute_name=ATTR_DEVICE_PLAYBACK_STATE,
                 attribute_value=PlaybackState.PLAYING,
                 timeout=PLAYBACK_START_TIMEOUT,
             ):
