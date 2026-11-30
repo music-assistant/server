@@ -14,6 +14,8 @@ from music_assistant_models.queue_item import QueueItem
 from music_assistant_models.streamdetails import StreamDetails
 
 from music_assistant.controllers.streams import file_stream
+from music_assistant.controllers.streams.audio_buffer import AudioBuffer
+from music_assistant.controllers.streams.controller import StreamsController
 from music_assistant.controllers.streams.file_stream import (
     HEAD_SIZE,
     PRECISE_LENGTH_MARGIN,
@@ -961,6 +963,25 @@ def test_a_longer_listed_length_or_none_from_the_source_keeps_the_second(
     buffer = _buffer(40.0, eof=False, source_duration=source_duration)
     queue_item = _queue_item(duration=duration, buffer=buffer)
 
+    assert declared_frames(queue_item, 44100) == round(seconds * 44100)
+
+
+@pytest.mark.parametrize("seek_position", [0, 45], ids=["from-its-start", "from-a-position"])
+def test_the_length_a_provider_reports_for_its_stream_is_declared_with_a_small_margin(
+    seek_position: int,
+) -> None:
+    """A provider that is the source of its audio itself tells the length no header has."""
+    queue_item = _queue_item(duration=215, seek_position=seek_position)
+    streamdetails = queue_item.streamdetails
+    assert streamdetails is not None
+    controller = MagicMock()
+    # a stream that fills no buffer has nothing that takes the length
+    StreamsController.report_source_length(controller, streamdetails, 215.487)
+    assert declared_frames(queue_item, 44100) == (216 - seek_position) * 44100
+
+    streamdetails.buffer = AudioBuffer(PCM_FORMAT)
+    StreamsController.report_source_length(controller, streamdetails, 215.487)
+    seconds = 215.487 + PRECISE_LENGTH_MARGIN - seek_position
     assert declared_frames(queue_item, 44100) == round(seconds * 44100)
 
 
