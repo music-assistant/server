@@ -1623,11 +1623,14 @@ class TestTakenOverMember:
             PlaybackState.PLAYING, PlaybackState.PLAYING
         )
         media = ugp._member_media(taken_over)
+        taken_over.set_active_mass_source(GROUP_PLAYER_ID)
 
         ugp.leave_shared_stream(media)
 
         assert ugp.player is not None
         assert ugp.player.group_members == ["m2"]
+        # the member no longer shows the group as what it plays
+        assert taken_over._active_mass_source is None
         assert ugp._stream_members() == [other]
         assert ugp.plays_shared_stream(media) is False
         assert ugp._attr_playback_state == PlaybackState.PLAYING
@@ -1683,6 +1686,8 @@ class TestTakenOverMember:
             PlaybackState.PLAYING, PlaybackState.PLAYING
         )
         ugp.leave_shared_stream(ugp._member_media(taken_over))
+        # what took the member over still plays on it
+        taken_over.state.playback_state = PlaybackState.PLAYING
         taken_over.state.active_group = None
         taken_over.state.active_source = "other_app"
 

@@ -433,6 +433,9 @@ class UniversalGroupPlayer(PlayerProtocol):
         self._attr_group_members.remove(member_id)
         # publishing the member list frees the member and leaves it out of the stream members
         self.update_state()
+        if member := self.mass.players.get_player(member_id):
+            # the member would go on showing the group as what it plays
+            member.set_active_mass_source(None)
         self._set_attributes()
 
     async def set_members(
