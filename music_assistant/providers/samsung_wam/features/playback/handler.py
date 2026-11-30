@@ -11,6 +11,7 @@ from pywam.lib.url import UrlMediaItem
 
 from music_assistant.helpers.player import served_duration
 from music_assistant.providers.samsung_wam.features.base import (
+    WamCommandRefusedError,
     WamPlayerFeatureBase,
     handle_pywam_errors,
     retry_command,
@@ -121,7 +122,7 @@ class PlaybackHandler(WamPlayerFeatureBase):
                 WamSource.WIFI if source == self.player.protocol_id else WamSource(source)
             )
         except ValueError as err:
-            raise PlayerCommandFailed(
+            raise WamCommandRefusedError(
                 f"'{source}' is not a valid source for {self.player.log_name}"
             ) from err
 

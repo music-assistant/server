@@ -24,6 +24,10 @@ if TYPE_CHECKING:
     from music_assistant.providers.samsung_wam.provider import SamsungWamProvider
 
 
+class WamCommandRefusedError(PlayerCommandFailed):
+    """A player command that can never succeed, so it is not retried."""
+
+
 class WamProviderFeatureBase:
     """Base class for provider feature handlers."""
 
@@ -111,6 +115,8 @@ def retry_command(
                         )
                     return result
 
+                except WamCommandRefusedError:
+                    raise
                 except (TimeoutError, PlayerCommandFailed, PywamError) as err:
                     last_error = err
                     if attempt < attempts - 1:
