@@ -26,6 +26,17 @@ def test_only_a_single_item_has_a_duration(stream_path: str, duration: int | Non
     assert _media_item(media, stream_path)["duration"] == duration
 
 
+@pytest.mark.parametrize(("duration", "told"), [(198, 198), (198.0, 198), (198.6, 199)])
+def test_a_duration_is_told_in_whole_seconds(duration: float, told: int) -> None:
+    """A whole duration is told as it is, one with a fraction as the nearest second."""
+    media = PlayerMedia(uri="library://track/1", title="Buena", duration=duration)
+
+    sent = _media_item(media, "single")["duration"]
+
+    assert sent == told
+    assert type(sent) is int
+
+
 @pytest.mark.parametrize(
     ("media_type", "duration", "stream_path", "stream_type"),
     [

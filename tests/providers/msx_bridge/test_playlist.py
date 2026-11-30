@@ -4,6 +4,9 @@ from __future__ import annotations
 
 from unittest.mock import MagicMock
 
+import pytest
+from music_assistant_models.player import PlayerMedia
+
 from music_assistant.providers.msx_bridge.mappers import PlaylistTrack, map_tracks_to_msx_playlist
 from music_assistant.providers.msx_bridge.provider import MSXBridgeProvider
 
@@ -154,3 +157,29 @@ def test_known_duration_is_exposed_to_native_decoder() -> None:
     assert content.items is not None
     assert content.items[0].properties is not None
     assert content.items[0].properties["video:duration"] == "180"
+
+
+@pytest.mark.parametrize(("stream_duration", "told"), [(40, "40"), (40.0, "40"), (40.6, "41")])
+def test_served_duration_of_the_playing_track_is_told_in_whole_seconds(
+    stream_duration: float, told: str
+) -> None:
+    """What is left of the playing track after a seek is told as the nearest second."""
+    track = PlaylistTrack(
+        name="Track",
+        uri="library://track/1",
+        duration=180,
+        artist="Artist",
+        image=None,
+        queue_item_id="q1",
+    )
+    media = PlayerMedia(
+        uri="library://track/1", duration=180, stream_duration=stream_duration, queue_item_id="q1"
+    )
+
+    content = map_tracks_to_msx_playlist(
+        [track], 0, "http://ma", "msx_1", _mock_provider(), current_media=media
+    )
+
+    assert content.items is not None
+    assert content.items[0].properties is not None
+    assert content.items[0].properties["video:duration"] == told

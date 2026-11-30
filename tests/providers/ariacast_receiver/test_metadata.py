@@ -61,3 +61,16 @@ async def test_position_from_sender_is_applied(key: str) -> None:
 async def test_update_without_position_keeps_the_previous_one() -> None:
     """An update that carries no position leaves the known position alone."""
     assert (await _apply_meta({"title": "Other Track"})).elapsed_time == 120
+
+
+@pytest.mark.parametrize(("duration", "duration_ms"), [(240, 240000), (256.013, 256013)])
+def test_duration_is_reported_in_whole_milliseconds(duration: float, duration_ms: int) -> None:
+    """A duration goes out in milliseconds, the fraction of a second included."""
+    receiver = SimpleNamespace(
+        _stream_meta=StreamMetadata(title="Test Track", duration=duration), _is_playing=True
+    )
+
+    reported = AriaCastReceiver._meta_dict(cast("AriaCastReceiver", receiver))["duration_ms"]
+
+    assert reported == duration_ms
+    assert type(reported) is int

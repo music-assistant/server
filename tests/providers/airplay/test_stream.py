@@ -10,7 +10,7 @@ from collections.abc import AsyncGenerator, AsyncIterator, Callable, Coroutine
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from typing import Any, cast
-from unittest.mock import AsyncMock, MagicMock, call, patch
+from unittest.mock import ANY, AsyncMock, MagicMock, call, patch
 
 import pytest
 from music_assistant_models.enums import ContentType, PlaybackState
@@ -69,6 +69,7 @@ def _make_player() -> MagicMock:
     player.protocol = StreamingProtocol.AIRPLAY2
     player.protocol_override = None
     player.volume_level = 40
+    player.native_start_volume = None
     player.device_info.mac_address = "AA:BB:CC:DD:EE:FF"
     player.device_info.ip_address = "192.168.1.50"
     player.device_info.manufacturer = "Acme, Inc."
@@ -804,14 +805,59 @@ async def test_stdout_reader_dispatches_remote_events_once() -> None:
     player = _make_player()
     stream = AirPlayStream(player)
     process = MagicMock()
-    output = "".join(f"[EVENT] remote command={command}\n" for command in AirPlayRemoteCommand)
+    commands = [c for c in AirPlayRemoteCommand if c is not AirPlayRemoteCommand.SKIP]
+    output = "".join(f"[EVENT] remote command={command}\n" for command in commands)
+    output += "[EVENT] remote command=skip interval_ms=30000\n"
     process.read = AsyncMock(side_effect=[output.encode(), b""])
     stream._cli_proc = process
 
     await stream._stdout_reader()
 
     assert player.provider.handle_remote_command.call_args_list == [
-        call(player, command) for command in AirPlayRemoteCommand
+        *(call(player, command) for command in commands),
+        call(player, AirPlayRemoteCommand.SKIP, interval_ms=30000),
+    ]
+
+
+@pytest.mark.parametrize("interval_ms", [30000, -30000])
+def test_parse_remote_skip(interval_ms: int) -> None:
+    """A skip asked of the receiver is dispatched with its distance, negative for a skip back."""
+    player = _make_player()
+    stream = AirPlayStream(player)
+
+    stream._parse_remote_event(f"[EVENT] remote command=skip interval_ms={interval_ms}")
+
+    player.provider.handle_remote_command.assert_called_once_with(
+        player, AirPlayRemoteCommand.SKIP, interval_ms=interval_ms
+    )
+
+
+@pytest.mark.parametrize("arguments", ["", " interval_ms=x", " interval_ms=0"])
+def test_parse_remote_skip_without_an_interval_is_ignored(
+    arguments: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A skip reported without a usable interval is ignored with a warning."""
+    player = _make_player()
+    stream = AirPlayStream(player)
+
+    with caplog.at_level(logging.WARNING):
+        stream._parse_remote_event(f"[EVENT] remote command=skip{arguments}")
+
+    player.provider.handle_remote_command.assert_not_called()
+    assert "Ignoring a remote skip without an interval" in caplog.text
+
+
+def test_a_repeated_remote_skip_is_dispatched_each_time() -> None:
+    """Two skips of the same length are two commands, however close together."""
+    player = _make_player()
+    stream = AirPlayStream(player)
+
+    for _ in range(2):
+        stream._parse_remote_event("[EVENT] remote command=skip interval_ms=30000")
+
+    assert player.provider.handle_remote_command.call_args_list == [
+        call(player, AirPlayRemoteCommand.SKIP, interval_ms=30000),
+        call(player, AirPlayRemoteCommand.SKIP, interval_ms=30000),
     ]
 
 
@@ -1317,7 +1363,8 @@ async def test_cli_command_preserves_timestamp_when_delivery_raises() -> None:
 
 
 @pytest.mark.asyncio
-async def test_delivered_volume_command_arms_the_echo_grace() -> None:
+@pytest.mark.parametrize("command", ["VOLUME=40", "VOLUME_DB=-28.650000"])
+async def test_delivered_volume_command_arms_the_echo_grace(command: str) -> None:
     """
     A delivered volume command makes the player ignore the echo of it.
 
@@ -1329,7 +1376,7 @@ async def test_delivered_volume_command_arms_the_echo_grace() -> None:
     stream._cli_proc = _make_cli_proc()
 
     with patch.object(stream.commands_pipe, "write", new=AsyncMock(return_value=True)):
-        assert await stream.send_cli_command("VOLUME=40") is True
+        assert await stream.send_cli_command(command) is True
 
     player.suppress_volume_reports.assert_called_once_with()
 
@@ -2869,6 +2916,38 @@ async def test_metadata_line_breaks_are_replaced() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("duration", "queue_item_duration", "told"),
+    [(180, None, "180"), (180.0, None, "180"), (180.6, None, "180"), (60, 180.6, "180")],
+    ids=["whole", "whole_as_float", "fraction", "fraction_of_the_queue_item"],
+)
+async def test_metadata_duration_is_sent_in_whole_seconds(
+    duration: float, queue_item_duration: float | None, told: str
+) -> None:
+    """The receiver gets whole seconds, cut like the progress that is sent along with it."""
+    player = _make_player()
+    stream = AirPlayStream(player)
+    stream._cli_proc = _make_cli_proc()
+    metadata = MagicMock(
+        title="Track",
+        artist="Artist",
+        album="Album",
+        duration=duration,
+        queue_item_id="item1",
+        source_id="queue1" if queue_item_duration else None,
+        image_url=None,
+    )
+    player.provider.mass.player_queues.get_item.return_value = MagicMock(
+        streamdetails=None, duration=queue_item_duration
+    )
+
+    with patch.object(stream, "send_cli_command", new_callable=AsyncMock) as send_command:
+        await stream.send_metadata(None, metadata, send_artwork=False)
+
+    assert f"DURATION={told}" in send_command.await_args_list[0].args[0].splitlines()
+
+
+@pytest.mark.asyncio
 async def test_wait_for_connection_pushes_metadata_immediately() -> None:
     """
     Track metadata is pushed the instant the binary can receive it.
@@ -3011,6 +3090,80 @@ async def test_wait_for_connection_sends_volume_when_muted_without_ownership() -
         await stream.wait_for_connection()
 
     send_command.assert_awaited_with("VOLUME=0")
+
+
+@pytest.mark.asyncio
+async def test_wait_for_connection_sends_the_native_level_read_before_connecting() -> None:
+    """
+    A device that sets a level of its own when a session starts gets its native level.
+
+    The level is the one read before the device was reached, not the one it jumped to while
+    the session was set up, and it goes out again 2 seconds later.
+    """
+    player = _make_player()
+    player.owns_volume = False
+    player.volume_muted = False
+    player.native_start_volume = 7
+    stream = AirPlayStream(player)
+    process = MagicMock(closed=False)
+
+    async def start_process() -> None:
+        # the device jumps to a level of its own as the session is set up
+        player.native_start_volume = 60
+
+    def consume_task(awaitable: Any) -> MagicMock:
+        awaitable.close()
+        return MagicMock()
+
+    process.start = AsyncMock(side_effect=start_process)
+    player.provider.mass.create_task.side_effect = consume_task
+    player.provider.mass.call_later = MagicMock()
+    with (
+        patch.object(stream, "_build_cli_args", new_callable=AsyncMock, return_value=["binary"]),
+        patch("music_assistant.providers.airplay.stream.AsyncProcess", return_value=process),
+        patch.object(stream.commands_pipe, "create", new_callable=AsyncMock),
+        patch.object(stream.commands_pipe, "wait_for_reader", new=AsyncMock(return_value=True)),
+        patch.object(stream, "_send_current_metadata", new_callable=AsyncMock),
+        patch.object(stream, "send_cli_command", new_callable=AsyncMock) as send_command,
+    ):
+        await stream.connect()
+        stream._connected.set()
+        await stream.wait_for_connection()
+
+    send_command.assert_awaited_once_with("VOLUME=7")
+    player.provider.mass.call_later.assert_called_once_with(
+        2, stream._resend_native_start_volume, 7, ANY
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("native_level", "commanded", "resent"),
+    [
+        (7, False, True),  # nothing changed
+        (60, False, True),  # the device set a level of its own after the first command
+        (25, True, False),  # a volume command went through Music Assistant meanwhile
+        (None, False, False),  # the player was muted meanwhile
+    ],
+)
+async def test_native_start_volume_goes_out_again_unless_overruled(
+    native_level: int | None, commanded: bool, resent: bool
+) -> None:
+    """The repeat corrects the device itself, but never undoes a volume set meanwhile."""
+    player = _make_player()
+    player.native_start_volume = native_level
+    player.volume_commanded_since = MagicMock(return_value=commanded)
+    stream = AirPlayStream(player)
+
+    with patch.object(stream, "send_cli_command", new_callable=AsyncMock) as send_command:
+        await stream._resend_native_start_volume(7, 123.0)
+
+    if resent:
+        send_command.assert_awaited_once_with("VOLUME=7")
+    else:
+        send_command.assert_not_awaited()
+    if native_level is not None:
+        player.volume_commanded_since.assert_called_once_with(123.0)
 
 
 @pytest.mark.asyncio
@@ -3381,7 +3534,7 @@ async def test_unexpected_death_of_synced_child_schedules_rejoin() -> None:
     leader.set_members.assert_not_called()
     players_controller.cmd_set_members.assert_not_called()
     players_controller.cmd_ungroup.assert_not_called()
-    player.schedule_group_rejoin.assert_called_once_with(["leader", "sibling"])
+    player.schedule_group_rejoin.assert_called_once_with(["leader", "sibling"], None)
     player.set_state_from_stream.assert_called_once_with(
         state=PlaybackState.IDLE, elapsed_time=0, stream=stream
     )
@@ -3401,7 +3554,7 @@ async def test_unexpected_death_of_leader_schedules_rejoin_to_members() -> None:
     player.provider.mass.players.cmd_ungroup.assert_not_called()
     # it leads its members until the controller is done with it
     player.schedule_group_rejoin.assert_called_once_with(
-        ["child1", "child2"], after=player.provider.mass.create_task.return_value
+        ["child1", "child2"], None, after=player.provider.mass.create_task.return_value
     )
     # the controller sets the leader's final state (transfer or dissolve)
     player.set_state_from_stream.assert_not_called()
@@ -3487,7 +3640,7 @@ async def test_unexpected_death_of_static_group_member_drops_member_only() -> No
     leader.set_members.assert_not_called()
     players_controller.cmd_set_members.assert_not_called()
     players_controller.cmd_ungroup.assert_not_called()
-    player.schedule_group_rejoin.assert_called_once_with(["leader"])
+    player.schedule_group_rejoin.assert_called_once_with(["leader"], "syncgroup1")
 
 
 @pytest.mark.asyncio
@@ -4689,6 +4842,7 @@ async def test_unexpected_death_of_a_speaker_takes_its_set_out_of_the_group() ->
     speaker.player = None
     airplay_set = MagicMock(protocol_id="apset", synced_to="leader", group_members=[])
     airplay_set.player.player_id = "plset"
+    airplay_set.player.active_group = "syncgroup1"
     airplay_set.provider = speaker.provider
     speaker.owner = airplay_set
     leader = MagicMock()
@@ -4698,7 +4852,7 @@ async def test_unexpected_death_of_a_speaker_takes_its_set_out_of_the_group() ->
     stream = await _run_unexpected_process_death(speaker)
 
     stream._leave_group.assert_called_once_with(leader.player, "plset")  # type: ignore[attr-defined]
-    airplay_set.schedule_group_rejoin.assert_called_once_with(["leader", "sibling"])
+    airplay_set.schedule_group_rejoin.assert_called_once_with(["leader", "sibling"], "syncgroup1")
     speaker.schedule_group_rejoin.assert_not_called()
     speaker.set_state_from_stream.assert_called_once_with(
         state=PlaybackState.IDLE, elapsed_time=0, stream=stream

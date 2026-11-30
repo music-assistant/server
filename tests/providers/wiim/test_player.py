@@ -1289,6 +1289,23 @@ class TestFirstFollowerJoinRestart:
         assert player.player is not None
         mock_provider.mass.player_queues.seek.assert_awaited_once_with(player.player.player_id, 239)
 
+    async def test_restart_past_the_end_of_a_track_with_a_fraction_seeks_to_a_whole_second(
+        self, mock_provider: MagicMock, mock_wiim_device: MagicMock
+    ) -> None:
+        """The position to resume at stays a whole second below the end of the track."""
+        player = self._make_playing_leader(mock_provider, mock_wiim_device)
+        queue = mock_provider.mass.players.get_active_queue.return_value
+        queue.current_item.duration = 240.6
+        queue.elapsed_time = 239.0
+        queue.elapsed_time_last_updated = time.time() - 3
+        self._restart_on_join(player, mock_wiim_device)
+
+        await self._join(player, ["wiim_uuid:follower"])
+
+        assert player.player is not None
+        mock_provider.mass.player_queues.seek.assert_awaited_once_with(player.player.player_id, 239)
+        assert type(mock_provider.mass.player_queues.seek.await_args.args[1]) is int
+
     async def test_restart_before_a_grouping_error_is_still_resumed(
         self, mock_provider: MagicMock, mock_wiim_device: MagicMock
     ) -> None:

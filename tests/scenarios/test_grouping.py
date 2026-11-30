@@ -14,6 +14,7 @@ from music_assistant_models.errors import (
     PlayerCommandFailed,
     UnsupportedFeaturedException,
 )
+from music_assistant_models.player import PlayerSource
 
 from music_assistant.constants import DEFAULT_POWER_ON_STARTUP_TIME
 from music_assistant.controllers.players.power import EXTERNAL_POWER_OFF_STOP_DELAY
@@ -855,6 +856,123 @@ async def test_a_returning_member_of_a_fixed_group_rejoins_its_leader(
     await _stop(scenario, group_id)
 
 
+async def _fixed_group_without_a_member(
+    scenario: Scenario,
+) -> tuple[FakeProtocol, FakeProtocol, str]:
+    """
+    Play a group with a fixed member list whose member Office dropped off and is back.
+
+    :return: The protocols of Kitchen, which leads the group, and Office, and the id of the group.
+    """
+    _, (kitchen, office, den) = await _speakers(scenario, "Kitchen", "Office", "Den")
+    office.supported_features.add(PlayerFeature.SELECT_SOURCE)
+    await scenario.report(office, source_list=[PlayerSource(id="line_in", name="Line-in")])
+    for speaker in (kitchen, office, den):
+        speaker.supported_features.add(PlayerFeature.POWER)
+        await scenario.report(speaker, powered=True)
+    group = await scenario.mass.players.create_group_player(
+        "sync_group",
+        "Downstairs",
+        [_player_id(scenario, x) for x in (kitchen, office, den)],
+        dynamic=False,
+    )
+    await scenario.play(group.player_id)
+    await scenario.idle()
+    # the leader's device drops the member, which its group takes back two seconds later
+    await scenario.report(kitchen, group_members=["sonos_kitchen", "sonos_den"])
+    await scenario.advance(1)
+    assert _player_id(scenario, office) not in _state(scenario, group.player_id).group_members
+    assert _state(scenario, _player_id(scenario, office)).active_group == group.player_id
+    kitchen.commands.clear()
+    return kitchen, office, group.player_id
+
+
+@pytest.mark.parametrize(
+    "action", ["play", "select_source", "ungroup", "power_off", "power_off_at_device"]
+)
+async def test_a_fixed_group_ends_when_a_member_that_dropped_off_is_taken_out(
+    scenario: Scenario, action: str
+) -> None:
+    """
+    A fixed group plays on all of its members or not at all, also while one of them is out of it.
+
+    :param action: What the user does with the member.
+    """
+    kitchen, office, group_id = await _fixed_group_without_a_member(scenario)
+    office_id = _player_id(scenario, office)
+    players = scenario.mass.players
+
+    if action == "power_off_at_device":
+        await scenario.report(office, powered=False)
+        await scenario.advance(1)
+    else:
+        command = await scenario.command(
+            {
+                "play": lambda: scenario.mass.player_queues.play_media(office_id, TEST_TRACK_URI),
+                "select_source": lambda: players.select_source(office_id, "line_in"),
+                "ungroup": lambda: players.cmd_ungroup(office_id),
+                "power_off": lambda: players.cmd_power(office_id, False),
+            }[action]()
+        )
+        await scenario.advance(1)
+        await command
+
+    assert kitchen.playback_state == PlaybackState.IDLE
+    await scenario.advance(30)
+    assert _state(scenario, group_id).playback_state == PlaybackState.IDLE
+    assert ("set_members", ["sonos_office"], None) not in kitchen.commands
+    assert _state(scenario, office_id).synced_to is None
+    assert _state(scenario, office_id).active_group is None
+    if action == "play":
+        assert office.playback_state == PlaybackState.PLAYING
+        await scenario.command(players.cmd_stop(office_id))
+        await scenario.idle()
+
+
+async def test_a_fixed_group_plays_on_when_a_member_that_dropped_off_can_not_be_reached(
+    scenario: Scenario,
+) -> None:
+    """A member that is gone is free, even if it reads as off, and is taken back once it is back."""
+    kitchen, office, group_id = await _fixed_group_without_a_member(scenario)
+    office_id = _player_id(scenario, office)
+    scenario.expect_log("is not available")
+
+    await scenario.report(office, available=False, powered=False)
+    await scenario.advance(30)
+
+    assert _state(scenario, office_id).active_group is None
+    assert _state(scenario, group_id).playback_state == PlaybackState.PLAYING
+    await scenario.report(office, available=True, powered=True)
+    await scenario.idle()
+    assert _state(scenario, office_id).synced_to == _player_id(scenario, kitchen)
+    await _stop(scenario, group_id)
+
+
+async def test_a_member_of_a_fixed_group_that_plays_something_of_its_own_is_left_alone(
+    scenario: Scenario,
+) -> None:
+    """
+    A member that is taken out at the device and plays is left alone until that ends.
+
+    The others play on.
+    """
+    kitchen, office, group_id = await _fixed_group_without_a_member(scenario)
+    kitchen_id, office_id = _player_id(scenario, kitchen), _player_id(scenario, office)
+    await scenario.report(office, playback_state=PlaybackState.PLAYING, active_source="spotify")
+
+    await scenario.advance(30)
+
+    assert kitchen.commands == []
+    assert _state(scenario, office_id).synced_to is None
+    assert _state(scenario, office_id).active_group is None
+    assert _state(scenario, group_id).playback_state == PlaybackState.PLAYING
+    await scenario.report(office, playback_state=PlaybackState.IDLE, active_source=None)
+    await scenario.report(kitchen, volume_level=20)
+    await scenario.idle()
+    assert _state(scenario, office_id).synced_to == kitchen_id
+    await _stop(scenario, group_id)
+
+
 async def test_an_offline_member_its_leader_still_lists_is_removed(scenario: Scenario) -> None:
     """
     A member that dropped off and that its leader's device still lists is removed on request.
@@ -1038,6 +1156,164 @@ async def test_a_sync_group_whose_members_can_not_group_plays_on_its_first_membe
     assert _state(scenario, office_id).synced_to is None
     assert _grouping_commands(office) == []
     await _stop(scenario, group_id)
+
+
+def _refuse_members(speaker: FakeProtocol) -> None:
+    """Let a speaker refuse every member it is asked to add, as one asked to lead a stereo pair."""
+    set_members = speaker.set_members
+
+    async def _set_members(
+        player_ids_to_add: list[str] | None = None,
+        player_ids_to_remove: list[str] | None = None,
+    ) -> None:
+        if player_ids_to_add:
+            msg = f"Cannot add a member to {speaker.name}"
+            raise PlayerCommandFailed(msg)
+        await set_members(player_ids_to_remove=player_ids_to_remove)
+
+    speaker.set_members = _set_members  # type: ignore[method-assign]
+
+
+async def _play_on_queue(scenario: Scenario, player_id: str) -> None:
+    """Play a track on a player through its queue, letting the clock run for it to start."""
+    await _load_music(scenario)
+    play = await scenario.command(scenario.mass.player_queues.play_media(player_id, TEST_TRACK_URI))
+    await scenario.advance(10)
+    assert play.done()
+    await play
+
+
+@pytest.mark.parametrize("dynamic", [False, True], ids=["fixed", "dynamic"])
+async def test_a_sync_group_whose_leader_refuses_its_members_forgets_that_leader(
+    scenario: Scenario, dynamic: bool
+) -> None:
+    """
+    A sync group whose leader refuses the other members is not formed, and keeps no leader.
+
+    The play fails with the refusal. Once Office is put first in the group's settings, the next
+    play lets Office lead, which takes Kitchen.
+    """
+    _, (kitchen, office) = await _speakers(scenario, "Kitchen", "Office")
+    kitchen_id, office_id = _player_id(scenario, kitchen), _player_id(scenario, office)
+    group_id = await _group(scenario, "sync_group", kitchen_id, office_id, dynamic=dynamic)
+    _refuse_members(kitchen)
+
+    with pytest.raises(PlayerCommandFailed, match="Cannot add a member to Kitchen"):
+        await _play_on_queue(scenario, group_id)
+    await scenario.idle()
+
+    assert _state(scenario, group_id).playback_state == PlaybackState.IDLE
+    assert _state(scenario, group_id).group_members == [kitchen_id, office_id]
+    for member_id in (kitchen_id, office_id):
+        assert _state(scenario, member_id).active_group is None
+        assert _state(scenario, member_id).synced_to is None
+
+    await scenario.configure_player(group_id, group_members=[office_id, kitchen_id])
+    await _play_on_queue(scenario, group_id)
+    await scenario.idle()
+
+    assert _grouping_commands(office) == [("set_members", ["sonos_kitchen"], None)]
+    assert _state(scenario, kitchen_id).synced_to == office_id
+    assert _state(scenario, office_id).active_group == group_id
+    assert _state(scenario, office_id).playback_state == PlaybackState.PLAYING
+    assert _state(scenario, group_id).playback_state == PlaybackState.PLAYING
+    await _stop(scenario, group_id)
+
+
+async def test_a_formed_sync_group_keeps_its_leader_when_it_can_not_take_a_member_back(
+    scenario: Scenario,
+) -> None:
+    """
+    A playing sync group whose leader refuses to take a member back keeps its leader.
+
+    The play that asks for the member fails with the refusal; Kitchen still leads the group.
+    """
+    _, (kitchen, office, den) = await _speakers(scenario, "Kitchen", "Office", "Den")
+    kitchen_id, office_id, den_id = (_player_id(scenario, x) for x in (kitchen, office, den))
+    group_id = await _sync_group(scenario, kitchen_id, office_id, den_id)
+    await scenario.play(group_id)
+    await scenario.idle()
+    # the leader's device drops a member
+    await scenario.report(kitchen, group_members=["sonos_kitchen", "sonos_den"])
+    await scenario.idle()
+    _refuse_members(kitchen)
+
+    play = await scenario.command(scenario.mass.player_queues.play_media(group_id, TEST_TRACK_URI))
+    await scenario.advance(1)
+    assert play.done()
+    with pytest.raises(PlayerCommandFailed, match="Cannot add a member to Kitchen"):
+        await play
+
+    assert _state(scenario, group_id).group_members == [kitchen_id, den_id]
+    assert _state(scenario, den_id).synced_to == kitchen_id
+    for member_id in (kitchen_id, den_id):
+        assert _state(scenario, member_id).active_group == group_id
+    await _stop(scenario, group_id)
+
+
+async def test_a_sync_group_whose_leader_refuses_a_member_lets_the_ones_it_took_go(
+    scenario: Scenario,
+) -> None:
+    """
+    A sync group whose leader took one member and refuses another lets the first one go again.
+
+    Kitchen takes Office over AirPlay and then refuses Den on its own protocol: the play fails,
+    Office is released and no speaker is left playing through an output of the group.
+    """
+    sonos = await scenario.add_provider("sonos")
+    wiim = await scenario.add_provider("wiim")
+    airplay = await scenario.add_provider("airplay")
+    kitchen = sonos.protocol(
+        "sonos_kitchen",
+        "Kitchen",
+        identifiers=_device(50),
+        supported_features=set(GROUPING),
+        can_group_with={"sonos_den"},
+    )
+    den = sonos.protocol(
+        "sonos_den",
+        "Den",
+        identifiers=_device(52),
+        supported_features=set(GROUPING),
+        can_group_with={"sonos_kitchen"},
+    )
+    office = wiim.protocol("wiim_office", "Office", identifiers=_device(51))
+    kitchen_airplay = airplay.protocol(
+        "airplay_kitchen",
+        "Kitchen",
+        role="audio",
+        identifiers=_device(50),
+        supported_features=set(GROUPING),
+        can_group_with={"airplay_office"},
+    )
+    office_airplay = airplay.protocol(
+        "airplay_office",
+        "Office",
+        role="audio",
+        identifiers=_device(51),
+        supported_features=set(GROUPING),
+        can_group_with={"airplay_kitchen"},
+    )
+    for protocol in (kitchen, kitchen_airplay, office, office_airplay, den):
+        await scenario.register(protocol)
+    await scenario.idle()
+    kitchen_id, office_id, den_id = (_player_id(scenario, x) for x in (kitchen, office, den))
+    group_id = await _group(scenario, "sync_group", kitchen_id, office_id, den_id, dynamic=False)
+    _refuse_members(kitchen)
+
+    with pytest.raises(PlayerCommandFailed, match="Cannot add a member to Kitchen"):
+        await _play_on_queue(scenario, group_id)
+    await scenario.idle()
+
+    assert _grouping_commands(kitchen_airplay) == [
+        ("set_members", ["airplay_office"], None),
+        ("set_members", None, ["airplay_office"]),
+    ]
+    assert _state(scenario, group_id).group_members == [kitchen_id, office_id, den_id]
+    for member_id in (kitchen_id, office_id, den_id):
+        assert _state(scenario, member_id).active_group is None
+        assert _state(scenario, member_id).synced_to is None
+        assert _active_output(scenario, member_id) is None
 
 
 async def test_a_sync_group_whose_leader_leaves_is_led_by_a_member_that_can_group_with_the_others(

@@ -12,8 +12,10 @@ from music_assistant_models.media_items import AudioFormat
 
 from music_assistant.helpers import audio as audio_helper
 from music_assistant.helpers.audio import (
+    audio_source_head_start,
     build_concat_filelist,
     calculate_content_length,
+    create_streaming_wave_header,
     get_output_format_key,
     parse_loudnorm,
     realtime_pcm_pacer,
@@ -45,6 +47,25 @@ def test_mp3_content_length_uses_encoder_bitrate() -> None:
         AudioFormat(content_type=ContentType.MP3),
         seconds,
     ) == int(((DEFAULT_MP3_BIT_RATE * 1000) / 8) * seconds)
+
+
+def test_wav_content_length_counts_its_header() -> None:
+    """A WAV stream is its samples behind a header of 44 bytes."""
+    wav = AudioFormat(content_type=ContentType.WAV, sample_rate=48000, bit_depth=24)
+    pcm = AudioFormat(content_type=ContentType.PCM_S24LE, sample_rate=48000, bit_depth=24)
+
+    assert calculate_content_length(wav, 10) == 44 + 10 * 48000 * 6
+    assert calculate_content_length(pcm, 10) == 10 * 48000 * 6
+    assert len(create_streaming_wave_header(wav)) == 44
+
+
+def test_uncompressed_length_of_a_duration_with_a_fraction_ends_on_a_frame() -> None:
+    """A length with a fraction of a second never ends inside a frame."""
+    pcm = AudioFormat(
+        content_type=ContentType.from_bit_depth(16), sample_rate=44100, bit_depth=16, channels=2
+    )
+    assert calculate_content_length(pcm, 275.243) == int(44100 * 275.243) * 4
+    assert calculate_content_length(pcm, 275.243) % 4 == 0
 
 
 def test_build_concat_filelist_plain_paths() -> None:
@@ -178,6 +199,131 @@ async def test_realtime_pcm_pacer_grants_bounded_initial_burst() -> None:
     # than realtime (burst granted) but still paced (not instant). Bounds are
     # deliberately wide to stay robust on loaded CI runners.
     assert 0.3 < elapsed < 0.9
+
+
+# 8 kHz 16 bit mono: 16000 bytes a second, in frames of 2 bytes
+_HEAD_START_FORMAT = AudioFormat(
+    content_type=ContentType.PCM_S16LE, sample_rate=8000, bit_depth=16, channels=1
+)
+_BYTES_PER_SECOND = 16000
+
+
+def _silence(seconds: float) -> bytes:
+    """Return the given seconds of silence in the head start test format."""
+    return bytes(int(seconds * _BYTES_PER_SECOND))
+
+
+def _audio(seconds: float) -> bytes:
+    """Return the given seconds of audio (no silence) in the head start test format."""
+    return b"\x01" * int(seconds * _BYTES_PER_SECOND)
+
+
+async def test_a_head_start_opens_the_stream_with_silence() -> None:
+    """The stream starts with the head start in silence, then the audio of the source."""
+
+    async def _source() -> AsyncGenerator[bytes]:
+        for _ in range(3):
+            yield _audio(0.05)
+
+    out = [chunk async for chunk in audio_source_head_start(_source(), _HEAD_START_FORMAT, 0.2)]
+
+    assert out == [_silence(0.2), _audio(0.05), _audio(0.05), _audio(0.05)]
+
+
+async def test_a_gap_in_the_source_is_topped_up_with_silence() -> None:
+    """A source that stays silent longer than its lead gets silence until it plays again."""
+
+    async def _source() -> AsyncGenerator[bytes]:
+        yield _audio(0.05)
+        await asyncio.sleep(0.5)
+        yield _audio(0.05)
+
+    out = [chunk async for chunk in audio_source_head_start(_source(), _HEAD_START_FORMAT, 0.2)]
+
+    assert out[:2] == [_silence(0.2), _audio(0.05)]
+    assert out[-1] == _audio(0.05)
+    top_ups = out[2:-1]
+    assert top_ups
+    assert all(not any(chunk) and len(chunk) % 2 == 0 for chunk in top_ups)
+    # each comes once the lead fell under half the head start, and brings it back up
+    assert sum(len(chunk) for chunk in top_ups) / _BYTES_PER_SECOND >= 0.3
+
+
+async def test_a_source_slower_than_real_time_is_kept_ahead_with_silence() -> None:
+    """The lead a slow source loses is made up with silence before it runs out."""
+
+    async def _source() -> AsyncGenerator[bytes]:
+        # half the speed of real time
+        for _ in range(8):
+            await asyncio.sleep(0.1)
+            yield _audio(0.05)
+
+    loop = asyncio.get_running_loop()
+    started = loop.time()
+    handed_over = 0
+    leads: list[float] = []
+    silence_s = 0.0
+    async for chunk in audio_source_head_start(_source(), _HEAD_START_FORMAT, 0.2):
+        handed_over += len(chunk)
+        leads.append(handed_over / _BYTES_PER_SECOND - (loop.time() - started))
+        if not any(chunk):
+            silence_s += len(chunk) / _BYTES_PER_SECOND
+
+    # loose bounds for a loaded test runner: the lead never runs out, silence made up for it
+    assert min(leads) > 0.05
+    assert silence_s >= 0.2 + 0.2
+
+
+async def test_silence_never_lands_inside_a_frame() -> None:
+    """The part of a chunk short of a whole frame waits for the rest of that frame."""
+
+    async def _source() -> AsyncGenerator[bytes]:
+        yield b"\x01\x02\x03"
+        await asyncio.sleep(0.2)
+        yield b"\x04"
+
+    out = [chunk async for chunk in audio_source_head_start(_source(), _HEAD_START_FORMAT, 0.2)]
+
+    assert all(len(chunk) % 2 == 0 for chunk in out)
+    assert [chunk for chunk in out if any(chunk)] == [b"\x01\x02", b"\x03\x04"]
+    assert out.index(b"\x03\x04") > out.index(b"\x01\x02") + 1
+
+
+@pytest.mark.parametrize(
+    ("pcm_format", "head_start"),
+    [
+        (_HEAD_START_FORMAT, 0),
+        (AudioFormat(content_type=ContentType.MP3, sample_rate=8000, bit_depth=16), 0.2),
+    ],
+    ids=["no_head_start", "not_pcm"],
+)
+async def test_without_a_head_start_the_stream_is_left_as_it_comes(
+    pcm_format: AudioFormat, head_start: float
+) -> None:
+    """No silence goes in, and no chunk is cut to frames."""
+    chunks = [b"\x01\x02\x03", b"\x04", b"\x05\x06"]
+
+    async def _source() -> AsyncGenerator[bytes]:
+        for chunk in chunks:
+            yield chunk
+
+    out = [chunk async for chunk in audio_source_head_start(_source(), pcm_format, head_start)]
+
+    assert out == chunks
+
+
+async def test_an_error_of_the_source_reaches_the_stream_consumer() -> None:
+    """A failing source fails the stream instead of ending it in silence."""
+
+    async def _source() -> AsyncGenerator[bytes]:
+        yield _audio(0.05)
+        raise RuntimeError("source failed")
+
+    stream = audio_source_head_start(_source(), _HEAD_START_FORMAT, 0.2)
+    assert await anext(stream) == _silence(0.2)
+    assert await anext(stream) == _audio(0.05)
+    with pytest.raises(RuntimeError, match="source failed"):
+        await anext(stream)
 
 
 def test_the_content_length_key_moves_with_the_encoder_settings(

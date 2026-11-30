@@ -543,7 +543,7 @@ class CueSheetHandler:
             },
             track_number=cue_track.number,
             disc_number=ctx.disc_number,
-            duration=round(duration),
+            duration=duration,
             date_added=ctx.date_added,
         )
 

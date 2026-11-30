@@ -28,10 +28,8 @@ from music_assistant_models.errors import (
 from music_assistant_models.player import PlayerSource
 
 from music_assistant.constants import (
-    CONF_ENTRY_PREFER_WAV_FOR_LIVE_SOURCES_DEFAULT_ENABLED,
-    CONF_ENTRY_REQUIRES_FIXED_CONTENT_LENGTH_ENFORCED,
     EXTERNAL_PAUSE_IDLE_TIMEOUT,
-    create_output_codec_config_entry,
+    PlaybackQuality,
 )
 from music_assistant.helpers.config_entries import PLAYBACK_TARGET_TYPES
 from music_assistant.models.player import DeviceInfo, Player, PlayerMedia
@@ -300,18 +298,29 @@ class YandexStationPlayer(PlayerProtocol):
         if device_id := device_info.get("quasar_info", {}).get("device_id"):
             self._attr_device_info.add_identifier(IdentifierType.UUID, device_id)
 
+    @property
+    def requires_content_length(self) -> bool:
+        """Return if the Station needs a Content-Length on a stream that has no length."""
+        return True
+
     async def async_setup(self) -> None:
         """Set up the Glagol WebSocket connection."""
         self.glagol.update_handler = self._on_glagol_update
         await self.glagol.start()
 
-    async def get_config_entries(self) -> list[ConfigEntry]:
-        """
-        Return player-specific config entries.
+    @property
+    def default_playback_quality(self) -> PlaybackQuality:
+        """Return the playback quality level to use when the user picked none."""
+        # WAV for prompt queue playback
+        return PlaybackQuality.LOSSLESS_UNCOMPRESSED
 
-        Default to WAV for prompt queue and live-source playback, with the
-        fixed content length required by the Station.
-        """
+    @property
+    def default_live_source_quality(self) -> PlaybackQuality:
+        """Return the uncompressed level, which plays a live source with the shortest delay."""
+        return PlaybackQuality.LOSSLESS_UNCOMPRESSED
+
+    async def get_config_entries(self) -> list[ConfigEntry]:
+        """Return player-specific config entries."""
         # List players that can receive a redirected track.  We dispatch
         # the handoff via ``mass.player_queues.play_media(queue_id=...)``
         # which routes through the per-player queue and works on any
@@ -336,9 +345,6 @@ class YandexStationPlayer(PlayerProtocol):
             key=lambda o: (o.title or "").lower(),
         )
         return [
-            create_output_codec_config_entry(default_value="wav"),
-            CONF_ENTRY_PREFER_WAV_FOR_LIVE_SOURCES_DEFAULT_ENABLED,
-            CONF_ENTRY_REQUIRES_FIXED_CONTENT_LENGTH_ENFORCED,
             CONF_ENTRY_VOICE_CONTROL,
             ConfigEntry(
                 key=CONF_INTERCEPT_ENABLED,
@@ -860,7 +866,7 @@ class YandexStationPlayer(PlayerProtocol):
                     result = await self.glagol.send({"command": "setVolume", "volume": 0.0})
                     _raise_if_failed(result, "alice-remute")
                     self._station_muted_by_intercept = True
-                except Exception as exc:
+                except PlayerCommandFailed as exc:
                     _LOGGER.debug("[%s] alice-remute failed: %s", self.protocol_id, exc)
             if alice.ended is not None:
                 self._station_unmuted_for_phrase = False
@@ -907,7 +913,7 @@ class YandexStationPlayer(PlayerProtocol):
                 {"command": "setVolume", "volume": self._saved_station_volume / 100}
             )
             _raise_if_failed(result, "alice-unmute")
-        except Exception as exc:
+        except PlayerCommandFailed as exc:
             _LOGGER.debug("[%s] alice-unmute failed: %s", self.protocol_id, exc)
             return False
         self._station_muted_by_intercept = False
@@ -988,7 +994,7 @@ class YandexStationPlayer(PlayerProtocol):
                 item_id=parsed_id,
                 provider_instance_id_or_domain="yandex_music",
             )
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - any lookup failure leaves the station playing
             _LOGGER.warning(
                 "[%s] intercept resolve failed for %r: %s",
                 self.protocol_id,
@@ -1040,7 +1046,7 @@ class YandexStationPlayer(PlayerProtocol):
                 media=track_uri,
                 option=QueueOption.REPLACE,
             )
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - any failed handoff must unmute the station
             _LOGGER.warning(
                 "[%s] intercept handoff failed for %r: %s",
                 self.protocol_id,
@@ -1077,7 +1083,7 @@ class YandexStationPlayer(PlayerProtocol):
         try:
             result = await self.glagol.send({"command": "setVolume", "volume": vol_pct / 100})
             _raise_if_failed(result, "restore_volume")
-        except Exception as exc:
+        except PlayerCommandFailed as exc:
             _LOGGER.warning(
                 "[%s] failed to restore Station volume to %s%%: %s",
                 self.protocol_id,
@@ -1211,7 +1217,7 @@ class YandexStationPlayer(PlayerProtocol):
             return
         try:
             await self.mass.players.cmd_pause(target_id)
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - target player errors vary, state is reset after
             _LOGGER.warning(
                 "[%s] intercept: cmd_pause(%s) failed: %s",
                 self.protocol_id,

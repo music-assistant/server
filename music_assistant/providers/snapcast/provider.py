@@ -105,6 +105,17 @@ class SnapCastProvider(PlayerProvider):
         return getattr(self, "_snapcast_stream_format", DEFAULT_SNAPCAST_FORMAT)
 
     @property
+    def transport_codec(self) -> str | None:
+        """
+        Return the codec the built-in Snapserver sends to its clients.
+
+        None when an external Snapserver is used: its codec is not set by Music Assistant.
+        """
+        if not self._use_builtin_server:
+            return None
+        return str(self._snapcast_server_transport_codec)
+
+    @property
     def queue_control_available(self) -> bool:
         """
         Return whether queue-based control scripts are available.
@@ -560,9 +571,8 @@ class SnapCastProvider(PlayerProvider):
                 # Make sure to close socket servers before
                 # shutting down the snapcast server.
                 #
-                # The snapserver doesn't always cleanup the control script processes
-                # properly. We do it explicitly when closing a socket server.
-                # Should be fixed on the server side, though.
+                # Snapserver versions older than 0.35 don't always cleanup the control
+                # script processes properly. We do it explicitly when closing a socket server.
                 for stream_name in list(self._snapcast_ma_streams):
                     await self.delete_ma_stream(stream_name)
                 self._snapcast_ma_streams.clear()
