@@ -105,6 +105,10 @@ class AnnouncementFeature(Enum):
     """
     The player lines up its start with the other members of a group announcement.
 
+    It also plays the clip in place: it stays in its group, and keeps its own members,
+    while the clip plays. Such a player announces under its own lock alone, so
+    announcements to several members of one group play at the same time.
+
     A player reporting this is expected to also report SUPPORTS_VOLUME, so a group
     announcement that fans out to its members is never diverted to the builtin path.
     """
