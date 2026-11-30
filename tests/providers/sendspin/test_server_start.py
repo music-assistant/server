@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import errno
 import pathlib
 import socket
@@ -10,6 +11,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 from music_assistant_models.errors import SetupFailedError
 
 from music_assistant.constants import CONF_ENTRY_MANUAL_DISCOVERY_IPS
+from music_assistant.controllers.webserver.controller import CONF_SERVER_NAME
 from music_assistant.providers.sendspin import provider as provider_module
 from music_assistant.providers.sendspin.constants import DEFAULT_SERVER_PORT
 from music_assistant.providers.sendspin.provider import SendspinProvider
@@ -106,6 +108,19 @@ async def test_server_start_success_connects_manual_clients() -> None:
     mass.call_later.assert_not_called()
     server_api.connect_to_client.assert_called_once()
     server_api.close.assert_awaited_once()
+
+
+async def test_server_rename_reaches_the_sendspin_server(tmp_path: pathlib.Path) -> None:
+    """Renaming the Music Assistant server renames the running Sendspin server."""
+    async with full_mass_context(tmp_path) as mass:
+        sendspin = mass.get_provider("sendspin")
+        assert isinstance(sendspin, SendspinProvider)
+
+        await mass.config.save_core_config("webserver", {CONF_SERVER_NAME: "Kitchen"})
+
+        async with asyncio.timeout(5):
+            while sendspin.server_api.name != "Kitchen":
+                await asyncio.sleep(0.01)
 
 
 async def test_full_boot_does_not_depend_on_the_default_sendspin_port(
