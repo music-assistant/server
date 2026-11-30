@@ -5663,19 +5663,16 @@ class StreamsAudio:
                         audio_buffer is not None
                         # the length a provider reported for its own audio stands
                         and audio_buffer.source_duration is None
-                        and (seek_position or not requested_seek_position)
-                    ):
-                        # a source that took the seek itself may report only what it delivers
-                        audio_buffer.source_duration = _reported_source_length(ffmpeg_proc)
-                    if (
-                        audio_buffer is not None
-                        and audio_buffer.source_duration is None
-                        # a seek that only lands near its position leaves more audio, or
-                        # less, than the length of the whole item tells
+                        # the length of the whole item only tells what follows where the
+                        # stream is known to start: a seek by byte offset lands near its
+                        # position, and a source that took the seek itself may report only
+                        # what it delivers
                         and (ffmpeg_seek_position or not requested_seek_position)
                     ):
-                        remembered_length = _lookup_result(length_lookup)
-                        audio_buffer.source_duration = remembered_length
+                        audio_buffer.source_duration = _reported_source_length(ffmpeg_proc)
+                        if audio_buffer.source_duration is None:
+                            remembered_length = _lookup_result(length_lookup)
+                            audio_buffer.source_duration = remembered_length
                     logger.debug(
                         "First chunk received after %.2f seconds (codec detected: %s)",
                         mass.loop.time() - stream_start,

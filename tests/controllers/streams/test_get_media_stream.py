@@ -897,21 +897,29 @@ async def test_get_media_stream_tells_its_buffer_the_length_the_source_reports(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("make_streamdetails", "expected"),
+    [(lambda: _file_track_streamdetails(), 387), (lambda: _seekable_streamdetails(), None)],
+    ids=["to-the-position", "by-byte-offset"],
+)
 async def test_get_media_stream_tells_its_buffer_the_whole_length_after_ffmpeg_seeked(
     monkeypatch: pytest.MonkeyPatch,
     patch_two_minute_ffmpeg: type[_TwoMinuteFFMpeg],
+    make_streamdetails: Callable[[], StreamDetails],
+    expected: float | None,
 ) -> None:
-    """A source that ffmpeg seeks in still reports the length of the whole item."""
+    """A source that ffmpeg seeks in reports the length of the whole item, where the seek is exact."""
     monkeypatch.setattr(patch_two_minute_ffmpeg, "reported_duration", 387)
-    streamdetails = _seekable_streamdetails()
 
     source_duration = await _source_duration_at_first_audio(
-        _make_audio_controller(), streamdetails, seek_position=60
+        _make_audio_controller(), make_streamdetails(), seek_position=60
     )
 
     assert patch_two_minute_ffmpeg.last_instance is not None
     assert "-ss" in (patch_two_minute_ffmpeg.last_instance.extra_input_args or [])
-    assert source_duration == 387
+    # a seek by byte offset may land before the position, with more audio to come than
+    # the length of the whole item leaves
+    assert source_duration == expected
 
 
 @pytest.mark.asyncio
