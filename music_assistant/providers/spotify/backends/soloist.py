@@ -210,6 +210,10 @@ _DRAIN_QUIET_S: Final[float] = 0.05
 # reported moment of the track change trails that by the capture pipeline. A
 # length further off than this from the reported moment is not trusted.
 _MAX_CUT_SKEW_S: Final[float] = 1.0
+# Into the track that follows it on its album the engine plays on without a break:
+# it renders no switch silence, and reports the change up to this long before the
+# capture reaches the end of the current track (measured 2.38-2.65 s).
+_MAX_GAPLESS_LEAD_S: Final[float] = 3.0
 # An item queued earlier than about the account's crossfade length plus 9 s before
 # the current one ends is crossfaded into, by the account's own Spotify setting
 # (which overrides the off written into the prefs). Queued this close to the end,
@@ -832,26 +836,48 @@ class _Item:
         self.streaming = True
         self.unclaimed_since = None
 
-    def end_offset(self, event_offset: int) -> int:
+    def ends_gapless(self, event_offset: int) -> bool:
+        """
+        Return whether the engine plays on into the item that follows without a break.
+
+        :param event_offset: Where the capture stood when the engine reported
+            the item that follows.
+        """
+        # a length that may be rounded cannot tell that report from a track cut short
+        if not self.length_exact or (exact := self._exact_end()) is None:
+            return False
+        ahead = exact - event_offset
+        return (
+            _MAX_CUT_SKEW_S * _BYTES_PER_SECOND < ahead <= _MAX_GAPLESS_LEAD_S * _BYTES_PER_SECOND
+        )
+
+    def end_offset(self, event_offset: int, *, gapless: bool = False) -> int:
         """
         Return the capture offset at which the item ends.
 
         :param event_offset: Where the capture stood when the engine reported
             the item's end, back-dated by how far the engine was into the next one.
+        :param gapless: Whether the engine plays on into the next item without a
+            break, which it reports ahead of the capture.
         """
         offset = event_offset
-        if self.engine_duration_ms is not None:
-            frames = round(
-                (self.engine_duration_ms - self.seek_target_ms) * CAPTURE_SAMPLE_RATE / 1000
-            )
-            lead = min(self.shaper.lead_skipped, self._max_counted_lead)
-            exact = self.align_skip + lead + frames * _FRAME_BYTES
-            if abs(exact - event_offset) <= _MAX_CUT_SKEW_S * _BYTES_PER_SECOND:
-                offset = exact
+        exact = self._exact_end()
+        if exact is not None and (
+            gapless or abs(exact - event_offset) <= _MAX_CUT_SKEW_S * _BYTES_PER_SECOND
+        ):
+            offset = exact
         # what was read already cannot be taken back
         offset = max(offset, self.raw_read)
         # the next item starts on a whole frame
         return self.align_skip + -(-(offset - self.align_skip) // _FRAME_BYTES) * _FRAME_BYTES
+
+    def _exact_end(self) -> int | None:
+        """Return the capture offset at which the item's audio ends, when the engine gave its length."""
+        if self.engine_duration_ms is None:
+            return None
+        frames = round((self.engine_duration_ms - self.seek_target_ms) * CAPTURE_SAMPLE_RATE / 1000)
+        lead = min(self.shaper.lead_skipped, self._max_counted_lead)
+        return self.align_skip + lead + frames * _FRAME_BYTES
 
 
 class _EngineRun:
@@ -1948,11 +1974,13 @@ class _EngineRun:
             if item is not None:
                 self._finish_delivery(item)
 
-    def _end_item(self, past_end_ms: int = 0) -> None:
+    def _end_item(self, past_end_ms: int = 0, *, fed_follows: bool = False) -> bool:
         """
         Have the capture end the current item where the engine left it.
 
         :param past_end_ms: How far the engine reported to be into what follows.
+        :param fed_follows: Whether the engine moved on to the item queued on it.
+        :return: Whether the engine plays on into what follows without a break.
         """
         item = self._item
         self._pending_feed = None
@@ -1961,13 +1989,17 @@ class _EngineRun:
             + _unread_fifo_bytes(self._transport)
             - round(past_end_ms * _BYTES_PER_SECOND / 1000)
         )
-        item.end_at = item.end_offset(reported_at)
+        # the engine only plays on into the item queued on it; anything else
+        # reported ahead of the item's end cut it short
+        gapless = fed_follows and item.ends_gapless(reported_at)
+        item.end_at = item.end_offset(reported_at, gapless=gapless)
         self.logger.debug(
             "%s ends %.3f s into its capture (reported at %.3f s)",
             item.spotify_uri,
             item.end_at / _BYTES_PER_SECOND,
             reported_at / _BYTES_PER_SECOND,
         )
+        return gapless
 
     async def _end_short_of_cut(self) -> None:
         """End the last item the engine was given when the paused engine stopped short of its cut."""
@@ -1981,7 +2013,7 @@ class _EngineRun:
             or self._moving
             # an exact length moves the cut at most this far past the engine's report;
             # a bigger gap is a stalled engine, left to the stall timeout
-            or item.end_at - item.raw_read > _MAX_CUT_SKEW_S * _BYTES_PER_SECOND
+            or item.end_at - item.raw_read > _MAX_GAPLESS_LEAD_S * _BYTES_PER_SECOND
         ):
             return
         # a paused engine writes nothing more: the rest of the cut never comes
@@ -2246,11 +2278,11 @@ class _EngineRun:
             return
         if self._item.ended:
             return
-        upcoming = self._new_item(fed.spotify_uri, 0, switched=True)
+        gapless = self._end_item(position_ms, fed_follows=True)
+        upcoming = self._new_item(fed.spotify_uri, 0, switched=True, gapless=gapless)
         upcoming.fed = True
         upcoming.started.set()
         self._next = upcoming
-        self._end_item(position_ms)
 
     def _unplayed_fed_item(self) -> _Item | None:
         """Return the item the engine moved on to from its queue, while none of its audio arrived."""
@@ -2277,19 +2309,26 @@ class _EngineRun:
             self._end_item()
         self._release_item_waiters(item)
 
-    def _new_item(self, spotify_uri: str, seek_position_ms: int, *, switched: bool) -> _Item:
+    def _new_item(
+        self, spotify_uri: str, seek_position_ms: int, *, switched: bool, gapless: bool = False
+    ) -> _Item:
         """
         Return the state of an item the engine moves to.
 
         :param spotify_uri: Canonical Spotify URI of the item.
         :param seek_position_ms: Position the item starts from.
         :param switched: Whether the engine switched tracks to get there.
+        :param gapless: Whether the engine played on into it without a break.
         """
+        max_lead_trim_s = _MAX_SWITCH_TRIM_S if switched else _MAX_LEAD_TRIM_S
+        if gapless:
+            # its capture starts on its first sample: any silence there is its own
+            max_lead_trim_s = 0.0
         item = _Item(
             spotify_uri,
             seek_position_ms,
             None,
-            max_lead_trim_s=_MAX_SWITCH_TRIM_S if switched else _MAX_LEAD_TRIM_S,
+            max_lead_trim_s=max_lead_trim_s,
             max_counted_lead_s=_MAX_SWITCH_GAP_S if switched else None,
         )
         if self._engine_length is not None and self._engine_length[0] == spotify_uri:
