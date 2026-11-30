@@ -29,7 +29,7 @@ from auntie_sounds.models import PodcastEpisode as SoundsPodcastEpisode
 from auntie_sounds.playback import PlayStatus
 from auntie_sounds.schedule import catch_up_dates, schedule_dates
 from music_assistant_models.enums import MediaType, QueueOption
-from music_assistant_models.errors import MediaNotFoundError
+from music_assistant_models.errors import MediaNotFoundError, MusicAssistantError
 from music_assistant_models.media_items import (
     BrowseFolder,
     PodcastEpisode,
@@ -356,6 +356,79 @@ class TestLibraryPodcasts:
             ("p02pc9pj", "Curious Cases"),
             ("b006qykl", "In Our Time"),
         ]
+
+
+class TestPodcastEpisodePositions:
+    """Tests for the position of each episode within its podcast."""
+
+    async def test_positions_run_oldest_to_newest(self, provider: BBCSoundsProvider) -> None:
+        """Test episodes listed out of date order are positioned by their release dates."""
+        _mock(provider.client.content).get_podcast.return_value = Podcast(
+            id="brand_pid",
+            titles=Titles(primary="Curious Cases"),
+            sub_items=[
+                SoundsPodcastEpisode(
+                    id=pid,
+                    pid=pid,
+                    titles=Titles(primary="Curious Cases", tertiary=pid),
+                    release={"date": released},
+                    container=Podcast(id="brand_pid", titles=Titles(primary="Curious Cases")),
+                )
+                for pid, released in [
+                    ("middle_pid", "2026-10-10T06:00:00Z"),
+                    ("newest_pid", "2026-10-17T06:00:00Z"),
+                    ("oldest_pid", "2026-10-03T06:00:00Z"),
+                ]
+            ],
+        )
+
+        episodes = [episode async for episode in provider.get_podcast_episodes("brand_pid")]
+
+        assert [(episode.item_id, episode.position) for episode in episodes] == [
+            ("middle_pid", 2),
+            ("newest_pid", 3),
+            ("oldest_pid", 1),
+        ]
+
+
+@pytest.mark.usefixtures("cache_tasks")
+class TestLookupErrors:
+    """Tests for the API's errors being raised as Music Assistant's own when looking up an item."""
+
+    @pytest.mark.parametrize(
+        ("lookup", "service", "api_call"),
+        [
+            ("get_podcast", "content", "get_podcast"),
+            ("get_radio", "stations", "get_station"),
+            ("get_podcast_episode", "content", "get_by_pid"),
+        ],
+        ids=["podcast", "radio", "episode"],
+    )
+    @pytest.mark.parametrize(
+        ("api_error", "expected_error"),
+        [
+            (exceptions.NotFoundError("Not found"), MediaNotFoundError),
+            (exceptions.SoundsException("Server error"), MusicAssistantError),
+        ],
+        ids=["not_found", "other_error"],
+    )
+    async def test_api_errors_are_mapped(
+        self,
+        provider: BBCSoundsProvider,
+        lookup: str,
+        service: str,
+        api_call: str,
+        api_error: exceptions.SoundsException,
+        expected_error: type[MusicAssistantError],
+    ) -> None:
+        """Test a missing item is MediaNotFoundError, and any other API error MusicAssistantError."""
+        getattr(_mock(getattr(provider.client, service)), api_call).side_effect = api_error
+
+        with pytest.raises(MusicAssistantError) as raised:
+            await getattr(provider, lookup)("pid")
+
+        # MediaNotFoundError is a MusicAssistantError, so check the exact type
+        assert raised.type is expected_error
 
 
 class TestMenuActionsListenFromStart:

@@ -271,10 +271,6 @@ class StationConverter(BaseConverter):
             item_id=station.item_id,
             provider=station.provider,
             audio_format=_audio_format(source_obj.stream),
-            data={
-                "provider": self.context.provider.instance_id,
-                "station": station.item_id,
-            },
         )
 
     async def convert(self, source_obj: Any) -> Radio:
@@ -353,7 +349,6 @@ class PodcastConverter(BaseConverter):
             stream_details = StreamDetails(
                 stream_metadata=StreamMetadata(
                     title=episode.name,
-                    uri=source_obj.stream,
                 ),
                 media_type=MediaType.PODCAST_EPISODE,
                 stream_type=StreamType.HLS,
@@ -364,8 +359,6 @@ class PodcastConverter(BaseConverter):
                 allow_seek=True,
                 can_seek=True,
                 duration=(episode.duration or None),
-                seek_position=(int(episode.position) if episode.position else 0),
-                seconds_streamed=(int(episode.position) if episode.position else 0),
             )
         elif episode and isinstance(episode, Track) and source_obj.stream:
             if source_obj.network and source_obj.network.id == "bbc_webonly":
@@ -373,7 +366,7 @@ class PodcastConverter(BaseConverter):
             else:
                 title = programme_source(source_obj) or ""
 
-            metadata = StreamMetadata(title=title, uri=source_obj.stream)
+            metadata = StreamMetadata(title=title)
             if episode.metadata.images:
                 metadata.image_url = episode.metadata.images[0].path
 
@@ -408,10 +401,7 @@ class PodcastConverter(BaseConverter):
     async def _convert_podcast(self, podcast: Podcast | RadioSeries) -> MAPodcast:
         name = self._get_attr(podcast, "titles.primary") or self._get_attr(podcast, "title")
         description = self._get_synopsis(podcast)
-        image_url = self._get_attr(podcast, "image_url") or self._get_attr(
-            podcast, "sub_items.image_url"
-        )
-
+        image_url = podcast.image_url
         metadata = ImageProvider.create_metadata_with_image(
             image_url, self.context.provider.instance_id, description
         )
@@ -724,57 +714,16 @@ class Adaptor:
         context = self._create_context(force_type=MAPodcastEpisode)
         return await LiveProgrammeConverter(context).convert(programme)
 
-    def _get_provider_mapping(self, item_id: str) -> ProviderMapping:
-        return ProviderMapping(
-            item_id=item_id,
-            provider_domain=self.provider.domain,
-            provider_instance=self.provider.instance_id,
-        )
-
-    def _create_context(
-        self,
-        path_parts: list[str] | None = None,
-        force_type: (
-            type[
-                Track
-                | Radio
-                | MAPodcast
-                | MAPodcastEpisode
-                | BrowseFolder
-                | RecommendationFolder
-                | RecommendedMenuItem
-            ]
-            | None
-        ) = None,
-        title_parts: TitleParts = TitleParts.LISTING,
-    ) -> Context:
-        return Context(
-            provider=self.provider,
-            path_parts=path_parts,
-            force_type=force_type,
-            title_parts=title_parts,
-        )
-
-    async def new_streamable_object(
-        self,
-        source_obj: SoundsTypes | None,
-        force_type: type[Track | Radio | MAPodcastEpisode] | None = None,
-        path_parts: list[str] | None = None,
-    ) -> StreamDetails | None:
+    async def new_streamable_object(self, source_obj: SoundsTypes | None) -> StreamDetails | None:
         """
-        Convert an auntie-sounds object to appropriate Music Assistant object.
+        Get the stream details of an auntie-sounds object.
 
-        Args:
-            source_obj: The source object from Sounds API via auntie-sounds
-            force_type: Force conversion to specific type if the expected target type is known
-            path_parts: Path parts for browse items to construct the object's path
-
-        Returns:
-            Converted Music Assistant media item or None if no converter found
+        :param source_obj: The source object from the Sounds API via auntie-sounds.
+        :returns: stream details or None if no converter found
         """
         if source_obj is None:
             return None
-        context = self._create_context(path_parts, force_type)
+        context = self._create_context()
 
         converters: list[BaseConverter] = [
             StationConverter(context),
@@ -891,3 +840,34 @@ class Adaptor:
         self.logger.warning("No converter found for type %s", type(source_obj).__name__)
         self.logger.debug(source_obj)
         return None
+
+    def _get_provider_mapping(self, item_id: str) -> ProviderMapping:
+        return ProviderMapping(
+            item_id=item_id,
+            provider_domain=self.provider.domain,
+            provider_instance=self.provider.instance_id,
+        )
+
+    def _create_context(
+        self,
+        path_parts: list[str] | None = None,
+        force_type: (
+            type[
+                Track
+                | Radio
+                | MAPodcast
+                | MAPodcastEpisode
+                | BrowseFolder
+                | RecommendationFolder
+                | RecommendedMenuItem
+            ]
+            | None
+        ) = None,
+        title_parts: TitleParts = TitleParts.LISTING,
+    ) -> Context:
+        return Context(
+            provider=self.provider,
+            path_parts=path_parts,
+            force_type=force_type,
+            title_parts=title_parts,
+        )
