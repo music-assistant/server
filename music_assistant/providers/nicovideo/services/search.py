@@ -65,6 +65,25 @@ class NicovideoSearchService(NicovideoBaseService):
             current_albums.extend(albums_to_add)
             search_result.albums = current_albums
 
+    async def search_videos_by_keyword(self, search_query: str, limit: int) -> list[Track]:
+        """Search for videos by keyword."""
+        video_search_data = await self.service_manager._call_with_throttler(
+            self.niconico_py_client.video.search.search_videos_by_keyword,
+            search_query,
+            page_size=limit,
+            search_by_user=True,
+        )
+        if not video_search_data:
+            return []
+
+        tracks = []
+        for item in video_search_data.items:
+            if item.id_:
+                track = self.converter_manager.track.convert_by_essential_video(item)
+                if track:
+                    tracks.append(track)
+        return tracks
+
     async def _search_mylists_by_keyword(self, search_query: str, limit: int) -> list[Playlist]:
         """Search for mylists by keyword."""
         list_search_data = await self.service_manager._call_with_throttler(
@@ -102,22 +121,3 @@ class NicovideoSearchService(NicovideoBaseService):
                 albums.append(self.converter_manager.album.convert_by_series(item))
 
         return albums
-
-    async def search_videos_by_keyword(self, search_query: str, limit: int) -> list[Track]:
-        """Search for videos by keyword."""
-        video_search_data = await self.service_manager._call_with_throttler(
-            self.niconico_py_client.video.search.search_videos_by_keyword,
-            search_query,
-            page_size=limit,
-            search_by_user=True,
-        )
-        if not video_search_data:
-            return []
-
-        tracks = []
-        for item in video_search_data.items:
-            if item.id_:
-                track = self.converter_manager.track.convert_by_essential_video(item)
-                if track:
-                    tracks.append(track)
-        return tracks
