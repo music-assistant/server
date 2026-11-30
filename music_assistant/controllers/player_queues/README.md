@@ -371,8 +371,10 @@ Two distinct refill paths share the same "running low" trigger:
   the pool rotates its own unplayed tracks (`TRACKS`). Each top-up apportions slots across the
   sources by weight, recency-gates every candidate, prefers the least-recently-played and nudges
   recently-heard artists back, then best-effort spaces the assembled batch so adjacent tracks avoid
-  sharing an artist (seam-aware against the current tail). A "radio" is just a dynamic playlist from
-  the `radio_playlist` provider.
+  sharing an artist (seam-aware against the current tail). A finite item added once offers its
+  tracks heard within the song window after its fresh ones (never one played within the duplicate
+  gap), so a small playlist keeps its share next to an endless source. A "radio" is just a dynamic
+  playlist from the `radio_playlist` provider.
 - **Autoplay** is the single "keep going" switch; what it appends is dispatched on the media type of
   the queue's last item, since that is the item the appended ones follow. Music continues with the
   per-queue configured mode, owned by `autoplay.py`: similar tracks (seeded from the enqueued items),
