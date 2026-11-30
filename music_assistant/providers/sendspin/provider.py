@@ -563,6 +563,7 @@ class SendspinProvider(AudioSourceMixin, PlayerProvider):
             self.mass.subscribe(self._on_queue_updated, EventType.QUEUE_UPDATED),
             self.mass.subscribe(self._on_player_config_updated, EventType.PLAYER_CONFIG_UPDATED),
             self.mass.subscribe(self._on_player_removed, EventType.PLAYER_REMOVED),
+            self.mass.subscribe(self._on_core_state_updated, EventType.CORE_STATE_UPDATED),
         ]
         # seed the hass availability snapshot so the first (un)load is seen as a change
         hass = self.mass.get_provider("hass")
@@ -2611,6 +2612,12 @@ class SendspinProvider(AudioSourceMixin, PlayerProvider):
             return
         self.sources.on_player_config_updated(player_id)
         await evaluate_bridges_of_player(self.mass, player_id)
+
+    async def _on_core_state_updated(self, event: MassEvent) -> None:
+        """Rename the Sendspin server after the Music Assistant server was renamed."""
+        name = self.mass.webserver.server_name
+        if name != self.server_api.name:
+            await self.server_api.set_name(name)
 
     async def _on_player_removed(self, event: MassEvent) -> None:
         """Let the speakers go of a multi-channel player that is removed for good."""
