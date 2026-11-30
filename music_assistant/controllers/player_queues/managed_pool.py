@@ -392,8 +392,8 @@ def allocate_refill(
     """
     Pick the next batch of tracks for the managed pool, weighted per source and recency-gated.
 
-    Slots are apportioned across sources by weight; each source's candidates are hard-gated against
-    the recency snapshot (a within-window track is excluded entirely). A dynamic batch is ordered
+    Slots are apportioned across sources by weight; each source's candidates are gated against the
+    recency snapshot (a track inside its source's gate is dropped). A dynamic batch is ordered
     least-recently-played first and de-prioritizes recently-heard artists; a finite (TRACKS) source
     keeps its own materialized order. A finite source added once offers its tracks heard within the
     song window after its fresh ones (least-recently-played first, never within the duplicate gap),
