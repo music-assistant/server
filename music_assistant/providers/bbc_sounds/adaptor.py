@@ -360,7 +360,7 @@ class PodcastConverter(BaseConverter):
             else:
                 title = programme_source(source_obj) or ""
 
-            metadata = StreamMetadata(title=title, uri=source_obj.stream)
+            metadata = StreamMetadata(title=title)
             if episode.metadata.images:
                 metadata.image_url = episode.metadata.images[0].path
 
