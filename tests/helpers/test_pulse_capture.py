@@ -11,10 +11,11 @@ from __future__ import annotations
 
 import asyncio
 import os
+import threading
 from collections.abc import AsyncGenerator, Callable
 from pathlib import Path
 from typing import ClassVar
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -111,6 +112,29 @@ class FakeVolumeController:
     def close(self) -> None:
         """Mark the controller closed."""
         self.closed = True
+
+
+class StartupFailingProcess(FakeAsyncProcess):
+    """Fake daemon that never creates its socket and exits right away."""
+
+    async def start(self) -> None:
+        """Exit without creating the native socket."""
+        self.returncode = 1
+
+
+class HangingProcess(FakeAsyncProcess):
+    """Fake daemon that never creates its socket but keeps running."""
+
+    async def start(self) -> None:
+        """Start without creating the native socket."""
+
+
+class FailingVolumeController(FakeVolumeController):
+    """Fake controller that cannot connect to the daemon."""
+
+    def __init__(self, server: str) -> None:
+        """Fail like a daemon that refuses connections."""
+        raise OSError("pa_context_connect failed")
 
 
 @pytest.fixture
@@ -374,3 +398,263 @@ def test_get_pulse_capture_server_is_shared(tmp_path: Path) -> None:
     # a second mass must not evict the first mass's server (it may hold a
     # running daemon that would otherwise leak unreferenced)
     assert pulse_capture.get_pulse_capture_server(mass) is first
+
+
+async def test_leftovers_of_a_hard_shutdown_are_cleared_on_start(
+    server: PulseCaptureServer, tmp_path: Path
+) -> None:
+    """A stale pid file and FIFOs from a previous run are removed before the daemon starts."""
+    private_dir = tmp_path / "pulse_capture"
+    private_dir.mkdir()
+    (private_dir / "pid").write_text("1234", encoding="utf-8")
+    (private_dir / "soloist_old.pcm").touch()
+
+    await server.acquire()
+    try:
+        assert not (private_dir / "pid").exists()
+        assert not (private_dir / "soloist_old.pcm").exists()
+    finally:
+        await server.release()
+
+
+@pytest.mark.usefixtures("server")
+async def test_runtime_path_with_spaces_is_refused(tmp_path: Path) -> None:
+    """A runtime path with a space is refused before anything is created or started."""
+    mass = Mock()
+    mass.runtime_path = str(tmp_path / "Music Assistant")
+    spaced_server = PulseCaptureServer(mass)
+
+    with pytest.raises(RuntimeError, match="may not contain spaces"):
+        await spaced_server.acquire()
+    assert not FakeAsyncProcess.instances
+    assert not (tmp_path / "Music Assistant").exists()
+
+
+async def test_daemon_that_refuses_connections_is_stopped(
+    server: PulseCaptureServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A daemon that cannot be connected to is stopped and the start fails."""
+    monkeypatch.setattr(pulse_capture, "PAVolumeController", FailingVolumeController)
+
+    with pytest.raises(OSError, match="pa_context_connect failed"):
+        await server.acquire()
+
+    assert FakeAsyncProcess.instances[0].closed
+    assert server.generation == 0
+    # nothing was registered, so a later acquire starts afresh
+    monkeypatch.setattr(pulse_capture, "PAVolumeController", FakeVolumeController)
+    await server.acquire()
+    await server.release()
+    assert len(FakeAsyncProcess.instances) == 2
+
+
+async def test_daemon_that_exits_during_startup_fails_the_start(
+    server: PulseCaptureServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A daemon that exits before its socket appears fails the start with its exit code."""
+    monkeypatch.setattr(pulse_capture, "AsyncProcess", StartupFailingProcess)
+
+    with pytest.raises(RuntimeError, match=r"exited during startup \(code 1\)"):
+        await server.acquire()
+    assert FakeAsyncProcess.instances[0].closed
+
+
+async def test_daemon_that_never_becomes_ready_fails_the_start(
+    server: PulseCaptureServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A daemon whose socket never appears fails the start after the timeout and is stopped."""
+    monkeypatch.setattr(pulse_capture, "AsyncProcess", HangingProcess)
+    monkeypatch.setattr(pulse_capture, "_READY_TIMEOUT", 0.05)
+
+    with pytest.raises(RuntimeError, match="Timeout waiting"):
+        await server.acquire()
+    assert FakeAsyncProcess.instances[0].closed
+
+
+async def test_failed_restart_is_retried(
+    server: PulseCaptureServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When a restart after a crash fails, the supervisor keeps trying until one succeeds."""
+    await server.acquire()
+    try:
+        monkeypatch.setattr(pulse_capture, "PAVolumeController", FailingVolumeController)
+        FakeAsyncProcess.instances[0].crash()
+        # the first restart attempt fails to connect and its daemon is stopped
+        await _wait_for(
+            lambda: len(FakeAsyncProcess.instances) >= 2 and FakeAsyncProcess.instances[1].closed
+        )
+        assert server.generation == 1
+
+        monkeypatch.setattr(pulse_capture, "PAVolumeController", FakeVolumeController)
+        await _wait_for(lambda: server.generation == 2)
+        assert len(FakeAsyncProcess.instances) >= 3
+        assert not FakeAsyncProcess.instances[-1].closed
+    finally:
+        await server.release()
+
+
+async def test_cancelled_last_release_still_stops_the_daemon(
+    server: PulseCaptureServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A last release that is cancelled midway still stops the daemon completely."""
+    close_started = asyncio.Event()
+    finish_close = asyncio.Event()
+
+    class SlowClosingProcess(FakeAsyncProcess):
+        async def close(self) -> None:
+            close_started.set()
+            await finish_close.wait()
+            await super().close()
+
+    monkeypatch.setattr(pulse_capture, "AsyncProcess", SlowClosingProcess)
+    await server.acquire()
+
+    release = asyncio.create_task(server.release())
+    await close_started.wait()
+    release.cancel()
+    await asyncio.sleep(0)
+    finish_close.set()
+    with pytest.raises(asyncio.CancelledError):
+        await release
+
+    assert FakeAsyncProcess.instances[0].closed
+    # the server counts as stopped, so the next acquire starts a new daemon
+    monkeypatch.setattr(pulse_capture, "AsyncProcess", FakeAsyncProcess)
+    await server.acquire()
+    try:
+        assert len(FakeAsyncProcess.instances) == 2
+    finally:
+        await server.release()
+
+
+async def test_sink_needs_a_running_server(server: PulseCaptureServer) -> None:
+    """A sink cannot be created before the server was acquired."""
+    with pytest.raises(RuntimeError, match="not running"):
+        await PipeSink.create(server, "soloist")
+
+
+async def test_sink_creation_fails_when_the_module_does_not_load(
+    server: PulseCaptureServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A pipe sink module the daemon refuses to load fails the sink creation."""
+    await server.acquire()
+    try:
+        monkeypatch.setattr(FakeVolumeController, "load_module", lambda *_: None)
+        with pytest.raises(RuntimeError, match="Failed to load module-pipe-sink"):
+            await PipeSink.create(server, "soloist")
+    finally:
+        await server.release()
+
+
+async def test_sink_creation_fails_when_the_daemon_restarts_meanwhile(
+    server: PulseCaptureServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A sink whose module was loaded on a daemon that has since restarted is not handed out."""
+    await server.acquire()
+    try:
+
+        async def load_then_restart(_module_name: str, _argument: str) -> int:
+            server._generation += 1
+            return 1
+
+        monkeypatch.setattr(server, "_load_module", load_then_restart)
+        with pytest.raises(RuntimeError, match="restarted while creating sink"):
+            await PipeSink.create(server, "soloist")
+    finally:
+        await server.release()
+
+
+async def test_sink_from_before_a_restart_ignores_volume_and_suspend(
+    server: PulseCaptureServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A sink of a crashed daemon leaves the volume alone and does not call pactl."""
+    pactl = AsyncMock(return_value=(0, b""))
+    monkeypatch.setattr(pulse_capture, "check_output", pactl)
+    await server.acquire()
+    try:
+        stale_sink = await PipeSink.create(server, "soloist")
+        FakeAsyncProcess.instances[0].crash()
+        await _wait_for(lambda: server.generation == 2)
+
+        await stale_sink.set_volume(50.0)
+        await stale_sink.suspend()
+
+        assert not FakeVolumeController.instances[-1].volume_calls
+        pactl.assert_not_awaited()
+    finally:
+        await server.release()
+
+
+async def test_volume_the_daemon_refuses_raises(
+    server: PulseCaptureServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A volume change the daemon refuses is reported to the caller."""
+    await server.acquire()
+    try:
+        sink = await PipeSink.create(server, "soloist")
+        monkeypatch.setattr(FakeVolumeController, "set_sink_volume_raw", lambda *_: False)
+        with pytest.raises(RuntimeError, match="Failed to set volume"):
+            await sink.set_volume(50.0)
+    finally:
+        await server.release()
+
+
+async def test_failed_unload_still_removes_the_fifo(
+    server: PulseCaptureServer, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A module the daemon fails to unload is logged, and the FIFO file is removed anyway."""
+    await server.acquire()
+    try:
+        sink = await PipeSink.create(server, "soloist")
+        sink.fifo_path.touch()
+        monkeypatch.setattr(FakeVolumeController, "unload_module", lambda *_: False)
+
+        await sink.unload()
+
+        assert not sink.fifo_path.exists()
+        assert "Failed to unload capture sink module" in caplog.text
+    finally:
+        await server.release()
+
+
+async def test_failed_suspend_is_logged(
+    server: PulseCaptureServer, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A pactl call that fails is logged with its output instead of raising."""
+    monkeypatch.setattr(
+        pulse_capture, "check_output", AsyncMock(return_value=(1, b"No such entity\n"))
+    )
+    await server.acquire()
+    try:
+        sink = await PipeSink.create(server, "soloist")
+        await sink.suspend()
+        assert "suspend-sink" in caplog.text
+        assert "No such entity" in caplog.text
+    finally:
+        await server.release()
+
+
+async def test_start_cancelled_while_connecting_closes_the_connection(
+    server: PulseCaptureServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A start cancelled while connecting closes the connection once it is made, and the daemon."""
+    connecting = threading.Event()
+    finish_connect = threading.Event()
+
+    class SlowVolumeController(FakeVolumeController):
+        def __init__(self, server: str) -> None:
+            connecting.set()
+            finish_connect.wait(timeout=2.0)
+            super().__init__(server)
+
+    monkeypatch.setattr(pulse_capture, "PAVolumeController", SlowVolumeController)
+    acquire = asyncio.create_task(server.acquire())
+    assert await asyncio.to_thread(connecting.wait, 2.0)
+    acquire.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await acquire
+    finish_connect.set()
+
+    await _wait_for(lambda: bool(FakeVolumeController.instances))
+    await _wait_for(lambda: FakeVolumeController.instances[0].closed)
+    assert FakeAsyncProcess.instances[0].closed
