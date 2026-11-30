@@ -15,6 +15,7 @@ This document provides an overview of the Music Assistant Streams Controller arc
 - [Audio Analysis](#audio-analysis)
 - [Smart Fades](#smart-fades)
 - [Audio Overlay](#audio-overlay)
+- [Changing the DSP while a stream plays](#changing-the-dsp-while-a-stream-plays)
 - [Stream Types](#stream-types)
 - [Configuration](#configuration)
 
@@ -354,6 +355,68 @@ audio stream:
 - Note: audio already sitting in a player's (pre)buffer is unaffected by overlay changes,
   which is why the queue controller restarts playback on an audible change. For the same
   reason a seek can momentarily shift the overlay position — acceptable for ambient content.
+
+## Changing the DSP while a stream plays
+
+A stream can run the player's DSP filters in a filter process of its own, the live stage, ahead
+of the process that encodes the stream. A stream with the stage plays a DSP change without a
+restart. Any other stream runs in one process as before, and a DSP change restarts it.
+
+Which stream gets the stage:
+
+- A stream that starts within 5 minutes of the last time a user saved the player's DSP
+  (`config/players/dsp/save` or `config/players/dsp/apply_preset`). So the first save restarts
+  playback once, the stream that replaces it gets the stage, and later saves are seamless.
+- It keeps the stage until it ends, also when the 5 minutes are over. A stream that starts
+  after them runs in one process again.
+- A DSP change that is no save, as after a group change or a removed impulse response, starts
+  no such 5 minutes.
+- Never: a mono stream, a live source with integer PCM, a track for a player that needs the
+  gapless burst, and a provider that builds its own stream from the DSP filters (AirPlay,
+  Sendspin, Snapcast, universal groups, MSX).
+
+What a change does on a stream with the stage:
+
+- The server starts a second filter process with the new chain, feeds it the last second of
+  input again and every chunk after that, and once it has caught up crossfades to it over
+  20 ms from one exact sample on, then closes the old process. The stream keeps its exact
+  length.
+- A filter that reaches further back than that second, such as a long impulse response, starts
+  without the tail of the audio from before the change.
+- While the new process catches up, the stream holds its output back once, for at most half a
+  second, so that the new process also catches up on audio that arrives as it plays, such as
+  radio.
+- While nothing reads the stream (a paused player, or a next track that waits for the track
+  before it to play out), the change waits and takes effect at the next read. When the new
+  process has still not caught up 3 s after the stream is read again, the stream keeps its old
+  filters until the next change or the next stream.
+- A change is heard once the audio the player holds ahead has played, about 10 s on HTTP
+  players.
+
+Playback restarts instead:
+
+- on a stream without the stage, and after a group change
+- when the output channels change
+- when a DSP change switches off the DSP that a track's volume normalization left its limiting
+  to
+- when the new chain has put out no audio after 5 s, or has not caught up with a stream that is
+  read 3 s after its first audio. On audio that arrives as it plays, that is a chain that holds
+  the audio back over half a second longer than the one that plays.
+- when no stream of the player is open: the current track was handed over in full and the next
+  one is not fetched yet, or it is the last track
+
+How restarts for a DSP change behave:
+
+- A DSP change within 3 s of a restart for a DSP change restarts nothing. Once the 3 s are
+  over the newest change is handed over, or restarts playback once unless the stream that
+  restart started already read it.
+- While the restarted player does not report playing yet, for at most 30 s, a change waits the
+  same way.
+- A restart never starts a player again that was stopped or paused meanwhile.
+
+Pacing: a flow stream and a radio stream with the stage are paced by the encoding process as
+any other stream. A single buffered track with the stage is paced by the server between the two
+processes, at the same pace, and its pace starts when the track before it has played out.
 
 ## Stream Types
 

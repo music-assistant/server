@@ -46,6 +46,7 @@ class _Harness:
         self.filter_params: list[str] = []
         self.players: dict[str, SimpleNamespace] = {}
         self.dsp_player_ids: set[str] = set()
+        self.queue_item: MagicMock | None = None
         self.mass.players.get_player.side_effect = self.players.get
         self.mass.config.get_player_dsp_config.side_effect = lambda player_id: DSPConfig(
             enabled=player_id in self.dsp_player_ids
@@ -91,9 +92,22 @@ class _Harness:
             self.dsp_player_ids.add(player_id)
 
     async def stream_filters(
-        self, loudness: float | None = QUIET_LOUDNESS, playback_speed: float = 1.0
+        self,
+        loudness: float | None = QUIET_LOUDNESS,
+        playback_speed: float = 1.0,
+        again: bool = False,
     ) -> list[str]:
-        """Stream a queue item and return the filter chain applied to its buffer."""
+        """
+        Stream a queue item and return the filter chain applied to its buffer.
+
+        :param again: Stream the item of the call before once more, as a restart does.
+        """
+        if again and self.queue_item is not None:
+            async for _ in self.controller.get_queue_item_stream(
+                self.queue_item, PCM_FORMAT, playback_speed=playback_speed
+            ):
+                pass
+            return self.filter_params
         streamdetails = StreamDetails(
             provider="test_provider",
             item_id="track_a",
@@ -107,6 +121,7 @@ class _Harness:
         queue_item.media_type = MediaType.TRACK
         queue_item.streamdetails = streamdetails
         queue_item.name = "Track A"
+        self.queue_item = queue_item
         async for _ in self.controller.get_queue_item_stream(
             queue_item, PCM_FORMAT, playback_speed=playback_speed
         ):
@@ -283,3 +298,38 @@ async def test_dynamic_normalization_has_no_limiter(harness: _Harness) -> None:
 
     assert len(filters) == 1
     assert filters[0].startswith("loudnorm=")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("position", ["current_item", "next_item"])
+async def test_switching_off_the_dsp_of_a_raised_track_restarts_it(
+    harness: _Harness, position: str
+) -> None:
+    """A track that left its limiting to the DSP restarts instead of losing it."""
+    harness.add_player(QUEUE_ID, dsp=True)
+    assert LIMITER not in await harness.stream_filters()
+    items = {"current_item": None, "next_item": None, position: harness.queue_item}
+    harness.mass.players.get_active_queue.return_value = SimpleNamespace(queue_id=QUEUE_ID, **items)
+    harness.controller.add_live_dsp_handler(AsyncMock(return_value=True))
+    assert await harness.controller.hand_over_dsp(QUEUE_ID)
+
+    harness.dsp_player_ids.clear()
+
+    assert not await harness.controller.hand_over_dsp(QUEUE_ID)
+
+
+@pytest.mark.asyncio
+async def test_a_raised_track_restarted_with_its_own_limiter_hands_dsp_changes_over(
+    harness: _Harness,
+) -> None:
+    """A track that got the normalization limiter on a restart no longer restarts for the DSP."""
+    harness.add_player(QUEUE_ID, dsp=True)
+    await harness.stream_filters()
+    harness.dsp_player_ids.clear()
+    assert LIMITER in await harness.stream_filters(again=True)
+    harness.mass.players.get_active_queue.return_value = SimpleNamespace(
+        queue_id=QUEUE_ID, current_item=harness.queue_item, next_item=None
+    )
+    harness.controller.add_live_dsp_handler(AsyncMock(return_value=True))
+
+    assert await harness.controller.hand_over_dsp(QUEUE_ID)

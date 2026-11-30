@@ -41,6 +41,7 @@ from music_assistant.controllers.streams.file_stream import (
     mp3_frame_offset,
 )
 from music_assistant.helpers.ffmpeg import check_ffmpeg_version, get_ffmpeg_stream
+from tests.common import pass_live_dsp_through
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, AsyncIterator, Iterator
@@ -236,6 +237,7 @@ class _Rig:
         ctrl.audio.get_player_output_plan.return_value = MagicMock(
             filter_params=list(filter_params)
         )
+        pass_live_dsp_through(ctrl.audio)
         ctrl.audio.get_queue_item_stream = MagicMock(side_effect=self._item_stream)
 
     @property
@@ -389,6 +391,18 @@ async def test_a_plain_request_gets_the_whole_file(rig: _Rig) -> None:
     rig.ctrl.mass.player_queues.track_loaded_in_buffer.assert_called_once_with(QUEUE_ID, ITEM_ID)
     assert rig.ctrl._active_output_streams == 0
     assert rig.ctrl._open_item_streams == {}
+
+
+@pytest.mark.usefixtures("passthrough_encoder")
+async def test_a_file_gets_no_live_dsp_stage(rig: _Rig) -> None:
+    """A file keeps what it encoded, so a DSP change restarts its session instead."""
+    await rig.decode()
+
+    await rig.fetch()
+
+    call = rig.ctrl.audio.get_live_dsp_stream.call_args
+    assert call.args[3] == (QUEUE_ID, SESSION_ID, ITEM_ID)
+    assert call.kwargs["allow_stage"] is False
 
 
 @pytest.mark.usefixtures("passthrough_encoder")

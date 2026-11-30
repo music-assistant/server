@@ -48,6 +48,7 @@ from music_assistant.controllers.streams.constants import (
 from music_assistant.controllers.streams.controller import StreamsController
 from music_assistant.controllers.streams.smart_fades.fades import StandardCrossFade
 from music_assistant.controllers.streams.smart_fades.helpers import SMART_CROSSFADE_DURATION
+from tests.common import pass_live_dsp_through
 
 # Standard test PCM format: 44100Hz, 16-bit, stereo
 TEST_PCM_FORMAT = AudioFormat(
@@ -2188,6 +2189,7 @@ def _single_item_handler(
     audio = MagicMock()
     audio.select_pcm_format = _select_pcm_format
     audio.fade_into_pending = MagicMock(return_value=False)
+    pass_live_dsp_through(audio)
     controller = cast("Any", object.__new__(StreamsController))
     controller.mass = mass
     controller.audio = audio
@@ -2214,9 +2216,11 @@ def _single_item_handler(
         )
         protocol.requires_content_length = False
         controller._update_audio_processing_context = MagicMock()
+        audio.get_player_output_plan = MagicMock(return_value=SimpleNamespace(filter_params=[]))
 
         def _capture_ffmpeg_args(**kwargs: Any) -> None:
             seen["extra_input_args"] = kwargs["extra_input_args"]
+            seen["audio_input"] = kwargs["audio_input"]
             raise _FfmpegArgsCaptured
 
         capture_ffmpeg.setattr(controller_mod, "get_ffmpeg_stream", _capture_ffmpeg_args)
@@ -2298,6 +2302,28 @@ async def test_single_item_handler_paces_by_source(
     assert seen["extra_input_args"] == output_pacing_args(profile)
 
 
+def _stage_when_allowed(
+    stream: Any, plan: Any, _get_plan: Any, _playing: Any = None, allow_stage: bool = True
+) -> tuple[Any, Any]:
+    """Stand in for get_live_dsp_stream while the DSP of the player is live."""
+    return (MagicMock() if allow_stage else stream), plan.filter_params
+
+
+async def test_single_item_handler_paces_a_live_dsp_stream_itself(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A buffered item that follows DSP changes is paced before the encoder, not by ffmpeg."""
+    controller, request, seen = _single_item_handler(is_realtime=False, capture_ffmpeg=monkeypatch)
+    controller.audio.get_live_dsp_stream = MagicMock(side_effect=_stage_when_allowed)
+
+    with pytest.raises(_FfmpegArgsCaptured):
+        await controller.serve_queue_item_stream(request)
+
+    assert seen["extra_input_args"] == []
+    assert seen["audio_input"].__name__ == "_pace_live_item_stream"
+    await seen["audio_input"].aclose()
+
+
 @pytest.mark.parametrize("crossfade", [True, False], ids=["crossfade", "plain"])
 async def test_single_item_handler_reports_its_player_connection(
     monkeypatch: pytest.MonkeyPatch, crossfade: bool
@@ -2365,6 +2391,7 @@ def _flow_handler(
         )
     )
     audio.get_player_output_plan = MagicMock(return_value=SimpleNamespace(filter_params=[]))
+    pass_live_dsp_through(audio)
 
     controller = cast("Any", object.__new__(StreamsController))
     controller.mass = mass

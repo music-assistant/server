@@ -127,6 +127,7 @@ from music_assistant.controllers.streams.constants import (
     CACHE_PROVIDER,
     CONF_ALLOW_CROSSFADE_SAME_ALBUM,
     DEFAULT_VOLUME_NORMALIZATION_MODE,
+    DSP_LIVE_AFTER_SAVE_SECONDS,
     HLS_RADIO_INPUT_BURST,
     HLS_RADIO_LIVE_START_SECONDS,
     HLS_RADIO_MIN_START_SEGMENTS,
@@ -187,6 +188,7 @@ from music_assistant.helpers.ffmpeg import (
     get_ffmpeg_stream,
     seeks_by_byte_offset,
 )
+from music_assistant.helpers.filter_handover import FilterHandover
 from music_assistant.helpers.mp3 import (
     NO_SEEK_HINTS,
     Mp3SeekHints,
@@ -980,6 +982,15 @@ class StreamsAudio:
         self._better_copy_searched: WeakValueDictionary[tuple[str, str], QueueItem] = (
             WeakValueDictionary()
         )
+        # the streams that follow a changed DSP config while they play
+        self._live_dsp_handlers: set[Callable[[str], Awaitable[bool | None]]] = set()
+        # the event loop time of a player's last DSP save, by DSP config id
+        self._dsp_saved_at: dict[str, float] = {}
+        # the queue session and its items (None for a flow stream) that stream without a live
+        # DSP stage, by DSP config id
+        self._streams_without_stage: dict[str, tuple[str, str, set[str | None]]] = {}
+        # the items whose volume normalization left its limiting to the DSP, by queue item id
+        self._limiting_left_to_dsp: WeakValueDictionary[str, StreamDetails] = WeakValueDictionary()
         # the queue session that read a DSP config last and when its first output plan did,
         # by DSP config id
         self._dsp_read_at: dict[str, tuple[str, float]] = {}
@@ -995,6 +1006,91 @@ class StreamsAudio:
         return self._smart_fades_mixer
 
     # --- Public methods ---
+
+    def mark_dsp_live(self, dsp_config_id: str) -> None:
+        """
+        Let the streams of a player that start from now on follow DSP changes for a while.
+
+        :param dsp_config_id: The player whose DSP config a user saved.
+        """
+        self._dsp_saved_at[dsp_config_id] = self.mass.loop.time()
+
+    def get_live_dsp_stream(
+        self,
+        audio_input: AsyncGenerator[bytes],
+        output_plan: AudioOutputPlan,
+        get_output_plan: Callable[[], AudioOutputPlan],
+        playing: tuple[str, str, str | None] | None = None,
+        allow_stage: bool = True,
+    ) -> tuple[AsyncGenerator[bytes], list[str | ComplexFilter]]:
+        """
+        Run the player's DSP of a stream in a stage that follows DSP changes while it plays.
+
+        Only a float stereo stream that starts while the player's DSP is live gets the stage,
+        any other one is returned as it is. The stage keeps the PCM format, and plays a neutral
+        chain while no DSP is active.
+
+        :param audio_input: The PCM stream, in the input format of the plan.
+        :param output_plan: The output plan the stream starts with.
+        :param get_output_plan: Return the output plan of the stream as it is now.
+        :param playing: The queue id, session id and queue item id (None for a flow stream) the
+            stream plays, so a DSP change restarts the session while one of its streams lacks the
+            stage.
+        :param allow_stage: False for a stream that must keep a pace the stage cannot have.
+        :return: The stream and the filter params left for the final process.
+        """
+        dsp_config_id = output_plan.dsp_config_id
+        # the stage puts out float stereo, a DSP chain may widen a mono stream
+        has_stage = (
+            allow_stage
+            and output_plan.input_format.content_type == ContentType.PCM_F32LE
+            and output_plan.input_format.channels == 2
+            and self.is_dsp_live(dsp_config_id)
+        )
+        if playing is not None and dsp_config_id is not None:
+            self._note_stream_stage(dsp_config_id, playing, has_stage)
+        if not has_stage:
+            return audio_input, output_plan.filter_params
+        count = output_plan.dsp_param_count
+        handover = FilterHandover(
+            output_plan.input_format, output_plan.filter_params[:count], self.logger
+        )
+        rest = output_plan.filter_params[count:]
+        stream = self._live_dsp_stream(handover, audio_input, dsp_config_id, get_output_plan, rest)
+        return stream, rest
+
+    def is_dsp_live(self, dsp_config_id: str | None) -> bool:
+        """Return whether a user saved a player's DSP config so recently that more may follow."""
+        if dsp_config_id is None or (saved_at := self._dsp_saved_at.get(dsp_config_id)) is None:
+            return False
+        return self.mass.loop.time() - saved_at < DSP_LIVE_AFTER_SAVE_SECONDS
+
+    async def hand_over_dsp(self, dsp_config_id: str) -> bool:
+        """
+        Apply a changed DSP config to the streams that play it, without restarting them.
+
+        :param dsp_config_id: The player whose DSP config changed.
+        :return: True when a stream plays it and every stream that does took the change.
+        """
+        if self._dsp_lost_normalization_limiting(dsp_config_id):
+            return False
+        results = await asyncio.gather(
+            *(handler(dsp_config_id) for handler in list(self._live_dsp_handlers))
+        )
+        handled = [result for result in results if result is not None]
+        return bool(handled) and all(handled) and not self._plays_without_stage(dsp_config_id)
+
+    def add_live_dsp_handler(
+        self, handler: Callable[[str], Awaitable[bool | None]]
+    ) -> Callable[[], None]:
+        """
+        Let a stream follow DSP changes while it plays, until the returned callback is called.
+
+        :param handler: Called with the player whose DSP config changed. Returns None when the
+            stream does not play it, else whether the stream took the change.
+        """
+        self._live_dsp_handlers.add(handler)
+        return partial(self._live_dsp_handlers.discard, handler)
 
     def dsp_read_since(self, dsp_config_id: str, moment: float) -> bool:
         """Return whether a queue session started on a player's DSP config after a moment."""
@@ -1689,6 +1785,7 @@ class StreamsAudio:
                     continue
                 filter_params.extend(params)
                 effective_filters.append(dsp_filter)
+        dsp_param_count = len(filter_params)
         read = self._dsp_read_at.get(dsp_config_id)
         if (
             queue_id is not None
@@ -1764,6 +1861,7 @@ class StreamsAudio:
             input_format=input_format,
             handoff_format=handoff_format,
             dsp_config_id=dsp_config_id,
+            dsp_param_count=dsp_param_count,
         )
         if queue_id is not None and session_id is not None:
             self.mass.streams.audio_processing.update_output(
@@ -1848,6 +1946,7 @@ class StreamsAudio:
         streamdetails: StreamDetails,
         crossfade_enabled: bool,
         overlay_active: bool = False,
+        dsp_stage: bool = False,
     ) -> AudioFormat:
         """
         Select the internal PCM format for streaming a single queue item.
@@ -1864,6 +1963,7 @@ class StreamsAudio:
         :param streamdetails: Stream details for the current item.
         :param crossfade_enabled: Whether crossfade is enabled for this stream.
         :param overlay_active: Whether an audio overlay will be mixed into this stream.
+        :param dsp_stage: Whether the stream can get the live DSP stage, which takes float PCM.
         """
         if streamdetails.media_type == MediaType.AUDIO_SOURCE:
             return self._select_audio_source_pcm_format(player, streamdetails)
@@ -1881,6 +1981,7 @@ class StreamsAudio:
             streamdetails,
             crossfade_enabled,
             overlay_active,
+            dsp_stage,
         )
         pcm_format = AudioFormat(
             sample_rate=output_sample_rate,
@@ -1903,6 +2004,7 @@ class StreamsAudio:
         overlay_active: bool = False,
         fallback_sample_rate: int | None = None,
         output_players: Iterable[PlayerProtocol] | None = None,
+        dsp_stage: bool = False,
     ) -> AudioFormat:
         """
         Select the internal PCM format for a Queue Flow Mode stream.
@@ -1928,6 +2030,7 @@ class StreamsAudio:
         :param fallback_sample_rate: Preferred rate when the first item format is unknown.
         :param output_players: All players consuming the shared PCM stream. Their common
             sample rates and processing requirements determine the session format.
+        :param dsp_stage: Whether the stream can get the live DSP stage, which takes float PCM.
         """
         players = tuple(output_players) if output_players is not None else (player,)
         if not players:
@@ -1979,7 +2082,7 @@ class StreamsAudio:
             output_sample_rate = _snap_supported_rate_up(target_rate, supported_sample_rates)
 
         content_type, bit_depth = self._pick_pcm_bit_depth(
-            players, start_streamdetails, crossfade_enabled, overlay_active
+            players, start_streamdetails, crossfade_enabled, overlay_active, dsp_stage
         )
         return AudioFormat(
             content_type=content_type,
@@ -2269,15 +2372,16 @@ class StreamsAudio:
                 filter_params.append(f"volume={gain_correct}dB")
             streamdetails.volume_normalization_gain_correct = gain_correct
             # a positive gain can push peaks past full scale; a player's DSP chain owns its limiting
-            if (
-                gain_correct is not None
-                and gain_correct > 0
-                and not self._is_dsp_active_for_queue(streamdetails.queue_id)
-            ):
-                filter_params.append(
-                    f"alimiter=limit={NORMALIZATION_LIMITER_CEILING_DB}dB"
-                    ":level=false:asc=true:latency=true"
-                )
+            if gain_correct is not None and gain_correct > 0:
+                if not self._is_dsp_active_for_queue(streamdetails.queue_id):
+                    filter_params.append(
+                        f"alimiter=limit={NORMALIZATION_LIMITER_CEILING_DB}dB"
+                        ":level=false:asc=true:latency=true"
+                    )
+                    # an earlier stream of the item may have left its limiting to the DSP
+                    self._limiting_left_to_dsp.pop(queue_item.queue_item_id, None)
+                else:
+                    self._limiting_left_to_dsp[queue_item.queue_item_id] = streamdetails
 
             # handle playback speed
             if playback_speed != 1.0:
@@ -6580,6 +6684,105 @@ class StreamsAudio:
             for output_player in output_players
         )
 
+    def _note_stream_stage(
+        self, dsp_config_id: str, playing: tuple[str, str, str | None], has_stage: bool
+    ) -> None:
+        """
+        Remember whether a stream of a queue session started with the live DSP stage.
+
+        :param dsp_config_id: The player whose DSP config the stream plays.
+        :param playing: The queue id, session id and queue item id (None for a flow stream).
+        :param has_stage: Whether the stream got the stage.
+        """
+        queue_id, session_id, queue_item_id = playing
+        queue_data = self.mass.player_queues.queue_data_or_none(queue_id)
+        if queue_data is None or queue_data.session_id != session_id:
+            # a late request of a session the queue has left tells nothing of what plays
+            return
+        streams = self._streams_without_stage.get(dsp_config_id)
+        if streams is None or streams[:2] != (queue_id, session_id):
+            streams = (queue_id, session_id, set())
+            self._streams_without_stage[dsp_config_id] = streams
+        if has_stage:
+            streams[2].discard(queue_item_id)
+        else:
+            streams[2].add(queue_item_id)
+
+    def _plays_without_stage(self, dsp_config_id: str) -> bool:
+        """Return whether a player plays a queue stream that started without the live DSP stage."""
+        if (streams := self._streams_without_stage.get(dsp_config_id)) is None:
+            return False
+        queue_id, session_id, queue_item_ids = streams
+        queue_data = self.mass.player_queues.queue_data_or_none(queue_id)
+        if queue_data is None or queue_data.session_id != session_id:
+            return False
+        # the next item may already stream, ahead of its turn
+        queue = queue_data.queue
+        return None in queue_item_ids or any(
+            item is not None and item.queue_item_id in queue_item_ids
+            for item in (queue.current_item, queue.next_item)
+        )
+
+    def _dsp_lost_normalization_limiting(self, dsp_config_id: str) -> bool:
+        """Return whether a player's item left its normalization limiting to a DSP that stopped."""
+        if (player := self.mass.players.get_player(dsp_config_id)) is None or (
+            queue := self.mass.players.get_active_queue(player)
+        ) is None:
+            return False
+        # the next item may already stream, ahead of its turn
+        return any(
+            item is not None and item.queue_item_id in self._limiting_left_to_dsp
+            for item in (queue.current_item, queue.next_item)
+        ) and not self._is_dsp_active_for_queue(queue.queue_id)
+
+    async def _live_dsp_stream(
+        self,
+        handover: FilterHandover,
+        audio_input: AsyncGenerator[bytes],
+        dsp_config_id: str | None,
+        get_output_plan: Callable[[], AudioOutputPlan],
+        rest: list[str | ComplexFilter],
+    ) -> AsyncGenerator[bytes]:
+        """
+        Run a stream through a handover that follows changes of the DSP config it plays.
+
+        :param handover: The handover, not yet started, with the stream's DSP chain.
+        :param audio_input: The PCM stream.
+        :param dsp_config_id: The player whose DSP config the stream plays.
+        :param get_output_plan: Return the output plan of the stream as it is now.
+        :param rest: The filter params of the final process, a change of which needs a restart.
+        """
+
+        async def _follow_plan() -> bool:
+            plan = get_output_plan()
+            if plan.filter_params[plan.dsp_param_count :] != rest:
+                return False
+            try:
+                await handover.hand_over(plan.filter_params[: plan.dsp_param_count])
+            except AudioError as err:
+                self.logger.warning("Could not change the DSP of a playing stream: %s", err)
+                return False
+            return True
+
+        async def _hand_over(changed_id: str) -> bool | None:
+            return await _follow_plan() if changed_id == dsp_config_id else None
+
+        remove_handler = self.add_live_dsp_handler(_hand_over)
+        try:
+            try:
+                await handover.start()
+                # a change saved since the output plan of the stream was read reached no handler
+                await _follow_plan()
+            except BaseException:
+                await audio_input.aclose()
+                raise
+            async with aclosing(handover.iter_stream(audio_input)) as stream:
+                async for chunk in stream:
+                    yield chunk
+        finally:
+            remove_handler()
+            await handover.close()
+
     def _get_output_channels(self, player: PlayerProtocol | None, protocol_id: str) -> str:
         """
         Return the configured output channels for the rendering protocol.
@@ -6656,12 +6859,13 @@ class StreamsAudio:
         streamdetails: StreamDetails | None,
         crossfade_enabled: bool,
         overlay_active: bool = False,
+        dsp_stage: bool = False,
     ) -> tuple[ContentType, int]:
         """
         Return ``(content_type, bit_depth)`` for an internal PCM stream.
 
         F32 is chosen when audio processing (crossfade, audio overlay, volume
-        normalization, DSP) will run on the stream — those need the extra
+        normalization, DSP) will or may run on the stream — those need the extra
         headroom to avoid clipping and precision loss. Otherwise the source's
         native bit depth is reused so we don't waste memory upcasting a 16-bit
         stream to 32-bit just to pass it through. When the source is unknown
@@ -6675,6 +6879,14 @@ class StreamsAudio:
             or streamdetails.volume_normalization_mode
             not in (VolumeNormalizationMode.DISABLED, VolumeNormalizationMode.SOURCE)
             or any(self._resolve_player_dsp_config(player).enabled for player in players)
+            # a stream that can get the live DSP stage needs float while the DSP is live
+            or (
+                dsp_stage
+                and any(
+                    self.is_dsp_live(self.resolve_player_dsp_config_id(player))
+                    for player in players
+                )
+            )
         )
         if needs_headroom:
             return INTERNAL_PCM_FORMAT.content_type, INTERNAL_PCM_FORMAT.bit_depth

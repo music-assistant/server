@@ -20,6 +20,7 @@ from music_assistant.controllers.player_queues.state import PlayerQueueData
 from music_assistant.controllers.streams.audio_buffer import AudioBuffer
 from music_assistant.controllers.streams.controller import StreamsController
 from music_assistant.models.music_provider import MusicProvider
+from tests.common import pass_live_dsp_through
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Iterator
@@ -132,6 +133,7 @@ class _Harness:
         self.ctrl.audio.get_queue_item_stream.side_effect = _source
         self.ctrl.audio.fade_into_pending.return_value = False
         self.ctrl.serves_as_file.return_value = False
+        pass_live_dsp_through(self.ctrl.audio)
 
     def start(
         self, item_id: str, method: str = "GET", session_id: str = SESSION_ID

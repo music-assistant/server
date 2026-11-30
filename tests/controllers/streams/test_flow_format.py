@@ -354,6 +354,29 @@ async def test_select_pcm_format_keeps_mono_source_mono() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("dsp_stage", "content_type"),
+    [(True, ContentType.PCM_F32LE), (False, ContentType.PCM_S16LE)],
+)
+async def test_select_pcm_format_uses_f32_for_the_dsp_stage_while_the_dsp_is_live(
+    dsp_stage: bool, content_type: ContentType
+) -> None:
+    """Only a stream that can get the DSP stage gets float headroom while the DSP is live."""
+    audio = _make_streams_audio()
+    audio.mass.loop.time = MagicMock(return_value=1000.0)  # type: ignore[method-assign]
+    player = _make_player(supported=[(44100, 16), (48000, 24)])
+    player.player.player_id = "player-1"
+    audio.mark_dsp_live("player-1")
+    streamdetails = _make_streamdetails(sample_rate=44100, bit_depth=16)
+
+    fmt = await audio.select_pcm_format(
+        player, streamdetails, crossfade_enabled=False, dsp_stage=dsp_stage
+    )
+
+    assert fmt.content_type == content_type
+
+
+@pytest.mark.asyncio
 async def test_select_flow_pcm_format_uses_f32_when_volume_normalization_active() -> None:
     """Active volume normalization on the start track triggers F32 headroom."""
     audio = _make_streams_audio()
