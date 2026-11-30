@@ -157,6 +157,56 @@ async def test_filter_process_that_dies_ends_the_stream_with_an_error() -> None:
             await _play_and_kill()
 
 
+async def test_cancelled_reads_lose_no_output() -> None:
+    """A cancelled read keeps every frame for the read of an exact size that follows it."""
+    tone = _tone(30)
+    handover = FilterHandover(PCM_FORMAT, ["volume=0.5"])
+    await handover.start()
+    output = bytearray()
+    exact_sizes: list[int] = []
+
+    async def _read_impatiently() -> None:
+        while True:
+            try:
+                data = await asyncio.wait_for(handover.read(4096), 0.001)
+            except TimeoutError:
+                data = await handover.readexactly(4096)
+                exact_sizes.append(len(data))
+            if not data:
+                return
+            output.extend(data)
+
+    reader = asyncio.create_task(_read_impatiently())
+    change: asyncio.Task[None] | None = None
+    written, landed = 0, None
+    # the input goes on until 10 chunks after the new chain landed, however slow it starts
+    while landed is None or written < landed + 10 * CHUNK_FRAMES:
+        assert written < len(tone)
+        if written == 10 * CHUNK_FRAMES:
+            change = asyncio.create_task(handover.hand_over(["volume=0.25"]))
+        await handover.write(tone[written : written + CHUNK_FRAMES].tobytes())
+        written += CHUNK_FRAMES
+        await asyncio.sleep(0.01)
+        if landed is None and handover._playing_chain == ["volume=0.25"]:
+            landed = written
+    assert change is not None
+    await change
+    await handover.write_eof()
+    await reader
+    await handover.close()
+
+    audio = tone[:written]
+    result = np.frombuffer(bytes(output), dtype=np.float32).reshape(-1, 2)
+    # every read that was cancelled is followed by an exact one, short only at the end
+    assert len(exact_sizes) > 1
+    assert min(exact_sizes[:-1]) >= 4096
+    assert result.shape == audio.shape
+    lands = int(np.argmax(np.abs(result[:, 0] - 0.5 * audio[:, 0]) > 1e-6))
+    np.testing.assert_allclose(result[:lands], 0.5 * audio[:lands], atol=1e-6)
+    after = lands + round(HANDOVER_CROSSFADE_SECONDS * RATE)
+    np.testing.assert_allclose(result[after:], 0.25 * audio[after:], atol=1e-6)
+
+
 async def test_changes_waiting_on_a_handover_start_only_the_newest(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

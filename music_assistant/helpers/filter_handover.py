@@ -170,6 +170,15 @@ class FilterHandover:
                 if data:
                     return data
 
+    async def readexactly(self, size: int) -> bytes:
+        """Return at least `size` bytes of output, less only at the end."""
+        data = bytearray()
+        while len(data) < size:
+            if not (chunk := await self.read(size - len(data))):
+                break
+            data.extend(chunk)
+        return bytes(data)
+
     async def iter_stream(self, audio_input: AsyncGenerator[bytes]) -> AsyncGenerator[bytes]:
         """
         Filter an audio stream, closing the handover when the stream ends.

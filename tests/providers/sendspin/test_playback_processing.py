@@ -28,15 +28,21 @@ def _leader(**kwargs: Any) -> MagicMock:
     """Return a mocked leader whose provider holds no virtual or multi-channel players."""
     leader = MagicMock(protocol_id="leader", **kwargs)
     leader.provider.is_silent_client.return_value = False
+    leader.provider.is_virtual_player.return_value = False
     leader.provider.speaker_output.side_effect = lambda client_id: (client_id, None, False)
     return leader
 
 
-def test_empty_plan_does_not_require_transform(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize(
+    ("switching", "dsp_live", "requires_transform"),
+    [(False, False, False), (False, True, False), (True, False, False), (True, True, True)],
+)
+def test_empty_plan_requires_transform_only_once_dsp_was_live(
+    monkeypatch: pytest.MonkeyPatch, switching: bool, dsp_live: bool, requires_transform: bool
 ) -> None:
-    """A plan without filters keeps the member on the shared Sendspin channel."""
+    """A member without filters gets a filter process only in a session that follows its DSP."""
     player = _leader()
+    player.mass.streams.audio.is_dsp_live.return_value = dsp_live
     player.mass.config.get_player_dsp_config.return_value = DSPConfig(enabled=False)
     player.mass.config.get_protocol_value.return_value = "stereo"
     pcm_format = AudioFormat(
@@ -54,9 +60,11 @@ def test_empty_plan_does_not_require_transform(
         filter_params=[],
         output_details=output_details,
         input_format=pcm_format,
+        dsp_config_id="member",
     )
     player.mass.streams.audio.get_player_output_plan.return_value = output_plan
     session = SendspinPlaybackSession(player)
+    session._switching = session._short_buffer = switching
     session._pcm_format = pcm_format
     session._queue_id = "queue-1"
     session._queue_session_id = "session-1"
@@ -64,7 +72,7 @@ def test_empty_plan_does_not_require_transform(
 
     config = session._read_pipeline_config("member")
 
-    assert not config.requires_transform
+    assert config.requires_transform is requires_transform
     player.mass.streams.audio.get_player_output_plan.assert_called_once_with(
         "member",
         pcm_format,
@@ -76,6 +84,9 @@ def test_empty_plan_does_not_require_transform(
         channel=None,
         with_subwoofer=False,
     )
+    # the member keeps its filter process for the rest of the session
+    player.mass.streams.audio.is_dsp_live.return_value = False
+    assert session._read_pipeline_config("member").requires_transform is requires_transform
 
 
 def test_a_member_takes_the_dsp_settings_of_its_player(
