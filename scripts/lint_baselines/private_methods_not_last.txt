@@ -7,15 +7,8 @@ music_assistant/providers/audible/audible_helper.py	21
 music_assistant/providers/audiobookshelf/__init__.py	10
 music_assistant/providers/audiobookshelf/helpers.py	4
 music_assistant/providers/bluesound/player.py	3
-music_assistant/providers/digitally_incorporated/__init__.py	2
-music_assistant/providers/gpodder/client.py	4
-music_assistant/providers/itunes_podcasts/__init__.py	5
-music_assistant/providers/lastfm_recommendations/api_client.py	12
-music_assistant/providers/orf_radiothek/__init__.py	9
 music_assistant/providers/party/__init__.py	4
 music_assistant/providers/smart_playlist/__init__.py	8
 music_assistant/providers/sonic_analysis/vendored_clap/clap_wrapper.py	4
 music_assistant/providers/sonic_analysis/vendored_clap/models/htsat.py	7
-music_assistant/providers/sonic_similarity/provider.py	1
 music_assistant/providers/soundcloud/__init__.py	7
-music_assistant/providers/tunein/__init__.py	2
