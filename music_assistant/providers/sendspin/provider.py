@@ -516,6 +516,7 @@ class SendspinProvider(AudioSourceMixin, PlayerProvider):
             self.mass.timeline_clock.add_rate_listener(pinned=self._streams_audio),
             self.mass.subscribe(self._on_providers_updated, EventType.PROVIDERS_UPDATED),
             self.mass.subscribe(self._on_queue_updated, EventType.QUEUE_UPDATED),
+            self.mass.subscribe(self._on_player_updated, EventType.PLAYER_UPDATED),
             self.mass.subscribe(self._on_player_config_updated, EventType.PLAYER_CONFIG_UPDATED),
             self.mass.subscribe(self._on_player_removed, EventType.PLAYER_REMOVED),
             self.mass.subscribe(self._on_core_state_updated, EventType.CORE_STATE_UPDATED),
@@ -2404,6 +2405,14 @@ class SendspinProvider(AudioSourceMixin, PlayerProvider):
         for protocol in self.protocols:
             if isinstance(protocol, SendspinBasePlayer):
                 protocol.refresh_group_name()
+
+    def _on_player_updated(self, event: MassEvent) -> None:
+        """Forward a player change to the Sendspin players, so their controls follow its source."""
+        if (player_id := event.object_id) is None:
+            return
+        for player in self.protocols:
+            if isinstance(player, SendspinPlayer):
+                player.on_player_updated(player_id)
 
     async def _on_player_config_updated(self, event: MassEvent) -> None:
         """

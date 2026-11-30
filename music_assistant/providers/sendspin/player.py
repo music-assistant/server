@@ -87,7 +87,7 @@ from music_assistant_models.enums import (
 )
 from music_assistant_models.errors import MediaNotFoundError, PlayerCommandFailed
 from music_assistant_models.media_items import Album, Artist, is_track
-from music_assistant_models.player import DeviceInfo
+from music_assistant_models.player import DeviceInfo, PlayerSource
 from PIL import Image
 
 from music_assistant.constants import (
@@ -298,6 +298,28 @@ def _known_duration(media: PlayerMedia) -> float | None:
     return media.duration if media.duration and media.duration > 0 else None
 
 
+def _controller_commands(playing: PlayerQueue | PlayerSource | None) -> list[MediaCommand]:
+    """Return the controller commands a source can handle, all of them for a queue or no source."""
+    if not isinstance(playing, PlayerSource):
+        return SUPPORTED_GROUP_COMMANDS
+    source = playing
+    supported = {
+        # a stopped player starts a source that cannot pause again, unless only its device can
+        MediaCommand.PLAY: source.can_play_pause or not source.passive,
+        MediaCommand.PAUSE: source.can_play_pause,
+        MediaCommand.NEXT: source.can_next_previous,
+        MediaCommand.PREVIOUS: source.can_next_previous,
+        MediaCommand.REPEAT_OFF: source.can_repeat,
+        MediaCommand.REPEAT_ONE: source.can_repeat,
+        MediaCommand.REPEAT_ALL: source.can_repeat,
+        MediaCommand.SHUFFLE: source.can_shuffle,
+        MediaCommand.UNSHUFFLE: source.can_shuffle,
+        MediaCommand.SEEK: source.can_seek,
+        MediaCommand.SEEK_RELATIVE: source.can_seek,
+    }
+    return [command for command in SUPPORTED_GROUP_COMMANDS if supported.get(command, True)]
+
+
 def _content_type(codec: AudioCodec) -> ContentType:
     """Return the content type of a Sendspin codec."""
     # every codec the server encodes (PCM, FLAC, Opus) has a content type of the same value
@@ -311,7 +333,6 @@ if TYPE_CHECKING:
     from aiosendspin.server.client import SendspinClient
     from music_assistant_models.event import MassEvent
     from music_assistant_models.media_items import MediaItemPalette
-    from music_assistant_models.player import PlayerSource
     from music_assistant_models.player_queue import PlayerQueue
     from music_assistant_models.queue_item import QueueItem
     from music_assistant_models.streamdetails import StreamDetails
@@ -1880,6 +1901,7 @@ class SendspinPlayer(SendspinBasePlayer):
             if token == self._metadata_generation:
                 self._content_takeover_pending = False
                 should_publish = self._player_media is not None
+                self._publish_source_controls()
         if should_publish:
             self.mass.create_task(
                 self.send_current_media_metadata(),
@@ -1895,6 +1917,7 @@ class SendspinPlayer(SendspinBasePlayer):
             if token == self._metadata_generation:
                 self._metadata_generation += 1
                 self._content_takeover_pending = False
+                self._publish_source_controls()
 
     async def set_members(
         self,
@@ -2087,6 +2110,17 @@ class SendspinPlayer(SendspinBasePlayer):
                 abort_existing=True,
             )
 
+    def on_player_updated(self, player_id: str) -> None:
+        """Follow the controls and the repeat and shuffle state of the source this player plays."""
+        if (
+            self._content_takeover_pending
+            or (player := self.player) is None
+            or (owner := self._playback_owner()) is None
+            or player_id not in (player.player_id, owner.player_id)
+        ):
+            return
+        self._publish_source_controls()
+
     async def send_current_media_metadata(self) -> None:
         """Send the current media metadata to the sendspin group."""
         if not self.available or self._content_takeover_pending:
@@ -2170,7 +2204,7 @@ class SendspinPlayer(SendspinBasePlayer):
         if not self._metadata_publish_allowed(generation):
             return
         # Read only now, so a change published by on_queue_updated meanwhile is not undone.
-        repeat, shuffle = self._repeat_shuffle(queue)
+        repeat, shuffle = self._repeat_shuffle(queue or self._active_queue_or_source())
         self._publish_repeat_shuffle(repeat, shuffle=shuffle)
 
         # Send color palette derived from the cover art (already computed by
@@ -2308,8 +2342,7 @@ class SendspinPlayer(SendspinBasePlayer):
         """Subscribe to client and group events for the currently bound client."""
         super()._subscribe_client_callbacks()
         self.api.disconnect_behaviour = DisconnectBehaviour.STOP
-        if controller_role := self._controller_role:
-            controller_role.set_supported_commands(SUPPORTED_GROUP_COMMANDS)
+        self._publish_source_controls()
 
     def _refresh_client_info(
         self,
@@ -2362,8 +2395,7 @@ class SendspinPlayer(SendspinBasePlayer):
         """Handle group change with controller commands and playback session cancellation."""
         # a start still waiting for the Cast app was meant for the old group
         self._abort_pending_cast_start()
-        if controller_role := self._controller_role:
-            controller_role.set_supported_commands(SUPPORTED_GROUP_COMMANDS)
+        self._publish_source_controls()
         # Cancel active playback - push stream belongs to the old group
         self.mass.create_task(self.playback_session.cancel("group changed"))
         super()._on_group_changed(new_group)
@@ -2407,33 +2439,38 @@ class SendspinPlayer(SendspinBasePlayer):
                 await self.mass.players.cmd_next_track(player_id)
             case ControllerPreviousEvent():
                 await self.mass.players.cmd_previous_track(player_id)
-            case ControllerRepeatEvent(mode=mode) if queue:
+            case ControllerRepeatEvent(mode=mode):
                 match mode:
                     case SendspinRepeatMode.OFF:
-                        await self.mass.player_queues.set_repeat(queue.queue_id, RepeatMode.OFF)
+                        await self.mass.players.cmd_repeat(player_id, RepeatMode.OFF)
                     case SendspinRepeatMode.ONE:
-                        await self.mass.player_queues.set_repeat(queue.queue_id, RepeatMode.ONE)
+                        await self.mass.players.cmd_repeat(player_id, RepeatMode.ONE)
                     case SendspinRepeatMode.ALL:
-                        await self.mass.player_queues.set_repeat(queue.queue_id, RepeatMode.ALL)
-            case ControllerShuffleEvent(shuffle=shuffle) if queue:
-                await self.mass.player_queues.set_shuffle(queue.queue_id, shuffle_enabled=shuffle)
-            case ControllerSeekEvent(position_ms=position_ms) if (
-                queue and queue.current_item and queue.current_item.duration
-            ):
-                # Clamp in case track duration changed after we advertised the seek range.
-                duration_ms = int(queue.current_item.duration * 1000)
-                await self.mass.player_queues.seek(
-                    queue.queue_id, max(0, min(position_ms, duration_ms)) // 1000
-                )
-            case ControllerSeekRelativeEvent(offset_ms=offset_ms) if (
-                queue and queue.current_item and queue.current_item.duration
-            ):
-                # Clamp current position + offset to the 0..duration range.
+                        await self.mass.players.cmd_repeat(player_id, RepeatMode.ALL)
+            case ControllerShuffleEvent(shuffle=shuffle):
+                await self.mass.players.cmd_shuffle(player_id, shuffle_enabled=shuffle)
+            case ControllerSeekEvent(position_ms=position_ms):
+                await self._seek(player_id, queue, position_ms)
+            case ControllerSeekRelativeEvent(offset_ms=offset_ms) if queue:
                 target_ms = int(queue.corrected_elapsed_time * 1000) + offset_ms
-                duration_ms = int(queue.current_item.duration * 1000)
-                await self.mass.player_queues.seek(
-                    queue.queue_id, max(0, min(target_ms, duration_ms)) // 1000
-                )
+                await self._seek(player_id, queue, target_ms)
+            case ControllerSeekRelativeEvent(offset_ms=offset_ms):
+                await self.mass.players.cmd_skip(player_id, round(offset_ms / 1000))
+
+    async def _seek(self, player_id: str, queue: PlayerQueue | None, position_ms: int) -> None:
+        """Seek what the player plays, clamped to the duration of the item."""
+        duration: float | None
+        if queue:
+            if not (queue.current_item and queue.current_item.duration):
+                return
+            duration = queue.current_item.duration
+        else:
+            duration = _known_duration(media) if (media := self._player_media) else None
+        position_ms = max(0, position_ms)
+        if duration:
+            # Clamp in case the duration changed after we advertised the seek range.
+            position_ms = min(position_ms, int(duration * 1000))
+        await self.mass.players.cmd_seek(player_id, position_ms // 1000)
 
     async def _sync_membership_from_group(self, group: SendspinGroup) -> None:
         """Sync MA/player + playback session membership from authoritative group state."""
@@ -3134,6 +3171,41 @@ class SendspinPlayer(SendspinBasePlayer):
         elif playing and playing.repeat_mode == RepeatMode.ONE:
             repeat = SendspinRepeatMode.ONE
         return repeat, bool(playing and playing.shuffle_enabled)
+
+    def _playback_owner(self) -> Player | None:
+        """Return the sync leader of this player or the group that holds it, else the player."""
+        if (player := self.player) is None:
+            return None
+        owner = player
+        if player.synced_to and (sync_leader := self.mass.players.get_player(player.synced_to)):
+            owner = sync_leader
+        group_id = owner.active_group or player.active_group
+        if group_id and (group := self.mass.players.get_player(group_id)):
+            owner = group
+        return owner
+
+    def _active_queue_or_source(self) -> PlayerQueue | PlayerSource | None:
+        """Return the queue the player plays, or else the source it plays."""
+        if (owner := self._playback_owner()) is None:
+            return None
+        if queue := self.mass.players.get_active_queue(owner):
+            return queue
+        if owner.active_source == owner.player_id:
+            # the own queue of a player that is still registering
+            return None
+        return next((x for x in owner.source_list if x.id == owner.active_source), None)
+
+    def _publish_source_controls(self) -> None:
+        """Advertise the commands of what the player plays, with its repeat and shuffle state."""
+        # the controls belong to the whole group, so a member that just joined does not set them
+        if (controller_role := self._controller_role) is None or _group_leader_id(
+            _member_clients(cast("SendspinProvider", self.provider), self.api.group.clients)
+        ) != self.protocol_id:
+            return
+        playing = self._active_queue_or_source()
+        controller_role.set_supported_commands(_controller_commands(playing))
+        repeat, shuffle = self._repeat_shuffle(playing)
+        self._publish_repeat_shuffle(repeat, shuffle=shuffle)
 
     def _publish_repeat_shuffle(self, repeat: SendspinRepeatMode, *, shuffle: bool) -> None:
         """Push repeat/shuffle to the controller state."""
