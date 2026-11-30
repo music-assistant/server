@@ -6,11 +6,13 @@ import asyncio
 import errno
 import pathlib
 import socket
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, call, patch
 
+import pytest
 from music_assistant_models.errors import SetupFailedError
+from zeroconf import InterfaceChoice
 
-from music_assistant.constants import CONF_ENTRY_MANUAL_DISCOVERY_IPS
+from music_assistant.constants import CONF_ENTRY_MANUAL_DISCOVERY_IPS, CONF_ZEROCONF_INTERFACES
 from music_assistant.controllers.webserver.controller import CONF_SERVER_NAME
 from music_assistant.providers.sendspin import provider as provider_module
 from music_assistant.providers.sendspin.constants import DEFAULT_SERVER_PORT
@@ -121,6 +123,44 @@ async def test_server_rename_reaches_the_sendspin_server(tmp_path: pathlib.Path)
         async with asyncio.timeout(5):
             while sendspin.server_api.name != "Kitchen":
                 await asyncio.sleep(0.01)
+
+
+@pytest.mark.parametrize(
+    ("setting", "bind_ip", "zc_interfaces", "lookups", "expected"),
+    [
+        (
+            "all",
+            "0.0.0.0",
+            ["192.168.1.50", "fd00::5%3", "10.0.0.2"],
+            [call(True)],
+            ["192.168.1.50", "10.0.0.2"],
+        ),
+        ("default", "0.0.0.0", InterfaceChoice.Default, [call(False)], None),
+        ("default", "192.168.1.50", ["192.168.1.50", "10.0.0.2"], [], None),
+    ],
+)
+async def test_zeroconf_interfaces_follow_the_core_setting(
+    setting: str,
+    bind_ip: str,
+    zc_interfaces: list[str] | InterfaceChoice,
+    lookups: list[object],
+    expected: list[str] | None,
+) -> None:
+    """The Sendspin mDNS runs on the IPv4 interfaces the core setting picks unless bound to one IP."""
+    provider, mass, server_api = _make_provider(AsyncMock())
+    mass.streams.bind_ip = bind_ip
+    mass.config.get_raw_core_config_value = MagicMock(
+        side_effect=lambda domain, key, default=None: (
+            setting if (domain, key) == ("discovery", CONF_ZEROCONF_INTERFACES) else default
+        )
+    )
+    zc_args = MagicMock(return_value={"interfaces": zc_interfaces})
+
+    with patch.object(provider_module, "get_zeroconf_args", zc_args):
+        await provider.loaded_in_mass()
+
+    assert zc_args.call_args_list == lookups
+    assert server_api.start_server.call_args.kwargs["zeroconf_interfaces"] == expected
 
 
 async def test_full_boot_does_not_depend_on_the_default_sendspin_port(
