@@ -371,8 +371,13 @@ async def test_handover_while_nothing_reads_lands_at_the_next_read(
     handover = FilterHandover(PCM_FORMAT, ["volume=0.5"])
     await handover.start()
 
+    resume = asyncio.Event()
+
     async def _write_all() -> None:
         for start in range(0, len(audio), CHUNK_FRAMES):
+            # hold the rest of the input until the handover, which starts no chain once it ended
+            if start == 2 * RATE:
+                await resume.wait()
             await handover.write(audio[start : start + CHUNK_FRAMES].tobytes())
         await handover.write_eof()
 
@@ -384,6 +389,7 @@ async def test_handover_while_nothing_reads_lands_at_the_next_read(
     async with asyncio.timeout(10):
         await handover.hand_over(["volume=0.25"])
     pending = handover._next
+    resume.set()
     await _read_all(handover, output)
     await writer
     await handover.close()
@@ -542,8 +548,13 @@ async def test_chain_that_dies_after_it_put_audio_out_does_not_take_over(
     handover = FilterHandover(PCM_FORMAT, ["volume=0.5"], MagicMock())
     await handover.start()
 
+    resume = asyncio.Event()
+
     async def _write_all() -> None:
         for start in range(0, len(audio), CHUNK_FRAMES):
+            # hold the rest of the input until the handover, which starts no chain once it ended
+            if start == 2 * RATE:
+                await resume.wait()
             await handover.write(audio[start : start + CHUNK_FRAMES].tobytes())
         await handover.write_eof()
 
@@ -560,6 +571,7 @@ async def test_chain_that_dies_after_it_put_audio_out_does_not_take_over(
         upcoming.ffmpeg.proc.kill()  # type: ignore[union-attr]
         while not upcoming.eof:
             await asyncio.sleep(0.01)
+    resume.set()
 
     async with asyncio.timeout(10):
         await _read_all(handover, output)
