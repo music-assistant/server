@@ -104,6 +104,8 @@ class UniversalGroupPlayer(PlayerProtocol):
         self._attr_supported_sample_rates = [(UGP_SAMPLE_RATE, 16)]
         # task that releases members after the idle grace window expires
         self._idle_grace_task: asyncio.Task[None] | None = None
+        # whether a start is still handing the stream to the members
+        self._starting = False
         # unregister callbacks of the stream routes, which exist while the group is attached
         self._route_unregisters: list[Callable[[], None]] = []
         self._set_attributes()
@@ -330,34 +332,44 @@ class UniversalGroupPlayer(PlayerProtocol):
         self._attr_elapsed_time = 0
         self._attr_elapsed_time_last_updated = time() - 1
         self._attr_playback_state = PlaybackState.PLAYING
-        # the members get the idle grace to start: the group plays until then, and a start
-        # that none of them picks up is released
-        self._schedule_idle_grace_timer()
+        # the group plays from here on, while its members get the stream and start it
+        self._starting = True
         self.update_state()
 
         # forward to downstream play_media commands
         held_members: list[tuple[str, PlayerMedia]] = []
-        async with TaskManager(self.mass) as tg:
-            for member in self.mass.players.iter_group_members(
-                self._group_player, only_powered=True
-            ):
-                member_media = self._member_media(member)
-                if self.mass.players.holds_player_lock(member.player_id):
-                    # the command that plays the group holds this member (a play action on
-                    # the member's own queue): a task of its own would wait for that lock
-                    held_members.append((member.player_id, member_media))
-                    continue
-                # Use internal handler to get protocol selection and avoid redirect
-                tg.create_task(self._play_media_on_member(member.player_id, member_media))
-            for member_id, member_media in held_members:
-                try:
-                    await self._play_media_on_member(member_id, member_media)
-                except Exception as err:  # noqa: BLE001 - see the comment below
-                    # like a member played in a task of its own: one that fails does not stop
-                    # the others
-                    self.logger.warning(
-                        "Could not play %s on member %s: %s", self.display_name, member_id, err
-                    )
+        try:
+            async with TaskManager(self.mass) as tg:
+                for member in self.mass.players.iter_group_members(
+                    self._group_player, only_powered=True
+                ):
+                    member_media = self._member_media(member)
+                    if self.mass.players.holds_player_lock(member.player_id):
+                        # the command that plays the group holds this member (a play action
+                        # on the member's own queue): a task of its own would wait for that
+                        # lock
+                        held_members.append((member.player_id, member_media))
+                        continue
+                    # Use internal handler to get protocol selection and avoid redirect
+                    tg.create_task(self._play_media_on_member(member.player_id, member_media))
+                for member_id, member_media in held_members:
+                    try:
+                        await self._play_media_on_member(member_id, member_media)
+                    except Exception as err:  # noqa: BLE001 - see the comment below
+                        # like a member played in a task of its own: one that fails does not
+                        # stop the others
+                        self.logger.warning(
+                            "Could not play %s on member %s: %s",
+                            self.display_name,
+                            member_id,
+                            err,
+                        )
+        finally:
+            self._starting = False
+            # the members have the stream now, however long that took them. They get the idle
+            # grace to start playing it, and a start that none of them picks up is released.
+            if self._members_playback_state(self._stream_members()) == PlaybackState.IDLE:
+                self._schedule_idle_grace_timer()
 
     def get_shared_stream(
         self, media: PlayerMedia, pcm_format: AudioFormat
@@ -632,7 +644,7 @@ class UniversalGroupPlayer(PlayerProtocol):
         playback_state = self._members_playback_state(members)
         if playback_state != PlaybackState.IDLE:
             self._cancel_idle_grace_timer()
-        elif self._idle_grace_task is not None:
+        elif self._starting or self._idle_grace_task is not None:
             # the members get until the idle grace expires to start or resume
             playback_state = prev_state
         elif self.stream is not None and self.stream.done:

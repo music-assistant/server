@@ -915,6 +915,32 @@ class TestFollowsItsMembers:
         assert ugp._attr_playback_state == PlaybackState.PLAYING
         assert ugp._idle_grace_task is None
 
+    async def test_the_grace_of_a_start_counts_from_when_the_members_have_the_stream(
+        self,
+    ) -> None:
+        """A member that takes long to accept the stream does not run the grace down."""
+        mass = _make_mock_mass()
+        ugp = _make_ugp(mass)
+        ugp._attr_static_group_members = ["m1"]
+        member = _make_member(mass, "m1")
+        _group_members_of(mass, member)
+        seen_while_handing_over: list[tuple[PlaybackState, bool]] = []
+
+        async def _slow_member(*_args: Any, **_kwargs: Any) -> None:
+            ugp.on_group_member_updated(member, {})
+            seen_while_handing_over.append(
+                (ugp._attr_playback_state, ugp._idle_grace_task is not None)
+            )
+
+        mass.players._handle_play_media.side_effect = _slow_member
+
+        with patch.object(ugp, "update_state"):
+            await ugp.play_media(MagicMock(uri="track://x", source_id="src"))
+
+        assert seen_while_handing_over == [(PlaybackState.PLAYING, False)]
+        assert ugp._attr_playback_state == PlaybackState.PLAYING
+        assert ugp._idle_grace_task is not None
+
     async def test_a_start_that_no_member_picks_up_is_released_after_the_grace(self) -> None:
         """A started group whose members do not play ends its stream and lets them go."""
         mass = _make_mock_mass()
