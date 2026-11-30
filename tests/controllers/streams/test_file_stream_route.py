@@ -34,6 +34,7 @@ from music_assistant.controllers.streams.audio_buffer import AudioBuffer
 from music_assistant.controllers.streams.controller import StreamsController
 from music_assistant.controllers.streams.file_stream import (
     MAX_FILL_SECONDS,
+    PRECISE_LENGTH_MARGIN,
     FileStream,
     FileStreams,
     mp3_frame_count,
@@ -806,6 +807,26 @@ async def test_a_track_that_is_longer_than_its_item_lists_plays_to_its_end() -> 
 
     assert resp.content_length == declared
     assert bytes(download.body[HEADER_SIZE:]) == rig.pcm
+    with pytest.raises(web.HTTPRequestRangeNotSatisfiable) as refusal:
+        await rig.fetch(f"bytes={real}-")
+    assert refusal.value.headers["Content-Range"] == f"bytes */{real}"
+
+
+@pytest.mark.usefixtures("passthrough_encoder")
+async def test_a_track_whose_source_reports_a_fraction_declares_little_more_than_it_has() -> None:
+    """A length with a fraction of a second gets a small margin instead of a second."""
+    rig = _Rig(_tone(12.4), duration=12)
+    rig.buffer.source_duration = 12.4
+    await rig.decode(finished=False)
+    declared = HEADER_SIZE + round((12.4 + PRECISE_LENGTH_MARGIN) * 44100) * 4
+    real = HEADER_SIZE + len(rig.pcm)
+
+    head, _ = await rig.fetch(method="HEAD")
+    await rig.buffer._set_eof()
+    resp, body = await rig.fetch()
+
+    assert head.content_length == resp.content_length == declared
+    assert body[HEADER_SIZE:] == rig.pcm
     with pytest.raises(web.HTTPRequestRangeNotSatisfiable) as refusal:
         await rig.fetch(f"bytes={real}-")
     assert refusal.value.headers["Content-Range"] == f"bytes */{real}"

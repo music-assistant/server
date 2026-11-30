@@ -77,8 +77,9 @@ _MP3_SAMPLE_RATES: Final = (44100, 48000, 32000)
 ID3V1_TAG_SIZE: Final[int] = 128
 
 # Seconds a file declares on top of a length that is known to a fraction of a second. A
-# source decodes to a little more audio than the length it reports or its service lists:
-# the padding of its last frame, and what a resampler adds.
+# source can decode to more audio than that: ffmpeg reports its length in hundredths of a
+# second, and an AAC encoder pads the end of a track by up to a tenth of a second, which the
+# length a service lists may leave out.
 PRECISE_LENGTH_MARGIN: Final[float] = 0.2
 
 # The most silence a file is filled up with, in seconds. Ending a file early costs a player
