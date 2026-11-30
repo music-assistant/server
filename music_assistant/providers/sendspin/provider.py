@@ -77,6 +77,7 @@ from music_assistant.constants import (
     CONF_PLAYER_PROTOCOLS,
     CONF_PROVIDERS,
     CONF_UNDERLYING_PLAYER_ID,
+    CONF_ZEROCONF_INTERFACES,
     VERBOSE_LOG_LEVEL,
     WILDCARD_BIND_IPS,
 )
@@ -89,6 +90,7 @@ from music_assistant.helpers.guest_access import (
 )
 from music_assistant.helpers.util import (
     format_ip_for_url,
+    get_zeroconf_args,
     is_locally_administered_mac,
     is_port_in_use,
     is_valid_mac_address,
@@ -1558,14 +1560,22 @@ class SendspinProvider(AudioSourceMixin, PlayerProvider):
         self.sources.start()
         # the speakers of the stored multi-channel players are known before any of them connects
         self._restore_multi_channel_players()
-        interfaces = self.mass.discovery.zeroconf_interfaces
         zeroconf_interfaces: list[str] | None = None
         # a specific bind IP keeps the Sendspin mDNS on that address
-        if self.mass.streams.bind_ip in WILDCARD_BIND_IPS and isinstance(interfaces, list):
-            # the Sendspin server runs its mDNS on IPv4 only
-            zeroconf_interfaces = [
-                ip for ip in interfaces if isinstance(ip_address(ip), IPv4Address)
-            ] or None
+        if self.mass.streams.bind_ip in WILDCARD_BIND_IPS:
+            use_all_interfaces = (
+                self.mass.config.get_raw_core_config_value(
+                    "discovery", CONF_ZEROCONF_INTERFACES, "default"
+                )
+                == "all"
+            )
+            # looked up on each load, so a reload picks up the current addresses
+            interfaces = get_zeroconf_args(use_all_interfaces)["interfaces"]
+            if isinstance(interfaces, list):
+                # the Sendspin server runs its mDNS on IPv4 only
+                zeroconf_interfaces = [
+                    ip for ip in interfaces if isinstance(ip_address(ip), IPv4Address)
+                ] or None
         # Start server for handling incoming Sendspin connections from clients
         # and mDNS discovery of new clients
         try:

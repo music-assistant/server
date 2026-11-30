@@ -18,7 +18,6 @@ from zeroconf import (  # type: ignore[attr-defined]  # these DNS classes are mi
     AddressResolver,
     DNSOutgoing,
     DNSQuestion,
-    InterfaceChoice,
     IPVersion,
     NonUniqueNameException,
     RecordUpdate,
@@ -105,7 +104,6 @@ class DiscoveryController(CoreController):
         )
         self.manifest.icon = "radar"
         self._aiozc: AsyncZeroconf | None = None
-        self._zeroconf_interfaces: list[str] | InterfaceChoice | None = None
         self._mdns_browser: AsyncServiceBrowser | None = None
         self._mass_service_info: AsyncServiceInfo | None = None
         self._mass_service_lock = asyncio.Lock()
@@ -124,12 +122,6 @@ class DiscoveryController(CoreController):
         """Return the shared AsyncZeroconf instance, which lives for the whole server run."""
         assert self._aiozc is not None, "DiscoveryController is not initialized"
         return self._aiozc
-
-    @property
-    def zeroconf_interfaces(self) -> list[str] | InterfaceChoice:
-        """Return the interfaces the shared AsyncZeroconf instance runs on."""
-        assert self._zeroconf_interfaces is not None, "DiscoveryController is not initialized"
-        return self._zeroconf_interfaces
 
     async def start_zeroconf(self) -> None:
         """Create the shared zeroconf instance (aiozc), once per server run and ahead of setup."""
@@ -326,7 +318,6 @@ class DiscoveryController(CoreController):
         use_all_interfaces = zeroconf_interfaces == "all"
         zc_args = get_zeroconf_args(use_all_interfaces)
         self.logger.debug("Zeroconf configuration: %s", zc_args)
-        self._zeroconf_interfaces = zc_args["interfaces"]
         return AsyncZeroconf(
             ip_version=zc_args["ip_version"],
             interfaces=zc_args["interfaces"],
