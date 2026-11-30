@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import logging
 from copy import deepcopy
 from typing import TYPE_CHECKING, Any
+from unittest.mock import Mock
 
 import pytest
 from music_assistant_models.errors import InvalidDataError
@@ -16,6 +18,7 @@ from music_assistant.constants import (
     CONF_EMBY_ALBUM_ARTISTS_HEAL_PENDING,
     CONF_PLAYER_SPLIT_SESSION_ONLY,
     CONF_PLAYER_SPLIT_TREE,
+    CONF_SMART_FADES_BELOW_RECOMMENDED_MIGRATED,
     ENCRYPT_SUFFIX,
 )
 from music_assistant.controllers.config.migrations import (
@@ -42,6 +45,7 @@ from music_assistant.controllers.config.migrations import (
     _migrate_raumfeld_icy_basic,
     _migrate_remove_retired_builtin_providers,
     _migrate_sendspin_format_to_playback_quality,
+    _migrate_smart_fades_below_recommended,
     _migrate_stereo_pair_player_type,
     _migrate_unrenamed_player_names,
     migrate,
@@ -2634,3 +2638,140 @@ async def test_migrate_drops_the_output_channels_of_a_bridge_in_a_split_config()
     assert protocols["ap_a"]["values"] == {"output_channels": "left"}
     assert protocols["spb_a"]["values"] == {"underlying_player_id": "ap_a"}
     assert await migrate(data) is False
+
+
+def _patch_recommended_hardware(monkeypatch: pytest.MonkeyPatch, *, meets: bool) -> Mock:
+    """Let the host meet the Smart Fades recommended hardware or not; return the check."""
+    check = Mock(return_value=meets)
+    monkeypatch.setattr(
+        "music_assistant.controllers.config.migrations.system_meets_requirements", check
+    )
+    return check
+
+
+def _smart_fades_providers(*, enabled: bool | None = True) -> dict[str, Any]:
+    """Return stored provider configs holding Smart Fades (no enabled key for None)."""
+    smart_fades: dict[str, Any] = {
+        "type": "audio_analysis",
+        "domain": "smart_fades",
+        "instance_id": "smart_fades",
+        "values": {"analysis_value": 1},
+    }
+    if enabled is not None:
+        smart_fades["enabled"] = enabled
+    return {
+        "smart_fades": smart_fades,
+        "spotify--s": {"type": "music", "domain": "spotify", "enabled": True, "values": {}},
+    }
+
+
+def _smart_fades_warnings(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [
+        record.getMessage()
+        for record in caplog.records
+        if record.levelno == logging.WARNING and "Smart Fades" in record.getMessage()
+    ]
+
+
+@pytest.mark.parametrize("enabled", [True, None])
+async def test_migrate_turns_smart_fades_off_below_the_recommended_hardware(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, enabled: bool | None
+) -> None:
+    """An enabled Smart Fades is switched off on a host below its recommended hardware."""
+    check = _patch_recommended_hardware(monkeypatch, meets=False)
+    data: dict[str, Any] = {"providers": _smart_fades_providers(enabled=enabled)}
+    expected = deepcopy(data["providers"])
+    expected["smart_fades"]["enabled"] = False
+
+    with caplog.at_level(logging.WARNING):
+        assert await migrate(data) is True
+
+    assert data["providers"] == expected
+    assert data[CONF_SMART_FADES_BELOW_RECOMMENDED_MIGRATED] is True
+    check.assert_called_once_with(min_memory_gb=6.0, min_cpu_cores=4)
+    assert _smart_fades_warnings(caplog) == [
+        "Turned Smart Fades off: this system is below its recommended hardware "
+        "(6GB RAM, 4 CPU cores). It can be turned on again in its provider settings."
+    ]
+
+
+async def test_migrate_keeps_smart_fades_on_the_recommended_hardware(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Smart Fades stays on when the host meets its recommended hardware."""
+    _patch_recommended_hardware(monkeypatch, meets=True)
+    data: dict[str, Any] = {"providers": _smart_fades_providers()}
+    expected = deepcopy(data["providers"])
+
+    with caplog.at_level(logging.WARNING):
+        assert await migrate(data) is True
+
+    assert data["providers"] == expected
+    assert data[CONF_SMART_FADES_BELOW_RECOMMENDED_MIGRATED] is True
+    assert not _smart_fades_warnings(caplog)
+
+
+async def test_migrate_keeps_smart_fades_turned_on_again_after_the_migration(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Smart Fades turned on again by hand after the migration ran stays on."""
+    check = _patch_recommended_hardware(monkeypatch, meets=False)
+    data: dict[str, Any] = {"providers": _smart_fades_providers()}
+    smart_fades = data["providers"]["smart_fades"]
+
+    await migrate(data)
+    assert smart_fades["enabled"] is False
+
+    smart_fades["enabled"] = True
+    expected = deepcopy(data["providers"])
+    assert await migrate(data) is False
+    assert data["providers"] == expected
+    check.assert_called_once()
+
+
+async def test_migrate_leaves_a_disabled_smart_fades_off(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A Smart Fades that is off already stays off, without a warning."""
+    _patch_recommended_hardware(monkeypatch, meets=False)
+    data: dict[str, Any] = {"providers": _smart_fades_providers(enabled=False)}
+    expected = deepcopy(data["providers"])
+
+    with caplog.at_level(logging.WARNING):
+        assert await migrate(data) is True
+
+    assert data["providers"] == expected
+    assert data[CONF_SMART_FADES_BELOW_RECOMMENDED_MIGRATED] is True
+    assert not _smart_fades_warnings(caplog)
+
+
+async def test_migrate_smart_fades_below_recommended_claims_the_marker_without_smart_fades(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Without a Smart Fades config only the marker is stored."""
+    _patch_recommended_hardware(monkeypatch, meets=False)
+    data: dict[str, Any] = {"providers": _smart_fades_providers()}
+    del data["providers"]["smart_fades"]
+    expected = deepcopy(data["providers"])
+
+    assert await migrate(data) is True
+
+    assert data["providers"] == expected
+    assert data[CONF_SMART_FADES_BELOW_RECOMMENDED_MIGRATED] is True
+
+
+def test_migrate_smart_fades_below_recommended_survives_malformed_data(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Malformed provider configs are skipped without raising."""
+    _patch_recommended_hardware(monkeypatch, meets=False)
+    data: dict[str, Any] = {"providers": "broken"}
+    assert _migrate_smart_fades_below_recommended(data) is True
+    assert data == {"providers": "broken", CONF_SMART_FADES_BELOW_RECOMMENDED_MIGRATED: True}
+
+    data = {"providers": {"smart_fades": "broken", "smart_fades--x": {"domain": "smart_fades"}}}
+    assert _migrate_smart_fades_below_recommended(data) is True
+    assert data["providers"] == {
+        "smart_fades": "broken",
+        "smart_fades--x": {"domain": "smart_fades", "enabled": False},
+    }

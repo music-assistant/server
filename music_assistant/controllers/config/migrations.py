@@ -47,6 +47,7 @@ from music_assistant.constants import (
     CONF_RAUMFELD_ICY_BASIC_MIGRATED,
     CONF_REPORTED_MAC,
     CONF_SENDSPIN_ONE_OUTPUT_MIGRATED,
+    CONF_SMART_FADES_BELOW_RECOMMENDED_MIGRATED,
     CONF_SMART_FADES_MODE,
     CONF_SYNC_ADJUST,
     CONF_UNDERLYING_PLAYER_ID,
@@ -65,6 +66,8 @@ from music_assistant.controllers.config.player_split import (
 from music_assistant.controllers.player_queues.constants import CONF_DEFAULT_ENQUEUE_SELECT_ARTIST
 from music_assistant.controllers.tasks.constants import TASK_STATE_CONFIG_KEY
 from music_assistant.helpers.config_entries import CONF_CONNECTED_PLAYERS
+from music_assistant.helpers.util import system_meets_requirements
+from music_assistant.providers.smart_fades import RECOMMENDED_CPU_CORES, RECOMMENDED_RAM_GB
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -787,6 +790,12 @@ async def migrate(data: dict[str, Any]) -> bool:  # noqa: C901, PLR0912, PLR0915
     # the output channels of that protocol.
     # TODO: remove after 2.13 release
     if _migrate_drop_derived_protocol_output_channels(data):
+        changed = True
+
+    # Switch Smart Fades off on a host below its recommended hardware, where it was set up
+    # automatically before that setup required the recommended hardware.
+    # TODO: remove after 2.13 release
+    if _migrate_smart_fades_below_recommended(data):
         changed = True
 
     return changed
@@ -1996,6 +2005,40 @@ def _migrate_sendspin_one_output(data: dict[str, Any]) -> bool:
     except Exception:
         LOGGER.exception("Could not migrate the Sendspin outputs to one per player")
     data[CONF_SENDSPIN_ONE_OUTPUT_MIGRATED] = True
+    return True
+
+
+def _migrate_smart_fades_below_recommended(data: dict[str, Any]) -> bool:
+    """
+    Switch Smart Fades off once on a host below its recommended hardware.
+
+    Return True when the settings changed, which includes storing the marker on the first run.
+    """
+    if data.get(CONF_SMART_FADES_BELOW_RECOMMENDED_MIGRATED):
+        return False
+    all_provider_configs = data.get(CONF_PROVIDERS)
+    if not isinstance(all_provider_configs, dict):
+        all_provider_configs = {}
+    enabled_configs = [
+        provider_cfg
+        for provider_cfg in all_provider_configs.values()
+        if isinstance(provider_cfg, dict)
+        and provider_cfg.get("domain") == "smart_fades"
+        and provider_cfg.get(CONF_ENABLED, True)
+    ]
+    if enabled_configs and not system_meets_requirements(
+        min_memory_gb=RECOMMENDED_RAM_GB, min_cpu_cores=RECOMMENDED_CPU_CORES
+    ):
+        for provider_cfg in enabled_configs:
+            provider_cfg[CONF_ENABLED] = False
+        LOGGER.warning(
+            "Turned Smart Fades off: this system is below its recommended hardware "
+            "(%.0fGB RAM, %d CPU cores). It can be turned on again in its provider settings.",
+            RECOMMENDED_RAM_GB,
+            RECOMMENDED_CPU_CORES,
+        )
+    # stored even when nothing changed, so Smart Fades turned on again afterwards stays on
+    data[CONF_SMART_FADES_BELOW_RECOMMENDED_MIGRATED] = True
     return True
 
 
