@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Callable
 from contextlib import suppress
 from types import SimpleNamespace
 from typing import Any, cast
@@ -13,6 +13,7 @@ import pytest
 from music_assistant_models.enums import ContentType, MediaType, ProviderType, StreamType
 from music_assistant_models.errors import AudioError, ProviderUnavailableError
 from music_assistant_models.media_items import AudioFormat
+from music_assistant_models.queue_item import QueueItem
 from music_assistant_models.streamdetails import MultiPartPath, StreamDetails
 
 import music_assistant.controllers.streams.audio as audio_mod
@@ -23,9 +24,16 @@ from music_assistant.controllers.streams.constants import (
     HLS_RADIO_SEGMENT_RETRIES,
     RADIO_BUFFER_SIZE,
 )
-from music_assistant.helpers.audio import HTTP_HEADERS
+from music_assistant.controllers.streams.controller import StreamsController
+from music_assistant.controllers.streams.file_stream import PRECISE_LENGTH_MARGIN, declared_frames
+from music_assistant.helpers.audio import (
+    HTTP_HEADERS,
+    get_measured_duration,
+    store_measured_duration,
+)
 from music_assistant.helpers.mp3 import NO_SEEK_HINTS, Mp3SeekHints
 from music_assistant.models.music_provider import MusicProvider, ProviderStreamLimitError
+from tests.common import use_real_create_task
 
 # input args a provider may attach to its StreamDetails (podcastfeed does exactly this).
 # Kept as a tuple so the tests below can never assert against a mutated expectation.
@@ -86,6 +94,23 @@ class _FakeFFMpeg:
         self.returncode = -9
 
 
+class _FakeCache:
+    """Cache double that keeps what is stored in it and counts the writes."""
+
+    def __init__(self) -> None:
+        self.entries: dict[tuple[str, int, str], Any] = {}
+        self.writes = 0
+
+    async def get(self, key: str, provider: str = "default", category: int = 0) -> Any:
+        return self.entries.get((provider, category, key))
+
+    async def set(
+        self, key: str, data: Any, provider: str = "default", category: int = 0, **_kwargs: Any
+    ) -> None:
+        self.entries[(provider, category, key)] = data
+        self.writes += 1
+
+
 class _FakeProbe:
     """Stand-in for the remote MP3 probe that records the URLs and headers it is asked for."""
 
@@ -129,7 +154,14 @@ def _make_audio_controller() -> StreamsAudio:
     audio = StreamsAudio(MagicMock())
     audio.mass.loop = MagicMock()
     audio.mass.loop.time = MagicMock(return_value=0.0)
+    audio.mass.cache = cast("Any", _FakeCache())
+    use_real_create_task(audio.mass)
     return audio
+
+
+def _cache_of(audio: StreamsAudio) -> _FakeCache:
+    """Return the cache double of an audio controller from `_make_audio_controller`."""
+    return cast("_FakeCache", audio.mass.cache)
 
 
 def _make_pcm_format() -> AudioFormat:
@@ -245,6 +277,17 @@ class _TwoMinuteFFMpeg(_FakeFFMpeg):
         self.duration_estimated = self.reported_duration_estimated
         for _ in range(self.seconds_emitted):
             yield b"\x00" * _PCM_SAMPLE_SIZE
+
+
+class _TrackFFMpeg(_TwoMinuteFFMpeg):
+    """FFMpeg double that emits a track of 215.487 seconds."""
+
+    seconds_emitted = 215
+
+    async def iter_chunked(self, _chunk_size: int) -> AsyncGenerator[bytes]:
+        async for chunk in super().iter_chunked(_chunk_size):
+            yield chunk
+        yield b"\x00" * (round(0.487 * 44100) * _PCM_SAMPLE_SIZE // 44100)
 
 
 class _AlreadyExitedFFMpeg(_FakeFFMpeg):
@@ -854,21 +897,29 @@ async def test_get_media_stream_tells_its_buffer_the_length_the_source_reports(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("make_streamdetails", "expected"),
+    [(lambda: _file_track_streamdetails(), 387), (lambda: _seekable_streamdetails(), None)],
+    ids=["to-the-position", "by-byte-offset"],
+)
 async def test_get_media_stream_tells_its_buffer_the_whole_length_after_ffmpeg_seeked(
     monkeypatch: pytest.MonkeyPatch,
     patch_two_minute_ffmpeg: type[_TwoMinuteFFMpeg],
+    make_streamdetails: Callable[[], StreamDetails],
+    expected: float | None,
 ) -> None:
-    """A source that ffmpeg seeks in still reports the length of the whole item."""
+    """A source that ffmpeg seeks in reports the length of the whole item, where the seek is exact."""
     monkeypatch.setattr(patch_two_minute_ffmpeg, "reported_duration", 387)
-    streamdetails = _seekable_streamdetails()
 
     source_duration = await _source_duration_at_first_audio(
-        _make_audio_controller(), streamdetails, seek_position=60
+        _make_audio_controller(), make_streamdetails(), seek_position=60
     )
 
     assert patch_two_minute_ffmpeg.last_instance is not None
     assert "-ss" in (patch_two_minute_ffmpeg.last_instance.extra_input_args or [])
-    assert source_duration == 387
+    # a seek by byte offset may land before the position, with more audio to come than
+    # the length of the whole item leaves
+    assert source_duration == expected
 
 
 @pytest.mark.asyncio
@@ -893,6 +944,305 @@ async def test_get_media_stream_keeps_a_length_from_its_buffer_when_the_seek_is_
     assert await _source_duration_at_first_audio(audio, streamdetails, seek_position=90) is None
     # the same source from its start reports the whole item
     assert await _source_duration_at_first_audio(audio, streamdetails) == 150
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("seek_position", [0, 90], ids=["from-its-start", "from-a-position"])
+@pytest.mark.parametrize("reported", [None, 150], ids=["no-header", "a-header"])
+async def test_get_media_stream_keeps_the_length_a_provider_reported_for_its_stream(
+    monkeypatch: pytest.MonkeyPatch,
+    patch_two_minute_ffmpeg: type[_TwoMinuteFFMpeg],
+    seek_position: int,
+    reported: float | None,
+) -> None:
+    """A provider that is the source of its audio itself knows its length better than ffmpeg."""
+    monkeypatch.setattr(patch_two_minute_ffmpeg, "reported_duration", reported)
+    streamdetails = StreamDetails(
+        provider="test_provider",
+        item_id="track-1",
+        audio_format=AudioFormat(content_type=ContentType.OGG),
+        media_type=MediaType.TRACK,
+        stream_type=StreamType.CUSTOM,
+        duration=215,
+        can_seek=True,
+        allow_seek=True,
+    )
+    streamdetails.buffer = audio_buffer = AudioBuffer(_make_pcm_format())
+    StreamsController.report_source_length(MagicMock(), streamdetails, 215.487)
+    stream = _make_audio_controller().get_media_stream(
+        streamdetails, _make_pcm_format(), seek_position=seek_position, slot_holder=audio_buffer
+    )
+
+    await anext(stream)
+    await stream.aclose()
+    assert audio_buffer.source_duration == 215.487
+
+
+_TRACK_URI = "test_provider://track/track-1"
+
+
+@pytest.fixture
+def patch_track_ffmpeg(monkeypatch: pytest.MonkeyPatch) -> type[_TrackFFMpeg]:
+    """Swap the real FFMpeg for the fake that emits a track of 215.487 seconds."""
+    _TrackFFMpeg.last_instance = None
+    monkeypatch.setattr(audio_mod, "FFMpeg", _TrackFFMpeg)
+    return _TrackFFMpeg
+
+
+def _custom_streamdetails(
+    duration: float | None = 215, media_type: MediaType = MediaType.TRACK
+) -> StreamDetails:
+    """
+    Build stream details of an item that its provider hands over as a stream of its own.
+
+    :param duration: The duration the provider lists for the item.
+    :param media_type: The media type of the item.
+    """
+    return StreamDetails(
+        provider="test_provider",
+        item_id="track-1",
+        audio_format=AudioFormat(content_type=ContentType.OGG),
+        media_type=media_type,
+        stream_type=StreamType.CUSTOM,
+        duration=duration,
+        can_seek=True,
+        allow_seek=True,
+    )
+
+
+def _file_track_streamdetails() -> StreamDetails:
+    """Build stream details of a track in a file that ffmpeg seeks in exactly."""
+    streamdetails = _seekable_streamdetails()
+    streamdetails.media_type = MediaType.TRACK
+    streamdetails.audio_format = AudioFormat(content_type=ContentType.FLAC)
+    streamdetails.duration = 335
+    return streamdetails
+
+
+async def _decode_to_the_end(
+    audio: StreamsAudio,
+    streamdetails: StreamDetails,
+    seek_position: int = 0,
+    *,
+    fills_buffer: bool = True,
+) -> None:
+    """
+    Run a media stream until its source ends.
+
+    :param audio: The audio controller that opens the stream.
+    :param streamdetails: Details of the stream to open.
+    :param seek_position: The position the stream starts at.
+    :param fills_buffer: Whether the stream fills an audio buffer.
+    """
+    audio_buffer = AudioBuffer(_make_pcm_format()) if fills_buffer else None
+    await _drain(
+        audio.get_media_stream(
+            streamdetails,
+            _make_pcm_format(),
+            seek_position=seek_position,
+            slot_holder=audio_buffer,
+        )
+    )
+    # the measured length is stored beside the stream
+    await asyncio.sleep(0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("patch_track_ffmpeg")
+async def test_get_media_stream_remembers_the_measured_length_of_a_track() -> None:
+    """A track that was decoded from its start to its end has its exact length kept."""
+    audio = _make_audio_controller()
+
+    await _decode_to_the_end(audio, _custom_streamdetails())
+
+    assert await get_measured_duration(audio.mass, _TRACK_URI) == 215.487
+    assert _cache_of(audio).writes == 1
+    # a track that plays again is not written again
+    await _decode_to_the_end(audio, _custom_streamdetails())
+    assert _cache_of(audio).writes == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("patch_track_ffmpeg")
+@pytest.mark.parametrize(
+    ("make_streamdetails", "seek_position", "remembered"),
+    [
+        (_custom_streamdetails, 0, True),
+        (_file_track_streamdetails, 120, True),
+        (_custom_streamdetails, 90, False),
+    ],
+    ids=[
+        "from-its-start",
+        "from-a-position-ffmpeg-seeks-to",
+        "from-a-position-the-source-seeks-to",
+    ],
+)
+async def test_get_media_stream_gives_its_buffer_the_length_an_earlier_stream_measured(
+    make_streamdetails: Callable[[], StreamDetails],
+    seek_position: int,
+    remembered: bool,
+) -> None:
+    """A track whose source reports no length is declared with the length it was measured at."""
+    audio = _make_audio_controller()
+    queue_item = QueueItem(queue_id="q1", queue_item_id="item1", name="item1", duration=215)
+    queue_item.streamdetails = streamdetails = make_streamdetails()
+    streamdetails.duration = 215
+    await store_measured_duration(audio.mass, streamdetails.uri, 215.487)
+    streamdetails.seek_position = seek_position
+    streamdetails.buffer = audio_buffer = AudioBuffer(_make_pcm_format())
+
+    stream = audio.get_media_stream(
+        streamdetails, _make_pcm_format(), seek_position=seek_position, slot_holder=audio_buffer
+    )
+    await anext(stream)
+    await stream.aclose()
+
+    # a source that seeks by itself may start before the position, with more audio to come
+    # than the measured length leaves, so its file keeps the second of room
+    assert audio_buffer.source_duration == (215.487 if remembered else None)
+    seconds = 215.487 + PRECISE_LENGTH_MARGIN if remembered else 215 + 1
+    assert declared_frames(queue_item, 44100) == round((seconds - seek_position) * 44100)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("patch_track_ffmpeg")
+async def test_get_media_stream_does_not_wait_for_the_length_an_earlier_stream_measured(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A cache that is slow to answer costs a stream the measured length, never its start."""
+    audio = _make_audio_controller()
+    await store_measured_duration(audio.mass, _TRACK_URI, 215.487)
+    answered = asyncio.Event()
+
+    async def _slow_get(*_args: Any, **_kwargs: Any) -> Any:
+        await answered.wait()
+
+    monkeypatch.setattr(_cache_of(audio), "get", _slow_get)
+
+    async with asyncio.timeout(1):
+        assert await _source_duration_at_first_audio(audio, _custom_streamdetails()) is None
+    answered.set()
+
+
+@pytest.mark.asyncio
+async def test_get_media_stream_keeps_the_length_ffmpeg_reads_over_a_measured_one(
+    monkeypatch: pytest.MonkeyPatch,
+    patch_track_ffmpeg: type[_TrackFFMpeg],
+) -> None:
+    """What a source tells of its audio now counts for more than what was measured before."""
+    monkeypatch.setattr(patch_track_ffmpeg, "reported_duration", 215.52)
+    audio = _make_audio_controller()
+    await store_measured_duration(audio.mass, _TRACK_URI, 215.487)
+
+    assert await _source_duration_at_first_audio(audio, _custom_streamdetails()) == 215.52
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("patch_track_ffmpeg")
+@pytest.mark.parametrize(
+    "reports_first", [True, False], ids=["before-the-first-audio", "after-the-first-audio"]
+)
+async def test_get_media_stream_keeps_the_length_a_provider_reports_over_a_measured_one(
+    reports_first: bool,
+) -> None:
+    """A provider's own length stands, whether it comes before the measured one or after it."""
+    audio = _make_audio_controller()
+    await store_measured_duration(audio.mass, _TRACK_URI, 215.487)
+    streamdetails = _custom_streamdetails()
+    streamdetails.buffer = audio_buffer = AudioBuffer(_make_pcm_format())
+    if reports_first:
+        StreamsController.report_source_length(MagicMock(), streamdetails, 215.6)
+
+    stream = audio.get_media_stream(streamdetails, _make_pcm_format(), slot_holder=audio_buffer)
+    await anext(stream)
+    if not reports_first:
+        assert audio_buffer.source_duration == 215.487
+        StreamsController.report_source_length(MagicMock(), streamdetails, 215.6)
+    await stream.aclose()
+
+    assert audio_buffer.source_duration == 215.6
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("patch_track_ffmpeg")
+@pytest.mark.parametrize(
+    ("make_streamdetails", "seek_position", "fills_buffer", "duration"),
+    [
+        (_file_track_streamdetails, 120, True, 335.487),
+        (_custom_streamdetails, 90, True, 215),
+        (lambda: _custom_streamdetails(duration=300), 0, True, 300),
+        (lambda: _custom_streamdetails(None, MediaType.AUDIO_SOURCE), 0, True, 215.487),
+        (_custom_streamdetails, 0, False, 215.487),
+    ],
+    ids=[
+        "from-a-position-ffmpeg-seeks-to",
+        "from-a-position-the-source-seeks-to",
+        "a-preview-of-a-longer-track",
+        "a-live-source",
+        "a-stream-that-fills-no-buffer",
+    ],
+)
+async def test_get_media_stream_remembers_no_length_it_can_not_vouch_for(
+    make_streamdetails: Callable[[], StreamDetails],
+    seek_position: int,
+    fills_buffer: bool,
+    duration: float,
+) -> None:
+    """Only a track that fills a buffer from its start has a length worth keeping."""
+    audio = _make_audio_controller()
+    streamdetails = make_streamdetails()
+
+    await _decode_to_the_end(audio, streamdetails, seek_position, fills_buffer=fills_buffer)
+
+    # what the stream itself made of the length it measured
+    assert streamdetails.duration == duration
+    assert not _cache_of(audio).entries
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "told_by", ["the-source", "its-provider", "its-provider-after-the-first-audio"]
+)
+async def test_get_media_stream_remembers_no_length_that_is_told_on_every_stream(
+    monkeypatch: pytest.MonkeyPatch,
+    patch_track_ffmpeg: type[_TrackFFMpeg],
+    told_by: str,
+) -> None:
+    """A track whose source or provider tells its length has none kept for it."""
+    audio = _make_audio_controller()
+    streamdetails = _custom_streamdetails()
+    streamdetails.buffer = audio_buffer = AudioBuffer(_make_pcm_format())
+    if told_by == "the-source":
+        monkeypatch.setattr(patch_track_ffmpeg, "reported_duration", 215.49)
+    elif told_by == "its-provider":
+        StreamsController.report_source_length(MagicMock(), streamdetails, 215.49)
+
+    stream = audio.get_media_stream(streamdetails, _make_pcm_format(), slot_holder=audio_buffer)
+    await anext(stream)
+    if told_by == "its-provider-after-the-first-audio":
+        StreamsController.report_source_length(MagicMock(), streamdetails, 215.49)
+    await _drain(stream)
+    # a measured length would be stored beside the stream
+    await asyncio.sleep(0)
+
+    assert streamdetails.duration == 215.487
+    assert not _cache_of(audio).entries
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("patch_track_ffmpeg")
+async def test_get_media_stream_starts_without_a_measured_length_that_can_not_be_read(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A cache that fails costs a stream the measured length, never its audio."""
+    audio = _make_audio_controller()
+
+    async def _failing_get(*_args: Any, **_kwargs: Any) -> Any:
+        raise RuntimeError("database is locked")
+
+    monkeypatch.setattr(_cache_of(audio), "get", _failing_get)
+
+    assert await _source_duration_at_first_audio(audio, _custom_streamdetails()) is None
 
 
 @pytest.mark.asyncio

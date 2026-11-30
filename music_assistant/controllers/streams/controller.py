@@ -550,6 +550,20 @@ class StreamsController(CoreController):
             streamdetails
         )
 
+    def report_source_length(self, streamdetails: StreamDetails, seconds: float) -> None:
+        """
+        Report the exact length of the audio a provider hands over as a custom stream.
+
+        Only for a length that is exact to a fraction of a second. It counts for the
+        stream that runs when it is reported, so a provider reports it from that stream,
+        and again when the length turns out to be another.
+
+        :param streamdetails: Stream details of the stream that hands the audio over.
+        :param seconds: Length of the whole item in seconds, wherever the stream started.
+        """
+        if (buffer := streamdetails.buffer) is not None:
+            buffer.source_duration = seconds
+
     def is_smart_fades_active(self, queue: PlayerQueue) -> bool:
         """Return whether the queue's effective crossfade mode is smart crossfade."""
         return self.get_crossfade_mode(queue) == CrossfadeMode.SMART_CROSSFADE
