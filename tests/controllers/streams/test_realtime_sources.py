@@ -16,6 +16,7 @@ from music_assistant_models.enums import (
     ContentType,
     CrossfadeMode,
     MediaType,
+    PlaybackState,
     PlayerFeature,
     StreamType,
     VolumeNormalizationMode,
@@ -2303,7 +2304,12 @@ async def test_single_item_handler_paces_by_source(
 
 
 def _stage_when_allowed(
-    stream: Any, plan: Any, _get_plan: Any, _playing: Any = None, allow_stage: bool = True
+    stream: Any,
+    plan: Any,
+    _get_plan: Any,
+    _playing: Any = None,
+    allow_stage: bool = True,
+    **_kwargs: Any,
 ) -> tuple[Any, Any]:
     """Stand in for get_live_dsp_stream while the DSP of the player is live."""
     return (MagicMock() if allow_stage else stream), plan.filter_params
@@ -2321,6 +2327,26 @@ async def test_single_item_handler_paces_a_live_dsp_stream_itself(
 
     assert seen["extra_input_args"] == []
     assert seen["audio_input"].__name__ == "_pace_live_item_stream"
+    await seen["audio_input"].aclose()
+
+
+async def test_single_item_handler_places_a_position_by_the_protocol_it_serves(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A position of an item stream is heard when the protocol the stream is served to gets there."""
+    controller, request, seen = _single_item_handler(is_realtime=False, capture_ffmpeg=monkeypatch)
+    controller.audio.get_live_dsp_stream = MagicMock(side_effect=_stage_when_allowed)
+    protocol = controller.mass.players.get_output_protocol.return_value
+    protocol.playback_state = PlaybackState.PLAYING
+    protocol.corrected_elapsed_time = 20.0
+    controller._live_item_stream_ends = {}
+    controller.mass.loop.time.return_value = 1000.0
+
+    with pytest.raises(_FfmpegArgsCaptured):
+        await controller.serve_queue_item_stream(request)
+
+    heard_at = controller.audio.get_live_dsp_stream.call_args.kwargs["heard_at"]
+    assert heard_at(32.5) == 1012.5
     await seen["audio_input"].aclose()
 
 
