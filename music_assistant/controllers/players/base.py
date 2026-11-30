@@ -604,7 +604,7 @@ class _PlayerControllerBase(CoreController):
         """
         Return the player that owns the given player's playback.
 
-        That is its sync leader, or the group player capturing that leader.
+        That is its sync leader, or the group player that holds that leader or the player.
         A player that is not synced or grouped owns its own playback.
 
         :param player: The player to resolve the playback owner for.
@@ -613,8 +613,10 @@ class _PlayerControllerBase(CoreController):
         if owner.synced_to and (sync_leader := self.get_player(owner.synced_to)):
             owner = sync_leader
         # a captured sync leader hands its playback on to its group, whose lock has
-        # to be taken first (see get_group_and_player_lock)
-        if owner.active_group and (group := self.get_player(owner.active_group)):
+        # to be taken first (see get_group_and_player_lock). Around a leader switch the
+        # new leader reports that group a moment later than its members do
+        group_id = owner.active_group or player.active_group
+        if group_id and (group := self.get_player(group_id)):
             owner = group
         return owner
 
