@@ -4,8 +4,6 @@
 music_assistant/providers/_demo_audio_analysis_provider/__init__.py	3
 music_assistant/providers/audible/__init__.py	12
 music_assistant/providers/audible/audible_helper.py	21
-music_assistant/providers/audiobookshelf/__init__.py	10
-music_assistant/providers/audiobookshelf/helpers.py	4
 music_assistant/providers/bluesound/player.py	3
 music_assistant/providers/party/__init__.py	4
 music_assistant/providers/smart_playlist/__init__.py	8

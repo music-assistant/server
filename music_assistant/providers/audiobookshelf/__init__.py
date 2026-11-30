@@ -899,17 +899,6 @@ for more details.
         await self._client.remove_my_bookmark(item_id=prov_item_id, time=start)
 
     @handle_refresh_token
-    async def _get_abs_expanded_podcast(
-        self, prov_podcast_id: str
-    ) -> AbsLibraryItemExpandedPodcast:
-        abs_podcast = await self._client.get_library_item_podcast(
-            podcast_id=prov_podcast_id, expanded=True
-        )
-        assert isinstance(abs_podcast, AbsLibraryItemExpandedPodcast)
-
-        return abs_podcast
-
-    @handle_refresh_token
     async def get_podcast(self, prov_podcast_id: str) -> Podcast:
         """Get single podcast."""
         abs_podcast = await self._get_abs_expanded_podcast(prov_podcast_id=prov_podcast_id)
@@ -1013,17 +1002,6 @@ for more details.
                     yield mass_audiobook
 
     @handle_refresh_token
-    async def _get_abs_expanded_audiobook(
-        self, prov_audiobook_id: str
-    ) -> AbsLibraryItemExpandedBook:
-        abs_audiobook = await self._client.get_library_item_book(
-            book_id=prov_audiobook_id, expanded=True
-        )
-        assert isinstance(abs_audiobook, AbsLibraryItemExpandedBook)
-
-        return abs_audiobook
-
-    @handle_refresh_token
     async def get_audiobook(self, prov_audiobook_id: str) -> Audiobook:
         """
         Get a single audiobook.
@@ -1054,168 +1032,6 @@ for more details.
             )
         raise MediaNotFoundError("Stream unknown")
 
-    async def _get_stream_details_session(
-        self,
-        abs_session: AbsPlaybackSessionExpanded,
-        item_id: str,
-        media_type: MediaType,
-    ) -> StreamDetails:
-        """
-        Streamdetails audiobook.
-
-        We always use a custom stream type, also for single file, such
-        that we can handle an ffmpeg error and refresh our tokens.
-        """
-        tracks = abs_session.audio_tracks
-
-        if len(tracks) == 0:
-            raise MediaNotFoundError("Session has no tracks.")
-
-        content_type = ContentType.UNKNOWN
-        if abs_session.audio_tracks[0].metadata is not None:
-            content_type = ContentType.try_parse(abs_session.audio_tracks[0].metadata.ext)
-
-        file_parts: list[MultiPartPath] = []
-        for idx, track in enumerate(tracks):
-            # each part goes through our proxy, which fetches it with a fresh token,
-            # so no token ends up in a url; also used for a single track to allow seeking
-            stream_url = (
-                f"{self.mass.streams.base_url}/{self.instance_id}_part_stream?"
-                f"session_id={abs_session.id_}&part_id={idx}"
-            )
-            file_parts.append(MultiPartPath(path=stream_url, duration=track.duration))
-
-        return StreamDetails(
-            provider=self.instance_id,
-            item_id=item_id,
-            audio_format=AudioFormat(content_type=content_type),
-            media_type=media_type,
-            stream_type=StreamType.HTTP,
-            duration=int(abs_session.duration),
-            path=file_parts[0].path if len(file_parts) == 1 else file_parts,
-            can_seek=True,
-            allow_seek=True,
-            expiration=STREAMDETAILS_EXPIRATION_S,
-        )
-
-    async def _get_playback_session(self, mass_item_id: str) -> AbsPlaybackSessionExpanded:
-        """Either creates or returns an open abs session."""
-        async with self.create_session_lock:
-            # check for an available open session
-            if session_helper := self.sessions.get(mass_item_id):
-                # reset here, as this is our "time listened".
-                session_helper.last_sync_time = time.time()
-                with suppress(AbsSessionNotFoundError):
-                    return await self._client.get_open_session(
-                        session_id=session_helper.abs_session_id
-                    )
-
-            item_ids = mass_item_id.split(" ")
-            abs_item_id = item_ids[0]
-            episode_id = item_ids[1] if len(item_ids) == 2 else None
-
-            # Abs allows a single session per device id, and never deletes a device.
-            used_slots = {x.device_slot for key, x in self.sessions.items() if key != mass_item_id}
-            device_slot = 0
-            while device_slot in used_slots:
-                device_slot += 1
-
-            client_name = f"Music Assistant {self.instance_id}"
-            device_id = f"{self.instance_id}_{device_slot}"
-            device_info = AbsDeviceInfo(
-                device_id=device_id,
-                client_name=client_name,
-                client_version=self.mass.version,
-                manufacturer="",
-                model=self.mass.server_id,
-            )
-
-            session = await self._client.get_playback_session(
-                # Direct play gives us the individual files. Transcode give an HLS session.
-                # Sessions without HLS proved to be stable. See:
-                # https://github.com/music-assistant/support/issues/4754
-                # https://github.com/music-assistant/support/issues/4586
-                session_parameters=AbsPlaybackSessionParameters(
-                    device_info=device_info,
-                    force_direct_play=True,
-                    force_transcode=False,
-                    # mimetypes are only checked for abs' internal "should transcode
-                    # see https://github.com/advplyr/audiobookshelf/blob/master/server/managers/PlaybackSessionManager.js
-                    supported_mime_types=[],
-                    media_player=client_name,
-                ),
-                item_id=abs_item_id,
-                episode_id=episode_id,
-            )
-
-            self.sessions[mass_item_id] = SessionHelper(
-                abs_session_id=session.id_,
-                device_slot=device_slot,
-                last_sync_time=time.time(),
-            )
-            return session
-
-    @handle_refresh_token
-    async def _handle_session_part_request(self, request: web.Request) -> web.StreamResponse:
-        """
-        Handle dynamic audiobook part stream request.
-
-        The part is proxied rather than redirected to, because abs needs the token, which
-        must not leave the server. Fetching it per request also keeps the token fresh.
-        """
-        if not (session_id := request.query.get("session_id")):
-            return web.Response(status=400, text="Missing session_id")
-        if not (part_id := request.query.get("part_id")):
-            return web.Response(status=400, text="Missing part_id")
-        self.logger.debug(
-            "Handling session part request for session %s and part %s", session_id, part_id
-        )
-        try:
-            abs_session = await self._client.get_open_session(session_id=session_id)
-        except AbsSessionNotFoundError as err:
-            raise web.HTTPNotFound from err
-        except AbsServiceUnavailableError as err:
-            raise web.HTTPBadGateway(text="Audiobookshelf unreachable") from err
-        try:
-            part_track = abs_session.audio_tracks[int(part_id)]
-        except IndexError:
-            return web.Response(status=404, text="Part not found")
-
-        base_url = str(self.get_setup_value(CONF_URL))
-        headers = self._client.session_config.headers
-        if range_header := request.headers.get(hdrs.RANGE):
-            headers[hdrs.RANGE] = range_header
-        try:
-            abs_response = await self.mass.http_session.get(
-                f"{base_url}{part_track.content_url}",
-                headers=headers,
-                ssl=self._client.session_config.verify_ssl,
-                timeout=PART_STREAM_TIMEOUT,
-            )
-        except ClientError as err:
-            self.logger.warning("Requesting part %s from Audiobookshelf failed: %s", part_id, err)
-            raise web.HTTPBadGateway(text="Audiobookshelf unreachable") from err
-        async with abs_response:
-            response = web.StreamResponse(
-                status=abs_response.status,
-                headers={
-                    name: abs_response.headers[name]
-                    for name in PART_STREAM_HEADERS
-                    if name in abs_response.headers
-                },
-            )
-            try:
-                await response.prepare(request)
-                async for chunk in abs_response.content.iter_chunked(PART_STREAM_CHUNK_SIZE):
-                    await response.write(chunk)
-                await response.write_eof()
-            except ConnectionError:
-                # ffmpeg hangs up e.g. when it seeks or has probed enough
-                self.logger.debug("Client disconnected from part %s", part_id)
-            except ClientError as err:
-                self.logger.warning("Audiobookshelf interrupted part %s: %s", part_id, err)
-        return response
-
     @handle_refresh_token
     async def get_resume_position(
         self, item_id: str, media_type: MediaType
@@ -1245,115 +1061,6 @@ for more details.
             int(current_time * 1000),
             timestamp,
         )
-
-    async def _recommendations_iter_shelves(
-        self,
-        shelves: list[ShelfBook | ShelfPodcast | ShelfAuthors | ShelfEpisode | ShelfSeries],
-        items_by_shelf_id: dict[AbsShelfId, list[list[MediaItemType]]],
-        series_collections: dict[str, MediaCollection[Audiobook]],
-    ) -> None:
-        # ruff: noqa: PLR0915
-        for shelf in shelves:
-            media_type: MediaType
-            match shelf.type_:
-                case AbsShelfType.PODCAST:
-                    media_type = MediaType.PODCAST
-                case AbsShelfType.EPISODE:
-                    media_type = MediaType.PODCAST_EPISODE
-                case AbsShelfType.BOOK:
-                    media_type = MediaType.AUDIOBOOK
-                case AbsShelfType.SERIES:
-                    media_type = MediaType.COLLECTION
-                case AbsShelfType.AUTHORS:
-                    media_type = MediaType.ARTIST
-
-            items: list[MediaItemType] = []
-            # Recently added is the _only_ case, where we get a full podcast
-            # We have a podcast object with only the episodes matching the
-            # shelf.id_ otherwise.
-            match shelf.id_:
-                case (
-                    AbsShelfId.RECENTLY_ADDED
-                    | AbsShelfId.LISTEN_AGAIN
-                    | AbsShelfId.DISCOVER
-                    | AbsShelfId.NEWEST_EPISODES
-                    | AbsShelfId.CONTINUE_LISTENING
-                ):
-                    for entity in shelf.entities:
-                        assert isinstance(entity, ShelfLibraryItemMinified)
-                        item: MediaItemType | None = None
-                        if media_type in [MediaType.PODCAST, MediaType.AUDIOBOOK]:
-                            item = await self.mass.music.get_library_item_by_prov_id(
-                                media_type=media_type,
-                                provider_instance_id_or_domain=self.instance_id,
-                                item_id=entity.id_,
-                            )
-                        elif media_type == MediaType.PODCAST_EPISODE:
-                            podcast_id = entity.id_
-                            if entity.recent_episode is None:
-                                continue
-                            _cover_path = None
-                            _cover_version = None
-                            _podcast_title = None
-                            if isinstance(entity, ShelfLibraryItemMinifiedPodcast):
-                                _cover_path = entity.media.cover_path
-                                _cover_version = entity.updated_at
-                                _podcast_title = entity.media.metadata.title
-                            # we only have a PodcastEpisode here, with limited information
-                            item = parse_podcast_episode(
-                                episode=entity.recent_episode,
-                                prov_podcast_id=podcast_id,
-                                prov_podcast_name=_podcast_title,
-                                instance_id=self.instance_id,
-                                domain=self.domain,
-                                base_url=str(self.get_setup_value(CONF_URL)).rstrip("/"),
-                                cover_path=_cover_path,
-                                cover_version=_cover_version,
-                            )
-                        if item is not None:
-                            items.append(item)
-                case AbsShelfId.RECENT_SERIES | AbsShelfId.CONTINUE_SERIES:
-                    if isinstance(shelf, ShelfSeries):
-                        items.extend(
-                            series_collections[x.name]
-                            for x in shelf.entities
-                            if isinstance(x, SeriesShelf) and x.name in series_collections
-                        )
-                    elif isinstance(shelf, ShelfBook) and media_type == MediaType.AUDIOBOOK:
-                        # Single books, must be audiobooks
-                        for entity in shelf.entities:
-                            item = await self.mass.music.get_library_item_by_prov_id(
-                                media_type=media_type,
-                                provider_instance_id_or_domain=self.instance_id,
-                                item_id=entity.id_,
-                            )
-                            if item is not None:
-                                items.append(item)
-                case AbsShelfId.NEWEST_AUTHORS:
-                    author_ids = [
-                        x.id_
-                        for x in shelf.entities
-                        if isinstance(x, AuthorExpanded) and x.num_books > 0
-                    ]
-                    artists = {
-                        mapping.item_id: artist
-                        for artist in await self.mass.music.artists.get_library_items_by_prov_id(
-                            provider_instance=self.instance_id,
-                            provider_item_ids=author_ids,
-                            limit=0,
-                        )
-                        for mapping in artist.provider_mappings
-                        if mapping.provider_instance == self.instance_id
-                    }
-                    items.extend(artists[x] for x in author_ids if x in artists)
-            if not items:
-                continue
-
-            # add collected items
-            assert isinstance(shelf.id_, AbsShelfId)
-            items_collected = items_by_shelf_id.get(shelf.id_, [])
-            items_collected.append(items)
-            items_by_shelf_id[shelf.id_] = items_collected
 
     @handle_refresh_token
     async def on_played(
@@ -1555,6 +1262,314 @@ for more details.
         elif len(sub_path) == 3 and sub_path[1] == AbsBrowsePaths.COLLECTIONS:
             return await self._browse_collection_books(collection_id=sub_path[2])
         return []
+
+    async def reauthenticate(self) -> None:
+        """Reauthorize the abs session config if refresh token expired."""
+        # some safe guarding should that function be called simultaneously
+        if self.reauthenticate_lock.locked() or time.time() - self.reauthenticate_last < 5:
+            while True:
+                if not self.reauthenticate_lock.locked():
+                    return
+                await asyncio.sleep(0.5)
+        async with self.reauthenticate_lock:
+            await self._client.session_config.authenticate(
+                username=str(self.get_setup_value(CONF_USERNAME)),
+                password=str(self.get_setup_value(CONF_PASSWORD)),
+            )
+            self.reauthenticate_last = time.time()
+
+    @handle_refresh_token
+    async def _get_abs_expanded_podcast(
+        self, prov_podcast_id: str
+    ) -> AbsLibraryItemExpandedPodcast:
+        abs_podcast = await self._client.get_library_item_podcast(
+            podcast_id=prov_podcast_id, expanded=True
+        )
+        assert isinstance(abs_podcast, AbsLibraryItemExpandedPodcast)
+
+        return abs_podcast
+
+    @handle_refresh_token
+    async def _get_abs_expanded_audiobook(
+        self, prov_audiobook_id: str
+    ) -> AbsLibraryItemExpandedBook:
+        abs_audiobook = await self._client.get_library_item_book(
+            book_id=prov_audiobook_id, expanded=True
+        )
+        assert isinstance(abs_audiobook, AbsLibraryItemExpandedBook)
+
+        return abs_audiobook
+
+    async def _get_stream_details_session(
+        self,
+        abs_session: AbsPlaybackSessionExpanded,
+        item_id: str,
+        media_type: MediaType,
+    ) -> StreamDetails:
+        """
+        Streamdetails audiobook.
+
+        We always use a custom stream type, also for single file, such
+        that we can handle an ffmpeg error and refresh our tokens.
+        """
+        tracks = abs_session.audio_tracks
+
+        if len(tracks) == 0:
+            raise MediaNotFoundError("Session has no tracks.")
+
+        content_type = ContentType.UNKNOWN
+        if abs_session.audio_tracks[0].metadata is not None:
+            content_type = ContentType.try_parse(abs_session.audio_tracks[0].metadata.ext)
+
+        file_parts: list[MultiPartPath] = []
+        for idx, track in enumerate(tracks):
+            # each part goes through our proxy, which fetches it with a fresh token,
+            # so no token ends up in a url; also used for a single track to allow seeking
+            stream_url = (
+                f"{self.mass.streams.base_url}/{self.instance_id}_part_stream?"
+                f"session_id={abs_session.id_}&part_id={idx}"
+            )
+            file_parts.append(MultiPartPath(path=stream_url, duration=track.duration))
+
+        return StreamDetails(
+            provider=self.instance_id,
+            item_id=item_id,
+            audio_format=AudioFormat(content_type=content_type),
+            media_type=media_type,
+            stream_type=StreamType.HTTP,
+            duration=int(abs_session.duration),
+            path=file_parts[0].path if len(file_parts) == 1 else file_parts,
+            can_seek=True,
+            allow_seek=True,
+            expiration=STREAMDETAILS_EXPIRATION_S,
+        )
+
+    async def _get_playback_session(self, mass_item_id: str) -> AbsPlaybackSessionExpanded:
+        """Either creates or returns an open abs session."""
+        async with self.create_session_lock:
+            # check for an available open session
+            if session_helper := self.sessions.get(mass_item_id):
+                # reset here, as this is our "time listened".
+                session_helper.last_sync_time = time.time()
+                with suppress(AbsSessionNotFoundError):
+                    return await self._client.get_open_session(
+                        session_id=session_helper.abs_session_id
+                    )
+
+            item_ids = mass_item_id.split(" ")
+            abs_item_id = item_ids[0]
+            episode_id = item_ids[1] if len(item_ids) == 2 else None
+
+            # Abs allows a single session per device id, and never deletes a device.
+            used_slots = {x.device_slot for key, x in self.sessions.items() if key != mass_item_id}
+            device_slot = 0
+            while device_slot in used_slots:
+                device_slot += 1
+
+            client_name = f"Music Assistant {self.instance_id}"
+            device_id = f"{self.instance_id}_{device_slot}"
+            device_info = AbsDeviceInfo(
+                device_id=device_id,
+                client_name=client_name,
+                client_version=self.mass.version,
+                manufacturer="",
+                model=self.mass.server_id,
+            )
+
+            session = await self._client.get_playback_session(
+                # Direct play gives us the individual files. Transcode give an HLS session.
+                # Sessions without HLS proved to be stable. See:
+                # https://github.com/music-assistant/support/issues/4754
+                # https://github.com/music-assistant/support/issues/4586
+                session_parameters=AbsPlaybackSessionParameters(
+                    device_info=device_info,
+                    force_direct_play=True,
+                    force_transcode=False,
+                    # mimetypes are only checked for abs' internal "should transcode
+                    # see https://github.com/advplyr/audiobookshelf/blob/master/server/managers/PlaybackSessionManager.js
+                    supported_mime_types=[],
+                    media_player=client_name,
+                ),
+                item_id=abs_item_id,
+                episode_id=episode_id,
+            )
+
+            self.sessions[mass_item_id] = SessionHelper(
+                abs_session_id=session.id_,
+                device_slot=device_slot,
+                last_sync_time=time.time(),
+            )
+            return session
+
+    @handle_refresh_token
+    async def _handle_session_part_request(self, request: web.Request) -> web.StreamResponse:
+        """
+        Handle dynamic audiobook part stream request.
+
+        The part is proxied rather than redirected to, because abs needs the token, which
+        must not leave the server. Fetching it per request also keeps the token fresh.
+        """
+        if not (session_id := request.query.get("session_id")):
+            return web.Response(status=400, text="Missing session_id")
+        if not (part_id := request.query.get("part_id")):
+            return web.Response(status=400, text="Missing part_id")
+        self.logger.debug(
+            "Handling session part request for session %s and part %s", session_id, part_id
+        )
+        try:
+            abs_session = await self._client.get_open_session(session_id=session_id)
+        except AbsSessionNotFoundError as err:
+            raise web.HTTPNotFound from err
+        except AbsServiceUnavailableError as err:
+            raise web.HTTPBadGateway(text="Audiobookshelf unreachable") from err
+        try:
+            part_track = abs_session.audio_tracks[int(part_id)]
+        except IndexError:
+            return web.Response(status=404, text="Part not found")
+
+        base_url = str(self.get_setup_value(CONF_URL))
+        headers = self._client.session_config.headers
+        if range_header := request.headers.get(hdrs.RANGE):
+            headers[hdrs.RANGE] = range_header
+        try:
+            abs_response = await self.mass.http_session.get(
+                f"{base_url}{part_track.content_url}",
+                headers=headers,
+                ssl=self._client.session_config.verify_ssl,
+                timeout=PART_STREAM_TIMEOUT,
+            )
+        except ClientError as err:
+            self.logger.warning("Requesting part %s from Audiobookshelf failed: %s", part_id, err)
+            raise web.HTTPBadGateway(text="Audiobookshelf unreachable") from err
+        async with abs_response:
+            response = web.StreamResponse(
+                status=abs_response.status,
+                headers={
+                    name: abs_response.headers[name]
+                    for name in PART_STREAM_HEADERS
+                    if name in abs_response.headers
+                },
+            )
+            try:
+                await response.prepare(request)
+                async for chunk in abs_response.content.iter_chunked(PART_STREAM_CHUNK_SIZE):
+                    await response.write(chunk)
+                await response.write_eof()
+            except ConnectionError:
+                # ffmpeg hangs up e.g. when it seeks or has probed enough
+                self.logger.debug("Client disconnected from part %s", part_id)
+            except ClientError as err:
+                self.logger.warning("Audiobookshelf interrupted part %s: %s", part_id, err)
+        return response
+
+    async def _recommendations_iter_shelves(
+        self,
+        shelves: list[ShelfBook | ShelfPodcast | ShelfAuthors | ShelfEpisode | ShelfSeries],
+        items_by_shelf_id: dict[AbsShelfId, list[list[MediaItemType]]],
+        series_collections: dict[str, MediaCollection[Audiobook]],
+    ) -> None:
+        # ruff: noqa: PLR0915
+        for shelf in shelves:
+            media_type: MediaType
+            match shelf.type_:
+                case AbsShelfType.PODCAST:
+                    media_type = MediaType.PODCAST
+                case AbsShelfType.EPISODE:
+                    media_type = MediaType.PODCAST_EPISODE
+                case AbsShelfType.BOOK:
+                    media_type = MediaType.AUDIOBOOK
+                case AbsShelfType.SERIES:
+                    media_type = MediaType.COLLECTION
+                case AbsShelfType.AUTHORS:
+                    media_type = MediaType.ARTIST
+
+            items: list[MediaItemType] = []
+            # Recently added is the _only_ case, where we get a full podcast
+            # We have a podcast object with only the episodes matching the
+            # shelf.id_ otherwise.
+            match shelf.id_:
+                case (
+                    AbsShelfId.RECENTLY_ADDED
+                    | AbsShelfId.LISTEN_AGAIN
+                    | AbsShelfId.DISCOVER
+                    | AbsShelfId.NEWEST_EPISODES
+                    | AbsShelfId.CONTINUE_LISTENING
+                ):
+                    for entity in shelf.entities:
+                        assert isinstance(entity, ShelfLibraryItemMinified)
+                        item: MediaItemType | None = None
+                        if media_type in [MediaType.PODCAST, MediaType.AUDIOBOOK]:
+                            item = await self.mass.music.get_library_item_by_prov_id(
+                                media_type=media_type,
+                                provider_instance_id_or_domain=self.instance_id,
+                                item_id=entity.id_,
+                            )
+                        elif media_type == MediaType.PODCAST_EPISODE:
+                            podcast_id = entity.id_
+                            if entity.recent_episode is None:
+                                continue
+                            _cover_path = None
+                            _cover_version = None
+                            _podcast_title = None
+                            if isinstance(entity, ShelfLibraryItemMinifiedPodcast):
+                                _cover_path = entity.media.cover_path
+                                _cover_version = entity.updated_at
+                                _podcast_title = entity.media.metadata.title
+                            # we only have a PodcastEpisode here, with limited information
+                            item = parse_podcast_episode(
+                                episode=entity.recent_episode,
+                                prov_podcast_id=podcast_id,
+                                prov_podcast_name=_podcast_title,
+                                instance_id=self.instance_id,
+                                domain=self.domain,
+                                base_url=str(self.get_setup_value(CONF_URL)).rstrip("/"),
+                                cover_path=_cover_path,
+                                cover_version=_cover_version,
+                            )
+                        if item is not None:
+                            items.append(item)
+                case AbsShelfId.RECENT_SERIES | AbsShelfId.CONTINUE_SERIES:
+                    if isinstance(shelf, ShelfSeries):
+                        items.extend(
+                            series_collections[x.name]
+                            for x in shelf.entities
+                            if isinstance(x, SeriesShelf) and x.name in series_collections
+                        )
+                    elif isinstance(shelf, ShelfBook) and media_type == MediaType.AUDIOBOOK:
+                        # Single books, must be audiobooks
+                        for entity in shelf.entities:
+                            item = await self.mass.music.get_library_item_by_prov_id(
+                                media_type=media_type,
+                                provider_instance_id_or_domain=self.instance_id,
+                                item_id=entity.id_,
+                            )
+                            if item is not None:
+                                items.append(item)
+                case AbsShelfId.NEWEST_AUTHORS:
+                    author_ids = [
+                        x.id_
+                        for x in shelf.entities
+                        if isinstance(x, AuthorExpanded) and x.num_books > 0
+                    ]
+                    artists = {
+                        mapping.item_id: artist
+                        for artist in await self.mass.music.artists.get_library_items_by_prov_id(
+                            provider_instance=self.instance_id,
+                            provider_item_ids=author_ids,
+                            limit=0,
+                        )
+                        for mapping in artist.provider_mappings
+                        if mapping.provider_instance == self.instance_id
+                    }
+                    items.extend(artists[x] for x in author_ids if x in artists)
+            if not items:
+                continue
+
+            # add collected items
+            assert isinstance(shelf.id_, AbsShelfId)
+            items_collected = items_by_shelf_id.get(shelf.id_, [])
+            items_collected.append(items)
+            items_by_shelf_id[shelf.id_] = items_collected
 
     def _browse_root(self, append_mediatype_suffix: bool = True) -> Sequence[BrowseFolder]:
         items = []
@@ -2008,21 +2023,6 @@ for more details.
 
     async def _socket_abs_refresh_token_expired(self) -> None:
         await self.reauthenticate()
-
-    async def reauthenticate(self) -> None:
-        """Reauthorize the abs session config if refresh token expired."""
-        # some safe guarding should that function be called simultaneously
-        if self.reauthenticate_lock.locked() or time.time() - self.reauthenticate_last < 5:
-            while True:
-                if not self.reauthenticate_lock.locked():
-                    return
-                await asyncio.sleep(0.5)
-        async with self.reauthenticate_lock:
-            await self._client.session_config.authenticate(
-                username=str(self.get_setup_value(CONF_USERNAME)),
-                password=str(self.get_setup_value(CONF_PASSWORD)),
-            )
-            self.reauthenticate_last = time.time()
 
     def _get_all_known_item_ids(self) -> set[str]:
         known_ids = set()
