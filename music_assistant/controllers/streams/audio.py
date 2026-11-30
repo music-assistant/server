@@ -980,6 +980,9 @@ class StreamsAudio:
         self._better_copy_searched: WeakValueDictionary[tuple[str, str], QueueItem] = (
             WeakValueDictionary()
         )
+        # the queue session that read a DSP config last and when its first output plan did,
+        # by DSP config id
+        self._dsp_read_at: dict[str, tuple[str, float]] = {}
 
     def setup(self) -> None:
         """Set up the audio sub-controller (called after all core controllers are created)."""
@@ -992,6 +995,29 @@ class StreamsAudio:
         return self._smart_fades_mixer
 
     # --- Public methods ---
+
+    def dsp_read_since(self, dsp_config_id: str, moment: float) -> bool:
+        """Return whether a queue session started on a player's DSP config after a moment."""
+        read = self._dsp_read_at.get(dsp_config_id)
+        return read is not None and read[1] > moment
+
+    def resolve_player_dsp_config_id(self, player: PlayerProtocol) -> str:
+        """
+        Return the player identifier that supplies the effective DSP config.
+
+        :param player: The protocol whose DSP config source should be resolved.
+        """
+        dsp_player_id = player.player.player_id if player.player else player.protocol_id
+        if (
+            not is_grouping_preventing_dsp(player)
+            and player.provider.domain == "player_group"
+            and PlayerFeature.MULTI_DEVICE_DSP not in player.supported_features
+            and player.group_members
+        ):
+            child_player = self.mass.players.get_player_by_protocol(player.group_members[0])
+            assert child_player is not None
+            dsp_player_id = child_player.player_id
+        return dsp_player_id
 
     async def get_stream_details(
         self,
@@ -1627,7 +1653,7 @@ class StreamsAudio:
         )
         destination_player_ids = {destination_player_id, *(resolved_shared_player_ids or ())}
         if player:
-            dsp_config_id = self._resolve_player_dsp_config_id(player)
+            dsp_config_id = self.resolve_player_dsp_config_id(player)
             dsp = self._resolve_player_dsp_config(player)
             configured_dsp = self.mass.config.get_player_dsp_config(dsp_config_id)
             if configured_dsp.enabled and not dsp.enabled and is_grouping_preventing_dsp(player):
@@ -1663,6 +1689,16 @@ class StreamsAudio:
                     continue
                 filter_params.extend(params)
                 effective_filters.append(dsp_filter)
+        read = self._dsp_read_at.get(dsp_config_id)
+        if (
+            queue_id is not None
+            and session_id is not None
+            and (read is None or read[0] != session_id)
+            and (queue_data := self.mass.player_queues.queue_data_or_none(queue_id)) is not None
+            and queue_data.session_id == session_id
+        ):
+            # only the first plan of the session a queue is in tells what its stream started with
+            self._dsp_read_at[dsp_config_id] = (session_id, time.monotonic())
 
         channel_value = (
             SPEAKER_CHANNEL_OUTPUT.get(channel, "stereo")
@@ -6507,7 +6543,7 @@ class StreamsAudio:
 
         :param player: The protocol that renders the audio to resolve DSP config for.
         """
-        dsp_player_id = self._resolve_player_dsp_config_id(player)
+        dsp_player_id = self.resolve_player_dsp_config_id(player)
         dsp = self.mass.config.get_player_dsp_config(dsp_player_id)
         if is_grouping_preventing_dsp(player):
             dsp.enabled = False
@@ -6517,24 +6553,6 @@ class StreamsAudio:
             if not player.group_members:
                 dsp.enabled = False
         return dsp
-
-    def _resolve_player_dsp_config_id(self, player: PlayerProtocol) -> str:
-        """
-        Return the player identifier that supplies the effective DSP config.
-
-        :param player: The protocol whose DSP config source should be resolved.
-        """
-        dsp_player_id = player.player.player_id if player.player else player.protocol_id
-        if (
-            not is_grouping_preventing_dsp(player)
-            and player.provider.domain == "player_group"
-            and PlayerFeature.MULTI_DEVICE_DSP not in player.supported_features
-            and player.group_members
-        ):
-            child_player = self.mass.players.get_player_by_protocol(player.group_members[0])
-            assert child_player is not None
-            dsp_player_id = child_player.player_id
-        return dsp_player_id
 
     def _is_dsp_active_for_queue(self, queue_id: str | None) -> bool:
         """

@@ -10,6 +10,7 @@ PlayerController to add the handling of config changes.
 
 from __future__ import annotations
 
+import time
 from typing import TYPE_CHECKING, cast
 
 from music_assistant_models.enums import PlaybackState, PlayerFeature, PlayerType
@@ -22,11 +23,13 @@ from music_assistant.constants import (
     CONF_MIN_VOLUME,
     CONF_POWER_CONTROL,
     CONF_POWER_CONTROL_CUTS_POWER,
+    STREAM_START_TIMEOUT,
 )
 from music_assistant.models.player import Player
 from music_assistant.models.player_provider import PlayerProvider
 
 from .base import _PlayerControllerBase
+from .constants import DSP_RESTART_FOLLOW_UP_RETRIES, DSP_RESTART_SETTLE_SECONDS
 
 if TYPE_CHECKING:
     from music_assistant_models.config_entries import PlayerConfig
@@ -148,8 +151,27 @@ class ConfigChangesMixin(_PlayerControllerBase):
         # signal player provider that the config changed
         if not (player := self.get_player(player_id)):
             return
+        now = time.monotonic()
+        since_restart = now - self._dsp_restarted_at.get(player_id, float("-inf"))
+        # checked before the playback state, which a player that restarts reports as not playing.
+        # One that does not report playing yet gets the time a stream has to deliver its audio
+        settling = since_restart < DSP_RESTART_SETTLE_SECONDS or (
+            player.playback_state != PlaybackState.PLAYING and since_restart < STREAM_START_TIMEOUT
+        )
+        if not after_group_change and settling:
+            # the restarted stream may read this config itself, else the follow-up applies it
+            self.mass.call_later(
+                max(0.0, DSP_RESTART_SETTLE_SECONDS - since_restart),
+                self._dsp_change_after_restart,
+                player_id,
+                now,
+                task_id=f"dsp_change_after_restart_{player_id}",
+            )
+            return
         if player.playback_state != PlaybackState.PLAYING:
             return
+        if not after_group_change:
+            self._dsp_restarted_at[player_id] = now
         if active_queue := self.get_active_queue(player):
             # a group change the provider reported can hand this player a queue it is not
             # rendering (a Sonos that becomes coordinator of a group playing another
@@ -178,12 +200,20 @@ class ConfigChangesMixin(_PlayerControllerBase):
                 player.active_source,
             )
             return
-        self.logger.info("Restarting playback of Player %s after DSP change", player_id)
-        # if the player is not using a queue, we need to stop and start playback, which is
-        # no command that starts a group
-        with self.without_member_power_on():
-            await self.cmd_stop(player_id)
-            await self.cmd_play(player_id)
+        # a running command (e.g. a stop) may end the playback meanwhile, which stays ended
+        async with self.get_group_and_player_lock(player_id):
+            locked_player = self.get_player(player_id)
+            if locked_player is None or locked_player.playback_state != PlaybackState.PLAYING:
+                self.logger.debug(
+                    "Not restarting %s after DSP change: it no longer plays", player.name
+                )
+                return
+            self.logger.info("Restarting playback of Player %s after DSP change", player_id)
+            # if the player is not using a queue, we need to stop and start playback, which is
+            # no command that starts a group
+            with self.without_member_power_on():
+                await self.cmd_stop(player_id)
+                await self.cmd_play(player_id)
 
     async def _restart_playback_after_config_change(
         self, player: Player, requires_restart: bool
@@ -268,12 +298,46 @@ class ConfigChangesMixin(_PlayerControllerBase):
                 self.mass.players.on_player_dsp_change(player.player_id, after_group_change=True)
             )
 
+    async def _dsp_change_after_restart(
+        self, player_id: str, changed_at: float, retries: int = DSP_RESTART_FOLLOW_UP_RETRIES
+    ) -> None:
+        """
+        Apply a DSP change made during a restart, unless the restarted stream read it.
+
+        :param player_id: The player whose DSP settings changed.
+        :param changed_at: The monotonic time of the change.
+        :param retries: How many more times to wait for the player to report playing.
+        """
+        dsp_config_id = self.mass.config.get_player_dsp_config_id(player_id)
+        if self.mass.streams.audio.dsp_read_since(dsp_config_id, changed_at):
+            return
+        player = self.get_player(player_id)
+        if retries > 0 and player and player.playback_state != PlaybackState.PLAYING:
+            # the restarted player may not report playing yet, which the change only waits for
+            self.mass.call_later(
+                DSP_RESTART_SETTLE_SECONDS,
+                self._dsp_change_after_restart,
+                player_id,
+                changed_at,
+                retries - 1,
+                task_id=f"dsp_change_after_restart_{player_id}",
+            )
+            return
+        await self.on_player_dsp_change(player_id)
+
     async def _resume_queue_after_dsp_change(self, queue_id: str) -> None:
-        """Resume a queue to apply a DSP change, unless it was emptied while waiting for the lock."""
+        """Resume a queue to apply a DSP change, unless it was emptied or stopped meanwhile."""
         # a running command (e.g. a leadership transfer) may move the queue away meanwhile
         async with self.get_group_and_player_lock(queue_id):
             queue = self.mass.player_queues.get(queue_id)
             if queue is None or not queue.items:
                 self.logger.debug("Not restarting queue %s after DSP change: it is empty", queue_id)
+                return
+            player = self.get_player(queue_id)
+            if player is None or player.playback_state != PlaybackState.PLAYING:
+                # a stop or pause that held the lock is not undone
+                self.logger.debug(
+                    "Not restarting queue %s after DSP change: it no longer plays", queue_id
+                )
                 return
             await self.mass.player_queues.resume(queue_id, False)
