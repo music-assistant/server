@@ -26,6 +26,7 @@ from music_assistant_models.enums import PlayerType
 
 from music_assistant.constants import (
     CONF_AIRPLAY_SYNC_ADJUST_SIGN_MIGRATED,
+    CONF_DSP_GAINS_MIGRATED,
     CONF_PLAYER_SPLIT_SESSION_ONLY,
     CONF_PLAYER_SPLIT_TREE,
     CONF_PLAYERS,
@@ -40,6 +41,7 @@ RECOVERED = {
     CONF_PLAYER_SPLIT_TREE: True,
     CONF_AIRPLAY_SYNC_ADJUST_SIGN_MIGRATED: True,
     CONF_SENDSPIN_ONE_OUTPUT_MIGRATED: True,
+    CONF_DSP_GAINS_MIGRATED: True,
 }
 
 
@@ -183,3 +185,17 @@ async def test_player_config_summary_read_does_not_rewrite_settings(
     assert controller._data[CONF_PLAYERS][player_id] == raw_config
     saved = json.loads(Path(controller.filename).read_text())
     assert saved[CONF_PLAYERS][player_id] == raw_config
+
+
+async def test_a_new_install_never_runs_the_dsp_gains_migration(tmp_path: Path) -> None:
+    """A new install never adds a second 0 dB Gain filter to the DSP configs it saved itself."""
+    controller = _make_controller(tmp_path)
+    await controller._load()
+    gain_first = {"enabled": False, "filters": [{"type": "gain", "enabled": True, "gain": 0.0}]}
+    controller._data["player_dsp"] = {"player-1": gain_first}
+    await controller.async_save()
+
+    restarted = _make_controller(tmp_path)
+    await restarted._load()
+
+    assert restarted._data["player_dsp"] == {"player-1": gain_first}

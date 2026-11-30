@@ -862,10 +862,8 @@ def _is_bit_perfect(
     ):
         return False
     details = output.details
-    # an enabled DSP with no effective filters and no gain leaves samples untouched
-    dsp_alters_audio = details.dsp.state == DSPState.ENABLED and (
-        bool(details.dsp.filters) or details.dsp.input_gain != 0 or details.dsp.output_gain != 0
-    )
+    # an enabled DSP with no effective filters leaves samples untouched
+    dsp_alters_audio = details.dsp.state == DSPState.ENABLED and bool(details.dsp.filters)
     return not (dsp_alters_audio or details.source_channel is not None)
 
 
