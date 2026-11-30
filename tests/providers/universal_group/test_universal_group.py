@@ -696,6 +696,48 @@ class TestIdleGraceTimer:
         prior.cancel.assert_called_once()
         assert ugp._idle_grace_task is None
 
+    def test_group_plays_while_another_member_plays(self) -> None:
+        """An idle first member does not make the group idle while another member plays."""
+        mass = _make_mock_mass()
+        mass.create_task = MagicMock()
+        ugp = self._playing_group_with_members(
+            mass, PlaybackState.IDLE, PlaybackState.PLAYING, PlaybackState.PAUSED
+        )
+
+        with patch.object(ugp, "update_state"):
+            ugp._set_attributes()
+
+        assert ugp._attr_playback_state == PlaybackState.PLAYING
+        assert ugp._idle_grace_task is None
+        mass.create_task.assert_not_called()
+
+    def test_group_pauses_while_a_member_is_paused(self) -> None:
+        """With no member playing, a paused member keeps the group paused."""
+        mass = _make_mock_mass()
+        mass.create_task = MagicMock()
+        ugp = self._playing_group_with_members(mass, PlaybackState.IDLE, PlaybackState.PAUSED)
+
+        with patch.object(ugp, "update_state"):
+            ugp._set_attributes()
+
+        assert ugp._attr_playback_state == PlaybackState.PAUSED
+        assert ugp._idle_grace_task is None
+        mass.create_task.assert_not_called()
+
+    def test_group_with_all_members_idle_is_idle(self) -> None:
+        """A group whose members are all idle is idle and starts its grace."""
+        mass = _make_mock_mass()
+        sentinel = MagicMock()
+        mass.create_task = MagicMock(return_value=sentinel)
+        ugp = self._playing_group_with_members(mass, PlaybackState.IDLE, PlaybackState.IDLE)
+
+        with patch.object(ugp, "update_state"):
+            ugp._set_attributes()
+
+        assert ugp._attr_playback_state == PlaybackState.IDLE
+        assert ugp._idle_grace_task is sentinel
+        mass.create_task.assert_called_once()
+
     async def test_grace_expiry_releases_idle_group(self) -> None:
         """A group whose members are still idle when the grace expires is released."""
         mass = _make_mock_mass()
@@ -728,6 +770,26 @@ class TestIdleGraceTimer:
         assert ugp._attr_playback_state == PlaybackState.PLAYING
 
     @staticmethod
+    def _playing_group_with_members(
+        mass: MagicMock, *playback_states: PlaybackState
+    ) -> UniversalGroupPlayer:
+        """
+        Create a playing UGP with a live stream and active members in the given order.
+
+        :param playback_states: The playback state of each member.
+        """
+        ugp = _make_ugp(mass)
+        ugp.stream = MagicMock()
+        ugp.stream.done = False
+        ugp._attr_playback_state = PlaybackState.PLAYING
+        members = [
+            _make_member(mass, f"m{index}", playback_state=state, active_group=GROUP_PLAYER_ID)
+            for index, state in enumerate(playback_states, start=1)
+        ]
+        _group_members_of(mass, *members)
+        return ugp
+
+    @staticmethod
     def _idle_group_with_live_stream(ugp: UniversalGroupPlayer) -> MagicMock:
         """Give the group a live stream and the idle state its last poll found."""
         stream = MagicMock()
@@ -748,11 +810,11 @@ class TestIdleGraceTimer:
 
 
 class TestMemberPositionPropagation:
-    """The group mirrors the playback position reported by its active member."""
+    """The group mirrors the playback position reported by its active members."""
 
     def test_position_is_adopted(self) -> None:
         """A member's position anchor becomes the group's position anchor."""
-        ugp = self._ugp_with_member(42.0, 2000.0)
+        ugp = self._ugp_with_members((42.0, 2000.0))
 
         with patch.object(ugp, "update_state"):
             ugp._set_attributes()
@@ -762,7 +824,7 @@ class TestMemberPositionPropagation:
 
     def test_zero_position_is_adopted(self) -> None:
         """Position 0 is a real position and replaces the group's own anchor."""
-        ugp = self._ugp_with_member(0.0, 2000.0)
+        ugp = self._ugp_with_members((0.0, 2000.0))
 
         with patch.object(ugp, "update_state"):
             ugp._set_attributes()
@@ -772,7 +834,7 @@ class TestMemberPositionPropagation:
 
     def test_position_without_timestamp_is_ignored(self) -> None:
         """A position without its timestamp is unusable, so the group keeps its anchor."""
-        ugp = self._ugp_with_member(42.0, None)
+        ugp = self._ugp_with_members((42.0, None))
 
         with patch.object(ugp, "update_state"):
             ugp._set_attributes()
@@ -782,7 +844,7 @@ class TestMemberPositionPropagation:
 
     def test_unknown_position_is_ignored(self) -> None:
         """A member that reports no position leaves the group's own anchor in place."""
-        ugp = self._ugp_with_member(None, 2000.0)
+        ugp = self._ugp_with_members((None, 2000.0))
 
         with patch.object(ugp, "update_state"):
             ugp._set_attributes()
@@ -790,11 +852,33 @@ class TestMemberPositionPropagation:
         assert ugp._attr_elapsed_time == 12.0
         assert ugp._attr_elapsed_time_last_updated == 1000.0
 
+    def test_position_comes_from_member_that_played_longest(self) -> None:
+        """A member that came back into the stream does not pull the group's position back."""
+        ugp = self._ugp_with_members((2.9, 2000.0), (14.1, 2000.0))
+
+        with patch.object(ugp, "update_state"):
+            ugp._set_attributes()
+
+        assert ugp._attr_elapsed_time == 14.1
+        assert ugp._attr_elapsed_time_last_updated == 2000.0
+
+    def test_position_compares_members_as_of_now(self) -> None:
+        """A member that anchored the stream at 0 long ago is further than a recent report."""
+        ugp = self._ugp_with_members((3.0, 2000.0), (0.0, 1000.0))
+
+        with patch.object(ugp, "update_state"):
+            ugp._set_attributes()
+
+        assert ugp._attr_elapsed_time == 0.0
+        assert ugp._attr_elapsed_time_last_updated == 1000.0
+
     @staticmethod
-    def _ugp_with_member(
-        elapsed_time: float | None, last_updated: float | None
-    ) -> UniversalGroupPlayer:
-        """Create a playing UGP holding a stale anchor, with a member reporting a position."""
+    def _ugp_with_members(*positions: tuple[float | None, float | None]) -> UniversalGroupPlayer:
+        """
+        Create a playing UGP holding a stale anchor, with playing members reporting positions.
+
+        :param positions: The elapsed time and its timestamp each member reports, in order.
+        """
         mass = _make_mock_mass()
         ugp = _make_ugp(mass)
         ugp.stream = MagicMock()
@@ -802,12 +886,18 @@ class TestMemberPositionPropagation:
         ugp._attr_playback_state = PlaybackState.PLAYING
         ugp._attr_elapsed_time = 12.0
         ugp._attr_elapsed_time_last_updated = 1000.0
-        member = _make_member(
-            mass, "m1", playback_state=PlaybackState.PLAYING, active_group=GROUP_PLAYER_ID
-        )
-        member.state.elapsed_time = elapsed_time
-        member.state.elapsed_time_last_updated = last_updated
-        _group_members_of(mass, member)
+        members = []
+        for index, (elapsed_time, last_updated) in enumerate(positions, start=1):
+            member = _make_member(
+                mass,
+                f"m{index}",
+                playback_state=PlaybackState.PLAYING,
+                active_group=GROUP_PLAYER_ID,
+            )
+            member.state.elapsed_time = elapsed_time
+            member.state.elapsed_time_last_updated = last_updated
+            members.append(member)
+        _group_members_of(mass, *members)
         return ugp
 
 

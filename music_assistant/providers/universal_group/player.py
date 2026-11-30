@@ -616,30 +616,45 @@ class UniversalGroupPlayer(PlayerProtocol):
         ]
 
     def _set_attributes(self) -> None:
-        """Set attributes of the group player."""
+        """
+        Set the attributes of the group player from those of its active members.
+
+        The group plays while any member plays. With none playing, it is paused while
+        any member is paused, and idle otherwise.
+        """
         prev_state = self._attr_playback_state
-        # grab current media and state from one of the active players
         # use state properties (not raw attributes) to account for protocol propagation
         members = (
-            self.mass.players.iter_group_members(self.player, active_only=True)
+            list(self.mass.players.iter_group_members(self.player, active_only=True))
             if self.player
-            else ()
+            else []
         )
-        for child_player in members:
-            self._attr_playback_state = child_player.playback_state
-            # a position is only meaningful together with the timestamp it was taken at,
-            # so the pair is adopted as a whole or not at all. Position 0 is a valid
-            # position: members that anchor the group stream once report a fixed 0 and
-            # let the timestamp carry both the progression and their own buffer delay.
-            if (
-                child_player.elapsed_time is not None
-                and child_player.elapsed_time_last_updated is not None
-            ):
-                self._attr_elapsed_time = child_player.elapsed_time
-                self._attr_elapsed_time_last_updated = child_player.elapsed_time_last_updated
-            break
-        else:
-            self._attr_playback_state = PlaybackState.IDLE
+        member_states = {member.playback_state for member in members}
+        self._attr_playback_state = next(
+            (
+                state
+                for state in (PlaybackState.PLAYING, PlaybackState.PAUSED)
+                if state in member_states
+            ),
+            PlaybackState.IDLE,
+        )
+        # a position is only meaningful together with the timestamp it was taken at,
+        # so the pair is adopted as a whole or not at all. Position 0 is a valid
+        # position: members that anchor the group stream once report a fixed 0 and
+        # let the timestamp carry both the progression and their own buffer delay.
+        # A member that left the stream and came back reports its position from where
+        # it came back, so the position comes from the member furthest into the stream.
+        if positioned_members := [
+            member
+            for member in members
+            if member.playback_state == self._attr_playback_state
+            and member.corrected_elapsed_time is not None
+        ]:
+            furthest = max(
+                positioned_members, key=lambda member: cast("float", member.corrected_elapsed_time)
+            )
+            self._attr_elapsed_time = furthest.elapsed_time
+            self._attr_elapsed_time_last_updated = furthest.elapsed_time_last_updated
         # idle grace handling: schedule a debounced release when playback
         # naturally transitions to IDLE (e.g. queue ended). Skipped if the
         # user has pinned the group with Fake power control.
