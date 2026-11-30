@@ -143,6 +143,7 @@ from music_assistant.controllers.streams.constants import (
     STREAMDETAILS_INBAND_TITLE_KEY,
     VOICE_OVER_RAMP,
 )
+from music_assistant.controllers.streams.errors import RadioStationFullError
 from music_assistant.controllers.streams.ogg_handler import get_chained_ogg_stream
 from music_assistant.controllers.streams.smart_fades import SmartFadesMixer
 from music_assistant.controllers.streams.smart_fades.fades import SmartFade, StandardCrossFade
@@ -276,6 +277,7 @@ MP3_SEEK_PROBE_RETRY_SECONDS = 60
 # Terminal errors get_icy_radio_stream raises once a single mirror is exhausted; the
 # multi-mirror reader treats these as the signal to fail over to the next URL.
 RADIO_MIRROR_FAILOVER_ERRORS = (
+    RadioStationFullError,
     MediaNotFoundError,
     ProviderPermissionDenied,
     ProviderUnavailableError,
@@ -954,6 +956,12 @@ class _SourceAnalysisTap:
         )
 
 
+def _is_radio_station_full(err: ClientResponseError) -> bool:
+    """Return whether a radio server refused the connection because it has no listener slots left."""
+    # the reason Icecast gives when a server or mount has reached its listener limit
+    return err.status == 403 and "too many clients" in (err.message or "").lower()
+
+
 class StreamsAudio:
     """Audio stream acquisition and processing for the streams controller."""
 
@@ -1254,6 +1262,8 @@ class StreamsAudio:
         except aiohttp.ClientResponseError as err:
             if err.status == 404:
                 raise MediaNotFoundError(f"Radio stream not found: {url}") from err
+            if _is_radio_station_full(err):
+                raise RadioStationFullError(url) from err
             if err.status == 403:
                 raise InvalidDataError(f"Access denied to radio stream: {url}") from err
             if err.status >= 500:
@@ -1329,6 +1339,8 @@ class StreamsAudio:
             except aiohttp.ClientResponseError as err:
                 if err.status == 404:
                     raise MediaNotFoundError(f"Radio stream not found: {url}") from err
+                if _is_radio_station_full(err):
+                    raise RadioStationFullError(url) from err
                 if err.status == 403:
                     raise ProviderPermissionDenied(f"Radio stream access denied: {url}") from err
                 raise ProviderUnavailableError(
@@ -2365,7 +2377,9 @@ class StreamsAudio:
             except AudioError as err:
                 streamdetails.stream_error = True
                 # revoke availability when the stream never produced any audio
-                if bytes_received == 0 and not isinstance(err, ProviderStreamLimitError):
+                if bytes_received == 0 and not isinstance(
+                    err, ProviderStreamLimitError | RadioStationFullError
+                ):
                     queue_item.available = False
                 # the source failed, as opposed to the reading of the audio it delivered
                 if audio_buffer.has_error and not isinstance(err, ProviderStreamLimitError):
@@ -5708,10 +5722,10 @@ class StreamsAudio:
                 cancelled = True
                 raise
             if feeder_exception := ffmpeg_proc.stdin_feeder_exception:
-                if isinstance(feeder_exception, ProviderStreamLimitError):
+                if isinstance(feeder_exception, ProviderStreamLimitError | RadioStationFullError):
                     raise ffmpeg_proc.stdin_feeder_exception
                 err = feeder_exception
-            if isinstance(err, ProviderStreamLimitError):
+            if isinstance(err, ProviderStreamLimitError | RadioStationFullError):
                 raise
             # dump the last 10 lines of the log in case of an unclean exit
             logger.warning("\n".join(list(ffmpeg_proc.log_history)[-10:]))
