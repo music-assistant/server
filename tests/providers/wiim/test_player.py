@@ -16,6 +16,7 @@ from wiim.exceptions import (
     WiimRequestException,
 )
 
+from music_assistant.constants import PlaybackQuality
 from music_assistant.models.player import Player, PlayerMedia
 from music_assistant.providers.wiim import player as wiim_player
 from music_assistant.providers.wiim.constants import (
@@ -491,6 +492,15 @@ class TestSupportedFeatures:
             provider=mock_provider, protocol_id="uuid:test", device=mock_wiim_device
         )
         assert PlayerFeature.SELECT_SOURCE in player._attr_supported_features
+
+
+def test_a_wiim_player_plays_lossless_uncompressed_by_default(
+    mock_provider: MagicMock, mock_wiim_device: MagicMock
+) -> None:
+    """A WiiM player that got no playback quality from its user plays uncompressed."""
+    player = _wiim_player(provider=mock_provider, protocol_id="uuid:test", device=mock_wiim_device)
+
+    assert player.default_playback_quality is PlaybackQuality.LOSSLESS_UNCOMPRESSED
 
 
 class TestGroupMembers:
