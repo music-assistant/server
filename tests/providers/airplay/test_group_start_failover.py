@@ -74,14 +74,33 @@ async def test_a_dropped_member_is_removed_and_handled_as_a_lost_stream() -> Non
     """A dropped member leaves the session, and its stream's loss handling ungroups it."""
     leader = _speaker("leader", leader_of=["leader", "bedroom"])
     bedroom = _speaker("bedroom")
-    stream = bedroom.stream
     session = _session([leader, bedroom])
+    stream = bedroom.stream
+    stream.session = session
+    stream.superseded = False
     with patch.object(session, "remove_client", new_callable=AsyncMock) as remove_client:
         await session._drop_failed_members([bedroom], "connect to its device")
     remove_client.assert_awaited_once()
     assert remove_client.await_args is not None
     assert remove_client.await_args.args[0] is bedroom
     stream.handle_stream_loss.assert_called_once_with()
+
+
+async def test_a_dropped_member_taken_over_by_another_session_stays_grouped() -> None:
+    """A member another session took over while it was removed is not ungrouped."""
+    leader = _speaker("leader", leader_of=["leader", "bedroom"])
+    bedroom = _speaker("bedroom")
+    session = _session([leader, bedroom])
+    stream = bedroom.stream
+    stream.session = session
+    stream.superseded = False
+
+    async def taken_over(player: MagicMock, **_kwargs: Any) -> None:
+        player.stream = MagicMock()
+
+    with patch.object(session, "remove_client", side_effect=taken_over):
+        await session._drop_failed_members([bedroom], "connect to its device")
+    stream.handle_stream_loss.assert_not_called()
 
 
 async def test_a_failing_leader_fails_the_start_without_waiting_for_the_rest() -> None:

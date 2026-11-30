@@ -1310,7 +1310,13 @@ class AirPlayStreamSession:
             )
             stream = player.stream
             await self.remove_client(player, reason=f"failed to {step} at group start")
-            if stream is not None:
+            # a newer session that took the player over keeps it in its group
+            if (
+                stream is not None
+                and stream.session is self
+                and not stream.superseded
+                and player.stream is stream
+            ):
                 stream.handle_stream_loss()
 
     async def _member_start_step(

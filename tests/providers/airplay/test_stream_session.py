@@ -630,7 +630,7 @@ async def test_a_member_that_fails_to_connect_is_left_out_and_the_rest_start() -
     session.sync_clients.append(second_player)
 
     async def start_client(player: MagicMock, _use_shared_ptp: bool) -> None:
-        stream = _stream_defaults(MagicMock(running=True))
+        stream = _stream_defaults(MagicMock(running=True, session=session, superseded=False))
         stream.wait_audio_present = AsyncMock(return_value=True)
         if player is second_player:
             stream.wait_for_connection = AsyncMock(side_effect=TimeoutError("connect timeout"))
