@@ -18,9 +18,9 @@ EXTRA_FEATURES_FROM_MEMBERS: Final[set[PlayerFeature]] = {
     PlayerFeature.VOLUME_MUTE,
 }
 
-# Grace period (seconds) before a universal group releases its members after
-# the active stream naturally ends (playback_state transitions to IDLE without
-# an explicit stop). Matches the SyncGroup grace window.
+# Grace period (seconds) a universal group gives its members to play its stream, after a
+# start or once none of them plays it any more, before it ends the stream and releases
+# them. Matches the SyncGroup grace window.
 IDLE_GRACE_SECONDS: Final[float] = 10.0
 
 # Sample rate of the PCM the group shares with its members. UGP is a heterogeneous-protocol
