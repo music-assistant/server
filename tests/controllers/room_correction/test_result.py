@@ -671,6 +671,28 @@ async def test_music_started_after_a_preview_failed_to_start_plays_unchanged(
     assert session.preview is None
 
 
+async def test_music_started_on_a_grouped_player_plays_no_version_it_refuses(
+    mass: MusicAssistant,
+    controller: RoomCorrectionController,
+    player: PlayerDouble,
+    overrides: list[Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The result previews no selected version that a preview would refuse on a grouped player."""
+    monkeypatch.setattr(mass.config, "follow_dsp_change", AsyncMock())
+    session = await start_session(controller)
+    await measure_to_result(session)
+    saved = await controller.save_profile(session.session_id, FULL_TIMING, "Sofa")
+    edited = controller.sessions[(await controller.edit_profile(saved.profile_id)).session_id]
+    player.state.group_members = [PLAYER_ID, "player-2"]
+    sent = len(overrides)
+
+    await start_music(edited, player, monkeypatch)
+
+    assert edited.preview is None
+    assert len(overrides) == sent
+
+
 async def test_user_preview_sent_while_the_result_starts_its_preview_wins(
     mass: MusicAssistant,
     controller: RoomCorrectionController,
@@ -781,8 +803,11 @@ async def test_session_list_shows_the_running_sessions_of_a_player(
         SessionState.RESULT,
         None,
     )
-    await controller.save_profile(running.session_id, PARAMETRIC, "Sofa")
+    saved = await controller.save_profile(running.session_id, PARAMETRIC, "Sofa")
     assert controller.list_sessions() == []
+    edited = await controller.edit_profile(saved.profile_id)
+    (listed,) = controller.list_sessions()
+    assert (listed.session_id, listed.profile_id) == (edited.session_id, saved.profile_id)
 
 
 async def test_saved_profile_plays_at_once_and_leaves_the_dsp_alone(
