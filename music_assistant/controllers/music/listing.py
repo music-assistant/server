@@ -175,7 +175,7 @@ def _release_date(item: ListingItem) -> float:
     return float("-inf")
 
 
-def _duration(item: ListingItem) -> int:
+def _duration(item: ListingItem) -> float:
     # a collection carries the duration of all its items in its metadata
     if isinstance(item, MediaCollection):
         return item.metadata.duration or 0

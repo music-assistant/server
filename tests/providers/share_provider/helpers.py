@@ -61,7 +61,7 @@ def _track(
     name: str = "Track",
     artist: str = "Artist",
     version: str = "",
-    duration: int = 218,
+    duration: float = 218,
     external_ids: set[tuple[ExternalID, str]] | None = None,
     provider_mappings: set[ProviderMapping] | None = None,
 ) -> Track:

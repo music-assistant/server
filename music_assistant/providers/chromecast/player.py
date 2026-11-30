@@ -39,7 +39,7 @@ from pychromecast.socket_client import (
     ConnectionStatus,
 )
 
-from music_assistant.constants import MASS_LOGO_ONLINE, VERBOSE_LOG_LEVEL
+from music_assistant.constants import MASS_LOGO_ONLINE, VERBOSE_LOG_LEVEL, PlaybackQuality
 from music_assistant.helpers.player import served_duration
 from music_assistant.helpers.util import is_valid_mac_address
 from music_assistant.models.player import DeviceInfo, Player, PlayerMedia
@@ -59,7 +59,6 @@ from .constants import (
     DASHBOARD_KEEPALIVE_SUFFIXES,
     MASS_APP_ID,
     SENDSPIN_CAST_APP_ID,
-    get_cast_output_codec_entry,
 )
 from .helpers import (
     CastStatusListener,
@@ -178,18 +177,30 @@ class ChromecastPlayer(PlayerProtocol):
         """Return True: a receiver pauses, resumes and seeks by asking for a part of a track."""
         return True
 
+    @property
+    def requires_complete_files(self) -> bool:
+        """Return True: a Nest Hub or Home Mini stops with an error on a file that ends early."""
+        return True
+
+    @property
+    def default_playback_quality(self) -> PlaybackQuality:
+        """Return the playback quality level to use when the user picked none."""
+        return PlaybackQuality.COMPRESSED
+
+    @property
+    def default_live_source_quality(self) -> PlaybackQuality:
+        """Return the uncompressed level, which plays a live source with the shortest delay."""
+        return PlaybackQuality.LOSSLESS_UNCOMPRESSED
+
     async def get_config_entries(self) -> list[ConfigEntry]:
         """Return all (provider/player specific) Config Entries for the given player (if any)."""
-        output_codec_entry = get_cast_output_codec_entry(self.cast_info.model_name)
         if self.type == PlayerType.GROUP:
             return [
-                output_codec_entry,
                 *CAST_PLAYER_CONFIG_ENTRIES,
                 CONF_ENTRY_SAMPLE_RATES_CAST_GROUP,
             ]
 
         return [
-            output_codec_entry,
             *CAST_PLAYER_CONFIG_ENTRIES,
             CONF_ENTRY_SAMPLE_RATES_CAST,
             CONF_ENTRY_DEFER_IDLE_VOLUME,
@@ -305,7 +316,7 @@ class ChromecastPlayer(PlayerProtocol):
                 continue
             next_item_id = item["itemId"]
             # check if the next queue item isn't already queued
-            if item.get("media", {}).get("customData", {}).get("uri") == stream_url:
+            if item.get("media", {}).get("contentId") == stream_url:
                 return
         queuedata = {
             "type": "QUEUE_INSERT",

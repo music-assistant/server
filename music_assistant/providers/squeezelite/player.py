@@ -23,9 +23,9 @@ from music_assistant_models.enums import (
 from music_assistant_models.errors import MusicAssistantError
 
 from music_assistant.constants import (
-    CONF_ENTRY_PREFER_WAV_FOR_LIVE_SOURCES_DEFAULT_ENABLED,
     CONF_ENTRY_SYNC_ADJUST,
     VERBOSE_LOG_LEVEL,
+    PlaybackQuality,
 )
 from music_assistant.helpers.audio import get_mime_type
 from music_assistant.models.player import DeviceInfo, PlayerMedia
@@ -121,6 +121,16 @@ class SqueezelitePlayer(PlayerProtocol):
             for bd in (16, 24)
         ]
 
+    @property
+    def default_playback_quality(self) -> PlaybackQuality:
+        """Return the playback quality level to use when the user picked none."""
+        return PlaybackQuality.LOSSLESS_UNCOMPRESSED
+
+    @property
+    def default_live_source_quality(self) -> PlaybackQuality:
+        """Return the uncompressed level, which plays a live source with the shortest delay."""
+        return PlaybackQuality.LOSSLESS_UNCOMPRESSED
+
     async def on_config_updated(self) -> None:
         """Handle logic when the PlayerConfig is first loaded or updated."""
         # set presets and display
@@ -194,7 +204,6 @@ class SqueezelitePlayer(PlayerProtocol):
             CONF_ENTRY_SYNC_ADJUST,
             CONF_ENTRY_DISPLAY,
             CONF_ENTRY_VISUALIZATION,
-            CONF_ENTRY_PREFER_WAV_FOR_LIVE_SOURCES_DEFAULT_ENABLED,
         ]
 
     async def volume_set(self, volume_level: int) -> None:
@@ -361,6 +370,8 @@ class SqueezelitePlayer(PlayerProtocol):
     ) -> None:
         """Handle playback of an url on the slimproto player."""
         mime_type = get_mime_type(url.rsplit(".", maxsplit=1)[-1].split("?", maxsplit=1)[0])
+        # the whole track, to match the position in the track that is reported
+        duration = media.duration or media.stream_duration
         # MediaMetadata has no source and queue item ids; they ride along so
         # current_media can be restored from the client
         metadata = cast(
@@ -371,21 +382,24 @@ class SqueezelitePlayer(PlayerProtocol):
                 "album": media.album,
                 "artist": media.artist,
                 "image_url": media.image_url,
-                # the whole track, to match the position in the track that is reported
-                "duration": media.duration or media.stream_duration,
+                "duration": None if duration is None else round(duration),
                 "source_id": media.source_id,
                 "queue_item_id": media.queue_item_id,
             },
         )
         queue = self.mass.player_queues.get(media.source_id) if media.source_id else None
-        # live streams and announcements start on a smaller buffer (KB, tenths of a second) to cut
-        # latency; a short announcement would never fill the default 2 second output buffer
+        # live streams and announcements start on a smaller output buffer (tenths of a second)
+        # to cut latency; a short announcement would never fill the default 2 second one
         low_latency_stream = media.media_type in (
             MediaType.AUDIO_SOURCE,
             MediaType.RADIO,
             MediaType.ANNOUNCEMENT,
         )
-        stream_threshold, output_threshold = (64, 1) if low_latency_stream else (200, 20)
+        output_threshold = 1 if low_latency_stream else 20
+        # the stream buffer (KB) has to fill from the audio a stream hands over at once when
+        # it starts (STREAM_HEAD_START), also for a quiet passage in FLAC, or the player only
+        # starts seconds later
+        stream_threshold = 64
         await self.client.play_url(
             url=url,
             mime_type=mime_type,

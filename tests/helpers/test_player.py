@@ -243,3 +243,25 @@ def test_a_track_played_from_its_start_gets_its_duration(url: str) -> None:
 def test_media_without_a_duration_has_none() -> None:
     """A radio station or other endless stream has no duration to tell."""
     assert served_duration(PlayerMedia(uri="library://radio/1"), _FLOW_URL) is None
+
+
+@pytest.mark.parametrize(
+    ("duration", "served"), [(198, 198), (198.0, 198), (198.4, 198), (198.6, 199)]
+)
+def test_a_player_is_told_whole_seconds(duration: float, served: int) -> None:
+    """A whole duration is told as it is, one with a fraction as the nearest second."""
+    media = PlayerMedia(uri="library://track/1", duration=duration)
+
+    assert served_duration(media, _SINGLE_URL) == served
+    assert type(served_duration(media, _SINGLE_URL)) is int
+
+
+@pytest.mark.parametrize(
+    ("url", "served"), [(_FLOW_URL, 199), (_SINGLE_URL, 4)], ids=["flow", "single_item"]
+)
+def test_the_seconds_left_after_a_seek_are_told_whole(url: str, served: int) -> None:
+    """The fraction of what is left of a track is rounded like that of the track itself."""
+    media = PlayerMedia(uri="library://track/1", duration=198.6, stream_duration=4.4)
+
+    assert served_duration(media, url) == served
+    assert type(served_duration(media, url)) is int

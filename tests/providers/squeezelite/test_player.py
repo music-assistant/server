@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import time
-from collections.abc import AsyncIterator
 from typing import TYPE_CHECKING, cast
 from unittest.mock import AsyncMock, MagicMock, call, patch
 
@@ -25,10 +24,8 @@ from music_assistant_models.errors import PlayerUnavailableError
 from music_assistant_models.media_items import AudioFormat
 from music_assistant_models.player import PlayerMedia
 
-from music_assistant.constants import (
-    CONF_ENTRY_PREFER_WAV_FOR_LIVE_SOURCES_DEFAULT_ENABLED,
-    CONF_PREFER_WAV_FOR_LIVE_SOURCES,
-)
+from music_assistant.constants import PlaybackQuality
+from music_assistant.controllers.streams.constants import STREAM_HEAD_START, PacingProfile
 from music_assistant.providers.squeezelite.constants import (
     CONF_ENTRY_DISPLAY,
     CONF_ENTRY_VISUALIZATION,
@@ -44,25 +41,23 @@ from tests.common import use_real_create_task
 if TYPE_CHECKING:
     from music_assistant_models.config_entries import ConfigEntry
 
+# KB a second of a plain tone in FLAC at 44.1 kHz, 16 bit, stereo
+PLAIN_TONE_FLAC_KB_PER_SECOND = 15
 
-async def test_squeezelite_prefers_wav_for_live_sources_by_default() -> None:
+
+def test_squeezelite_plays_live_sources_as_wav_by_default() -> None:
     """Squeezelite players default to the known-compatible low-latency WAV path."""
-
-    async def _no_library_items(*_args: object, **_kwargs: object) -> AsyncIterator[object]:
-        return
-        yield  # pragma: no cover - makes this an async generator
-
     player = SqueezelitePlayer.__new__(SqueezelitePlayer)
-    player.mass = mass = MagicMock()
-    mass.music.playlists.iter_library_items = _no_library_items
-    mass.music.radio.iter_library_items = _no_library_items
+    player._config = MagicMock(get_value=MagicMock(return_value=None))
 
-    entries = await player.get_config_entries()
-    entry = next(entry for entry in entries if entry.key == CONF_PREFER_WAV_FOR_LIVE_SOURCES)
+    assert player.output_codec_for(MediaType.AUDIO_SOURCE) == ContentType.WAV
 
-    assert (
-        entry.default_value == CONF_ENTRY_PREFER_WAV_FOR_LIVE_SOURCES_DEFAULT_ENABLED.default_value
-    )
+
+def test_a_player_defaults_to_lossless_uncompressed() -> None:
+    """A player the user picked no playback quality for is streamed lossless, uncompressed."""
+    player = SqueezelitePlayer.__new__(SqueezelitePlayer)
+
+    assert player.default_playback_quality is PlaybackQuality.LOSSLESS_UNCOMPRESSED
 
 
 def _player_with_mocked_mass() -> tuple[SqueezelitePlayer, MagicMock]:
@@ -81,7 +76,7 @@ def _player_with_mocked_mass() -> tuple[SqueezelitePlayer, MagicMock]:
         (MediaType.RADIO, (64, 1)),
         (MediaType.AUDIO_SOURCE, (64, 1)),
         (MediaType.ANNOUNCEMENT, (64, 1)),
-        (MediaType.TRACK, (200, 20)),
+        (MediaType.TRACK, (64, 20)),
     ],
 )
 async def test_live_streams_start_on_a_smaller_buffer(
@@ -106,6 +101,23 @@ async def test_live_streams_start_on_a_smaller_buffer(
     for play_call in slimplayer.play_url.call_args_list:
         thresholds = (play_call.kwargs["stream_threshold"], play_call.kwargs["output_threshold"])
         assert thresholds == expected
+
+
+async def test_a_quiet_track_fills_the_stream_buffer_from_its_head_start() -> None:
+    """A player can start on the audio a stream hands over at once, also for a quiet track."""
+    player, mass = _player_with_mocked_mass()
+    mass.player_queues.get.return_value = None
+    player.client = slimplayer = MagicMock()
+    slimplayer.play_url = AsyncMock()
+
+    await player._handle_play_url_for_slimplayer(
+        url="http://127.0.0.1:8097/stream.flac",
+        media=PlayerMedia(uri="fake://x", media_type=MediaType.TRACK, source_id="queue_1"),
+    )
+
+    stream_threshold_kb = slimplayer.play_url.call_args.kwargs["stream_threshold"]
+    head_start = STREAM_HEAD_START[PacingProfile.BUFFERED]
+    assert stream_threshold_kb <= head_start * PLAIN_TONE_FLAC_KB_PER_SECOND
 
 
 @pytest.mark.parametrize(
@@ -164,11 +176,24 @@ async def test_play_url_mime_type_follows_the_url_extension(url: str, expected: 
         (MediaType.TRACK, 198, 4, 198),
         (MediaType.TRACK, None, 4, 4),
         (MediaType.RADIO, None, None, None),
+        (MediaType.TRACK, 198.0, 4.0, 198),
+        (MediaType.TRACK, 198.6, 4.4, 199),
+        (MediaType.TRACK, None, 4.4, 4),
     ],
-    ids=["track_after_a_seek", "stream_length_only", "radio"],
+    ids=[
+        "track_after_a_seek",
+        "stream_length_only",
+        "radio",
+        "whole_number_as_float",
+        "fraction",
+        "fraction_of_stream_length",
+    ],
 )
 async def test_a_stream_gets_the_whole_tracks_duration_also_after_a_seek(
-    media_type: MediaType, duration: int | None, stream_duration: int | None, expected: int | None
+    media_type: MediaType,
+    duration: float | None,
+    stream_duration: float | None,
+    expected: int | None,
 ) -> None:
     """The position reported is the one in the track, so the duration is the track's."""
     player, mass = _player_with_mocked_mass()
@@ -187,7 +212,10 @@ async def test_a_stream_gets_the_whole_tracks_duration_also_after_a_seek(
         url="http://127.0.0.1:8097/single/s1/queue_1/q2/p1.flac", media=media
     )
 
-    assert slimplayer.play_url.call_args.kwargs["metadata"]["duration"] == expected
+    told = slimplayer.play_url.call_args.kwargs["metadata"]["duration"]
+    assert told == expected
+    # slimproto takes whole seconds
+    assert type(told) is type(expected)
 
 
 async def test_play_media_resets_elapsed_anchor() -> None:
@@ -545,7 +573,7 @@ async def test_play_media_plays_the_stream_of_the_player_itself() -> None:
         enqueue=False,
         send_flush=True,
         autostart=False,
-        stream_threshold=200,
+        stream_threshold=64,
         output_threshold=20,
     )
 

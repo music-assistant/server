@@ -19,7 +19,7 @@ from music_assistant_models.enums import IdentifierType, PlaybackState, PlayerFe
 from music_assistant_models.errors import PlayerUnavailableError
 from music_assistant_models.player import PlayerSource
 
-from music_assistant.constants import VERBOSE_LOG_LEVEL
+from music_assistant.constants import VERBOSE_LOG_LEVEL, PlaybackQuality
 from music_assistant.helpers.upnp import create_didl_metadata
 from music_assistant.models.player import DeviceInfo, Player
 from music_assistant.models.player_protocol import PlayerProtocol
@@ -76,6 +76,8 @@ class DLNAPlayer(PlayerProtocol):
 
     # no vendor has native DLNA support in MA
     _attr_role = ProtocolRole.AUDIO
+    # a renderer that starts its next track by itself plays it within this many seconds
+    _attr_end_of_item_advance_delay = 5
 
     def __init__(
         self,
@@ -103,6 +105,8 @@ class DLNAPlayer(PlayerProtocol):
         # the first position the device reported for this track, and whether it moved since
         self._first_position: float | None = None
         self._position_moved = False
+        # a position the device was polled at before this time predates a stop or new media
+        self._position_valid_from = 0.0
 
         # Track BOOTID in SSDP advertisements for device changes
         self.bootid: int | None = None
@@ -113,6 +117,11 @@ class DLNAPlayer(PlayerProtocol):
     def fetches_files(self) -> bool:
         """Return if the renderer is built around files."""
         return True
+
+    @property
+    def default_playback_quality(self) -> PlaybackQuality:
+        """Return the playback quality level to use when the user picked none."""
+        return PlaybackQuality.LOSSLESS_UNCOMPRESSED
 
     @property
     def stops_on_pause(self) -> bool:
@@ -294,6 +303,9 @@ class DLNAPlayer(PlayerProtocol):
         # always clear queue (by sending stop) first
         if self.device.can_stop:
             await self.stop()
+        # a renderer keeps the next track it was handed, also after a stop, and would go on
+        # into that one when this media ends
+        await self._clear_next_media()
         url = await self.provider.mass.streams.resolve_stream_url(self.protocol_id, media)
         didl_metadata = create_didl_metadata(
             media, url, self.mass.streams.stream_url_serves_as_file(url)
@@ -305,6 +317,7 @@ class DLNAPlayer(PlayerProtocol):
         self.set_current_media(uri=url, clear_all=True)
         self._first_position = None
         self._position_moved = False
+        self._position_valid_from = time.time()
         self._attr_playback_state = PlaybackState.PLAYING
         self._attr_elapsed_time = 0
         self._attr_elapsed_time_last_updated = time.time()
@@ -328,12 +341,11 @@ class DLNAPlayer(PlayerProtocol):
         title = media.title or media.uri
         try:
             await self.device.async_set_next_transport_uri(url, title, didl_metadata)
-        except UpnpError:
-            self.logger.error(
-                "Enqueuing the next track failed for player %s - "
-                "the player probably doesn't support this. "
-                "Enable 'flow mode' for this player.",
+        except UpnpError as err:
+            self.logger.warning(
+                "%s did not accept the next track (%s), it is started when the current track ends",
                 self.display_name,
+                err,
             )
 
     @catch_request_errors
@@ -600,11 +612,12 @@ class DLNAPlayer(PlayerProtocol):
         # Passive speakers (like stereo pair satellites) don't have play capability
         if self.device.has_play_media:
             supported_features.add(PlayerFeature.PLAY_MEDIA)
-            # there is no way to check if a dlna player support enqueuing
-            # so we simply assume it does and if it doesn't
-            # you'll find out at playback time and we log a warning
-            supported_features.add(PlayerFeature.ENQUEUE)
-            supported_features.add(PlayerFeature.GAPLESS_PLAYBACK)
+            # a renderer without the action to set its next track plays a queue in flow mode.
+            # One that lists it may still refuse it or stop at the end of a track: the queue
+            # then starts the next track on it (see end_of_item_advance_delay)
+            if self.device.has_next_transport_uri:
+                supported_features.add(PlayerFeature.ENQUEUE)
+                supported_features.add(PlayerFeature.GAPLESS_PLAYBACK)
 
         if self.device.has_volume_level:
             supported_features.add(PlayerFeature.VOLUME_SET)
@@ -726,12 +739,18 @@ class DLNAPlayer(PlayerProtocol):
         # and is adopted instead of being discarded as 'not reported'.
         assert self.device is not None  # for type checking
         media_position = self.device.media_position
+        position_updated_at = self.device.media_position_updated_at
+        if playback_state == PlaybackState.IDLE:
+            # the position is only polled while the device plays or is paused, so the one
+            # it had at a stop stays behind until the next start has been polled
+            self._position_valid_from = time.time()
         if (
             media_position is not None
-            and not self._position_moved
-            # a stopped device may still report where it was, which is not this track's start
-            and playback_state != PlaybackState.IDLE
+            and position_updated_at is not None
+            and position_updated_at.timestamp() < self._position_valid_from
         ):
+            media_position = None
+        if media_position is not None and not self._position_moved:
             # some renderers (e.g. LinkPlay) keep reporting 00:00:00 while they play, which
             # would restart the elapsed time at every resume: until the position has moved
             # on this track, it is only adopted once and MA keeps its own clock after that
@@ -743,7 +762,7 @@ class DLNAPlayer(PlayerProtocol):
                 media_position = None
         if media_position is not None:
             self._attr_elapsed_time = float(media_position)
-            if (position_updated_at := self.device.media_position_updated_at) is not None:
+            if position_updated_at is not None:
                 anchor = position_updated_at.timestamp()
                 if self._playing_since is not None:
                     # a device only re-stamps a position that actually changed, so shortly
@@ -870,3 +889,13 @@ class DLNAPlayer(PlayerProtocol):
             return False
         await action.async_call(InstanceID=0)
         return True
+
+    async def _clear_next_media(self) -> None:
+        """Take back the next track the renderer was handed."""
+        assert self.device is not None  # for type checking
+        if not self.device.has_next_transport_uri:
+            return
+        try:
+            await self.device.async_set_next_transport_uri("", "", "")
+        except UpnpError as err:
+            self.logger.debug("%s did not clear its next track: %s", self.display_name, err)

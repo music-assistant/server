@@ -85,7 +85,7 @@ class TidalPlayReportingManager:
         )
 
     async def report_played(
-        self, item_id: str, duration: int | None, position: int, fully_played: bool
+        self, item_id: str, duration: float | None, position: int, fully_played: bool
     ) -> None:
         """
         Report a completed play to Tidal, if it looks like a genuine full play.
@@ -112,7 +112,7 @@ class TidalPlayReportingManager:
         self,
         item_id: str,
         session: dict[str, Any],
-        duration: int,
+        duration: float,
         position: int,
     ) -> None:
         """Build and send the correlated event batch for one completed play."""

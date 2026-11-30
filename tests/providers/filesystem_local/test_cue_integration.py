@@ -537,9 +537,9 @@ class TestParseCueTracks:
         # Track 1: 00:00:00 to 04:10:40 = ~250.53s
         # Track 2: 04:10:40 to 07:58:05 = ~227.4s
         # Track 3: 07:58:05 to 900 = ~421.93s
-        assert tracks[0].duration == round(4 * 60 + 10 + 40 / 75)
-        assert tracks[1].duration == round((7 * 60 + 58 + 5 / 75) - (4 * 60 + 10 + 40 / 75))
-        assert tracks[2].duration == round(900.0 - (7 * 60 + 58 + 5 / 75))
+        assert tracks[0].duration == 4 * 60 + 10 + 40 / 75
+        assert tracks[1].duration == (7 * 60 + 58 + 5 / 75) - (4 * 60 + 10 + 40 / 75)
+        assert tracks[2].duration == 900.0 - (7 * 60 + 58 + 5 / 75)
 
     @pytest.mark.asyncio
     async def test_honors_disc_number_tag(self, tmp_path: Path) -> None:

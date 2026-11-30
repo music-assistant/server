@@ -27,15 +27,20 @@ from music_assistant.controllers.config.migrations import (
     _migrate_artist_catalogue_selection,
     _migrate_bluesound_http_profile,
     _migrate_bose_soundtouch_presets,
+    _migrate_drop_derived_protocol_output_channels,
     _migrate_drop_fixed_content_length,
     _migrate_drop_http_profile,
+    _migrate_drop_ugp_output_format,
     _migrate_emby_album_artists_heal,
     _migrate_milkdrop_drop_color_tint,
     _migrate_nicovideo_drop_mail_login,
+    _migrate_output_codec_to_playback_quality,
     _migrate_player_icons,
     _migrate_player_setup_data,
+    _migrate_prefer_wav_to_live_source_quality,
     _migrate_raumfeld_icy_basic,
     _migrate_remove_retired_builtin_providers,
+    _migrate_sendspin_format_to_playback_quality,
     _migrate_stereo_pair_player_type,
     _migrate_unrenamed_player_names,
     migrate,
@@ -184,10 +189,12 @@ async def test_migrate_drops_the_http_profile_of_a_config_from_before_the_split(
 
     records = [*data["players"].values(), *data["player_protocols"].values()]
     assert not [key for record in records for key in record["values"] if "http_profile" in key]
-    assert data["player_protocols"]["sonos_1"]["values"] == {"output_codec": "mp3"}
+    assert data["player_protocols"]["sonos_1"]["values"] == {"playback_quality": "compressed"}
     assert data["player_protocols"]["dlna_1"]["values"] == {"flow_mode": True}
     assert data["player_protocols"]["cast_1"]["values"] == {}
-    assert data["players"]["up_cast"]["values"] == {"cast_1||protocol||output_codec": "flac"}
+    assert data["players"]["up_cast"]["values"] == {
+        "cast_1||protocol||playback_quality": "lossless_compressed"
+    }
     assert await migrate(data) is False
 
 
@@ -332,7 +339,7 @@ async def test_migrate_drops_the_fixed_content_length_of_a_config_from_before_th
         for key in record["values"]
         if "requires_fixed_content_length" in key
     ]
-    assert data["player_protocols"]["sonos_1"]["values"] == {"output_codec": "mp3"}
+    assert data["player_protocols"]["sonos_1"]["values"] == {"playback_quality": "compressed"}
     assert data["player_protocols"]["dlna_1"]["values"] == {"flow_mode": False}
     assert data["player_protocols"]["wam_1"]["values"] == {}
     assert await migrate(data) is False
@@ -382,6 +389,278 @@ def test_migrate_drop_fixed_content_length_tolerates_malformed_data(tree: str) -
     assert data[tree]["a"] == "broken"
     assert "values" not in data[tree]["b"]
     assert data[tree]["d"]["values"] == {}
+
+
+def test_migrate_drop_ugp_output_format_drops_every_stored_value() -> None:
+    """The output format of a universal group is dropped from every record, in any shape."""
+    data: dict[str, Any] = {
+        "players": {
+            # a player holding a copy of its protocol's value under a prefixed key
+            "pl_ugp_a": {
+                "provider": "universal_group",
+                "values": {"ugp_a||protocol||ugp_output_format": "mp3", "hide_in_ui": True},
+            },
+            "pl_sonos": {"provider": "sonos", "values": {"hide_in_ui": False}},
+        },
+        "player_protocols": {
+            "ugp_a": {
+                "provider": "universal_group",
+                "values": {"ugp_output_format": "flac_48000_24", "group_members": ["pl_sonos"]},
+            },
+            # a value no version offered, and one that is no string
+            "ugp_b": {"provider": "universal_group", "values": {"ugp_output_format": "opus"}},
+            "ugp_c": {"provider": "universal_group", "values": {"ugp_output_format": None}},
+            # a group that kept the default stores no value
+            "ugp_d": {"provider": "universal_group", "values": {"dynamic_members": True}},
+        },
+    }
+
+    assert _migrate_drop_ugp_output_format(data) is True
+    assert data["players"]["pl_ugp_a"]["values"] == {"hide_in_ui": True}
+    assert data["players"]["pl_sonos"]["values"] == {"hide_in_ui": False}
+    assert data["player_protocols"]["ugp_a"]["values"] == {"group_members": ["pl_sonos"]}
+    assert data["player_protocols"]["ugp_b"]["values"] == {}
+    assert data["player_protocols"]["ugp_c"]["values"] == {}
+    assert data["player_protocols"]["ugp_d"]["values"] == {"dynamic_members": True}
+    assert _migrate_drop_ugp_output_format(data) is False
+
+
+async def test_migrate_drops_the_ugp_output_format_of_a_config_from_before_the_split() -> None:
+    """A universal group stored before the split keeps no output format after it."""
+    data: dict[str, Any] = {
+        "players": {
+            "ugp_a": {
+                "provider": "universal_group",
+                "player_type": "group",
+                "values": {"ugp_output_format": "flac_44100_16", "group_members": []},
+            },
+        }
+    }
+
+    assert await migrate(data) is True
+
+    records = [*data["players"].values(), *data["player_protocols"].values()]
+    assert not [key for record in records for key in record["values"] if "ugp_output_format" in key]
+    assert data["player_protocols"]["ugp_a"]["values"] == {"group_members": []}
+    assert await migrate(data) is False
+
+
+@pytest.mark.parametrize("tree", ["players", "player_protocols"])
+def test_migrate_drop_ugp_output_format_tolerates_malformed_data(tree: str) -> None:
+    """Missing or non-dict records and values are skipped without raising."""
+    assert _migrate_drop_ugp_output_format({}) is False
+    assert _migrate_drop_ugp_output_format({tree: "broken"}) is False
+    data: dict[str, Any] = {
+        tree: {
+            "a": "broken",
+            "b": {"provider": "universal_group"},
+            "c": {"provider": "universal_group", "values": None},
+        }
+    }
+    assert _migrate_drop_ugp_output_format(data) is False
+    assert data[tree] == {
+        "a": "broken",
+        "b": {"provider": "universal_group"},
+        "c": {"provider": "universal_group", "values": None},
+    }
+
+
+def test_migrate_output_codec_moves_every_codec_to_its_playback_quality() -> None:
+    """Each output codec moves to its level, in both trees and on a prefixed copy."""
+    data: dict[str, Any] = {
+        "players": {
+            # a universal player keeps a copy of a protocol's value under a prefixed key
+            "up_1": {
+                "provider": "universal_player",
+                "values": {"cast_1||protocol||output_codec": "aac", "hide_in_ui": True},
+            },
+        },
+        "player_protocols": {
+            "dlna_wav": {"provider": "dlna", "values": {"output_codec": "wav"}},
+            "dlna_pcm": {"provider": "dlna", "values": {"output_codec": "pcm"}},
+            "cast_flac": {"provider": "chromecast", "values": {"output_codec": "flac"}},
+            "sonos_mp3": {"provider": "sonos", "values": {"output_codec": "mp3"}},
+            "fully_aac": {"provider": "fully_kiosk", "values": {"output_codec": "aac"}},
+        },
+    }
+
+    assert _migrate_output_codec_to_playback_quality(data) is True
+
+    assert data["players"]["up_1"]["values"] == {
+        "cast_1||protocol||playback_quality": "compressed",
+        "hide_in_ui": True,
+    }
+    protocols = data["player_protocols"]
+    assert protocols["dlna_wav"]["values"] == {"playback_quality": "lossless_uncompressed"}
+    assert protocols["dlna_pcm"]["values"] == {"playback_quality": "lossless_uncompressed"}
+    assert protocols["cast_flac"]["values"] == {"playback_quality": "lossless_compressed"}
+    assert protocols["sonos_mp3"]["values"] == {"playback_quality": "compressed"}
+    assert protocols["fully_aac"]["values"] == {"playback_quality": "compressed"}
+    assert _migrate_output_codec_to_playback_quality(data) is False
+
+
+def test_migrate_output_codec_drops_what_has_no_playback_quality() -> None:
+    """An unknown value is dropped, a stored level is kept and a non-HTTP value never moves."""
+    data: dict[str, Any] = {
+        "providers": {"airplay--x": {"domain": "airplay"}},
+        "player_protocols": {
+            "dlna_unknown": {"provider": "dlna", "values": {"output_codec": "ogg"}},
+            "dlna_number": {"provider": "dlna", "values": {"output_codec": 3}},
+            "dlna_set": {
+                "provider": "dlna",
+                "values": {"output_codec": "mp3", "playback_quality": "lossless_uncompressed"},
+            },
+            "ap_1": {"provider": "airplay--x", "values": {"output_codec": "mp3"}},
+            "snap_1": {"provider": "snapcast", "values": {"output_codec": "flac"}},
+        },
+    }
+
+    assert _migrate_output_codec_to_playback_quality(data) is True
+
+    protocols = data["player_protocols"]
+    assert protocols["dlna_unknown"]["values"] == {}
+    assert protocols["dlna_number"]["values"] == {}
+    assert protocols["dlna_set"]["values"] == {"playback_quality": "lossless_uncompressed"}
+    assert protocols["ap_1"]["values"] == {}
+    assert protocols["snap_1"]["values"] == {}
+
+
+def test_migrate_output_codec_tolerates_malformed_data() -> None:
+    """Missing or non-dict trees, records and values are skipped without raising."""
+    assert _migrate_output_codec_to_playback_quality({}) is False
+    assert _migrate_output_codec_to_playback_quality({"player_protocols": "broken"}) is False
+    data: dict[str, Any] = {
+        "providers": "broken",
+        "players": {
+            "p1": "broken",
+            "p2": {"provider": "dlna"},
+            "p3": {"provider": "dlna", "values": None},
+            "p4": {"provider": None, "values": {"output_codec": "flac"}},
+        },
+    }
+    assert _migrate_output_codec_to_playback_quality(data) is True
+    assert data["players"]["p1"] == "broken"
+    assert "values" not in data["players"]["p2"]
+    assert data["players"]["p4"]["values"] == {"playback_quality": "lossless_compressed"}
+
+
+def test_migrate_prefer_wav_moves_the_switch_to_the_live_source_quality() -> None:
+    """On becomes uncompressed and off the playback quality, in both trees and prefixed copies."""
+    data: dict[str, Any] = {
+        "players": {
+            # a universal player keeps a copy of a protocol's value under a prefixed key
+            "up_1": {
+                "provider": "universal_player",
+                "values": {
+                    "cast_1||protocol||prefer_wav_for_live_sources": True,
+                    "dlna_1||protocol||prefer_wav_for_live_sources": False,
+                    "hide_in_ui": True,
+                },
+            },
+            "heos_player": {"provider": "heos", "values": {"prefer_wav_for_live_sources": True}},
+        },
+        "player_protocols": {
+            "cast_1": {"provider": "chromecast", "values": {"prefer_wav_for_live_sources": True}},
+            "dlna_1": {"provider": "dlna", "values": {"prefer_wav_for_live_sources": False}},
+        },
+    }
+
+    assert _migrate_prefer_wav_to_live_source_quality(data) is True
+
+    assert data["players"]["up_1"]["values"] == {
+        "cast_1||protocol||live_source_playback_quality": "lossless_uncompressed",
+        "dlna_1||protocol||live_source_playback_quality": "same_as_playback_quality",
+        "hide_in_ui": True,
+    }
+    assert data["players"]["heos_player"]["values"] == {
+        "live_source_playback_quality": "lossless_uncompressed"
+    }
+    protocols = data["player_protocols"]
+    assert protocols["cast_1"]["values"] == {
+        "live_source_playback_quality": "lossless_uncompressed"
+    }
+    assert protocols["dlna_1"]["values"] == {
+        "live_source_playback_quality": "same_as_playback_quality"
+    }
+    migrated = deepcopy(data)
+    assert _migrate_prefer_wav_to_live_source_quality(data) is False
+    assert data == migrated
+
+
+def test_migrate_prefer_wav_drops_the_switch_of_a_sonos_speaker() -> None:
+    """A Sonos speaker only plays a live source compressed, so its switch moves nowhere."""
+    data: dict[str, Any] = {
+        "players": {
+            "up_1": {
+                "provider": "universal_player",
+                "values": {
+                    "sonos_1||protocol||prefer_wav_for_live_sources": False,
+                    "s1_1||protocol||prefer_wav_for_live_sources": False,
+                },
+            },
+        },
+        "player_protocols": {
+            "sonos_1": {"provider": "sonos", "values": {"prefer_wav_for_live_sources": False}},
+            "s1_1": {"provider": "sonos_s1", "values": {"prefer_wav_for_live_sources": False}},
+        },
+    }
+
+    assert _migrate_prefer_wav_to_live_source_quality(data) is True
+
+    assert data["players"]["up_1"]["values"] == {
+        "s1_1||protocol||live_source_playback_quality": "same_as_playback_quality",
+    }
+    assert data["player_protocols"]["sonos_1"]["values"] == {}
+    assert data["player_protocols"]["s1_1"]["values"] == {
+        "live_source_playback_quality": "same_as_playback_quality"
+    }
+
+
+def test_migrate_prefer_wav_drops_odd_values_and_keeps_a_set_choice() -> None:
+    """A value that is no switch state is dropped, and a choice already made is kept."""
+    data: dict[str, Any] = {
+        "player_protocols": {
+            "dlna_text": {"provider": "dlna", "values": {"prefer_wav_for_live_sources": "true"}},
+            "dlna_number": {"provider": "dlna", "values": {"prefer_wav_for_live_sources": 1}},
+            "dlna_none": {"provider": "dlna", "values": {"prefer_wav_for_live_sources": None}},
+            "dlna_set": {
+                "provider": "dlna",
+                "values": {
+                    "prefer_wav_for_live_sources": True,
+                    "live_source_playback_quality": "compressed",
+                },
+            },
+        },
+    }
+
+    assert _migrate_prefer_wav_to_live_source_quality(data) is True
+
+    protocols = data["player_protocols"]
+    assert protocols["dlna_text"]["values"] == {}
+    assert protocols["dlna_number"]["values"] == {}
+    assert protocols["dlna_none"]["values"] == {}
+    assert protocols["dlna_set"]["values"] == {"live_source_playback_quality": "compressed"}
+
+
+def test_migrate_prefer_wav_tolerates_malformed_data() -> None:
+    """Missing or non-dict trees, records and values are skipped without raising."""
+    assert _migrate_prefer_wav_to_live_source_quality({}) is False
+    assert _migrate_prefer_wav_to_live_source_quality({"player_protocols": "broken"}) is False
+    data: dict[str, Any] = {
+        "players": {
+            "p1": "broken",
+            "p2": {"provider": "dlna"},
+            "p3": {"provider": "dlna", "values": None},
+            "p4": {"values": {"prefer_wav_for_live_sources": False}},
+        },
+    }
+    assert _migrate_prefer_wav_to_live_source_quality(data) is True
+    assert data["players"]["p1"] == "broken"
+    assert "values" not in data["players"]["p2"]
+    assert data["players"]["p3"]["values"] is None
+    assert data["players"]["p4"]["values"] == {
+        "live_source_playback_quality": "same_as_playback_quality"
+    }
 
 
 def test_migrate_airplay_apple_power_control_flips_stale_default() -> None:
@@ -1531,7 +1810,7 @@ async def test_migrate_drops_the_milkdrop_color_tint_of_a_config_from_before_the
 
     assert data["providers"]["milkdrop_visualizer"]["values"] == {}
     assert data["player_protocols"]["sonos_1"]["values"] == {
-        "output_codec": "mp3",
+        "playback_quality": "compressed",
         "color_tint": False,
     }
     assert await migrate(data) is False
@@ -1556,7 +1835,7 @@ async def test_migrate_drops_the_milkdrop_color_tint_of_a_split_config() -> None
                 "player_id": "pl_a",
                 "role": "native",
                 "enabled": True,
-                "values": {"output_codec": "mp3", "color_tint": True},
+                "values": {"playback_quality": "compressed", "color_tint": True},
             }
         },
     }
@@ -1725,7 +2004,7 @@ async def test_migrate_moves_the_artist_selection_of_a_config_from_before_the_sp
     assert await migrate(data) is True
 
     assert values == {"default_enqueue_select_artist": "library_album_tracks"}
-    assert data["player_protocols"]["sonos_1"]["values"] == {"output_codec": "mp3"}
+    assert data["player_protocols"]["sonos_1"]["values"] == {"playback_quality": "compressed"}
     assert await migrate(data) is False
 
 
@@ -1744,7 +2023,7 @@ async def test_migrate_moves_the_artist_selection_of_a_split_config() -> None:
                 "player_id": "pl_a",
                 "role": "native",
                 "enabled": True,
-                "values": {"output_codec": "mp3"},
+                "values": {"playback_quality": "compressed"},
             }
         },
     }
@@ -2104,3 +2383,215 @@ def test_migrate_ai_default_engines_repairs_a_stored_block_without_domain() -> N
 
     assert data["core"]["ai"]["domain"] == "ai"
     assert data["core"]["ai"]["values"]["text_engine"] == "hass--1/ai_task.a"
+
+
+def test_migrate_sendspin_format_moves_each_codec_to_its_playback_quality() -> None:
+    """Each codec moves to its level in both trees and on a prefixed copy, the rest is dropped."""
+    data: dict[str, Any] = {
+        "players": {
+            # a player keeps a copy of a protocol's value under a prefixed key
+            "pl_1": {
+                "provider": "airplay",
+                "values": {
+                    "sp_1||protocol||preferred_sendspin_format": "opus:48000:16:2",
+                    "hide_in_ui": True,
+                },
+            },
+            # a record from before the split holds its own value
+            "sp_old": {
+                "provider": "sendspin",
+                "values": {"preferred_sendspin_format": "automatic"},
+            },
+        },
+        "player_protocols": {
+            "sp_flac": {
+                "provider": "sendspin",
+                "values": {"preferred_sendspin_format": "flac:48000:24:2", "flow_mode": True},
+            },
+            "sp_pcm": {
+                "provider": "sendspin",
+                "values": {"preferred_sendspin_format": "pcm:96000:24:2"},
+            },
+            "sp_auto": {
+                "provider": "sendspin",
+                "values": {"preferred_sendspin_format": "automatic"},
+            },
+            "sp_unknown": {
+                "provider": "sendspin",
+                "values": {"preferred_sendspin_format": "aac:48000:16:2"},
+            },
+            "sp_number": {"provider": "sendspin", "values": {"preferred_sendspin_format": 3}},
+            "sp_garbage": {"provider": "sendspin", "values": {"preferred_sendspin_format": "flac"}},
+            "sp_set": {
+                "provider": "sendspin",
+                "values": {
+                    "preferred_sendspin_format": "opus:48000:16:2",
+                    "playback_quality": "lossless_uncompressed",
+                },
+            },
+        },
+    }
+
+    assert _migrate_sendspin_format_to_playback_quality(data) is True
+
+    assert data["players"]["pl_1"]["values"] == {
+        "sp_1||protocol||playback_quality": "compressed",
+        "hide_in_ui": True,
+    }
+    assert data["players"]["sp_old"]["values"] == {}
+    protocols = data["player_protocols"]
+    assert protocols["sp_flac"]["values"] == {
+        "playback_quality": "lossless_compressed",
+        "flow_mode": True,
+    }
+    assert protocols["sp_pcm"]["values"] == {"playback_quality": "lossless_uncompressed"}
+    assert protocols["sp_auto"]["values"] == {}
+    assert protocols["sp_unknown"]["values"] == {}
+    assert protocols["sp_number"]["values"] == {}
+    assert protocols["sp_garbage"]["values"] == {}
+    assert protocols["sp_set"]["values"] == {"playback_quality": "lossless_uncompressed"}
+    assert _migrate_sendspin_format_to_playback_quality(data) is False
+
+
+def test_migrate_sendspin_format_tolerates_malformed_data() -> None:
+    """Missing or non-dict trees, records and values are skipped without raising."""
+    assert _migrate_sendspin_format_to_playback_quality({}) is False
+    assert _migrate_sendspin_format_to_playback_quality({"player_protocols": "broken"}) is False
+    data: dict[str, Any] = {
+        "players": {"p1": "broken", "p2": {"provider": "sendspin"}},
+        "player_protocols": {
+            "s1": {"provider": "sendspin", "values": None},
+            "s2": {"provider": None, "values": {"preferred_sendspin_format": None}},
+        },
+    }
+    assert _migrate_sendspin_format_to_playback_quality(data) is True
+    assert data["players"]["p1"] == "broken"
+    assert "values" not in data["players"]["p2"]
+    assert data["player_protocols"]["s2"]["values"] == {}
+
+
+async def test_migrate_moves_the_sendspin_format_of_a_split_config() -> None:
+    """A split config gets the playback quality of the Sendspin format it stored."""
+    data: dict[str, Any] = {
+        CONF_PLAYER_SPLIT_SESSION_ONLY: True,
+        CONF_PLAYER_SPLIT_TREE: True,
+        "players": {"pl_a": {"player_id": "pl_a", "provider": "sendspin", "values": {}}},
+        "player_protocols": {
+            "sp_a": {
+                "protocol_id": "sp_a",
+                "provider": "sendspin",
+                "player_id": "pl_a",
+                "role": "native",
+                "enabled": True,
+                "values": {"preferred_sendspin_format": "flac:48000:24:2"},
+            }
+        },
+    }
+
+    assert await migrate(data) is True
+
+    assert data["player_protocols"]["sp_a"]["values"] == {"playback_quality": "lossless_compressed"}
+    assert await migrate(data) is False
+
+
+def test_migrate_drops_the_output_channels_of_a_protocol_that_rides_on_another() -> None:
+    """Only a protocol that rides on another one loses its output channels, and its copies."""
+    data: dict[str, Any] = {
+        "players": {
+            "pl_1": {
+                "values": {
+                    "spb_1||protocol||output_channels": "right",
+                    "ap_1||protocol||output_channels": "left",
+                    "output_channels": "mono",
+                    "hide_in_ui": True,
+                }
+            },
+        },
+        "player_protocols": {
+            "spb_1": {
+                "provider": "sendspin",
+                "values": {"underlying_player_id": "ap_1", "output_channels": "right"},
+            },
+            "ap_1": {
+                "provider": "airplay",
+                "values": {"underlying_player_id": None, "output_channels": "left"},
+            },
+            "sp_1": {"provider": "sendspin", "values": {"output_channels": "mono"}},
+        },
+    }
+
+    assert _migrate_drop_derived_protocol_output_channels(data) is True
+
+    assert data["players"]["pl_1"]["values"] == {
+        "ap_1||protocol||output_channels": "left",
+        "output_channels": "mono",
+        "hide_in_ui": True,
+    }
+    protocols = data["player_protocols"]
+    assert protocols["spb_1"]["values"] == {"underlying_player_id": "ap_1"}
+    assert protocols["ap_1"]["values"] == {
+        "underlying_player_id": None,
+        "output_channels": "left",
+    }
+    assert protocols["sp_1"]["values"] == {"output_channels": "mono"}
+    migrated = deepcopy(data)
+    assert _migrate_drop_derived_protocol_output_channels(data) is False
+    assert data == migrated
+
+
+def test_migrate_drop_derived_protocol_output_channels_tolerates_malformed_data() -> None:
+    """Missing or non-dict trees, records and values are skipped without raising."""
+    assert _migrate_drop_derived_protocol_output_channels({}) is False
+    assert _migrate_drop_derived_protocol_output_channels({"player_protocols": "broken"}) is False
+    data: dict[str, Any] = {
+        "players": {"p1": "broken", "p2": {"values": None}},
+        "player_protocols": {
+            "s1": "broken",
+            "s2": {"values": None},
+            "s3": {"values": {"underlying_player_id": 5, "output_channels": "left"}},
+            "s4": {"values": {"underlying_player_id": "", "output_channels": "left"}},
+            "s5": {"values": {"underlying_player_id": "ap_1", "output_channels": None}},
+        },
+    }
+
+    assert _migrate_drop_derived_protocol_output_channels(data) is True
+
+    assert data["players"]["p1"] == "broken"
+    protocols = data["player_protocols"]
+    assert protocols["s3"]["values"] == {"underlying_player_id": 5, "output_channels": "left"}
+    assert protocols["s4"]["values"] == {"underlying_player_id": "", "output_channels": "left"}
+    assert protocols["s5"]["values"] == {"underlying_player_id": "ap_1"}
+
+
+async def test_migrate_drops_the_output_channels_of_a_bridge_in_a_split_config() -> None:
+    """A split config loses the output channels its Sendspin bridge stored."""
+    data: dict[str, Any] = {
+        CONF_PLAYER_SPLIT_SESSION_ONLY: True,
+        CONF_PLAYER_SPLIT_TREE: True,
+        "players": {"pl_a": {"player_id": "pl_a", "provider": "airplay", "values": {}}},
+        "player_protocols": {
+            "ap_a": {
+                "protocol_id": "ap_a",
+                "provider": "airplay",
+                "player_id": "pl_a",
+                "role": "native",
+                "enabled": True,
+                "values": {"output_channels": "left"},
+            },
+            "spb_a": {
+                "protocol_id": "spb_a",
+                "provider": "sendspin",
+                "player_id": "pl_a",
+                "role": "audio",
+                "enabled": True,
+                "values": {"underlying_player_id": "ap_a", "output_channels": "right"},
+            },
+        },
+    }
+
+    assert await migrate(data) is True
+
+    protocols = data["player_protocols"]
+    assert protocols["ap_a"]["values"] == {"output_channels": "left"}
+    assert protocols["spb_a"]["values"] == {"underlying_player_id": "ap_a"}
+    assert await migrate(data) is False

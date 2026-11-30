@@ -249,14 +249,17 @@ class _PlayerControllerBase(CoreController):
         minted can be the id of one of its protocols, which this returns also while another
         of its protocols renders.
 
+        A protocol whose streams another protocol renders, such as a group whose leader plays
+        its stream, answers with that protocol (`PlayerProtocol.resolve_output_protocol`), so
+        a stream asked for under the id of a group follows a change of its leader.
+
         :param protocol_or_player_id: ID of an attached protocol, else of a player or one
             of the legacy ids of a player.
         """
-        if protocol := self._protocols.get(protocol_or_player_id):
-            return protocol
-        if player := self.get_player(protocol_or_player_id):
-            return player.resolve_output_protocol()
-        return None
+        protocol = self._protocols.get(protocol_or_player_id)
+        if protocol is None and (player := self.get_player(protocol_or_player_id)):
+            protocol = player.resolve_output_protocol()
+        return protocol.resolve_output_protocol() if protocol else None
 
     def get_player_by_protocol(self, protocol_or_player_id: str) -> Player | None:
         """
@@ -601,7 +604,7 @@ class _PlayerControllerBase(CoreController):
         """
         Return the player that owns the given player's playback.
 
-        That is its sync leader, or the group player capturing that leader.
+        That is its sync leader, or the group player that holds that leader or the player.
         A player that is not synced or grouped owns its own playback.
 
         :param player: The player to resolve the playback owner for.
@@ -610,8 +613,10 @@ class _PlayerControllerBase(CoreController):
         if owner.synced_to and (sync_leader := self.get_player(owner.synced_to)):
             owner = sync_leader
         # a captured sync leader hands its playback on to its group, whose lock has
-        # to be taken first (see get_group_and_player_lock)
-        if owner.active_group and (group := self.get_player(owner.active_group)):
+        # to be taken first (see get_group_and_player_lock). Around a leader switch the
+        # new leader reports that group a moment later than its members do
+        group_id = owner.active_group or player.active_group
+        if group_id and (group := self.get_player(group_id)):
             owner = group
         return owner
 

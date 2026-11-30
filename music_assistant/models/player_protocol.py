@@ -25,6 +25,7 @@ from music_assistant_models.config_entries import MULTI_VALUE_SPLITTER, ConfigVa
 from music_assistant_models.constants import EXTRA_ATTRIBUTES_TYPES
 from music_assistant_models.enums import (
     ChannelLayout,
+    ContentType,
     IdentifierType,
     MediaType,
     PlaybackState,
@@ -45,7 +46,16 @@ from music_assistant_models.player import (
 from music_assistant_models.unique_list import UniqueList
 from propcache import under_cached_property as cached_property
 
-from music_assistant.constants import CONF_CACHED_ARP_MAC, CONF_FLOW_MODE, CONF_SAMPLE_RATES
+from music_assistant.constants import (
+    CONF_CACHED_ARP_MAC,
+    CONF_FLOW_MODE,
+    CONF_LIVE_SOURCE_PLAYBACK_QUALITY,
+    CONF_PLAYBACK_QUALITY,
+    CONF_RADIO_PLAYBACK_QUALITY,
+    CONF_SAMPLE_RATES,
+    SAME_AS_PLAYBACK_QUALITY,
+    PlaybackQuality,
+)
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
@@ -156,6 +166,11 @@ class PlayerProtocol(ABC):
     _attr_trusts_reported_source: bool = False
     _attr_paused_position_reliable: bool = False
     _attr_stops_on_pause: bool = False
+    # Set this on players that can drop the item handed over to play next, also once its
+    # audio was sent, and play another one in its place.
+    _attr_replaces_enqueued_media: bool = False
+    # Set this on players that may stop at the end of an item instead of playing the next one.
+    _attr_end_of_item_advance_delay: float | None = None
 
     def __init__(self, provider: PlayerProvider, protocol_id: str) -> None:
         """Initialize the protocol object."""
@@ -232,16 +247,6 @@ class PlayerProtocol(ABC):
         return PlayerFeature.ENQUEUE not in self.supported_features
 
     @property
-    def needs_gapless_burst(self) -> bool:
-        """
-        Return if the player must hold a whole opening chunk of a track before it plays gapless.
-
-        Such a player gets a large head start on every track it streams on its own. A player
-        that struggles with the realtime pacing otherwise plays in flow mode.
-        """
-        return False
-
-    @property
     def fetches_files(self) -> bool:
         """
         Return if the player is built around files rather than streams.
@@ -249,6 +254,19 @@ class PlayerProtocol(ABC):
         Such a player wants to know the length of a track up front, and pauses, resumes and
         seeks by asking for a part of it. It gets a track as a file where that is possible,
         see `StreamsController.serves_as_file`.
+        """
+        return False
+
+    @property
+    def requires_complete_files(self) -> bool:
+        """
+        Return if the player needs every file to have the length it declared.
+
+        A file (see `fetches_files`) declares its length before its audio is known to the
+        end, and can end before it. Set this for a player that takes the answer to a request
+        past the end of a file as an error instead of as the end of the track. A file that
+        misses a little is filled up with silence to its declared length for it, and a track
+        that is mixed with its neighbours is no file for it.
         """
         return False
 
@@ -262,6 +280,111 @@ class PlayerProtocol(ABC):
         single item, and one it never reaches for a stream that runs on.
         """
         return False
+
+    @property
+    def shows_stream_titles(self) -> bool:
+        """
+        Return if the player shows the titles sent inside the stream of a radio or live item.
+
+        Such a player gets them (as ICY metadata) in the stream of a radio station or live
+        source whenever it asks for them. The ICY metadata setting plays no part in that:
+        it only applies to a queue in flow mode.
+        """
+        return False
+
+    @property
+    def playback_quality_codecs(self) -> dict[PlaybackQuality, ContentType]:
+        """
+        Return the codec the player is streamed in for each playback quality level it can play.
+
+        A level left out is listed as unavailable in the settings. A protocol that returns no
+        levels gets no playback quality setting.
+        """
+        return {
+            PlaybackQuality.LOSSLESS_UNCOMPRESSED: ContentType.WAV,
+            PlaybackQuality.LOSSLESS_COMPRESSED: ContentType.FLAC,
+            PlaybackQuality.COMPRESSED: ContentType.MP3,
+        }
+
+    @property
+    def default_playback_quality(self) -> PlaybackQuality:
+        """Return the playback quality level to use when the user picked none."""
+        return PlaybackQuality.LOSSLESS_COMPRESSED
+
+    @property
+    @final
+    def output_codec(self) -> ContentType:
+        """Return the codec the player is streamed in, from its playback quality setting."""
+        codecs = self.playback_quality_codecs
+        if not codecs:
+            return ContentType.FLAC
+        conf_quality = self._config.get_value(CONF_PLAYBACK_QUALITY)
+        # a stored value is not checked against the options the protocol offers now
+        if isinstance(conf_quality, str) and conf_quality in codecs:
+            return codecs[PlaybackQuality(conf_quality)]
+        return codecs.get(self.default_playback_quality) or next(iter(codecs.values()))
+
+    @property
+    def live_source_codecs(self) -> dict[PlaybackQuality, ContentType]:
+        """
+        Return the codec the player is streamed a live source in, for each level it can play one in.
+
+        A live source is a source such as Spotify Connect or AirPlay Receiver that plays on the
+        player. A level left out is listed as unavailable in the setting for live sources. The
+        default is the levels of `playback_quality_codecs` plus uncompressed audio as WAV.
+        """
+        return {
+            PlaybackQuality.LOSSLESS_UNCOMPRESSED: ContentType.WAV,
+            **self.playback_quality_codecs,
+        }
+
+    @property
+    def default_live_source_quality(self) -> PlaybackQuality | None:
+        """
+        Return the playback quality level for a live source when the user picked none.
+
+        None plays a live source in the playback quality of the player, which only a protocol
+        whose `live_source_codecs` hold all of its `playback_quality_codecs` can do.
+        """
+        return None
+
+    @property
+    @final
+    def live_sources_can_follow_playback_quality(self) -> bool:
+        """Return whether a live source can be streamed at every playback quality level."""
+        return self.playback_quality_codecs.items() <= self.live_source_codecs.items()
+
+    @final
+    def output_codec_for(
+        self, media_type: MediaType, station_is_lossy: bool = False
+    ) -> ContentType:
+        """
+        Return the codec the player is streamed a kind of media in.
+
+        A live source and a radio station follow a playback quality setting of their own,
+        anything else the playback quality of the player (see `output_codec`).
+
+        :param media_type: The type of the media to stream.
+        :param station_is_lossy: Whether the radio station is known to send lossy audio.
+        """
+        if media_type == MediaType.AUDIO_SOURCE:
+            return self._live_source_codec()
+        if media_type == MediaType.RADIO:
+            return self._radio_codec(station_is_lossy)
+        return self.output_codec
+
+    def live_stream_head_start(self, codec: ContentType) -> float:
+        """
+        Return the seconds of silence a live stream in the given codec starts with for this player.
+
+        A live stream, such as that of a live source, has no audio ahead of itself when it
+        starts. A player that needs some gets this much silence first, and silence again
+        whenever the stream falls under half of that ahead of real time. The default, 0, sends a
+        live stream as it comes.
+
+        :param codec: The codec the player is streamed in.
+        """
+        return 0
 
     def has_received_next_item(self, queue_item: QueueItem) -> bool:
         """
@@ -286,6 +409,16 @@ class PlayerProtocol(ABC):
         itself, to read its state back from the device. It is called on the event loop
         and must return quickly.
         """
+
+    def resolve_output_protocol(self) -> PlayerProtocol:
+        """
+        Return the protocol that renders the audio of a stream asked for under this protocol's id.
+
+        That is this protocol itself. Override this for a protocol whose streams another
+        protocol renders, such as a group whose leader plays its stream: the output format,
+        DSP and stream callbacks are then those of that protocol.
+        """
+        return self
 
     @property
     def device_info(self) -> DeviceInfo:
@@ -516,6 +649,27 @@ class PlayerProtocol(ABC):
         return self._attr_stops_on_pause
 
     @property
+    def replaces_enqueued_media(self) -> bool:
+        """
+        Return if the player can still replace the item handed over to play next.
+
+        The queue then keeps that item free to move until shortly before it plays or a crossfade
+        into it is prepared, and hands over the item that follows instead.
+        """
+        return self._attr_replaces_enqueued_media
+
+    @property
+    def end_of_item_advance_delay(self) -> float | None:
+        """
+        Return the seconds after which the queue plays on for a player that stopped at an item end.
+
+        A player that stopped at the end of an item while a next one is pending gets that much
+        time to play on by itself, also when it was handed the next item, before the queue
+        starts that item on it. None leaves the player alone.
+        """
+        return self._attr_end_of_item_advance_delay
+
+    @property
     def group_members(self) -> list[str]:
         """
         Return the group members of the player.
@@ -540,6 +694,21 @@ class PlayerProtocol(ABC):
         tell actual playback partners from tracked group membership.
         """
         return self.group_members
+
+    @property
+    def can_hand_over_session(self) -> bool:
+        """
+        Return whether the sync session this player leads plays on when it leaves the session.
+
+        A sync group then changes its leader without a stop and without a restart: it calls
+        `set_members` with only this player's own id in `player_ids_to_remove`, which must
+        keep the session playing for its members, and then `set_members` with the remaining
+        members in `player_ids_to_add` on a member the session still feeds (see
+        `live_session_members`), which leads the session from then on. Without it, the group
+        stops the session and forms it anew around another leader, with a short gap.
+        The answer may depend on what the player plays at the moment it is asked.
+        """
+        return False
 
     @property
     def can_group_with(self) -> set[str]:
@@ -870,6 +1039,34 @@ class PlayerProtocol(ABC):
         :return: The audio, or None when the media is not that of such a shared stream.
         """
         return None
+
+    def get_shared_stream_url(self, media: PlayerMedia, protocol: PlayerProtocol) -> str | None:
+        """
+        Return the url of the one stream this group renders for all of its members.
+
+        Override in the protocol of a group that hands its members media of a stream it
+        produces itself. A member that fetches its audio over HTTP asks for the url here,
+        under the media it was handed (whose ``source_id`` is the id of the group player),
+        once the protocol that plays it is known.
+
+        :param media: The media a member was asked to play.
+        :param protocol: The protocol of the member that plays the media.
+        :return: The url, or None when the media is not that of such a shared stream.
+        """
+        return None
+
+    def plays_shared_stream(self, media: PlayerMedia) -> bool:
+        """
+        Return whether this group still plays the one stream it handed a member as this media.
+
+        Override in the protocol of a group that hands its members media of a stream it
+        produces itself. A member that lost that stream asks here whether to fetch it again.
+
+        :param media: The media a member was asked to play.
+        :return: Whether the stream the media belongs to still plays, with the member it was
+            handed to still in the group; False for any other media.
+        """
+        return False
 
     async def on_group_content_takeover(self) -> object | None:
         """Prepare a protocol group before a new content owner joins it."""
@@ -1266,6 +1463,20 @@ class PlayerProtocol(ABC):
         # optional callback for group players that can hand their session over
         return False
 
+    async def on_session_moved(self, leader: PlayerProtocol, holder: PlayerProtocol) -> bool:
+        """
+        Handle callback when the leader of the session of this group player left it by itself.
+
+        The session plays on, held by a player that followed that leader, which is not
+        always a member of the group. Runs under the playback lock of the group player.
+
+        :param leader: The protocol that led the session.
+        :param holder: The protocol of the player that holds the session now.
+        :return: Whether the group follows that player.
+        """
+        # optional callback for group players that can follow a session that changed hands
+        return False
+
     def on_queue_position_served(self, queue_index: int, queue_item_id: str) -> None:  # noqa: B027
         """
         Handle callback when a stream request addressed by queue position was served.
@@ -1490,7 +1701,7 @@ class PlayerProtocol(ABC):
         artist: str | None = None,
         album: str | None = None,
         image_url: str | None = None,
-        duration: int | None = None,
+        duration: float | None = None,
         source_id: str | None = None,
         queue_item_id: str | None = None,
         custom_data: dict[str, Any] | None = None,
@@ -1623,6 +1834,43 @@ class PlayerProtocol(ABC):
         """Trigger a (debounced) state update of the player this protocol is attached to."""
         if self._player is not None:
             self.mass.players.trigger_player_update(self._player.player_id)
+
+    @final
+    def _live_source_codec(self) -> ContentType:
+        """Return the codec the player is streamed a live source in, from its setting for them."""
+        codecs = self.live_source_codecs
+        choice = self._config.get_value(CONF_LIVE_SOURCE_PLAYBACK_QUALITY)
+        if isinstance(choice, str) and choice in codecs:
+            return codecs[PlaybackQuality(choice)]
+        follows = (
+            choice == SAME_AS_PLAYBACK_QUALITY and self.live_sources_can_follow_playback_quality
+        )
+        # a stored value the protocol does not offer falls back to its default
+        default = self.default_live_source_quality
+        if not follows and default is not None and default in codecs:
+            return codecs[default]
+        return self.output_codec
+
+    @final
+    def _radio_codec(self, station_is_lossy: bool) -> ContentType:
+        """
+        Return the codec the player is streamed a radio station in, from its setting for radio.
+
+        :param station_is_lossy: Whether the station is known to send lossy audio.
+        """
+        codecs = self.playback_quality_codecs
+        choice = self._config.get_value(CONF_RADIO_PLAYBACK_QUALITY)
+        if isinstance(choice, str) and choice in codecs:
+            return codecs[PlaybackQuality(choice)]
+        # following the station is the default, also for a stored value the protocol no
+        # longer offers
+        if (
+            choice != SAME_AS_PLAYBACK_QUALITY
+            and station_is_lossy
+            and PlaybackQuality.COMPRESSED in codecs
+        ):
+            return codecs[PlaybackQuality.COMPRESSED]
+        return self.output_codec
 
 
 __all__ = [
