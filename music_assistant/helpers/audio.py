@@ -900,7 +900,6 @@ async def store_measured_duration(mass: MusicAssistant, uri: str, duration: floa
         expiration=MEASURED_DURATION_CACHE_EXPIRATION,
         provider=MEASURED_DURATION_CACHE_PROVIDER,
         category=MEASURED_DURATION_CACHE_CATEGORY,
-        persistent=True,
     )
 
 

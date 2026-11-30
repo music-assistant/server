@@ -5743,8 +5743,14 @@ class StreamsAudio:
                     source_duration=_confirmed_source_length(ffmpeg_proc, delivered_seconds),
                     duration_estimated=duration_estimated,
                 )
-                # a decode from a position is only as exact as the seek to it
-                if measured_length and remember_length and not requested_seek_position:
+                if (
+                    measured_length
+                    and remember_length
+                    # a decode from a position is only as exact as the seek to it
+                    and not requested_seek_position
+                    # a source that reports its length does so again on the next stream
+                    and _reported_source_length(ffmpeg_proc) is None
+                ):
                     mass.create_task(
                         store_measured_duration(mass, streamdetails.uri, measured_length)
                     )

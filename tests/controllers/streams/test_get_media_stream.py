@@ -1178,6 +1178,20 @@ async def test_get_media_stream_remembers_no_length_it_can_not_vouch_for(
 
 
 @pytest.mark.asyncio
+async def test_get_media_stream_remembers_no_length_of_a_source_that_reports_its_own(
+    monkeypatch: pytest.MonkeyPatch,
+    patch_track_ffmpeg: type[_TrackFFMpeg],
+) -> None:
+    """A source that tells its length on every stream has none kept for it."""
+    monkeypatch.setattr(patch_track_ffmpeg, "reported_duration", 215.49)
+    audio = _make_audio_controller()
+
+    await _decode_to_the_end(audio, _custom_streamdetails())
+
+    assert not _cache_of(audio).entries
+
+
+@pytest.mark.asyncio
 async def test_get_media_stream_keeps_caller_extra_input_args_intact(
     patch_ffmpeg: type[_FakeFFMpeg],
 ) -> None:
