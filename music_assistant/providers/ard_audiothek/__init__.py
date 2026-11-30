@@ -6,7 +6,7 @@ import asyncio
 import math
 import time
 from collections.abc import AsyncGenerator, Sequence
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
 import aiohttp
@@ -45,8 +45,14 @@ from music_assistant_models.streamdetails import StreamDetails
 
 from music_assistant.constants import CONF_PASSWORD, DEFAULT_AUDIOBOOK_PODCAST_GENRE
 from music_assistant.controllers.cache import use_cache
+from music_assistant.controllers.streams.audio import STREAMDETAILS_HLS_START_SECONDS_KEY
+from music_assistant.controllers.streams.constants import (
+    HLS_RADIO_LIVE_START_SECONDS,
+    STREAMDETAILS_INBAND_TITLE_HANDOFF_KEY,
+)
 from music_assistant.helpers.datetime import from_utc_timestamp, utc
 from music_assistant.helpers.podcast_parsers import rank_episodes_by_date
+from music_assistant.helpers.throttle_retry import Throttler
 from music_assistant.models.music_provider import MusicProvider
 from music_assistant.providers.ard_audiothek.auth import (
     PlayHistoryEntry,
@@ -69,6 +75,17 @@ from music_assistant.providers.ard_audiothek.database_queries import (
     show_episode_query,
     show_length_query,
     show_query,
+)
+from music_assistant.providers.ard_audiothek.now_playing import (
+    LIVE_EDGE_LATENCY,
+    NOW_PLAYING_CACHE_SECONDS,
+    NOW_PLAYING_RATE_LIMIT,
+    NOW_PLAYING_RATE_PERIOD,
+    NOW_PLAYING_TIMEOUT,
+    NOW_PLAYING_URL,
+    OnAirHistory,
+    find_station_entry,
+    parse_on_air_items,
 )
 
 if TYPE_CHECKING:
@@ -98,6 +115,10 @@ ARD_AUDIOTHEK_GRAPHQL = "https://api.ardaudiothek.de/graphql"
 PROGRESS_CACHE_SECONDS = 60
 MIN_HISTORY_PLAYTIME = 30
 REFRESH_RETRY_SECONDS = 60
+# the program item on display, kept with the stream so a repeat does not replace a found cover
+SHOWN_NOW_PLAYING_KEY = "ard_shown_now_playing"
+# the songs and programs the station announced, until the listener has heard them
+ON_AIR_HISTORY_KEY = "ard_on_air_history"
 # the ARD account cannot be reached, so its data is skipped and the public catalogue still served
 ACCOUNT_ERRORS = (
     LoginFailed,
@@ -226,6 +247,9 @@ class ARDAudiothek(MusicProvider):
         self._asset_ids: dict[str, str] = {}
         self._durations: dict[str, int] = {}
         self._progress_fetched_at: float = -PROGRESS_CACHE_SECONDS
+        self._now_playing_throttler = Throttler(
+            rate_limit=NOW_PLAYING_RATE_LIMIT, period=NOW_PLAYING_RATE_PERIOD
+        )
         self._drop_password_login()
         await self.get_client()
 
@@ -549,7 +573,7 @@ class ARDAudiothek(MusicProvider):
             raise UnplayableMediaError("No stream exceeding the minimum bitrate available.")
         selected_stream = max(filtered_streams, key=lambda x: x["audioBitrate"])
 
-        return StreamDetails(
+        stream_details = StreamDetails(
             provider=self.domain,
             item_id=item_id,
             audio_format=AudioFormat(
@@ -561,6 +585,12 @@ class ARDAudiothek(MusicProvider):
             can_seek=seek,
             allow_seek=seek,
         )
+        if media_type == MediaType.RADIO:
+            stream_details.stream_metadata_update_callback = self._update_stream_metadata
+            # the stream itself only names the program, the program service has the song
+            stream_details.data = {STREAMDETAILS_INBAND_TITLE_HANDOFF_KEY: True}
+            await self._update_stream_metadata(stream_details, 0)
+        return stream_details
 
     @use_cache(3600 * 24 * 7)  # cache for 7 days
     async def get_organizations(self, path: str) -> list[BrowseFolder]:
@@ -774,6 +804,68 @@ class ARDAudiothek(MusicProvider):
             return None
         self._remember_episode(episode_id, result)
         return self._asset_ids[episode_id]
+
+    async def _update_stream_metadata(
+        self, stream_details: StreamDetails, elapsed_time: int
+    ) -> None:
+        """
+        Show the song or the program that plays on a radio station now.
+
+        :param stream_details: The stream details of the station to update.
+        :param elapsed_time: Elapsed playback time in seconds (unused, the station is live).
+        """
+        try:
+            answer = await self._fetch_now_playing(stream_details.item_id)
+        except (aiohttp.ClientError, TimeoutError, ValueError) as err:
+            # says nothing about what plays, so the last known metadata stays
+            self.logger.debug("Could not get what plays on %s: %s", stream_details.item_id, err)
+            return
+        data = stream_details.data
+        history: OnAirHistory = data.setdefault(ON_AIR_HISTORY_KEY, OnAirHistory())
+        now = utc()
+        # the service times items by the studio, the listener hears them later
+        heard_at = now - timedelta(seconds=_listener_delay(stream_details))
+        items = parse_on_air_items(find_station_entry(answer, stream_details.item_id))
+        if items:
+            history.add(items, heard_at)
+        else:
+            history.clear()
+        stream_details.stream_metadata_update_interval = history.next_update_interval(now, heard_at)
+        on_air = history.on_air(heard_at)
+        if on_air is None:
+            data.pop(SHOWN_NOW_PLAYING_KEY, None)
+            stream_details.stream_metadata = None
+            return
+        if data.get(SHOWN_NOW_PLAYING_KEY) == on_air.key:
+            return
+        data[SHOWN_NOW_PLAYING_KEY] = on_air.key
+        stream_details.stream_metadata = on_air.metadata(heard_at, now)
+        if on_air.is_song and not on_air.has_cover:
+            # in the background, so a slow lookup does not hold up the start of playback
+            self.mass.create_task(self.mass.metadata.update_radio_stream_artwork(stream_details))
+
+    @use_cache(NOW_PLAYING_CACHE_SECONDS)
+    async def _fetch_now_playing(self, livestream_id: str) -> Any:
+        """Return the answer of the program service for one livestream."""
+        async with (
+            self._now_playing_throttler,
+            self.mass.http_session.get(
+                NOW_PLAYING_URL, params={"ids": livestream_id}, timeout=NOW_PLAYING_TIMEOUT
+            ) as response,
+        ):
+            response.raise_for_status()
+            return await response.json(content_type=None)
+
+
+def _listener_delay(stream_details: StreamDetails) -> float:
+    """Return the seconds the listener hears a radio station behind its studio."""
+    # MA records how far behind the live edge an HLS stream started, unset before playback
+    hls_start = (stream_details.data or {}).get(STREAMDETAILS_HLS_START_SECONDS_KEY)
+    if hls_start is not None:
+        return float(hls_start) + LIVE_EDGE_LATENCY
+    if stream_details.stream_type == StreamType.HLS or ".m3u8" in str(stream_details.path):
+        return HLS_RADIO_LIVE_START_SECONDS + LIVE_EDGE_LATENCY
+    return LIVE_EDGE_LATENCY
 
 
 def _parse_social_media(
