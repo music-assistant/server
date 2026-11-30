@@ -9,6 +9,7 @@ from collections.abc import AsyncGenerator
 from io import BytesIO
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
+from unittest.mock import patch
 
 import pytest
 from music_assistant_models.enums import ContentType, MediaType, VolumeNormalizationMode
@@ -22,10 +23,12 @@ from music_assistant.helpers.audio import (
     build_concat_filelist,
     calculate_content_length,
     create_streaming_wave_header,
+    get_measured_duration,
     get_output_format_key,
     parse_loudnorm,
     realtime_pcm_pacer,
     resolve_output_player_ids,
+    store_measured_duration,
 )
 from music_assistant.helpers.ffmpeg import DEFAULT_MP3_BIT_RATE
 from tests.common import MockProvider, attach_mock, mock_player_mass
@@ -623,3 +626,19 @@ async def test_a_measurement_at_the_limits_is_remembered(
 def test_content_length_of_one_second(fmt: AudioFormat, expected: int) -> None:
     """AIFF counts as raw audio, a known bit rate gives the size directly, FLAC is estimated."""
     assert audio_helper.calculate_content_length(fmt) == expected
+
+
+async def test_a_measured_duration_is_written_only_when_it_changes(mass: MusicAssistant) -> None:
+    """A track that plays every day costs one write, until its audio has another length."""
+    uri = "test_provider://track/track-1"
+    assert await get_measured_duration(mass, uri) is None
+
+    with patch.object(mass.cache, "set", wraps=mass.cache.set) as cache_set:
+        await store_measured_duration(mass, uri, 215.487)
+        await store_measured_duration(mass, uri, 215.487)
+        assert cache_set.await_count == 1
+        assert await get_measured_duration(mass, uri) == 215.487
+
+        await store_measured_duration(mass, uri, 215.52)
+        assert cache_set.await_count == 2
+    assert await get_measured_duration(mass, uri) == 215.52
