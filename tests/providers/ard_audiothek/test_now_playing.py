@@ -16,8 +16,10 @@ from music_assistant.controllers.streams.constants import (
     HLS_RADIO_LIVE_START_SECONDS,
     STREAMDETAILS_INBAND_TITLE_HANDOFF_KEY,
 )
+from music_assistant.helpers.throttle_retry import ThrottlerManager
 from music_assistant.providers.ard_audiothek import (
     SHOWN_NOW_PLAYING_KEY,
+    SUPPORTED_FEATURES,
     ARDAudiothek,
     _listener_delay,
 )
@@ -27,13 +29,17 @@ from music_assistant.providers.ard_audiothek.now_playing import (
     LIVE_EDGE_LATENCY,
     MAX_UPDATE_INTERVAL,
     MIN_UPDATE_INTERVAL,
+    NOW_PLAYING_RATE_LIMIT,
+    NOW_PLAYING_RATE_PERIOD,
     UPDATE_AFTER_CHANGE_SECONDS,
     OnAirHistory,
     find_station_entry,
     parse_on_air_items,
 )
+from tests.common import use_real_create_task
 
 STATION = "urn:ard:permanent-livestream:767b059329029e26"
+OTHER_STATION = "urn:ard:permanent-livestream:other"
 SONG_START = datetime(2026, 11, 30, 6, 10, 0, tzinfo=UTC)
 SONG_COVER = (
     "https://programm-api.ard.de/radioimages/cover/h/hA1n4vzRkdLPubZwX_elAw_1_1.png?w={width}"
@@ -406,3 +412,63 @@ async def test_found_cover_of_an_earlier_song_is_ignored() -> None:
     await provider._show_found_cover(stream_details, "song|a")
 
     assert _shown(stream_details) is shown
+
+
+def _service_provider(status: int, headers: dict[str, str]) -> tuple[ARDAudiothek, Mock]:
+    """Return a provider that really asks a program service answering with this status."""
+    config = Mock(instance_id="ard_audiothek--test", enabled=True)
+    config.get_value.side_effect = lambda key, default=None: (
+        "INFO" if key == "log_level" else default
+    )
+    provider = ARDAudiothek(Mock(), Mock(domain="ard_audiothek"), config, SUPPORTED_FEATURES)
+    provider.mass.cache = Mock(
+        get_with_freshness=AsyncMock(return_value=(None, False, False)), set=AsyncMock()
+    )
+    use_real_create_task(provider.mass)
+    provider._now_playing_throttler = ThrottlerManager(
+        rate_limit=NOW_PLAYING_RATE_LIMIT,
+        period=NOW_PLAYING_RATE_PERIOD,
+        foreground_waits_out_cooldown=False,
+    )
+    response = Mock(status=status, headers=CIMultiDictProxy(CIMultiDict(headers)))
+    response.raise_for_status.side_effect = aiohttp.ClientResponseError(
+        Mock(), (), status=status, headers=response.headers
+    )
+    # an __aexit__ answering True would swallow the error of the answer
+    request = Mock(
+        __aenter__=AsyncMock(return_value=response), __aexit__=AsyncMock(return_value=False)
+    )
+    provider.mass.http_session.get = Mock(return_value=request)  # type: ignore[method-assign]
+    return provider, provider.mass.http_session.get
+
+
+async def test_wait_asked_by_the_service_holds_every_station() -> None:
+    """While the service asks to wait, no station and no player asks it again."""
+    provider, get = _service_provider(429, {"Retry-After": "300"})
+    first = _stream_details()
+    other = _stream_details()
+    other.item_id = OTHER_STATION
+    same_station = _stream_details()
+
+    await provider._update_stream_metadata(first, 0)
+    await provider._update_stream_metadata(other, 0)
+    await provider._update_stream_metadata(same_station, 0)
+
+    get.assert_called_once()
+    assert first.stream_metadata_update_interval == 300
+    # the other streams wait out what is left of it
+    assert 290 <= other.stream_metadata_update_interval <= 300
+    assert 290 <= same_station.stream_metadata_update_interval <= 300
+
+
+async def test_failure_without_a_wait_holds_no_other_station() -> None:
+    """A failure without a wait from the service does not keep other stations from asking."""
+    provider, get = _service_provider(500, {})
+    other = _stream_details()
+    other.item_id = OTHER_STATION
+
+    await provider._update_stream_metadata(_stream_details(), 0)
+    await provider._update_stream_metadata(other, 0)
+
+    assert get.call_count == 2
+    assert other.stream_metadata_update_interval == FAILED_UPDATE_INTERVAL

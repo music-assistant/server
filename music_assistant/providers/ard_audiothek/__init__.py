@@ -27,6 +27,7 @@ from music_assistant_models.enums import (
 from music_assistant_models.errors import (
     LoginFailed,
     MediaNotFoundError,
+    RateLimited,
     ResourceTemporarilyUnavailable,
     UnplayableMediaError,
 )
@@ -54,7 +55,7 @@ from music_assistant.controllers.streams.constants import (
 )
 from music_assistant.helpers.datetime import from_utc_timestamp, utc
 from music_assistant.helpers.podcast_parsers import rank_episodes_by_date
-from music_assistant.helpers.throttle_retry import Throttler, parse_retry_after
+from music_assistant.helpers.throttle_retry import ThrottlerManager, parse_retry_after
 from music_assistant.models.music_provider import MusicProvider
 from music_assistant.providers.ard_audiothek.auth import (
     PlayHistoryEntry,
@@ -250,8 +251,11 @@ class ARDAudiothek(MusicProvider):
         self._asset_ids: dict[str, str] = {}
         self._durations: dict[str, int] = {}
         self._progress_fetched_at: float = -PROGRESS_CACHE_SECONDS
-        self._now_playing_throttler = Throttler(
-            rate_limit=NOW_PLAYING_RATE_LIMIT, period=NOW_PLAYING_RATE_PERIOD
+        # a playing station asks again later, so a call fails at once on a cooldown
+        self._now_playing_throttler = ThrottlerManager(
+            rate_limit=NOW_PLAYING_RATE_LIMIT,
+            period=NOW_PLAYING_RATE_PERIOD,
+            foreground_waits_out_cooldown=False,
         )
         self._drop_password_login()
         await self.get_client()
@@ -819,7 +823,7 @@ class ARDAudiothek(MusicProvider):
         """
         try:
             answer = await self._fetch_now_playing(stream_details.item_id)
-        except (aiohttp.ClientError, TimeoutError, ValueError) as err:
+        except (aiohttp.ClientError, TimeoutError, ValueError, RateLimited) as err:
             # says nothing about what plays, so the last known metadata stays
             self.logger.debug("Could not get what plays on %s: %s", stream_details.item_id, err)
             stream_details.stream_metadata_update_interval = _failed_update_interval(err)
@@ -886,19 +890,30 @@ class ARDAudiothek(MusicProvider):
 
     @use_cache(NOW_PLAYING_CACHE_SECONDS)
     async def _fetch_now_playing(self, livestream_id: str) -> Any:
-        """Return the answer of the program service for one livestream."""
+        """
+        Return the answer of the program service for one livestream.
+
+        :param livestream_id: The id of the livestream to ask for.
+        :raises RateLimited: While the service has asked every station to wait.
+        """
         async with (
-            self._now_playing_throttler,
+            self._now_playing_throttler.acquire(),
             self.mass.http_session.get(
                 NOW_PLAYING_URL, params={"ids": livestream_id}, timeout=NOW_PLAYING_TIMEOUT
             ) as response,
         ):
+            retry_after = parse_retry_after(response.headers.get("Retry-After"))
+            if response.status >= 400 and retry_after:
+                # the wait holds for every station and player, not only this one
+                self._now_playing_throttler.set_cooldown(retry_after)
             response.raise_for_status()
             return await response.json(content_type=None)
 
 
 def _failed_update_interval(err: Exception) -> int:
     """Return the seconds to wait after a failed request, longer when the service asks for it."""
+    if isinstance(err, RateLimited):
+        return max(FAILED_UPDATE_INTERVAL, err.backoff_time)
     if isinstance(err, aiohttp.ClientResponseError) and err.headers:
         retry_after = parse_retry_after(err.headers.get("Retry-After"))
         return max(FAILED_UPDATE_INTERVAL, retry_after)
