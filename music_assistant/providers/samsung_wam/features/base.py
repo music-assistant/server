@@ -27,6 +27,8 @@ if TYPE_CHECKING:
 class WamCommandRefusedError(PlayerCommandFailed):
     """A player command that can never succeed, so it is not retried."""
 
+    translation_key = None
+
 
 class WamProviderFeatureBase:
     """Base class for provider feature handlers."""
