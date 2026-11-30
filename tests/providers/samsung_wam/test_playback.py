@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from typing import cast
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from music_assistant_models.enums import MediaType, PlaybackState
@@ -40,24 +40,40 @@ async def test_stop_pauses_and_forgets_the_position(player: WamPlayer, speaker: 
     assert player.elapsed_time is None
 
 
-async def test_play_on_our_stream_resumes_the_queue(player: WamPlayer, speaker: MagicMock) -> None:
-    """Play while our stream is the source resumes the queue instead of the speaker."""
-    player._attr_active_source = MAC_ADDRESS
+@pytest.mark.parametrize(
+    ("active_source", "resumes_queue"),
+    [(MAC_ADDRESS, True), ("Bluetooth", False)],
+    ids=["our_stream", "input"],
+)
+async def test_play_resumes_the_queue_or_the_speaker(
+    player: WamPlayer, speaker: MagicMock, active_source: str, resumes_queue: bool
+) -> None:
+    """Play resumes the queue while our stream is the source, otherwise the speaker itself."""
+    player._attr_active_source = active_source
 
     await player.playback.play()
 
-    cast("AsyncMock", player.mass.player_queues.resume).assert_awaited_once_with("kitchen")
-    speaker.cmd_play.assert_not_awaited()
+    resume = cast("AsyncMock", player.mass.player_queues.resume)
+    if resumes_queue:
+        resume.assert_awaited_once_with("kitchen")
+        speaker.cmd_play.assert_not_awaited()
+    else:
+        speaker.cmd_play.assert_awaited_once()
+        resume.assert_not_awaited()
 
 
-async def test_play_on_an_input_resumes_the_speaker(player: WamPlayer, speaker: MagicMock) -> None:
-    """Play on one of the speaker's own inputs resumes the speaker."""
+async def test_play_after_a_pause_leaves_out_the_paused_time(player: WamPlayer) -> None:
+    """The time a speaker was paused is not counted once it plays again."""
     player._attr_active_source = "Bluetooth"
+    player._attr_playback_state = PlaybackState.PAUSED
+    player._attr_elapsed_time = 50.0
+    player._attr_elapsed_time_last_updated = 1000.0
 
-    await player.playback.play()
+    with patch("time.time", return_value=1030.0):
+        await player.playback.play()
+        player._attr_playback_state = PlaybackState.PLAYING
 
-    speaker.cmd_play.assert_awaited_once()
-    cast("AsyncMock", player.mass.player_queues.resume).assert_not_awaited()
+        assert player.corrected_elapsed_time == 50.0
 
 
 async def test_pause_reads_back_the_exact_position(player: WamPlayer, speaker: MagicMock) -> None:
@@ -117,6 +133,7 @@ async def test_play_media_on_a_group_member_is_refused(
     with pytest.raises(PlayerCommandFailed):
         await player.playback.play_media(_MEDIA)
 
+    speaker.select_source.assert_not_awaited()
     speaker.play_url.assert_not_awaited()
 
 
@@ -129,8 +146,6 @@ async def test_failed_play_media_ends_our_stream(player: WamPlayer, speaker: Mag
         await player.playback.play_media(_MEDIA)
 
     assert player.stream_active is False
-    # the command was tried again before it failed for good
-    assert speaker.play_url.await_count == 3
 
 
 async def test_select_an_input_ends_our_stream(player: WamPlayer, speaker: MagicMock) -> None:

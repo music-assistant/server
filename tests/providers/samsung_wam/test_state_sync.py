@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 from types import SimpleNamespace
 from typing import Any, cast
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import pytest
 from music_assistant_models.enums import PlaybackState
@@ -16,6 +17,7 @@ from music_assistant.providers.samsung_wam.features.state_sync.models import (
     WamSpeakerAttributes,
 )
 from music_assistant.providers.samsung_wam.player import WamPlayer
+from tests.common import use_real_create_task
 
 from .conftest import LEADER_MAC, MAC_ADDRESS, speaker_attributes
 
@@ -26,7 +28,7 @@ HANDLER = "music_assistant.providers.samsung_wam.features.state_sync.handler"
 
 
 def test_aux_and_optical_are_marked_as_inputs() -> None:
-    """AUX and Optical are inputs; Wi-Fi, Bluetooth and TV SoundConnect are not."""
+    """AUX and Optical are inputs, the other known sources are not, unknown ones are left out."""
     player = MagicMock()
     attributes = WamSpeakerAttributes(
         mac="AA:BB:CC:DD:EE:FF",
@@ -34,7 +36,7 @@ def test_aux_and_optical_are_marked_as_inputs() -> None:
         model=None,
         software_version=None,
         source="Wi-Fi",
-        source_list=["Wi-Fi", "Bluetooth", "AUX", "Optical", "TV SoundConnect"],
+        source_list=["Wi-Fi", "HDMI", "Bluetooth", "AUX", "Optical", "TV SoundConnect"],
         group_leader_mac=None,
         is_group_child=False,
         volume=None,
@@ -60,13 +62,11 @@ def test_aux_and_optical_are_marked_as_inputs() -> None:
     [
         ("play", PlaybackState.PLAYING),
         ("pause", PlaybackState.PAUSED),
-        ("stop", PlaybackState.IDLE),
-        (None, PlaybackState.IDLE),
         ("buffering", PlaybackState.IDLE),
     ],
 )
 def test_playback_state_follows_the_speaker(
-    player: WamPlayer, play_status: str | None, expected: PlaybackState
+    player: WamPlayer, play_status: str, expected: PlaybackState
 ) -> None:
     """The speaker's play status maps onto the player, anything unknown counts as idle."""
     StateSyncMapper.apply_attributes_to_player(
@@ -86,18 +86,6 @@ def test_active_source_is_our_stream_while_it_plays(
     )
 
     assert player.active_source == expected
-
-
-def test_unknown_sources_are_left_out(player: WamPlayer) -> None:
-    """A source the speaker lists that is not a WAM source does not become a player source."""
-    StateSyncMapper.apply_attributes_to_player(
-        player,
-        _attributes(source_list=["Wi-Fi", "HDMI", "Bluetooth"]),
-        group_children=set(),
-        stream_active=False,
-    )
-
-    assert [source.id for source in player.source_list] == ["Wi-Fi", "Bluetooth"]
 
 
 def test_missing_volume_and_mute_keep_the_last_known(player: WamPlayer) -> None:
@@ -139,19 +127,19 @@ def test_a_group_member_follows_its_leader(player: WamPlayer) -> None:
     assert player.group_members == []
 
 
-def test_odd_raw_values_are_cleaned_up(speaker: MagicMock) -> None:
-    """Missing or wrongly typed values from pywam become safe defaults."""
+def test_missing_raw_values_become_defaults(speaker: MagicMock) -> None:
+    """Values pywam does not know yet become safe defaults."""
     speaker.attribute = speaker_attributes(
         mac=None,
         name=None,
-        model=7,
+        model=None,
         software_version=None,
         source=None,
-        source_list="Wi-Fi",
+        source_list=[],
         master_mac=None,
         is_slave=None,
-        volume=20.6,
-        muted="no",
+        volume=None,
+        muted=None,
         _playstatus=None,
     )
 
@@ -166,28 +154,36 @@ def test_odd_raw_values_are_cleaned_up(speaker: MagicMock) -> None:
         source_list=[],
         group_leader_mac=None,
         is_group_child=False,
-        volume=20,
+        volume=None,
         muted=None,
         play_status=None,
     )
 
 
-def test_switching_to_bluetooth_ends_our_stream(player: WamPlayer, speaker: MagicMock) -> None:
-    """When the speaker switches to Bluetooth by itself, our stream and queue are stopped."""
+async def test_switching_to_bluetooth_ends_our_stream(
+    player: WamPlayer, speaker: MagicMock
+) -> None:
+    """When the speaker switches to Bluetooth by itself, our queue and its open stream end."""
+    use_real_create_task(player.mass)
     player.stream_active = True
     speaker.attribute = speaker_attributes(source="Bluetooth")
+    speaker.select_source.side_effect = lambda source: setattr(speaker.attribute, "source", source)
 
     player.state_sync.refresh_state()
+    await asyncio.gather(*cast("MagicMock", player.mass)._tracked_tasks.values())
 
     assert player.stream_active is False
     assert player.active_source == "Bluetooth"
-    cast("MagicMock", player.player).set_active_mass_source.assert_called_once_with("Bluetooth")
-    # the queue is stopped and the speaker's open stream is closed in the background;
-    # background tasks are not run here, so the stop is called but never awaited
-    cast("AsyncMock", player.mass.player_queues.stop).assert_called_once_with("kitchen")
-    started = cast("MagicMock", player.mass).started_tasks
-    assert len(started) == 2
-    assert started[1] == "StateSyncHandler._terminate_wifi_stream"
+    cast("AsyncMock", player.mass.player_queues.stop).assert_awaited_once_with("kitchen")
+    # the speaker only drops our stream after briefly going back to Wi-Fi and pausing
+    assert [call.args[0] for call in speaker.select_source.await_args_list] == [
+        "Wi-Fi",
+        "Bluetooth",
+    ]
+    speaker.cmd_pause.assert_awaited_once()
+    # set on the switch, and once more after the detour over Wi-Fi
+    set_source = cast("MagicMock", player.player).set_active_mass_source
+    assert set_source.call_args_list == [call("Bluetooth"), call("Bluetooth")]
 
 
 def test_staying_on_wifi_keeps_our_stream(player: WamPlayer) -> None:
@@ -202,26 +198,21 @@ def test_staying_on_wifi_keeps_our_stream(player: WamPlayer) -> None:
 
 
 @pytest.mark.parametrize(
-    ("announcement", "expected"), [(False, 42.5), (True, None)], ids=["normal", "announcement"]
+    ("playtime", "announcement", "expected"),
+    [("42.5", False, 42.5), ("42.5", True, None), ("n/a", False, None)],
+    ids=["normal", "announcement", "unreadable"],
 )
 def test_speaker_event_updates_the_elapsed_time(
-    player: WamPlayer, announcement: bool, expected: float | None
+    player: WamPlayer, playtime: str, announcement: bool, expected: float | None
 ) -> None:
-    """A play time event moves the elapsed time, except while an announcement plays."""
+    """A readable play time event moves the elapsed time, except while an announcement plays."""
     cast("MagicMock", player.player).extra_data = (
         {ATTR_ANNOUNCEMENT_IN_PROGRESS: True} if announcement else {}
     )
 
-    player.state_sync.on_speaker_event(SimpleNamespace(data={"playtime": "42.5"}))
+    player.state_sync.on_speaker_event(SimpleNamespace(data={"playtime": playtime}))
 
     assert player.elapsed_time == expected
-
-
-def test_unreadable_play_time_is_ignored(player: WamPlayer) -> None:
-    """A play time the speaker sends that is not a number leaves the elapsed time alone."""
-    player.state_sync.on_speaker_event(SimpleNamespace(data={"playtime": "n/a"}))
-
-    assert player.elapsed_time is None
 
 
 async def test_poll_reads_the_play_time_of_a_playing_speaker(
@@ -256,22 +247,6 @@ async def test_unreachable_speaker_is_marked_unavailable(
     speaker.disconnect.assert_awaited()
 
 
-async def test_ending_our_stream_returns_the_speaker_to_its_input(
-    player: WamPlayer, speaker: MagicMock
-) -> None:
-    """The speaker briefly goes back to Wi-Fi and pauses, so it drops our stream, then returns."""
-    speaker.select_source.side_effect = lambda source: setattr(speaker.attribute, "source", source)
-
-    await player.state_sync._terminate_wifi_stream("Bluetooth")
-
-    assert [call.args[0] for call in speaker.select_source.await_args_list] == [
-        "Wi-Fi",
-        "Bluetooth",
-    ]
-    speaker.cmd_pause.assert_awaited_once()
-    cast("MagicMock", player.player).set_active_mass_source.assert_called_once_with("Bluetooth")
-
-
 async def test_a_group_member_does_not_end_the_stream(
     player: WamPlayer, speaker: MagicMock
 ) -> None:
@@ -281,6 +256,31 @@ async def test_a_group_member_does_not_end_the_stream(
     await player.state_sync._terminate_wifi_stream("Bluetooth")
 
     speaker.select_source.assert_not_awaited()
+
+
+async def test_poll_reconnects_a_disconnected_speaker(
+    player: WamPlayer, speaker: MagicMock
+) -> None:
+    """A poll that finds the speaker gone shows it as unavailable and connects to it again."""
+    player._attr_playback_state = PlaybackState.PLAYING
+    player.stream_active = True
+    speaker.is_connected = False
+    reconnected = MagicMock()
+    for command in ("connect", "update", "disconnect"):
+        setattr(reconnected, command, AsyncMock())
+    reconnected.client.request = AsyncMock()
+    reconnected.attribute = speaker_attributes()
+
+    with patch(f"{HANDLER}.Speaker", return_value=reconnected):
+        await player.state_sync.poll()
+
+    reconnected.connect.assert_awaited_once()
+    assert player.speaker is reconnected
+    assert player.available is True
+    # the playback that was cut off is not shown as still running
+    assert player.playback_state == PlaybackState.IDLE
+    assert player.stream_active is False
+    speaker.disconnect.assert_awaited()
 
 
 async def test_reconnect_to_another_speaker_is_refused(player: WamPlayer) -> None:

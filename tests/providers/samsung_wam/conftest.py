@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Coroutine, Iterator
+from collections.abc import Iterator
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from music_assistant.providers.samsung_wam.player import WamPlayer
+from tests.common import scheduled_call
 
 MAC_ADDRESS = "AA:BB:CC:00:00:02"
 LEADER_MAC = "AA:BB:CC:00:00:01"
@@ -67,8 +68,8 @@ def player(speaker: MagicMock) -> WamPlayer:
     mass.streams.resolve_stream_url = AsyncMock(return_value="http://ma/single/kitchen.flac")
     # background tasks are recorded by name and not run
     mass.started_tasks = []
-    mass.create_task.side_effect = lambda coro, *_args, **_kwargs: _record_task(
-        mass.started_tasks, coro
+    mass.create_task.side_effect = lambda coro, *_args, **_kwargs: mass.started_tasks.append(
+        scheduled_call(coro)[0]
     )
     attached = MagicMock(player_id="kitchen", extra_data={})
     attached.attached_protocols = {MAC_ADDRESS: wam_player}
@@ -87,11 +88,3 @@ def no_retry_wait() -> Iterator[AsyncMock]:
         "music_assistant.providers.samsung_wam.features.base.asyncio.sleep", new=AsyncMock()
     ) as sleep:
         yield sleep
-
-
-def _record_task(started: list[str], coro: Any) -> MagicMock:
-    """Record the name of a background task and close it without running it."""
-    if isinstance(coro, Coroutine):
-        started.append(coro.__qualname__)
-        coro.close()
-    return MagicMock()
