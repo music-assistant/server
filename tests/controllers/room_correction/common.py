@@ -121,6 +121,7 @@ class FakeEngine:
         self.computed_from: list[int] = []
         self.phase_usable = True
         self.level_checks: list[bool] = []
+        self.calibrations: list[list[tuple[float, float]] | None] = []
         self.pair_cancel = False
         self.ringing: list[RoomCorrectionRingingMode] = []
         self.reflections: list[RoomCorrectionReflection] = []
@@ -202,10 +203,12 @@ class FakeEngine:
         platform: str | None,
         mode: str,
         *,
+        calibration: list[tuple[float, float]] | None = None,
         on_designing: Callable[[], None] | None = None,
     ) -> RoomResult:
         """Return a flat result designed for the defaults."""
         self.computed_from = sorted(spots)
+        self.calibrations.append(calibration)
         if on_designing is not None:
             on_designing()
         return self._result(len(spots))

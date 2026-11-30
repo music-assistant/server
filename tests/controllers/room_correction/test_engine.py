@@ -199,6 +199,32 @@ def test_phone_result_leaves_a_broad_treble_step_to_the_microphone() -> None:
     assert treble_change_db(DesignOptions(ignore_mic_limits=True)) < -2
 
 
+def test_calibration_takes_the_microphone_out_of_the_room_response() -> None:
+    """A treble rise the calibration file gives for the microphone is not read as the room's."""
+    calibration = [(20.0, 0.0), (1000.0, 0.0), (10000.0, 6.0), (20000.0, 8.0)]
+    mic_db = np.interp(np.log2(FREQ_HZ), np.log2([20.0, 1000.0, 10000.0, 20000.0]), [0, 0, 6, 8])
+    spots = {i: StepResult({}, [], _spot(mic_db - 30.0)) for i in range(3)}
+
+    room = RoomCorrectionEngine().compute_result(spots, "desktop", "seat", calibration=calibration)
+
+    assert np.array(room.data.channels["A"].before_db) == pytest.approx(-30.0, abs=0.05)
+
+
+def test_calibrated_microphone_corrects_up_to_16_khz() -> None:
+    """With a calibration the correction reaches a treble peak a phone measurement leaves alone."""
+    mag = biquad_db("peak", 13000, 8, 2, FREQ_HZ, FS) - 30.0
+    spots = {i: StepResult({}, [], _spot(mag)) for i in range(3)}
+    engine = RoomCorrectionEngine()
+
+    flat = [(20.0, 0.0), (20000.0, 0.0)]
+    calibrated = engine.compute_result(spots, "desktop", "seat", calibration=flat)
+    phone = engine.compute_result(spots, "desktop", "seat")
+
+    for variant in (PARAMETRIC, DETAILED):
+        assert _cut_db(calibrated, calibrated.designs[variant], 12000, 14000) < -2.5
+        assert _cut_db(phone, phone.designs[variant], 12000, 14000) > -0.5
+
+
 def test_ignoring_mic_limits_corrects_a_12_khz_peak_from_a_phone() -> None:
     """With the mic limits ignored a phone measurement corrects a treble peak it otherwise leaves."""
     mag = biquad_db("peak", 12000, 8, 2, FREQ_HZ, FS) - 30.0
