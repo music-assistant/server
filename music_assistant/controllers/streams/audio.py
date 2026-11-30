@@ -5667,8 +5667,13 @@ class StreamsAudio:
                     ):
                         # a source that took the seek itself may report only what it delivers
                         audio_buffer.source_duration = _reported_source_length(ffmpeg_proc)
-                    if audio_buffer is not None and audio_buffer.source_duration is None:
-                        # the length of the whole item, wherever this stream starts
+                    if (
+                        audio_buffer is not None
+                        and audio_buffer.source_duration is None
+                        # a seek that only lands near its position leaves more audio, or
+                        # less, than the length of the whole item tells
+                        and (ffmpeg_seek_position or not requested_seek_position)
+                    ):
                         remembered_length = _lookup_result(length_lookup)
                         audio_buffer.source_duration = remembered_length
                     logger.debug(

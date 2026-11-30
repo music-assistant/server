@@ -1056,15 +1056,30 @@ async def test_get_media_stream_remembers_the_measured_length_of_a_track() -> No
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("patch_track_ffmpeg")
-@pytest.mark.parametrize("seek_position", [0, 90], ids=["from-its-start", "from-a-position"])
+@pytest.mark.parametrize(
+    ("make_streamdetails", "seek_position", "remembered"),
+    [
+        (_custom_streamdetails, 0, True),
+        (_file_track_streamdetails, 120, True),
+        (_custom_streamdetails, 90, False),
+    ],
+    ids=[
+        "from-its-start",
+        "from-a-position-ffmpeg-seeks-to",
+        "from-a-position-the-source-seeks-to",
+    ],
+)
 async def test_get_media_stream_gives_its_buffer_the_length_an_earlier_stream_measured(
+    make_streamdetails: Callable[[], StreamDetails],
     seek_position: int,
+    remembered: bool,
 ) -> None:
     """A track whose source reports no length is declared with the length it was measured at."""
     audio = _make_audio_controller()
-    await _decode_to_the_end(audio, _custom_streamdetails())
     queue_item = QueueItem(queue_id="q1", queue_item_id="item1", name="item1", duration=215)
-    queue_item.streamdetails = streamdetails = _custom_streamdetails()
+    queue_item.streamdetails = streamdetails = make_streamdetails()
+    streamdetails.duration = 215
+    await store_measured_duration(audio.mass, streamdetails.uri, 215.487)
     streamdetails.seek_position = seek_position
     streamdetails.buffer = audio_buffer = AudioBuffer(_make_pcm_format())
 
@@ -1074,10 +1089,11 @@ async def test_get_media_stream_gives_its_buffer_the_length_an_earlier_stream_me
     await anext(stream)
     await stream.aclose()
 
-    # the length of the whole track, wherever the stream starts
-    assert audio_buffer.source_duration == 215.487
-    seconds = 215.487 + PRECISE_LENGTH_MARGIN - seek_position
-    assert declared_frames(queue_item, 44100) == round(seconds * 44100)
+    # a source that seeks by itself may start before the position, with more audio to come
+    # than the measured length leaves, so its file keeps the second of room
+    assert audio_buffer.source_duration == (215.487 if remembered else None)
+    seconds = 215.487 + PRECISE_LENGTH_MARGIN if remembered else 215 + 1
+    assert declared_frames(queue_item, 44100) == round((seconds - seek_position) * 44100)
 
 
 @pytest.mark.asyncio
