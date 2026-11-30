@@ -23,6 +23,7 @@ from music_assistant.controllers.streams.constants import (
     HLS_RADIO_SEGMENT_RETRIES,
     RADIO_BUFFER_SIZE,
 )
+from music_assistant.controllers.streams.controller import StreamsController
 from music_assistant.helpers.audio import HTTP_HEADERS
 from music_assistant.helpers.mp3 import NO_SEEK_HINTS, Mp3SeekHints
 from music_assistant.models.music_provider import MusicProvider, ProviderStreamLimitError
@@ -893,6 +894,38 @@ async def test_get_media_stream_keeps_a_length_from_its_buffer_when_the_seek_is_
     assert await _source_duration_at_first_audio(audio, streamdetails, seek_position=90) is None
     # the same source from its start reports the whole item
     assert await _source_duration_at_first_audio(audio, streamdetails) == 150
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("seek_position", [0, 90], ids=["from-its-start", "from-a-position"])
+@pytest.mark.parametrize("reported", [None, 150], ids=["no-header", "a-header"])
+async def test_get_media_stream_keeps_the_length_a_provider_reported_for_its_stream(
+    monkeypatch: pytest.MonkeyPatch,
+    patch_two_minute_ffmpeg: type[_TwoMinuteFFMpeg],
+    seek_position: int,
+    reported: float | None,
+) -> None:
+    """A provider that is the source of its audio itself knows its length better than ffmpeg."""
+    monkeypatch.setattr(patch_two_minute_ffmpeg, "reported_duration", reported)
+    streamdetails = StreamDetails(
+        provider="test_provider",
+        item_id="track-1",
+        audio_format=AudioFormat(content_type=ContentType.OGG),
+        media_type=MediaType.TRACK,
+        stream_type=StreamType.CUSTOM,
+        duration=215,
+        can_seek=True,
+        allow_seek=True,
+    )
+    streamdetails.buffer = audio_buffer = AudioBuffer(_make_pcm_format())
+    StreamsController.report_source_length(MagicMock(), streamdetails, 215.487)
+    stream = _make_audio_controller().get_media_stream(
+        streamdetails, _make_pcm_format(), seek_position=seek_position, slot_holder=audio_buffer
+    )
+
+    await anext(stream)
+    await stream.aclose()
+    assert audio_buffer.source_duration == 215.487
 
 
 @pytest.mark.asyncio

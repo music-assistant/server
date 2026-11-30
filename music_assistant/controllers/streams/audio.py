@@ -5636,7 +5636,12 @@ class StreamsAudio:
                     duration_estimated = _take_source_length(
                         streamdetails, ffmpeg_proc, approximate_seek=approximate_seek
                     )
-                    if audio_buffer is not None and (seek_position or not requested_seek_position):
+                    if (
+                        audio_buffer is not None
+                        # the length a provider reported for its own audio stands
+                        and audio_buffer.source_duration is None
+                        and (seek_position or not requested_seek_position)
+                    ):
                         # a source that took the seek itself may report only what it delivers
                         audio_buffer.source_duration = _reported_source_length(ffmpeg_proc)
                     logger.debug(
