@@ -417,15 +417,23 @@ class UniversalGroupPlayer(PlayerProtocol):
         :return: Whether the stream the media belongs to still plays, with the member it was
             handed to still in the group; False for any other media.
         """
-        if not media.uri or f"/ugp/{self.protocol_id}." not in media.uri:
-            return False
-        member_id = dict(parse_qsl(urlparse(media.uri).query)).get("player_id")
-        return (
-            self.stream is not None
-            and not self.stream.done
-            and self.stream.session_id == media.queue_session_id
-            and member_id in self._attr_group_members
-        )
+        return self._shared_stream_member(media) is not None
+
+    def leave_shared_stream(self, media: PlayerMedia) -> None:
+        """
+        Play on without the member this group handed this media, until the group plays anew.
+
+        Nothing is sent to the member. Media of another stream than the one the group plays
+        now changes nothing.
+
+        :param media: The media a member was asked to play.
+        """
+        if (member_id := self._shared_stream_member(media)) is None:
+            return
+        self._attr_group_members.remove(member_id)
+        # publishing the member list frees the member and leaves it out of the stream members
+        self.update_state()
+        self._set_attributes()
 
     async def set_members(
         self,
@@ -558,6 +566,25 @@ class UniversalGroupPlayer(PlayerProtocol):
             },
         )
 
+    def _shared_stream_member(self, media: PlayerMedia) -> str | None:
+        """
+        Return the member this group handed this media, while it plays that stream with it.
+
+        :param media: The media a member was asked to play.
+        :return: The player id of the member, or None for media of another stream, or of a
+            member that is no longer in the group.
+        """
+        if not media.uri or f"/ugp/{self.protocol_id}." not in media.uri:
+            return None
+        if (
+            self.stream is None
+            or self.stream.done
+            or self.stream.session_id != media.queue_session_id
+        ):
+            return None
+        member_id = dict(parse_qsl(urlparse(media.uri).query)).get("player_id")
+        return member_id if member_id in self._attr_group_members else None
+
     async def _play_media_on_member(self, player_id: str, media: PlayerMedia) -> None:
         """Play media directly on a group member under its playback lock."""
         async with self.mass.players.get_player_lock(player_id, PlayerLockPurpose.PLAYBACK):
@@ -575,6 +602,9 @@ class UniversalGroupPlayer(PlayerProtocol):
         """
         # rebuild the effective member list from the configured static set
         self._attr_group_members = [member.player_id for member in self._playable_members()]
+        # the members below are those the group player publishes, which may still lack one
+        # the group let go of during its last play
+        self.update_state()
         # ensure each member is free of any prior group/sync allegiance and ready to play
         group_player = self._group_player
         for member in self.mass.players.iter_group_members(
