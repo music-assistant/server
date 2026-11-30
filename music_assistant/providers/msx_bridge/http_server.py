@@ -1907,7 +1907,7 @@ code {{ background: #f5f5f5; padding: 2px 6px; border-radius: 3px; word-break: b
             "name": track.name,
             "artist": track.artist_str if isinstance(track, Track) else "",
             "album": track.album.name if isinstance(track, Track) and track.album else "",
-            "duration": track.duration if isinstance(track, Track) else 0,
+            "duration": round(track.duration or 0) if isinstance(track, Track) else 0,
             "image": self.provider.mass.metadata.get_image_url(track.image)
             if track.image
             else None,

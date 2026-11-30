@@ -135,7 +135,7 @@ class PlexPlaybackReporter:
                 key=key,
                 state=plex_state,
                 position_ms=position_ms,
-                duration_ms=report.duration * 1000,
+                duration_ms=round(report.duration * 1000),
                 headers=self._headers(player_id),
                 play_queue_params=play_queue_params,
             )

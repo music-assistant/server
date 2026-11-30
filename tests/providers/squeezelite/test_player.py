@@ -176,11 +176,24 @@ async def test_play_url_mime_type_follows_the_url_extension(url: str, expected: 
         (MediaType.TRACK, 198, 4, 198),
         (MediaType.TRACK, None, 4, 4),
         (MediaType.RADIO, None, None, None),
+        (MediaType.TRACK, 198.0, 4.0, 198),
+        (MediaType.TRACK, 198.6, 4.4, 199),
+        (MediaType.TRACK, None, 4.4, 4),
     ],
-    ids=["track_after_a_seek", "stream_length_only", "radio"],
+    ids=[
+        "track_after_a_seek",
+        "stream_length_only",
+        "radio",
+        "whole_number_as_float",
+        "fraction",
+        "fraction_of_stream_length",
+    ],
 )
 async def test_a_stream_gets_the_whole_tracks_duration_also_after_a_seek(
-    media_type: MediaType, duration: int | None, stream_duration: int | None, expected: int | None
+    media_type: MediaType,
+    duration: float | None,
+    stream_duration: float | None,
+    expected: int | None,
 ) -> None:
     """The position reported is the one in the track, so the duration is the track's."""
     player, mass = _player_with_mocked_mass()
@@ -199,7 +212,10 @@ async def test_a_stream_gets_the_whole_tracks_duration_also_after_a_seek(
         url="http://127.0.0.1:8097/single/s1/queue_1/q2/p1.flac", media=media
     )
 
-    assert slimplayer.play_url.call_args.kwargs["metadata"]["duration"] == expected
+    told = slimplayer.play_url.call_args.kwargs["metadata"]["duration"]
+    assert told == expected
+    # slimproto takes whole seconds
+    assert type(told) is type(expected)
 
 
 async def test_play_media_resets_elapsed_anchor() -> None:

@@ -265,7 +265,7 @@ class SonosCloudQueue:
                 "service": {"name": "Music Assistant", "id": "mass"},
                 "name": media.title,
                 "imageUrl": media.image_url,
-                "durationMillis": int(duration * 1000) if duration else 0,
+                "durationMillis": round(duration * 1000) if duration else 0,
                 "artist": {
                     "name": media.artist,
                 }

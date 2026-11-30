@@ -456,6 +456,21 @@ async def test_play_media_non_queue_sends_broadcast_play(
     )
 
 
+@pytest.mark.parametrize(("duration", "told"), [(180, 180), (180.0, 180), (180.6, 181)])
+async def test_play_media_tells_the_tv_whole_seconds(
+    player: MSXPlayer, duration: float, told: int
+) -> None:
+    """The TV is told a whole duration as it is, one with a fraction as the nearest second."""
+    media = _player_media("http://ma-server/stream/12345", duration=duration)
+
+    with patch.object(player.provider, "notify_play_started") as mock_play:
+        await player.play_media(media)
+
+    sent = mock_play.call_args.kwargs["duration"]
+    assert sent == told
+    assert type(sent) is int
+
+
 # --- WebSocket position reporting ---
 
 

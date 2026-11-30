@@ -1058,9 +1058,9 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
         self._apply_probed_duration(item_to_report)
 
         if item_to_report.streamdetails and item_to_report.streamdetails.duration:
-            duration = int(item_to_report.streamdetails.duration)
+            duration = item_to_report.streamdetails.duration
         else:
-            duration = int(item_to_report.duration or 3 * 3600)
+            duration = item_to_report.duration or 3 * 3600
 
         # a short item can end before a position past the floor below was ever reported. It played
         # to its end when no load started a session since it was served and the queue moved on itself

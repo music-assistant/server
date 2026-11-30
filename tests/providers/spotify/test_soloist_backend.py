@@ -386,7 +386,7 @@ def _make_run(
     tmp_path: Path,
     uri: str = TRACK_A,
     seek_ms: int = 0,
-    duration: int | None = 180,
+    duration: float | None = 180,
     *,
     streamdetails: StreamDetails | None = None,
     backend: SoloistBackend | None = None,
@@ -596,6 +596,19 @@ def test_scrub_leaves_mid_track_silence_alone(tmp_path: Path) -> None:
     item.read_bytes = 10 * _BYTES_PER_SECOND
     assert run._scrub(item, b"\x00" * 1024) == b"\x00" * 1024
     assert run._scrub(item, b"\x01" * 64) == b"\x01" * 64
+
+
+@pytest.mark.parametrize(
+    ("duration", "duration_ms"), [(180, 180_000), (180.0, 180_000), (256.013, 256_013)]
+)
+def test_an_item_holds_its_length_in_whole_milliseconds(
+    tmp_path: Path, duration: float, duration_ms: int
+) -> None:
+    """The length of the stream details is taken in milliseconds, the fraction included."""
+    item = _make_run(tmp_path, duration=duration).current_item
+
+    assert item.duration_ms == duration_ms
+    assert type(item.duration_ms) is int
 
 
 def test_scrub_refuses_padding_in_the_items_tail_zone(tmp_path: Path) -> None:
