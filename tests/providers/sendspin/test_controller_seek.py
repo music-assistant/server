@@ -47,6 +47,29 @@ async def test_absolute_seek_clamps_to_duration() -> None:
     seek.assert_awaited_once_with("q1", 100)
 
 
+async def test_absolute_seek_clamps_to_a_duration_with_a_fraction() -> None:
+    """An absolute seek past the end clamps to the last whole second of the track."""
+    player, seek = _player(duration=256.013)
+    await SendspinPlayer._handle_controller_event(player, ControllerSeekEvent(position_ms=300_000))
+    seek.assert_awaited_once_with("q1", 256)
+
+
+async def test_relative_seek_clamps_to_a_duration_with_a_fraction() -> None:
+    """A relative seek past the end clamps to the last whole second of the track."""
+    player, seek = _player(duration=256.013, elapsed=250.0)
+    await SendspinPlayer._handle_controller_event(
+        player, ControllerSeekRelativeEvent(offset_ms=30_000)
+    )
+    seek.assert_awaited_once_with("q1", 256)
+
+
+async def test_seek_to_the_end_stays_inside_a_track_that_ends_just_before_a_whole_second() -> None:
+    """A seek to the end of a track never lands past its last whole second."""
+    player, seek = _player(duration=275.9996)
+    await SendspinPlayer._handle_controller_event(player, ControllerSeekEvent(position_ms=300_000))
+    seek.assert_awaited_once_with("q1", 275)
+
+
 async def test_absolute_seek_ignored_without_current_item() -> None:
     """An absolute seek is dropped when no item is loaded."""
     player, seek = _player(duration=None, has_item=False)

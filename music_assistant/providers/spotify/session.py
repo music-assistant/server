@@ -105,6 +105,7 @@ class SpotifySession:
         :param endpoint: API endpoint to call.
         :param auth_info: Access token to use instead of the one of this session.
         :param params: Query parameters of the request.
+        :return: The body of the answer, an empty dict when Spotify answers without content.
         :raises MediaNotFoundError: When Spotify does not have, or does not share, the item.
         """
         params["market"] = "from_token"
@@ -139,6 +140,8 @@ class SpotifySession:
                 raise MediaNotFoundError(f"{endpoint} not found")
 
             response.raise_for_status()
+            if response.status == 204:
+                return {}
             result: dict[str, Any] = await response.json(loads=json_loads)
             if etag := response.headers.get("ETag"):
                 result["etag"] = etag

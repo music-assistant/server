@@ -2288,3 +2288,69 @@ def test_a_matching_tracklist_does_not_merge_a_remastered_album() -> None:
         )
         == compare.AlbumMatchEvidence.NO_MATCH
     )
+
+
+def _albumless_track(item_id: str, provider: str, duration: float) -> media_items.Track:
+    """Build a track that names its artist but no album, disc or track number."""
+
+    def _mapping(mapped_id: str) -> set[media_items.ProviderMapping]:
+        return {
+            media_items.ProviderMapping(
+                item_id=mapped_id, provider_domain="test", provider_instance=provider
+            )
+        }
+
+    return media_items.Track(
+        item_id=item_id,
+        provider=provider,
+        name="Track",
+        duration=duration,
+        provider_mappings=_mapping(item_id),
+        artists=media_items.UniqueList(
+            [
+                media_items.Artist(
+                    item_id=f"artist_{item_id}",
+                    provider=provider,
+                    name="Artist A",
+                    provider_mappings=_mapping(f"artist_{item_id}"),
+                )
+            ]
+        ),
+    )
+
+
+@pytest.mark.parametrize(
+    ("base_duration", "compare_duration", "expected"),
+    [
+        # in whole seconds only the very same duration is the same track
+        (275, 275, True),
+        (275.0, 275, True),
+        (275, 276, False),
+        # with a fraction it is when they are less than a second apart
+        (275.243, 275, True),
+        (275, 275.9, True),
+        (275.243, 276.5, False),
+    ],
+)
+def test_compare_track_albumless_tracks_need_the_same_duration(
+    base_duration: float, compare_duration: float, expected: bool
+) -> None:
+    """Two tracks that name no album are one track when they last the same second."""
+    base_item = _albumless_track("1", "test1", base_duration)
+    compare_item = _albumless_track("2", "test2", compare_duration)
+
+    assert compare.compare_track(base_item, compare_item, strict=True) is expected
+
+
+@pytest.mark.parametrize(
+    ("base_duration", "compare_duration", "expected"),
+    [(275, 277, True), (275, 278, False), (275.243, 277.2, True), (275.243, 277.3, False)],
+)
+def test_compare_track_duration_tolerance_counts_the_fraction(
+    base_duration: float, compare_duration: float, expected: bool
+) -> None:
+    """The two seconds two matching tracks may differ are measured with the fraction."""
+    base_item = _albumless_track("1", "test1", base_duration)
+    compare_item = _albumless_track("2", "test2", compare_duration)
+
+    assert compare.compare_track(base_item, compare_item, strict=False) is expected

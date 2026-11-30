@@ -540,8 +540,7 @@ class OpenSonicProvider(MusicProvider):
                 if aid is not None and (album is None or album.item_id != aid):
                     album = await self.get_album(prov_album_id=aid)
                 self._set_loudness(entry)
-                lyrics: tuple[str, bool] | None = await self.get_track_lyrics(entry)
-                yield parse_track(self.logger, self.instance_id, entry, album=album, lyrics=lyrics)
+                yield parse_track(self.logger, self.instance_id, entry, album=album)
             offset += count
             results = await self.conn.search3(
                 query=query,
@@ -575,8 +574,7 @@ class OpenSonicProvider(MusicProvider):
         if sonic_album.song:
             for sonic_song in sonic_album.song:
                 self._set_loudness(sonic_song)
-                lyrics: tuple[str, bool] | None = await self.get_track_lyrics(sonic_song)
-                tracks.append(parse_track(self.logger, self.instance_id, sonic_song, lyrics=lyrics))
+                tracks.append(parse_track(self.logger, self.instance_id, sonic_song))
         return tracks
 
     @use_cache(3600 * 3)  # cache for 3 hours

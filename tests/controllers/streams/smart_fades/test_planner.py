@@ -312,9 +312,9 @@ class TestTransitionTier:
         assert plan.tier is TransitionTier.QUICK_FADE
         assert not plan.tempo_plan
 
-    def test_bpm_gap_within_8_percent_still_earns_a_ramped_blend(self) -> None:
-        """The stretch window is ±8% (research: tier-1 population triples vs ±5%)."""
-        plan = _plan(_analysis(120.0), _analysis(128.0))
+    def test_bpm_gap_within_6_percent_still_earns_a_ramped_blend(self) -> None:
+        """A tempo gap within the ±6% stretch window still earns a ramped blend."""
+        plan = _plan(_analysis(120.0), _analysis(127.0))
         assert plan.tier is not TransitionTier.QUICK_FADE
         assert plan.tempo_plan
 

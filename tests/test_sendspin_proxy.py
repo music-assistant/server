@@ -87,6 +87,24 @@ def _make_connector_error() -> ClientConnectorError:
     return ClientConnectorError(connection_key, OSError(111, "Connection refused"))
 
 
+class _FakeWebSocket:
+    """WebSocket stand-in that yields a fixed list of received frames."""
+
+    def __init__(self, frames: list[aiohttp.WSMessage]) -> None:
+        self._frames = frames
+        self.send_str = AsyncMock()
+        self.send_bytes = AsyncMock()
+
+    async def __aiter__(self) -> AsyncGenerator[aiohttp.WSMessage]:
+        for frame in self._frames:
+            yield frame
+
+
+def _frame(msg_type: aiohttp.WSMsgType, data: str | bytes | None = None) -> aiohttp.WSMessage:
+    """Build a received WebSocket frame."""
+    return aiohttp.WSMessage(msg_type, data, None)
+
+
 async def test_proxy_dials_the_webserver_url(
     handler: SendspinProxyHandler, mock_webserver: MagicMock
 ) -> None:
@@ -412,3 +430,165 @@ class TestSendspinProxyAuth:
 
         assert forwarded.data == first_msg
         proxy_server.webserver.set_sendspin_player_for_ingress_client.assert_not_called()
+
+
+class TestSendspinProxyRefusals:
+    """A client that does not authenticate properly is turned away before it is proxied."""
+
+    @pytest.mark.parametrize(
+        ("first_msg", "reason"),
+        [
+            (b"\x00\x01", "Expected text message for auth"),
+            ("not json", "Invalid JSON in auth message"),
+            (_HELLO, "First message must be auth"),
+            ('{"type": "auth"}', "Token required in auth message"),
+        ],
+        ids=["binary", "not_json", "not_auth", "no_token"],
+    )
+    async def test_bad_auth_message_is_refused(
+        self, proxy_server: _ProxyServer, first_msg: str | bytes, reason: str
+    ) -> None:
+        """A first message that is not a token auth message closes the connection."""
+        async with proxy_server.session.ws_connect(proxy_server.url) as client:
+            if isinstance(first_msg, bytes):
+                await client.send_bytes(first_msg)
+            else:
+                await client.send_str(first_msg)
+            closing = await client.receive(timeout=5)
+
+        assert (closing.type, closing.data, closing.extra) == (
+            aiohttp.WSMsgType.CLOSE,
+            4001,
+            reason,
+        )
+        proxy_server.webserver.auth.authenticate_with_token.assert_not_awaited()
+
+    async def test_unknown_token_is_refused(self, proxy_server: _ProxyServer) -> None:
+        """A token that does not belong to a user closes the connection and binds no player."""
+        proxy_server.webserver.auth.authenticate_with_token.return_value = None
+        async with proxy_server.session.ws_connect(proxy_server.url) as client:
+            await client.send_json({"type": "auth", "token": "expired", "client_id": "web-1"})
+            closing = await client.receive(timeout=5)
+
+        assert (closing.type, closing.data, closing.extra) == (
+            aiohttp.WSMsgType.CLOSE,
+            4001,
+            "Invalid or expired token",
+        )
+        proxy_server.webserver.set_sendspin_player_for_token.assert_not_called()
+
+    async def test_silent_client_is_refused_after_the_wait(
+        self, proxy_server: _ProxyServer, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A direct client that never authenticates is closed once the wait is over."""
+        monkeypatch.setattr(sendspin_proxy, "AUTH_TIMEOUT", 0.01)
+        async with proxy_server.session.ws_connect(proxy_server.url) as client:
+            closing = await client.receive(timeout=5)
+
+        assert (closing.type, closing.data, closing.extra) == (
+            aiohttp.WSMsgType.CLOSE,
+            4001,
+            "Authentication timeout",
+        )
+
+    async def test_failing_token_check_is_refused(self, proxy_server: _ProxyServer) -> None:
+        """A token check that fails closes the connection instead of proxying it."""
+        proxy_server.webserver.auth.authenticate_with_token.side_effect = RuntimeError("db gone")
+        async with proxy_server.session.ws_connect(proxy_server.url) as client:
+            await client.send_json({"type": "auth", "token": "token-a"})
+            closing = await client.receive(timeout=5)
+
+        assert (closing.type, closing.data, closing.extra) == (
+            aiohttp.WSMsgType.CLOSE,
+            4001,
+            "Authentication error",
+        )
+
+    async def test_ingress_request_without_a_user_is_refused(
+        self, proxy_server: _ProxyServer, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """An Ingress request Home Assistant did not sign a user in for is closed right away."""
+        monkeypatch.setattr(sendspin_proxy, "is_request_from_ingress_proxy", lambda _request: True)
+        monkeypatch.setattr(sendspin_proxy, "get_authenticated_user", AsyncMock(return_value=None))
+        async with proxy_server.session.ws_connect(
+            proxy_server.url, headers=_INGRESS_HEADERS
+        ) as client:
+            closing = await client.receive(timeout=5)
+
+        assert (closing.type, closing.data, closing.extra) == (
+            aiohttp.WSMsgType.CLOSE,
+            4001,
+            "Ingress authentication failed",
+        )
+
+    async def test_without_a_sendspin_server_the_client_is_closed(
+        self, handler: SendspinProxyHandler, mock_webserver: MagicMock
+    ) -> None:
+        """When no Sendspin server comes up during the retries the client is closed."""
+        mock_ws_response = AsyncMock(spec=web.WebSocketResponse)
+        mock_ws_response.closed = False
+        mock_webserver.internal_sendspin_url = None
+        mock_ws_connect = AsyncMock()
+
+        with (
+            patch.object(handler, "_authenticate", return_value=MagicMock()),
+            patch("aiohttp.web.WebSocketResponse", return_value=mock_ws_response),
+            patch.object(handler.mass, "http_session", create=True) as mock_session,
+            patch(
+                "music_assistant.controllers.webserver.sendspin_proxy.asyncio.sleep",
+                new_callable=AsyncMock,
+            ) as mock_sleep,
+            patch(
+                "music_assistant.controllers.webserver.sendspin_proxy.is_request_from_ingress_proxy",
+                return_value=False,
+            ),
+        ):
+            mock_session.ws_connect = mock_ws_connect
+            request = make_mocked_request("GET", "/sendspin")
+            await handler.handle_sendspin_proxy(request)
+
+        # it waited between all five attempts before giving up
+        assert mock_sleep.await_count == 4
+        mock_ws_connect.assert_not_awaited()
+        mock_ws_response.close.assert_called_once_with(code=1011, message=b"Internal server error")
+
+
+class TestSendspinProxyForwarding:
+    """Each direction forwards text and audio frames until its side goes away."""
+
+    async def test_server_frames_reach_the_client_until_an_error(
+        self, handler: SendspinProxyHandler
+    ) -> None:
+        """Text and audio from the Sendspin server reach the client, nothing after an error."""
+        client = _FakeWebSocket([])
+        internal = _FakeWebSocket(
+            [
+                _frame(aiohttp.WSMsgType.TEXT, _HELLO),
+                _frame(aiohttp.WSMsgType.BINARY, b"\x01\x02"),
+                _frame(aiohttp.WSMsgType.ERROR, "reset"),
+                _frame(aiohttp.WSMsgType.TEXT, "late"),
+            ]
+        )
+
+        await handler._forward_internal_to_client(client, internal)  # type: ignore[arg-type]
+
+        client.send_str.assert_awaited_once_with(_HELLO)
+        client.send_bytes.assert_awaited_once_with(b"\x01\x02")
+
+    async def test_client_frames_reach_the_server_until_an_error(
+        self, handler: SendspinProxyHandler
+    ) -> None:
+        """Frames from the client reach the Sendspin server, nothing after an error."""
+        client = _FakeWebSocket(
+            [
+                _frame(aiohttp.WSMsgType.BINARY, b"\x01\x02"),
+                _frame(aiohttp.WSMsgType.ERROR, "reset"),
+                _frame(aiohttp.WSMsgType.TEXT, "late"),
+            ]
+        )
+        internal = _FakeWebSocket([])
+
+        await handler._forward_client_to_internal(client, internal, None)  # type: ignore[arg-type]
+
+        internal.send_bytes.assert_awaited_once_with(b"\x01\x02")
+        internal.send_str.assert_not_awaited()

@@ -1,4 +1,11 @@
-"""Context manager using asyncio_throttle that catches and re-raises RetriesExhausted."""
+"""
+Rate limiting and retries for calls to external services.
+
+Holds the request priorities, the Throttler that rate limits by priority, the
+ThrottlerManager that adds a server-imposed cooldown and retry settings to it, the
+throttle_with_retries decorator that runs a method through a ThrottlerManager and retries
+it, and helpers for Retry-After headers and rate limit messages.
+"""
 
 import asyncio
 import functools
@@ -250,7 +257,13 @@ class Throttler:
 
 
 class ThrottlerManager:
-    """Throttler manager that extends asyncio Throttle by retrying."""
+    """
+    Rate limiter with a shared cooldown and the retry settings of throttle_with_retries.
+
+    Take a slot with acquire(), or decorate a method with throttle_with_retries to also
+    retry it. A cooldown, set when the server rate limits a call, makes the calls that
+    follow wait or fail; playback does not wait out one of up to MAX_WAIT_TIME.
+    """
 
     def __init__(
         self,
@@ -262,8 +275,14 @@ class ThrottlerManager:
         foreground_waits_out_cooldown: bool = True,
     ):
         """
-        Initialize the AsyncThrottledContextManager.
+        Initialize the ThrottlerManager.
 
+        :param rate_limit: Number of requests allowed per period.
+        :param period: Length of the period in seconds.
+        :param retry_attempts: Attempts a call gets, the first one included.
+        :param initial_backoff: Seconds before the first retry, doubled for each next one
+            up to MAX_BACKOFF. A wait the server asks for takes its place, a rate limited
+            call waits the longer of the two.
         :param low_priority_retry_attempts: Attempts a low priority call gets, None for
             retry_attempts.
         :param foreground_waits_out_cooldown: Whether a call that is not background work
