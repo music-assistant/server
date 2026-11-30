@@ -206,7 +206,8 @@ Manages individual WebSocket connections:
    External URL when the sign-in started there or over Remote Access (judged by the return URL,
    or for a native app by how its websocket connection came in), else on the base URL
    (`WebserverController.get_auth_callback_base`)
-4. **Token Exchange**: Code exchanged for HA access token
+4. **Token Exchange**: Code exchanged for HA access token. The server exchanges the code itself;
+   as add-on it reaches Home Assistant on its internal URL first, then the external and cloud URL
 5. **User Lookup/Creation**: User found or created with HA provider link
 6. **Token Generation**: A short-lived MA token is created and the callback answers with
    [oauth_callback.html](../../helpers/resources/oauth_callback.html), which carries the token and
