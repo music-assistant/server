@@ -17,7 +17,7 @@ from aiosendspin.noise.trust_store import (
     InMemoryServerPairingStore,
     PskCategory,
     ServerPairingRecord,
-    TrustedUnpairedClient,
+    UnpairedApproval,
 )
 from aiosendspin.server import ClientConnectedEvent, ClientDisconnectedEvent
 from music_assistant_models.enums import FlowStepType, PlayerFeature
@@ -70,13 +70,11 @@ class _HeldServerApi:
     def get_client(self, client_id: str) -> Any:
         return self._client
 
-    async def trust_unpaired(
+    async def approve_unpaired(
         self, client_id: str, *, approved_roles: AbstractSet[str] | None = None
     ) -> None:
-        await self.pairing_store.add_trusted_unpaired(
-            TrustedUnpairedClient(
-                client_id=client_id, approved_roles=frozenset(approved_roles or ())
-            )
+        await self.pairing_store.add_unpaired_approval(
+            UnpairedApproval(client_id=client_id, approved_roles=frozenset(approved_roles or ()))
         )
 
 
@@ -140,7 +138,7 @@ async def test_a_held_device_approved_or_paired_here_stays_playable(paired: bool
             )
         )
     else:
-        await api.pairing_store.add_trusted_unpaired(TrustedUnpairedClient(client_id="c1"))
+        await api.pairing_store.add_unpaired_approval(UnpairedApproval(client_id="c1"))
     provider, _player = _make_provider(api)
 
     await _refuse(provider)
@@ -165,7 +163,7 @@ async def test_approving_a_held_device_clears_its_setup_state() -> None:
     await _refuse(provider)
     player.update_state.reset_mock()
 
-    await provider.set_trusted_unpaired("c1", enabled=True, allow_input=True)
+    await provider.set_unpaired_approval("c1", enabled=True, allow_input=True)
 
     assert not provider.is_held_unapproved("c1")
     player.update_state.assert_called()
@@ -182,7 +180,7 @@ async def test_approving_a_refused_device_dials_it(reason: GoodbyeReason, dialed
     provider.event_cb(cast("SendspinServer", None), ClientDisconnectedEvent("c1", reason))
     await _settle()
 
-    await provider.set_trusted_unpaired("c1", enabled=True)
+    await provider.set_unpaired_approval("c1", enabled=True)
 
     assert api.dialed == (["ws://device/sendspin"] if dialed else [])
 
@@ -249,7 +247,7 @@ async def test_a_device_that_refused_this_server_can_be_paired_again(
 ) -> None:
     """It will not reconnect on its own, so the player offers to pair it by dialing it."""
     api = _HeldServerApi()
-    await api.pairing_store.add_trusted_unpaired(TrustedUnpairedClient(client_id="c1"))
+    await api.pairing_store.add_unpaired_approval(UnpairedApproval(client_id="c1"))
     provider, player = _make_provider(api)
     server = cast("SendspinServer", None)
     provider.event_cb(server, ClientConnectedEvent("c1"))

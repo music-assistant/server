@@ -1312,7 +1312,7 @@ class SendspinProvider(AudioSourceMixin, PlayerProvider):
         await self.server_api.unpair(client_id)
         await self._refresh_player(client_id)
 
-    async def set_trusted_unpaired(
+    async def set_unpaired_approval(
         self, client_id: str, enabled: bool, *, allow_input: bool = False
     ) -> None:
         """
@@ -1323,7 +1323,7 @@ class SendspinProvider(AudioSourceMixin, PlayerProvider):
         :param allow_input: Whether an approved client may also send its audio input.
         """
         if enabled:
-            await self.server_api.trust_unpaired(
+            await self.server_api.approve_unpaired(
                 client_id, approved_roles=frozenset({"source"} if allow_input else ())
             )
             # A device that refused this server only comes back when dialed.
@@ -1332,7 +1332,7 @@ class SendspinProvider(AudioSourceMixin, PlayerProvider):
             ):
                 self.server_api.connect_to_client(url)
         else:
-            await self.server_api.untrust_unpaired(client_id)
+            await self.server_api.revoke_unpaired(client_id)
         await self._refresh_player(client_id)
 
     async def on_protocol_removed(self, protocol_id: str) -> None:
@@ -1342,7 +1342,7 @@ class SendspinProvider(AudioSourceMixin, PlayerProvider):
             self.logger.info(
                 "Removed the pairing of client %s: its player was removed", protocol_id
             )
-        await self.server_api.untrust_unpaired(protocol_id)
+        await self.server_api.revoke_unpaired(protocol_id)
         await self._refresh_player(protocol_id)
 
     async def pair_web_player(self, pairing_token: str) -> None:
@@ -1901,7 +1901,7 @@ class SendspinProvider(AudioSourceMixin, PlayerProvider):
     async def _refresh_held_trust(self, client_id: str) -> None:
         store = self.server_api.pairing_store
         paired = await store.record_by_client_id(client_id) is not None
-        unapproved = not paired and await store.trusted_unpaired(client_id) is None
+        unapproved = not paired and await store.unpaired_approval(client_id) is None
         if client_id not in self._held_elsewhere:
             return
         changed = unapproved != (client_id in self._held_unapproved) or paired != (
@@ -2122,14 +2122,14 @@ class SendspinProvider(AudioSourceMixin, PlayerProvider):
             return
         if any(role_requires_pairing(role_id) for role_id in sendspin_client.negotiated_role_ids):
             return
-        if await self.server_api.pairing_store.trusted_unpaired(client_id) is not None:
+        if await self.server_api.pairing_store.unpaired_approval(client_id) is not None:
             return
         if not self._is_current_client_event(client_id, event_version):
             # the store reads above suspended; the hello this decision rests on may be gone
             self.logger.debug("Skipping stale guest approval for %s", client_id)
             return
         self.logger.debug("Approving guest access for %s", client_id)
-        await self.server_api.trust_unpaired(client_id)
+        await self.server_api.approve_unpaired(client_id)
 
     async def _handle_client_removed(self, client_id: str, event_version: int) -> None:
         """Handle a client disconnection asynchronously."""

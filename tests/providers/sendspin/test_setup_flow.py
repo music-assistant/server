@@ -21,7 +21,7 @@ from aiosendspin.noise.pairing import (
     PairingError,
     RemotePairingAbortError,
 )
-from aiosendspin.noise.trust_store import PskCategory, TrustedUnpairedClient
+from aiosendspin.noise.trust_store import PskCategory, UnpairedApproval
 from music_assistant_models.enums import ConfigEntryType, FlowStepType, PlayerType
 
 from music_assistant.helpers.util import join_task
@@ -171,7 +171,7 @@ class _FakePairingStore:
     async def record_by_client_id(self, client_id: str) -> Any:
         return self.record
 
-    async def trusted_unpaired(self, client_id: str) -> Any:
+    async def unpaired_approval(self, client_id: str) -> Any:
         return self.trusted
 
 
@@ -275,13 +275,13 @@ class _FakeProvider:
         self.cancel_calls += 1
         self.session = None
 
-    async def set_trusted_unpaired(
+    async def set_unpaired_approval(
         self, client_id: str, enabled: bool, *, allow_input: bool = False
     ) -> None:
         self.trust_calls.append(enabled)
         self.allow_input_calls.append(allow_input)
         if enabled:
-            self.server_api.pairing_store.trusted = TrustedUnpairedClient(
+            self.server_api.pairing_store.trusted = UnpairedApproval(
                 client_id=client_id, approved_roles=frozenset({"source"} if allow_input else ())
             )
 

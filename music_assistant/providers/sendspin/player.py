@@ -781,7 +781,9 @@ class SendspinBasePlayer(PlayerProtocol):
         allow_input = method == CONNECT_METHOD_UNPAIRED_WITH_INPUT
         if has_input:
             await self._save_user_choice(CONF_SOURCE_INPUT_DECLINED, not allow_input)
-        await provider.set_trusted_unpaired(self.protocol_id, enabled=True, allow_input=allow_input)
+        await provider.set_unpaired_approval(
+            self.protocol_id, enabled=True, allow_input=allow_input
+        )
         if allow_input:
             await self._run_source_autostart_step(session)
         return False
@@ -1097,10 +1099,10 @@ class SendspinBasePlayer(PlayerProtocol):
                 [action_entry(CONF_ACTION_UNPAIR)],
             )
 
-        trusted_unpaired = await provider.server_api.pairing_store.trusted_unpaired(
+        unpaired_approval = await provider.server_api.pairing_store.unpaired_approval(
             self.protocol_id
         )
-        if trusted_unpaired is None:
+        if unpaired_approval is None:
             return None, []
         # Whether the device keeps offering guest access is the device's own call, so guest
         # access itself has no revoke action here - only the option to upgrade to a pairing,
@@ -1115,7 +1117,7 @@ class SendspinBasePlayer(PlayerProtocol):
             actions.append(
                 action_entry(
                     CONF_ACTION_SOURCE_INPUT_DISABLE
-                    if "source" in trusted_unpaired.approved_roles
+                    if "source" in unpaired_approval.approved_roles
                     else CONF_ACTION_SOURCE_INPUT_ENABLE
                 )
             )
@@ -1134,7 +1136,7 @@ class SendspinBasePlayer(PlayerProtocol):
                 # device never drops back to needs_setup, not even when the call fails.
                 if not allow_input:
                     await self._save_user_choice(CONF_SOURCE_INPUT_DECLINED, True)
-                await provider.set_trusted_unpaired(
+                await provider.set_unpaired_approval(
                     self.protocol_id, enabled=True, allow_input=allow_input
                 )
                 if allow_input:
