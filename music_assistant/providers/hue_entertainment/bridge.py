@@ -19,8 +19,8 @@ from aiosendspin.models.core import ClientHelloPayload
 from aiosendspin.models.core import DeviceInfo as SendspinDeviceInfo
 from aiosendspin.models.types import UndefinedField
 from aiosendspin.models.visualizer import (
-    ClientHelloVisualizerSpectrum,
     ClientHelloVisualizerSupport,
+    VisualizerSpectrum,
     VisualizerStatePayload,
 )
 from hue_entertainment import LightColorCommand
@@ -130,7 +130,7 @@ class HueEntertainmentBridge:
             rate_max=_VISUALIZER_RATE_HZ,
             # Peaks requested as a fallback for when beats aren't computed yet.
             types=["beat", "peak", "spectrum"],
-            spectrum=ClientHelloVisualizerSpectrum(
+            spectrum=VisualizerSpectrum(
                 n_disp_bins=SPECTRUM_BINS,
                 scale=SPECTRUM_SCALE,
                 f_min=SPECTRUM_F_MIN,
