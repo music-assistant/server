@@ -555,6 +555,17 @@ def _reported_source_length(ffmpeg_proc: FFMpeg) -> float | None:
     return ffmpeg_proc.parsed_duration or None
 
 
+def _lookup_result(lookup: asyncio.Task[float | None] | None) -> float | None:
+    """
+    Return the length a lookup found, or None when it found none, failed or still runs.
+
+    :param lookup: The lookup of a remembered length, if one was started.
+    """
+    if lookup is None or not lookup.done() or lookup.cancelled() or lookup.exception():
+        return None
+    return lookup.result()
+
+
 def _confirmed_source_length(ffmpeg_proc: FFMpeg, delivered_seconds: float) -> float | None:
     """
     Return the length ffmpeg read from the source, where a finished stream can be judged by it.
@@ -5528,14 +5539,14 @@ class StreamsAudio:
         # the resolver below zeroes out seek_position where the seek is delegated to the
         # source itself, so keep the requested position for the duration writeback
         requested_seek_position = seek_position
-        # only a track gets a length declared, from the buffer its stream fills
-        remember_length = audio_buffer is not None and streamdetails.media_type == MediaType.TRACK
-        # looked up while the source is opened: the start of a stream never waits for the cache
-        remembered_length = (
+        # only a track gets a length declared, from the buffer its stream fills; it is looked
+        # up while the source is opened, so the start of a stream never waits for the cache
+        length_lookup = (
             mass.create_task(get_measured_duration(mass, streamdetails.uri))
-            if remember_length
+            if audio_buffer is not None and streamdetails.media_type == MediaType.TRACK
             else None
         )
+        remembered_length: float | None = None
 
         # work out audio source for these streamdetails
         audio_source, seek_position, extra_input_args = await self._resolve_media_stream_source(
@@ -5656,14 +5667,10 @@ class StreamsAudio:
                     ):
                         # a source that took the seek itself may report only what it delivers
                         audio_buffer.source_duration = _reported_source_length(ffmpeg_proc)
-                    if (
-                        audio_buffer is not None
-                        and audio_buffer.source_duration is None
-                        and remembered_length is not None
-                        and remembered_length.done()
-                    ):
+                    if audio_buffer is not None and audio_buffer.source_duration is None:
                         # the length of the whole item, wherever this stream starts
-                        audio_buffer.source_duration = remembered_length.result()
+                        remembered_length = _lookup_result(length_lookup)
+                        audio_buffer.source_duration = remembered_length
                     logger.debug(
                         "First chunk received after %.2f seconds (codec detected: %s)",
                         mass.loop.time() - stream_start,
@@ -5745,11 +5752,12 @@ class StreamsAudio:
                 )
                 if (
                     measured_length
-                    and remember_length
+                    and audio_buffer is not None
+                    and length_lookup is not None
                     # a decode from a position is only as exact as the seek to it
                     and not requested_seek_position
-                    # a source that reports its length does so again on the next stream
-                    and _reported_source_length(ffmpeg_proc) is None
+                    # a source or provider that told the length does so on the next stream
+                    and audio_buffer.source_duration == remembered_length
                 ):
                     mass.create_task(
                         store_measured_duration(mass, streamdetails.uri, measured_length)
