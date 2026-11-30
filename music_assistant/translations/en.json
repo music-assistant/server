@@ -361,6 +361,7 @@
   "common.errors.invalid_data": "The data provided is invalid or could not be processed.",
   "common.errors.invalid_provider_id": "The provider media item identifier is invalid.",
   "common.errors.invalid_provider_uri": "The provider URI is invalid.",
+  "common.errors.invalid_source": "{0} is not a valid source for this player.",
   "common.errors.invalid_token": "The access token is invalid or has expired.",
   "common.errors.invalid_value": "This value is not valid.",
   "common.errors.join_code_invalid": "This code is invalid or has expired.",

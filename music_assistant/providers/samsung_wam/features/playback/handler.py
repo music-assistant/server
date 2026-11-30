@@ -123,7 +123,9 @@ class PlaybackHandler(WamPlayerFeatureBase):
             )
         except ValueError as err:
             raise WamCommandRefusedError(
-                f"'{source}' is not a valid source for {self.player.log_name}"
+                f"'{source}' is not a valid source for {self.player.log_name}",
+                translation_key="invalid_source",
+                translation_args=[source],
             ) from err
 
         if target_source != WamSource.WIFI:

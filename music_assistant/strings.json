@@ -1416,6 +1416,7 @@
     "unsupported_system_ml_inference_failed": "On-device audio analysis cannot run on this CPU: it reports AVX2 support but fails to execute the required instructions. This is common on virtual machines without host CPU passthrough -- if you are running in a VM (e.g. Proxmox or TrueNAS), set the CPU type to 'host'.",
     "player_unavailable": "The player is not available.",
     "player_command_failed": "The command to the player failed.",
+    "invalid_source": "{0} is not a valid source for this player.",
     "invalid_command": "Invalid or unsupported command.",
     "unplayable_media": "This media item cannot be played.",
     "invalid_provider_uri": "The provider URI is invalid.",
