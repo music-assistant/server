@@ -436,7 +436,7 @@ async def realtime_pcm_pacer(
             await asyncio.sleep(expected_elapsed - actual_elapsed)
 
 
-async def audio_source_silence_keepalive(  # noqa: PLR0915
+async def audio_source_silence_keepalive(
     inner: AsyncGenerator[bytes],
     pcm_format: AudioFormat,
     silence_chunk_ms: int = 100,
@@ -481,26 +481,9 @@ async def audio_source_silence_keepalive(  # noqa: PLR0915
     silence_bytes = max(frame_size, (raw_silence_bytes // frame_size) * frame_size)
     silence_chunk = b"\x00" * silence_bytes
     queue: asyncio.Queue[bytes | Exception | None] = asyncio.Queue(maxsize=8)
-
-    async def _producer() -> None:
-        try:
-            async with aclosing(inner) as managed_inner:
-                async for chunk in managed_inner:
-                    await queue.put(chunk)
-        except (Exception, asyncio.CancelledError) as err:
-            task = asyncio.current_task()
-            assert task is not None
-            # Cancellation must not wait for a queue the closing consumer no longer drains.
-            if task.cancelling():
-                raise
-            # A source-raised cancellation is a clean end, matching FFmpeg feeder semantics.
-            await queue.put(None if isinstance(err, asyncio.CancelledError) else err)
-        else:
-            await queue.put(None)
-
     chunk_s = silence_bytes / bytes_per_second
     loop = asyncio.get_running_loop()
-    producer_task = asyncio.create_task(_producer())
+    producer_task = asyncio.create_task(_relay_to_queue(inner, queue))
     try:
         last_audio = loop.time()
         silence_sent_s = 0.0
@@ -528,6 +511,83 @@ async def audio_source_silence_keepalive(  # noqa: PLR0915
             if isinstance(item, Exception):
                 raise item
             yield item
+    finally:
+        producer_task.cancel()
+        with suppress(asyncio.CancelledError):
+            await producer_task
+
+
+async def audio_source_head_start(
+    inner: AsyncGenerator[bytes],
+    pcm_format: AudioFormat,
+    head_start_s: float,
+) -> AsyncGenerator[bytes]:
+    """
+    Wrap a live AudioSource PCM stream to keep it a head start ahead of real time with silence.
+
+    A live source has no audio ahead of itself, while some players give up on a stream that
+    does not run ahead of their playback. The stream starts with ``head_start_s`` seconds of
+    silence, and gets silence again whenever the audio handed over falls under half of that
+    ahead of real time: during a gap in the source, or from a source clock slower than the
+    player's.
+
+    Only meaningful for PCM streams: for a non-PCM ``pcm_format``, and for a head start of 0,
+    the wrapper is a transparent pass-through.
+
+    :param inner: The underlying async generator yielding raw PCM bytes.
+    :param pcm_format: PCM format the inner generator emits.
+    :param head_start_s: Seconds of audio to start with and to keep ahead of real time.
+    """
+    frame_size = pcm_format.channels * (pcm_format.bit_depth // 8)
+    bytes_per_second = (
+        pcm_format.sample_rate * frame_size if pcm_format.content_type.is_pcm() else 0
+    )
+    if head_start_s <= 0 or bytes_per_second <= 0:
+        async for chunk in inner:
+            yield chunk
+        return
+
+    def _silence(seconds: float) -> bytes:
+        return bytes(int(seconds * pcm_format.sample_rate) * frame_size)
+
+    top_up_below = head_start_s / 2
+    queue: asyncio.Queue[bytes | Exception | None] = asyncio.Queue(maxsize=8)
+    loop = asyncio.get_running_loop()
+    producer_task = asyncio.create_task(_relay_to_queue(inner, queue))
+    try:
+        started = loop.time()
+        handed_over = 0
+        # the tail of a chunk that is no whole frame waits for the next chunk, so silence
+        # never lands inside a frame
+        partial = b""
+        silence = _silence(head_start_s)
+        yield silence
+        handed_over += len(silence)
+        while True:
+            if queue.empty():
+                lead = handed_over / bytes_per_second - (loop.time() - started)
+                if lead < top_up_below:
+                    silence = _silence(head_start_s - lead)
+                    yield silence
+                    handed_over += len(silence)
+                    continue
+                try:
+                    item = await asyncio.wait_for(queue.get(), timeout=lead - top_up_below)
+                except TimeoutError:
+                    continue
+            else:
+                # audio that arrived while the consumer was busy goes out before any silence
+                item = queue.get_nowait()
+            if item is None:
+                break
+            if isinstance(item, Exception):
+                raise item
+            audio = partial + item
+            whole = len(audio) - len(audio) % frame_size
+            partial = audio[whole:]
+            if whole:
+                yield audio[:whole]
+                handed_over += whole
     finally:
         producer_task.cancel()
         with suppress(asyncio.CancelledError):
@@ -1010,3 +1070,28 @@ def get_normalization_mode(
 
     # simply return the preference
     return preference
+
+
+async def _relay_to_queue(
+    inner: AsyncGenerator[bytes], queue: asyncio.Queue[bytes | Exception | None]
+) -> None:
+    """
+    Put the chunks of a stream on a queue, followed by None at its end or the error it raised.
+
+    :param inner: The stream to relay.
+    :param queue: The queue its consumer reads from.
+    """
+    try:
+        async with aclosing(inner) as managed_inner:
+            async for chunk in managed_inner:
+                await queue.put(chunk)
+    except (Exception, asyncio.CancelledError) as err:
+        task = asyncio.current_task()
+        assert task is not None
+        # Cancellation must not wait for a queue the closing consumer no longer drains.
+        if task.cancelling():
+            raise
+        # A source-raised cancellation is a clean end, matching FFmpeg feeder semantics.
+        await queue.put(None if isinstance(err, asyncio.CancelledError) else err)
+    else:
+        await queue.put(None)

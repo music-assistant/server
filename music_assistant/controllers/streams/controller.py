@@ -132,6 +132,7 @@ from music_assistant.controllers.streams.smart_fades.helpers import SMART_CROSSF
 from music_assistant.controllers.streams.stream_sources import StreamSourceMode, UpgradeQuality
 from music_assistant.helpers.api import api_command
 from music_assistant.helpers.audio import (
+    audio_source_head_start,
     calculate_content_length,
     create_streaming_wave_header,
     get_content_length,
@@ -2477,6 +2478,8 @@ class StreamsController(CoreController):
             source_session=session,
             stream_session_id=stream_session_id,
         )
+        if head_start := player.live_stream_head_start(output_format.content_type):
+            audio_input = audio_source_head_start(audio_input, pcm_format, head_start)
         filter_params = self.audio.get_player_output_plan(
             protocol_id=player.protocol_id,
             input_format=pcm_format,

@@ -303,6 +303,9 @@ class DLNAPlayer(PlayerProtocol):
         # always clear queue (by sending stop) first
         if self.device.can_stop:
             await self.stop()
+        # a renderer keeps the next track it was handed, also after a stop, and would go on
+        # into that one when this media ends
+        await self._clear_next_media()
         url = await self.provider.mass.streams.resolve_stream_url(self.protocol_id, media)
         didl_metadata = create_didl_metadata(
             media, url, self.mass.streams.stream_url_serves_as_file(url)
@@ -886,3 +889,13 @@ class DLNAPlayer(PlayerProtocol):
             return False
         await action.async_call(InstanceID=0)
         return True
+
+    async def _clear_next_media(self) -> None:
+        """Take back the next track the renderer was handed."""
+        assert self.device is not None  # for type checking
+        if not self.device.has_next_transport_uri:
+            return
+        try:
+            await self.device.async_set_next_transport_uri("", "", "")
+        except UpnpError as err:
+            self.logger.debug("%s did not clear its next track: %s", self.display_name, err)
