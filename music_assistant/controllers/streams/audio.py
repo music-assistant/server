@@ -1439,6 +1439,7 @@ class StreamsAudio:
                 async with self._connect_radio_stream(
                     url, allow_redirects=True, headers=HTTP_HEADERS, timeout=timeout
                 ) as resp:
+                    resp.raise_for_status()
                     async for chunk in resp.content.iter_any():
                         chunk_count += 1
                         yield chunk
@@ -1472,6 +1473,8 @@ class StreamsAudio:
             except aiohttp.ClientResponseError as err:
                 if err.status == 404:
                     raise MediaNotFoundError(f"Radio stream not found: {url}") from err
+                if _is_radio_station_full(err):
+                    raise RadioStationFullError(url) from err
                 if err.status == 403:
                     raise ProviderPermissionDenied(f"Radio stream access denied: {url}") from err
                 # Other HTTP errors (5xx etc) - could be temporary

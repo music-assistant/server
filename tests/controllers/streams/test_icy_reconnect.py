@@ -424,3 +424,33 @@ async def test_icy_failover_when_a_mirror_is_full(monkeypatch: pytest.MonkeyPatc
         break
 
     assert chunks == [b"BBBB"]
+
+
+@pytest.mark.asyncio
+async def test_radio_stream_reports_a_full_station(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An Ogg station that has no room for another listener asks the user to try again later."""
+    audio = StreamsAudio(MagicMock())
+    monkeypatch.setattr(
+        audio,
+        "_connect_radio_stream",
+        lambda *_a, **_k: _refused_connection("Too many clients connected"),
+    )
+
+    with pytest.raises(RadioStationFullError):
+        async for _chunk in audio.get_reconnecting_radio_stream("http://example.test/radio.ogg"):
+            pass
+
+
+@pytest.mark.asyncio
+async def test_radio_stream_other_refusal_is_access_denied(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An Ogg station refusing for any other reason is reported as access denied."""
+    audio = StreamsAudio(MagicMock())
+    monkeypatch.setattr(
+        audio, "_connect_radio_stream", lambda *_a, **_k: _refused_connection("Forbidden")
+    )
+
+    with pytest.raises(ProviderPermissionDenied):
+        async for _chunk in audio.get_reconnecting_radio_stream("http://example.test/radio.ogg"):
+            pass
