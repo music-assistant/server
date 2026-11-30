@@ -37,7 +37,6 @@ music_assistant/providers/phishin/provider.py	4
 music_assistant/providers/plex_connect/playback.py	10
 music_assistant/providers/plex_connect/queue_commands.py	3
 music_assistant/providers/plex_connect/server.py	8
-music_assistant/providers/qqmusic/__init__.py	21
 music_assistant/providers/samsung_wam/features/grouping/coordinator.py	1
 music_assistant/providers/samsung_wam/features/state_sync/handler.py	8
 music_assistant/providers/smart_playlist/__init__.py	8
