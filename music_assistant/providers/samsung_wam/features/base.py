@@ -24,6 +24,10 @@ if TYPE_CHECKING:
     from music_assistant.providers.samsung_wam.provider import SamsungWamProvider
 
 
+class RetryableCommandError(PlayerCommandFailed):
+    """A speaker command failed in a way that may succeed when sent again."""
+
+
 class WamProviderFeatureBase:
     """Base class for provider feature handlers."""
 
@@ -111,7 +115,7 @@ def retry_command(
                         )
                     return result
 
-                except (TimeoutError, PlayerCommandFailed, PywamError) as err:
+                except (TimeoutError, PywamError, RetryableCommandError) as err:
                     last_error = err
                     if attempt < attempts - 1:
                         self.logger.debug(
@@ -152,8 +156,8 @@ def handle_pywam_errors(
             return await func(self, *args, **kwargs)
         except ConnectionError as err:
             self.logger.warning("Command failed with a connection error")
-            raise PlayerCommandFailed("Connection lost") from err
+            raise RetryableCommandError("Connection lost") from err
         except (ApiCallTimeoutError, TimeoutError, PywamError) as err:
-            raise PlayerCommandFailed(str(err)) from err
+            raise RetryableCommandError(str(err)) from err
 
     return wrapper

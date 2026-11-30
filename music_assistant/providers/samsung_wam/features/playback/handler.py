@@ -104,9 +104,9 @@ class PlaybackHandler(WamPlayerFeatureBase):
 
             await self.speaker.play_url(item)
 
-        except (PywamError, PlayerCommandFailed) as err:
+        except PywamError:
             self.player.stream_active = False
-            raise PlayerCommandFailed(f"Failed to play media on WAM speaker: {err}") from err
+            raise
 
     @retry_command()
     @handle_pywam_errors

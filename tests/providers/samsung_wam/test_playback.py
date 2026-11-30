@@ -148,6 +148,19 @@ async def test_failed_play_media_ends_our_stream(player: WamPlayer, speaker: Mag
     assert player.stream_active is False
 
 
+async def test_a_stream_the_speaker_refuses_once_is_sent_again(
+    player: WamPlayer, speaker: MagicMock
+) -> None:
+    """A stream that fails to start once is sent again and plays."""
+    player._attr_active_source = "Wi-Fi"
+    speaker.play_url.side_effect = [PywamError("busy"), None]
+
+    await player.playback.play_media(_MEDIA)
+
+    assert speaker.play_url.await_count == 2
+    assert player.stream_active is True
+
+
 async def test_select_an_input_ends_our_stream(player: WamPlayer, speaker: MagicMock) -> None:
     """Choosing an input stops counting our stream as playing and shows the input right away."""
     player.stream_active = True
@@ -211,3 +224,29 @@ async def test_a_lost_connection_is_reported_as_a_command_failure(
 
     assert speaker.cmd_pause.await_count == 3
     assert [call.args[0] for call in no_retry_wait.await_args_list] == [1.0, 2.0]
+
+
+async def test_a_refused_command_is_not_retried(
+    player: WamPlayer, no_retry_wait: AsyncMock
+) -> None:
+    """A command the speaker can never carry out fails at once with its reason."""
+    player.synced_to_internal = LEADER_MAC
+
+    with pytest.raises(PlayerCommandFailed, match="is a group member"):
+        await player.playback.play_media(_MEDIA)
+
+    no_retry_wait.assert_not_awaited()
+
+
+async def test_a_failing_input_switch_is_not_retried_by_play_media(
+    player: WamPlayer, speaker: MagicMock
+) -> None:
+    """A switch to Wi-Fi that keeps failing is tried three times, not again for each play."""
+    player._attr_active_source = "Bluetooth"
+    speaker.select_source.side_effect = PywamError("busy")
+
+    with pytest.raises(PlayerCommandFailed):
+        await player.playback.play_media(_MEDIA)
+
+    assert speaker.select_source.await_count == 3
+    speaker.play_url.assert_not_awaited()
