@@ -76,11 +76,10 @@ _MP3_SAMPLE_RATES: Final = (44100, 48000, 32000)
 # The last bytes of an MP3 file, where a renderer looks for an ID3v1 tag.
 ID3V1_TAG_SIZE: Final[int] = 128
 
-# Seconds a file declares on top of a length that is known to a fraction of a second. A
-# source can decode to more audio than that: ffmpeg reports its length in hundredths of a
-# second, and an AAC encoder pads the end of a track by up to a tenth of a second, which the
-# length a service lists may leave out.
-PRECISE_LENGTH_MARGIN: Final[float] = 0.2
+# Seconds a file declares on top of the length its source reports to a fraction of a second.
+# A source can decode to a little more audio than that: ffmpeg reports the length in
+# hundredths of a second, and what it decodes was measured up to 5 ms longer.
+PRECISE_LENGTH_MARGIN: Final[float] = 0.1
 
 # The most silence a file is filled up with, in seconds. Ending a file early costs a player
 # that needs its files complete the audio it still holds, which is about that much, so a file
@@ -124,11 +123,11 @@ def declared_frames(queue_item: QueueItem, sample_rate: int) -> int:
     """
     Return the length a file declares for a queue item, in frames.
 
-    Exact once the whole item has been decoded. Else the longest of the item's duration,
-    the duration in its stream details and the length its source reports, plus a margin: a
+    Exact once the whole item has been decoded. Else the length its source reports to a
+    fraction of a second plus a small margin, unless the item's duration or the one in its
+    stream details says there is more. Else the longest of the three plus one second: a
     file that is declared too long only ends early while one that is declared too short
-    cuts music. The margin is small for a length that is known to a fraction of a second,
-    and a second for one in whole seconds.
+    cuts music.
 
     :param queue_item: The queue item, with its stream details resolved.
     :param sample_rate: Sample rate of the file.
@@ -143,12 +142,14 @@ def declared_frames(queue_item: QueueItem, sample_rate: int) -> int:
     else:
         # the item can list a shorter duration than the audio that plays has
         source_duration = buffer.source_duration if buffer is not None else None
-        lengths = (queue_item.duration, streamdetails.duration or 0, source_duration or 0)
-        longest = max(lengths)
-        # a length with a fraction is precise. It stands when no length in whole seconds is
-        # longer than rounding it to the nearest second explains
-        precise = max((length for length in lengths if length % 1), default=0)
-        seconds = precise + PRECISE_LENGTH_MARGIN if precise >= longest - 0.5 else longest + 1
+        longest = max(queue_item.duration, streamdetails.duration or 0, source_duration or 0)
+        # only the source reports the length of the audio that plays; the other two can be
+        # those of another version of the song. With a fraction it is precise, and it stands
+        # when neither of them is longer than rounding it to the nearest second explains
+        if source_duration and source_duration % 1 and source_duration >= longest - 0.5:
+            seconds = source_duration + PRECISE_LENGTH_MARGIN
+        else:
+            seconds = longest + 1
     return max(round((seconds - int(streamdetails.seek_position)) * sample_rate), 0)
 
 

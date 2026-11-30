@@ -915,54 +915,53 @@ def test_a_track_declares_the_duration_of_its_stream_details_when_that_is_longer
 
 
 @pytest.mark.parametrize(
-    ("duration", "stream_duration", "source_duration", "seconds"),
-    [
-        (215.487, 215.487, None, 215.487 + PRECISE_LENGTH_MARGIN),
-        (215, 215.487, None, 215.487 + PRECISE_LENGTH_MARGIN),
-        (215, 215, 215.48, 215.48 + PRECISE_LENGTH_MARGIN),
-        (216, 216, 215.6, 215.6 + PRECISE_LENGTH_MARGIN),
-        (266.3, 266.3, 387.67, 387.67 + PRECISE_LENGTH_MARGIN),
-        (215.487, 215.487, 5.02, 215.487 + PRECISE_LENGTH_MARGIN),
-    ],
+    ("duration", "source_duration"),
+    [(215, 215.48), (216, 215.6), (266.3, 387.67), (215.487, 215.48)],
     ids=[
-        "milliseconds-of-the-service",
-        "milliseconds-in-the-stream-details-only",
         "item-in-whole-seconds",
         "item-rounded-up",
         "source-longer-than-the-item",
-        "source-reports-its-first-fragment",
+        "item-with-milliseconds-of-its-own",
     ],
 )
-def test_a_length_with_a_fraction_is_declared_with_a_small_margin(
-    duration: float, stream_duration: float, source_duration: float | None, seconds: float
+def test_the_length_a_source_reports_is_declared_with_a_small_margin(
+    duration: float, source_duration: float
 ) -> None:
-    """A length that is known to a fraction of a second needs no second on top of it."""
+    """The length a source reports to a fraction of a second needs no second on top of it."""
     buffer = _buffer(40.0, eof=False, source_duration=source_duration)
     queue_item = _queue_item(duration=duration, buffer=buffer)
-    assert queue_item.streamdetails is not None
-    queue_item.streamdetails.duration = stream_duration
 
+    seconds = source_duration + PRECISE_LENGTH_MARGIN
     assert declared_frames(queue_item, 44100) == round(seconds * 44100)
 
 
 @pytest.mark.parametrize(
     ("duration", "source_duration", "seconds"),
-    [(266, 262.3, 267), (216, 215.2, 217), (215, 5.02, 216), (215.0, 215.0, 216)],
+    [
+        (266, 262.3, 267),
+        (216, 215.2, 217),
+        (215, 5.02, 216),
+        (215.0, 215.0, 216),
+        (215.487, None, 216.487),
+        (215.487, 5.02, 216.487),
+    ],
     ids=[
         "item-lists-more-than-its-source-has",
         "item-longer-than-rounding-explains",
         "source-reports-its-first-fragment",
         "fraction-of-zero",
+        "milliseconds-of-the-item-alone",
+        "milliseconds-of-the-item-and-a-first-fragment",
     ],
 )
-def test_a_length_in_whole_seconds_that_is_longer_keeps_its_second(
-    duration: float, source_duration: float, seconds: int
+def test_a_longer_listed_length_or_none_from_the_source_keeps_the_second(
+    duration: float, source_duration: float | None, seconds: float
 ) -> None:
-    """A length with a fraction does not stand when one in whole seconds says there is more."""
+    """Only the source knows the audio that plays, so no other length is declared so closely."""
     buffer = _buffer(40.0, eof=False, source_duration=source_duration)
     queue_item = _queue_item(duration=duration, buffer=buffer)
 
-    assert declared_frames(queue_item, 44100) == seconds * 44100
+    assert declared_frames(queue_item, 44100) == round(seconds * 44100)
 
 
 def test_a_track_from_a_position_declares_what_its_stream_details_have_left_of_it() -> None:
@@ -991,8 +990,9 @@ def test_a_track_that_starts_at_a_position_declares_what_is_left_of_it() -> None
     longer = _buffer(20.0, eof=False, source_duration=387)
     queue_item = _queue_item(duration=266, seek_position=300, buffer=longer)
     assert declared_frames(queue_item, 44100) == 88 * 44100
-    # a length with a fraction leaves its fraction and the margin on top of it
-    precise = _queue_item(duration=60.4, seek_position=45)
+    # the length a source reports leaves its fraction and the margin on top of it
+    reported = _buffer(20.0, eof=False, source_duration=60.4)
+    precise = _queue_item(duration=60, seek_position=45, buffer=reported)
     assert declared_frames(precise, 44100) == round((15.4 + PRECISE_LENGTH_MARGIN) * 44100)
 
 
