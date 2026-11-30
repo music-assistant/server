@@ -76,6 +76,8 @@ class DLNAPlayer(PlayerProtocol):
 
     # no vendor has native DLNA support in MA
     _attr_role = ProtocolRole.AUDIO
+    # a renderer that starts its next track by itself plays it within this many seconds
+    _attr_end_of_item_advance_delay = 5
 
     def __init__(
         self,
@@ -301,6 +303,9 @@ class DLNAPlayer(PlayerProtocol):
         # always clear queue (by sending stop) first
         if self.device.can_stop:
             await self.stop()
+        # a renderer keeps the next track it was handed, also after a stop, and would go on
+        # into that one when this media ends
+        await self._clear_next_media()
         url = await self.provider.mass.streams.resolve_stream_url(self.protocol_id, media)
         didl_metadata = create_didl_metadata(
             media, url, self.mass.streams.stream_url_serves_as_file(url)
@@ -336,12 +341,11 @@ class DLNAPlayer(PlayerProtocol):
         title = media.title or media.uri
         try:
             await self.device.async_set_next_transport_uri(url, title, didl_metadata)
-        except UpnpError:
-            self.logger.error(
-                "Enqueuing the next track failed for player %s - "
-                "the player probably doesn't support this. "
-                "Enable 'flow mode' for this player.",
+        except UpnpError as err:
+            self.logger.warning(
+                "%s did not accept the next track (%s), it is started when the current track ends",
                 self.display_name,
+                err,
             )
 
     @catch_request_errors
@@ -608,11 +612,12 @@ class DLNAPlayer(PlayerProtocol):
         # Passive speakers (like stereo pair satellites) don't have play capability
         if self.device.has_play_media:
             supported_features.add(PlayerFeature.PLAY_MEDIA)
-            # there is no way to check if a dlna player support enqueuing
-            # so we simply assume it does and if it doesn't
-            # you'll find out at playback time and we log a warning
-            supported_features.add(PlayerFeature.ENQUEUE)
-            supported_features.add(PlayerFeature.GAPLESS_PLAYBACK)
+            # a renderer without the action to set its next track plays a queue in flow mode.
+            # One that lists it may still refuse it or stop at the end of a track: the queue
+            # then starts the next track on it (see end_of_item_advance_delay)
+            if self.device.has_next_transport_uri:
+                supported_features.add(PlayerFeature.ENQUEUE)
+                supported_features.add(PlayerFeature.GAPLESS_PLAYBACK)
 
         if self.device.has_volume_level:
             supported_features.add(PlayerFeature.VOLUME_SET)
@@ -884,3 +889,13 @@ class DLNAPlayer(PlayerProtocol):
             return False
         await action.async_call(InstanceID=0)
         return True
+
+    async def _clear_next_media(self) -> None:
+        """Take back the next track the renderer was handed."""
+        assert self.device is not None  # for type checking
+        if not self.device.has_next_transport_uri:
+            return
+        try:
+            await self.device.async_set_next_transport_uri("", "", "")
+        except UpnpError as err:
+            self.logger.debug("%s did not clear its next track: %s", self.display_name, err)

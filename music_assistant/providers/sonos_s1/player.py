@@ -29,7 +29,6 @@ from soco.core import MUSIC_SRC_RADIO, SoCo
 from soco.data_structures import DidlAudioBroadcast
 
 from music_assistant.constants import (
-    CONF_ENTRY_PREFER_WAV_FOR_LIVE_SOURCES_DEFAULT_ENABLED,
     VERBOSE_LOG_LEVEL,
     PlaybackQuality,
 )
@@ -59,7 +58,6 @@ from .constants import (
 from .helpers import SonosUpdateError, soco_error
 
 if TYPE_CHECKING:
-    from music_assistant_models.config_entries import ConfigEntry
     from soco.events_base import Event as SonosEvent
     from soco.events_base import SubscriptionBase
 
@@ -154,6 +152,11 @@ class SonosPlayer(PlayerProtocol):
         """Return the playback quality level to use when the user picked none."""
         return PlaybackQuality.LOSSLESS_UNCOMPRESSED
 
+    @property
+    def default_live_source_quality(self) -> PlaybackQuality:
+        """Return the uncompressed level, which plays a live source with the shortest delay."""
+        return PlaybackQuality.LOSSLESS_UNCOMPRESSED
+
     async def setup(self) -> None:
         """Set up the player."""
 
@@ -173,10 +176,6 @@ class SonosPlayer(PlayerProtocol):
             # release the subscriptions setup opened, as only an attached protocol
             # gets detached
             await self.on_detach()
-
-    async def get_config_entries(self) -> list[ConfigEntry]:
-        """Return all provider-specific configuration entries for the player."""
-        return [CONF_ENTRY_PREFER_WAV_FOR_LIVE_SOURCES_DEFAULT_ENABLED]
 
     async def offline(self) -> None:
         """Handle removal of speaker when unavailable."""

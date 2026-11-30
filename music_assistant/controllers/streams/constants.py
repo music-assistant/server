@@ -5,7 +5,7 @@ from __future__ import annotations
 from enum import StrEnum
 from typing import Final
 
-from music_assistant_models.enums import MediaType, VolumeNormalizationMode
+from music_assistant_models.enums import ContentType, MediaType, VolumeNormalizationMode
 
 from music_assistant.constants import (
     DB_TABLE_AUDIO_ANALYSIS,
@@ -307,6 +307,19 @@ CACHE_PROVIDER: Final[str] = "audio"
 # its cache entry expires.
 CACHE_CATEGORY_NO_TRACK_MATCH: Final[int] = 101
 NO_TRACK_MATCH_EXPIRATION: Final[int] = 24 * 3600
+
+# The codecs a radio station is known to send lossy audio in. A container that can also
+# hold lossless audio (Ogg, MP4) is none of them.
+LOSSY_RADIO_CODECS: Final[frozenset[ContentType]] = frozenset(
+    {
+        ContentType.MP3,
+        ContentType.MPEG,
+        ContentType.MP2,
+        ContentType.AAC,
+        ContentType.OPUS,
+        ContentType.VORBIS,
+    }
+)
 
 # StreamDetails.data key providers set to opt into the in-band title handoff.
 STREAMDETAILS_INBAND_TITLE_HANDOFF_KEY: Final[str] = "inband_title_handoff"

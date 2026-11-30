@@ -813,6 +813,7 @@ async def test_a_transfer_that_can_not_get_a_player_fails_as_busy_and_changes_no
 
 
 @pytest.mark.parametrize("comes_online", [True, False])
+@pytest.mark.usefixtures("frozen_clock")
 async def test_a_transfer_powers_a_switched_off_target_on_before_it_takes_the_locks(
     comes_online: bool,
 ) -> None:
@@ -923,6 +924,7 @@ async def test_a_transfer_shows_on_a_target_that_starts_up(wait: str) -> None:
 
 
 @pytest.mark.parametrize("taken", [False, True])
+@pytest.mark.usefixtures("frozen_clock")
 async def test_a_transfer_starts_a_target_a_group_took_once_it_let_go_of_the_players(
     taken: bool,
 ) -> None:

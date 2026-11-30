@@ -278,6 +278,43 @@ async def test_http_output_is_registered_to_the_source_session(
     )
 
 
+@pytest.mark.parametrize("head_start", [1, 0])
+async def test_a_player_that_needs_a_head_start_gets_the_live_source_with_one(
+    monkeypatch: pytest.MonkeyPatch, head_start: float
+) -> None:
+    """The head start goes on the source's PCM, before it is passed through; 0 leaves it be."""
+    session = _session()
+    ctrl, provider, player, _store = _controller(session)
+    ctrl.audio = MagicMock()
+    pcm_format = AudioFormat(content_type=ContentType.PCM_S16LE, sample_rate=44100, bit_depth=16)
+    output_format = AudioFormat(content_type=ContentType.WAV, sample_rate=44100, bit_depth=16)
+    ctrl.audio.select_pcm_format = AsyncMock(return_value=pcm_format)
+    ctrl.audio.get_output_format = AsyncMock(return_value=output_format)
+    ctrl.audio.get_audio_source_stream.return_value = "audio-input"
+    ctrl.audio.get_player_output_plan.return_value = SimpleNamespace(filter_params=[])
+    player.requires_content_length = False
+    player.live_stream_head_start.return_value = head_start
+    response = SimpleNamespace(prepare=AsyncMock(), content_type=None, content_length=None)
+    monkeypatch.setattr(web, "StreamResponse", MagicMock(return_value=response))
+    with_head_start = MagicMock(return_value="head-started")
+    passthrough = MagicMock(return_value="wav")
+    module = "music_assistant.controllers.streams.controller"
+    monkeypatch.setattr(f"{module}.audio_source_head_start", with_head_start)
+    monkeypatch.setattr(f"{module}._wav_passthrough_stream", passthrough)
+
+    await ctrl._prepare_audio_source_stream(
+        SimpleNamespace(match_info={"fmt": "wav"}), player, session, MagicMock(), provider, "tok-1"
+    )
+
+    player.live_stream_head_start.assert_called_once_with(ContentType.WAV)
+    if head_start:
+        with_head_start.assert_called_once_with("audio-input", pcm_format, head_start)
+        passthrough.assert_called_once_with("head-started", output_format)
+    else:
+        with_head_start.assert_not_called()
+        passthrough.assert_called_once_with("audio-input", output_format)
+
+
 @pytest.mark.parametrize("requires_content_length", [True, False])
 async def test_a_live_source_declares_a_length_to_a_player_that_needs_one(
     monkeypatch: pytest.MonkeyPatch, requires_content_length: bool

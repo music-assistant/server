@@ -53,7 +53,7 @@ markdownify==1.2.3
 mashumaro==3.22
 modern_colorthief==0.3.0
 music-assistant-frontend @ https://github.com/music-assistant/frontend/releases/download/2.17.385/music_assistant_frontend-2.17.385-py3-none-any.whl#sha256=6bc4259f701d8248bb0f27cc77378e07af6c3e98892451aed43525c66715ee62
-music-assistant-models==1.1.254
+music-assistant-models==1.1.255
 mutagen==1.48.1
 niconico.py-ma==3.0.0
 nnAudio==0.3.4
@@ -84,7 +84,6 @@ pywam==0.2.3
 pywidevine==1.9.0
 pywiim==2.3.0
 PyYAML==6.0.3
-qqmusic-api-python==0.8.2
 radios==0.3.2
 rokuecp==0.19.5
 segno==1.6.6
@@ -103,14 +102,14 @@ transformers==5.23.0
 usearch==2.26.6
 uv>=0.8.0
 websocket-client==1.9.2
-wiim==0.3.1
+wiim==0.4.1
 xmltodict==1.0.4
 ya-dialogs-api==2.4.0
 ya-passport-auth[ma]==2.2.0
 yadisk==3.4.1
 yandex-music[async]==3.2.1
 yappi @ git+https://github.com/sumerc/yappi@d6593ea0bce0a13c65bd44511c3cee858b5985e8
-yoto-api==4.5.1
+yoto-api==4.6.0
 ytmusicapi==1.12.3
 zeroconf==0.151.5
 zvuk-music[async]==0.6.3

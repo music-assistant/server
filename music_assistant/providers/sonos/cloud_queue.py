@@ -8,7 +8,9 @@ https://docs.sonos.com/reference/cloud-queue-api
 
 from __future__ import annotations
 
+import logging
 from typing import TYPE_CHECKING, Any
+from urllib.parse import urlparse
 
 from aiohttp import web
 from music_assistant_models.errors import InvalidDataError
@@ -260,11 +262,11 @@ class SonosCloudQueue:
             "track": {
                 "type": "track",
                 "mediaUrl": media.uri,
-                "contentType": get_mime_type(media.uri.split(".")[-1]),
+                "contentType": get_mime_type(urlparse(media.uri).path.rsplit(".", 1)[-1]),
                 "service": {"name": "Music Assistant", "id": "mass"},
                 "name": media.title,
                 "imageUrl": media.image_url,
-                "durationMillis": int(duration * 1000) if duration else 0,
+                "durationMillis": round(duration * 1000) if duration else 0,
                 "artist": {
                     "name": media.artist,
                 }
@@ -330,15 +332,18 @@ class SonosCloudQueue:
             if player.current_media and player.reports_current_item(wire_id)
             else wire_id
         )
-        # nothing else tells us. Playback stops while Music Assistant still believes
-        # the track is playing
-        self.logger.warning(
-            "Speaker %s could not play %s and reported %s (%s)",
+        # nothing else tells us of a real failure. Playback stops while Music Assistant
+        # still believes the track is playing
+        self.logger.log(
+            logging.DEBUG
+            if player.lost_connection_to_file(error.get("status"), wire_id)
+            else logging.WARNING,
+            "Speaker %s reported %s (%s) for %s",
             player.display_name,
-            title,
             error.get("status", "an unknown error"),
             error.get("type", "unknown"),
+            title,
         )
         player.note_failure(error.get("status"), wire_id)
         if wire_id:
-            player.release_failed_item(wire_id)
+            player.release_failed_item(wire_id, playing_on=item.get("type") == "update")

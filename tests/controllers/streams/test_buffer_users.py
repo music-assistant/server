@@ -833,6 +833,7 @@ def _direct_pcm_stream(rig: SlotRig, queue_item: QueueItem) -> AsyncGenerator[by
     ctrl.audio = rig.audio
     ctrl.logger = Mock()
     ctrl._active_output_streams = 0
+    ctrl._items_served_to_end = {}
     ctrl._flow_mode_owners = {}
     ctrl._boundary_mix_owners = {}
     ctrl._get_live_audio_source_session = Mock(return_value=None)

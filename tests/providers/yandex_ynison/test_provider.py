@@ -1062,6 +1062,7 @@ class TestYnisonStateHandling:
         assert meta.duration == 185
         assert meta.elapsed_time == 30  # 30000ms → 30s
         assert provider._actual_duration_ms == 185000
+        assert type(provider._actual_duration_ms) is int
         provider.mass.players.trigger_player_update.assert_called_once_with(  # type: ignore[attr-defined]
             "spb_bridge1", force_update=True
         )
@@ -1069,6 +1070,25 @@ class TestYnisonStateHandling:
         mock_ynison.update_playing_status.assert_awaited_once_with(
             progress_ms=30000, duration_ms=185000, paused=False, strict=False
         )
+
+    async def test_duration_with_a_fraction_is_pushed_in_whole_milliseconds(self) -> None:
+        """A fraction of a second reaches Ynison as whole milliseconds."""
+        provider = _make_provider()
+        provider._active_player_id = "spb_bridge1"
+        provider._in_use_by_player = "player1"
+        mock_ynison = MagicMock()
+        mock_ynison.update_playing_status = AsyncMock()
+        mock_ynison.state.is_paused = False
+        provider._ynison = mock_ynison
+
+        stream_details = MagicMock()
+        stream_details.duration = 256.013
+
+        await provider._update_metadata_from_stream(stream_details)
+
+        assert provider._stream_metadata.duration == 256.013
+        assert provider._actual_duration_ms == 256013
+        assert type(provider._actual_duration_ms) is int
 
     async def test_signal_track_completion_advances_index(self) -> None:
         """Track completion advances index and reports status."""

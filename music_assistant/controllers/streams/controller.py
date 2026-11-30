@@ -58,7 +58,6 @@ from music_assistant.constants import (
     CONF_ENTRY_VOLUME_NORMALIZATION_TARGET,
     CONF_LOG_LEVEL,
     CONF_PLAYER_QUEUES,
-    CONF_PREFER_WAV_FOR_LIVE_SOURCES,
     CONF_PUBLISH_IP,
     CONF_VALUE_AUTO,
     CONF_VOLUME_NORMALIZATION_FIXED_GAIN_RADIO,
@@ -102,6 +101,7 @@ from music_assistant.controllers.streams.constants import (
     FILE_HEAD_START,
     FLOW_STREAM_MAX_LEAD_OUT_SECONDS,
     ICY_WRITE_SIZE,
+    LOSSY_RADIO_CODECS,
     LOST_STREAM_GRACE,
     LOST_STREAM_POLL_SETTLE,
     OUTCOME_ONLY_NORMALIZATION_MODES,
@@ -113,6 +113,7 @@ from music_assistant.controllers.streams.constants import (
 )
 from music_assistant.controllers.streams.file_stream import (
     FILE_CODECS,
+    MAX_FILL_SECONDS,
     MAX_MIXED_FILES_PER_PLAYER,
     FileKey,
     FileStream,
@@ -131,6 +132,7 @@ from music_assistant.controllers.streams.smart_fades.helpers import SMART_CROSSF
 from music_assistant.controllers.streams.stream_sources import StreamSourceMode, UpgradeQuality
 from music_assistant.helpers.api import api_command
 from music_assistant.helpers.audio import (
+    audio_source_head_start,
     calculate_content_length,
     create_streaming_wave_header,
     get_content_length,
@@ -397,6 +399,8 @@ class StreamsController(CoreController):
         # Per queue, the session and the items whose GET requests ended in it since the
         # player last asked for another item, which that next request checks
         self._ended_item_streams: dict[str, tuple[str, set[str]]] = {}
+        # Per queue, the session and the items whose audio went out to a player in full in it
+        self._items_served_to_end: dict[str, tuple[str, set[str]]] = {}
         # Per player, the path of the flow stream it got last and the bytes sent of it, which a
         # player that lost the connection asks to continue after
         self._flow_bytes_sent: dict[str, tuple[str, int]] = {}
@@ -545,6 +549,20 @@ class StreamsController(CoreController):
         return isinstance(provider, MusicProvider) and provider.delivers_normalized_audio(
             streamdetails
         )
+
+    def report_source_length(self, streamdetails: StreamDetails, seconds: float) -> None:
+        """
+        Report the exact length of the audio a provider hands over as a custom stream.
+
+        Only for a length that is exact to a fraction of a second. It counts for the
+        stream that runs when it is reported, so a provider reports it from that stream,
+        and again when the length turns out to be another.
+
+        :param streamdetails: Stream details of the stream that hands the audio over.
+        :param seconds: Length of the whole item in seconds, wherever the stream started.
+        """
+        if (buffer := streamdetails.buffer) is not None:
+            buffer.source_duration = seconds
 
     def is_smart_fades_active(self, queue: PlayerQueue) -> bool:
         """Return whether the queue's effective crossfade mode is smart crossfade."""
@@ -860,21 +878,26 @@ class StreamsController(CoreController):
             whatever the queue holds at that position when the player fetches it.
         :return: The resolved stream URL as a string.
         """
-        if media.media_type in (MediaType.ANNOUNCEMENT, MediaType.FLOW_STREAM):
+        if media.media_type == MediaType.ANNOUNCEMENT:
             return media.uri
         protocol_player = self.mass.players.get_output_protocol(player_id)
-        prefer_wav_for_live_sources = (
-            media.media_type == MediaType.AUDIO_SOURCE
-            and protocol_player is not None
-            and cast(
-                "bool",
-                protocol_player.config.get_value(CONF_PREFER_WAV_FOR_LIVE_SOURCES, default=False),
-            )
-        )
-        if prefer_wav_for_live_sources:
-            output_codec = ContentType.WAV
-        elif protocol_player is not None:
-            output_codec = protocol_player.output_codec
+        if media.media_type == MediaType.FLOW_STREAM:
+            if (
+                protocol_player is not None
+                and media.source_id
+                and (source_player := self.mass.players.get_player(media.source_id))
+                and (source_protocol := source_player.own_protocol) is not None
+                and (url := source_protocol.get_shared_stream_url(media, protocol_player))
+            ):
+                # a member of a group that renders one stream for all its members fetches
+                # that stream in the codec of the protocol that plays it
+                return url
+            return media.uri
+        if protocol_player is not None:
+            # a position-based url plays whatever the queue holds there once it is fetched,
+            # so it is not tied to the station of the item there now
+            station_is_lossy = queue_index is None and self._station_is_lossy(media)
+            output_codec = protocol_player.output_codec_for(media.media_type, station_is_lossy)
         else:
             output_codec = ContentType.FLAC
         fmt = output_codec.value
@@ -956,6 +979,17 @@ class StreamsController(CoreController):
         """
         return self._requested_item_ids(queue_id, session_id)
 
+    def served_to_end(self, queue_id: str, session_id: str, queue_item_id: str) -> bool:
+        """
+        Return whether all of the audio of a queue item went out to a player in a playback session.
+
+        :param queue_id: The queue the item belongs to.
+        :param session_id: The playback session the item was streamed in.
+        :param queue_item_id: The queue item.
+        """
+        record = self._items_served_to_end.get(queue_id)
+        return record is not None and record[0] == session_id and queue_item_id in record[1]
+
     def restart_lost_stream(self, stream_url: str) -> bool:
         """
         Restart the queue of a stream a player gave up on, at the position that plays now.
@@ -1009,6 +1043,15 @@ class StreamsController(CoreController):
         if returns_soon and (
             self.get_crossfade_mode(queue) != CrossfadeMode.DISABLED
             or self.audio.fade_into_pending(queue.queue_id, queue_item.queue_item_id)
+        ):
+            return False
+        # a file with a mix ends where the mix takes over, short of the size it declared
+        if player.requires_complete_files and (
+            self.audio.fade_into_pending(queue.queue_id, queue_item.queue_item_id)
+            or (
+                PlayerFeature.GAPLESS_PLAYBACK in player.supported_features
+                and self.get_crossfade_mode(queue) != CrossfadeMode.DISABLED
+            )
         ):
             return False
         streamdetails = queue_item.streamdetails
@@ -1478,6 +1521,12 @@ class StreamsController(CoreController):
                 self._watch_lost_stream(
                     request, pq_data, session_id, player, queue_item.queue_item_id
                 )
+            if (
+                stream_completed
+                and first_chunk_received
+                and not queue_item.streamdetails.stream_error
+            ):
+                self._mark_served_to_end(queue_id, session_id, queue_item_id)
             if stream_failure is not None or queue_item.streamdetails.stream_error:
                 # every stage in between replaces the message with one of its own, so
                 # the reason worth reporting is the one at the bottom of the chain
@@ -2276,7 +2325,7 @@ class StreamsController(CoreController):
 
     async def get_announcement_duration(
         self, announcement: PlayerMedia, timeout: float = DEFAULT_RENDER_TIMEOUT
-    ) -> int | None:
+    ) -> float | None:
         """
         Get the exact duration (in seconds) of an announcement, once it finished rendering.
 
@@ -2443,6 +2492,8 @@ class StreamsController(CoreController):
             source_session=session,
             stream_session_id=stream_session_id,
         )
+        if head_start := player.live_stream_head_start(output_format.content_type):
+            audio_input = audio_source_head_start(audio_input, pcm_format, head_start)
         filter_params = self.audio.get_player_output_plan(
             protocol_id=player.protocol_id,
             input_format=pcm_format,
@@ -2718,6 +2769,15 @@ class StreamsController(CoreController):
                                 queue_item.queue_id, queue_item.queue_item_id
                             )
                 yield chunk
+            else:
+                if (
+                    served
+                    and session_id is not None
+                    and not (queue_item.streamdetails and queue_item.streamdetails.stream_error)
+                ):
+                    self._mark_served_to_end(
+                        queue_item.queue_id, session_id, queue_item.queue_item_id
+                    )
 
     async def _serve_file(
         self,
@@ -2938,6 +2998,10 @@ class StreamsController(CoreController):
                 player.display_name,
                 _root_cause(stream_failure) if stream_failure else "see the preceding log",
             )
+        elif offset >= file.size:
+            # the audio ran up to the end of the file, its real size once it ended short
+            self._mark_served_to_end(queue_item.queue_id, session_id, queue_item.queue_item_id)
+            self._log_cut_off(queue_item, file)
         return offset
 
     async def _encode_file(
@@ -2951,7 +3015,9 @@ class StreamsController(CoreController):
         """
         Encode a file from an offset to the end of its audio.
 
-        Audio that ends before the declared size of the file sets its real size.
+        Audio that ends before the declared size of the file sets its real size. For a
+        player that needs its files complete it is followed by silence up to that size,
+        unless more is missing than a file is filled up with.
 
         :param request: The request the encode runs for.
         :param file: The file to encode.
@@ -2960,6 +3026,11 @@ class StreamsController(CoreController):
         :param offset: Offset in the file of the first byte to deliver, past the header.
         """
         assert queue_item.streamdetails is not None
+        if file.audio_end is not None and offset >= file.audio_end:
+            # the audio ended before this part: there is none to read and encode
+            for chunk in file.silence(offset):
+                yield chunk
+            return
         session_id = request.match_info["session_id"]
         start_ms, run_in = file.encode_start(offset)
         if file.mix is not None:
@@ -3009,13 +3080,48 @@ class StreamsController(CoreController):
             buffer = queue_item.streamdetails.buffer
             read_out = buffer is not None and buffer.eof and not buffer.has_error
         if is_connected(request) and read_out and position < file.size:
+            # a mix ends its file on purpose: the end of the track is in the next file
+            fill = (
+                file.mix is None
+                and player.requires_complete_files
+                and file.size - position <= MAX_FILL_SECONDS * file.byte_rate
+            )
             self.logger.debug(
-                "%s ends at byte %s of the %s its file declared",
+                "%s ends at byte %s of the %s its file declared%s",
                 queue_item.name,
                 position,
                 file.size,
+                ", the rest is silence" if fill else "",
             )
-            file.end_at(position)
+            if not fill:
+                file.end_at(position)
+                return
+            file.audio_end = position
+            for chunk in file.silence(offset):
+                yield chunk
+
+    def _log_cut_off(self, queue_item: QueueItem, file: FileStream) -> None:
+        """
+        Log how much more audio a queue item has than the file that was served to its end.
+
+        :param queue_item: The queue item the file carries.
+        :param file: The file.
+        """
+        assert queue_item.streamdetails is not None
+        buffer = queue_item.streamdetails.buffer
+        # a mix ends its file on purpose: the end of the track is in the next file
+        if buffer is None or file.mix is not None:
+            return
+        # the audio that is decoded is all of the item once its source is read out
+        decoded = buffer.first_buffered_chunk + buffer.duration_available
+        declared = int(queue_item.streamdetails.seek_position) + file.seconds
+        if (cut_off := round(decoded - declared, 3)) > 0:
+            self.logger.debug(
+                "%s has %s%s seconds more audio than its file declared, which is cut off",
+                queue_item.name,
+                "" if buffer.eof and not buffer.has_error else "at least ",
+                cut_off,
+            )
 
     def _served_by(self, queue_item: QueueItem | None, provider_instance: str) -> bool:
         """
@@ -3377,6 +3483,20 @@ class StreamsController(CoreController):
             record = self._ended_item_streams[queue_id] = (session_id, set())
         return record[1]
 
+    def _mark_served_to_end(self, queue_id: str, session_id: str, queue_item_id: str) -> None:
+        """
+        Record that all of the audio of a queue item went out to a player.
+
+        :param queue_id: The queue the item belongs to.
+        :param session_id: The playback session the item was streamed in; what an earlier
+            session recorded is dropped.
+        :param queue_item_id: The queue item.
+        """
+        record = self._items_served_to_end.get(queue_id)
+        if record is None or record[0] != session_id:
+            record = self._items_served_to_end[queue_id] = (session_id, set())
+        record[1].add(queue_item_id)
+
     async def _release_abandoned_item_sources(
         self, queue_id: str, session_id: str, queue_data: PlayerQueueData
     ) -> None:
@@ -3526,6 +3646,27 @@ class StreamsController(CoreController):
             and protocol_player is not None
             and not protocol_player.supports_feature(PlayerFeature.GAPLESS_PLAYBACK)
         )
+
+    def _station_is_lossy(self, media: PlayerMedia) -> bool:
+        """
+        Return whether the media is a radio station of a queue that is known to send lossy audio.
+
+        :param media: The media to stream.
+        """
+        if media.media_type != MediaType.RADIO or not media.source_id or not media.queue_item_id:
+            return False
+        queue_item = self.mass.player_queues.get_item(media.source_id, media.queue_item_id)
+        # the stream details of an item are loaded once it starts or is up next; an item
+        # that starts has been probed by then, so the codec it really sends is known
+        if queue_item is None or queue_item.streamdetails is None:
+            return False
+        audio_format = queue_item.streamdetails.audio_format
+        codec = (
+            audio_format.codec_type
+            if audio_format.codec_type != ContentType.UNKNOWN
+            else audio_format.content_type
+        )
+        return codec in LOSSY_RADIO_CODECS
 
     @staticmethod
     def _set_required(

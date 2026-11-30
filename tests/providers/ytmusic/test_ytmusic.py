@@ -1396,6 +1396,28 @@ async def test_get_resume_position_from_progress(
 
 
 @pytest.mark.parametrize(
+    ("duration", "position_ms"), [(3600, 3_600_000), (3600.0, 3_600_000), (256.013, 256_013)]
+)
+async def test_get_resume_position_of_a_finished_episode_is_whole_milliseconds(
+    provider: YoutubeMusicProvider, duration: float, position_ms: int
+) -> None:
+    """The end of a finished episode is its duration in milliseconds, fraction included."""
+    with (
+        patch.object(
+            provider, "get_track", AsyncMock(return_value=SimpleNamespace(duration=duration))
+        ),
+        patch(
+            "music_assistant.providers.ytmusic.get_podcast_episode",
+            AsyncMock(return_value={"progressPercentage": 100}),
+        ),
+    ):
+        result = await provider.get_resume_position("pod1|v1", MediaType.PODCAST_EPISODE)
+
+    assert result == (True, position_ms, None)
+    assert type(result[1]) is int
+
+
+@pytest.mark.parametrize(
     "error",
     [
         YTMusicServerError("Server returned HTTP 500"),

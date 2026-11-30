@@ -1057,7 +1057,7 @@ class AirPlayStream:
 
     def _full_media_duration(self, metadata: PlayerMedia) -> int:
         """
-        Return the media's full track duration in seconds.
+        Return the media's full track duration in whole seconds.
 
         The queue rewrites ``PlayerMedia.duration`` to the REMAINING time on a
         seek (the stream-restart convention for players whose position resets
@@ -1079,7 +1079,7 @@ class AirPlayStream:
                 ) or queue_item.duration
                 if full_duration:
                     return min(int(full_duration), 3600)
-        return min(metadata.duration or 0, 3600)
+        return min(int(metadata.duration or 0), 3600)
 
     async def _render_artwork_bounded(
         self, artwork_url: str, metadata_generation: int

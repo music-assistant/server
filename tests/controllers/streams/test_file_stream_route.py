@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import aclosing
+from itertools import pairwise
 from types import MethodType
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
@@ -17,6 +18,7 @@ from music_assistant_models.enums import (
     ContentType,
     CrossfadeMode,
     MediaType,
+    PlayerFeature,
     RepeatMode,
     StreamType,
 )
@@ -31,6 +33,9 @@ from music_assistant.controllers.streams import file_stream
 from music_assistant.controllers.streams.audio_buffer import AudioBuffer
 from music_assistant.controllers.streams.controller import StreamsController
 from music_assistant.controllers.streams.file_stream import (
+    MAX_FILL_SECONDS,
+    PRECISE_LENGTH_MARGIN,
+    FileStream,
     FileStreams,
     mp3_frame_count,
     mp3_frame_offset,
@@ -191,7 +196,12 @@ class _Rig:
             items=[self.queue_item],
             session_id=SESSION_ID,
         )
-        self.player = MagicMock(protocol_id=PLAYER_ID, group_members=[], fetches_files=True)
+        self.player = MagicMock(
+            protocol_id=PLAYER_ID,
+            group_members=[],
+            fetches_files=True,
+            requires_complete_files=False,
+        )
         # the pacing arguments of every encode that was started
         self.pacing: list[list[str]] = []
 
@@ -211,6 +221,7 @@ class _Rig:
             "_serve_file",
             "_send_file_part",
             "_encode_file",
+            "_log_cut_off",
         ):
             setattr(ctrl, name, MethodType(getattr(StreamsController, name), ctrl))
         ctrl.get_crossfade_mode.return_value = CrossfadeMode.DISABLED
@@ -231,6 +242,13 @@ class _Rig:
     def encodes(self) -> int:
         """Return how many encodes were started."""
         return int(self.ctrl.audio.get_queue_item_stream.call_count)
+
+    @property
+    def file(self) -> FileStream:
+        """Return the file the player fetches the track as."""
+        (file,) = self.ctrl._file_streams._files[PLAYER_ID].values()
+        assert isinstance(file, FileStream)
+        return file
 
     async def decode(self, *, finished: bool = True) -> None:
         """
@@ -505,8 +523,18 @@ async def test_a_file_asked_under_a_group_id_outlives_a_change_of_its_leader(rig
     """
     await rig.decode()
     _play(rig, rig.queue_item)
-    old_leader = MagicMock(protocol_id="old_leader", group_members=[], fetches_files=True)
-    new_leader = MagicMock(protocol_id="new_leader", group_members=[], fetches_files=True)
+    old_leader = MagicMock(
+        protocol_id="old_leader",
+        group_members=[],
+        fetches_files=True,
+        requires_complete_files=False,
+    )
+    new_leader = MagicMock(
+        protocol_id="new_leader",
+        group_members=[],
+        fetches_files=True,
+        requires_complete_files=False,
+    )
     rig.ctrl.mass.players.get_output_protocol.return_value = old_leader
     resp, whole_file = await rig.fetch()
 
@@ -585,6 +613,146 @@ async def test_a_part_that_starts_past_the_real_end_finds_that_end(rig: _Rig) ->
     assert refusal.value.headers["Content-Range"] == f"bytes */{real}"
 
 
+async def _short_track(rig: _Rig) -> tuple[int, int]:
+    """
+    Let a player that needs complete files ask for a track that ends before its declared length.
+
+    :param rig: The rig.
+    :return: The size the file declares, and the offset in it where its audio ends.
+    """
+    rig.player.requires_complete_files = True
+    rig.pcm = rig.pcm[: round(11.6 * BYTES_PER_SECOND)]
+    # not decoded to its end yet, so the file declares the duration plus a second
+    await rig.decode(finished=False)
+    await rig.fetch(method="HEAD")
+    await rig.buffer._set_eof()
+    return HEADER_SIZE + 13 * BYTES_PER_SECOND, HEADER_SIZE + len(rig.pcm)
+
+
+@pytest.mark.usefixtures("passthrough_encoder")
+async def test_a_file_that_must_be_complete_is_filled_up_with_silence(rig: _Rig) -> None:
+    """For a player that needs complete files, silence follows audio that ends early."""
+    declared, real = await _short_track(rig)
+
+    resp, body = await rig.fetch()
+
+    assert resp.content_length == len(body) == declared
+    assert body[HEADER_SIZE:real] == rig.pcm
+    assert body[real:] == bytes(declared - real)
+    # the body has the length it announced, so the connection stays
+    assert resp.keep_alive
+    # the file keeps the size it declared
+    head, _ = await rig.fetch(method="HEAD")
+    assert head.content_length == declared
+    with pytest.raises(web.HTTPRequestRangeNotSatisfiable) as refusal:
+        await rig.fetch(f"bytes={declared}-")
+    assert refusal.value.headers["Content-Range"] == f"bytes */{declared}"
+
+
+@pytest.mark.usefixtures("passthrough_encoder")
+async def test_a_part_past_the_audio_of_a_file_that_must_be_complete_is_silence(rig: _Rig) -> None:
+    """A part at or past where the audio ended is silence, and reads nothing of the track."""
+    declared, real = await _short_track(rig)
+    _, body = await rig.fetch()
+    encodes = rig.encodes
+
+    for start in (real, real + 40001, declared - 1):
+        resp, part = await rig.fetch(f"bytes={start}-")
+        assert resp.status == 206
+        assert resp.headers["Content-Range"] == f"bytes {start}-{declared - 1}/{declared}"
+        assert part == bytes(declared - start)
+    assert rig.encodes == encodes
+
+    # a part that starts in the audio gets what is left of it, and the silence after it
+    _, tail = await rig.fetch(f"bytes={real - 5000}-")
+    assert tail == body[real - 5000 :]
+    _, part = await rig.fetch(f"bytes={real - 5000}-{real + 99}")
+    assert part == body[real - 5000 : real + 100]
+
+
+@pytest.mark.usefixtures("passthrough_encoder")
+async def test_a_part_the_audio_never_reaches_of_a_file_that_must_be_complete(rig: _Rig) -> None:
+    """A player that asks first for a part past the end of the audio gets that part as silence."""
+    declared, real = await _short_track(rig)
+    start = real + 40000
+
+    resp, body = await rig.fetch(f"bytes={start}-")
+
+    assert resp.status == 206
+    assert resp.content_length == len(body) == declared - start
+    assert body == bytes(declared - start)
+    assert resp.keep_alive
+    resp, _ = await rig.fetch(f"bytes={real}-")
+    assert resp.headers["Content-Range"] == f"bytes {real}-{declared - 1}/{declared}"
+
+
+@pytest.mark.usefixtures("passthrough_encoder")
+@pytest.mark.parametrize("ending", ["audio-taken-away", "player-gone", "session-replaced"])
+async def test_an_encode_that_ends_for_another_reason_is_not_filled_up(
+    rig: _Rig, ending: str
+) -> None:
+    """Only audio that was read to its end for a player that stayed is followed by silence."""
+    declared, real = await _short_track(rig)
+    part = None if ending != "player-gone" else f"bytes={HEADER_SIZE + 6 * BYTES_PER_SECOND}-"
+    request, download = rig.request(part, stall_at=3 * BYTES_PER_SECOND)
+    if ending == "player-gone":
+        # nothing is read for a player that hung up before its encode started
+        download.hang_up()
+    task = asyncio.create_task(StreamsController.serve_queue_item_stream(rig.ctrl, request))
+    if ending != "player-gone":
+        await download.stalled.wait()
+        if ending == "audio-taken-away":
+            await rig.buffer.clear()
+        else:
+            rig.queue_data.session_id = "sess2"
+        download.resume.set()
+    resp = await task
+
+    assert len(download.body) < real
+    assert not resp.keep_alive
+    assert rig.file.size == declared
+    assert rig.file.audio_end is None
+
+
+@pytest.mark.usefixtures("passthrough_encoder")
+async def test_a_file_that_misses_too_much_is_not_filled_up() -> None:
+    """A track that is far shorter than its item lists ends where its audio does."""
+    rig = _Rig(_tone(12), duration=12 + MAX_FILL_SECONDS)
+    rig.player.requires_complete_files = True
+    await rig.decode(finished=False)
+    declared = HEADER_SIZE + (13 + MAX_FILL_SECONDS) * BYTES_PER_SECOND
+    real = HEADER_SIZE + len(rig.pcm)
+
+    head, _ = await rig.fetch(method="HEAD")
+    await rig.buffer._set_eof()
+    resp, body = await rig.fetch()
+
+    assert head.content_length == resp.content_length == declared
+    assert body[HEADER_SIZE:] == rig.pcm
+    assert rig.file.audio_end is None
+    with pytest.raises(web.HTTPRequestRangeNotSatisfiable) as refusal:
+        await rig.fetch(f"bytes={real}-")
+    assert refusal.value.headers["Content-Range"] == f"bytes */{real}"
+
+
+@pytest.mark.usefixtures("passthrough_encoder")
+async def test_a_file_that_misses_the_most_it_is_filled_up_with() -> None:
+    """A file that misses exactly as much as is filled up still reaches its declared size."""
+    rig = _Rig(_tone(12), duration=11 + MAX_FILL_SECONDS)
+    rig.player.requires_complete_files = True
+    await rig.decode(finished=False)
+    declared = HEADER_SIZE + (12 + MAX_FILL_SECONDS) * BYTES_PER_SECOND
+    real = HEADER_SIZE + len(rig.pcm)
+
+    await rig.fetch(method="HEAD")
+    await rig.buffer._set_eof()
+    resp, body = await rig.fetch()
+
+    assert resp.content_length == len(body) == declared
+    assert body[real:] == bytes(declared - real)
+    assert rig.file.audio_end == real
+
+
 @pytest.mark.usefixtures("passthrough_encoder")
 async def test_more_audio_than_declared_is_cut_off() -> None:
     """A track that runs longer than its file declared ends at the declared length."""
@@ -600,6 +768,24 @@ async def test_more_audio_than_declared_is_cut_off() -> None:
 
     assert resp.content_length == len(body) == declared
     assert body[HEADER_SIZE:] == rig.pcm[: 11 * BYTES_PER_SECOND]
+    rig.ctrl.logger.debug.assert_any_call(
+        "%s has %s%s seconds more audio than its file declared, which is cut off",
+        ITEM_ID,
+        "",
+        1.0,
+    )
+
+
+@pytest.mark.usefixtures("passthrough_encoder")
+async def test_a_file_that_holds_all_of_its_audio_reports_nothing_cut_off(rig: _Rig) -> None:
+    """Only audio past the declared length is reported as cut off."""
+    await rig.decode()
+
+    await rig.fetch()
+
+    assert not any(
+        "cut off" in call.args[0] for call in rig.ctrl.logger.debug.call_args_list if call.args
+    )
 
 
 @pytest.mark.usefixtures("passthrough_encoder")
@@ -621,6 +807,26 @@ async def test_a_track_that_is_longer_than_its_item_lists_plays_to_its_end() -> 
 
     assert resp.content_length == declared
     assert bytes(download.body[HEADER_SIZE:]) == rig.pcm
+    with pytest.raises(web.HTTPRequestRangeNotSatisfiable) as refusal:
+        await rig.fetch(f"bytes={real}-")
+    assert refusal.value.headers["Content-Range"] == f"bytes */{real}"
+
+
+@pytest.mark.usefixtures("passthrough_encoder")
+async def test_a_track_whose_source_reports_a_fraction_declares_little_more_than_it_has() -> None:
+    """A length with a fraction of a second gets a small margin instead of a second."""
+    rig = _Rig(_tone(12.4), duration=12)
+    rig.buffer.source_duration = 12.4
+    await rig.decode(finished=False)
+    declared = HEADER_SIZE + round((12.4 + PRECISE_LENGTH_MARGIN) * 44100) * 4
+    real = HEADER_SIZE + len(rig.pcm)
+
+    head, _ = await rig.fetch(method="HEAD")
+    await rig.buffer._set_eof()
+    resp, body = await rig.fetch()
+
+    assert head.content_length == resp.content_length == declared
+    assert body[HEADER_SIZE:] == rig.pcm
     with pytest.raises(web.HTTPRequestRangeNotSatisfiable) as refusal:
         await rig.fetch(f"bytes={real}-")
     assert refusal.value.headers["Content-Range"] == f"bytes */{real}"
@@ -676,6 +882,58 @@ async def test_a_request_of_a_player_that_has_gone_keeps_the_size(
     assert resp.content_length == size
     _, body = await rig.fetch(f"bytes={size - 5000}-")
     assert body == rig.pcm[-5000:]
+
+
+@pytest.mark.usefixtures("passthrough_encoder")
+async def test_a_file_fetched_to_its_end_was_served_to_its_end(rig: _Rig) -> None:
+    """A player that got the last byte of the file got all of the track."""
+    await rig.decode()
+
+    # a player that pauses halfway hangs up
+    await rig.fetch(wanted=HEADER_SIZE + 6 * BYTES_PER_SECOND)
+    rig.ctrl._mark_served_to_end.assert_not_called()
+
+    # the rest of it, as a player asks for it after a pause
+    await rig.fetch(f"bytes={HEADER_SIZE + len(rig.pcm) - 5000}-")
+    rig.ctrl._mark_served_to_end.assert_called_once_with(QUEUE_ID, SESSION_ID, ITEM_ID)
+
+
+@pytest.mark.usefixtures("passthrough_encoder")
+async def test_a_file_whose_audio_ends_short_was_served_to_its_real_end(rig: _Rig) -> None:
+    """A track that ends before its declared length was all sent once its audio ran out."""
+    rig.pcm = rig.pcm[: round(11.6 * BYTES_PER_SECOND)]
+    await rig.decode()
+
+    await rig.fetch()
+
+    rig.ctrl._mark_served_to_end.assert_called_once_with(QUEUE_ID, SESSION_ID, ITEM_ID)
+
+
+@pytest.mark.usefixtures("passthrough_encoder")
+async def test_a_file_whose_source_failed_was_not_served_to_its_end(rig: _Rig) -> None:
+    """Audio that breaks off is no end of the track."""
+    await rig.decode()
+
+    async def _failing_stream(**_kwargs: Any) -> AsyncGenerator[bytes]:
+        yield rig.pcm[:BYTES_PER_SECOND]
+        raise AudioError("the source broke off")
+
+    rig.ctrl.audio.get_queue_item_stream = MagicMock(side_effect=_failing_stream)
+
+    await rig.fetch()
+
+    rig.ctrl._mark_served_to_end.assert_not_called()
+
+
+@pytest.mark.usefixtures("unpaced_encoder")
+async def test_a_look_for_a_tag_at_the_end_of_an_mp3_is_no_end_of_the_track() -> None:
+    """The last bytes of an MP3 that a renderer reads before it plays carry none of the audio."""
+    rig = _Rig(_tone(12), duration=12, output_format=MP3_44K)
+    size = mp3_frame_offset(mp3_frame_count(13 * 44100), 44100)
+
+    await rig.fetch(f"bytes={size - 128}-")
+
+    rig.ctrl._mark_served_to_end.assert_not_called()
 
 
 async def test_a_track_that_stops_before_its_end_keeps_its_declared_size(rig: _Rig) -> None:
@@ -1411,6 +1669,24 @@ async def test_a_stream_ends_when_its_session_is_no_longer_current(rig: _Rig) ->
     assert not resp.keep_alive
 
 
+def _complete_files(
+    rig: _Rig, *, gapless: bool = False, crossfade: bool = False, fade_pending: bool = False
+) -> None:
+    """
+    Let the player of a rig need complete files.
+
+    :param rig: The rig.
+    :param gapless: Whether the player plays gapless, so its tracks can be mixed.
+    :param crossfade: Whether the queue fades its tracks into each other.
+    :param fade_pending: Whether the item before has mixed a fade into the track.
+    """
+    rig.player.requires_complete_files = True
+    rig.player.supported_features = {PlayerFeature.GAPLESS_PLAYBACK} if gapless else set()
+    if crossfade:
+        rig.ctrl.get_crossfade_mode.return_value = CrossfadeMode.STANDARD_CROSSFADE
+    rig.ctrl.audio.fade_into_pending.return_value = fade_pending
+
+
 def _repeat(rig: _Rig, repeat_mode: RepeatMode, *, crossfade: bool, items: int = 1) -> None:
     """
     Let the queue of a rig repeat.
@@ -1454,6 +1730,11 @@ def _repeat(rig: _Rig, repeat_mode: RepeatMode, *, crossfade: bool, items: int =
         (lambda rig: _repeat(rig, RepeatMode.ONE, crossfade=True), False),
         (lambda rig: _repeat(rig, RepeatMode.ALL, crossfade=True, items=2), False),
         (lambda rig: _repeat(rig, RepeatMode.ALL, crossfade=True, items=3), True),
+        # a file with a mix ends early, which a player that needs complete files does not take
+        (_complete_files, True),
+        (lambda rig: _complete_files(rig, crossfade=True), True),
+        (lambda rig: _complete_files(rig, gapless=True, crossfade=True), False),
+        (lambda rig: _complete_files(rig, fade_pending=True), False),
         (lambda rig: setattr(rig.queue_item.streamdetails, "fade_in", True), False),
         (lambda rig: setattr(rig.queue_item.streamdetails, "tail_overlap", Mock()), False),
         (lambda rig: setattr(rig.queue_item.streamdetails, "allow_seek", False), False),
@@ -1475,6 +1756,10 @@ def _repeat(rig: _Rig, repeat_mode: RepeatMode, *, crossfade: bool, items: int =
         "repeat-one-with-crossfade",
         "repeat-of-two-with-crossfade",
         "repeat-of-three-with-crossfade",
+        "complete-files",
+        "complete-files-with-crossfade-not-gapless",
+        "complete-files-with-crossfade",
+        "complete-files-with-fade-pending",
         "fade-in",
         "voice-over",
         "not-seekable",
@@ -1942,6 +2227,127 @@ async def test_a_part_past_the_real_end_of_an_mp3_finds_that_end() -> None:
     assert nothing == b""
     head, _ = await late.fetch(method="HEAD")
     assert head.content_length == real
+
+
+async def _decode_mp3(mp3: bytes) -> np.ndarray[Any, np.dtype[np.int16]]:
+    """
+    Decode an MP3 to 16 bit samples, with a decoder that gives up on a frame it cannot take.
+
+    :param mp3: The MP3.
+    """
+    process = await asyncio.create_subprocess_exec(
+        "ffmpeg",
+        *("-loglevel", "error", "-xerror", "-err_detect", "explode"),
+        *("-f", "mp3", "-i", "-", "-f", "s16le", "-"),
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    decoded, complaints = await process.communicate(mp3)
+    assert process.returncode == 0
+    assert complaints == b""
+    return np.frombuffer(decoded, dtype="<i2")
+
+
+MP3_FILL_CASES = {
+    "44.1k": (PCM_16, MP3_44K),
+    # a resampler in front of the encoder: the silence starts where its output really ended
+    "resampled": (
+        AudioFormat(content_type=ContentType.PCM_S24LE, sample_rate=88200, bit_depth=24),
+        MP3_48K,
+    ),
+}
+
+
+async def _short_mp3(case: str, *, complete: bool) -> _Rig:
+    """
+    Let a player ask for an MP3 whose audio ends before its declared length.
+
+    :param case: The formats of the track and of the file, from `MP3_FILL_CASES`.
+    :param complete: Whether the player needs complete files.
+    """
+    pcm_format, output_format = MP3_FILL_CASES[case]
+    rig = _Rig(
+        _tone(11.6, pcm_format), duration=12, pcm_format=pcm_format, output_format=output_format
+    )
+    rig.player.requires_complete_files = complete
+    # not decoded to its end yet, so the file declares the duration plus a second
+    await rig.decode(finished=False)
+    await rig.fetch(method="HEAD")
+    await rig.buffer._set_eof()
+    return rig
+
+
+@pytest.mark.usefixtures("unpaced_encoder")
+@pytest.mark.parametrize("case", MP3_FILL_CASES)
+async def test_an_mp3_that_must_be_complete_is_filled_up_with_silent_frames(case: str) -> None:
+    """
+    For a player that needs complete files, frames of silence follow audio that ends early.
+
+    They are whole frames where the file has its frames, marked as the encoder marks its own
+    frames of silence, and a decoder takes every one of them.
+    """
+    rate = MP3_FILL_CASES[case][1].sample_rate
+    frame_count = mp3_frame_count(13 * rate)
+    declared = mp3_frame_offset(frame_count, rate)
+    # a player that takes a file that ends early gets the audio, and no more
+    _, audio = await (await _short_mp3(case, complete=False)).fetch()
+    real = len(audio)
+
+    resp, body = await (await _short_mp3(case, complete=True)).fetch()
+
+    assert resp.content_length == len(body) == declared
+    assert real < declared
+    assert resp.keep_alive
+    assert body[:real] == audio
+    frames = _mp3_frames(body, rate)
+    assert frames == [mp3_frame_offset(frame, rate) for frame in range(frame_count)]
+    encoded_silence = await _encode_mp3(
+        bytes(13 * rate * 4),
+        AudioFormat(content_type=ContentType.PCM_S16LE, sample_rate=rate, bit_depth=16),
+    )
+    assert len(encoded_silence) == declared
+    for start, stop in pairwise([*frames[frames.index(real) :], declared]):
+        assert body[start : start + 4] == encoded_silence[start : start + 4]
+        assert not any(body[start + 4 : stop])
+
+    decoded, played = await _decode_mp3(body), await _decode_mp3(audio)
+    assert len(decoded) == frame_count * 1152 * 2
+    assert np.array_equal(decoded[: len(played)], played)
+    # the last frame of the audio dies away in the frame after it
+    assert not decoded[len(played) + 1152 * 2 :].any()
+
+
+@pytest.mark.usefixtures("unpaced_encoder")
+@pytest.mark.parametrize("case", MP3_FILL_CASES)
+async def test_a_part_past_the_audio_of_an_mp3_that_must_be_complete_is_silence(case: str) -> None:
+    """A part at or past where the audio ended is cut from the same frames of silence."""
+    rig = await _short_mp3(case, complete=True)
+    _, body = await rig.fetch()
+    declared, real = len(body), rig.file.audio_end
+    assert real is not None
+    assert real < declared
+    encodes = rig.encodes
+
+    # on a frame, inside one, and near the end of the file
+    for start in (real, real + 20000, declared - 5000):
+        resp, part = await rig.fetch(f"bytes={start}-")
+        assert resp.status == 206
+        assert resp.headers["Content-Range"] == f"bytes {start}-{declared - 1}/{declared}"
+        assert part == body[start:]
+    # there is no audio to read there
+    assert rig.encodes == encodes
+    # a part that starts in the audio is encoded to its end, and filled up as well
+    _, tail = await rig.fetch(f"bytes={real - 30000}-")
+    assert tail == body[real - 30000 :]
+
+    # a player that asks first for a part the audio never reaches
+    late = await _short_mp3(case, complete=True)
+    resp, part = await late.fetch(f"bytes={real + 20000}-")
+    assert resp.content_length == len(part)
+    assert part == body[real + 20000 :]
+    head, _ = await late.fetch(method="HEAD")
+    assert head.content_length == declared
 
 
 MP3_JOIN_CASES = {

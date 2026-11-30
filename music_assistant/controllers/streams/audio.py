@@ -169,6 +169,7 @@ from music_assistant.helpers.audio import (
     calculate_content_length,
     decoded_pcm_format,
     get_bit_rate,
+    get_measured_duration,
     get_normalization_mode,
     get_parts_from_position,
     is_grouping_preventing_dsp,
@@ -177,6 +178,7 @@ from music_assistant.helpers.audio import (
     realtime_pcm_pacer,
     resample_pcm_audio,
     resolve_output_player_ids,
+    store_measured_duration,
 )
 from music_assistant.helpers.compare import compare_item_ids
 from music_assistant.helpers.dsp import ComplexFilter, filter_to_ffmpeg_params
@@ -215,7 +217,11 @@ from music_assistant.helpers.util import (
     remove_file,
 )
 from music_assistant.models.media_capabilities import AudioStreamMixin
-from music_assistant.models.music_provider import MusicProvider, ProviderStreamLimitError
+from music_assistant.models.music_provider import (
+    MusicProvider,
+    ProviderPlayingElsewhereError,
+    ProviderStreamLimitError,
+)
 
 if TYPE_CHECKING:
     from music_assistant_models.media_items import MediaItemType, ProviderMapping
@@ -459,7 +465,7 @@ def bit_depth_of_source(streamdetails: StreamDetails) -> int:
 def _delivered_media_covers_item(
     streamdetails: StreamDetails,
     delivered_seconds: float,
-    source_duration: int | None = None,
+    source_duration: float | None = None,
     *,
     duration_estimated: bool = False,
     resumed: bool = False,
@@ -523,7 +529,8 @@ def _take_source_length(
     if probed is None:
         return False
     if not streamdetails.duration:
-        streamdetails.duration = probed
+        # an estimate is no precise length, so it is kept in whole seconds
+        streamdetails.duration = int(probed) if ffmpeg_proc.duration_estimated else probed
         return ffmpeg_proc.duration_estimated
     if (
         approximate_seek
@@ -537,7 +544,7 @@ def _take_source_length(
     return False
 
 
-def _reported_source_length(ffmpeg_proc: FFMpeg) -> int | None:
+def _reported_source_length(ffmpeg_proc: FFMpeg) -> float | None:
     """
     Return the length ffmpeg read from the source, unless it is only ffmpeg's estimate.
 
@@ -548,7 +555,18 @@ def _reported_source_length(ffmpeg_proc: FFMpeg) -> int | None:
     return ffmpeg_proc.parsed_duration or None
 
 
-def _confirmed_source_length(ffmpeg_proc: FFMpeg, delivered_seconds: float) -> int | None:
+def _lookup_result(lookup: asyncio.Task[float | None] | None) -> float | None:
+    """
+    Return the length a lookup found, or None when it found none, failed or still runs.
+
+    :param lookup: The lookup of a remembered length, if one was started.
+    """
+    if lookup is None or not lookup.done() or lookup.cancelled() or lookup.exception():
+        return None
+    return lookup.result()
+
+
+def _confirmed_source_length(ffmpeg_proc: FFMpeg, delivered_seconds: float) -> float | None:
     """
     Return the length ffmpeg read from the source, where a finished stream can be judged by it.
 
@@ -573,10 +591,10 @@ def _store_measured_duration(
     *,
     queue_item: QueueItem | None = None,
     play_log_entry: PlayLogEntry | None = None,
-    source_duration: int | None = None,
+    source_duration: float | None = None,
     duration_estimated: bool = False,
     resumed: bool = False,
-) -> None:
+) -> float | None:
     """
     Store the measured length on the item, unless it does not match what the item holds.
 
@@ -587,6 +605,7 @@ def _store_measured_duration(
     :param source_duration: The length the source itself reports, when it does.
     :param duration_estimated: Whether the item's length is the source's estimate.
     :param resumed: Whether the item was resumed by a seek.
+    :return: The length that was stored, or None when the measured one was refused.
     """
     if not _delivered_media_covers_item(
         streamdetails,
@@ -595,13 +614,14 @@ def _store_measured_duration(
         duration_estimated=duration_estimated,
         resumed=resumed,
     ):
-        return
-    streamdetails.duration = int(delivered_seconds)
+        return None
+    streamdetails.duration = round(delivered_seconds, 3)
     # propagate accurate duration to queue_item so UI displays it
     if queue_item is not None:
         queue_item.duration = streamdetails.duration
     if play_log_entry is not None:
         play_log_entry.duration = streamdetails.duration
+    return streamdetails.duration
 
 
 async def _incoming_overlap_stream(
@@ -4544,7 +4564,7 @@ class StreamsAudio:
         )
         return streamdetails
 
-    async def _get_audio_buffer(
+    async def _get_audio_buffer(  # noqa: C901, PLR0912
         self,
         queue_item: QueueItem,
         seek_position_ms: int,
@@ -4608,6 +4628,9 @@ class StreamsAudio:
 
         deadline = loop.time() + capacity_wait_timeout
         busy_instances: set[str] = set()
+        # the busy candidates whose account plays outside Music Assistant, which can start
+        # at once if their provider lets the stream take the account over
+        playing_elsewhere_instances: set[str] = set()
         final_pass = False
         last_capacity_error: ProviderStreamLimitError | None = None
         last_failed_streamdetails: StreamDetails | None = None
@@ -4724,6 +4747,10 @@ class StreamsAudio:
                 else None
             )
             try:
+                if not resumes:
+                    await self._refuse_source_playing_elsewhere(
+                        streamdetails.provider, alternative_available=not last_resort
+                    )
                 return await AudioBuffer.get_buffer(
                     mass=self.mass,
                     streamdetails=streamdetails,
@@ -4755,6 +4782,11 @@ class StreamsAudio:
                     # the other queue gave its slot up and it comes free: wait for it here
                     final_pass = True
                     continue
+                if isinstance(err, ProviderPlayingElsewhereError):
+                    if last_resort:
+                        # its provider was told that no other source can play the item
+                        raise
+                    playing_elsewhere_instances.add(err.provider_instance)
                 busy_instances.add(err.provider_instance)
                 if final_pass or loop.time() >= deadline:
                     raise
@@ -4782,8 +4814,12 @@ class StreamsAudio:
                     if discovered:
                         all_candidate_instances.update(discovered)
                     else:
-                        # every candidate is saturated: one last blocking wait on the best one
-                        busy_instances.clear()
+                        # every candidate is saturated: one last blocking wait on the best one,
+                        # or one last try on the best one that plays outside Music Assistant
+                        if playing_elsewhere_instances:
+                            busy_instances -= playing_elsewhere_instances
+                        else:
+                            busy_instances.clear()
                         final_pass = True
                 queue_item.streamdetails = None
             except AudioError:
@@ -4950,6 +4986,25 @@ class StreamsAudio:
             ):
                 users.append(f"{claim.name} (claims it)")
         return users
+
+    async def _refuse_source_playing_elsewhere(
+        self, provider_instance: str, alternative_available: bool
+    ) -> None:
+        """
+        Raise when a provider asks not to take its account from a device outside Music Assistant.
+
+        :param provider_instance: The provider instance a source is about to open on.
+        :param alternative_available: Whether another source can still play the item.
+        :raises ProviderPlayingElsewhereError: Naming the device the account plays on.
+        """
+        provider = self.mass.get_provider(provider_instance, return_unavailable=True)
+        if not isinstance(provider, MusicProvider):
+            return
+        # nothing depends on the answer, so it waits out a cooldown instead of sending into it
+        with request_priority(RequestPriority.NORMAL):
+            device_name = await provider.playing_elsewhere(alternative_available)
+        if device_name is not None:
+            raise ProviderPlayingElsewhereError(provider, device_name)
 
     async def _take_over_stream_slot(
         self, provider_instance: str, queue_id: str, deadline: float
@@ -5455,7 +5510,7 @@ class StreamsAudio:
                 audio_format=audio_format,
             )
 
-    async def _get_media_stream(
+    async def _get_media_stream(  # noqa: PLR0912
         self,
         streamdetails: StreamDetails,
         pcm_format: AudioFormat,
@@ -5473,7 +5528,7 @@ class StreamsAudio:
         :param filter_params: Optional ffmpeg filter expressions.
         :param chunk_seconds: Size of each yielded chunk in seconds of audio.
         :param audio_buffer: The audio buffer this stream fills, which is told the length
-            the source reports for the item.
+            the source reports for the item, or the one an earlier stream of it measured.
         """
         mass = self.mass
         logger = self.logger.getChild("media_stream")
@@ -5484,6 +5539,14 @@ class StreamsAudio:
         # the resolver below zeroes out seek_position where the seek is delegated to the
         # source itself, so keep the requested position for the duration writeback
         requested_seek_position = seek_position
+        # only a track gets a length declared, from the buffer its stream fills; it is looked
+        # up while the source is opened, so the start of a stream never waits for the cache
+        length_lookup = (
+            mass.create_task(get_measured_duration(mass, streamdetails.uri))
+            if audio_buffer is not None and streamdetails.media_type == MediaType.TRACK
+            else None
+        )
+        remembered_length: float | None = None
 
         # work out audio source for these streamdetails
         audio_source, seek_position, extra_input_args = await self._resolve_media_stream_source(
@@ -5596,9 +5659,20 @@ class StreamsAudio:
                     duration_estimated = _take_source_length(
                         streamdetails, ffmpeg_proc, approximate_seek=approximate_seek
                     )
-                    if audio_buffer is not None and (seek_position or not requested_seek_position):
-                        # a source that took the seek itself may report only what it delivers
+                    if (
+                        audio_buffer is not None
+                        # the length a provider reported for its own audio stands
+                        and audio_buffer.source_duration is None
+                        # the length of the whole item only tells what follows where the
+                        # stream is known to start: a seek by byte offset lands near its
+                        # position, and a source that took the seek itself may report only
+                        # what it delivers
+                        and (ffmpeg_seek_position or not requested_seek_position)
+                    ):
                         audio_buffer.source_duration = _reported_source_length(ffmpeg_proc)
+                        if audio_buffer.source_duration is None:
+                            remembered_length = _lookup_result(length_lookup)
+                            audio_buffer.source_duration = remembered_length
                     logger.debug(
                         "First chunk received after %.2f seconds (codec detected: %s)",
                         mass.loop.time() - stream_start,
@@ -5665,12 +5739,31 @@ class StreamsAudio:
                 and (ffmpeg_seek_position or not requested_seek_position)
             ):
                 delivered_seconds = ffmpeg_seek_position + seconds_received
-                _store_measured_duration(
+                logger.debug(
+                    "Decoded %s to its end: %.3f seconds, listed with %s, its source reports %s",
+                    streamdetails.uri,
+                    delivered_seconds,
+                    streamdetails.duration,
+                    ffmpeg_proc.parsed_duration,
+                )
+                measured_length = _store_measured_duration(
                     streamdetails,
                     delivered_seconds,
                     source_duration=_confirmed_source_length(ffmpeg_proc, delivered_seconds),
                     duration_estimated=duration_estimated,
                 )
+                if (
+                    measured_length
+                    and audio_buffer is not None
+                    and length_lookup is not None
+                    # a decode from a position is only as exact as the seek to it
+                    and not requested_seek_position
+                    # a source or provider that told the length does so on the next stream
+                    and audio_buffer.source_duration == remembered_length
+                ):
+                    mass.create_task(
+                        store_measured_duration(mass, streamdetails.uri, measured_length)
+                    )
 
             logger.log(
                 VERBOSE_LOG_LEVEL,
@@ -6525,10 +6618,11 @@ class StreamsAudio:
         """
         Return the configured output channels for the rendering protocol.
 
-        The value stored on the rendering protocol itself (the protocol section of
-        the config UI) wins, else the one stored on the protocol it rides on (such
-        as the AirPlay output under a Sendspin bridge), else the one stored on the
-        own protocol of its player (the native section), else stereo.
+        A protocol that rides on another one (such as a Sendspin bridge on an AirPlay
+        output) plays the value stored on the protocol it rides on; any other protocol
+        plays the value stored on itself (the protocol section of the config UI). Else
+        the value stored on the own protocol of its player (the native section) applies,
+        else stereo.
 
         :param player: The protocol that renders the audio, if it is attached.
         :param protocol_id: The id of the protocol that renders the audio.
@@ -6539,13 +6633,10 @@ class StreamsAudio:
             if own
             else "stereo"
         )
-        if player and (underlying_id := player.underlying_protocol_id):
-            fallback = self.mass.config.get_protocol_value(
-                underlying_id, CONF_OUTPUT_CHANNELS, fallback
-            )
-        return self.mass.config.get_protocol_value(
-            player.protocol_id if player else protocol_id, CONF_OUTPUT_CHANNELS, fallback
-        )
+        source_id = protocol_id
+        if player:
+            source_id = player.underlying_protocol_id or player.protocol_id
+        return self.mass.config.get_protocol_value(source_id, CONF_OUTPUT_CHANNELS, fallback)
 
     def _get_crossover_params(
         self, protocol_id: str, audio_format: AudioFormat, *, subwoofer: bool

@@ -902,7 +902,7 @@ Group changes nobody issued as a command:
   busy error ends the check.
 
 A playback command on a synced player (play, stop, resume, ...) is redirected to the owner of its
-playback: the sync leader, or the group holding that leader when it is captured by one. That
+playback: the sync leader, or the group holding that leader or the player itself. That
 redirect, worked out under the owner's lock, is what puts the command under the group's lock rather
 than the leader's. The playback commands flagged with `handle_player_command(to_playback_owner=True)`
 and the sleep timer commands need the caller's access to that owner as well as to the player they

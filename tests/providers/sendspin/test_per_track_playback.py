@@ -575,10 +575,12 @@ async def test_an_item_that_fails_after_another_one_is_skipped(
 
 
 @pytest.mark.parametrize(
-    ("elapsed", "position"), [(42.7, 42), (216.4, 215)], ids=["mid-track", "past the duration"]
+    ("elapsed", "duration", "position"),
+    [(42.7, 215, 42), (216.4, 215, 215), (216.4, 215.6, 215)],
+    ids=["mid-track", "past the duration", "past a duration with a fraction"],
 )
 async def test_a_next_item_that_replaces_one_sent_ahead_restarts_at_the_position(
-    elapsed: float, position: int
+    elapsed: float, duration: float, position: int
 ) -> None:
     """The player restarts the queue where it plays when the item sent ahead is replaced."""
     player = MagicMock()
@@ -587,12 +589,14 @@ async def test_a_next_item_that_replaces_one_sent_ahead_restarts_at_the_position
     player.mass.player_queues.get.return_value = SimpleNamespace(
         queue_id="queue",
         corrected_elapsed_time=elapsed,
-        current_item=SimpleNamespace(duration=215),
+        current_item=SimpleNamespace(duration=duration),
     )
 
     await SendspinPlayer.enqueue_next_media(player, _media("item-3"))
 
     player.mass.player_queues.seek.assert_called_once_with("queue", position)
+    # a seek takes whole seconds
+    assert type(player.mass.player_queues.seek.call_args.args[1]) is int
 
 
 def test_beats_of_a_track_resumed_mid_way_start_before_its_audio() -> None:

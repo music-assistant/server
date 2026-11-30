@@ -1339,7 +1339,7 @@ class YandexYnisonProvider(PluginProvider):
         meta = self._stream_metadata
         if stream_details.duration:
             meta.duration = stream_details.duration
-            self._actual_duration_ms = stream_details.duration * 1000
+            self._actual_duration_ms = round(stream_details.duration * 1000)
             # Push the real duration to Ynison so the YM app shows
             # the correct value (we send duration_ms=0 on advance to
             # prevent stale propagation, so this corrects it).

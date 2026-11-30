@@ -1062,7 +1062,7 @@ class BookOrbitProvider(MusicProvider):
         manifest: dict[str, Any],
         assets: list[dict[str, Any]],
         item_id: str,
-    ) -> int | None:
+    ) -> float | None:
         """Return audiobook duration only when every part (or a book total) is known."""
         if all(asset.get("durationMs") is not None for asset in assets):
             total_ms = manifest.get("totalDurationMs")

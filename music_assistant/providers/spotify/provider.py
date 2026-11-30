@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any, cast
 
 import aiohttp
-from music_assistant_models.config_entries import ConfigEntry
+from music_assistant_models.config_entries import ConfigEntry, ConfigValueOption
 from music_assistant_models.enums import (
     ConfigEntryType,
     ExternalID,
@@ -97,6 +97,7 @@ from .constants import (
     CONF_AUDIOBOOKS_SUPPORTED,
     CONF_CLIENT_ID,
     CONF_PLAYBACK_BACKEND,
+    CONF_PLAYING_ELSEWHERE,
     CONF_REFRESH_TOKEN_DEV,
     CONF_REFRESH_TOKEN_GLOBAL,
     CONF_SPOTIFY_NORMALIZATION,
@@ -106,8 +107,12 @@ from .constants import (
     GLOBAL_SEARCH_LIMIT,
     GLOBAL_SEARCH_TIMEOUT,
     LIKED_SONGS_FAKE_PLAYLIST_ID_PREFIX,
+    PLAYING_ELSEWHERE_LEAVE_PLAYING,
+    PLAYING_ELSEWHERE_TAKE_OVER,
+    PLAYING_ELSEWHERE_TIMEOUT,
     PLAYLIST_ITEM_TYPES,
     SOLOIST_DATA_DIR_NAME,
+    SOLOIST_DEVICE_NAME,
 )
 from .helpers import get_spotify_token
 from .parsers import (
@@ -183,6 +188,18 @@ class SpotifyProvider(MusicProvider):
                 options=AUDIO_QUALITY_OPTIONS,
                 # librespot streams Spotify's own file untouched, so there is
                 # nothing to choose there
+                hidden=not self._soloist_configured,
+            ),
+            ConfigEntry(
+                key=CONF_PLAYING_ELSEWHERE,
+                type=ConfigEntryType.STRING,
+                default_value=PLAYING_ELSEWHERE_TAKE_OVER,
+                required=False,
+                options=[
+                    ConfigValueOption(PLAYING_ELSEWHERE_TAKE_OVER),
+                    ConfigValueOption(PLAYING_ELSEWHERE_LEAVE_PLAYING),
+                ],
+                # librespot fetches each item on its own and never takes the account over
                 hidden=not self._soloist_configured,
             ),
             ConfigEntry(
@@ -1107,7 +1124,7 @@ class SpotifyProvider(MusicProvider):
 
             # Calculate total duration and convert to seconds for StreamDetails
             total_duration_ms = sum(chapter.get("duration_ms", 0) for chapter in chapters_data)
-            duration_seconds = total_duration_ms // 1000
+            duration_seconds = total_duration_ms / 1000
 
             # Create chapter URIs for streaming
             chapter_uris = []
@@ -1156,6 +1173,33 @@ class SpotifyProvider(MusicProvider):
         if MediaType.AUDIOBOOK in (playing.media_type, upcoming.media_type):
             return
         await self.backend.feed_next(playing.uri, _spotify_uri(upcoming))
+
+    async def playing_elsewhere(self, alternative_available: bool) -> str | None:
+        """
+        Return the device outside Music Assistant this account plays on, unless it is taken over.
+
+        :param alternative_available: Whether another source can still play the item.
+        """
+        backend = self._soloist_backend
+        # librespot never takes the account over, and while a run is up Music Assistant
+        # is the device the account plays on
+        if backend is None or backend.run_active:
+            return None
+        if not alternative_available and not self._leaves_playback_elsewhere:
+            return None
+        try:
+            async with asyncio.timeout(PLAYING_ELSEWHERE_TIMEOUT):
+                playback = await self._get_data("me/player")
+        except Exception as err:  # noqa: BLE001 - see the comment below
+            # not knowing where the account plays must not keep the item from playing
+            self.logger.debug("Could not ask Spotify where this account plays: %s", err)
+            return None
+        device = playback.get("device") or {}
+        if not playback.get("is_playing") or device.get("name") == SOLOIST_DEVICE_NAME:
+            return None
+        device_name = str(device.get("name") or "another device")
+        self.logger.debug("This Spotify account plays on %s", device_name)
+        return device_name
 
     async def get_audio_stream(
         self, streamdetails: StreamDetails, seek_position: int = 0
@@ -1576,6 +1620,14 @@ class SpotifyProvider(MusicProvider):
         return backend if isinstance(backend, SoloistBackend) else None
 
     @property
+    def _leaves_playback_elsewhere(self) -> bool:
+        """Return whether playback leaves this account to a device outside Music Assistant."""
+        # the default is stated here too: get_value answers with the argument, not the
+        # entry's default, if the key was never parsed into the config
+        setting = self.config.get_value(CONF_PLAYING_ELSEWHERE, PLAYING_ELSEWHERE_TAKE_OVER)
+        return setting == PLAYING_ELSEWHERE_LEAVE_PLAYING
+
+    @property
     def _instance_storage_dir(self) -> Path:
         """Return this instance's private storage directory."""
         return Path(self.mass.storage_path) / "spotify" / self.instance_id
@@ -1844,7 +1896,7 @@ class SpotifyProvider(MusicProvider):
                     total_duration_seconds += duration_seconds
 
                 audiobook.metadata.chapters = chapters
-                audiobook.duration = int(total_duration_seconds)
+                audiobook.duration = total_duration_seconds
 
         except (MediaNotFoundError, ResourceTemporarilyUnavailable, ProviderUnavailableError) as e:
             self.logger.warning("Failed to get chapters for audiobook %s: %s", audiobook.item_id, e)

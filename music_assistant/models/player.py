@@ -1295,53 +1295,6 @@ class Player:
         """
         return self._config.get_value(key, default)
 
-    @overload
-    def get_output_config_value(
-        self, key: str, default: _ConfigValueT, *, return_type: builtins.type[_ConfigValueT] = ...
-    ) -> _ConfigValueT: ...
-
-    @overload
-    def get_output_config_value(
-        self, key: str, default: ConfigValueType = ..., *, return_type: builtins.type[_ConfigValueT]
-    ) -> _ConfigValueT: ...
-
-    @overload
-    def get_output_config_value(
-        self, key: str, default: ConfigValueType = ..., *, return_type: None = ...
-    ) -> ConfigValueType: ...
-
-    def get_output_config_value(
-        self,
-        key: str,
-        default: ConfigValueType = None,
-        *,
-        return_type: builtins.type[_ConfigValueT | ConfigValueType] | None = None,
-    ) -> _ConfigValueT | ConfigValueType:
-        """
-        Return a config value resolved on the protocol that renders the audio output.
-
-        Audio/output related settings (playback quality, output channels,
-        sample rates) live on the protocol that actually renders the audio: the
-        active audio protocol when outputting via one, otherwise the player's own
-        protocol. The output protocol's value (or its provider's entry default) takes
-        precedence; the value of the own protocol is the fallback for keys the output
-        protocol has no entry for.
-
-        :param key: The config key to retrieve.
-        :param default: Value to return when the key is not present in any config.
-        :param return_type: Optional type hint for type inference (e.g., str, int, bool).
-            Note: This parameter is used purely for static type checking and does not
-            perform runtime type validation. Callers are responsible for ensuring the
-            specified type matches the actual config value type.
-        """
-        output_protocol = self.resolve_output_protocol()
-        if output_protocol is not None and key in output_protocol.config.values:
-            return output_protocol.config.get_value(key, default)
-        own = self._own_protocol
-        if own is not None and own is not output_protocol:
-            return own.config.get_value(key, default)
-        return default
-
     def mark_state_dirty(self) -> None:
         """
         Mark the player's (final) state as dirty.

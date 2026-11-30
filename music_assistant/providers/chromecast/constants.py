@@ -5,10 +5,7 @@ from __future__ import annotations
 from music_assistant_models.config_entries import ConfigEntry
 from music_assistant_models.enums import ConfigEntryType
 
-from music_assistant.constants import (
-    CONF_ENTRY_PREFER_WAV_FOR_LIVE_SOURCES_DEFAULT_ENABLED,
-    create_sample_rates_config_entry,
-)
+from music_assistant.constants import create_sample_rates_config_entry
 
 MASS_APP_ID = "C35B0678"
 APP_MEDIA_RECEIVER = "CC1AD845"
@@ -28,6 +25,10 @@ APP_QUIT_DELAY = 10.0
 # Seconds a playing app of another party may report nothing playing, as it does while it
 # moves to another track, before that is taken as the end of its playback.
 APP_TRACK_CHANGE_TIME = 5.0
+
+# Seconds the computed start of a track within a flow stream may differ from the start the
+# receiver was told before it is told again.
+SECTION_START_TOLERANCE = 3.0
 
 # keepalive media the cast receiver plays while showing a dashboard
 DASHBOARD_KEEPALIVE_SUFFIXES = ("/dashboard-keepalive.mp4", "/keepalive.png")
@@ -64,7 +65,6 @@ SENDSPIN_CAST_BLOCKLIST: set[tuple[str, str]] = {
 }
 
 CAST_PLAYER_CONFIG_ENTRIES = (
-    CONF_ENTRY_PREFER_WAV_FOR_LIVE_SOURCES_DEFAULT_ENABLED,
     ConfigEntry(
         key=CONF_USE_MASS_APP,
         type=ConfigEntryType.BOOLEAN,

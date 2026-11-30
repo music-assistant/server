@@ -83,6 +83,9 @@ _QUICK_FADE_LADDER: tuple[tuple[float, int], ...] = ((12.0, 4), (20.0, 2))
 _CROSS_METER_MAX_BARS: int = 2
 # phrase-aligned rung set every ladder walks, largest first
 RUNG_LADDER: tuple[int, ...] = (16, 8, 4, 2, 1)
+# The tempo ramp before a blend lasts at least this long and changes at most this % per second
+_MIN_RAMP_SECONDS: float = 10.0
+_MAX_RAMP_PERCENT_PER_SECOND: float = 0.3
 
 # Deep-trim guard: a bar is protected when its low band is silent but its
 # voice/melody bands are active (cutting there beheads a sung intro)
@@ -378,7 +381,7 @@ class TrimClosingAnchorGenerator(CandidateGenerator):
         if anchor - ctx.default_anchor < self._min_gap:
             return
         # ctx.tier is decided at the early anchor; the grid can be blendable at the audible end
-        _, tier = choose_tier(ctx.outgoing, ctx.incoming, anchor)
+        _, tier = choose_tier(ctx.outgoing, ctx.incoming, anchor, ctx.incoming_opens_on_beat)
         ladder = bars_ladder(ctx, tier)
         for bars in ladder:
             yield CandidateSpec(
@@ -552,7 +555,12 @@ class CandidateFactory:
             # a re-anchored tail can downgrade the tier (shorter/irregular grid); the
             # requested bar count still reflects the old tier, so cap it at the new
             # tier's largest rung or a long overlap ships without its tempo ramp
-            _, tier = choose_tier(self._ctx.outgoing, self._ctx.incoming, tail.effective_end)
+            _, tier = choose_tier(
+                self._ctx.outgoing,
+                self._ctx.incoming,
+                tail.effective_end,
+                self._ctx.incoming_opens_on_beat,
+            )
             bars = min(spec.bars, bars_ladder(self._ctx, tier)[0])
 
         fadein_start_pos = (
@@ -775,8 +783,10 @@ class CandidateFactory:
     def _compute_tempo_steps(
         self, tail: _AnchoredTail, crossfade_duration: float
     ) -> list[tuple[float, float]]:
-        """Compute the gradual tempo ramp in the 10s window before the crossfade."""
-        stretch_duration = 10.0
+        """Compute the gradual tempo ramp before the crossfade, longer for a larger tempo gap."""
+        stretch_duration = max(
+            _MIN_RAMP_SECONDS, self._ctx.bpm_diff_percent / _MAX_RAMP_PERCENT_PER_SECOND
+        )
         crossfade_start = tail.effective_end - crossfade_duration
         # A crossfade consuming the whole audible tail leaves no room for a
         # pre-fade tempo ramp

@@ -14,8 +14,11 @@ from music_assistant_models.queue_item import QueueItem
 from music_assistant_models.streamdetails import StreamDetails
 
 from music_assistant.controllers.streams import file_stream
+from music_assistant.controllers.streams.audio_buffer import AudioBuffer
+from music_assistant.controllers.streams.controller import StreamsController
 from music_assistant.controllers.streams.file_stream import (
     HEAD_SIZE,
+    PRECISE_LENGTH_MARGIN,
     FileKey,
     FileStream,
     FileStreams,
@@ -23,6 +26,7 @@ from music_assistant.controllers.streams.file_stream import (
     mp3_frame_at,
     mp3_frame_count,
     mp3_frame_offset,
+    mp3_silent_frame,
     parse_range,
 )
 from music_assistant.helpers.ffmpeg import get_ffmpeg_args
@@ -62,12 +66,12 @@ def _file(
 
 
 def _queue_item(
-    duration: int, seek_position: int = 0, buffer: MagicMock | None = None
+    duration: float, seek_position: int = 0, buffer: MagicMock | None = None
 ) -> QueueItem:
     """
     Build a queue item with resolved stream details.
 
-    :param duration: The duration of the item, in whole seconds as a provider gives it.
+    :param duration: The duration of the item as a provider gives it.
     :param seek_position: The position the item starts at.
     :param buffer: The buffer that holds the decoded audio of the item, if any.
     """
@@ -91,7 +95,7 @@ def _buffer(
     *,
     eof: bool = True,
     has_error: bool = False,
-    source_duration: int | None = None,
+    source_duration: float | None = None,
 ) -> MagicMock:
     """
     Build a buffer that holds decoded audio from the start of a track.
@@ -802,6 +806,57 @@ def test_audio_that_ends_early_sets_the_real_size() -> None:
     assert file.size == declared - 400
 
 
+@pytest.mark.parametrize(
+    ("sample_rate", "channels", "frame", "header", "size"),
+    [
+        # the first frame of the 49 the padding comes round in has no padding
+        (44100, 2, 0, "fffbe064", 1044),
+        (44100, 2, 1, "fffbe264", 1045),
+        (44100, 2, 49, "fffbe064", 1044),
+        (44100, 1, 1, "fffbe2c4", 1045),
+        (48000, 2, 7, "fffbe464", 960),
+        (48000, 1, 7, "fffbe4c4", 960),
+    ],
+)
+def test_a_silent_frame_of_an_mp3_is_a_header_and_no_audio_data(
+    sample_rate: int, channels: int, frame: int, header: str, size: int
+) -> None:
+    """A silent frame has the size and the padding of the frame at its place in the file."""
+    silent_frame = mp3_silent_frame(frame, sample_rate, channels)
+
+    assert silent_frame[:4].hex() == header
+    assert len(silent_frame) == size
+    assert not any(silent_frame[4:])
+
+
+@pytest.mark.parametrize("output_format", [WAV_FORMAT, MP3_44K, MP3_48K])
+def test_the_silence_of_a_file_is_the_same_bytes_from_every_offset(
+    output_format: AudioFormat,
+) -> None:
+    """Silence is cut from what the file has at its offsets, up to the size it declared."""
+    rate = output_format.sample_rate
+    file = _file(5 * rate, output_format)
+    is_mp3 = output_format.content_type == ContentType.MP3
+    # two seconds into the file, which in an MP3 is inside a frame
+    start = file.header_size + 2 * file.byte_rate + 2
+
+    silence = b"".join(file.silence(start))
+
+    assert len(silence) == file.size - start
+    if is_mp3:
+        first = mp3_frame_at(start, rate)
+        frames = b"".join(
+            mp3_silent_frame(frame, rate, 2) for frame in range(first, mp3_frame_count(5 * rate))
+        )
+        assert silence == frames[start - mp3_frame_offset(first, rate) :]
+    else:
+        assert not any(silence)
+    for offset in (start + 1, start + 1044, start + 60001, file.size - 1, file.size):
+        assert b"".join(file.silence(offset)) == silence[offset - start :]
+    # in pieces of a second at most
+    assert max(len(chunk) for chunk in file.silence(start)) == file.byte_rate
+
+
 def test_a_decoded_track_declares_its_exact_length() -> None:
     """A track whose audio was decoded to its end declares that length."""
     queue_item = _queue_item(duration=60, buffer=_buffer(60.4))
@@ -817,7 +872,7 @@ def test_a_decoded_track_declares_its_exact_length() -> None:
 def test_a_track_that_is_not_decoded_yet_declares_a_second_more_than_its_duration(
     buffer: MagicMock | None,
 ) -> None:
-    """Durations are whole seconds, so a second is added rather than music cut off."""
+    """A duration in whole seconds gets a second added rather than music cut off."""
     queue_item = _queue_item(duration=60, buffer=buffer)
 
     assert declared_frames(queue_item, 48000) == 61 * 48000
@@ -861,6 +916,75 @@ def test_a_track_declares_the_duration_of_its_stream_details_when_that_is_longer
     assert declared_frames(queue_item, 44100) == seconds * 44100
 
 
+@pytest.mark.parametrize(
+    ("duration", "source_duration"),
+    [(215, 215.48), (216, 215.6), (266.3, 387.67), (215.487, 215.48)],
+    ids=[
+        "item-in-whole-seconds",
+        "item-rounded-up",
+        "source-longer-than-the-item",
+        "item-with-milliseconds-of-its-own",
+    ],
+)
+def test_the_length_a_source_reports_is_declared_with_a_small_margin(
+    duration: float, source_duration: float
+) -> None:
+    """The length a source reports to a fraction of a second needs no second on top of it."""
+    buffer = _buffer(40.0, eof=False, source_duration=source_duration)
+    queue_item = _queue_item(duration=duration, buffer=buffer)
+
+    seconds = source_duration + PRECISE_LENGTH_MARGIN
+    assert declared_frames(queue_item, 44100) == round(seconds * 44100)
+
+
+@pytest.mark.parametrize(
+    ("duration", "source_duration", "seconds"),
+    [
+        (266, 262.3, 267),
+        (216, 215.2, 217),
+        (215, 5.02, 216),
+        (215.0, 215.0, 216),
+        (215.487, None, 216.487),
+        (215.487, 5.02, 216.487),
+    ],
+    ids=[
+        "item-lists-more-than-its-source-has",
+        "item-longer-than-rounding-explains",
+        "source-reports-its-first-fragment",
+        "fraction-of-zero",
+        "milliseconds-of-the-item-alone",
+        "milliseconds-of-the-item-and-a-first-fragment",
+    ],
+)
+def test_a_longer_listed_length_or_none_from_the_source_keeps_the_second(
+    duration: float, source_duration: float | None, seconds: float
+) -> None:
+    """Only the source knows the audio that plays, so no other length is declared so closely."""
+    buffer = _buffer(40.0, eof=False, source_duration=source_duration)
+    queue_item = _queue_item(duration=duration, buffer=buffer)
+
+    assert declared_frames(queue_item, 44100) == round(seconds * 44100)
+
+
+@pytest.mark.parametrize("seek_position", [0, 45], ids=["from-its-start", "from-a-position"])
+def test_the_length_a_provider_reports_for_its_stream_is_declared_with_a_small_margin(
+    seek_position: int,
+) -> None:
+    """A provider that is the source of its audio itself tells the length no header has."""
+    queue_item = _queue_item(duration=215, seek_position=seek_position)
+    streamdetails = queue_item.streamdetails
+    assert streamdetails is not None
+    controller = MagicMock()
+    # a stream that fills no buffer has nothing that takes the length
+    StreamsController.report_source_length(controller, streamdetails, 215.487)
+    assert declared_frames(queue_item, 44100) == (216 - seek_position) * 44100
+
+    streamdetails.buffer = AudioBuffer(PCM_FORMAT)
+    StreamsController.report_source_length(controller, streamdetails, 215.487)
+    seconds = 215.487 + PRECISE_LENGTH_MARGIN - seek_position
+    assert declared_frames(queue_item, 44100) == round(seconds * 44100)
+
+
 def test_a_track_from_a_position_declares_what_its_stream_details_have_left_of_it() -> None:
     """The duration in the stream details is that of the whole item, wherever the file starts."""
     queue_item = _queue_item(duration=266, seek_position=300)
@@ -887,6 +1011,10 @@ def test_a_track_that_starts_at_a_position_declares_what_is_left_of_it() -> None
     longer = _buffer(20.0, eof=False, source_duration=387)
     queue_item = _queue_item(duration=266, seek_position=300, buffer=longer)
     assert declared_frames(queue_item, 44100) == 88 * 44100
+    # the length a source reports leaves its fraction and the margin on top of it
+    reported = _buffer(20.0, eof=False, source_duration=60.4)
+    precise = _queue_item(duration=60, seek_position=45, buffer=reported)
+    assert declared_frames(precise, 44100) == round((15.4 + PRECISE_LENGTH_MARGIN) * 44100)
 
 
 def test_a_player_keeps_three_files_at_most() -> None:

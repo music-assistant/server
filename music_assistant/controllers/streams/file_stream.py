@@ -22,6 +22,8 @@ from music_assistant.helpers.audio import create_streaming_wave_header
 from music_assistant.helpers.ffmpeg import DEFAULT_MP3_BIT_RATE
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
+
     from aiohttp import web
     from music_assistant_models.media_items import AudioFormat
     from music_assistant_models.queue_item import QueueItem
@@ -66,8 +68,24 @@ _MP3_FRAME_SLOTS: Final[int] = 144 * DEFAULT_MP3_BIT_RATE * 1000
 # 44.1 kHz and every 0.12 seconds (4800 bytes) at 48 kHz.
 MP3_BLOCK_FRAMES: Final[dict[int, int]] = {44100: 49, 48000: 5}
 
+# The bit rates in kbit/s and the sample rates a frame of an MP3 can have, each at the
+# number its header names it with.
+_MP3_BIT_RATES: Final = (0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320)
+_MP3_SAMPLE_RATES: Final = (44100, 48000, 32000)
+
 # The last bytes of an MP3 file, where a renderer looks for an ID3v1 tag.
 ID3V1_TAG_SIZE: Final[int] = 128
+
+# Seconds a file declares on top of the length its source reports to a fraction of a second.
+# A source can decode to a little more audio than that: ffmpeg reports the length in
+# hundredths of a second, and what it decodes was measured up to 5 ms longer.
+PRECISE_LENGTH_MARGIN: Final[float] = 0.1
+
+# The most silence a file is filled up with, in seconds. Ending a file early costs a player
+# that needs its files complete the audio it still holds, which is about that much, so a file
+# that misses less is filled up. One that misses more ends where its audio does: its item
+# lists far more than the audio that plays has, as a preview of a track does.
+MAX_FILL_SECONDS: Final[int] = 10
 
 # The track that plays and its neighbours.
 MAX_FILES_PER_PLAYER: Final[int] = 3
@@ -105,10 +123,11 @@ def declared_frames(queue_item: QueueItem, sample_rate: int) -> int:
     """
     Return the length a file declares for a queue item, in frames.
 
-    Exact once the whole item has been decoded. Else the longest of the item's duration,
-    the duration in its stream details and the length its source reports, plus one second:
-    all are whole seconds, and a file that is declared too long only ends early while one
-    that is declared too short cuts music.
+    Exact once the whole item has been decoded. Else the length its source reports to a
+    fraction of a second plus a small margin, unless the item's duration or the one in its
+    stream details says there is more. Else the longest of the three plus one second: a
+    file that is declared too long only ends early while one that is declared too short
+    cuts music.
 
     :param queue_item: The queue item, with its stream details resolved.
     :param sample_rate: Sample rate of the file.
@@ -123,7 +142,14 @@ def declared_frames(queue_item: QueueItem, sample_rate: int) -> int:
     else:
         # the item can list a shorter duration than the audio that plays has
         source_duration = buffer.source_duration if buffer is not None else None
-        seconds = max(queue_item.duration, streamdetails.duration or 0, source_duration or 0) + 1
+        longest = max(queue_item.duration, streamdetails.duration or 0, source_duration or 0)
+        # only the source reports the length of the audio that plays; the other two can be
+        # those of another version of the song. With a fraction it is precise, and it stands
+        # when neither of them is longer than rounding it to the nearest second explains
+        if source_duration and source_duration % 1 and source_duration >= longest - 0.5:
+            seconds = source_duration + PRECISE_LENGTH_MARGIN
+        else:
+            seconds = longest + 1
     return max(round((seconds - int(streamdetails.seek_position)) * sample_rate), 0)
 
 
@@ -160,6 +186,32 @@ def mp3_frame_at(offset: int, sample_rate: int) -> int:
     """
     fraction = _MP3_FRAME_SLOTS % sample_rate
     return (offset * sample_rate + fraction) // _MP3_FRAME_SLOTS
+
+
+def mp3_silent_frame(frame: int, sample_rate: int, channels: int) -> bytes:
+    """
+    Return a frame of an MP3 file that holds silence.
+
+    :param frame: Number of the frame, 0 for the first.
+    :param sample_rate: Sample rate of the file.
+    :param channels: Number of channels of the file.
+    """
+    size = mp3_frame_offset(frame + 1, sample_rate) - mp3_frame_offset(frame, sample_rate)
+    padded = size - _MP3_FRAME_SLOTS // sample_rate
+    header = bytes(
+        (
+            # MPEG-1 layer 3 without a checksum
+            0xFF,
+            0xFB,
+            _MP3_BIT_RATES.index(DEFAULT_MP3_BIT_RATE) << 4
+            | _MP3_SAMPLE_RATES.index(sample_rate) << 2
+            | padded << 1,
+            # mono or joint stereo, marked as the encoder marks its own frames of silence
+            0xC4 if channels == 1 else 0x64,
+        )
+    )
+    # side information of zeros says the frame has no audio data, which decodes to silence
+    return header + bytes(size - len(header))
 
 
 def is_connected(request: web.Request) -> bool:
@@ -207,6 +259,8 @@ class FileStream:
         """
         self.pcm_format = pcm_format
         self.output_format = output_format
+        # the length of the audio the file declares, in seconds
+        self.seconds = frames / output_format.sample_rate
         self._is_mp3 = output_format.content_type == ContentType.MP3
         # the format an encode of the file is asked for, and the arguments of its encoder
         self.encode_format = copy(output_format)
@@ -229,6 +283,8 @@ class FileStream:
         self.size = self._size_of(frames)
         # the sizes the file had before its audio ended short of them
         self._earlier_sizes: list[int] = []
+        # where the audio ended, in a file that is silence from there up to its size
+        self.audio_end: int | None = None
         self._head_start = head_start
         self._first_request = time.monotonic()
         # the request an encode of this file runs for, by the address it comes from
@@ -392,6 +448,27 @@ class FileStream:
         if size < self.size:
             self._earlier_sizes.append(self.size)
             self.size = size
+
+    def silence(self, offset: int) -> Iterator[bytes]:
+        """
+        Yield the file as silence, from an offset up to its size.
+
+        :param offset: Offset in the file of the first byte to yield.
+        """
+        rate = self.output_format.sample_rate
+        for start in range(offset, self.size, self.byte_rate):
+            length = min(self.byte_rate, self.size - start)
+            if not self._is_mp3:
+                yield bytes(length)
+                continue
+            # the frames the file has there, cut to the bytes that are asked
+            first = mp3_frame_at(start, rate)
+            frames = b"".join(
+                mp3_silent_frame(frame, rate, self.output_format.channels)
+                for frame in range(first, mp3_frame_at(start + length - 1, rate) + 1)
+            )
+            skip = start - mp3_frame_offset(first, rate)
+            yield frames[skip : skip + length]
 
     def close(self) -> None:
         """Give up what the file keeps of the stream it is cut from."""

@@ -199,7 +199,7 @@ class SendspinMultiChannelPlayer(SendspinPlayer):
         rates = {
             (fmt.sample_rate, fmt.bit_depth)
             for _, role in self._speaker_roles()
-            for fmt in self._top_codec_formats(role)
+            for fmt in self._codec_formats(role)
         }
         return sorted(rates) if rates else [(44100, 16)]
 

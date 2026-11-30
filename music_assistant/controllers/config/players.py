@@ -50,12 +50,12 @@ from music_assistant.constants import (
     CONF_ENTRY_PLAYER_ICON_GROUP,
     CONF_ENTRY_POWER_CONTROL_CUTS_POWER,
     CONF_ENTRY_POWER_ON_STARTUP_TIME,
-    CONF_ENTRY_PREFER_WAV_FOR_LIVE_SOURCES,
     CONF_ENTRY_SAMPLE_RATES,
     CONF_ENTRY_TTS_PRE_ANNOUNCE,
     CONF_EXPOSE_PLAYER_TO_HA,
     CONF_HIDE_IN_UI,
     CONF_ICON,
+    CONF_LIVE_SOURCE_PLAYBACK_QUALITY,
     CONF_MUTE_CONTROL,
     CONF_PLAYBACK_QUALITY,
     CONF_PLAYER_PROTOCOLS,
@@ -69,12 +69,15 @@ from music_assistant.constants import (
     CONF_PROTOCOL_KEY_SPLITTER,
     CONF_PROTOCOL_OFF_BY_DEFAULT,
     CONF_PROVIDERS,
+    CONF_RADIO_PLAYBACK_QUALITY,
     CONF_SESSION_ONLY,
     CONF_UNDERLYING_PLAYER_ID,
     CONF_VOLUME_CONTROL,
+    FOLLOW_THE_STATION,
     NATIVE_PRIORITY,
     NON_HTTP_PROVIDERS,
     PLAYER_CONTROL_PROTOCOL,
+    SAME_AS_PLAYBACK_QUALITY,
     PlaybackQuality,
 )
 from music_assistant.controllers.config.constants import (
@@ -106,6 +109,13 @@ if TYPE_CHECKING:
 
 
 LOGGER = logging.getLogger(__name__)
+
+# the entries that lead the settings of a protocol, in this order
+LEADING_PROTOCOL_ENTRY_KEYS = (
+    CONF_PLAYBACK_QUALITY,
+    CONF_RADIO_PLAYBACK_QUALITY,
+    CONF_LIVE_SOURCE_PLAYBACK_QUALITY,
+)
 
 
 def _first_enabled_control_value(options: list[ConfigValueOption]) -> ConfigValueType:
@@ -1290,18 +1300,25 @@ class PlayerConfigMixin:
             default_entries = []
         else:
             # default output/audio related entries
-            default_entries = [
-                # output channel is always configurable per player(protocol)
-                CONF_ENTRY_OUTPUT_CHANNELS
-            ]
+            default_entries = []
+            if not player.underlying_protocol_id:
+                # output channel is configurable per player(protocol), a protocol that rides
+                # on another one plays the output channels of that protocol
+                default_entries.append(CONF_ENTRY_OUTPUT_CHANNELS)
             if player.playback_quality_codecs:
-                default_entries.append(_create_playback_quality_config_entry(player))
+                default_entries.append(create_playback_quality_config_entry(player))
             if is_http_based_player_protocol:
                 # for http based players we can add the http streaming related entries
-                default_entries += [
-                    CONF_ENTRY_PREFER_WAV_FOR_LIVE_SOURCES,
-                    CONF_ENTRY_ENABLE_ICY_METADATA,
-                ]
+                live_source_codecs = player.live_source_codecs
+                # left out where it has one outcome only, the one format the player plays
+                if (
+                    len(live_source_codecs) > 1
+                    or live_source_codecs != player.playback_quality_codecs
+                ):
+                    default_entries.append(_create_live_source_quality_config_entry(player))
+                if len(player.playback_quality_codecs) > 1:
+                    default_entries.append(_create_radio_quality_config_entry(player))
+                default_entries.append(CONF_ENTRY_ENABLE_ICY_METADATA)
                 # only inject the sample-rates config when the player can't declare its rates itself
                 if not player.declares_supported_sample_rates:
                     default_entries.append(CONF_ENTRY_SAMPLE_RATES)
@@ -1322,7 +1339,16 @@ class PlayerConfigMixin:
         players_keys = {entry.key for entry in player_entries}
         # filter out any default entries that are already provided by the player
         default_entries = [entry for entry in default_entries if entry.key not in players_keys]
-        return [*player_entries, *default_entries]
+        entries = [*player_entries, *default_entries]
+        # the sort is stable, so every other entry keeps its place behind the leading ones
+        entries.sort(
+            key=lambda entry: (
+                LEADING_PROTOCOL_ENTRY_KEYS.index(entry.key)
+                if entry.key in LEADING_PROTOCOL_ENTRY_KEYS
+                else len(LEADING_PROTOCOL_ENTRY_KEYS)
+            )
+        )
+        return entries
 
     def _get_default_player_config_entries(self, player: Player) -> list[ConfigEntry]:
         """
@@ -1959,7 +1985,7 @@ class PlayerConfigMixin:
         return values
 
 
-def _create_playback_quality_config_entry(player: PlayerProtocol) -> ConfigEntry:
+def create_playback_quality_config_entry(player: PlayerProtocol) -> ConfigEntry:
     """
     Return the playback quality entry of a protocol, listing the levels it cannot play as disabled.
 
@@ -1975,5 +2001,58 @@ def _create_playback_quality_config_entry(player: PlayerProtocol) -> ConfigEntry
         ],
         default_value=player.default_playback_quality.value,
         category="protocol_generic",
+        requires_reload=True,
+    )
+
+
+def _create_live_source_quality_config_entry(player: PlayerProtocol) -> ConfigEntry:
+    """
+    Return the playback quality entry for live sources, with what the protocol cannot do disabled.
+
+    :param player: The protocol object.
+    """
+    codecs = player.live_source_codecs
+    default = player.default_live_source_quality
+    return ConfigEntry(
+        key=CONF_LIVE_SOURCE_PLAYBACK_QUALITY,
+        type=ConfigEntryType.STRING,
+        options=[
+            ConfigValueOption(
+                SAME_AS_PLAYBACK_QUALITY,
+                disabled=not player.live_sources_can_follow_playback_quality,
+            ),
+            *(
+                ConfigValueOption(level.value, disabled=level not in codecs)
+                for level in PlaybackQuality
+            ),
+        ],
+        default_value=SAME_AS_PLAYBACK_QUALITY if default is None else default.value,
+        category="protocol_generic",
+        advanced=True,
+        requires_reload=True,
+    )
+
+
+def _create_radio_quality_config_entry(player: PlayerProtocol) -> ConfigEntry:
+    """
+    Return the playback quality entry for radio, with the levels the protocol cannot play disabled.
+
+    :param player: The protocol object.
+    """
+    codecs = player.playback_quality_codecs
+    return ConfigEntry(
+        key=CONF_RADIO_PLAYBACK_QUALITY,
+        type=ConfigEntryType.STRING,
+        options=[
+            ConfigValueOption(FOLLOW_THE_STATION),
+            ConfigValueOption(SAME_AS_PLAYBACK_QUALITY),
+            *(
+                ConfigValueOption(level.value, disabled=level not in codecs)
+                for level in PlaybackQuality
+            ),
+        ],
+        default_value=FOLLOW_THE_STATION,
+        category="protocol_generic",
+        advanced=True,
         requires_reload=True,
     )
