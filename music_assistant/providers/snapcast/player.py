@@ -198,6 +198,49 @@ class SnapCastPlayer(PlayerProtocol):
 
         return PlaybackState.PLAYING
 
+    @property
+    def active_snap_ma_stream(self) -> SnapcastMAStream | None:
+        """Return the MA stream source of the active group."""
+        grp = self.snap_client.group
+        if grp is None or grp.stream is None:
+            return None
+
+        if grp.stream == "default":
+            return None
+
+        return self.snap_provider.get_snap_ma_stream(grp.stream)
+
+    @property
+    def snap_group_name(self) -> str:
+        """Return the name of the active group."""
+        snap_group = self.snap_client.group
+        if snap_group is None:
+            return ""
+        return snap_group.name
+
+    @property
+    def current_media(self) -> PlayerMedia | None:
+        """Return the current media being played by the player."""
+        if snap_ma_stream := self.active_snap_ma_stream:
+            return snap_ma_stream.media
+        return None
+
+    @property
+    def active_source(self) -> str | None:
+        """Return the (id of) the active source of the player."""
+        grp = self.snap_client.group
+        if grp is None or grp.stream is None:
+            return None
+
+        if grp.stream == "default":
+            return None
+
+        if ma_stream := self.snap_provider.get_snap_ma_stream(grp.stream):
+            return ma_stream.source_id
+
+        # external snapcast stream
+        return grp.stream or None
+
     def setup(self) -> None:
         """Set up player."""
         self._attr_name = self.snap_client.friendly_name
@@ -500,13 +543,13 @@ class SnapCastPlayer(PlayerProtocol):
         """Remove the client from the snapserver when it is deleted."""
         await self.snap_provider.remove_client(self.protocol_id)
 
-    def _handle_player_update(self, snap_client: SnapclientProto) -> None:
-        """Forward snap_client updates."""
-        self.poke_player_update()
-
     def poke_player_update(self) -> None:
         """Signal that a player state update should be processed."""
         self._poke_evt.set()
+
+    def _handle_player_update(self, snap_client: SnapclientProto) -> None:
+        """Forward snap_client updates."""
+        self.poke_player_update()
 
     async def _player_update_worker(self) -> None:
         """Aggregate and process player state update requests."""
@@ -636,49 +679,6 @@ class SnapCastPlayer(PlayerProtocol):
 
         # finally notify state update once
         return True
-
-    @property
-    def active_snap_ma_stream(self) -> SnapcastMAStream | None:
-        """Return the MA stream source of the active group."""
-        grp = self.snap_client.group
-        if grp is None or grp.stream is None:
-            return None
-
-        if grp.stream == "default":
-            return None
-
-        return self.snap_provider.get_snap_ma_stream(grp.stream)
-
-    @property
-    def snap_group_name(self) -> str:
-        """Return the name of the active group."""
-        snap_group = self.snap_client.group
-        if snap_group is None:
-            return ""
-        return snap_group.name
-
-    @property
-    def current_media(self) -> PlayerMedia | None:
-        """Return the current media being played by the player."""
-        if snap_ma_stream := self.active_snap_ma_stream:
-            return snap_ma_stream.media
-        return None
-
-    @property
-    def active_source(self) -> str | None:
-        """Return the (id of) the active source of the player."""
-        grp = self.snap_client.group
-        if grp is None or grp.stream is None:
-            return None
-
-        if grp.stream == "default":
-            return None
-
-        if ma_stream := self.snap_provider.get_snap_ma_stream(grp.stream):
-            return ma_stream.source_id
-
-        # external snapcast stream
-        return grp.stream or None
 
     def _is_alive(self) -> bool:
         """

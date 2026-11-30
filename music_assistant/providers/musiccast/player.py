@@ -582,62 +582,6 @@ class MusicCastPlayer(PlayerProtocol):
             assert isinstance(self.provider, MusicCastProvider)
         await self.provider.forget_player(self.protocol_id)
 
-    def _maybe_advance_on_track_end(self) -> None:
-        """Schedule a queue advance if the device went idle at end of track."""
-        # The device sometimes drops the queued NextURI and stops instead of
-        # transitioning. Recover by calling next() on the queue. Gated by a
-        # per-player config so users who don't want the safety net can opt out.
-        _prev_state = self._last_playback_state
-        self._last_playback_state = self._attr_playback_state
-        if self._attr_playback_state == PlaybackState.PLAYING:
-            if self._attr_elapsed_time is not None:
-                self._last_playing_elapsed_time = self._attr_elapsed_time
-            return
-        if (
-            _prev_state != PlaybackState.PLAYING
-            or self._attr_playback_state != PlaybackState.IDLE
-            or self.upnp_update_helper is None
-            or not self.upnp_update_helper.controlled_by_mass
-        ):
-            return
-        if not bool(
-            self.mass.config.get_protocol_value(
-                self.protocol_id, CONF_PLAYER_AUTO_ADVANCE, default=True
-            )
-        ):
-            return
-        queue = self.mass.player_queues.get(self._queue_id) if self._queue_id else None
-        if queue is None or queue.current_item is None or queue.next_item is None:
-            return
-        _duration = queue.current_item.duration or 0
-        # only act within 4 s of track duration to minimise hijacking a user stop
-        if not _duration or self._last_playing_elapsed_time < _duration - 4:
-            return
-        self.mass.call_later(
-            3,
-            self._advance_queue_after_idle,
-            queue.current_item.queue_item_id,
-            task_id=f"musiccast_advance_after_idle_{self.protocol_id}",
-        )
-
-    async def _advance_queue_after_idle(self, expected_current_item_id: str) -> None:
-        """Advance the queue if the player is still idle on the same item."""
-        if self._attr_playback_state != PlaybackState.IDLE:
-            return
-        queue = self.mass.player_queues.get(self._queue_id) if self._queue_id else None
-        if queue is None or not queue.active:
-            return
-        if (
-            queue.current_item is None
-            or queue.current_item.queue_item_id != expected_current_item_id
-        ):
-            return
-        if queue.next_item is None:
-            return
-        self.logger.debug("Advancing queue to next item after end-of-track idle")
-        with self.mass.players.without_member_power_on():
-            await self.mass.player_queues.next(queue.queue_id)
-
     @property
     def synced_to(self) -> str | None:
         """
@@ -651,119 +595,6 @@ class MusicCastPlayer(PlayerProtocol):
             server_id = self._get_player_id_from_zone_device(self.zone_device.group_server)
             return server_id if server_id != self.protocol_id else None
         return None
-
-    async def _cmd_run(self, fun: Callable[..., Coroutine[Any, Any, None]], *args: Any) -> None:
-        """Help function for all player cmds."""
-        try:
-            await fun(*args)
-        except MusicCastConnectionException:
-            # should go to provider here.
-            await self._set_player_unavailable()
-        except MusicCastGroupException:
-            # can happen, user shall try again.
-            ...
-
-    async def _handle_zone_grouping(self, zone_player: MusicCastZoneDevice) -> None:
-        """
-        Handle zone grouping.
-
-        If a device has multiple zones, only a single zone can be net controlled.
-        If another zone wants to join the group, the current net zone has to switch
-        its input to a non-net one and optionally turn off.
-
-        This methods targets another zone of this players physical device!
-        """
-        # this is not this player's id
-        player_id = self._get_player_id_from_zone_device(zone_player)
-        assert player_id is not None  # for TYPE_CHECKING
-
-        mass_player = self.provider.get_protocol(player_id)
-        if mass_player is None:
-            # Do not assert here, should the player not yet exist
-            return
-
-        # skip zone handling if player is disabled globally
-        if not self.mass.players.wants_protocol(player_id):
-            self.logger.debug("Ignoring zone handling for disabled player %s.", player_id)
-            return
-
-        # skip zone handling if disabled via setting
-        if mass_player.get_config_value(CONF_PLAYER_HANDLE_SOURCE_DISABLED):
-            self.logger.debug("Ignoring zone handling for player %s.", player_id)
-            return
-
-        self.logger.debug("Handling zone for player %s.", player_id)
-
-        _source = mass_player.get_config_value(CONF_PLAYER_SWITCH_SOURCE_NON_NET, return_type=str)
-        # verify that this source actually exists and is non net
-        _allowed_sources = self._get_allowed_sources_zone_switch(zone_player)
-        if not _allowed_sources:
-            raise PlayerCommandFailed(
-                f"The player {mass_player.display_name} lacks a non-net source to switch to."
-            )
-        if _source not in _allowed_sources:
-            msg = (
-                "The switch source you specified for "
-                f"{mass_player.display_name or mass_player.name}"
-                " is not allowed. "
-                f"The source must be any of: {', '.join(sorted(_allowed_sources))} "
-                "Will use the first available source."
-            )
-            self.logger.error(msg)
-            # same order as the default of the config entry
-            assert zone_player.zone_data is not None  # for type checking
-            _source = next(
-                source for source in zone_player.zone_data.input_list if source in _allowed_sources
-            )
-
-        await mass_player.select_source(_source)
-        _turn_off = mass_player.get_config_value(CONF_PLAYER_TURN_OFF_ON_LEAVE, return_type=bool)
-        if _turn_off:
-            await asyncio.sleep(2)
-            await mass_player.power(powered=False)
-
-    def _get_player_id_from_zone_device(self, zone_player: MusicCastZoneDevice) -> str:
-        device_id = zone_player.physical_device.device.data.device_id
-        assert device_id is not None
-        return f"{device_id}{PLAYER_ZONE_SPLITTER}{zone_player.zone_name}"
-
-    def _get_allowed_sources_zone_switch(self, zone_player: MusicCastZoneDevice) -> set[str]:
-        """Return non net sources for a zone player."""
-        assert zone_player.zone_data is not None, "zone data missing"
-        _input_sources: set[str] = set(zone_player.zone_data.input_list)
-        _net_sources = set(MC_NETUSB_SOURCE_IDS)
-        _net_sources.add(MC_SOURCE_MC_LINK)  # mc grouping source
-        _net_sources.add(MC_SOURCE_MAIN_SYNC)  # main zone sync
-        return _input_sources.difference(_net_sources)
-
-    async def _set_player_unavailable(self) -> None:
-        """Set this player and associated zone players unavailable."""
-        self.logger.debug("Player %s became unavailable.", self.display_name)
-
-        if TYPE_CHECKING:
-            assert isinstance(self.provider, MusicCastProvider)
-
-        # UDP polling is stopped but the physical device stays registered so
-        # the next poll can recover it.
-        self.physical_device.disable_polling()
-
-        # no update_lock: _cmd_run can call this while play_media already holds it
-        self._attr_available = False
-        self.update_state()
-
-        for zone_device in self.zone_device.other_zones:
-            if zone_device_player := self.provider.get_protocol(
-                self._get_player_id_from_zone_device(zone_device)
-            ):
-                assert isinstance(zone_device_player, MusicCastPlayer)  # for type checking
-                zone_device_player._attr_available = False
-                zone_device_player.update_state()
-
-    async def _set_player_available(self) -> None:
-        """Re-enable UDP polling after recovery."""
-        self.logger.debug("Player %s became available again.", self.display_name)
-        if self.physical_device.device.device.transport is None:
-            await self.physical_device.enable_polling()
 
     async def poll(self) -> None:
         """Poll player."""
@@ -799,14 +630,6 @@ class MusicCastPlayer(PlayerProtocol):
                     assert isinstance(zone_device_player, MusicCastPlayer)  # for type checking
                     async with zone_device_player.update_lock:
                         await zone_device_player.set_dynamic_attributes()
-
-    def _non_async_udp_callback(self, physical_device: MusicCastPhysicalDevice) -> None:
-        """Call on UDP updates."""
-        self.mass.create_task(self._async_udp_callback(), eager_start=False)
-
-    async def _async_udp_callback(self) -> None:
-        async with self.update_lock:
-            await self.set_dynamic_attributes()
 
     async def power(self, powered: bool) -> None:
         """Power command."""
@@ -1139,6 +962,183 @@ class MusicCastPlayer(PlayerProtocol):
         )
 
         return base_entries + zone_entries + [auto_advance_entry] + PLAYER_CONFIG_ENTRIES
+
+    def _maybe_advance_on_track_end(self) -> None:
+        """Schedule a queue advance if the device went idle at end of track."""
+        # The device sometimes drops the queued NextURI and stops instead of
+        # transitioning. Recover by calling next() on the queue. Gated by a
+        # per-player config so users who don't want the safety net can opt out.
+        _prev_state = self._last_playback_state
+        self._last_playback_state = self._attr_playback_state
+        if self._attr_playback_state == PlaybackState.PLAYING:
+            if self._attr_elapsed_time is not None:
+                self._last_playing_elapsed_time = self._attr_elapsed_time
+            return
+        if (
+            _prev_state != PlaybackState.PLAYING
+            or self._attr_playback_state != PlaybackState.IDLE
+            or self.upnp_update_helper is None
+            or not self.upnp_update_helper.controlled_by_mass
+        ):
+            return
+        if not bool(
+            self.mass.config.get_protocol_value(
+                self.protocol_id, CONF_PLAYER_AUTO_ADVANCE, default=True
+            )
+        ):
+            return
+        queue = self.mass.player_queues.get(self._queue_id) if self._queue_id else None
+        if queue is None or queue.current_item is None or queue.next_item is None:
+            return
+        _duration = queue.current_item.duration or 0
+        # only act within 4 s of track duration to minimise hijacking a user stop
+        if not _duration or self._last_playing_elapsed_time < _duration - 4:
+            return
+        self.mass.call_later(
+            3,
+            self._advance_queue_after_idle,
+            queue.current_item.queue_item_id,
+            task_id=f"musiccast_advance_after_idle_{self.protocol_id}",
+        )
+
+    async def _advance_queue_after_idle(self, expected_current_item_id: str) -> None:
+        """Advance the queue if the player is still idle on the same item."""
+        if self._attr_playback_state != PlaybackState.IDLE:
+            return
+        queue = self.mass.player_queues.get(self._queue_id) if self._queue_id else None
+        if queue is None or not queue.active:
+            return
+        if (
+            queue.current_item is None
+            or queue.current_item.queue_item_id != expected_current_item_id
+        ):
+            return
+        if queue.next_item is None:
+            return
+        self.logger.debug("Advancing queue to next item after end-of-track idle")
+        with self.mass.players.without_member_power_on():
+            await self.mass.player_queues.next(queue.queue_id)
+
+    async def _cmd_run(self, fun: Callable[..., Coroutine[Any, Any, None]], *args: Any) -> None:
+        """Help function for all player cmds."""
+        try:
+            await fun(*args)
+        except MusicCastConnectionException:
+            # should go to provider here.
+            await self._set_player_unavailable()
+        except MusicCastGroupException:
+            # can happen, user shall try again.
+            ...
+
+    async def _handle_zone_grouping(self, zone_player: MusicCastZoneDevice) -> None:
+        """
+        Handle zone grouping.
+
+        If a device has multiple zones, only a single zone can be net controlled.
+        If another zone wants to join the group, the current net zone has to switch
+        its input to a non-net one and optionally turn off.
+
+        This methods targets another zone of this players physical device!
+        """
+        # this is not this player's id
+        player_id = self._get_player_id_from_zone_device(zone_player)
+        assert player_id is not None  # for TYPE_CHECKING
+
+        mass_player = self.provider.get_protocol(player_id)
+        if mass_player is None:
+            # Do not assert here, should the player not yet exist
+            return
+
+        # skip zone handling if player is disabled globally
+        if not self.mass.players.wants_protocol(player_id):
+            self.logger.debug("Ignoring zone handling for disabled player %s.", player_id)
+            return
+
+        # skip zone handling if disabled via setting
+        if mass_player.get_config_value(CONF_PLAYER_HANDLE_SOURCE_DISABLED):
+            self.logger.debug("Ignoring zone handling for player %s.", player_id)
+            return
+
+        self.logger.debug("Handling zone for player %s.", player_id)
+
+        _source = mass_player.get_config_value(CONF_PLAYER_SWITCH_SOURCE_NON_NET, return_type=str)
+        # verify that this source actually exists and is non net
+        _allowed_sources = self._get_allowed_sources_zone_switch(zone_player)
+        if not _allowed_sources:
+            raise PlayerCommandFailed(
+                f"The player {mass_player.display_name} lacks a non-net source to switch to."
+            )
+        if _source not in _allowed_sources:
+            msg = (
+                "The switch source you specified for "
+                f"{mass_player.display_name or mass_player.name}"
+                " is not allowed. "
+                f"The source must be any of: {', '.join(sorted(_allowed_sources))} "
+                "Will use the first available source."
+            )
+            self.logger.error(msg)
+            # same order as the default of the config entry
+            assert zone_player.zone_data is not None  # for type checking
+            _source = next(
+                source for source in zone_player.zone_data.input_list if source in _allowed_sources
+            )
+
+        await mass_player.select_source(_source)
+        _turn_off = mass_player.get_config_value(CONF_PLAYER_TURN_OFF_ON_LEAVE, return_type=bool)
+        if _turn_off:
+            await asyncio.sleep(2)
+            await mass_player.power(powered=False)
+
+    def _get_player_id_from_zone_device(self, zone_player: MusicCastZoneDevice) -> str:
+        device_id = zone_player.physical_device.device.data.device_id
+        assert device_id is not None
+        return f"{device_id}{PLAYER_ZONE_SPLITTER}{zone_player.zone_name}"
+
+    def _get_allowed_sources_zone_switch(self, zone_player: MusicCastZoneDevice) -> set[str]:
+        """Return non net sources for a zone player."""
+        assert zone_player.zone_data is not None, "zone data missing"
+        _input_sources: set[str] = set(zone_player.zone_data.input_list)
+        _net_sources = set(MC_NETUSB_SOURCE_IDS)
+        _net_sources.add(MC_SOURCE_MC_LINK)  # mc grouping source
+        _net_sources.add(MC_SOURCE_MAIN_SYNC)  # main zone sync
+        return _input_sources.difference(_net_sources)
+
+    async def _set_player_unavailable(self) -> None:
+        """Set this player and associated zone players unavailable."""
+        self.logger.debug("Player %s became unavailable.", self.display_name)
+
+        if TYPE_CHECKING:
+            assert isinstance(self.provider, MusicCastProvider)
+
+        # UDP polling is stopped but the physical device stays registered so
+        # the next poll can recover it.
+        self.physical_device.disable_polling()
+
+        # no update_lock: _cmd_run can call this while play_media already holds it
+        self._attr_available = False
+        self.update_state()
+
+        for zone_device in self.zone_device.other_zones:
+            if zone_device_player := self.provider.get_protocol(
+                self._get_player_id_from_zone_device(zone_device)
+            ):
+                assert isinstance(zone_device_player, MusicCastPlayer)  # for type checking
+                zone_device_player._attr_available = False
+                zone_device_player.update_state()
+
+    async def _set_player_available(self) -> None:
+        """Re-enable UDP polling after recovery."""
+        self.logger.debug("Player %s became available again.", self.display_name)
+        if self.physical_device.device.device.transport is None:
+            await self.physical_device.enable_polling()
+
+    def _non_async_udp_callback(self, physical_device: MusicCastPhysicalDevice) -> None:
+        """Call on UDP updates."""
+        self.mass.create_task(self._async_udp_callback(), eager_start=False)
+
+    async def _async_udp_callback(self) -> None:
+        async with self.update_lock:
+            await self.set_dynamic_attributes()
 
     def _is_in_group(self, zone_device: MusicCastZoneDevice) -> bool:
         return zone_device is self.zone_device or zone_device.is_part_of_group(self.zone_device)
