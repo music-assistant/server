@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from types import MethodType
 from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import AsyncMock, MagicMock
 
@@ -9,6 +10,8 @@ import pytest
 from music_assistant_models.enums import MediaType
 from music_assistant_models.errors import UnsupportedFeaturedException
 
+from music_assistant.controllers.cache import CacheController
+from music_assistant.controllers.cache.constants import BYPASS_CACHE
 from music_assistant.controllers.music.constants import RADIO_TRACK_MAX_DURATION_SECS
 from music_assistant.providers.radio_playlist import RadioPlaylistProvider
 
@@ -266,3 +269,28 @@ async def test_multiple_track_seeds_skip_neighborhood_widening() -> None:
     similar_tracks = cast("Any", prov.mass.music.tracks.similar_tracks)
     called_item_ids = {call.args[0] for call in similar_tracks.await_args_list}
     assert called_item_ids == {"a", "b"}
+
+
+@pytest.mark.asyncio
+async def test_lookups_use_the_cache_inside_a_bypassing_caller() -> None:
+    """A caller's cache bypass does not reach the seed and similar-track lookups."""
+    seen_bypass: list[bool] = []
+
+    async def _seed_tracks(_item: MagicMock) -> list[MagicMock]:
+        seen_bypass.append(BYPASS_CACHE.get())
+        return [_track("b1")]
+
+    async def _similar(*_args: Any, **_kwargs: Any) -> list[MagicMock]:
+        seen_bypass.append(BYPASS_CACHE.get())
+        return [_track("sim1")]
+
+    prov = _make_provider({}, [])
+    mass = cast("MagicMock", prov.mass)
+    mass.player_queues.get_tracks_for_playback = AsyncMock(side_effect=_seed_tracks)
+    mass.music.tracks.similar_tracks = AsyncMock(side_effect=_similar)
+    mass.cache.handle_refresh = MethodType(CacheController.handle_refresh, mass.cache)
+
+    async with mass.cache.handle_refresh(True):
+        await prov.get_dynamic_tracks([_seed(MediaType.PLAYLIST, "p1")])
+
+    assert seen_bypass == [False, False]

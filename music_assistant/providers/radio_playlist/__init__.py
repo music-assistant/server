@@ -132,6 +132,25 @@ class RadioPlaylistProvider(PluginProvider):
         :param preferred_provider_instances: Provider instance IDs preferred for similar lookups.
         :raises UnsupportedFeaturedException: When no base tracks could be derived from any seed.
         """
+        # the mix is fresh through its own random sampling, so a caller's cache bypass (a queue
+        # refill of a dynamic playlist) must not reach the seed and similar-track lookups
+        async with self.mass.cache.handle_refresh(False):
+            return await self._generate_dynamic_tracks(
+                seeds,
+                include_base_tracks=include_base_tracks,
+                target_size=target_size,
+                preferred_provider_instances=preferred_provider_instances,
+            )
+
+    async def _generate_dynamic_tracks(
+        self,
+        seeds: list[MediaItemType],
+        *,
+        include_base_tracks: bool,
+        target_size: int,
+        preferred_provider_instances: list[str] | None,
+    ) -> list[Track]:
+        """Generate the dynamic track pool, as described on `get_dynamic_tracks`."""
         seen: set[Track] = set()
         available_base_tracks: list[Track] = []
         for seed in random.sample(seeds, len(seeds)):
