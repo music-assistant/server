@@ -6,7 +6,7 @@ import asyncio
 import logging
 import re
 from collections.abc import Callable
-from contextlib import aclosing, suppress
+from contextlib import aclosing
 from copy import deepcopy
 from dataclasses import dataclass, field
 from ipaddress import IPv4Address, ip_address
@@ -21,7 +21,6 @@ from aiosendspin.models.player import ClientHelloPlayerSupport, SupportedAudioFo
 from aiosendspin.models.types import (
     AudioCodec,
     GoodbyeReason,
-    ManagementResult,
     PairAbortReason,
     PairingCodeFormat,
     PairMethod,
@@ -131,7 +130,6 @@ from music_assistant.providers.sendspin.helpers import (
     SecurityActionError,
     effective_pair_methods,
     error_alert,
-    speaks_legacy_wire,
 )
 from music_assistant.providers.sendspin.local_pair import LocalAutoPairer
 from music_assistant.providers.sendspin.multi_channel import (
@@ -154,16 +152,11 @@ from music_assistant.providers.sendspin.security import (
 from music_assistant.providers.sendspin.sources import SendspinSources
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, Awaitable, Collection, Sequence
+    from collections.abc import AsyncGenerator, Collection, Sequence
 
-    from aiosendspin.models.management import (
-        ManagementResultData,
-        ManagementSetPairingConfigPayload,
-    )
     from aiosendspin.noise.trust_store import ServerPairingStore
     from aiosendspin.server.audio import AudioFormat as SendspinAudioFormat
     from aiosendspin.server.client import SendspinClient
-    from aiosendspin.server.connection import SendspinConnection
     from aiosendspin.server.server import ExternalStreamStartRequest
     from music_assistant_models.auth import User
     from music_assistant_models.config_entries import ConfigValueType, ProviderConfig
@@ -200,8 +193,6 @@ REFUSED_GOODBYE_REASONS = frozenset(
 
 PIN_REQUEST_FEEDBACK_TIMEOUT = 2
 PIN_RETRY_IDLE_TIMEOUT = 300
-MANAGEMENT_REQUEST_TIMEOUT = 10
-MANAGEMENT_IDLE_TIMEOUT = 300
 
 
 @dataclass
@@ -218,7 +209,6 @@ class PinPairingSession:
     pin_rejected_event: asyncio.Event = field(default_factory=asyncio.Event)
     error: Exception | None = None
     retryable: bool = False
-    opened_management: bool = False
 
     @property
     def attempt_running(self) -> bool:
@@ -290,15 +280,6 @@ class PinPairingSession:
                 waiter.cancel()
 
 
-@dataclass
-class ManagementSession:
-    """State of an operator device-management session for one client."""
-
-    client_id: str
-    connection: SendspinConnection
-    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
-
-
 async def _poll_until[T](check: Callable[[], T | None], timeout: float) -> T | None:
     """Poll ``check`` every 0.1s until it returns a value, or ``None`` once ``timeout`` lapses."""
     try:
@@ -319,30 +300,6 @@ def _evict_session_pairing_task_id(client_id: str) -> str:
 def _pin_idle_task_id(client_id: str) -> str:
     """Timer/task id for a client's pairing-retry idle timeout."""
     return f"sendspin_pin_idle_{client_id}"
-
-
-def _management_idle_task_id(client_id: str) -> str:
-    """Timer/task id for a client's management-session idle timeout."""
-    return f"sendspin_management_idle_{client_id}"
-
-
-_MANAGEMENT_RESULT_ALERTS = {
-    ManagementResult.PERMISSION_DENIED: "management_error_permission_denied",
-    ManagementResult.ALREADY_EXISTS: "management_error_already_exists",
-    ManagementResult.INVALID: "management_error_invalid",
-    ManagementResult.NOT_FOUND: "management_error_not_found",
-    ManagementResult.STORAGE_EXHAUSTED: "management_error_storage_exhausted",
-}
-
-
-def _check_management_result(result: ManagementResult) -> None:
-    """Raise a structured error for a non-ok management result."""
-    if result is ManagementResult.OK:
-        return
-    alert_key = _MANAGEMENT_RESULT_ALERTS.get(result)
-    if alert_key is None:
-        raise SecurityActionError("management_error_generic", detail=result.value)
-    raise SecurityActionError(alert_key)
 
 
 async def _evict_stale_pairings(
@@ -478,10 +435,6 @@ class SendspinProvider(AudioSourceMixin, PlayerProvider):
         self._pin_sessions: dict[str, PinPairingSession] = {}
         self._pending_pairing_evictions: set[str] = set()
         self._running_pairing_evictions: set[asyncio.Task[None]] = set()
-        self._management_sessions: dict[str, ManagementSession] = {}
-        self._pairing_config_snapshots: dict[
-            str, tuple[SendspinConnection, ManagementResultData]
-        ] = {}
         self._unloading = False
         self._hass_available = False
         self._server_start_failed = False
@@ -1231,8 +1184,6 @@ class SendspinProvider(AudioSourceMixin, PlayerProvider):
         if session is not None and session.finished:
             self._cancel_pin_idle_timeout(client_id)
             self._pin_sessions.pop(client_id, None)
-            if session.opened_management:
-                self.exit_management(client_id)
 
     async def start_pin_pairing(self, client_id: str, *, static: bool = False) -> PinPairingSession:
         """
@@ -1274,14 +1225,13 @@ class SendspinProvider(AudioSourceMixin, PlayerProvider):
             info = client.info_or_none
         if info is None:
             raise SecurityActionError("pairing_error_not_connected")
-        offered = effective_pair_methods(info, self.pairing_config_snapshot(client_id))
+        offered = effective_pair_methods(info)
         method = self._pick_pin_method(offered, static=static)
         session = PinPairingSession(
             client_id=client_id,
             method=method,
             pin_future=self.mass.loop.create_future(),
             static=static,
-            opened_management=await self._open_pairing_window(client_id),
         )
         self._pin_sessions[client_id] = session
         self._begin_pin_attempt(session)
@@ -1310,8 +1260,6 @@ class SendspinProvider(AudioSourceMixin, PlayerProvider):
                 # end_pairing only reaches an attached connection, so withdraw a pairing dial.
                 session.task.cancel()
             await asyncio.wait((session.task,))
-        if session.opened_management:
-            self.exit_management(client_id)
         await self._refresh_player(client_id)
 
     async def pair_with_token(
@@ -1457,89 +1405,6 @@ class SendspinProvider(AudioSourceMixin, PlayerProvider):
         if owner is not None and not await _owner_has_access(owner, self.mass.webserver.auth):
             await self._evict_pairings_for_owner(owner)
 
-    def get_management_session(self, client_id: str) -> ManagementSession | None:
-        """Return the client's management session, dropping one whose connection is gone."""
-        session = self._management_sessions.get(client_id)
-        if session is None:
-            return None
-        client = self.server_api.get_client(client_id)
-        if client is None or client.connection is not session.connection:
-            self._drop_management_session(session)
-            return None
-        return session
-
-    def enter_management(self, client_id: str) -> ManagementSession:
-        """Open (or refresh) the operator management session for a paired connected client."""
-        if (session := self.get_management_session(client_id)) is not None:
-            self._arm_management_idle_timeout(session)
-            return session
-        try:
-            connection = self.server_api.enable_management(client_id)
-        except RuntimeError as err:
-            raise SecurityActionError("management_error_generic", detail=str(err)) from err
-        session = ManagementSession(client_id=client_id, connection=connection)
-        self._management_sessions[client_id] = session
-        self._arm_management_idle_timeout(session)
-        return session
-
-    def exit_management(self, client_id: str) -> None:
-        """Close the client's management session, restoring normal server admission."""
-        if (session := self._management_sessions.get(client_id)) is not None:
-            self._drop_management_session(session)
-
-    async def management_get_pairing_config(self, client_id: str) -> ManagementResultData:
-        """Fetch the device's pairing configuration over its management session."""
-        session = self._management_session_or_raise(client_id)
-        async with session.lock:
-            self._arm_management_idle_timeout(session)
-            result, data, _ = await self._management_call(
-                session.connection, session.connection.get_pairing_config()
-            )
-        _check_management_result(result)
-        self._pairing_config_snapshots[client_id] = (session.connection, data)
-        return data
-
-    async def management_open_pairing_window(self, client_id: str) -> None:
-        """Open a pairing window on the device over its management session, sparing the gesture."""
-        session = self._management_session_or_raise(client_id)
-        async with session.lock:
-            self._arm_management_idle_timeout(session)
-            result = await self._management_call(
-                session.connection, session.connection.open_pairing_window()
-            )
-        _check_management_result(result)
-
-    def pairing_config_snapshot(self, client_id: str) -> ManagementResultData | None:
-        """
-        Return the last management-fetched pairing config for the client's current connection.
-
-        While the connection it was fetched on is still the active one, the snapshot is
-        fresher than the hello advertisement (which cannot change until reconnect); after a
-        reconnect the new hello is authoritative and the snapshot is dropped.
-        """
-        snapshot = self._pairing_config_snapshots.get(client_id)
-        if snapshot is None:
-            return None
-        connection, data = snapshot
-        client = self.server_api.get_client(client_id)
-        if client is None or client.connection is not connection:
-            self._pairing_config_snapshots.pop(client_id, None)
-            return None
-        return data
-
-    async def management_set_pairing_config(
-        self, client_id: str, patch: ManagementSetPairingConfigPayload
-    ) -> None:
-        """Apply a pairing-config patch on the device and refresh the cached snapshot."""
-        session = self._management_session_or_raise(client_id)
-        async with session.lock:
-            self._arm_management_idle_timeout(session)
-            result = await self._management_call(
-                session.connection, session.connection.set_pairing_config(patch)
-            )
-        _check_management_result(result)
-        await self.management_get_pairing_config(client_id)
-
     async def loaded_in_mass(self) -> None:
         """Call after the provider has been loaded."""
         await super().loaded_in_mass()
@@ -1624,10 +1489,6 @@ class SendspinProvider(AudioSourceMixin, PlayerProvider):
         for client_id in self._pending_pairing_evictions:
             self.mass.cancel_timer(_evict_session_pairing_task_id(client_id))
         self._pending_pairing_evictions.clear()
-        for management_session in self._management_sessions.values():
-            self.mass.cancel_timer(_management_idle_task_id(management_session.client_id))
-        self._management_sessions.clear()
-        self._pairing_config_snapshots.clear()
         self._hass_auto_pairer.close()
         self._local_auto_pairer.close()
         await self.sources.stop()
@@ -1896,38 +1757,6 @@ class SendspinProvider(AudioSourceMixin, PlayerProvider):
                 return method
         raise SecurityActionError("pairing_error_no_pin_method")
 
-    async def _open_pairing_window(self, client_id: str) -> bool:
-        """
-        Open a pairing window over management, sparing the operator the device-side gesture.
-
-        Only works before the attempt starts: the pairing activate takes management off the
-        connection's activities. Returns whether a management session was opened here,
-        for the caller to close once the pairing session ends.
-
-        Skipped for a device on the 1.0 wire, which would leave the request unanswered
-        until the timeout drops the connection: the operator makes the gesture instead.
-        """
-        client = self.server_api.get_client(client_id)
-        if (
-            client is None
-            or client.connection is None
-            or not speaks_legacy_wire(client.info_or_none)
-        ):
-            return False
-        opened = self.get_management_session(client_id) is None
-        keep = False
-        try:
-            self.enter_management(client_id)
-            await self.management_open_pairing_window(client_id)
-            keep = opened
-        except SecurityActionError as err:
-            self.logger.debug("No pairing window opened on %s: %s", client_id, err)
-        finally:
-            # Hand back a session opened here unless the caller inherits it, cancellation included.
-            if opened and not keep:
-                self.exit_management(client_id)
-        return keep
-
     def _begin_pin_attempt(self, session: PinPairingSession) -> None:
         """Start or restart a pairing attempt for the session, resetting per-attempt state."""
         self._cancel_pin_idle_timeout(session.client_id)
@@ -2045,42 +1874,6 @@ class SendspinProvider(AudioSourceMixin, PlayerProvider):
             await self.server_api.end_pairing(client_id)
         except Exception as err:  # noqa: BLE001 - ending the pairing is best effort
             self.logger.debug("Ending pairing for %s failed: %s", client_id, err)
-
-    def _management_session_or_raise(self, client_id: str) -> ManagementSession:
-        """Return the client's management session or raise if none is open."""
-        session = self.get_management_session(client_id)
-        if session is None:
-            raise SecurityActionError("management_error_no_session")
-        return session
-
-    async def _management_call[T](self, connection: SendspinConnection, request: Awaitable[T]) -> T:
-        """Run a management request with a timeout, mapping transport failures to SecurityActionError."""
-        try:
-            async with asyncio.timeout(MANAGEMENT_REQUEST_TIMEOUT):
-                return await request
-        except TimeoutError as err:
-            # Replies match requests by order with no id, so a timed-out request left in
-            # flight would desync the next one; drop the connection to reset the channel.
-            await connection.disconnect()
-            raise SecurityActionError("management_error_timeout") from err
-        except RuntimeError as err:
-            raise SecurityActionError("management_error_generic", detail=str(err)) from err
-
-    def _arm_management_idle_timeout(self, session: ManagementSession) -> None:
-        """(Re)start the idle countdown that closes an abandoned management session."""
-        self.mass.call_later(
-            MANAGEMENT_IDLE_TIMEOUT,
-            self._drop_management_session,
-            session,
-            task_id=_management_idle_task_id(session.client_id),
-        )
-
-    def _drop_management_session(self, session: ManagementSession) -> None:
-        """Remove a management session, releasing its hold on the connection."""
-        self.mass.cancel_timer(_management_idle_task_id(session.client_id))
-        self._management_sessions.pop(session.client_id, None)
-        with suppress(Exception):
-            session.connection.disable_management()
 
     async def _refresh_player(self, client_id: str) -> None:
         """Re-evaluate a registered player after a pairing/trust change (in place)."""

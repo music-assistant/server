@@ -385,29 +385,6 @@ async def test_a_busy_refusal_stops_pairing_instead_of_dialing_again() -> None:
     assert provider.start_calls == 1
 
 
-async def test_a_held_device_is_dialed_for_pairing_without_management(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A held device is reached by the pairing dial, never over management."""
-    api = _PinServerApi(
-        _offer(PairMethod.STATIC_PAIRING_CODE),
-        await_pin=False,
-        management_capable=True,
-        legacy_wire=True,
-        connected=False,
-    )
-    cast("Any", api.get_client("c")).connection = None
-    cast("Any", api).get_client_url = lambda _client_id: "ws://device/sendspin"
-    provider, _refreshed = _make_pin_provider(api, monkeypatch)
-    provider._held_elsewhere.add("c")
-
-    pin_session = await provider.start_pin_pairing("c", static=True)
-    assert pin_session.task is not None
-    await pin_session.task
-
-    assert api.calls == ["pair"]
-
-
 async def test_cancelling_a_pairing_dial_before_it_attaches_withdraws_it(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

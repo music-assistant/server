@@ -15,7 +15,6 @@ from aiosendspin.models.core import (
     PairMethodDescriptor,
     SupportedPairMethods,
 )
-from aiosendspin.models.management import ManagementResultData, PairingMethodConfig
 from aiosendspin.models.types import GoodbyeReason, PairAbortReason, PairMethod
 from aiosendspin.noise.pairing import (
     InvalidPairingCodeError,
@@ -80,11 +79,8 @@ def _desc(
     return method, PairMethodDescriptor(locations=locations)
 
 
-# The hello parse drops the static PIN next to a usable dynamic one, so both need management.
-_BOTH_PIN_METHODS = ManagementResultData(
-    static_pairing_code=PairingMethodConfig(enabled=True),
-    dynamic_pairing_code=PairingMethodConfig(enabled=True),
-)
+# Offered directly, since the hello parse drops the static PIN next to a usable dynamic one.
+_BOTH_PIN_METHODS = [_desc(PairMethod.DYNAMIC_PAIRING_CODE), _desc(PairMethod.STATIC_PAIRING_CODE)]
 
 
 def _offer(methods: list[_Offered]) -> SupportedPairMethods:
@@ -191,10 +187,8 @@ class _FakeProvider:
         token_errors: list[Exception] | None = None,
         record: Any = None,
         trusted: Any = None,
-        pairing_config: ManagementResultData | None = None,
     ) -> None:
         self.api = api
-        self._pairing_config = pairing_config
         self.server_api = SimpleNamespace(pairing_store=_FakePairingStore(record, trusted))
         self.session: _FakePinSession | None = None
         self.start_calls = 0
@@ -212,9 +206,6 @@ class _FakeProvider:
         self._gesture = gesture
         self._submit_outcomes = deque(submit_outcomes or [])
         self._token_errors = deque(token_errors or [])
-
-    def pairing_config_snapshot(self, client_id: str) -> ManagementResultData | None:
-        return self._pairing_config
 
     def is_held_elsewhere(self, client_id: str) -> bool:
         return self.held_elsewhere
@@ -366,8 +357,8 @@ async def test_select_method_pin_gesture_submit_success() -> None:
         collected["values"] = values
         return {"player_id": "client-1"}
 
-    api = _FakeApi([_desc(PairMethod.DYNAMIC_PAIRING_CODE)])
-    provider = _FakeProvider(api, gesture=True, pairing_config=_BOTH_PIN_METHODS)
+    api = _FakeApi(_BOTH_PIN_METHODS)
+    provider = _FakeProvider(api, gesture=True)
     session, mass = _make_session(finish)
     player = _make_player(api, provider)
 
@@ -712,8 +703,8 @@ async def test_consent_without_a_choice_on_a_source_only_device_approves_its_inp
 
 async def test_consent_opting_into_pairing_pairs_instead() -> None:
     """Ticking the pairing opt-in continues into the pair-method selection, granting nothing."""
-    api = _FakeApi([_desc(PairMethod.DYNAMIC_PAIRING_CODE)], unpaired_access=True)
-    provider = _FakeProvider(api, pairing_config=_BOTH_PIN_METHODS)
+    api = _FakeApi(_BOTH_PIN_METHODS, unpaired_access=True)
+    provider = _FakeProvider(api)
     session, _mass = _make_session(_ok_finish)
     player = _make_player(api, provider)
 
@@ -812,7 +803,8 @@ async def test_input_picker_serves_a_device_that_withdrew_guest_access() -> None
 async def test_opting_into_pairing_for_the_input_offers_only_pair_methods() -> None:
     """Ticking the pairing box on the approval step never re-offers unpaired access or ignore."""
     api = _combo_api_with_pending_source()
-    provider = _FakeProvider(api, pairing_config=_BOTH_PIN_METHODS)
+    api.info_or_none.supported_pair_methods = _offer(_BOTH_PIN_METHODS)
+    provider = _FakeProvider(api)
     session, _mass = _make_session(_ok_finish)
     player = _make_player(api, provider)
     _attach_mass(player)
@@ -1195,12 +1187,12 @@ async def test_unencrypted_connection_aborts() -> None:
 
 def test_pairing_method_options_derivation() -> None:
     """Derive PIN choices, offering the token option only when no PIN method is usable."""
-    api = _FakeApi([_desc(PairMethod.DYNAMIC_PAIRING_CODE)])
-    provider = _FakeProvider(api, pairing_config=_BOTH_PIN_METHODS)
+    api = _FakeApi(_BOTH_PIN_METHODS)
+    provider = _FakeProvider(api)
     player = _make_player(api, provider)
     # Opposite the static option the generic "pin" gives way to the dynamic-specific value,
     # so each option can describe itself.
-    assert player._pairing_method_options(cast("SendspinProvider", provider)) == [
+    assert player._pairing_method_options() == [
         PAIR_METHOD_DYNAMIC_PIN,
         PAIR_METHOD_STATIC_PIN,
     ]
@@ -1211,14 +1203,10 @@ def test_pairing_method_options_derivation() -> None:
     )
     provider_single = _FakeProvider(api_single)
     player_single = _make_player(api_single, provider_single)
-    assert player_single._pairing_method_options(cast("SendspinProvider", provider_single)) == [
-        PAIR_METHOD_PIN
-    ]
+    assert player_single._pairing_method_options() == [PAIR_METHOD_PIN]
 
     # A token-only device goes directly to the token entry form.
     api_token = _FakeApi([_desc(PairMethod.PAIRING_PSK)], unpaired_access=True)
     provider_token = _FakeProvider(api_token)
     player_token = _make_player(api_token, provider_token)
-    assert player_token._pairing_method_options(cast("SendspinProvider", provider_token)) == [
-        PAIR_METHOD_TOKEN
-    ]
+    assert player_token._pairing_method_options() == [PAIR_METHOD_TOKEN]

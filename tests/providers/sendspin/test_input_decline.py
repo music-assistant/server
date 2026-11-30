@@ -67,7 +67,6 @@ def _sendspin(scenario: Scenario, approvals: Approvals) -> Any:
     )
     provider.is_virtual_player = lambda _client_id: False
     provider.is_held_unapproved = lambda _client_id: False
-    provider.pairing_config_snapshot = lambda _client_id: None
     provider.sources = SendspinSources(provider)
 
     async def _set_trusted_unpaired(

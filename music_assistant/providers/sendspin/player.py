@@ -13,11 +13,6 @@ from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 from aiosendspin.models import AudioCodec, MediaCommand
 from aiosendspin.models.core import DynamicPairMethodDescriptor
-from aiosendspin.models.management import (
-    ManagementSetPairingConfigPayload,
-    SetDynamicPairingCodeConfig,
-    SetStaticPairingCodeConfig,
-)
 from aiosendspin.models.types import (
     ArtworkSource,
     GoodbyeReason,
@@ -120,12 +115,6 @@ from .bridge_manager import evaluate_bridge_of, hand_static_delay_over
 from .bridge_role import BridgePlayerRole
 from .constants import (
     BRIDGE_PREFIX,
-    CONF_ACTION_MANAGEMENT_DYNAMIC_PIN_DISABLE,
-    CONF_ACTION_MANAGEMENT_DYNAMIC_PIN_ENABLE,
-    CONF_ACTION_MANAGEMENT_ENTER,
-    CONF_ACTION_MANAGEMENT_EXIT,
-    CONF_ACTION_MANAGEMENT_STATIC_PIN_DISABLE,
-    CONF_ACTION_MANAGEMENT_STATIC_PIN_ENABLE,
     CONF_ACTION_SOURCE_INPUT_DISABLE,
     CONF_ACTION_SOURCE_INPUT_ENABLE,
     CONF_ACTION_UNPAIR,
@@ -159,11 +148,9 @@ from .helpers import (
     action_entry,
     alert_entry,
     effective_pair_methods,
-    effective_unpaired_access,
     error_alert,
     mac_from_bridge_client_id,
     pin_code_format,
-    speaks_legacy_wire,
 )
 from .playback import (
     ANCHOR_REBASE_SIGNIFICANT_US,
@@ -208,21 +195,6 @@ SOURCE_AUTOSTART_TARGET_TYPES = {
     PlayerType.GROUP,
 }
 
-
-_MANAGEMENT_ACTIONS = {
-    CONF_ACTION_MANAGEMENT_STATIC_PIN_ENABLE: ManagementSetPairingConfigPayload(
-        static_pairing_code=SetStaticPairingCodeConfig(enabled=True)
-    ),
-    CONF_ACTION_MANAGEMENT_STATIC_PIN_DISABLE: ManagementSetPairingConfigPayload(
-        static_pairing_code=SetStaticPairingCodeConfig(enabled=False)
-    ),
-    CONF_ACTION_MANAGEMENT_DYNAMIC_PIN_ENABLE: ManagementSetPairingConfigPayload(
-        dynamic_pairing_code=SetDynamicPairingCodeConfig(enabled=True)
-    ),
-    CONF_ACTION_MANAGEMENT_DYNAMIC_PIN_DISABLE: ManagementSetPairingConfigPayload(
-        dynamic_pairing_code=SetDynamicPairingCodeConfig(enabled=False)
-    ),
-}
 
 # Seconds the setup flow gives the operator to enter the PIN. Advisory: the authoritative end
 # is the device's own attempt timeout (spec-recommended 2 minutes), which aborts the attempt.
@@ -337,7 +309,6 @@ def _content_type(codec: AudioCodec) -> ContentType:
 
 if TYPE_CHECKING:
     from aiosendspin.models.core import ClientHelloPayload
-    from aiosendspin.models.management import ManagementResultData, PairingMethodConfig
     from aiosendspin.models.player import SupportedAudioFormat
     from aiosendspin.noise.trust_store import ServerPairingRecord
     from aiosendspin.server.client import SendspinClient
@@ -554,16 +525,14 @@ class SendspinBasePlayer(PlayerProtocol):
         if security is None:
             return provider.is_held_unpaired(self.protocol_id) and (
                 provider.is_held_unapproved(self.protocol_id)
-                or bool(self._pairing_method_options(provider))
+                or bool(self._pairing_method_options())
             )
         if security.psk_category is PskCategory.LONG_TERM:
             return False
         # needs_setup keeps the flow reachable for a device that offers nothing at all, so
         # the abort can explain why it cannot be used rather than leaving a bare badge.
         return (
-            bool(self._pairing_method_options(provider))
-            or self._source_input_pending
-            or self.needs_setup
+            bool(self._pairing_method_options()) or self._source_input_pending or self.needs_setup
         )
 
     async def get_config_entries(self) -> list[ConfigEntry]:
@@ -609,7 +578,7 @@ class SendspinBasePlayer(PlayerProtocol):
         cast("SendspinProvider", self.provider).sources.on_client_config_updated(self.protocol_id)
 
     async def handle_config_action(self, action: str) -> list[ConfigEntry]:
-        """Run an unpair/management/input action, then re-render the entries."""
+        """Run an unpair/input action, then re-render the entries."""
         if self.api.connection is not None:
             provider = cast("SendspinProvider", self.provider)
             alert = await self._handle_security_action(provider, action)
@@ -648,7 +617,7 @@ class SendspinBasePlayer(PlayerProtocol):
             and record is not None
         ):
             raise AbortFlow("already_paired")
-        options = self._pairing_method_options(provider)
+        options = self._pairing_method_options()
         wants_pairing = True
         # A held device has no roles here, so an approval it already has leaves only pairing.
         if held:
@@ -763,10 +732,8 @@ class SendspinBasePlayer(PlayerProtocol):
     @property
     def _offers_unpaired_consent(self) -> bool:
         """Whether a one-click consent (instead of pairing) can make this device usable."""
-        provider = cast("SendspinProvider", self.provider)
-        return effective_unpaired_access(
-            self.api.info_or_none, provider.pairing_config_snapshot(self.protocol_id)
-        )
+        info = self.api.info_or_none
+        return info is not None and info.unpaired_access.enabled
 
     @property
     def _source_input_pending(self) -> bool:
@@ -1125,9 +1092,7 @@ class SendspinBasePlayer(PlayerProtocol):
         if security.psk_category is PskCategory.LONG_TERM and record is not None:
             return (
                 ConfigEntry(key="security_status_paired", type=ConfigEntryType.LABEL),
-                await self._paired_entries(
-                    provider, provider.pairing_config_snapshot(self.protocol_id)
-                ),
+                [action_entry(CONF_ACTION_UNPAIR, advanced=True)],
             )
         if record is not None:
             # The device lost its half of this pairing, so it cannot play while the record remains.
@@ -1146,7 +1111,7 @@ class SendspinBasePlayer(PlayerProtocol):
         # if it offers one.
         status_key = (
             "security_status_guest_pairable"
-            if self._pairing_method_options(provider)
+            if self._pairing_method_options()
             else "security_status_guest"
         )
         actions: list[ConfigEntry] = []
@@ -1160,84 +1125,13 @@ class SendspinBasePlayer(PlayerProtocol):
             )
         return ConfigEntry(key=status_key, type=ConfigEntryType.LABEL), actions
 
-    async def _paired_entries(
-        self,
-        provider: SendspinProvider,
-        pairing_config: ManagementResultData | None,
-    ) -> list[ConfigEntry]:
-        """Return the action entries for the paired view (management, unpair)."""
-        entries: list[ConfigEntry] = []
-        if provider.get_management_session(self.protocol_id) is not None:
-            # Render from the snapshot the enter/patch actions keep fresh; only fetch if it is
-            # unexpectedly empty (e.g. a session opened without a fetch).
-            management_config = pairing_config
-            if management_config is None:
-                try:
-                    management_config = await provider.management_get_pairing_config(
-                        self.protocol_id
-                    )
-                except SecurityActionError as err:
-                    provider.exit_management(self.protocol_id)
-                    entries.append(alert_entry(error_alert(err)))
-            if management_config is not None:
-                entries.extend(self._management_section_entries(management_config))
-                return entries
-        if speaks_legacy_wire(self.api.info_or_none):
-            entries.append(action_entry(CONF_ACTION_MANAGEMENT_ENTER))
-        entries.append(action_entry(CONF_ACTION_UNPAIR, advanced=True))
-        return entries
-
-    @staticmethod
-    def _management_section_entries(config: ManagementResultData) -> list[ConfigEntry]:
-        """Return the entries for the open device-management section."""
-        entries: list[ConfigEntry] = [
-            ConfigEntry(key="management_status", type=ConfigEntryType.LABEL)
-        ]
-        entries.extend(
-            SendspinBasePlayer._management_pin_method_entries(
-                config.static_pairing_code,
-                CONF_ACTION_MANAGEMENT_STATIC_PIN_ENABLE,
-                CONF_ACTION_MANAGEMENT_STATIC_PIN_DISABLE,
-            )
-        )
-        entries.extend(
-            SendspinBasePlayer._management_pin_method_entries(
-                config.dynamic_pairing_code,
-                CONF_ACTION_MANAGEMENT_DYNAMIC_PIN_ENABLE,
-                CONF_ACTION_MANAGEMENT_DYNAMIC_PIN_DISABLE,
-            )
-        )
-        entries.append(action_entry(CONF_ACTION_MANAGEMENT_EXIT))
-        return entries
-
-    @staticmethod
-    def _management_pin_method_entries(
-        method: PairingMethodConfig | None,
-        enable_action: str,
-        disable_action: str,
-    ) -> list[ConfigEntry]:
-        """Return the toggle for one PIN pairing method, empty if the device lacks it."""
-        if method is None:
-            return []
-        action = disable_action if method.enabled else enable_action
-        return [action_entry(action, advanced=True)]
-
     async def _handle_security_action(
         self, provider: SendspinProvider, action: str
     ) -> AlertText | None:
-        """Execute an unpair/management/input action, returning a localized alert on failure."""
+        """Execute an unpair/input action, returning a localized alert on failure."""
         try:
             if action == CONF_ACTION_UNPAIR:
                 await provider.unpair_client(self.protocol_id)
-            elif action == CONF_ACTION_MANAGEMENT_ENTER:
-                provider.enter_management(self.protocol_id)
-                try:
-                    await provider.management_get_pairing_config(self.protocol_id)
-                except SecurityActionError:
-                    provider.exit_management(self.protocol_id)
-                    raise
-            elif action == CONF_ACTION_MANAGEMENT_EXIT:
-                provider.exit_management(self.protocol_id)
             elif action in (CONF_ACTION_SOURCE_INPUT_ENABLE, CONF_ACTION_SOURCE_INPUT_DISABLE):
                 allow_input = action == CONF_ACTION_SOURCE_INPUT_ENABLE
                 # Set the decline before revoking and clear it only after approving, so the
@@ -1249,10 +1143,6 @@ class SendspinBasePlayer(PlayerProtocol):
                 )
                 if allow_input:
                     await self._save_user_choice(CONF_SOURCE_INPUT_DECLINED, False)
-            elif action in _MANAGEMENT_ACTIONS:
-                await provider.management_set_pairing_config(
-                    self.protocol_id, _MANAGEMENT_ACTIONS[action]
-                )
         except (
             HandshakeAbortedError,
             PairingError,
@@ -1264,11 +1154,9 @@ class SendspinBasePlayer(PlayerProtocol):
             return error_alert(err)
         return None
 
-    def _pairing_method_options(self, provider: SendspinProvider) -> list[str]:
+    def _pairing_method_options(self) -> list[str]:
         """Return the pairing-method option values the device currently offers for setup."""
-        info = self.api.info_or_none
-        pairing_config = provider.pairing_config_snapshot(self.protocol_id)
-        pair_methods = effective_pair_methods(info, pairing_config)
+        pair_methods = effective_pair_methods(self.api.info_or_none)
         usable_pin_methods = pair_methods.keys() & {
             PairMethod.DYNAMIC_PAIRING_CODE,
             PairMethod.STATIC_PAIRING_CODE,
@@ -1407,7 +1295,7 @@ class SendspinBasePlayer(PlayerProtocol):
                         key=CONF_PAIRING_TOKEN,
                         type=ConfigEntryType.STRING,
                         required=True,
-                        translation_key=self._secret_hint_key(provider, PairMethod.PAIRING_PSK),
+                        translation_key=self._secret_hint_key(PairMethod.PAIRING_PSK),
                     )
                 ],
                 step_id="enter_token",
@@ -1467,20 +1355,18 @@ class SendspinBasePlayer(PlayerProtocol):
                 type=ConfigEntryType.PAIRING_CODE,
                 required=True,
                 format=pin_code_format(pin_length),
-                translation_key=self._secret_hint_key(provider, pin_session.method),
+                translation_key=self._secret_hint_key(pin_session.method),
             )
         ]
 
-    def _secret_hint_key(self, provider: SendspinProvider, method: PairMethod) -> str | None:
+    def _secret_hint_key(self, method: PairMethod) -> str | None:
         """
         Return the translation slug labelling the field with where the secret comes from.
 
         None when the device gave no usable hint, which leaves the field on its own
         generic label.
         """
-        descriptor = effective_pair_methods(
-            self.api.info_or_none, provider.pairing_config_snapshot(self.protocol_id)
-        ).get(method)
+        descriptor = effective_pair_methods(self.api.info_or_none).get(method)
         if isinstance(descriptor, DynamicPairMethodDescriptor):
             hints: list[str] | None = descriptor.out_channels
         elif descriptor is not None:

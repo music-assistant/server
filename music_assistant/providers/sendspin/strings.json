@@ -112,56 +112,6 @@
       "label": "Turn off audio input",
       "description": "Stop using this device's audio input."
     },
-    "management_enter": {
-      "label": "Manage device settings",
-      "description": "Change the device's own pairing settings. While the management section is open, the device rejects connections from other servers."
-    },
-    "management_status": {
-      "label": "Managing device settings. The device rejects other servers until this section is closed."
-    },
-    "management_static_pin_enable": {
-      "label": "Enable static pairing code",
-      "description": "Let the device accept new pairings using its static pairing code."
-    },
-    "management_static_pin_disable": {
-      "label": "Disable static pairing code",
-      "description": "Stop the device from accepting new pairings using its static pairing code."
-    },
-    "management_dynamic_pin_enable": {
-      "label": "Enable dynamic pairing code",
-      "description": "Let the device accept new pairings using a dynamic pairing code it provides while pairing."
-    },
-    "management_dynamic_pin_disable": {
-      "label": "Disable dynamic pairing code",
-      "description": "Stop the device from accepting new pairings using a dynamic pairing code it provides while pairing."
-    },
-    "management_exit": {
-      "label": "Close device management"
-    },
-    "management_error_permission_denied": {
-      "label": "The device refused the management request."
-    },
-    "management_error_already_exists": {
-      "label": "The entry already exists on the device."
-    },
-    "management_error_invalid": {
-      "label": "The device rejected the request as invalid."
-    },
-    "management_error_not_found": {
-      "label": "The entry does not exist on the device."
-    },
-    "management_error_storage_exhausted": {
-      "label": "The device is out of storage space."
-    },
-    "management_error_timeout": {
-      "label": "The device did not respond in time."
-    },
-    "management_error_no_session": {
-      "label": "No management session is open for this device."
-    },
-    "management_error_generic": {
-      "label": "The management request failed: {0}."
-    },
     "static_pin_location_device": {
       "label": "Enter the code printed on the device"
     },
