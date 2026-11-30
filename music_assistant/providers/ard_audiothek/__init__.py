@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import math
 import time
 from collections.abc import AsyncGenerator, Sequence
+from dataclasses import replace
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
@@ -41,7 +43,7 @@ from music_assistant_models.media_items import (
     Radio,
     SearchResults,
 )
-from music_assistant_models.streamdetails import StreamDetails
+from music_assistant_models.streamdetails import StreamDetails, StreamMetadata
 
 from music_assistant.constants import CONF_PASSWORD, DEFAULT_AUDIOBOOK_PODCAST_GENRE
 from music_assistant.controllers.cache import use_cache
@@ -586,10 +588,10 @@ class ARDAudiothek(MusicProvider):
             allow_seek=seek,
         )
         if media_type == MediaType.RADIO:
+            # the queue asks for the metadata once playback runs, so the start waits for nothing
             stream_details.stream_metadata_update_callback = self._update_stream_metadata
             # the stream itself only names the program, the program service has the song
             stream_details.data = {STREAMDETAILS_INBAND_TITLE_HANDOFF_KEY: True}
-            await self._update_stream_metadata(stream_details, 0)
         return stream_details
 
     @use_cache(3600 * 24 * 7)  # cache for 7 days
@@ -834,15 +836,51 @@ class ARDAudiothek(MusicProvider):
         on_air = history.on_air(heard_at)
         if on_air is None:
             data.pop(SHOWN_NOW_PLAYING_KEY, None)
-            stream_details.stream_metadata = None
+            self._show_stream_metadata(stream_details, None)
             return
         if data.get(SHOWN_NOW_PLAYING_KEY) == on_air.key:
             return
         data[SHOWN_NOW_PLAYING_KEY] = on_air.key
-        stream_details.stream_metadata = on_air.metadata(heard_at, now)
+        self._show_stream_metadata(stream_details, on_air.metadata(heard_at, now))
         if on_air.is_song and not on_air.has_cover:
             # in the background, so a slow lookup does not hold up the start of playback
-            self.mass.create_task(self.mass.metadata.update_radio_stream_artwork(stream_details))
+            self.mass.create_task(
+                self._show_found_cover(stream_details, on_air.key),
+                task_name="ard_audiothek_radio_cover",
+            )
+
+    async def _show_found_cover(self, stream_details: StreamDetails, shown_key: str) -> None:
+        """
+        Look up a cover for the song on display and show it, unless the station moved on.
+
+        :param stream_details: The stream details of the station.
+        :param shown_key: The key of the song the lookup is for.
+        """
+        # the lookup replaces the metadata it is given, so it gets a copy
+        lookup = copy.copy(stream_details)
+        await self.mass.metadata.update_radio_stream_artwork(lookup)
+        found = lookup.stream_metadata
+        shown = stream_details.stream_metadata
+        if stream_details.data.get(SHOWN_NOW_PLAYING_KEY) != shown_key:
+            self.logger.debug("Ignoring a found cover, %s moved on", stream_details.item_id)
+            return
+        if found is None or shown is None or found.image_url == shown.image_url:
+            return
+        # the lookup can also correct a swapped artist and title; the progress stays
+        self._show_stream_metadata(
+            stream_details,
+            replace(shown, title=found.title, artist=found.artist, image_url=found.image_url),
+        )
+
+    def _show_stream_metadata(
+        self, stream_details: StreamDetails, metadata: StreamMetadata | None
+    ) -> None:
+        """Show new stream metadata at once, instead of at the next update of the queue."""
+        if metadata == stream_details.stream_metadata:
+            return
+        stream_details.stream_metadata = metadata
+        if stream_details.queue_id:
+            self.mass.player_queues.signal_update(stream_details.queue_id)
 
     @use_cache(NOW_PLAYING_CACHE_SECONDS)
     async def _fetch_now_playing(self, livestream_id: str) -> Any:

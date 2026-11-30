@@ -6,7 +6,8 @@ from unittest.mock import AsyncMock, Mock
 
 import aiohttp
 import pytest
-from music_assistant_models.enums import StreamType
+from music_assistant_models.enums import ContentType, MediaType, StreamType
+from music_assistant_models.media_items import AudioFormat
 from music_assistant_models.streamdetails import StreamDetails, StreamMetadata
 
 from music_assistant.controllers.streams.audio import STREAMDETAILS_HLS_START_SECONDS_KEY
@@ -38,17 +39,27 @@ SONG_COVER = (
 DEFAULT_COVER = "https://programm-api.ard.de/radioimages/cover_defaults/music.png?w={width}"
 PROGRAM_IMAGE = "https://programm-api.ard.de/radioimages/c8kgz53F6wJcyBjleM03Kw_1_1.png?w={width}"
 PROGRAM = "MausRadio - Die Maus am Morgen"
+PROGRAM_START = datetime(2026, 11, 30, 5, 0, 0, tzinfo=UTC)
 
 
-def _entry(clip: dict[str, Any] | None = None, images: list[Any] | None = None) -> dict[str, Any]:
+def _service_time(value: datetime) -> str:
+    """Return a time as the service writes it."""
+    return value.strftime("%Y-%m-%dT%H:%M:%S%z")
+
+
+def _entry(
+    clip: dict[str, Any] | None = None,
+    images: list[Any] | None = None,
+    program_start: datetime = PROGRAM_START,
+) -> dict[str, Any]:
     """Return an entry of the program service as it answers for the MausRadio."""
     return {
         "fresh": False,
         "clip": clip,
-        "end": "2026-11-30T08:00:00+0100",
+        "end": _service_time(program_start + timedelta(hours=2)),
         "images": images or [],
         "livestreamId": STATION,
-        "start": "2026-11-30T06:00:00+0100",
+        "start": _service_time(program_start),
         "subTitle": "Der allerallerbeste Start in den Tag",
         "title": PROGRAM,
     }
@@ -64,9 +75,9 @@ def _song(
     """Return a clip of the program service, with times as the service writes them."""
     return {
         "artist": "Fatboy Slim & The Rolling Stones",
-        "end": (start + timedelta(seconds=seconds)).strftime("%Y-%m-%dT%H:%M:%S%z"),
+        "end": _service_time(start + timedelta(seconds=seconds)),
         "image": {"ratio": "1:1", "type": "cover", "url": image_url},
-        "start": start.strftime("%Y-%m-%dT%H:%M:%S%z"),
+        "start": _service_time(start),
         "title": title,
         "type": clip_type,
     }
@@ -248,7 +259,7 @@ async def test_update_keeps_found_cover_while_the_song_plays() -> None:
     """A repeat of the same song does not replace the cover the lookup found."""
     now = datetime.now(UTC)
     song = _song(image_url=DEFAULT_COVER, start=now - timedelta(minutes=1))
-    provider = _provider([_entry(song)])
+    provider = _provider([_entry(song, program_start=now - timedelta(hours=1))])
     create_task = Mock()
     provider.mass.create_task = create_task  # type: ignore[method-assign]
     stream_details = _stream_details()
@@ -273,7 +284,7 @@ async def test_update_waits_for_the_listener_to_reach_a_new_song() -> None:
     """A song the studio just started shows only once the listener hears it."""
     now = datetime.now(UTC)
     song = _song(start=now - timedelta(seconds=2))
-    provider = _provider([_entry(song)])
+    provider = _provider([_entry(song, program_start=now - timedelta(hours=1))])
     stream_details = _stream_details()
 
     await provider._update_stream_metadata(stream_details, 0)
@@ -307,5 +318,64 @@ async def test_update_keeps_metadata_when_the_service_fails() -> None:
     stream_details.stream_metadata = shown
 
     await provider._update_stream_metadata(stream_details, 0)
+
+    assert _shown(stream_details) is shown
+
+
+def _real_stream_details(shown: StreamMetadata, shown_key: str) -> StreamDetails:
+    """Return real stream details of a station that shows a song, as the cover lookup copies them."""
+    return StreamDetails(
+        provider="ard_audiothek",
+        item_id=STATION,
+        audio_format=AudioFormat(content_type=ContentType.AAC),
+        media_type=MediaType.RADIO,
+        stream_type=StreamType.HTTP,
+        path="https://wdr-diemaus-live.icecast.wdr.de/stream.mp3",
+        data={SHOWN_NOW_PLAYING_KEY: shown_key},
+        stream_metadata=shown,
+    )
+
+
+def _cover_lookup(provider: ARDAudiothek, found: StreamMetadata) -> AsyncMock:
+    """Let the cover lookup of the core find the given metadata."""
+
+    async def lookup(stream_details: StreamDetails) -> None:
+        stream_details.stream_metadata = found
+
+    update = AsyncMock(side_effect=lookup)
+    provider.mass.metadata.update_radio_stream_artwork = update  # type: ignore[method-assign]
+    return update
+
+
+async def test_found_cover_shows_and_keeps_the_progress() -> None:
+    """A found cover replaces the program picture, the progress of the song stays."""
+    provider = _provider()
+    shown = StreamMetadata(title="Satisfaction skank", artist="Fatboy Slim", duration=200)
+    stream_details = _real_stream_details(shown, "song|a")
+    _cover_lookup(
+        provider,
+        StreamMetadata(
+            title="Satisfaction skank", artist="Fatboy Slim", image_url="https://found/cover.jpg"
+        ),
+    )
+
+    await provider._show_found_cover(stream_details, "song|a")
+
+    result = _shown(stream_details)
+    assert result is not None
+    assert result.image_url == "https://found/cover.jpg"
+    assert result.duration == 200
+
+
+async def test_found_cover_of_an_earlier_song_is_ignored() -> None:
+    """A slow lookup does not put the cover of an earlier song on the next one."""
+    provider = _provider()
+    shown = StreamMetadata(title="Next song", artist="Someone")
+    stream_details = _real_stream_details(shown, "song|next")
+    _cover_lookup(
+        provider, StreamMetadata(title="Satisfaction skank", image_url="https://found/cover.jpg")
+    )
+
+    await provider._show_found_cover(stream_details, "song|a")
 
     assert _shown(stream_details) is shown
