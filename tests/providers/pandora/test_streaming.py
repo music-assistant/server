@@ -16,7 +16,7 @@ from music_assistant_models.streamdetails import StreamDetails
 
 from music_assistant.providers.pandora import streaming as streaming_module
 from music_assistant.providers.pandora.constants import NO_STREAM_TAKEOVER, PLAYBACK_SOURCE_ENDPOINT
-from music_assistant.providers.pandora.provider import PandoraProvider
+from music_assistant.providers.pandora.provider import PandoraProvider, StreamViolationError
 from music_assistant.providers.pandora.streaming import (
     PandoraStreamingManager,
     audio_format_for_encoding,
@@ -560,3 +560,123 @@ async def test_resolving_a_track_leaves_other_devices_and_the_explicit_filter_al
     assert request.await_args is not None
     assert request.await_args.kwargs["exhausted_retry_reasons"] == NO_STREAM_TAKEOVER
     assert request.await_args.kwargs["data"]["skipExplicitCheck"] is False
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        _StreamResponse(206, []),
+        _StreamResponse(206, [], headers={"Content-Range": "bytes 80-80/*"}),
+        _StreamResponse(204),
+        _StreamResponse(200, []),
+    ],
+    ids=["no range", "no size", "204", "empty 200"],
+)
+async def test_a_known_size_is_not_forgotten(
+    monkeypatch: pytest.MonkeyPatch, answer: _StreamResponse
+) -> None:
+    """Once the size is known, an answer that does not name it cannot end the track early."""
+    provider, _, details, _ = _encrypted_stream(monkeypatch, [_part(0, 80), answer, _part(80, 160)])
+    assert await _read(provider, details) == _PLAIN
+
+
+async def test_another_part_of_the_file_is_refused(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Bytes of another offset would decrypt to noise."""
+    provider, _, details, _ = _encrypted_stream(monkeypatch, [_part(0, 80), _part(0, 80)])
+    with pytest.raises(AudioError, match="another part"):
+        await _read(provider, details)
+
+
+async def test_a_trickle_of_data_does_not_renew_the_refreshes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A refusal after every few bytes must not turn into a run of API requests."""
+    responses: list[_StreamResponse] = []
+    for offset in range(10):
+        responses += [_StreamResponse(403), _part(offset, offset + 1)]
+    provider, _, details, _ = _encrypted_stream(monkeypatch, responses)
+    key = base64.b64encode(_KEY).decode("ascii")
+    refresh = AsyncMock(return_value={"item": {"audioUrl": "https://audio/x", "key": key}})
+    provider._api_request = refresh  # type: ignore[method-assign]
+    with pytest.raises(AudioError, match="HTTP 403"):
+        await _read(provider, details)
+    assert refresh.await_count == 2
+
+
+@pytest.mark.parametrize("status", [401, 403, 410])
+async def test_a_full_window_renews_the_refreshes(
+    monkeypatch: pytest.MonkeyPatch, status: int
+) -> None:
+    """A long track outlives more URLs than one failure may refresh."""
+    responses = [_StreamResponse(status), _part(0, 80), _StreamResponse(status)]
+    responses += [_StreamResponse(status), _part(80, 160)]
+    provider, _, details, _ = _encrypted_stream(monkeypatch, responses)
+    key = base64.b64encode(_KEY).decode("ascii")
+    refresh = AsyncMock(return_value={"item": {"audioUrl": "https://audio/x", "key": key}})
+    provider._api_request = refresh  # type: ignore[method-assign]
+    assert await _read(provider, details) == _PLAIN
+    assert refresh.await_count == 3
+
+
+async def test_a_refreshed_url_without_a_key_is_not_decrypted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The old key belongs to the old file."""
+    plain = _StreamResponse(206, [_PLAIN], headers={"Content-Range": "bytes 0-159/160"})
+    provider, _, details, _ = _encrypted_stream(monkeypatch, [_StreamResponse(403), plain])
+    provider._api_request = AsyncMock(  # type: ignore[method-assign]
+        return_value={"item": {"audioUrl": "https://audio/x"}}
+    )
+    assert await _read(provider, details) == _PLAIN
+
+
+async def test_a_416_on_the_first_request_is_an_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Nothing was streamed, so nothing has ended."""
+    provider, _, details, _ = _encrypted_stream(monkeypatch, [_StreamResponse(416)])
+    with pytest.raises(AudioError, match="HTTP 416"):
+        await _read(provider, details)
+
+
+async def test_a_short_retry_after_does_not_shorten_the_backoff(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The CDN's wait is a floor."""
+    limited = _StreamResponse(429, headers={"Retry-After": "1"})
+    provider, _, details, sleep = _encrypted_stream(
+        monkeypatch, [limited, _part(0, 80), _part(80, 160)]
+    )
+    assert await _read(provider, details) == _PLAIN
+    sleep.assert_awaited_once_with(2.0)
+
+
+async def test_waits_stay_below_the_stall_limit(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Core drops a stream that stays silent for 20 seconds, so waiting longer is pointless."""
+    provider, _, details, sleep = _encrypted_stream(
+        monkeypatch, [_StreamResponse(503) for _ in range(7)]
+    )
+    with pytest.raises(AudioError):
+        await _read(provider, details)
+    assert sum(call.args[0] for call in sleep.await_args_list) < 20
+
+
+async def test_a_malformed_response_does_not_expose_the_url(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Aiohttp names the signed URL in this error, and the text reaches the user."""
+    error = aiohttp.InvalidURL("https://audio/?token=secret-sig")
+    broken = _StreamResponse(206, [error], headers={"Content-Range": "bytes 0-79/160"})
+    provider, _, details, _ = _encrypted_stream(monkeypatch, [broken])
+    with pytest.raises(AudioError) as exc_info:
+        await _read(provider, details)
+    assert "secret-sig" not in str(exc_info.value)
+    assert exc_info.value.__suppress_context__
+
+
+async def test_a_violation_while_refreshing_is_named(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The user is pointed at the takeover button mid-track too."""
+    provider, _, details, _ = _encrypted_stream(monkeypatch, [_StreamResponse(403)])
+    provider._api_request = AsyncMock(  # type: ignore[method-assign]
+        side_effect=StreamViolationError("STREAM_VIOLATION")
+    )
+    with pytest.raises(AudioError, match="Take over stream"):
+        await _read(provider, details)

@@ -9,6 +9,7 @@ gone stale, and keeps serving the current one in between.
 
 from __future__ import annotations
 
+import asyncio
 from collections import deque
 from dataclasses import dataclass, field
 from typing import Any
@@ -90,6 +91,7 @@ class PandoraStationSession:
         default_factory=lambda: deque(maxlen=MAX_RETAINED_FRAGMENTS)
     )
     last_accessed: float = 0.0
+    fetch_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
     @property
     def current(self) -> PandoraFragment | None:

@@ -1016,30 +1016,68 @@ async def test_a_looked_up_track_without_rights_is_unavailable() -> None:
     assert (await provider.get_track("TR:1809020")).available is False
 
 
-async def test_a_multi_disc_album_numbers_its_discs() -> None:
-    """Core sorts by disc and track, so restarting numbers would interleave the discs."""
+async def test_a_track_carries_its_disc_by_either_route() -> None:
+    """A library row takes its disc from get_track, and must agree with the album listing."""
+    record = {**_ALBUM_TRACKS["TR:21356"], "volumeNumber": 2}
+    provider, _, _ = _detailing_provider(
+        {**_ALBUM_SIBLINGS, **_ALBUM_TRACKS, "TR:21356": record}, {"TR:21356": record}
+    )
+    listed = (await provider.get_album_tracks(_ALBUM_ID))[0]
+    looked_up = await provider.get_track("TR:21356")
+    assert (listed.disc_number, looked_up.disc_number) == (2, 2)
+
+
+async def test_a_multi_disc_album_fetches_the_discs_details_leaves_out() -> None:
+    """Album details name no disc, so without another lookup the discs would interleave."""
     ids = ["TR:1", "TR:2", "TR:3", "TR:4"]
-    records: dict[str, Any] = {
-        track_id: {**_ALBUM_TRACKS["TR:21356"], "pandoraId": track_id, "trackNumber": number}
+    details: dict[str, Any] = {
+        track_id: {**_ALBUM_TRACKS["TR:21356"], "trackNumber": number}
         for track_id, number in zip(ids, [1, 2, 1, 2], strict=True)
     }
-    records["TR:3"]["rightsInfo"] = {"hasInteractive": False}
+    volumes = zip(ids, [1, 1, 2, 2], strict=True)
+    annotated = {
+        track_id: {**details[track_id], "volumeNumber": disc} for track_id, disc in volumes
+    }
     album = {**_ALBUM_SIBLINGS[_ALBUM_ID], "tracks": ids}
-    provider, _, _ = _detailing_provider({**_ALBUM_SIBLINGS, _ALBUM_ID: album, **records})
-    tracks = await provider.get_album_tracks(_ALBUM_ID)
-    assert [(track.disc_number, track.track_number) for track in tracks] == [(1, 1), (1, 2), (2, 2)]
-
-
-async def test_album_tracks_fetch_the_artists_the_details_response_lacks() -> None:
-    """A compilation's tracks have artists of their own, and core refuses a track without one."""
-    guest = {"pandoraId": "AR:1", "name": "Guest"}
-    tracks = {**_ALBUM_TRACKS, "TR:21355": {**_ALBUM_TRACKS["TR:21355"], "artistId": "AR:1"}}
     provider, _, annotate_calls = _detailing_provider(
-        {**_ALBUM_SIBLINGS, **tracks}, {"AR:1": guest}
+        {**_ALBUM_SIBLINGS, _ALBUM_ID: album, **details}, annotated
     )
-    listed = await provider.get_album_tracks(_ALBUM_ID)
-    assert [track.artists[0].name for track in listed] == ["Garth Brooks", "Guest", "Garth Brooks"]
-    assert [call["pandoraIds"] for call in annotate_calls] == [["AR:1"]]
+    tracks = await provider.get_album_tracks(_ALBUM_ID)
+    assert [(t.disc_number, t.track_number) for t in tracks] == [(1, 1), (1, 2), (2, 1), (2, 2)]
+    assert [call["pandoraIds"] for call in annotate_calls] == [ids]
+
+
+async def test_a_track_names_its_artist_without_the_artists_record() -> None:
+    """A compilation's tracks have artists of their own, and core refuses a track without one."""
+    guest = {**_ALBUM_TRACKS["TR:21355"], "artistId": "AR:1", "artistName": "Guest"}
+    provider, _, annotate_calls = _detailing_provider(
+        {**_ALBUM_SIBLINGS, **_ALBUM_TRACKS, "TR:21355": guest}
+    )
+    artists = [track.artists[0] for track in await provider.get_album_tracks(_ALBUM_ID)]
+    assert [(artist.item_id, artist.name) for artist in artists] == [
+        ("AR:6089", "Garth Brooks"),
+        ("AR:1", "Guest"),
+        ("AR:6089", "Garth Brooks"),
+    ]
+    assert annotate_calls == []
+
+
+async def test_concurrent_calls_share_one_annotated_fragment() -> None:
+    """Both callers must see the same catalogue ids, from a single fragment."""
+    provider, calls = _annotating_provider(_HYDRATED)
+    request = provider._api_request
+
+    async def _yielding_request(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        await asyncio.sleep(0)
+        return await request(*args, **kwargs)
+
+    provider._api_request = _yielding_request  # type: ignore[method-assign]
+    both = await asyncio.gather(
+        provider.get_dynamic_radio_tracks(STATION_ID), provider.get_dynamic_radio_tracks(STATION_ID)
+    )
+    assert [tracks[0].album.item_id for tracks in both if tracks[0].album] == ["AL:900", "AL:900"]
+    assert len(calls) == 1
+    assert len(provider._sessions[STATION_ID].fragments) == 1
 
 
 async def test_a_slow_annotate_request_does_not_hold_the_station_up(

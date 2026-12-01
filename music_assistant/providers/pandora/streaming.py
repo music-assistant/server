@@ -38,8 +38,8 @@ _MAX_STREAM_RETRIES = 6
 # An expired URL needs one refresh; a second covers a URL that expired on the way
 _MAX_URL_REFRESHES = 2
 _URL_REFRESH_DELAY = 1.0
-# A CDN asking for a longer wait than this ends the track rather than stalling it
-_MAX_CDN_RETRY_AFTER = 30
+# Core gives up on a stream that stays silent for 20 seconds, so waits stay below that
+_MAX_CDN_RETRY_AFTER = 15
 _TCP_DROP_DELAYS = (0.5, 1.0, 2.0)
 _STALL_DELAYS = (2.0, 4.0, 8.0)
 _CLIENT_FEATURES = ["RewardInteractions", "AudioMessages", "ReturnTrackSourceStationId"]
@@ -214,6 +214,10 @@ class PandoraStreamingManager:
                         # Do not include the signed CDN URL in exceptions or logs
                         raise AudioError(f"Failed to fetch Pandora stream: HTTP {response.status}")
 
+                    if response.status == 206 and not self._starts_at(
+                        response.headers.get("Content-Range", ""), bytes_yielded
+                    ):
+                        raise AudioError("Pandora's CDN answered with another part of the file")
                     bytes_before = bytes_yielded
                     async for chunk in self._iter_decrypted_response(
                         response, key_bytes, bytes_before
@@ -221,35 +225,25 @@ class PandoraStreamingManager:
                         bytes_yielded += len(chunk)
                         yield chunk
 
-                    if response.status == 200:
+                    content_range = response.headers.get("Content-Range", "")
+                    # a later response that names no size does not change the size of the file
+                    total = self._content_range_total(content_range) or total
+                    if response.status == 200 and total is None:
                         return
-                    total = self._content_range_total(response.headers.get("Content-Range", ""))
                     received = bytes_yielded - bytes_before
                     # a server may answer with less than the requested range, so a short body
                     # only means the end when the size of the file is unknown
                     if bytes_yielded >= total if total is not None else received < _RANGE_WINDOW:
                         return
-                    if received:
+                    if received >= min(_CHUNK_SIZE, _RANGE_WINDOW):
                         attempt = refreshes = 0
-                        retry_delay = 0.0
-                    else:
+                    retry_delay = 0.0
+                    if not received:
                         attempt, retry_delay = self._handle_stream_error(
                             None, attempt, bytes_yielded, _TCP_DROP_DELAYS, "answered no data"
                         )
-            except asyncio.CancelledError:
-                raise
-            except (
-                aiohttp.ClientPayloadError,
-                aiohttp.ServerDisconnectedError,
-                aiohttp.ClientConnectionError,
-            ) as err:
-                attempt, retry_delay = self._handle_stream_error(
-                    err, attempt, bytes_yielded, _TCP_DROP_DELAYS, "dropped"
-                )
-            except TimeoutError as err:
-                attempt, retry_delay = self._handle_stream_error(
-                    err, attempt, bytes_yielded, _STALL_DELAYS, "stalled"
-                )
+            except (aiohttp.ClientError, TimeoutError) as err:
+                attempt, retry_delay = self._handle_transport_error(err, attempt, bytes_yielded)
 
     async def _fetch_playback_source(self, item_id: str) -> dict[str, Any]:
         """Request playback source metadata (URL and per-file key) for an on-demand item."""
@@ -366,12 +360,27 @@ class PandoraStreamingManager:
     ) -> tuple[int, float]:
         """Increment retry state on a 429 or 5xx, waiting at least as long as the CDN asks."""
         retry_after = parse_retry_after(response.headers.get("Retry-After"))
+        if attempt >= len(_STALL_DELAYS):
+            raise AudioError(f"Pandora's CDN keeps answering HTTP {response.status}")
         if retry_after > _MAX_CDN_RETRY_AFTER:
             raise AudioError(f"Pandora's CDN asked to wait {retry_after} seconds")
         attempt, delay = self._handle_stream_error(
             None, attempt, bytes_yielded, _STALL_DELAYS, f"answered HTTP {response.status}"
         )
         return attempt, max(delay, retry_after)
+
+    def _handle_transport_error(
+        self, err: Exception, attempt: int, bytes_yielded: int
+    ) -> tuple[int, float]:
+        """Increment retry state on a dropped or stalled connection, or raise on any other error."""
+        if isinstance(err, aiohttp.ClientPayloadError | aiohttp.ClientConnectionError):
+            return self._handle_stream_error(
+                err, attempt, bytes_yielded, _TCP_DROP_DELAYS, "dropped"
+            )
+        if isinstance(err, TimeoutError):
+            return self._handle_stream_error(err, attempt, bytes_yielded, _STALL_DELAYS, "stalled")
+        # aiohttp puts the signed CDN URL in the text of the others
+        raise AudioError(f"Pandora stream failed ({type(err).__name__})") from None
 
     def _handle_stream_error(
         self,
@@ -394,6 +403,12 @@ class PandoraStreamingManager:
             )
             return next_attempt, delay
         raise AudioError(f"Pandora stream {label} after retries were exhausted") from err
+
+    @staticmethod
+    def _starts_at(content_range: str, offset: int) -> bool:
+        """Return whether a ``Content-Range`` starts at the offset, or names no start."""
+        start = content_range.removeprefix("bytes ").partition("-")[0].strip()
+        return not start.isdecimal() or int(start) == offset
 
     @staticmethod
     def _content_range_total(content_range: str) -> int | None:

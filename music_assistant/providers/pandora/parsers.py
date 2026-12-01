@@ -8,6 +8,7 @@ from music_assistant_models.enums import ExternalID, ImageType
 from music_assistant_models.media_items import (
     Album,
     Artist,
+    ItemMapping,
     MediaItemImage,
     ProviderMapping,
     Radio,
@@ -162,6 +163,7 @@ def parse_track_record(
         version=version,
         duration=int(record.get("duration") or 0),
         track_number=int(record.get("trackNumber") or 0),
+        disc_number=int(record.get("volumeNumber") or 0),
         provider_mappings={
             ProviderMapping(
                 item_id=track_id,
@@ -179,9 +181,7 @@ def parse_track_record(
     album_id = record.get("albumId")
     if album_id and isinstance(album_record := siblings.get(album_id), dict):
         track.album = parse_album_record(provider, album_record, str(album_id), siblings)
-    artist_id = record.get("artistId")
-    if artist_id and isinstance(artist_record := siblings.get(artist_id), dict):
-        track.artists = UniqueList([parse_artist_record(provider, artist_record, str(artist_id))])
+    track.artists = _parse_record_artists(provider, record, siblings)
     return track
 
 
@@ -215,10 +215,7 @@ def parse_album_record(
     )
     if image := _parse_icon(provider, record):
         album.metadata.add_image(image)
-    siblings = annotations or {}
-    artist_id = record.get("artistId")
-    if artist_id and isinstance(artist_record := siblings.get(artist_id), dict):
-        album.artists = UniqueList([parse_artist_record(provider, artist_record, str(artist_id))])
+    album.artists = _parse_record_artists(provider, record, annotations or {})
     return album
 
 
@@ -232,24 +229,6 @@ def parse_artist_record(
     :param artist_id: The id the artist was requested by, which it keeps.
     """
     return parse_artist(provider, str(record.get("name") or artist_id), artist_id)
-
-
-def number_discs(records: list[dict[str, Any]]) -> list[int]:
-    """
-    Return the disc number of each track, 0 for every track of a single-disc album.
-
-    :param records: The catalogue records of all of an album's tracks, in album order.
-    """
-    # the records name no disc, but track numbers start over with each one
-    discs: list[int] = []
-    disc, previous = 1, 0
-    for record in records:
-        number = int(record.get("trackNumber") or 0)
-        if number == 1 and previous >= 1:
-            disc += 1
-        discs.append(disc)
-        previous = number or previous
-    return discs if disc > 1 else [0] * len(records)
 
 
 def _parse_art(provider: PandoraProvider, art: list[dict[str, Any]]) -> MediaItemImage | None:
@@ -277,3 +256,16 @@ def _parse_icon(provider: PandoraProvider, record: dict[str, Any]) -> MediaItemI
         provider=provider.instance_id,
         remotely_accessible=True,
     )
+
+
+def _parse_record_artists(
+    provider: PandoraProvider, record: dict[str, Any], siblings: dict[str, Any]
+) -> UniqueList[Artist | ItemMapping]:
+    """Parse the artist of a catalogue record, whose own name for it needs no sibling record."""
+    if not (artist_id := record.get("artistId")):
+        return UniqueList()
+    sibling = siblings.get(artist_id)
+    name = sibling.get("name") if isinstance(sibling, dict) else None
+    if not (name := name or record.get("artistName")):
+        return UniqueList()
+    return UniqueList([parse_artist(provider, str(name), str(artist_id))])

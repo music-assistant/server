@@ -99,7 +99,6 @@ from .helpers import (
     read_account_flags,
 )
 from .parsers import (
-    number_discs,
     parse_album,
     parse_album_record,
     parse_artist,
@@ -289,9 +288,11 @@ class PandoraProvider(MusicProvider):
         :param prov_radio_id: The Pandora station id.
         """
         session = self._get_or_create_session(prov_radio_id)
-        fragment = session.current
-        if fragment is None or should_fetch_fragment(fragment, time.time()):
-            fragment = await self._fetch_fragment(session)
+        # a concurrent call waits for the fragment, so it gets the same tracks with the same ids
+        async with session.fetch_lock:
+            fragment = session.current
+            if fragment is None or should_fetch_fragment(fragment, time.time()):
+                fragment = await self._fetch_fragment(session)
         # always serve the live fragment: an empty list would read as "this station has
         # ended" to the queue controller, which stops playback instead of continuing it.
         # Already-served tracks are withheld: the queue controller only de-duplicates refill
@@ -346,19 +347,11 @@ class PandoraProvider(MusicProvider):
             ]
         self._require_on_demand()
         records = await self._fetch_album_records(prov_album_id)
-        listed = {
-            str(track_id): record
-            for track_id in records[prov_album_id].get("tracks") or []
-            if isinstance(record := records.get(track_id), dict)
-        }
         tracks: list[Track] = []
-        # numbered before unplayable tracks are left out, as those take part in the numbering
-        discs = number_discs(list(listed.values()))
-        for (track_id, record), disc_number in zip(listed.items(), discs, strict=True):
-            if (record.get("rightsInfo") or {}).get("hasInteractive"):
-                album_track = parse_track_record(self, record, track_id, records)
-                album_track.disc_number = disc_number
-                tracks.append(album_track)
+        for track_id in records[prov_album_id].get("tracks") or []:
+            record = records.get(track_id)
+            if isinstance(record, dict) and (record.get("rightsInfo") or {}).get("hasInteractive"):
+                tracks.append(parse_track_record(self, record, track_id, records))
         return tracks
 
     async def get_artist(self, prov_artist_id: str) -> Artist:
@@ -432,11 +425,15 @@ class PandoraProvider(MusicProvider):
         :param streamdetails: The StreamDetails returned by ``get_stream_details``.
         :param seek_position: Seek position in seconds (handled by ffmpeg when ``can_seek`` is False).
         """
-        async with aclosing(
-            self.streaming_manager.get_audio_stream(streamdetails, seek_position)
-        ) as stream:
-            async for chunk in stream:
-                yield chunk
+        try:
+            async with aclosing(
+                self.streaming_manager.get_audio_stream(streamdetails, seek_position)
+            ) as stream:
+                async for chunk in stream:
+                    yield chunk
+        except StreamViolationError as err:
+            # another device started while an expired URL was being refreshed
+            raise AudioError(STREAM_IN_USE_MESSAGE) from err
 
     async def set_favorite(
         self, prov_item_id: str, media_type: MediaType, favorite: bool | None
@@ -711,7 +708,6 @@ class PandoraProvider(MusicProvider):
             raise MediaNotFoundError(
                 f"Pandora returned no playable tracks for {session.station_id}"
             )
-        # retained before it is annotated, so a concurrent call does not fetch another one
         fragment = session.add_fragment(tracks, time.time())
         fragment.annotations = await self._hydrate(tracks)
         return fragment
@@ -789,18 +785,19 @@ class PandoraProvider(MusicProvider):
         if not isinstance(album := records.get(album_id), dict):
             raise MediaNotFoundError(f"Pandora has no record for {album_id}")
         track_ids = album.get("tracks") or []
-        # a track without its artist cannot be added to the library, and a compilation's tracks
-        # have artists other than the album's; annotating a track brings its artist along
-        wanted = {
-            track_id: None for track_id in track_ids if not isinstance(records.get(track_id), dict)
-        }
-        for owner_id in (album_id, *track_ids) if track_ids else ():
-            owner = records.get(owner_id)
-            artist_id = owner.get("artistId") if isinstance(owner, dict) else None
-            if artist_id and not isinstance(records.get(artist_id), dict):
-                wanted[artist_id] = None
-        if wanted:
-            records = {**records, **await self._annotate_objects(list(wanted))}
+        missing = [
+            track_id for track_id in track_ids if not isinstance(records.get(track_id), dict)
+        ]
+        numbers = [
+            record.get("trackNumber")
+            for track_id in track_ids
+            if isinstance(record := records.get(track_id), dict)
+        ]
+        # the records of this endpoint name no disc, which only matters once numbers repeat
+        if len(set(numbers)) < len(numbers):
+            missing = track_ids
+        if missing:
+            records = {**records, **await self._annotate_objects(missing)}
         return records
 
     def _require_on_demand(self) -> None:
