@@ -1647,6 +1647,8 @@ def _parse_apev2_tags(tags: APEv2) -> dict[str, Any]:
         result["track"] = track
     if disc := _apev2_get_single(tags, "Disc"):
         result["disc"] = disc
+    if disc_subtitle := _apev2_get_single(tags, "DiscSubtitle"):
+        result["discsubtitle"] = disc_subtitle
 
     # Date
     if date := _apev2_get_single(tags, "Year"):
