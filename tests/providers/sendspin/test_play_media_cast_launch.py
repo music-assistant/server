@@ -290,7 +290,7 @@ async def test_regrouping_during_the_launch_does_not_start_playback() -> None:
     with patch.object(
         SendspinPlayer, "_controller_role", new_callable=PropertyMock, return_value=None
     ):
-        SendspinPlayer._on_group_changed(player, Mock(state=PlaybackStateType.STOPPED))
+        SendspinPlayer._on_group_changed(player, Mock(playback_state=PlaybackStateType.STOPPED))
     await call
 
     session.start.assert_not_awaited()

@@ -29,12 +29,9 @@ CONF_ALLOW_LEGACY_CLIENTS = "allow_legacy_clients"
 
 DEFAULT_SERVER_PORT = 8927
 
-# Pairing method the setup flow lets the user pick between.
-CONF_PAIRING_METHOD = "pairing_method"
 CONF_PAIRING_TOKEN = "pairing_token"  # noqa: S105 - config key
+# How the setup flow pairs a device.
 PAIR_METHOD_PIN = "pin"
-PAIR_METHOD_DYNAMIC_PIN = "dynamic_pin"
-PAIR_METHOD_STATIC_PIN = "static_pin"
 PAIR_METHOD_TOKEN = "token"  # noqa: S105 - auth method name
 # The consent step's choice between connecting straight away and pairing first.
 CONF_CONNECT_METHOD = "connect_method"
@@ -55,13 +52,6 @@ CONF_PAIRING_PIN = "pairing_pin"
 CONF_ACTION_UNPAIR = "unpair"
 CONF_ACTION_SOURCE_INPUT_ENABLE = "source_input_enable"
 CONF_ACTION_SOURCE_INPUT_DISABLE = "source_input_disable"
-
-CONF_ACTION_MANAGEMENT_ENTER = "management_enter"
-CONF_ACTION_MANAGEMENT_EXIT = "management_exit"
-CONF_ACTION_MANAGEMENT_STATIC_PIN_ENABLE = "management_static_pin_enable"
-CONF_ACTION_MANAGEMENT_STATIC_PIN_DISABLE = "management_static_pin_disable"
-CONF_ACTION_MANAGEMENT_DYNAMIC_PIN_ENABLE = "management_dynamic_pin_enable"
-CONF_ACTION_MANAGEMENT_DYNAMIC_PIN_DISABLE = "management_dynamic_pin_disable"
 
 # The player a line-in starts playing on when its client senses a signal.
 CONF_SOURCE_AUTOSTART_TARGET = "source_autostart_target"

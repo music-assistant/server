@@ -615,11 +615,7 @@ class SendspinChromecastBridge:
         The Cast app's JS client will connect to the server with the same
         client_id, taking over the connection from the bridge.
         """
-        self.logger.debug(
-            "Sendspin stream start request for %s (reason=%s)",
-            self.cast_player.display_name,
-            request.connection_reason,
-        )
+        self.logger.debug("Sendspin stream start request for %s", self.cast_player.display_name)
         self.ensure_cast_app_ready()
         if self._cast_app_connected and self.is_cast_app_active:
             # the app reports connected just before the Sendspin server sees its
