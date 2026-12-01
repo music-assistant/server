@@ -49,6 +49,7 @@ import signal
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, MagicMock, NonCallableMagicMock, patch
@@ -374,6 +375,33 @@ def allocation_tracking(path: Path | None) -> Any:
     )
 
 
+def _isolate_discovery_and_providers() -> ExitStack:
+    """Prevent discovery and automatic loading of device providers."""
+    patches = ExitStack()
+    patches.enter_context(
+        patch(
+            "music_assistant.controllers.discovery.controller.AsyncZeroconf",
+            return_value=_create_mock_zeroconf(),
+        )
+    )
+    patches.enter_context(
+        patch(
+            "music_assistant.controllers.discovery.controller.AsyncServiceBrowser",
+            return_value=NonCallableMagicMock(),
+        )
+    )
+    # hermetic: no real SSDP search
+    patches.enter_context(
+        patch(
+            "music_assistant.controllers.discovery.controller.async_upnp_search",
+            new=AsyncMock(),
+        )
+    )
+    # hermetic: no auto-loaded device providers (dlna/sonos/...)
+    patches.enter_context(patch("music_assistant.mass.DEFAULT_PROVIDERS", set()))
+    return patches
+
+
 async def run(args: argparse.Namespace) -> None:
     """Boot the hermetic server and serve until SIGINT/SIGTERM."""
     # imported late so PERF_YAPPI_BOOT profiling can start before this import
@@ -423,25 +451,7 @@ async def run(args: argparse.Namespace) -> None:
 
     MusicAssistant._load_builtin_providers = patched_load_builtin  # type: ignore[method-assign]
 
-    patches = [
-        patch(
-            "music_assistant.controllers.discovery.controller.AsyncZeroconf",
-            return_value=_create_mock_zeroconf(),
-        ),
-        patch(
-            "music_assistant.controllers.discovery.controller.AsyncServiceBrowser",
-            return_value=NonCallableMagicMock(),
-        ),
-        # hermetic: no real SSDP search
-        patch(
-            "music_assistant.controllers.discovery.controller.async_upnp_search",
-            new=AsyncMock(),
-        ),
-        # hermetic: no auto-loaded device providers (dlna/sonos/...)
-        patch("music_assistant.mass.DEFAULT_PROVIDERS", set()),
-    ]
-    for patcher in patches:
-        patcher.start()
+    patches = _isolate_discovery_and_providers()
 
     loop = asyncio.get_running_loop()
     loop.set_default_executor(ThreadPoolExecutor(max_workers=32))
@@ -485,8 +495,7 @@ async def run(args: argparse.Namespace) -> None:
         LOGGER.info("shutting down")
         await control_api.stop()
         await mass.stop()
-        for patcher in patches:
-            patcher.stop()
+        patches.close()
 
 
 def main() -> None:

@@ -44,7 +44,7 @@ import time
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import IO, Any
+from typing import IO, Any, cast
 
 # ruff: noqa: T201
 
@@ -229,7 +229,7 @@ class ControlClient:
             f"{self._base_url}{path}", timeout=CONTROL_REQUEST_TIMEOUT
         ) as resp:
             resp.raise_for_status()
-            return await resp.json()
+            return cast("dict[str, Any]", await resp.json())
 
     async def post(self, path: str, body: dict[str, Any] | None = None) -> dict[str, Any]:
         """Perform a POST request against the control channel."""
@@ -237,7 +237,7 @@ class ControlClient:
             f"{self._base_url}{path}", json=body, timeout=CONTROL_REQUEST_TIMEOUT
         ) as resp:
             resp.raise_for_status()
-            return await resp.json()
+            return cast("dict[str, Any]", await resp.json())
 
     async def yappi_start(self) -> None:
         """Start CPU profiling in the server process."""
@@ -245,7 +245,7 @@ class ControlClient:
 
     async def yappi_stop(self) -> list[dict[str, Any]]:
         """Stop CPU profiling and return the top hotspot rows."""
-        return (await self.post("/yappi/stop"))["rows"]
+        return cast("list[dict[str, Any]]", (await self.post("/yappi/stop"))["rows"])
 
     async def wait_sync_active(self, timeout: float = 60.0) -> None:
         """Wait until a provider sync task is pending or running."""
@@ -302,7 +302,7 @@ class PeakRssSampler:
 
     def current_mb(self) -> float:
         """Return the current RSS in MB."""
-        return self._ps.memory_info().rss / 1024 / 1024
+        return float(self._ps.memory_info().rss / 1024 / 1024)
 
     async def _run(self) -> None:
         while True:
@@ -350,13 +350,13 @@ class FfmpegCpuSampler:
 def cpu_seconds(ps: psutil.Process) -> float:
     """Return the total (user+system) CPU seconds consumed by the process."""
     times = ps.cpu_times()
-    return times.user + times.system
+    return float(times.user + times.system)
 
 
 async def rss_checkpoint_mb(server: ServerHandle, control: ControlClient) -> float:
     """Return the server RSS in MB after a full garbage collection."""
     await control.post("/gc")
-    return round(server.ps.memory_info().rss / 1024 / 1024, 1)
+    return round(float(server.ps.memory_info().rss / 1024 / 1024), 1)
 
 
 def start_server(
