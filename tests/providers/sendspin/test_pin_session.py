@@ -348,36 +348,6 @@ async def test_pin_submitted_before_gesture(monkeypatch: pytest.MonkeyPatch) -> 
     assert refreshed == ["c"]
 
 
-async def test_default_prefers_dynamic_pin(monkeypatch: pytest.MonkeyPatch) -> None:
-    """When both PIN methods are offered, the default pick is dynamic."""
-    api = _FakeServerApi(_offer(PairMethod.DYNAMIC_PAIRING_CODE, PairMethod.STATIC_PAIRING_CODE))
-    provider, _refreshed = _make_provider(api, monkeypatch)
-    session = await provider.start_pin_pairing("c")
-    assert session.method is PairMethod.DYNAMIC_PAIRING_CODE
-    await provider.cancel_pin_pairing("c")
-
-
-async def test_static_override_picks_static_pin(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The static override pairs with the static PIN even when dynamic is offered."""
-    api = _FakeServerApi(_offer(PairMethod.DYNAMIC_PAIRING_CODE, PairMethod.STATIC_PAIRING_CODE))
-    provider, refreshed = _make_provider(api, monkeypatch)
-    session = await provider.start_pin_pairing("c", static=True)
-    assert session.method is PairMethod.STATIC_PAIRING_CODE
-    await _submit_and_settle(provider, "12345678")
-    assert session.finished
-    assert session.error is None
-    assert refreshed == ["c"]
-
-
-async def test_static_override_requires_static_offer(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The static override fails when the device does not offer a static PIN."""
-    api = _FakeServerApi(_offer(PairMethod.DYNAMIC_PAIRING_CODE))
-    provider, _refreshed = _make_provider(api, monkeypatch)
-    with pytest.raises(SecurityActionError) as excinfo:
-        await provider.start_pin_pairing("c", static=True)
-    assert excinfo.value.alert_key == "pairing_error_no_pin_method"
-
-
 async def test_pin_mismatch_is_retryable(monkeypatch: pytest.MonkeyPatch) -> None:
     """A PIN mismatch leaves the session retryable, parked, with an idle deadline armed."""
     api = _FakeServerApi(_offer(PairMethod.DYNAMIC_PAIRING_CODE))
@@ -416,38 +386,6 @@ async def test_retry_resumes_in_place(monkeypatch: pytest.MonkeyPatch) -> None:
     assert session.finished
     assert api.initiate_calls == 2
     assert refreshed == ["c"]
-
-
-async def test_parked_static_session_not_resumed_by_default_mode(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A parked static-PIN session is not resumed by a later dynamic-first request."""
-    api = _FakeServerApi(_offer(PairMethod.DYNAMIC_PAIRING_CODE, PairMethod.STATIC_PAIRING_CODE))
-    api.outcomes.append(RemotePairingAbortError(PairAbortReason.PAIRING_CODE_MISMATCH))
-    provider, _refreshed = _make_provider(api, monkeypatch)
-    session = await provider.start_pin_pairing("c", static=True)
-    assert session.method is PairMethod.STATIC_PAIRING_CODE
-    await _submit_and_settle(provider, "00000000")
-    assert session.can_retry
-
-    fresh = await provider.start_pin_pairing("c")
-    assert fresh is not session
-    assert fresh.method is PairMethod.DYNAMIC_PAIRING_CODE
-    assert api.end_pairing_calls == 1
-
-
-async def test_running_mode_mismatch_raises_concurrent(monkeypatch: pytest.MonkeyPatch) -> None:
-    """An attempt in flight with a different mode cannot be co-opted."""
-    api = _FakeServerApi(_offer(PairMethod.DYNAMIC_PAIRING_CODE, PairMethod.STATIC_PAIRING_CODE))
-    provider, _refreshed = _make_provider(api, monkeypatch)
-    session = await provider.start_pin_pairing("c")
-    assert session.attempt_running
-
-    with pytest.raises(SecurityActionError) as excinfo:
-        await provider.start_pin_pairing("c", static=True)
-    assert excinfo.value.alert_key == "pairing_error_concurrent"
-    assert provider.get_pin_session("c") is session
-    await provider.cancel_pin_pairing("c")
 
 
 async def test_retry_awaits_gesture_again(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -535,7 +473,7 @@ async def test_static_pin_attempt_carries_no_format(monkeypatch: pytest.MonkeyPa
     """The emission format is dynamic-PIN only."""
     api = _FakeServerApi(_offer(PairMethod.STATIC_PAIRING_CODE))
     provider, _refreshed = _make_provider(api, monkeypatch)
-    await provider.start_pin_pairing("c", static=True)
+    await provider.start_pin_pairing("c")
     assert api.attempts[0].pairing_format is None
     await _submit_and_settle(provider, "12345678")
 
@@ -562,7 +500,7 @@ async def test_gesture_signal_tracks_the_window_wait(monkeypatch: pytest.MonkeyP
     api = _FakeServerApi(_offer(PairMethod.STATIC_PAIRING_CODE), gesture=gesture)
     provider, _refreshed = _make_provider(api, monkeypatch)
     monkeypatch.setattr(provider_module, "PIN_REQUEST_FEEDBACK_TIMEOUT", 0)
-    session = await provider.start_pin_pairing("c", static=True)
+    session = await provider.start_pin_pairing("c")
     await asyncio.sleep(0)
     assert session.awaiting_gesture
     assert not session.awaiting_first_message
@@ -581,7 +519,7 @@ async def test_disconnected_device_is_refused(monkeypatch: pytest.MonkeyPatch) -
     )
     provider, _refreshed = _make_provider(api, monkeypatch)
     with pytest.raises(SecurityActionError) as excinfo:
-        await provider.start_pin_pairing("c", static=True)
+        await provider.start_pin_pairing("c")
     assert excinfo.value.alert_key == "pairing_error_not_connected"
     assert api.calls == []
 

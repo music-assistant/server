@@ -119,7 +119,6 @@ from .constants import (
     CONF_ACTION_SOURCE_INPUT_ENABLE,
     CONF_ACTION_UNPAIR,
     CONF_CONNECT_METHOD,
-    CONF_PAIRING_METHOD,
     CONF_PAIRING_PIN,
     CONF_PAIRING_TOKEN,
     CONF_SENDSPIN_STATIC_DELAY,
@@ -134,9 +133,7 @@ from .constants import (
     CONNECT_METHOD_UNPAIRED_WITHOUT_INPUT,
     DEFAULT_SENDSPIN_STATIC_DELAY,
     DEFAULT_SOURCE_NAME,
-    PAIR_METHOD_DYNAMIC_PIN,
     PAIR_METHOD_PIN,
-    PAIR_METHOD_STATIC_PIN,
     PAIR_METHOD_TOKEN,
     SOURCE_AUTOSTART_OFF,
     SOURCE_INPUT_DISMISS,
@@ -522,16 +519,13 @@ class SendspinBasePlayer(PlayerProtocol):
         provider = cast("SendspinProvider", self.provider)
         if security is None:
             return provider.is_held_unpaired(self.protocol_id) and (
-                provider.is_held_unapproved(self.protocol_id)
-                or bool(self._pairing_method_options())
+                provider.is_held_unapproved(self.protocol_id) or self._pairing_method() is not None
             )
         if security.psk_category is PskCategory.LONG_TERM:
             return False
         # needs_setup keeps the flow reachable for a device that offers nothing at all, so
         # the abort can explain why it cannot be used rather than leaving a bare badge.
-        return (
-            bool(self._pairing_method_options()) or self._source_input_pending or self.needs_setup
-        )
+        return self._pairing_method() is not None or self._source_input_pending or self.needs_setup
 
     async def get_config_entries(self) -> list[ConfigEntry]:
         """Return all (provider/player specific) Config Entries for the player."""
@@ -615,7 +609,7 @@ class SendspinBasePlayer(PlayerProtocol):
             and record is not None
         ):
             raise AbortFlow("already_paired")
-        options = self._pairing_method_options()
+        method = self._pairing_method()
         wants_pairing = True
         # A held device has no roles here, so an approval it already has leaves only pairing.
         if held:
@@ -628,11 +622,11 @@ class SendspinBasePlayer(PlayerProtocol):
         if record is None and self._offers_unpaired_consent and (unapproved or input_pending):
             # Finishing approves guest access and settles the audio input.
             wants_pairing = await self._run_consent_step(
-                session, provider, offer_pairing=bool(options)
+                session, provider, offer_pairing=method is not None
             )
         elif not unapproved and input_pending:
             # the device already plays, only its audio input is pending
-            if await self._run_source_input_step(session, offer_pair=bool(options)):
+            if await self._run_source_input_step(session, offer_pair=method is not None):
                 session.finish_step_id = FINISH_STEP_SILENT
                 await session.finish({})
                 return
@@ -641,30 +635,12 @@ class SendspinBasePlayer(PlayerProtocol):
             session.finish_step_id = FINISH_STEP_SILENT
             await session.finish({})
             return
-        if not options:
+        if method is None:
             raise AbortFlow("no_pair_methods")
-        if len(options) == 1:
-            method = options[0]
-        else:
-            values = await session.form(
-                [
-                    ConfigEntry(
-                        key=CONF_PAIRING_METHOD,
-                        type=ConfigEntryType.STRING,
-                        required=True,
-                        options=[ConfigValueOption(value=option) for option in options],
-                        expanded_options=True,
-                    )
-                ],
-                step_id="select_method",
-            )
-            method = str(values[CONF_PAIRING_METHOD])
         if method == PAIR_METHOD_TOKEN:
             await self._run_token_pairing_flow(session, provider)
         else:
-            await self._run_pin_pairing_flow(
-                session, provider, static=method == PAIR_METHOD_STATIC_PIN
-            )
+            await self._run_pin_pairing_flow(session, provider)
         await self._run_source_autostart_step(session)
         await session.finish({})
 
@@ -1109,7 +1085,7 @@ class SendspinBasePlayer(PlayerProtocol):
         # if it offers one.
         status_key = (
             "security_status_guest_pairable"
-            if self._pairing_method_options()
+            if self._pairing_method() is not None
             else "security_status_guest"
         )
         actions: list[ConfigEntry] = []
@@ -1152,28 +1128,18 @@ class SendspinBasePlayer(PlayerProtocol):
             return error_alert(err)
         return None
 
-    def _pairing_method_options(self) -> list[str]:
-        """Return the pairing-method option values the device currently offers for setup."""
+    def _pairing_method(self) -> str | None:
+        """Return how the setup flow pairs the device, or None when it offers no usable method."""
         pair_methods = effective_pair_methods(self.api.info_or_none)
-        usable_pin_methods = pair_methods.keys() & {
+        if pair_methods.keys() & {
             PairMethod.DYNAMIC_PAIRING_CODE,
             PairMethod.STATIC_PAIRING_CODE,
-        }
-        options: list[str] = []
-        if usable_pin_methods:
-            # Static PIN is only a distinct, meaningful choice when both PIN methods are usable;
-            # opposite it the other option names the dynamic PIN rather than PINs in general.
-            both_pin_methods = usable_pin_methods >= {
-                PairMethod.DYNAMIC_PAIRING_CODE,
-                PairMethod.STATIC_PAIRING_CODE,
-            }
-            options.append(PAIR_METHOD_DYNAMIC_PIN if both_pin_methods else PAIR_METHOD_PIN)
-            if both_pin_methods:
-                options.append(PAIR_METHOD_STATIC_PIN)
+        }:
+            return PAIR_METHOD_PIN
         # The token is meant for automated pairing, so offer it only when no PIN method is usable.
-        if not options and PairMethod.PAIRING_PSK in pair_methods:
-            options.append(PAIR_METHOD_TOKEN)
-        return options
+        if PairMethod.PAIRING_PSK in pair_methods:
+            return PAIR_METHOD_TOKEN
+        return None
 
     async def _pairing_succeeded(
         self,
@@ -1199,8 +1165,6 @@ class SendspinBasePlayer(PlayerProtocol):
         self,
         session: SetupSession,
         provider: SendspinProvider,
-        *,
-        static: bool,
     ) -> None:
         """
         Pair via PIN: the device wait, PIN entry and the retry-in-place loop.
@@ -1209,8 +1173,6 @@ class SendspinBasePlayer(PlayerProtocol):
         place); a terminal failure aborts the flow and an expired device wait propagates as a
         timed_out abort. On any non-success exit the finally tears down a device-side session
         still in flight - including when the flow is cancelled.
-
-        :param static: Pair with the device's static PIN instead of a dynamic one.
         """
         succeeded = False
         errors: dict[str, str] | None = None
@@ -1220,7 +1182,7 @@ class SendspinBasePlayer(PlayerProtocol):
         try:
             while True:
                 try:
-                    pin_session = await provider.start_pin_pairing(self.protocol_id, static=static)
+                    pin_session = await provider.start_pin_pairing(self.protocol_id)
                 except SecurityActionError as err:
                     raise AbortFlow(_pairing_abort_reason(err)) from err
                 await self._await_pin_request(session, pin_session)

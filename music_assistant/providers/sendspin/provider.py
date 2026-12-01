@@ -202,7 +202,6 @@ class PinPairingSession:
     client_id: str
     method: PairMethod
     pin_future: asyncio.Future[str]
-    static: bool = False
     task: asyncio.Task[None] | None = None
     pin_request_event: asyncio.Event = field(default_factory=asyncio.Event)
     gesture_event: asyncio.Event = field(default_factory=asyncio.Event)
@@ -1185,7 +1184,7 @@ class SendspinProvider(AudioSourceMixin, PlayerProvider):
             self._cancel_pin_idle_timeout(client_id)
             self._pin_sessions.pop(client_id, None)
 
-    async def start_pin_pairing(self, client_id: str, *, static: bool = False) -> PinPairingSession:
+    async def start_pin_pairing(self, client_id: str) -> PinPairingSession:
         """
         Begin (or retry in place) an operator PIN pairing attempt with a connected or held client.
 
@@ -1193,18 +1192,9 @@ class SendspinProvider(AudioSourceMixin, PlayerProvider):
         feedback window has elapsed, so the caller's first render reflects whether the
         device-side pairing gesture is still pending. The attempt keeps running until the PIN
         is supplied via submit_pin (or it times out / is cancelled). A session left retryable
-        by a failed attempt is resumed in place, preserving the chosen method.
-
-        :param static: Pair with the static PIN even when a dynamic PIN is offered.
+        by a failed attempt is resumed in place, preserving the picked method.
         """
         session = self._pin_sessions.get(client_id)
-        if session is not None and session.static != static:
-            # a stale session from an earlier run never resumes; the caller's
-            # static choice must win
-            if session.attempt_running:
-                raise SecurityActionError("pairing_error_concurrent")
-            await self.cancel_pin_pairing(client_id)
-            session = None
         if session is not None and session.can_retry:
             self._begin_pin_attempt(session)
             await self._pin_request_feedback(session)
@@ -1226,12 +1216,11 @@ class SendspinProvider(AudioSourceMixin, PlayerProvider):
         if info is None:
             raise SecurityActionError("pairing_error_not_connected")
         offered = effective_pair_methods(info)
-        method = self._pick_pin_method(offered, static=static)
+        method = self._pick_pin_method(offered)
         session = PinPairingSession(
             client_id=client_id,
             method=method,
             pin_future=self.mass.loop.create_future(),
-            static=static,
         )
         self._pin_sessions[client_id] = session
         self._begin_pin_attempt(session)
@@ -1741,18 +1730,9 @@ class SendspinProvider(AudioSourceMixin, PlayerProvider):
         return player
 
     @staticmethod
-    def _pick_pin_method(offered: Collection[PairMethod], *, static: bool = False) -> PairMethod:
-        """
-        Select the preferred usable PIN method from the client's offer.
-
-        :param static: Restrict to static PIN, overriding the dynamic-first default.
-        """
-        wanted: tuple[PairMethod, ...]
-        if static:
-            wanted = (PairMethod.STATIC_PAIRING_CODE,)
-        else:
-            wanted = (PairMethod.DYNAMIC_PAIRING_CODE, PairMethod.STATIC_PAIRING_CODE)
-        for method in wanted:
+    def _pick_pin_method(offered: Collection[PairMethod]) -> PairMethod:
+        """Select the usable PIN method from the client's offer."""
+        for method in (PairMethod.DYNAMIC_PAIRING_CODE, PairMethod.STATIC_PAIRING_CODE):
             if method in offered:
                 return method
         raise SecurityActionError("pairing_error_no_pin_method")

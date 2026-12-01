@@ -367,8 +367,8 @@ async def test_a_busy_refusal_stops_pairing_instead_of_dialing_again() -> None:
     _attach_mass(player)
     start_pin_pairing = provider.start_pin_pairing
 
-    async def _refused(client_id: str, *, static: bool = False) -> Any:
-        pin_session = await start_pin_pairing(client_id, static=static)
+    async def _refused(client_id: str) -> Any:
+        pin_session = await start_pin_pairing(client_id)
         pin_session.awaiting_pin = False
         pin_session.can_retry = True
         pin_session.error = RemotePairingAbortError(PairAbortReason.CONCURRENT_ATTEMPT)
@@ -394,7 +394,7 @@ async def test_cancelling_a_pairing_dial_before_it_attaches_withdraws_it(
     cast("Any", api).get_client_url = lambda _client_id: "ws://device/sendspin"
     provider, _refreshed = _make_pin_provider(api, monkeypatch)
     provider._held_elsewhere.add("c")
-    pin_session = await provider.start_pin_pairing("c", static=True)
+    pin_session = await provider.start_pin_pairing("c")
 
     async with asyncio.timeout(1):
         await provider.cancel_pin_pairing("c")
