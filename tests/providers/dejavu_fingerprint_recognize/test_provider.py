@@ -28,6 +28,7 @@ from music_assistant.providers.dejavu_fingerprint_recognize.extract import extra
 def _provider(url: str) -> FingerprintRecognizer:
     mass = MagicMock()
     mass.create_task = asyncio.create_task
+    mass.config.get_raw_core_config_value.return_value = False
     mass.streams.audio_analysis.get_audio_analysis_version = AsyncMock(return_value=None)
     manifest = MagicMock(domain="dejavu_fingerprint_recognize")
     config = MagicMock(instance_id="recognizer")
@@ -58,16 +59,203 @@ def _stream(item_id: str = "source") -> StreamDetails:
     )
 
 
-def test_extract_normalizes_a_three_second_stereo_capture() -> None:
+@pytest.mark.parametrize("seconds", [1, 2, 3, 5])
+def test_extract_normalizes_stereo_capture(seconds: int) -> None:
     """Extract valid relative landmarks after resampling stereo audio."""
     rng = np.random.default_rng(42)
-    pcm = rng.integers(-30000, 30000, size=48000 * 3 * 2, dtype=np.int16).tobytes()
+    pcm = rng.integers(-30000, 30000, size=48000 * seconds * 2, dtype=np.int16).tobytes()
     payload = extract(pcm, 48000, 2, "pcm_s16le")
     assert payload["sample_rate"] == 44100
-    assert payload["sample_count"] == 3 * 44100
+    assert payload["sample_count"] == seconds * 44100
     assert payload["fingerprints"]
     assert min(offset for _, offset in payload["fingerprints"]) >= 0
-    assert max(offset for _, offset in payload["fingerprints"]) <= (3 * 44100 - 4096) // 2048
+    assert max(offset for _, offset in payload["fingerprints"]) <= (seconds * 44100 - 4096) // 2048
+
+
+async def test_artwork_enriches_latest_report_without_blocking_recognition(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Keep the latest position when a delayed cover arrives and on subsequent reports."""
+    provider = _provider("http://127.0.0.1")
+    mass = cast("MagicMock", provider.mass)
+    mass.config.get_raw_core_config_value.return_value = True
+    gate = asyncio.Event()
+
+    async def lookup(**_kwargs: Any) -> tuple[str, None, None]:
+        await gate.wait()
+        return "https://example.test/cover.jpg", None, None
+
+    mass.metadata.get_image_url_by_name = AsyncMock(side_effect=lookup)
+    reports = MagicMock(return_value=True)
+    monkeypatch.setattr(provider, "report_stream_metadata", reports)
+    await provider.handle_async_init()
+    fmt = AudioFormat(content_type=ContentType.PCM_S16LE, sample_rate=44100, channels=1)
+    assert await provider._start_analysis("session", _stream(), fmt)
+    session = provider._live["session"]
+    provider._show_metadata("session", session, StreamMetadata(title="Song", artist="Artist"))
+    assert reports.call_count == 1
+    provider._show_metadata(
+        "session",
+        session,
+        StreamMetadata(title="Song", artist="Artist", elapsed_time=30, duration=240),
+    )
+    task = session.artwork_task
+    assert task is not None
+    gate.set()
+    await task
+    latest = reports.call_args.args[1]
+    assert (latest.image_url, latest.elapsed_time, latest.duration) == (
+        "https://example.test/cover.jpg",
+        30,
+        240,
+    )
+    mass.metadata.get_image_url_by_name.assert_awaited_once()
+    provider._show_metadata("session", session, StreamMetadata(title="Song", artist="Artist"))
+    assert reports.call_args.args[1].image_url == "https://example.test/cover.jpg"
+    await provider.cancel("session")
+
+
+async def test_outdated_artwork_is_not_shown_after_return_to_same_song(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Reject a cancelled lookup even if it completes after the same song returns."""
+    provider = _provider("http://127.0.0.1")
+    mass = cast("MagicMock", provider.mass)
+    mass.config.get_raw_core_config_value.return_value = True
+    started = asyncio.Event()
+    old_gate = asyncio.Event()
+    new_gate = asyncio.Event()
+    calls = 0
+
+    async def lookup(**_kwargs: Any) -> tuple[str, None, None]:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            started.set()
+            try:
+                await old_gate.wait()
+            except asyncio.CancelledError:
+                await old_gate.wait()
+            return "https://example.test/old.jpg", None, None
+        await new_gate.wait()
+        return "https://example.test/new.jpg", None, None
+
+    mass.metadata.get_image_url_by_name = AsyncMock(side_effect=lookup)
+    reports = MagicMock(return_value=True)
+    monkeypatch.setattr(provider, "report_stream_metadata", reports)
+    await provider.handle_async_init()
+    fmt = AudioFormat(content_type=ContentType.PCM_S16LE, sample_rate=44100, channels=1)
+    assert await provider._start_analysis("session", _stream(), fmt)
+    session = provider._live["session"]
+    song = StreamMetadata(title="Song", artist="Artist")
+    provider._show_metadata("session", session, song)
+    await started.wait()
+    old_task = session.artwork_task
+    assert old_task is not None
+    provider._show_metadata("session", session, StreamMetadata(title="Other"))
+    provider._show_metadata("session", session, song)
+    new_task = session.artwork_task
+    assert new_task is not None
+    old_gate.set()
+    await old_task
+    assert reports.call_count == 3
+    new_gate.set()
+    await new_task
+    assert reports.call_args.args[1].image_url == "https://example.test/new.jpg"
+    await provider.cancel("session")
+
+
+@pytest.mark.parametrize("reason", ["disabled", "supplied", "rejected"])
+async def test_artwork_lookup_only_runs_for_accepted_reports(
+    monkeypatch: pytest.MonkeyPatch, reason: str
+) -> None:
+    """Respect the metadata setting, provided artwork and source ownership."""
+    provider = _provider("http://127.0.0.1")
+    mass = cast("MagicMock", provider.mass)
+    mass.config.get_raw_core_config_value.return_value = reason != "disabled"
+    mass.metadata.get_image_url_by_name = AsyncMock()
+    monkeypatch.setattr(
+        provider, "report_stream_metadata", MagicMock(return_value=reason != "rejected")
+    )
+    await provider.handle_async_init()
+    fmt = AudioFormat(content_type=ContentType.PCM_S16LE, sample_rate=44100, channels=1)
+    assert await provider._start_analysis("session", _stream(), fmt)
+    session = provider._live["session"]
+    provider._show_metadata(
+        "session",
+        session,
+        StreamMetadata(
+            title="Song",
+            artist="Artist",
+            image_url="https://example.test/provided.jpg" if reason == "supplied" else None,
+        ),
+    )
+    await asyncio.sleep(0)
+    mass.metadata.get_image_url_by_name.assert_not_awaited()
+    assert session.stopped == (reason == "rejected")
+    await provider.cancel("session")
+
+
+async def test_artwork_result_is_discarded_after_source_takes_over(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Stop reporting when the source rejects the delayed cover."""
+    provider = _provider("http://127.0.0.1")
+    mass = cast("MagicMock", provider.mass)
+    mass.config.get_raw_core_config_value.return_value = True
+    gate = asyncio.Event()
+
+    async def lookup(**_kwargs: Any) -> tuple[str, None, None]:
+        await gate.wait()
+        return "https://example.test/cover.jpg", None, None
+
+    mass.metadata.get_image_url_by_name = AsyncMock(side_effect=lookup)
+    reports = MagicMock(side_effect=[True, False])
+    monkeypatch.setattr(provider, "report_stream_metadata", reports)
+    await provider.handle_async_init()
+    fmt = AudioFormat(content_type=ContentType.PCM_S16LE, sample_rate=44100, channels=1)
+    assert await provider._start_analysis("session", _stream(), fmt)
+    session = provider._live["session"]
+    provider._show_metadata("session", session, StreamMetadata(title="Song", artist="Artist"))
+    task = session.artwork_task
+    assert task is not None
+    session.task = asyncio.create_task(asyncio.sleep(3600))
+    gate.set()
+    await task
+    await asyncio.gather(session.task, return_exceptions=True)
+    assert session.stopped
+    assert session.task.cancelled()
+    assert session.metadata is not None
+    assert session.metadata.image_url is None
+    await provider.cancel("session")
+
+
+async def test_pending_artwork_is_cancelled_on_session_end(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Release the lookup when playback ends."""
+    provider = _provider("http://127.0.0.1")
+    mass = cast("MagicMock", provider.mass)
+    mass.config.get_raw_core_config_value.return_value = True
+    started = asyncio.Event()
+
+    async def lookup(**_kwargs: Any) -> tuple[str, None, None]:
+        started.set()
+        await asyncio.Event().wait()
+        return "https://example.test/cover.jpg", None, None
+
+    mass.metadata.get_image_url_by_name = AsyncMock(side_effect=lookup)
+    monkeypatch.setattr(provider, "report_stream_metadata", MagicMock(return_value=True))
+    await provider.handle_async_init()
+    fmt = AudioFormat(content_type=ContentType.PCM_S16LE, sample_rate=44100, channels=1)
+    assert await provider._start_analysis("session", _stream(), fmt)
+    session = provider._live["session"]
+    provider._show_metadata("session", session, StreamMetadata(title="Song", artist="Artist"))
+    await started.wait()
+    task = session.artwork_task
+    assert task is not None
+    await provider.cancel("session")
+    assert task.cancelled()
 
 
 @pytest.mark.parametrize("status", ["no_match", "ambiguous"])

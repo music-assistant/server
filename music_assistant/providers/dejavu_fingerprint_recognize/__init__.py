@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING
 
 import aiohttp
@@ -15,6 +15,7 @@ from music_assistant_models.errors import InvalidDataError
 from music_assistant_models.streamdetails import StreamMetadata
 from yarl import URL
 
+from music_assistant.controllers.metadata.constants import CONF_ENABLE_RADIO_METADATA_LOOKUP
 from music_assistant.helpers.throttle_retry import parse_retry_after
 from music_assistant.models.audio_analysis_provider import AudioAnalysisProvider
 from music_assistant.models.media_capabilities import AudioSourceMixin
@@ -54,6 +55,11 @@ class LiveSession:
     interval: float = RETRY_INTERVAL
     task: asyncio.Task[None] | None = None
     stopped: bool = False
+    metadata: StreamMetadata | None = None
+    artwork_key: tuple[str, str, str | None] | None = None
+    artwork_generation: int = 0
+    artwork_task: asyncio.Task[None] | None = None
+    artwork_tasks: set[asyncio.Task[None]] = field(default_factory=set)
 
 
 async def setup(
@@ -261,9 +267,90 @@ class FingerprintRecognizer(AudioAnalysisProvider):
 
     async def _close_session(self, session_id: str) -> None:
         session = self._live.pop(session_id, None)
-        if session and session.task:
-            session.task.cancel()
-            await asyncio.gather(session.task, return_exceptions=True)
+        if session is None:
+            return
+        session.stopped = True
+        tasks = set(session.artwork_tasks)
+        if session.task is not None:
+            tasks.add(session.task)
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    def _show_metadata(
+        self, session_id: str, session: LiveSession, metadata: StreamMetadata
+    ) -> None:
+        """Report current recognition and start its artwork lookup when needed."""
+        if session.stopped:
+            return
+        key = (
+            (metadata.artist, metadata.title, metadata.album)
+            if metadata.artist and metadata.title
+            else None
+        )
+        if key != session.artwork_key:
+            if session.artwork_task is not None:
+                session.artwork_task.cancel()
+            session.artwork_key = key
+            session.artwork_generation += 1
+            session.artwork_task = None
+        elif key is not None and session.metadata and session.metadata.image_url:
+            metadata = replace(metadata, image_url=metadata.image_url or session.metadata.image_url)
+        if not self.report_stream_metadata(session_id, metadata):
+            session.stopped = True
+            session.buffer.clear()
+            if session.artwork_task is not None:
+                session.artwork_task.cancel()
+            return
+        session.metadata = metadata
+        if (
+            key is not None
+            and not metadata.image_url
+            and session.artwork_task is None
+            and self.mass.config.get_raw_core_config_value(
+                self.mass.metadata.domain, CONF_ENABLE_RADIO_METADATA_LOOKUP, True
+            )
+        ):
+            task = self.mass.create_task(
+                self._enrich_artwork(session_id, session, key, session.artwork_generation)
+            )
+            session.artwork_task = task
+            session.artwork_tasks.add(task)
+            task.add_done_callback(session.artwork_tasks.discard)
+
+    async def _enrich_artwork(
+        self,
+        session_id: str,
+        session: LiveSession,
+        key: tuple[str, str, str | None],
+        generation: int,
+    ) -> None:
+        """Look up artwork for the current recognized track."""
+        image, _, _ = await self.mass.metadata.get_image_url_by_name(
+            artist_name=key[0], track_name=key[1], album_name=key[2]
+        )
+        if (
+            not image
+            or self._live.get(session_id) is not session
+            or session.stopped
+            or session.artwork_key != key
+            or session.artwork_generation != generation
+            or session.metadata is None
+            or session.metadata.image_url
+            or not self.mass.config.get_raw_core_config_value(
+                self.mass.metadata.domain, CONF_ENABLE_RADIO_METADATA_LOOKUP, True
+            )
+        ):
+            return
+        metadata = replace(session.metadata, image_url=image)
+        if self.report_stream_metadata(session_id, metadata):
+            session.metadata = metadata
+        else:
+            session.stopped = True
+            session.buffer.clear()
+            if session.task is not None:
+                session.task.cancel()
 
     async def _recognize(
         self,
@@ -278,9 +365,7 @@ class FingerprintRecognizer(AudioAnalysisProvider):
                 extract, pcm, session.sample_rate, session.channels, session.encoding
             )
             if not payload["fingerprints"]:
-                if not self.report_stream_metadata(session_id, session.placeholder):
-                    session.stopped = True
-                    session.buffer.clear()
+                self._show_metadata(session_id, session, session.placeholder)
                 session.capture_index = 0
                 session.interval = MATCH_INTERVAL
                 return
@@ -327,8 +412,6 @@ class FingerprintRecognizer(AudioAnalysisProvider):
                 was_longest = session.capture_index == len(CAPTURE_LENGTHS) - 1
                 session.capture_index = min(session.capture_index + 1, len(CAPTURE_LENGTHS) - 1)
                 session.interval = MATCH_INTERVAL if was_longest else RETRY_INTERVAL
-            if not self.report_stream_metadata(session_id, metadata):
-                session.stopped = True
-                session.buffer.clear()
+            self._show_metadata(session_id, session, metadata)
         except (aiohttp.ClientError, TimeoutError, ValueError, TypeError) as err:
             self.logger.warning("Fingerprint recognition failed: %s", err)
