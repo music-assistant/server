@@ -133,6 +133,47 @@ class MetadataEnrichmentMixin:
         @property
         def link_providers_via_musicbrainz(self) -> bool: ...  # noqa: D102
 
+    async def follow_musicbrainz_relink(self, artist: Artist) -> Artist:
+        """
+        Move a library artist to another MusicBrainz artist when its own pages now lead there.
+
+        After a move the artist has the new MusicBrainz id and is merged with a library artist
+        that already has it. The old artist's Discogs id, biography, links and online images
+        are dropped, and so are its pages that linking through MusicBrainz added and that are
+        not in a library. An artist of a local source keeps its id, as that may come from tags.
+
+        :param artist: The library artist.
+        :return: The library artist, as stored after a move.
+        """
+        if not artist.mbid or artist.mbid == VARIOUS_ARTISTS_MBID:
+            return artist
+        local_provs = cast("set[str]", get_global_cache_value("non_streaming_providers") or set())
+        if not artist.provider_mappings or any(
+            mapping.provider_instance in local_provs for mapping in artist.provider_mappings
+        ):
+            return artist
+        if not (musicbrainz := self._musicbrainz_provider()):
+            return artist
+        try:
+            async with self.mass.cache.handle_refresh(True):
+                details = await musicbrainz.get_artist_details(artist.mbid)
+            new_mbid = await self._follow_musicbrainz_relink(musicbrainz, artist, details)
+        except _TEMPORARY_ERRORS as err:
+            self.logger.debug(
+                "Artist %s could not be checked on MusicBrainz right now: %s", artist.name, err
+            )
+            return artist
+        except InvalidDataError:
+            # MusicBrainz no longer knows the stored id, so there is nothing to follow
+            return artist
+        if new_mbid is None:
+            return artist
+        await self._drop_online_metadata(artist)
+        artist_id = await self.mass.music.artists.merge_library_artists_by_mbid(
+            int(artist.item_id), new_mbid
+        )
+        return await self.mass.music.artists.get_library_item(artist_id)
+
     async def _update_artist_metadata(  # noqa: PLR0915
         self, artist: Artist, force_refresh: bool = False
     ) -> None:
@@ -897,10 +938,6 @@ class MetadataEnrichmentMixin:
                 if follow_merged:
                     # MusicBrainz answers a merged artist's old id with the artist it was merged into
                     await self._follow_merged_id(artist, details.id)
-                    if force_refresh:
-                        details = await self._follow_musicbrainz_relink(
-                            musicbrainz, artist, details
-                        )
                 entity_type, life_span = artist_type_and_life_span(details)
                 merge_metadata(
                     artist.metadata,
@@ -1073,14 +1110,8 @@ class MetadataEnrichmentMixin:
 
     async def _follow_musicbrainz_relink(
         self, musicbrainz: MusicbrainzProvider, artist: Artist, details: MusicBrainzArtist
-    ) -> MusicBrainzArtist:
-        """Move an artist to the MusicBrainz artist its own links now lead to and return that one."""
-        local_provs = cast("set[str]", get_global_cache_value("non_streaming_providers") or set())
-        # an id that may come from file tags is not overruled by a streaming link
-        if not artist.provider_mappings or any(
-            mapping.provider_instance in local_provs for mapping in artist.provider_mappings
-        ):
-            return details
+    ) -> str | None:
+        """Move an artist to the MusicBrainz artist its own links now lead to and return its id."""
         explained = {
             (mapping.provider_domain, mapping.item_id)
             for mapping in await provider_mappings_from_urls(
@@ -1093,7 +1124,7 @@ class MetadataEnrichmentMixin:
             if (mapping.provider_domain, mapping.item_id) not in explained
         }
         if not unexplained:
-            return details
+            return None
         lookup = replace(artist, provider_mappings=unexplained, external_ids=set())
         identified = await self._identify_artist(musicbrainz, lookup, [], [], True)
         if (
@@ -1101,7 +1132,7 @@ class MetadataEnrichmentMixin:
             or identified.by_name
             or identified.artist.id.casefold() == details.id.casefold()
         ):
-            return details
+            return None
         if self.link_providers_via_musicbrainz:
             # the old artist's pages on other services, which a library update would add back
             for mapping in artist.provider_mappings - unexplained:
@@ -1117,7 +1148,21 @@ class MetadataEnrichmentMixin:
             identified.artist.id,
         )
         await self._store_musicbrainz_id(artist, identified.artist.id, drop_discogs=True)
-        return identified.artist
+        return identified.artist.id
+
+    async def _drop_online_metadata(self, artist: Artist) -> None:
+        """Remove the biography, links and online metadata provider images of an artist."""
+        provider_images: dict[str, list[MediaItemImage]] = {}
+        for provider in self.providers:
+            if not provider.is_local:
+                # an image names its provider by domain or by instance, depending on the provider
+                provider_images[provider.domain] = []
+                provider_images[provider.instance_id] = []
+        await self.mass.music.artists.replace_metadata(
+            artist.item_id,
+            {"links": None, "description": None, "description_language": None},
+            provider_images,
+        )
 
     async def _store_musicbrainz_id(
         self, item: Album | Artist, mbid: str, drop_discogs: bool = False

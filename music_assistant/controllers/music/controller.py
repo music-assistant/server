@@ -2018,6 +2018,12 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
                 media_item.provider_mappings
             )
 
+        if isinstance(media_item, Artist) and library_id is not None:
+            # done before a page is picked below, as a page of the wrong artist would bring
+            # its name, images and biography back
+            media_item = await self.mass.metadata.follow_musicbrainz_relink(media_item)
+            library_id = media_item.item_id
+
         # cache in_library state before the provider fetch overwrites media_item
         in_library_cache: dict[tuple[str, str], bool] = {}
         for m in media_item.provider_mappings:
