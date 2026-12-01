@@ -673,6 +673,12 @@ class _ItemClaim:
     queue_item: QueueItem | None = None
 
 
+class _FlowLog(list[PlayLogEntry]):
+    """The play log of one flow stream, which knows whether that stream still runs."""
+
+    running = True
+
+
 class _IncomingFadePrefetcher:
     """
     Collect the incoming track's fade-in while the outgoing track's tail is held back.
@@ -3088,7 +3094,8 @@ class StreamsAudio:
         # probe the audio. Append to the list published here rather than to whatever the
         # queue currently holds, so the entries of a producer that has since been replaced
         # end up in a list nobody reads instead of interleaving with the live one's.
-        flow_log: list[PlayLogEntry] = []
+        flow_log = _FlowLog()
+        replaced_log = pq_data.flow_mode_stream_log
         pq_data.flow_mode_stream_log = flow_log
         if not start_queue_item:
             # this can happen in some (edge case) race conditions
@@ -3775,6 +3782,17 @@ class StreamsAudio:
                     queue.display_name,
                 )
         finally:
+            flow_log.running = False
+            # a request that ends before it finished an item, while the stream it replaced
+            # still runs, only probed the url: hand the play log back to that stream
+            if (
+                pq_data.flow_mode_stream_log is flow_log
+                and not _superseded()
+                and all(entry.seconds_streamed is None for entry in flow_log)
+                and isinstance(replaced_log, _FlowLog)
+                and replaced_log.running
+            ):
+                pq_data.flow_mode_stream_log = replaced_log
             self._claim_item(flow_claim, None)
             await incoming_prefetcher.close()
         #### HANDLE END OF QUEUE FLOW STREAM
