@@ -48,6 +48,8 @@ provider authors.
 
 Always run `pre-commit run --all-files` after a code change to ensure the new code adheres to the project standards.
 
+When the developer has the [end-to-end test lab](https://github.com/music-assistant/end-to-end-test-lab), its [`docs/pr-gate.md`](https://github.com/music-assistant/end-to-end-test-lab/blob/main/docs/pr-gate.md) maps the changed files to the lab runs a PR needs.
+
 ## Provider Development
 
 Providers are modular: music (sources), player (speakers), metadata (art/lyrics), plugin (extras). See `_demo_*_provider` directories for annotated templates when creating new providers.
@@ -82,6 +84,16 @@ Do **not** use Google-style (`Args:`) or bullet-style (`- param:`) docstrings.
 
 ### File structure
 Private methods should be at the bottom of the file, public at the top.
+
+### Naming
+
+Give functions, methods, variables and classes names that say what they do or hold, so a reader does not have to guess.
+
+### README files
+
+The longer explanation of how a controller or a provider works lives in a `README.md` in its folder: its layout, data model, lifecycle and the reasons behind the design, as they are now. It is not a list of methods and not a history of changes.
+
+A change that makes such a README wrong or incomplete updates it in the same PR. A new controller, or a provider whose design needs explaining, comes with one.
 
 ## Data changes need migrations
 

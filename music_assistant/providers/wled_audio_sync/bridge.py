@@ -6,7 +6,7 @@ import asyncio
 from collections import deque
 from typing import TYPE_CHECKING
 
-from aiosendspin.models.visualizer import ClientHelloVisualizerSpectrum, VisualizerStatePayload
+from aiosendspin.models.visualizer import VisualizerSpectrum, VisualizerStatePayload
 
 from music_assistant.providers.sendspin_lights.base import SendspinLightBridge
 
@@ -69,7 +69,7 @@ class WledBridge(SendspinLightBridge):
             visualizer_request=VisualizerStatePayload(
                 types=["loudness", "f_peak", "spectrum", "peak"],
                 rate_max=SEND_RATE_HZ,
-                spectrum=ClientHelloVisualizerSpectrum(
+                spectrum=VisualizerSpectrum(
                     n_disp_bins=SPECTRUM_BINS,
                     scale=SPECTRUM_SCALE,
                     f_min=SPECTRUM_F_MIN,

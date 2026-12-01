@@ -95,6 +95,33 @@ class GroupingCoordinator(WamProviderFeatureBase):
         target_children = self._calculate_target_members(leader_id, adds, removes)
         await self._apply_group(leader_id=leader_id, target_children=target_children)
 
+    # --- Speaker Initiated ---
+
+    def on_player_state_changed(self, player: WamPlayer) -> None:
+        """
+        Detect and propagate external group membership changes for a player.
+
+        Handles cases such as a speaker powering on already grouped, or groups
+        being changed externally.
+
+        :param player: The WamPlayer whose state changed.
+        """
+        old_leader_id = self._child_to_leader.get(player.protocol_id)
+        new_leader_id = player.synced_to
+
+        if old_leader_id == new_leader_id:
+            return
+
+        affected_leader_ids = {old_leader_id, new_leader_id}
+        self._update_player_membership(player.protocol_id, new_leader_id)
+
+        for pid in affected_leader_ids:
+            if pid and pid != player.protocol_id:
+                if p := self.provider.get_player(pid):
+                    p.state_sync.refresh_state()
+
+    # --- Internal Helpers ---
+
     def _calculate_target_members(
         self,
         leader_id: str,
@@ -161,33 +188,6 @@ class GroupingCoordinator(WamProviderFeatureBase):
                 self.synchronize_states()
                 leader.state_sync.refresh_state()
                 raise
-
-    # --- Speaker Initiated ---
-
-    def on_player_state_changed(self, player: WamPlayer) -> None:
-        """
-        Detect and propagate external group membership changes for a player.
-
-        Handles cases such as a speaker powering on already grouped, or groups
-        being changed externally.
-
-        :param player: The WamPlayer whose state changed.
-        """
-        old_leader_id = self._child_to_leader.get(player.protocol_id)
-        new_leader_id = player.synced_to
-
-        if old_leader_id == new_leader_id:
-            return
-
-        affected_leader_ids = {old_leader_id, new_leader_id}
-        self._update_player_membership(player.protocol_id, new_leader_id)
-
-        for pid in affected_leader_ids:
-            if pid and pid != player.protocol_id:
-                if p := self.provider.get_player(pid):
-                    p.state_sync.refresh_state()
-
-    # --- Internal Helpers ---
 
     def _update_player_membership(self, player_id: str, new_leader_id: str | None) -> None:
         """

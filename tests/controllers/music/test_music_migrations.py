@@ -48,6 +48,80 @@ MEDIA_TABLES = (
     "genres",
 )
 
+
+async def test_migration_adds_disc_subtitle_column_to_album_tracks(
+    database: DatabaseConnection,
+) -> None:
+    """A pre-75 database keeps its album track rows and gets an empty disc_subtitle column."""
+    await database.execute(
+        "CREATE TABLE album_tracks (track_id INTEGER, album_id INTEGER, "
+        "disc_number INTEGER, track_number INTEGER)"
+    )
+    await database.execute(
+        "INSERT INTO album_tracks (track_id, album_id, disc_number, track_number) VALUES (1, 2, 3, 4)"
+    )
+    mass = MagicMock()
+    mass.cache.clear = AsyncMock()
+
+    # a second run must not fail on the column the first run added
+    for _ in range(2):
+        await migrate_database(
+            mass, database, MagicMock(), prev_version=74, create_tables=AsyncMock()
+        )
+
+    rows = await database.get_rows_from_query("SELECT * FROM album_tracks")
+    assert [dict(row) for row in rows] == [
+        {"track_id": 1, "album_id": 2, "disc_number": 3, "track_number": 4, "disc_subtitle": None}
+    ]
+
+
+async def test_disc_subtitle_migration_resets_multi_disc_file_checksums(
+    database: DatabaseConnection,
+) -> None:
+    """Only file tracks on albums with a second disc are re-read on the next sync."""
+    await database.execute(
+        "CREATE TABLE album_tracks (track_id INTEGER, album_id INTEGER, "
+        "disc_number INTEGER, track_number INTEGER)"
+    )
+    await database.execute(
+        "CREATE TABLE provider_mappings (media_type TEXT, item_id INTEGER, "
+        "provider_domain TEXT, provider_instance TEXT, provider_item_id TEXT, details TEXT)"
+    )
+    # album 1 has two discs, album 2 has one; track 1 is on both albums
+    for track_id, album_id, disc_number in ((1, 1, 1), (2, 1, 2), (1, 2, 1), (3, 2, 1)):
+        await database.execute(
+            "INSERT INTO album_tracks (track_id, album_id, disc_number, track_number) "
+            f"VALUES ({track_id}, {album_id}, {disc_number}, 1)"
+        )
+    mappings = (
+        ("track", 1, "filesystem_local"),
+        ("track", 2, "filesystem_smb"),
+        ("track", 3, "filesystem_local"),
+        ("track", 2, "spotify"),
+        ("album", 1, "filesystem_local"),
+    )
+    for media_type, item_id, domain in mappings:
+        await database.execute(
+            "INSERT INTO provider_mappings (media_type, item_id, provider_domain, "
+            "provider_instance, provider_item_id, details) "
+            f"VALUES ('{media_type}', {item_id}, '{domain}', '{domain}', "
+            f"'{media_type}{item_id}', 'checksum')"
+        )
+    mass = MagicMock()
+    mass.cache.clear = AsyncMock()
+    await migrate_database(mass, database, MagicMock(), prev_version=74, create_tables=AsyncMock())
+    rows = await database.get_rows_from_query(
+        "SELECT media_type, item_id, provider_domain, details FROM provider_mappings", limit=0
+    )
+    assert {(r["media_type"], r["item_id"], r["provider_domain"]): r["details"] for r in rows} == {
+        ("track", 1, "filesystem_local"): None,
+        ("track", 2, "filesystem_smb"): None,
+        ("track", 3, "filesystem_local"): "checksum",
+        ("track", 2, "spotify"): "checksum",
+        ("album", 1, "filesystem_local"): "checksum",
+    }
+
+
 # the aliases the schema 69 step adds to the classical genre
 ADDED_CLASSICAL_ALIASES = (
     "Kamermuziek",

@@ -6,7 +6,7 @@ from typing import Any
 from unittest.mock import Mock
 
 import pytest
-from music_assistant_models.enums import ImageType
+from music_assistant_models.enums import ExternalID, ImageType
 
 from music_assistant.providers.emby.parsers import (
     parse_album,
@@ -157,3 +157,57 @@ def test_album_artists_fall_back_to_artist_items(provider: Mock) -> None:
     }
     album = parse_album(INSTANCE_ID, provider, item)
     assert [artist.item_id for artist in album.artists] == ["artist-a"]
+
+
+def test_album_musicbrainz_ids(provider: Mock) -> None:
+    """The album's MusicBrainz release and release group ids become external ids."""
+    item: dict[str, Any] = {
+        "Id": "album-1",
+        "Name": "Album",
+        "ProviderIds": {
+            "MusicBrainzAlbum": "060e8f54-c06d-4267-8f74-a90d8790b8b7",
+            "MusicBrainzReleaseGroup": "1f8d45d3-e593-3bdf-b5ea-7b7aeffba440",
+            "MusicBrainzAlbumArtist": "a466c2a2-6517-42fb-a160-1087c3bafd9f",
+        },
+    }
+    album = parse_album(INSTANCE_ID, provider, item)
+    assert album.mbid == "060e8f54-c06d-4267-8f74-a90d8790b8b7"
+    assert album.external_ids == {
+        (ExternalID.MB_ALBUM, "060e8f54-c06d-4267-8f74-a90d8790b8b7"),
+        (ExternalID.MB_RELEASEGROUP, "1f8d45d3-e593-3bdf-b5ea-7b7aeffba440"),
+    }
+
+
+def test_album_without_provider_ids_has_no_external_ids(provider: Mock) -> None:
+    """An album Emby holds no MusicBrainz ids for gets no external ids."""
+    item: dict[str, Any] = {"Id": "album-1", "Name": "Album", "ProviderIds": {}}
+    album = parse_album(INSTANCE_ID, provider, item)
+    assert album.external_ids == set()
+
+
+def test_album_invalid_musicbrainz_id_is_skipped(provider: Mock) -> None:
+    """An invalid MusicBrainz id is skipped without dropping the valid ones."""
+    item: dict[str, Any] = {
+        "Id": "album-1",
+        "Name": "Album",
+        "ProviderIds": {
+            "MusicBrainzAlbum": "not-a-uuid",
+            "MusicBrainzReleaseGroup": "1f8d45d3-e593-3bdf-b5ea-7b7aeffba440",
+        },
+    }
+    album = parse_album(INSTANCE_ID, provider, item)
+    assert album.external_ids == {
+        (ExternalID.MB_RELEASEGROUP, "1f8d45d3-e593-3bdf-b5ea-7b7aeffba440"),
+    }
+    provider.logger.warning.assert_called_once()
+
+
+def test_artist_musicbrainz_id(provider: Mock) -> None:
+    """The artist's MusicBrainz id becomes its mbid."""
+    item: dict[str, Any] = {
+        "Id": "artist-1",
+        "Name": "Artist",
+        "ProviderIds": {"MusicBrainzArtist": "a466c2a2-6517-42fb-a160-1087c3bafd9f"},
+    }
+    artist = parse_artist(INSTANCE_ID, provider, item)
+    assert artist.mbid == "a466c2a2-6517-42fb-a160-1087c3bafd9f"

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from unittest.mock import patch
+
 from music_assistant_models.enums import ImageType, MediaType
 
 from music_assistant.providers.iheartradio.parsers import (
@@ -83,6 +85,16 @@ def test_parse_now_playing() -> None:
     assert metadata.duration == 466
     assert metadata.elapsed_time == 466
     assert parse_now_playing({}, None) is None
+
+
+def test_parse_now_playing_progress_keeps_its_fraction() -> None:
+    """The progress since the track started keeps its fraction of a second."""
+    with patch("music_assistant.providers.iheartradio.parsers.time") as mock_time:
+        # startTime is 1789223779063 ms
+        mock_time.time.return_value = 1789223779 + 30.5
+        metadata = parse_now_playing(NOW_PLAYING, None)
+    assert metadata is not None
+    assert metadata.elapsed_time == 30.5
 
 
 def test_pick_stream_url() -> None:

@@ -97,7 +97,7 @@ def get_default_player_icon(
 
 def served_duration(media: PlayerMedia, stream_url: str) -> int | None:
     """
-    Return the length in seconds to tell a player for the given stream, if known.
+    Return the length in whole seconds to tell a player for the given stream, if known.
 
     After a seek, a stream of one item holds only the part that is left, but a flow stream
     carries on past it into the next track, so a flow gets the whole track's duration.
@@ -105,9 +105,10 @@ def served_duration(media: PlayerMedia, stream_url: str) -> int | None:
     :param media: The media the stream plays.
     :param stream_url: The URL the player gets the stream from.
     """
-    if "/flow/" in stream_url:
-        return media.duration
-    return media.stream_duration or media.duration
+    duration = media.duration
+    if "/flow/" not in stream_url:
+        duration = media.stream_duration or duration
+    return None if duration is None else round(duration)
 
 
 def get_available_player(mass: MusicAssistant, player_id: str) -> Player | None:

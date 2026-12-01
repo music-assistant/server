@@ -226,25 +226,6 @@ class TuneInProvider(MusicProvider):
             return UniqueList()
         return folder.items
 
-    @use_cache(3600 * 3, base_class=RecommendationFolder)
-    async def _get_trending_folder(self) -> RecommendationFolder | None:
-        """Get the trending stations row with items, or None if unavailable."""
-        data = await self.__get_data("Browse.ashx", c="trending")
-        if not data or "body" not in data:
-            return None
-        all_stations = [
-            self._parse_radio_lazy(item)
-            for item in data["body"]
-            if item.get("type") == "audio" and "preset_id" in item
-        ]
-        return RecommendationFolder(
-            item_id="trending",
-            provider=self.instance_id,
-            name="Trending",
-            translation_key="trending_stations",
-            items=UniqueList(random.sample(all_stations, min(20, len(all_stations)))),
-        )
-
     async def get_stream_details(self, item_id: str, media_type: MediaType) -> StreamDetails:
         """Get stream details for a radio station."""
         if item_id.startswith("http"):
@@ -303,6 +284,25 @@ class TuneInProvider(MusicProvider):
                         break
         result.radio = radios
         return result
+
+    @use_cache(3600 * 3, base_class=RecommendationFolder)
+    async def _get_trending_folder(self) -> RecommendationFolder | None:
+        """Get the trending stations row with items, or None if unavailable."""
+        data = await self.__get_data("Browse.ashx", c="trending")
+        if not data or "body" not in data:
+            return None
+        all_stations = [
+            self._parse_radio_lazy(item)
+            for item in data["body"]
+            if item.get("type") == "audio" and "preset_id" in item
+        ]
+        return RecommendationFolder(
+            item_id="trending",
+            provider=self.instance_id,
+            name="Trending",
+            translation_key="trending_stations",
+            items=UniqueList(random.sample(all_stations, min(20, len(all_stations)))),
+        )
 
     async def _parse_library_radio_items(
         self, items: list[Any], folder: str | None = None

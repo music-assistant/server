@@ -885,11 +885,20 @@ def infer_album_type(title: str, version: str) -> AlbumType:
 
 
 _DISC_DIR_RE = re.compile(r"^(?:disc|disk|cd|dvd|vol(?:ume)?)[\s._-]*\d+\b", re.IGNORECASE)
+# cd and dvd only count with a number, as on their own they label the release format
+_DISC_MARKER_RE = re.compile(
+    r"(?<![a-z])(?:(?:disc|disk|vol(?:ume)?)(?![a-z])|(?:cd|dvd)[\s._-]*\d)", re.IGNORECASE
+)
 
 
 def is_disc_dir(name: str) -> bool:
     """Return True when a folder name looks like a disc subfolder (e.g. ``Disc 1``, ``CD2``)."""
     return bool(_DISC_DIR_RE.match(name.strip()))
+
+
+def has_disc_marker(name: str) -> bool:
+    """Return True when a folder name mentions a disc anywhere (e.g. ``Album CD1``, ``Bonus Disc``)."""
+    return bool(_DISC_MARKER_RE.search(name))
 
 
 def strip_ads(line: str) -> str:
@@ -1437,10 +1446,18 @@ def empty_queue[T](q: asyncio.Queue[T]) -> None:
             pass
 
 
-async def install_package(package: str) -> None:
-    """Install package with pip, raise when install failed."""
+async def install_package(package: str, *, upgrade: bool = False) -> None:
+    """
+    Install package with pip, raise when install failed.
+
+    :param package: The requirement to install, e.g. "yt-dlp[default]".
+    :param upgrade: Also upgrade the package when an older version is already installed.
+    """
     LOGGER.debug("Installing python package %s", package)
-    args = ["uv", "pip", "install", "--no-cache", package]
+    args = ["uv", "pip", "install", "--no-cache"]
+    if upgrade:
+        args += ["--upgrade-package", package.split("[", 1)[0]]
+    args.append(package)
     return_code, output = await check_output(*args)
     if return_code != 0:
         msg = f"Failed to install package {package}\n{output.decode()}"

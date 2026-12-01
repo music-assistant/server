@@ -1243,7 +1243,7 @@ class LocalFileSystemProvider(MusicProvider):
             track = await self.get_track(file_path)
             title = sanitize_m3u_value(track.name)
             playlist_data += (
-                f"\n#EXTINF:{track.duration or 0},{title}\n{sanitize_m3u_value(file_path)}\n"
+                f"\n#EXTINF:{round(track.duration or 0)},{title}\n{sanitize_m3u_value(file_path)}\n"
             )
 
         # write playlist file (always in utf-8)
@@ -3213,6 +3213,7 @@ class LocalFileSystemProvider(MusicProvider):
                 )
             },
             disc_number=tags.disc or 0,
+            disc_subtitle=tags.disc_subtitle,
             track_number=tags.track or 0,
             date_added=(
                 datetime.fromtimestamp(file_item.created_at, tz=UTC)
@@ -3276,7 +3277,7 @@ class LocalFileSystemProvider(MusicProvider):
             album.metadata.images = UniqueList([track.image])
 
         # parse other info
-        track.duration = int(tags.duration or 0)
+        track.duration = tags.duration or 0
         track.metadata.genres = set(tags.genres)
         if tags.disc:
             track.disc_number = tags.disc
@@ -3612,7 +3613,7 @@ class LocalFileSystemProvider(MusicProvider):
             name=book_name,
             sort_name=sort_name,
             version=tags.version,
-            duration=total_duration or int(tags.duration or 0),
+            duration=total_duration or tags.duration or 0,
             provider_mappings={
                 ProviderMapping(
                     item_id=file_item.relative_path,
@@ -3751,7 +3752,7 @@ class LocalFileSystemProvider(MusicProvider):
                 try_parse_int(tags.tags.get("track", "").split("/")[0], None)
             ),
             season=get_publisher_number(tags.disc),
-            duration=try_parse_int(tags.duration) or 0,
+            duration=tags.duration or 0,
             podcast=Podcast(
                 item_id=podcast_path,
                 provider=self.instance_id,
@@ -3858,7 +3859,7 @@ class LocalFileSystemProvider(MusicProvider):
             provider=self.instance_id,
             name=tags.title,
             sort_name=tags.title_sort,
-            duration=int(tags.duration or 0),
+            duration=tags.duration or 0,
             provider_mappings={
                 ProviderMapping(
                     item_id=file_item.relative_path,
@@ -3945,7 +3946,12 @@ class LocalFileSystemProvider(MusicProvider):
         track_dir = os.path.dirname(track_path)
         # exact tier: an exact (normalized) plain-name folder match always wins, so a
         # validated album.nfo elsewhere never displaces an already-obvious folder
-        album_dir = get_album_dir(track_dir, track_tags.album, exact_only=True)
+        album_dir = get_album_dir(
+            track_dir,
+            track_tags.album,
+            exact_only=True,
+            album_artists=track_tags.album_artists or track_tags.artists,
+        )
         nfo_item: FileSystemItem | None = None
         nfo_root: dict[str, Any] | None = None
         # folders whose own album.nfo was already read and rejected by the validated NFO
@@ -4293,7 +4299,7 @@ class LocalFileSystemProvider(MusicProvider):
             ),
             media_type=MediaType.PODCAST_EPISODE,
             stream_type=StreamType.LOCAL_FILE,
-            duration=try_parse_int(tags.duration or 0),
+            duration=tags.duration or 0,
             size=file_item.file_size,
             data=file_item,
             path=file_item.absolute_path,
@@ -4393,7 +4399,7 @@ class LocalFileSystemProvider(MusicProvider):
 
     async def _get_chapters_for_audiobook(
         self, audiobook_file_item: FileSystemItem, tags: AudioTags
-    ) -> tuple[int, list[MediaItemChapter], bool]:
+    ) -> tuple[float, list[MediaItemChapter], bool]:
         """
         Return the duration and chapters of an audiobook, and whether its own file holds them.
 
@@ -4453,7 +4459,7 @@ class LocalFileSystemProvider(MusicProvider):
                 )
                 for chapter in tags.chapters
             ]
-            total_duration = try_parse_int(tags.duration) or 0
+            total_duration = tags.duration or 0
             self.logger.log(
                 VERBOSE_LOG_LEVEL,
                 "Audiobook '%s': %d embedded chapters, duration=%d",
@@ -4501,7 +4507,7 @@ class LocalFileSystemProvider(MusicProvider):
             provider=self.instance_id,
             category=CACHE_CATEGORY_AUDIOBOOK_CHAPTERS,
         )
-        return int(total_duration), chapters, use_embedded
+        return total_duration, chapters, use_embedded
 
     async def _get_podcast_metadata(self, podcast_folder: str) -> dict[str, Any]:
         """Return metadata for a podcast."""

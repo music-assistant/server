@@ -106,6 +106,14 @@ def test_song_metadata_with_cover_and_progress() -> None:
     assert metadata.elapsed_time == 30
 
 
+def test_song_progress_keeps_its_fraction() -> None:
+    """The elapsed time keeps the fraction of a second of the current time."""
+    song = _song("Song", start=1000, end=1200)
+    metadata = build_stream_metadata(song, at=1000 + STREAM_DELAY + 30.5)
+    assert metadata is not None
+    assert metadata.elapsed_time == 30.5
+
+
 def test_programme_metadata_puts_the_tagline_in_place_of_an_artist() -> None:
     """A programme shows its name with the station's tagline, and leaves the album free."""
     current, _ = parse_live(_fixture("fip_programme"))

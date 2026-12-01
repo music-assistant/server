@@ -23,6 +23,7 @@ from music_assistant_models.errors import MusicAssistantError, ProviderUnavailab
 from music_assistant_models.helpers import create_safe_string
 
 from music_assistant.constants import (
+    DB_TABLE_ALBUM_TRACKS,
     DB_TABLE_ALBUMS,
     DB_TABLE_ARTISTS,
     DB_TABLE_AUDIO_ANALYSIS,
@@ -55,7 +56,7 @@ from music_assistant.controllers.music.constants import (
     DB_SCHEMA_VERSION,
 )
 from music_assistant.controllers.music.favorites import PENDING_USER_ID
-from music_assistant.controllers.music.helpers import genre_lookup_cte
+from music_assistant.controllers.music.helpers import genre_lookup_table
 from music_assistant.controllers.music.media.genres import GenreController
 from music_assistant.controllers.streams.audio_analysis_codec import encode
 from music_assistant.controllers.streams.audio_analysis_database import create_analysis_tables
@@ -496,27 +497,26 @@ async def migrate_database(  # noqa: C901, PLR0912, PLR0915
                 )
         await db.commit()
 
-        # 2d: Build CTE with (raw_name, genre_id) and do one INSERT per
+        # 2d: Build a lookup with (raw_name, genre_id) and do one INSERT per
         # media type using json_each to map media items directly to genres.
         # One raw_name can map to multiple genre_ids (n:n).
         if raw_name_to_genres:
-            cte, cte_params = genre_lookup_cte(raw_name_to_genres)
-
-            for table, media_type in media_tables:
-                full_query = (
-                    f"{cte} INSERT OR REPLACE INTO {DB_TABLE_GENRE_MEDIA_ITEM_MAPPING}"
-                    f"(genre_id, media_id, media_type, alias) "
-                    f"SELECT gl.genre_id, {table}.item_id, "
-                    f"'{media_type.value}', TRIM(g.value) "
-                    f"FROM {table}, "
-                    f"json_each(json_extract({table}.metadata, '$.genres')) AS g "
-                    f"JOIN genre_lookup gl ON gl.raw_name = LOWER(TRIM(g.value)) "
-                    f"WHERE json_extract({table}.metadata, '$.genres') IS NOT NULL "
-                    f"AND json_extract({table}.metadata, '$.genres') != '[]'"
-                )
-                logger.debug("Genre migration - %s query:\n%s", media_type.value, full_query)
-                await db.execute(full_query, cte_params)
-                await db.commit()
+            async with genre_lookup_table(database, raw_name_to_genres) as genre_lookup:
+                for table, media_type in media_tables:
+                    full_query = (
+                        f"INSERT OR REPLACE INTO {DB_TABLE_GENRE_MEDIA_ITEM_MAPPING}"
+                        f"(genre_id, media_id, media_type, alias) "
+                        f"SELECT gl.genre_id, {table}.item_id, "
+                        f"'{media_type.value}', TRIM(g.value) "
+                        f"FROM {table}, "
+                        f"json_each(json_extract({table}.metadata, '$.genres')) AS g "
+                        f"JOIN {genre_lookup} gl ON gl.raw_name = LOWER(TRIM(g.value)) "
+                        f"WHERE json_extract({table}.metadata, '$.genres') IS NOT NULL "
+                        f"AND json_extract({table}.metadata, '$.genres') != '[]'"
+                    )
+                    logger.debug("Genre migration - %s query:\n%s", media_type.value, full_query)
+                    await db.execute(full_query)
+                    await db.commit()
 
     if prev_version <= 29:
         # Smart fades analyses were previously computed on silence-stripped audio,
@@ -1444,6 +1444,31 @@ async def migrate_database(  # noqa: C901, PLR0912, PLR0915
             # create_tables makes a missing table with the column already in place
             if "duplicate column" not in str(err) and "no such table" not in str(err):
                 raise
+
+    if prev_version <= 74:
+        # optional disc title per album track
+        try:
+            await database.execute(
+                f"ALTER TABLE {DB_TABLE_ALBUM_TRACKS} ADD COLUMN disc_subtitle TEXT"
+            )
+        except Exception as err:
+            # create_tables makes a missing table with the column already in place
+            if "duplicate column" not in str(err) and "no such table" not in str(err):
+                raise
+        # sync skips files with an unchanged checksum, so clear it for the file tracks on
+        # multi-disc albums to have the next sync re-read their disc subtitles; on failure
+        # they only pick it up when the file changes, which is no reason to reset the library
+        try:
+            await database.execute(
+                f"UPDATE {DB_TABLE_PROVIDER_MAPPINGS} SET details = NULL "
+                "WHERE media_type = 'track' AND provider_domain IN ("
+                "'filesystem_local', 'filesystem_smb', 'filesystem_nfs', 'webdav', "
+                "'filesystem_google_drive', 'filesystem_onedrive', 'filesystem_yandex_disk') "
+                f"AND item_id IN (SELECT track_id FROM {DB_TABLE_ALBUM_TRACKS} WHERE album_id IN "
+                f"(SELECT album_id FROM {DB_TABLE_ALBUM_TRACKS} WHERE disc_number > 1))"
+            )
+        except sqlite3.Error as err:
+            logger.warning("Could not reset the checksums of multi-disc album files: %s", err)
 
     # (re)build the FTS search tables so they are in sync with the content tables;
     # this both populates them on first migration to the FTS-enabled schema and

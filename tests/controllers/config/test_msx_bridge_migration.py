@@ -10,6 +10,7 @@ from music_assistant.constants import (
     CONF_PLAYER_SPLIT_SESSION_ONLY,
     CONF_PLAYER_SPLIT_TREE,
     CONF_SENDSPIN_ONE_OUTPUT_MIGRATED,
+    CONF_SMART_FADES_BELOW_RECOMMENDED_MIGRATED,
 )
 from music_assistant.controllers.config.migrations import _migrate_msx_bridge_settings, migrate
 from music_assistant.controllers.config.player_split import LEGACY_LINKED_PROTOCOL_IDS
@@ -47,6 +48,7 @@ async def test_msx_bridge_retired_settings_migrate(
         CONF_PLAYER_SPLIT_TREE: True,
         CONF_AIRPLAY_SYNC_ADJUST_SIGN_MIGRATED: True,
         CONF_SENDSPIN_ONE_OUTPUT_MIGRATED: True,
+        CONF_SMART_FADES_BELOW_RECOMMENDED_MIGRATED: True,
     }
     expected = deepcopy(data)
     expected["providers"]["msx_bridge_instance"]["values"] = {

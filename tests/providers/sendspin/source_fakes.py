@@ -92,7 +92,7 @@ class _FakePairingStore:
     async def record_by_client_id(self, client_id: str) -> Any:
         return object() if client_id in self.paired else None
 
-    async def trusted_unpaired(self, client_id: str) -> Any:
+    async def unpaired_approval(self, client_id: str) -> Any:
         if (roles := self.trusted.get(client_id)) is None:
             return None
         return SimpleNamespace(client_id=client_id, approved_roles=roles)
