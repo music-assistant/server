@@ -185,13 +185,13 @@ async def test_a_rate_limit_holds_every_request_back(
     assert expected - 1 < throttler.cooldown_remaining <= expected
 
 
-async def test_only_starting_a_station_takes_the_stream_over() -> None:
-    """Listing stations and rating a track must not stop playback on another device."""
+async def test_listing_rating_and_starting_a_station_take_the_stream_over() -> None:
+    """A station is looked up before it starts, so a refused listing would keep it from playing."""
     provider = _real_provider([], _CountingThrottler())
     reasons: dict[str, Any] = {}
 
     async def _record(method: str, url: str, **kwargs: Any) -> dict[str, Any]:  # noqa: ARG001
-        reasons[url] = kwargs.get("exhausted_retry_reasons")
+        reasons[url] = kwargs.get("exhausted_retry_reasons", frozenset())
         return {
             "stations": [],
             "tracks": [{"pandoraId": "TR:1", "audioURL": "u", "trackToken": "t"}],
@@ -209,10 +209,10 @@ async def test_only_starting_a_station_takes_the_stream_over() -> None:
     await provider.set_favorite("TR:1", MediaType.TRACK, True)
     await provider.set_favorite("TR:1", MediaType.TRACK, None)
     assert reasons == {
-        STATIONS_ENDPOINT: NO_STREAM_TAKEOVER,
+        STATIONS_ENDPOINT: frozenset(),
         PLAYLIST_FRAGMENT_ENDPOINT: frozenset(),
-        ADD_FEEDBACK_ENDPOINT: NO_STREAM_TAKEOVER,
-        DELETE_FEEDBACK_ENDPOINT: NO_STREAM_TAKEOVER,
+        ADD_FEEDBACK_ENDPOINT: frozenset(),
+        DELETE_FEEDBACK_ENDPOINT: frozenset(),
     }
 
 

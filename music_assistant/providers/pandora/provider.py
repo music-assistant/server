@@ -474,10 +474,7 @@ class PandoraProvider(MusicProvider):
             return
         async with self._feedback_lock:
             result = await self._api_request(
-                "POST",
-                ADD_FEEDBACK_ENDPOINT,
-                data={"trackToken": token, "isPositive": favorite},
-                exhausted_retry_reasons=NO_STREAM_TAKEOVER,
+                "POST", ADD_FEEDBACK_ENDPOINT, data={"trackToken": token, "isPositive": favorite}
             )
             # Pandora removes feedback only by the id it answers with here, and by the time a
             # rating is cleared the fragment that held the track is long gone, so keep the id
@@ -801,12 +798,7 @@ class PandoraProvider(MusicProvider):
 
     async def _get_stations(self) -> AsyncGenerator[Radio]:
         """Retrieve the user's stations from the provider."""
-        response = await self._api_request(
-            "POST",
-            STATIONS_ENDPOINT,
-            data={"pageSize": 250},
-            exhausted_retry_reasons=NO_STREAM_TAKEOVER,
-        )
+        response = await self._api_request("POST", STATIONS_ENDPOINT, data={"pageSize": 250})
         for station in response.get("stations", []):
             yield parse_station(self, station)
 
@@ -996,7 +988,6 @@ class PandoraProvider(MusicProvider):
                     "POST",
                     DELETE_FEEDBACK_ENDPOINT,
                     data={"feedbackId": entry["feedbackId"], "isPositive": entry["isPositive"]},
-                    exhausted_retry_reasons=NO_STREAM_TAKEOVER,
                 )
             except MediaNotFoundError:
                 # removed outside Music Assistant (in the Pandora app, or with its station), so

@@ -20,12 +20,15 @@ The requests for audio bytes go to Pandora's CDN and are not throttled.
 A 429 holds the requests of the instance back for as long as Pandora asks, or half a minute.
 Requests for playback go out during a cooldown of up to a minute, as the throttler lets them.
 
-Pandora allows one stream per account, so `max_concurrent_streams` is 1. In practice the
-stream goes to the device that asked for a track last: playing or preloading an on-demand track stops another
-device, which is how one account is meant to work. The provider itself forces a takeover
-(`playbackResumed`) only when a station starts or with the "Take over stream" button. Every other
-request, such as a later fragment, an on-demand track, metadata or a rating, is answered with an
-error instead when Pandora reports a stream violation.
+Pandora allows one stream per account, so `max_concurrent_streams` is 1. In practice the stream
+goes to the device that asked for a track last: playing or preloading an on-demand track stops
+another device, which is how one account is meant to work.
+
+When Pandora reports a stream violation, the provider forces a takeover (`playbackResumed`) and
+retries for starting a station, listing the stations and rating a track. A station is looked up
+before it starts, so refusing the listing would keep it from playing. A later fragment, an
+on-demand track, a catalogue search and a catalogue lookup end in an error instead. The "Take over
+stream" button forces a takeover at any time.
 
 ## Stations
 
@@ -42,6 +45,8 @@ it through the streaming manager, and any other account gets an error that says 
 encrypted with a repeating XOR. Encrypted audio is fetched in ranges and decrypted while it is
 passed on to ffmpeg; it is not kept. The URL and key stay in `StreamDetails.data`, which is never
 serialized. An expired URL is refreshed and the stream resumes at the byte it had reached.
+
+The quality setting applies to stations. Pandora picks the quality of on-demand tracks.
 
 ## Catalogue ids
 
