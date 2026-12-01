@@ -60,6 +60,8 @@ SDK_TO_MA_STATE: dict[PlayingStatus, PlaybackState] = {
 POSITION_SLACK = 2
 # seconds after the handover the time check ends, so an early app seek can't keep it armed
 POSITION_CHECK_TIMEOUT = 10
+# seconds after the device asked for its file again that its position is read back
+FILE_REQUEST_SYNC_DELAY = 1
 
 # seconds to wait after a first follower join for the firmware to restart the leader's stream
 JOIN_RESTART_TIMEOUT = 2
@@ -160,6 +162,7 @@ class WiimPlayer(PlayerProtocol):
         # the firmware lifts the mute on any volume command, so a level set while muted
         # is held here and only sent at the unmute
         self._volume_while_muted: int | None = None
+        self._position_sync_task_id = f"wiim_sync_position_{protocol_id}"
 
     @property
     def device(self) -> WiimDevice:
@@ -176,6 +179,11 @@ class WiimPlayer(PlayerProtocol):
     def supported_features(self) -> set[PlayerFeature]:
         """Return the supported features of the player."""
         return self._attr_supported_features
+
+    @property
+    def fetches_files(self) -> bool:
+        """Return True: the device pauses, resumes and seeks by asking for a part of a track."""
+        return True
 
     @property
     def default_playback_quality(self) -> PlaybackQuality:
@@ -286,6 +294,7 @@ class WiimPlayer(PlayerProtocol):
     async def on_detach(self) -> None:
         """Handle logic when the protocol is detached from its player."""
         await super().on_detach()
+        self.mass.cancel_timer(self._position_sync_task_id)
         if (connect_task := self._connect_task) is not None:
             self._connect_task = None
             connect_task.cancel()
@@ -415,6 +424,14 @@ class WiimPlayer(PlayerProtocol):
             await self.device.async_seek(position)
         except WiimException as err:
             self._handle_command_error("seek", err)
+
+    def on_file_requested_again(self) -> None:
+        """Read the position back after the device resumed or seeked by itself."""
+        # the device sends no event for a seek of its own, which would leave the old position
+        # on display until the next poll
+        self.mass.call_later(
+            FILE_REQUEST_SYNC_DELAY, self._sync_position, task_id=self._position_sync_task_id
+        )
 
     async def volume_set(self, volume_level: int) -> None:
         """Handle VOLUME_SET command on the player."""
