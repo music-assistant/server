@@ -142,6 +142,10 @@ volumes:
 
 Further arguments go to the server, as with the server image: `docker run … ghcr.io/music-assistant/server:dev --log-level debug`. A restart fetches and installs the named references again, so it picks up new commits. Pull the image again for a newer nightly. The Music Assistant DEV SERVER app for Home Assistant runs this image, and its options `server_repo`, `frontend_repo` and `provider_repo` are the three variables.
 
+## End-to-end testing
+
+The unit tests fake every speaker. The [end-to-end test lab](https://github.com/music-assistant/end-to-end-test-lab) runs a branch or pull request on a fresh server with virtual players, captures the audio each player received and reports pass or fail. You build it yourself in a Linux VM, see [End-to-end test lab](https://developers.music-assistant.io/server/test/#end-to-end-test-lab) on the developer site.
+
 ## Listing random order
 
 Server listing commands accept an optional integer `random_seed`. With `sort_field=random`,
