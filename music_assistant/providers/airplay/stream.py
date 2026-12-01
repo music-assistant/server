@@ -77,6 +77,9 @@ if TYPE_CHECKING:
 # and only the pending ack is answered with a failure.
 CLI_ERROR_AUTH_REQUIRED: Final[str] = "auth_required"
 CLI_ERROR_AUTH_FAILED: Final[str] = "auth_failed"
+# The receiver turned the pairing attempt away for now (backoff, busy) without
+# judging a secret.
+CLI_ERROR_PAIRING_REFUSED: Final[str] = "pairing_refused"
 # A receiver that wants a password challenges with 401. A 403 is a flat refusal
 # of the pairing handshake itself, which no password can satisfy, so it must not
 # be read as a verdict on one.
@@ -380,8 +383,9 @@ class AirPlayStream:
         are not dropped.
 
         :raises PlayerCommandFailed: If the binary reported that the device needs
-            a password, rejected the configured one, or never opened the command
-            pipe that carries playback commands.
+            a password, rejected the configured one, turned the pairing attempt
+            away for now, or never opened the command pipe that carries playback
+            commands.
         :raises TimeoutError: If the connection was not established for any other
             reason (including an unreported one).
         """
@@ -1582,7 +1586,7 @@ class AirPlayStream:
           [STATUS] announce_started at_unix_ms=<ms> duration_ms=<ms>
           [STATUS] announce_done [cancelled=1]
           [STATUS] error code=<slug> http=<int> detail="<short text>"
-            (auth_required/auth_failed/connect_failed are terminal; the
+            (auth_required/auth_failed/pairing_refused/connect_failed are terminal; the
              start_failed/flush_failed/announce_failed command slugs answer
              a pending ack)
           [ERROR] <message>
@@ -2088,6 +2092,13 @@ class AirPlayStream:
         error = self._connect_error
         if error and error.http_status == CLI_STATUS_REFUSED:
             return self._connection_refused_error()
+        if error and error.code == CLI_ERROR_PAIRING_REFUSED:
+            return PlayerCommandFailed(
+                f"{self.player.display_name} refused the connection attempt for now. "
+                "Try again in a moment.",
+                translation_key="pairing_refused",
+                translation_owner=self.player.translation_owner,
+            )
         if error and error.code == CLI_ERROR_AUTH_REQUIRED:
             return self._password_required_error()
         if error and error.code == CLI_ERROR_AUTH_FAILED:

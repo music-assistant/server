@@ -58,11 +58,11 @@ class ClockReadiness(StrEnum):
 # password is entered.
 CONF_PASSWORD_INVALID: Final[str] = "password_invalid"  # noqa: S105 - config key
 # Provider marker that the stored password verdicts were reviewed once. Releases
-# that could not tell a password challenge apart from a flat refusal wrote the
-# key above for both, so what they left behind is no evidence about a password
-# and is dropped a single time; a device that really challenges marks itself
-# again on its next connect.
-CONF_PASSWORD_MARKERS_REVIEWED: Final[str] = "password_markers_reviewed"  # noqa: S105 - config key
+# that could not tell a password challenge apart from a refused handshake or
+# pairing attempt wrote the key above for both, so what they left behind is no
+# evidence about a password and is dropped a single time; a device that really
+# challenges marks itself again on its next connect.
+CONF_PASSWORD_MARKERS_REVIEWED: Final[str] = "password_markers_reviewed_v2"  # noqa: S105 - config key
 CONF_IGNORE_VOLUME: Final[str] = "ignore_volume"
 CONF_ENCRYPTION: Final[str] = "encryption"
 # Advanced per-device streaming mode: pins the protocol/timing lane for
