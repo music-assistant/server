@@ -3213,6 +3213,7 @@ class LocalFileSystemProvider(MusicProvider):
                 )
             },
             disc_number=tags.disc or 0,
+            disc_subtitle=tags.disc_subtitle,
             track_number=tags.track or 0,
             date_added=(
                 datetime.fromtimestamp(file_item.created_at, tz=UTC)

@@ -18,9 +18,10 @@ import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestServer
 from music_assistant_models.errors import InvalidDataError
+from mutagen._vorbis import VCommentDict
 from mutagen.apev2 import APEv2
 from mutagen.flac import FLAC
-from mutagen.id3 import ID3, TCOM, TDOR, TDRC, TPE2, TXXX, UFID
+from mutagen.id3 import ID3, TCOM, TDOR, TDRC, TPE2, TSST, TXXX, UFID
 from mutagen.mp4 import MP4, MP4FreeForm
 from PIL import Image
 
@@ -1407,6 +1408,36 @@ def _tags_with(raw_tags: dict[str, str]) -> tags.AudioTags:
         has_cover_image=False,
         filename="track.flac",
     )
+
+
+@pytest.mark.parametrize(
+    ("raw_tags", "expected"),
+    [
+        ({}, None),
+        ({"discsubtitle": ""}, None),
+        ({"discsubtitle": "   "}, None),
+        ({"discsubtitle": "  Act I; Part A  "}, "Act I; Part A"),
+        ({"tsst": "Act II"}, "Act II"),
+    ],
+)
+def test_disc_subtitle(raw_tags: dict[str, str], expected: str | None) -> None:
+    """Named discs are optional text, not a list of artists or a track subtitle."""
+    assert _tags_with(raw_tags).disc_subtitle == expected
+
+
+def test_disc_subtitle_tag_formats() -> None:
+    """Read ID3v2.4, Vorbis comments, APEv2 and Picard's MP4 freeform convention."""
+    id3 = ID3()  # type: ignore[no-untyped-call]
+    id3.add(TSST(encoding=3, text=["Act I"]))  # type: ignore[no-untyped-call]
+    assert _parse_id3_tags(id3)["discsubtitle"] == "Act I"
+    mp4 = {"----:com.apple.iTunes:DISCSUBTITLE": [MP4FreeForm(b"Act II")]}  # type: ignore[no-untyped-call]
+    assert _parse_mp4_tags(mp4)["discsubtitle"] == "Act II"  # type: ignore[arg-type]
+    vorbis = VCommentDict()  # type: ignore[no-untyped-call]
+    vorbis["discsubtitle"] = ["Act III"]
+    assert _parse_vorbis_tags(vorbis)["discsubtitle"] == "Act III"
+    apev2 = APEv2()  # type: ignore[no-untyped-call]
+    apev2["DiscSubtitle"] = "Act IV"
+    assert _parse_apev2_tags(apev2)["discsubtitle"] == "Act IV"
 
 
 @pytest.mark.parametrize(
