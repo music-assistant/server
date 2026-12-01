@@ -154,6 +154,7 @@ def parse_track_record(
         supply the track's album and artist.
     """
     name, version = parse_title_and_version(str(record.get("name") or "Unknown Track"))
+    rights = record.get("rightsInfo") or {}
     track = Track(
         item_id=track_id,
         provider=provider.instance_id,
@@ -166,6 +167,7 @@ def parse_track_record(
                 item_id=track_id,
                 provider_domain=provider.domain,
                 provider_instance=provider.instance_id,
+                available=rights.get("hasInteractive") is not False,
             )
         },
     )
@@ -230,6 +232,24 @@ def parse_artist_record(
     :param artist_id: The id the artist was requested by, which it keeps.
     """
     return parse_artist(provider, str(record.get("name") or artist_id), artist_id)
+
+
+def number_discs(records: list[dict[str, Any]]) -> list[int]:
+    """
+    Return the disc number of each track, 0 for every track of a single-disc album.
+
+    :param records: The catalogue records of all of an album's tracks, in album order.
+    """
+    # the records name no disc, but track numbers start over with each one
+    discs: list[int] = []
+    disc, previous = 1, 0
+    for record in records:
+        number = int(record.get("trackNumber") or 0)
+        if number == 1 and previous >= 1:
+            disc += 1
+        discs.append(disc)
+        previous = number or previous
+    return discs if disc > 1 else [0] * len(records)
 
 
 def _parse_art(provider: PandoraProvider, art: list[dict[str, Any]]) -> MediaItemImage | None:

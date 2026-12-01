@@ -9,14 +9,18 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 from music_assistant_models.enums import MediaType
 from music_assistant_models.errors import (
+    AudioError,
     InvalidDataError,
     LoginFailed,
     MediaNotFoundError,
+    ProviderPermissionDenied,
     ProviderUnavailableError,
+    RateLimited,
     ResourceTemporarilyUnavailable,
 )
 from music_assistant_models.media_items import Album, SearchResults, Track
 
+from music_assistant.providers.pandora import provider as provider_module
 from music_assistant.providers.pandora.constants import (
     CATALOG_ANNOTATE_ENDPOINT,
     CATALOG_DETAILS_ENDPOINT,
@@ -24,7 +28,7 @@ from music_assistant.providers.pandora.constants import (
     SOD_SEARCH_ENDPOINT,
     STATIONS_ENDPOINT,
 )
-from music_assistant.providers.pandora.provider import PandoraProvider
+from music_assistant.providers.pandora.provider import PandoraProvider, StreamViolationError
 
 from .test_provider import STATION_ID, _provider, _stations, _tracks
 
@@ -278,7 +282,7 @@ async def test_unentitled_account_is_refused_a_persisted_catalogue_album() -> No
     this fresh provider, so the lookup would otherwise fall through to a live annotate call.
     """
     provider, calls = _annotating_provider(_HYDRATED, on_demand=False)
-    with pytest.raises(MediaNotFoundError):
+    with pytest.raises(ProviderPermissionDenied):
         await provider.get_album("AL:900")
     assert calls == []
 
@@ -286,7 +290,7 @@ async def test_unentitled_account_is_refused_a_persisted_catalogue_album() -> No
 async def test_unentitled_account_is_refused_a_persisted_catalogue_artist() -> None:
     """Same as the album case above, but for a persisted `AR:` id."""
     provider, calls = _annotating_provider(_HYDRATED, on_demand=False)
-    with pytest.raises(MediaNotFoundError):
+    with pytest.raises(ProviderPermissionDenied):
         await provider.get_artist("AR:800")
     assert calls == []
 
@@ -415,7 +419,7 @@ async def test_get_track_reuses_an_already_fetched_record() -> None:
 async def test_unentitled_account_is_refused_a_catalogue_track() -> None:
     """A track this account cannot play must be refused by name, not looked up first."""
     provider, calls = _annotating_provider(_HYDRATED, on_demand=False)
-    with pytest.raises(MediaNotFoundError, match="not available on this Pandora account"):
+    with pytest.raises(MediaNotFoundError, match="not found"):
         await provider.get_track("TR:1809020")
     assert calls == []
 
@@ -518,7 +522,7 @@ async def test_a_cached_record_is_withheld_once_the_entitlement_lapses() -> None
     await provider.get_track("TR:1809020")
     await asyncio.sleep(0)
     provider._on_demand_available = False
-    with pytest.raises(MediaNotFoundError, match="not available on this Pandora account"):
+    with pytest.raises(MediaNotFoundError, match="not found"):
         await provider.get_track("TR:1809020")
 
 
@@ -946,7 +950,7 @@ async def test_unentitled_account_is_refused_an_album_tracklist() -> None:
     provider, details_calls, annotate_calls = _detailing_provider(
         {**_ALBUM_SIBLINGS, **_ALBUM_TRACKS}, on_demand=False
     )
-    with pytest.raises(MediaNotFoundError, match="not available on this Pandora account"):
+    with pytest.raises(ProviderPermissionDenied, match="not available on this Pandora account"):
         await provider.get_album_tracks(_ALBUM_ID)
     assert details_calls == []
     assert annotate_calls == []
@@ -970,3 +974,106 @@ async def test_a_catalogue_track_plays_through_the_streaming_manager() -> None:
     provider.streaming_manager.get_stream_details = resolve  # type: ignore[method-assign]
     await provider.get_stream_details(track.item_id, MediaType.TRACK)
     resolve.assert_awaited_once_with("TR:21356")
+
+
+async def test_search_keeps_its_stations_when_the_catalogue_fails() -> None:
+    """Station search worked before the catalogue did, and must not depend on it."""
+    provider, _ = _searching_provider()
+    provider._fetch_search_results = AsyncMock(  # type: ignore[method-assign]
+        side_effect=ProviderUnavailableError("down")
+    )
+    results = await provider.search("coldplay", [MediaType.RADIO, MediaType.TRACK])
+    assert [radio.name for radio in results.radio] == ["Coldplay Radio"]
+    assert results.tracks == []
+    with pytest.raises(ProviderUnavailableError):
+        await provider.search("no such station", [MediaType.RADIO, MediaType.TRACK])
+
+
+async def test_a_rate_limited_search_is_reported() -> None:
+    """Core pauses a rate limited provider, so it has to hear about it."""
+    provider, _ = _searching_provider()
+    provider._fetch_search_results = AsyncMock(  # type: ignore[method-assign]
+        side_effect=RateLimited("429")
+    )
+    with pytest.raises(RateLimited):
+        await provider.search("coldplay", [MediaType.RADIO, MediaType.TRACK])
+
+
+async def test_search_drops_an_album_the_account_cannot_play() -> None:
+    """Every track of such an album would be left out of its listing."""
+    provider, _ = _searching_provider()
+    record = {**_CATALOGUE_ANNOTATIONS["AL:157378"], "rightsInfo": {"hasInteractive": False}}
+    provider._fetch_search_results = AsyncMock(  # type: ignore[method-assign]
+        return_value={"results": ["AL:157378"], "annotations": {"AL:157378": record}}
+    )
+    assert (await provider.search("coldplay", [MediaType.ALBUM])).albums == []
+
+
+async def test_a_looked_up_track_without_rights_is_unavailable() -> None:
+    """A library track whose rights were withdrawn must not look playable."""
+    record = {**_CATALOGUE_TRACK["TR:1809020"], "rightsInfo": {"hasInteractive": False}}
+    provider, _ = _annotating_provider({**_CATALOGUE_TRACK, "TR:1809020": record})
+    assert (await provider.get_track("TR:1809020")).available is False
+
+
+async def test_a_multi_disc_album_numbers_its_discs() -> None:
+    """Core sorts by disc and track, so restarting numbers would interleave the discs."""
+    ids = ["TR:1", "TR:2", "TR:3", "TR:4"]
+    records: dict[str, Any] = {
+        track_id: {**_ALBUM_TRACKS["TR:21356"], "pandoraId": track_id, "trackNumber": number}
+        for track_id, number in zip(ids, [1, 2, 1, 2], strict=True)
+    }
+    records["TR:3"]["rightsInfo"] = {"hasInteractive": False}
+    album = {**_ALBUM_SIBLINGS[_ALBUM_ID], "tracks": ids}
+    provider, _, _ = _detailing_provider({**_ALBUM_SIBLINGS, _ALBUM_ID: album, **records})
+    tracks = await provider.get_album_tracks(_ALBUM_ID)
+    assert [(track.disc_number, track.track_number) for track in tracks] == [(1, 1), (1, 2), (2, 2)]
+
+
+async def test_album_tracks_fetch_the_artists_the_details_response_lacks() -> None:
+    """A compilation's tracks have artists of their own, and core refuses a track without one."""
+    guest = {"pandoraId": "AR:1", "name": "Guest"}
+    tracks = {**_ALBUM_TRACKS, "TR:21355": {**_ALBUM_TRACKS["TR:21355"], "artistId": "AR:1"}}
+    provider, _, annotate_calls = _detailing_provider(
+        {**_ALBUM_SIBLINGS, **tracks}, {"AR:1": guest}
+    )
+    listed = await provider.get_album_tracks(_ALBUM_ID)
+    assert [track.artists[0].name for track in listed] == ["Garth Brooks", "Guest", "Garth Brooks"]
+    assert [call["pandoraIds"] for call in annotate_calls] == [["AR:1"]]
+
+
+async def test_a_slow_annotate_request_does_not_hold_the_station_up(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The fragment is served once the timeout passes, and only one is fetched meanwhile."""
+    monkeypatch.setattr(provider_module, "ANNOTATE_TIMEOUT", 0.05)
+    provider, _ = _annotating_provider(_HYDRATED)
+    fragments = 0
+
+    async def _hanging_request(
+        method: str,  # noqa: ARG001
+        url: str,
+        **kwargs: Any,  # noqa: ARG001
+    ) -> dict[str, Any]:
+        nonlocal fragments
+        if url == CATALOG_ANNOTATE_ENDPOINT:
+            await asyncio.Event().wait()
+        fragments += 1
+        return {"tracks": _tracks()}
+
+    provider._api_request = _hanging_request  # type: ignore[method-assign, assignment]
+    first = asyncio.create_task(provider.get_dynamic_radio_tracks(STATION_ID))
+    await asyncio.sleep(0)
+    assert len(await provider.get_dynamic_radio_tracks(STATION_ID)) == 4
+    assert len(await first) == 4
+    assert fragments == 1
+
+
+async def test_a_stream_held_by_another_device_is_named() -> None:
+    """The user is pointed at the takeover button instead of losing the other device's stream."""
+    provider, _ = _catalogue_provider()
+    provider.streaming_manager.get_stream_details = AsyncMock(  # type: ignore[method-assign]
+        side_effect=StreamViolationError("STREAM_VIOLATION")
+    )
+    with pytest.raises(AudioError, match="Take over stream"):
+        await provider.get_stream_details("TR:1809020", MediaType.TRACK)

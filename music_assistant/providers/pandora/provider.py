@@ -21,11 +21,14 @@ from music_assistant_models.enums import (
     StreamType,
 )
 from music_assistant_models.errors import (
+    AudioError,
     InvalidDataError,
     LoginFailed,
     MediaNotFoundError,
     MusicAssistantError,
+    ProviderPermissionDenied,
     ProviderUnavailableError,
+    RateLimited,
     ResourceTemporarilyUnavailable,
 )
 from music_assistant_models.media_items import (
@@ -49,13 +52,14 @@ from music_assistant.constants import (
 )
 from music_assistant.controllers.cache import use_cache
 from music_assistant.helpers.aiohttp_client import create_clientsession, get_socks5_url
-from music_assistant.helpers.throttle_retry import ThrottlerManager
+from music_assistant.helpers.throttle_retry import ThrottlerManager, parse_retry_after
 from music_assistant.models.music_provider import MusicProvider
 
 from .constants import (
     ACCOUNT_FLAG_HIGH_QUALITY,
     ACCOUNT_FLAG_ON_DEMAND,
     ADD_FEEDBACK_ENDPOINT,
+    ANNOTATE_TIMEOUT,
     API_RATE_LIMIT,
     API_RATE_PERIOD,
     CACHE_CATEGORY_FEEDBACK,
@@ -69,15 +73,18 @@ from .constants import (
     FEEDBACK_NOT_FOUND_ERROR,
     LOGIN_ENDPOINT,
     NO_ON_DEMAND_MESSAGE,
+    NO_STREAM_TAKEOVER,
     PLAYBACK_RESUMED_ENDPOINT,
     PLAYLIST_FRAGMENT_ENDPOINT,
     QUALITY_HIGH,
     QUALITY_STANDARD,
+    RATE_LIMIT_COOLDOWN,
     RETRY_REASON_AUTH,
     RETRY_REASON_STREAM_VIOLATION,
     SEARCH_CACHE_EXPIRATION,
     SOD_SEARCH_ENDPOINT,
     STATIONS_ENDPOINT,
+    STREAM_IN_USE_MESSAGE,
 )
 from .fragments import (
     MAX_ACTIVE_SESSIONS,
@@ -92,6 +99,7 @@ from .helpers import (
     read_account_flags,
 )
 from .parsers import (
+    number_discs,
     parse_album,
     parse_album_record,
     parse_artist,
@@ -250,7 +258,16 @@ class PandoraProvider(MusicProvider):
         ]
         if not types or not self._on_demand_available:
             return SearchResults(radio=stations)
-        tracks, albums = await self._search_catalogue(query, types, limit)
+        try:
+            tracks, albums = await self._search_catalogue(query, types, limit)
+        except RateLimited:
+            raise
+        except (MusicAssistantError, TimeoutError) as err:
+            # the catalogue being down must not hide the stations that were found
+            if not stations:
+                raise
+            self.logger.warning("Could not search Pandora's catalogue: %s", err)
+            tracks, albums = [], []
         return SearchResults(radio=stations, tracks=tracks, albums=albums)
 
     async def get_library_radios(self) -> AsyncGenerator[Radio]:
@@ -287,6 +304,8 @@ class PandoraProvider(MusicProvider):
         if (found := self._find_track_with_fragment(prov_track_id)) is not None:
             track, fragment = found
             return parse_track(self, track, fragment.annotations)
+        if not self._on_demand_available and self._find_annotations(prov_track_id) is None:
+            raise MediaNotFoundError(f"Track {prov_track_id} not found")
         records = await self._get_catalogue_records(prov_track_id)
         return parse_track_record(self, records[prov_track_id], prov_track_id, records)
 
@@ -312,8 +331,9 @@ class PandoraProvider(MusicProvider):
 
         :param prov_album_id: A catalogue album id (`AL:…`), or the track id a station album is
             keyed by.
-        :raises MediaNotFoundError: If the album is unknown, or it is a catalogue album and the
-            account has no on-demand playback.
+        :raises MediaNotFoundError: If the album is unknown.
+        :raises ProviderPermissionDenied: If it is a catalogue album and the account has no
+            on-demand playback.
         """
         if not prov_album_id.startswith("AL:"):
             if (found := self._find_track_with_fragment(prov_album_id)) is None:
@@ -326,11 +346,19 @@ class PandoraProvider(MusicProvider):
             ]
         self._require_on_demand()
         records = await self._fetch_album_records(prov_album_id)
+        listed = {
+            str(track_id): record
+            for track_id in records[prov_album_id].get("tracks") or []
+            if isinstance(record := records.get(track_id), dict)
+        }
         tracks: list[Track] = []
-        for track_id in records[prov_album_id].get("tracks") or []:
-            record = records.get(track_id)
-            if isinstance(record, dict) and (record.get("rightsInfo") or {}).get("hasInteractive"):
-                tracks.append(parse_track_record(self, record, track_id, records))
+        # numbered before unplayable tracks are left out, as those take part in the numbering
+        discs = number_discs(list(listed.values()))
+        for (track_id, record), disc_number in zip(listed.items(), discs, strict=True):
+            if (record.get("rightsInfo") or {}).get("hasInteractive"):
+                album_track = parse_track_record(self, record, track_id, records)
+                album_track.disc_number = disc_number
+                tracks.append(album_track)
         return tracks
 
     async def get_artist(self, prov_artist_id: str) -> Artist:
@@ -361,15 +389,20 @@ class PandoraProvider(MusicProvider):
         playable = [holder for holder in holders if not holder[0].urls_expired(now)]
         if not playable:
             if self._on_demand_available:
-                return await self.streaming_manager.get_stream_details(item_id)
+                try:
+                    return await self.streaming_manager.get_stream_details(item_id)
+                except StreamViolationError as err:
+                    raise AudioError(STREAM_IN_USE_MESSAGE) from err
             if holders:
                 # the signed URLs have outlived their TTL, which is what a long pause looks
                 # like from here. Refusing keeps the failure named rather than an opaque
                 # ffmpeg error. Note this asks a different question from is_stale: a fragment
                 # can be idle long enough to be worth replacing while its URLs are still
                 # perfectly playable, and refusing those would break resuming after a pause.
-                raise MediaNotFoundError(f"Track {item_id} expired while playback was stopped")
-            raise MediaNotFoundError(f"Track {item_id} is no longer available from Pandora")
+                raise AudioError(f"Track {item_id} expired while playback was stopped")
+            # not a MediaNotFoundError, which would mark the track unavailable for good: the
+            # account may get on-demand playback (back) and the track itself still exists
+            raise AudioError(NO_ON_DEMAND_MESSAGE)
         # stations overlap, so the same song can sit in several sessions at once. Serve the
         # freshest copy, not the one from whichever session happens to be oldest: an older
         # station's expired fragment must not fail a playable track, and the fragment that is
@@ -445,7 +478,10 @@ class PandoraProvider(MusicProvider):
             return
         async with self._feedback_lock:
             result = await self._api_request(
-                "POST", ADD_FEEDBACK_ENDPOINT, data={"trackToken": token, "isPositive": favorite}
+                "POST",
+                ADD_FEEDBACK_ENDPOINT,
+                data={"trackToken": token, "isPositive": favorite},
+                exhausted_retry_reasons=NO_STREAM_TAKEOVER,
             )
             # Pandora removes feedback only by the id it answers with here, and by the time a
             # rating is cleared the fragment that held the track is long gone, so keep the id
@@ -466,7 +502,7 @@ class PandoraProvider(MusicProvider):
             data={"forceActive": True},
             # This is called as part of handling a STREAM_VIOLATION 429, so mark that reason as
             # already exhausted to prevent _api_request from retrying on another 429.
-            exhausted_retry_reasons=frozenset({RETRY_REASON_STREAM_VIOLATION}),
+            exhausted_retry_reasons=NO_STREAM_TAKEOVER,
         )
 
     def audio_format(self) -> AudioFormat:
@@ -578,11 +614,10 @@ class PandoraProvider(MusicProvider):
                     # Another device may already be streaming on this account.
                     # Parse the body to confirm it is a STREAM_VIOLATION.
                     try:
-                        error_body: dict[str, Any] = await response.json()
-                    except (aiohttp.ContentTypeError, json.JSONDecodeError) as err:
-                        raise InvalidDataError(
-                            "Unable to parse error 429 response body from Pandora"
-                        ) from err
+                        body = await response.json()
+                    except aiohttp.ContentTypeError, json.JSONDecodeError:
+                        body = None
+                    error_body = body if isinstance(body, dict) else {}
                     if error_body.get("errorString") == "STREAM_VIOLATION":
                         if RETRY_REASON_STREAM_VIOLATION not in exhausted_retry_reasons:
                             self.logger.warning(
@@ -599,7 +634,12 @@ class PandoraProvider(MusicProvider):
                             )
                         raise StreamViolationError("STREAM_VIOLATION")
                     # This is some other, not concurrent streaming error kind of 429
-                    raise ProviderUnavailableError(f"Pandora rate-limited (HTTP 429): {error_body}")
+                    cooldown = (
+                        parse_retry_after(response.headers.get("Retry-After"))
+                        or RATE_LIMIT_COOLDOWN
+                    )
+                    self.throttler.set_cooldown(cooldown)
+                    raise RateLimited("Pandora rate-limited (HTTP 429)", backoff_time=cooldown)
                 if response.status >= 500:
                     raise ProviderUnavailableError("Pandora server error")
                 if response.status >= 400:
@@ -671,8 +711,10 @@ class PandoraProvider(MusicProvider):
             raise MediaNotFoundError(
                 f"Pandora returned no playable tracks for {session.station_id}"
             )
-        fetched_at = time.time()
-        return session.add_fragment(tracks, fetched_at, await self._hydrate(tracks))
+        # retained before it is annotated, so a concurrent call does not fetch another one
+        fragment = session.add_fragment(tracks, time.time())
+        fragment.annotations = await self._hydrate(tracks)
+        return fragment
 
     async def _hydrate(self, tracks: list[dict[str, Any]]) -> dict[str, Any]:
         """
@@ -685,7 +727,8 @@ class PandoraProvider(MusicProvider):
         if not self._on_demand_available:
             return {}
         try:
-            return await self._annotate_objects([track["pandoraId"] for track in tracks])
+            async with asyncio.timeout(ANNOTATE_TIMEOUT):
+                return await self._annotate_objects([track["pandoraId"] for track in tracks])
         except (
             InvalidDataError,
             MediaNotFoundError,
@@ -707,7 +750,7 @@ class PandoraProvider(MusicProvider):
             CATALOG_ANNOTATE_ENDPOINT,
             data={"pandoraIds": pandora_ids, "annotateAlbumTracks": False},
             # a metadata lookup never takes the stream over from another device
-            exhausted_retry_reasons=frozenset({RETRY_REASON_STREAM_VIOLATION}),
+            exhausted_retry_reasons=NO_STREAM_TAKEOVER,
         )
         return {key: value for key, value in response.items() if isinstance(value, dict)}
 
@@ -716,8 +759,9 @@ class PandoraProvider(MusicProvider):
         Return the record of one id along with those of its album and artist, keyed by id.
 
         :param pandora_id: Catalogue id to look up.
-        :raises MediaNotFoundError: If Pandora holds no record for the id, or the account has no
-            on-demand playback and no retained fragment holds the record.
+        :raises MediaNotFoundError: If Pandora holds no record for the id.
+        :raises ProviderPermissionDenied: If no retained fragment holds the record and the account
+            has no on-demand playback.
         """
         if (annotations := self._find_annotations(pandora_id)) is not None:
             return annotations
@@ -739,28 +783,40 @@ class PandoraProvider(MusicProvider):
             "POST",
             CATALOG_DETAILS_ENDPOINT,
             data={"pandoraId": album_id},
-            exhausted_retry_reasons=frozenset({RETRY_REASON_STREAM_VIOLATION}),
+            exhausted_retry_reasons=NO_STREAM_TAKEOVER,
         )
         records: dict[str, Any] = response.get("annotations") or {}
         if not isinstance(album := records.get(album_id), dict):
             raise MediaNotFoundError(f"Pandora has no record for {album_id}")
-        missing = [
-            track_id
-            for track_id in album.get("tracks") or []
-            if not isinstance(records.get(track_id), dict)
-        ]
-        if missing:
-            records = {**records, **await self._annotate_objects(missing)}
+        track_ids = album.get("tracks") or []
+        # a track without its artist cannot be added to the library, and a compilation's tracks
+        # have artists other than the album's; annotating a track brings its artist along
+        wanted = {
+            track_id: None for track_id in track_ids if not isinstance(records.get(track_id), dict)
+        }
+        for owner_id in (album_id, *track_ids) if track_ids else ():
+            owner = records.get(owner_id)
+            artist_id = owner.get("artistId") if isinstance(owner, dict) else None
+            if artist_id and not isinstance(records.get(artist_id), dict):
+                wanted[artist_id] = None
+        if wanted:
+            records = {**records, **await self._annotate_objects(list(wanted))}
         return records
 
     def _require_on_demand(self) -> None:
-        """Raise MediaNotFoundError if the account has no on-demand playback."""
+        """Raise ProviderPermissionDenied if the account has no on-demand playback."""
+        # not a MediaNotFoundError, which would mark a library item unavailable for good
         if not self._on_demand_available:
-            raise MediaNotFoundError(NO_ON_DEMAND_MESSAGE)
+            raise ProviderPermissionDenied(NO_ON_DEMAND_MESSAGE)
 
     async def _get_stations(self) -> AsyncGenerator[Radio]:
         """Retrieve the user's stations from the provider."""
-        response = await self._api_request("POST", STATIONS_ENDPOINT, data={"pageSize": 250})
+        response = await self._api_request(
+            "POST",
+            STATIONS_ENDPOINT,
+            data={"pageSize": 250},
+            exhausted_retry_reasons=NO_STREAM_TAKEOVER,
+        )
         for station in response.get("stations", []):
             yield parse_station(self, station)
 
@@ -799,7 +855,11 @@ class PandoraProvider(MusicProvider):
             rights = record.get("rightsInfo") or {}
             if "TR" in types and result_id.startswith("TR:") and rights.get("hasInteractive"):
                 tracks.append(parse_track_record(self, record, result_id, annotations))
-            elif "AL" in types and result_id.startswith("AL:"):
+            elif (
+                "AL" in types
+                and result_id.startswith("AL:")
+                and rights.get("hasInteractive") is not False
+            ):
                 albums.append(parse_album_record(self, record, result_id, annotations))
         return tracks, albums
 
@@ -810,7 +870,7 @@ class PandoraProvider(MusicProvider):
             "POST",
             SOD_SEARCH_ENDPOINT,
             data={"query": query, "types": types.split(","), "count": limit, "annotate": True},
-            exhausted_retry_reasons=frozenset({RETRY_REASON_STREAM_VIOLATION}),
+            exhausted_retry_reasons=NO_STREAM_TAKEOVER,
         )
 
     def _get_or_create_session(self, station_id: str) -> PandoraStationSession:
@@ -946,6 +1006,7 @@ class PandoraProvider(MusicProvider):
                     "POST",
                     DELETE_FEEDBACK_ENDPOINT,
                     data={"feedbackId": entry["feedbackId"], "isPositive": entry["isPositive"]},
+                    exhausted_retry_reasons=NO_STREAM_TAKEOVER,
                 )
             except MediaNotFoundError:
                 # removed outside Music Assistant (in the Pandora app, or with its station), so

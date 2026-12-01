@@ -17,9 +17,13 @@ album listings and playback of any track it is entitled to.
 All requests to the API go through one throttler per instance, as Pandora limits the account.
 The requests for audio bytes go to Pandora's CDN and are not throttled.
 
-Pandora allows one stream per account, so `max_concurrent_streams` is 1. Starting a station or
-an on-demand track takes the stream over from another device. Fetching a later fragment,
-refreshing an expired stream URL and every metadata request never do.
+A 429 holds every request of the instance back for as long as Pandora asks, or half a minute.
+
+Pandora allows one stream per account, so `max_concurrent_streams` is 1. Only starting a station
+takes the stream over from another device. Nothing else does: not a later fragment, not an
+on-demand track (the provider cannot tell a preload from a start) and no metadata or rating
+request. Playing an on-demand track then ends in an error that points at the "Take over stream"
+button.
 
 ## Stations
 
@@ -41,7 +45,7 @@ serialized. An expired URL is refreshed and the stream resumes at the byte it ha
 
 Tracks, albums and artists have catalogue ids: `TR:`, `AL:` and `AR:`. A fragment only carries
 the track's, so an on-demand account looks up the rest with one annotate request per fragment.
-The records are kept on the fragment, and a failed lookup does not stop the station.
+The records are kept on the fragment, and a failed or slow lookup does not stop the station.
 
 Without those records, a station album is keyed by the id of its track and an artist by name.
 Library rows of accounts without on-demand, and those stored before catalogue ids were used, hold
@@ -49,7 +53,12 @@ these ids. Both forms keep resolving, the track-keyed album for as long as a ret
 holds its track. Existing rows are not rewritten: finding their catalogue ids would take requests
 per row. The same album can therefore have a mapping of each form.
 
-Search, album listings and single lookups are cached as raw responses. The entitlement is checked
-before the cache, so an account that loses on-demand is refused what it had looked up. Tracks
-without `hasInteractive` are left out of search and album listings because they cannot be played.
-Listing an album takes at most two requests.
+Search, album listings and single lookups are cached as raw responses, and the provider checks the
+entitlement before that cache. The music controller keeps search results of its own in front of
+it, so a search may still list tracks after an account lost on-demand; playing them is refused.
+That refusal, like every other one for the account's state, is not a `MediaNotFoundError`: it
+would mark the library item unavailable for good.
+
+Tracks without `hasInteractive` cannot be played. They are left out of search and album listings
+and are unavailable when looked up. Disc numbers are derived from where the track numbers of an
+album start over. Listing an album takes at most two requests.

@@ -9,7 +9,7 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 from music_assistant_models.enums import MediaType, StreamType
-from music_assistant_models.errors import MediaNotFoundError
+from music_assistant_models.errors import AudioError, MediaNotFoundError
 from music_assistant_models.media_items import Radio, SearchResults
 
 from music_assistant.helpers.throttle_retry import ThrottlerManager
@@ -441,7 +441,7 @@ async def test_stream_details_for_an_evicted_track_raises() -> None:
     await provider.get_dynamic_radio_tracks(STATION_ID)
     await provider.get_stream_details("TR:A3", MediaType.TRACK)
     await provider.get_dynamic_radio_tracks(STATION_ID)
-    with pytest.raises(MediaNotFoundError):
+    with pytest.raises(AudioError):
         await provider.get_stream_details("TR:A0", MediaType.TRACK)
 
 
@@ -457,7 +457,7 @@ async def test_stream_details_after_the_urls_expire_raises() -> None:
     fragment = provider._sessions[STATION_ID].current
     assert fragment is not None
     fragment.fetched_at -= FRAGMENT_URL_TTL_SECONDS + 1
-    with pytest.raises(MediaNotFoundError):
+    with pytest.raises(AudioError):
         await provider.get_stream_details("TR:S0", MediaType.TRACK)
 
 
@@ -505,7 +505,7 @@ async def test_every_copy_expired_still_raises_the_named_error() -> None:
         fragment = provider._sessions[station].current
         assert fragment is not None
         fragment.fetched_at -= FRAGMENT_URL_TTL_SECONDS + 1
-    with pytest.raises(MediaNotFoundError, match="expired while playback was stopped"):
+    with pytest.raises(AudioError, match="expired while playback was stopped"):
         await provider.get_stream_details("TR:S0", MediaType.TRACK)
 
 
@@ -583,7 +583,7 @@ async def test_unknown_track_id_is_refused() -> None:
     """An id no retained fragment holds cannot be streamed."""
     provider = _provider()
     await provider.get_dynamic_radio_tracks(STATION_ID)
-    with pytest.raises(MediaNotFoundError):
+    with pytest.raises(AudioError):
         await provider.get_stream_details("TR:not-a-real-track", MediaType.TRACK)
 
 
