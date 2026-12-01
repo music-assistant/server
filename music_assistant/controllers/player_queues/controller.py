@@ -3422,6 +3422,7 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
         queue.smart_shuffle_active = self.is_smart_shuffle_active(queue)
         queue.ended = False
         self._queue_data[queue_id].announcement_position = None
+        self._queue_data[queue_id].play_next_item_ids.clear()
         if queue.state != PlaybackState.IDLE:
             if not skip_stop:
                 self.mass.create_task(self.stop(queue_id))

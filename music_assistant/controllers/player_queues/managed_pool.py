@@ -23,10 +23,14 @@ a hard exclusion, so a single-artist station still plays); a finite source keeps
 (materialized) order so it plays through coherently. The selected source groups are randomly
 interleaved across the batch before a seam-aware artist-spacing pass best-effort keeps
 directly-adjacent tracks from sharing an artist, including the currently-queued tail's last artist.
+
+A source added to a queue that already is dynamic is fetched on its own: ``blend`` picks just its
+share of the pool target, which the queue mixes into its upcoming items.
 """
 
 from __future__ import annotations
 
+import math
 from collections import deque
 from contextlib import suppress
 from dataclasses import dataclass, field
@@ -144,28 +148,15 @@ class ManagedPool:
             # the queue was removed while this background refill was starting up
             return []
         queue = queue_data.queue
-        windows = self.queues.recency_windows()
-        snapshot = await self.mass.music.recency.snapshot(windows, userid=queue_data.userid)
-        # publish a best-effort recency filter so dynamic-playlist generation can pre-skip recently
-        # played tracks while over-generating; allocate_refill still applies the authoritative gate
-        with track_filter(lambda track: not snapshot.track_recent(track, windows.song_seconds)):
-            # the initial fill skips dynamic playlists (each seeds its own first batch directly); a
-            # top-up folds them in so all sources are mixed, weighted and recency-gated together
-            sources = await self._collect_sources(queue_id, include_dynamic=not is_initial)
+        # the initial fill skips dynamic playlists (each seeds its own first batch directly); a
+        # top-up folds them in so all sources are mixed, weighted and recency-gated together
+        sources, snapshot, windows = await self._gather(
+            queue_id, queue_data.userid, include_dynamic=not is_initial
+        )
         if not sources:
             return []
-        # dedupe only against the active (current + unplayed) tail; played history is left out so
-        # recency, not permanent exclusion, decides when a track may return. Besides exact item
-        # identity we also dedupe on fuzzy same-song keys (title + artist) so a different
-        # release/version of an already-queued song is not pulled in as well.
         items = queue_data.items if preceding_items is None else preceding_items
-        start = queue.current_index if queue.current_index is not None else 0
-        pool_keys: set[Track] = set()
-        pool_song_keys: set[tuple[str, str]] = set()
-        for item in items[start:]:
-            if isinstance(item.media_item, Track):
-                pool_keys.add(item.media_item)
-                pool_song_keys.update(song_keys(item.media_item))
+        pool_keys, pool_song_keys = _queued_keys(queue, items)
         slots = (
             MANAGED_POOL_TARGET
             if is_initial
@@ -199,6 +190,42 @@ class ManagedPool:
         await self._reconcile_tracks(queue_id, sources, chosen, snapshot, windows)
         return chosen
 
+    async def blend(self, queue_id: str, sources: list[MediaItemType]) -> list[Track]:
+        """
+        Pick the tracks that sources just added to a queue bring into its managed pool.
+
+        Only the added sources are fetched. They get their share of the pool target by how often
+        they were added, against all of the queue's sources, and their tracks are gated and deduped
+        against the queue's current and upcoming items. Each source keeps its own track order.
+
+        :param queue_id: The queue the sources were added to.
+        :param sources: The source items just added, already stored as the queue's sources.
+        """
+        if (queue_data := self.queues.queue_data_or_none(queue_id)) is None:
+            return []
+        added = [uri for item in sources if (uri := _uri(item))]
+        if not added:
+            return []
+        # the other sources are not fetched, so the share follows the per-base quota
+        all_sources = sum(1 for item in queue_data.source_items if _uri(item))
+        slots = math.ceil(MANAGED_POOL_TARGET * len(added) / all_sources)
+        added_sources, snapshot, windows = await self._gather(
+            queue_id, queue_data.userid, include_dynamic=True, uris=set(added)
+        )
+        if not added_sources:
+            return []
+        pool_keys, pool_song_keys = _queued_keys(queue_data.queue, queue_data.items)
+        chosen = allocate_refill(
+            added_sources,
+            slots=slots,
+            pool_keys=pool_keys,
+            pool_song_keys=pool_song_keys,
+            snapshot=snapshot,
+            windows=windows,
+        )
+        await self._reconcile_tracks(queue_id, added_sources, chosen, snapshot, windows)
+        return chosen
+
     def forget(self, queue_id: str) -> None:
         """Drop all materialized finite-source state for a queue (it was cleared or removed)."""
         self._materialized.pop(queue_id, None)
@@ -220,8 +247,34 @@ class ManagedPool:
         if not materialized:
             self._materialized.pop(queue_id, None)
 
+    async def _gather(
+        self,
+        queue_id: str,
+        userid: str | None,
+        *,
+        include_dynamic: bool,
+        uris: set[str] | None = None,
+    ) -> tuple[list[DynamicSource], RecencySnapshot, RecencyWindows]:
+        """
+        Fetch the candidates of a queue's sources, with the play history to gate them against.
+
+        :param queue_id: The queue being filled.
+        :param userid: The user the queue plays for.
+        :param include_dynamic: Whether to include dynamic sources.
+        :param uris: Fetch only the sources with these uris; None fetches all of them.
+        """
+        windows = self.queues.recency_windows()
+        snapshot = await self.mass.music.recency.snapshot(windows, userid=userid)
+        # publish a best-effort recency filter so dynamic-playlist generation can pre-skip recently
+        # played tracks while over-generating; allocate_refill still applies the authoritative gate
+        with track_filter(lambda track: not snapshot.track_recent(track, windows.song_seconds)):
+            sources = await self._collect_sources(
+                queue_id, include_dynamic=include_dynamic, uris=uris
+            )
+        return sources, snapshot, windows
+
     async def _collect_sources(
-        self, queue_id: str, *, include_dynamic: bool
+        self, queue_id: str, *, include_dynamic: bool, uris: set[str] | None = None
     ) -> list[DynamicSource]:
         """
         Group the queue's source items into dynamic sources and fetch each one's candidates.
@@ -229,6 +282,7 @@ class ManagedPool:
         :param queue_id: The queue being filled.
         :param include_dynamic: Whether to include dynamic sources; skipped on the initial
             fill, where each dynamic source seeds its own first batch directly.
+        :param uris: Collect only the sources with these uris; None collects all of them.
         """
         if (queue_data := self.queues.queue_data_or_none(queue_id)) is None:
             # the queue was removed while earlier fetches of this refill were awaited
@@ -242,7 +296,8 @@ class ManagedPool:
             if not (uri := _uri(item)):
                 continue
             counts[uri] = counts.get(uri, 0) + 1
-            items.setdefault(uri, item)
+            if uris is None or uri in uris:
+                items.setdefault(uri, item)
         if not items:
             return []
         materialized = self._materialized.setdefault(queue_id, {})
@@ -602,6 +657,24 @@ def _space_tracks(tracks: list[Track], preceding: set[str] | None) -> list[Track
     """
     order = space_by_artist([_track_artist_set(track) for track in tracks], preceding=preceding)
     return [tracks[index] for index in order]
+
+
+def _queued_keys(
+    queue: PlayerQueue, items: list[QueueItem]
+) -> tuple[set[Track], set[tuple[str, str]]]:
+    """Return the tracks of the given items from the queue's current one on, and their song keys."""
+    # dedupe only against the active (current + unplayed) tail; played history is left out so
+    # recency, not permanent exclusion, decides when a track may return. Besides exact item
+    # identity we also dedupe on fuzzy same-song keys (title + artist) so a different
+    # release/version of an already-queued song is not pulled in as well.
+    start = queue.current_index if queue.current_index is not None else 0
+    pool_keys: set[Track] = set()
+    pool_song_keys: set[tuple[str, str]] = set()
+    for item in items[start:]:
+        if isinstance(item.media_item, Track):
+            pool_keys.add(item.media_item)
+            pool_song_keys.update(song_keys(item.media_item))
+    return pool_keys, pool_song_keys
 
 
 def _unplayed(queue: PlayerQueue, items: list[QueueItem]) -> int:
