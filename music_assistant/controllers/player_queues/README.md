@@ -125,10 +125,10 @@ analogous to how the Player Controller pairs runtime state with the wire `Player
   are restored to their original order rather than left shuffled behind a queue that now reads
   unshuffled. The options that only stage items for later (*add* / *next* / *replace next*) leave
   the shuffle state alone, and clearing the queue switches shuffle off with it. A dynamic queue is
-  exempt: it is an always-on smart mix and forces shuffle on. *Replace next* is the only staging
-  option that can take that dynamic source away, so it is the one exception: it switches the
-  imposed shuffle back off, which `_enter_dynamic_mode` restores if the new media leaves the queue
-  dynamic.
+  exempt: it is an always-on smart mix and forces shuffle on, though what is played *next* there
+  still plays as a block in its own order. *Replace next* is the only staging option that can take
+  that dynamic source away, so it is the one exception: it switches the imposed shuffle back off,
+  which `_enter_dynamic_mode` restores if the new media leaves the queue dynamic.
 
 ## State and Persistence
 
@@ -137,8 +137,8 @@ keyed by `queue_id` (`state.py`). Each record wraps the wire `PlayerQueue` and h
 server-side state around it: the ordered `QueueItem` list, the full media items behind the dynamic
 `sources`, the enqueued parent items and the owning user, plus the runtime-only fields — a
 previous-state snapshot, a transitioning flag, a halted-by-command flag, an in-progress
-play-action refcount, a last-counted-play marker, the flow-buffer-completed session, and the
-current stream session's id, flow play-log and next-enqueued item id.
+play-action refcount, a last-counted-play marker, the flow-buffer-completed session, the play-next
+picks, and the current stream session's id, flow play-log and next-enqueued item id.
 
 `PlayerQueueData` owns the pair's (de)serialization; the wire `PlayerQueue` carries no cache logic of
 its own. Durable state is persisted to the cache controller under two categories — queue state (a
@@ -386,6 +386,17 @@ Two distinct refill paths share the same "running low" trigger:
   continues with its own successor — the next episode of the podcast, the next book in the collection
   — resolved by `media_resolver.py`, and simply ends the queue when there is none. Live sources
   (radio, audio source) have no natural end, so Autoplay does not apply to them at all.
+
+An enqueue that makes a queue dynamic, or replaces the sources of one, rebuilds the upcoming tail:
+what the player holds or has asked for stays, the rest makes way for a fresh pool over all sources.
+On a queue that already is dynamic, an add (or a play next of another dynamic source) drops nothing.
+The item becomes one more source, and only that source is fetched: its share of the pool target (by
+how often it was added, against all of the queue's sources) is mixed in at random places among the
+upcoming items, in its own order, so each add grows the upcoming list by that share and the top-ups
+only refill it once it runs low. A play next of anything else does not become a source: its tracks
+go right behind what the player holds, as a block in their own order. The queue remembers those
+play-next picks (runtime only), so what an add mixes in goes behind the ones still upcoming, and a
+linear queue that an add or a play next makes dynamic keeps them in front of its new pool.
 
 Repeat ONE/ALL temporarily masks the effective autoplay flag off. The queue keeps its saved
 autoplay preference — either a pinned per-queue override or the current global default — so turning
