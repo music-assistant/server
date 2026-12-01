@@ -26,15 +26,8 @@ from music_assistant_models.unique_list import UniqueList
 
 from music_assistant.controllers.streams.audio_analysis import AudioAnalysisController
 from music_assistant.controllers.streams.audio_analysis_codec import encode
-from music_assistant.controllers.streams.audio_analysis_database import (
-    AudioAnalysisDatabaseMixin,
-    create_analysis_tables,
-)
-from music_assistant.controllers.streams.constants import (
-    AA_DB_FILENAME,
-    AA_TABLE_ANALYSIS,
-    AA_TABLE_SETTINGS,
-)
+from music_assistant.controllers.streams.audio_analysis_database import create_analysis_tables
+from music_assistant.controllers.streams.constants import AA_DB_FILENAME, AA_TABLE_ANALYSIS
 from music_assistant.helpers.app_vars import app_var
 from music_assistant.helpers.database import DatabaseConnection
 from music_assistant.models.audio_analysis import AudioAnalysisData, AudioAnalysisError
@@ -89,7 +82,6 @@ async def _provider(
     context.__aenter__ = AsyncMock(return_value=response)
     context.__aexit__ = AsyncMock(return_value=False)
     mass.http_session.get.return_value = context
-    mass.streams.audio_analysis.migrate_provider_headers = AsyncMock(return_value=True)
     controller = mass.streams.audio_analysis
     controller.mass = mass
 
@@ -1523,61 +1515,3 @@ async def test_consent_revoked_during_capability_check_is_respected() -> None:
     await provider._upload(await _envelope(provider))
     provider.mass.http_session.post.assert_not_called()
     provider.mass.cache.set.assert_not_awaited()
-
-
-async def test_existing_analysis_migration_preserves_header_payload_and_consent(
-    tmp_path: Path,
-) -> None:
-    """Existing headers compact once without rewriting payloads or granting upload consent."""
-    provider = await _provider()
-    assert isinstance(provider.mass, MagicMock)
-    provider.mass.storage_path = str(tmp_path)
-    database = DatabaseConnection(str(tmp_path / AA_DB_FILENAME))
-    await database.setup()
-    try:
-        await create_analysis_tables(database)
-        extra = await _envelope(provider)
-        extra["dejavu"] = decode_document(extra["dejavu"])
-        header, payload = encode(AudioAnalysisData(extra_data=extra, beats=[1.0, 2.0]))
-        values = {
-            "media_type": "track",
-            "item_id": "track",
-            "provider": "test",
-            "aa_provider_domain": "dejavu_analysis",
-            "header": header,
-            "payload": payload,
-            "analysis_version": 2,
-            "timestamp_created": 123,
-        }
-        await database.insert(AA_TABLE_ANALYSIS, values)
-        await database.insert(
-            AA_TABLE_ANALYSIS, {**values, "item_id": "broken", "header": "not JSON"}
-        )
-        controller = AudioAnalysisDatabaseMixin()
-        controller._database = database
-        controller._database_ready = True
-        controller.logger = provider.logger
-        provider.mass.streams.audio_analysis = controller
-        await provider.loaded_in_mass()
-        row = await database.get_row(AA_TABLE_ANALYSIS, {"item_id": "track"})
-        assert row is not None
-        assert row["payload"] == payload
-        assert row["timestamp_created"] == 123
-        assert row["analysis_version"] == 2
-        converted = json.loads(row["header"])
-        assert converted["arrays"] == json.loads(header)["arrays"]
-        assert converted["extra_data"]["upload_destination"] is None
-        assert decode_document(converted["extra_data"]["dejavu"]) == extra["dejavu"]
-        broken = await database.get_row(AA_TABLE_ANALYSIS, {"item_id": "broken"})
-        assert broken is not None
-        assert broken["header"] == "not JSON"
-        marker = await database.get_row(
-            AA_TABLE_SETTINGS, {"key": "dejavu_analysis_header_version"}
-        )
-        assert marker is not None
-        assert marker["value"] == "1"
-        assert len(list(tmp_path.glob("*.bak"))) == 1
-        await provider.loaded_in_mass()
-        assert len(list(tmp_path.glob("*.bak"))) == 1
-    finally:
-        await database.close()

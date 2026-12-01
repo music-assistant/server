@@ -111,11 +111,6 @@ class DejavuAnalysisProvider(AudioAnalysisProvider):
 
     async def loaded_in_mass(self) -> None:
         """Recover eligible uploads after the analysis database is available."""
-        if not await self.mass.streams.audio_analysis.migrate_provider_headers(
-            self.domain, 1, self._compact_header
-        ):
-            self._upload_blocked = True
-            return
         if self._destination:
             self._start_recovery()
 
@@ -1116,17 +1111,6 @@ class DejavuAnalysisProvider(AudioAnalysisProvider):
                 changed = True
         if not changed:
             return None
-        return json.dumps(header, sort_keys=True, separators=(",", ":"), allow_nan=False)
-
-    @staticmethod
-    def _compact_header(raw: str | bytes) -> str | None:
-        header = json.loads(raw)
-        if not isinstance(header, dict):
-            raise TypeError("Invalid analysis header")
-        extra = header.get("extra_data")
-        if not isinstance(extra, dict) or not isinstance(extra.get("dejavu"), dict):
-            return None
-        extra["dejavu"] = encode_document(extra["dejavu"])
         return json.dumps(header, sort_keys=True, separators=(",", ":"), allow_nan=False)
 
     async def _post_document(self, destination: str, body: str, submission_id: str) -> str | None:

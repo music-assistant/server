@@ -69,9 +69,7 @@ The shared library's 0.2.2 update reduces temporary FFT/filter allocations witho
 
 Update the receiver and its gateway capability route before the producer. The provider checks authenticated `GET /api/v1/dejavu/capabilities` before its first upload to a destination. Unsupported receivers stop uploads explicitly. Legacy stored results use compact delivery too, but retain the original canonical document's submission ID, cached acceptance and destination-bound consent.
 
-Existing local fingerprint headers are migrated through the audio-analysis controller. A private SQLite backup is created using its already-open connection, including WAL data. Only this provider's headers change; binary analysis arrays, row IDs, timestamps, analysis versions and recorded upload destinations remain unchanged. Malformed or noncanonical legacy rows are logged and retained. Per-row conversions are idempotent; a failed migration keeps the marker unset for retry on restart and blocks uploads without resetting the database or interrupting playback. Allow disk space for the full audio-analysis backup; backups are not deleted automatically. SQLite may reuse freed pages without making the physical file smaller.
-
-The provider-local `dejavu_analysis_header_version` marker is 1. MA analysis version remains 2, and acoustic formats remain v1/v2: packing changes neither the algorithm nor coverage and triggers no reanalysis or additional audio fetching. Receiver database schema is independently versioned at 3; HTTP API major remains 1.
+The MA analysis version is 2, and acoustic formats remain v1/v2. Receiver database schema is independently versioned at 3; HTTP API major remains 1.
 
 ## Application credentials
 
