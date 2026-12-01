@@ -441,7 +441,7 @@ async def test_stream_details_for_an_evicted_track_raises() -> None:
     await provider.get_dynamic_radio_tracks(STATION_ID)
     await provider.get_stream_details("TR:A3", MediaType.TRACK)
     await provider.get_dynamic_radio_tracks(STATION_ID)
-    with pytest.raises(AudioError):
+    with pytest.raises(MediaNotFoundError):
         await provider.get_stream_details("TR:A0", MediaType.TRACK)
 
 
@@ -457,7 +457,7 @@ async def test_stream_details_after_the_urls_expire_raises() -> None:
     fragment = provider._sessions[STATION_ID].current
     assert fragment is not None
     fragment.fetched_at -= FRAGMENT_URL_TTL_SECONDS + 1
-    with pytest.raises(AudioError):
+    with pytest.raises(MediaNotFoundError):
         await provider.get_stream_details("TR:S0", MediaType.TRACK)
 
 
@@ -505,7 +505,7 @@ async def test_every_copy_expired_still_raises_the_named_error() -> None:
         fragment = provider._sessions[station].current
         assert fragment is not None
         fragment.fetched_at -= FRAGMENT_URL_TTL_SECONDS + 1
-    with pytest.raises(AudioError, match="expired while playback was stopped"):
+    with pytest.raises(MediaNotFoundError, match="expired while playback was stopped"):
         await provider.get_stream_details("TR:S0", MediaType.TRACK)
 
 
@@ -583,7 +583,7 @@ async def test_unknown_track_id_is_refused() -> None:
     """An id no retained fragment holds cannot be streamed."""
     provider = _provider()
     await provider.get_dynamic_radio_tracks(STATION_ID)
-    with pytest.raises(AudioError):
+    with pytest.raises(MediaNotFoundError):
         await provider.get_stream_details("TR:not-a-real-track", MediaType.TRACK)
 
 
@@ -701,3 +701,30 @@ async def test_stream_details_fall_back_to_on_demand_when_entitled() -> None:
     assert details.stream_type is StreamType.CUSTOM
     assert details.duration == 207
     assert details.data["key"] == "AQIDBAUGBwg="
+
+
+async def test_a_login_that_lost_on_demand_keeps_library_tracks_available(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A re-login without flags must not mark the library's catalogue tracks unavailable."""
+    provider = await _login(monkeypatch, ["onDemand"])
+    provider.http_session = _LoginResponse(  # type: ignore[assignment]
+        {"authToken": "token", "config": None}
+    )
+    await provider._authenticate("user", "secret")
+    with pytest.raises(AudioError, match="not available on this Pandora account"):
+        await provider.get_stream_details("TR:catalogue", MediaType.TRACK)
+
+
+async def test_an_account_without_on_demand_recovers_from_expired_tracks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Core drops an item for good only on MediaNotFoundError, and tries five per start."""
+    provider = await _login(monkeypatch, ["adSupportedSkip"])
+    await provider.get_dynamic_radio_tracks(STATION_ID)
+    fragment = provider._sessions[STATION_ID].current
+    assert fragment is not None
+    fragment.fetched_at -= FRAGMENT_URL_TTL_SECONDS + 1
+    for track_id in ("TR:S0", "TR:from-an-older-fragment"):
+        with pytest.raises(MediaNotFoundError):
+            await provider.get_stream_details(track_id, MediaType.TRACK)

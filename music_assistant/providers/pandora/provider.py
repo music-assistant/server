@@ -127,6 +127,8 @@ class PandoraProvider(MusicProvider):
     _socks_proxy: bool = False
     _high_quality_available: bool = False
     _on_demand_available: bool = False
+    # whether any login of this instance had it, as a later one can come back without
+    _had_on_demand: bool = False
     # per instance: Pandora limits the account, and each instance logs in to its own
     throttler: ThrottlerManager
     streaming_manager: PandoraStreamingManager
@@ -385,10 +387,14 @@ class PandoraProvider(MusicProvider):
                 # ffmpeg error. Note this asks a different question from is_stale: a fragment
                 # can be idle long enough to be worth replacing while its URLs are still
                 # perfectly playable, and refusing those would break resuming after a pause.
-                raise AudioError(f"Track {item_id} expired while playback was stopped")
-            # not a MediaNotFoundError, which would mark the track unavailable for good: the
-            # account may get on-demand playback (back) and the track itself still exists
-            raise AudioError(NO_ON_DEMAND_MESSAGE)
+                raise MediaNotFoundError(f"Track {item_id} expired while playback was stopped")
+            if self._had_on_demand:
+                # a login that lost the entitlement: the track still exists and may play again,
+                # and a MediaNotFoundError would mark it unavailable in the library
+                raise AudioError(NO_ON_DEMAND_MESSAGE)
+            # the queue skips an item refused with this one for good, which is what gets a
+            # station going again when more tracks have expired than it tries in one start
+            raise MediaNotFoundError(f"Track {item_id} is no longer available from Pandora")
         # stations overlap, so the same song can sit in several sessions at once. Serve the
         # freshest copy, not the one from whichever session happens to be oldest: an older
         # station's expired fragment must not fail a playable track, and the fragment that is
@@ -541,6 +547,7 @@ class PandoraProvider(MusicProvider):
                 self._listener_id = str(response_data.get("listenerId") or "") or None
                 self._high_quality_available = ACCOUNT_FLAG_HIGH_QUALITY in flags
                 self._on_demand_available = ACCOUNT_FLAG_ON_DEMAND in flags
+                self._had_on_demand = self._had_on_demand or self._on_demand_available
 
                 self.logger.info(
                     "Successfully authenticated with Pandora "

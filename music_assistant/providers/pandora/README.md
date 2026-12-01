@@ -59,8 +59,10 @@ per row. The same album can therefore have a mapping of each form.
 Search, album listings and single lookups are cached as raw responses, and the provider checks the
 entitlement before that cache. The music controller keeps search results of its own in front of
 it, so a search may still list tracks after an account lost on-demand; playing them is refused.
-That refusal is not a `MediaNotFoundError`, which would mark the library item unavailable for
-good; neither is the one for listing an album.
+That refusal and the one for listing an album are no `MediaNotFoundError`, which would mark the
+library item unavailable, unless the instance never had on-demand since it was loaded. There a
+refused station track is one: the queue only skips such an item for good, and with more expired
+tracks than it tries in one start a station would not get going again.
 
 Tracks whose `hasInteractive` is false cannot be played. They are left out of search and album
 listings and are unavailable when looked up. Only search names a disc number, so tracks carry none
