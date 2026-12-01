@@ -20,11 +20,12 @@ The requests for audio bytes go to Pandora's CDN and are not throttled.
 A 429 holds the requests of the instance back for as long as Pandora asks, or half a minute.
 Requests for playback go out during a cooldown of up to a minute, as the throttler lets them.
 
-Pandora allows one stream per account, so `max_concurrent_streams` is 1. Only starting a station
-takes the stream over from another device. Nothing else does: not a later fragment, not an
-on-demand track (the provider cannot tell a preload from a start) and no metadata or rating
-request. Playing an on-demand track then ends in an error that points at the "Take over stream"
-button.
+Pandora allows one stream per account, so `max_concurrent_streams` is 1. In practice the
+stream goes to the device that asked for a track last: playing or preloading an on-demand track stops another
+device, which is how one account is meant to work. The provider itself forces a takeover
+(`playbackResumed`) only when a station starts or with the "Take over stream" button. Every other
+request, such as a later fragment, an on-demand track, metadata or a rating, is answered with an
+error instead when Pandora reports a stream violation.
 
 ## Stations
 
@@ -62,8 +63,8 @@ That refusal is not a `MediaNotFoundError`, which would mark the library item un
 good; neither is the one for listing an album.
 
 Tracks whose `hasInteractive` is false cannot be played. They are left out of search and album
-listings and are unavailable when looked up. Album details name no disc numbers, so an album whose
-track numbers repeat is annotated as well. Listing an album takes at most two requests.
+listings and are unavailable when looked up. Only search names a disc number, so tracks carry none
+and a multi-disc album is listed by track number. Listing an album takes at most two requests.
 
-When the catalogue fails during a search, the stations that matched are still returned. The music
-controller keeps that result for a day, so the query lists no tracks until then.
+A search whose catalogue part fails raises, stations included: the music controller keeps a
+returned result for a day, and one without tracks would hide them all that time.

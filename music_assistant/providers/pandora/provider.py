@@ -257,16 +257,9 @@ class PandoraProvider(MusicProvider):
         ]
         if not types or not self._on_demand_available:
             return SearchResults(radio=stations)
-        try:
-            tracks, albums = await self._search_catalogue(query, types, limit)
-        except RateLimited:
-            raise
-        except (MusicAssistantError, TimeoutError) as err:
-            # the catalogue being down must not hide the stations that were found
-            if not stations:
-                raise
-            self.logger.warning("Could not search Pandora's catalogue: %s", err)
-            tracks, albums = [], []
+        # raises when the catalogue fails: core keeps a returned result for a day, and one without
+        # tracks would hide them all that time
+        tracks, albums = await self._search_catalogue(query, types, limit)
         return SearchResults(radio=stations, tracks=tracks, albums=albums)
 
     async def get_library_radios(self) -> AsyncGenerator[Radio]:
@@ -789,19 +782,8 @@ class PandoraProvider(MusicProvider):
         missing = [
             track_id for track_id in track_ids if not isinstance(records.get(track_id), dict)
         ]
-        numbers = [
-            record.get("trackNumber")
-            for track_id in track_ids
-            if isinstance(record := records.get(track_id), dict)
-        ]
         if missing:
             records = {**records, **await self._annotate_objects(missing), album_id: album}
-        # the records of this endpoint name no disc, which only matters once numbers repeat
-        elif len(set(numbers)) < len(numbers):
-            annotated = await self._hydrate(track_ids)
-            for track_id in track_ids:
-                if disc := annotated.get(track_id, {}).get("volumeNumber"):
-                    records[track_id] = {**records[track_id], "volumeNumber": disc}
         return records
 
     def _require_on_demand(self) -> None:

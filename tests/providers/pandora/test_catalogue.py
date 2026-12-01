@@ -976,17 +976,14 @@ async def test_a_catalogue_track_plays_through_the_streaming_manager() -> None:
     resolve.assert_awaited_once_with("TR:21356")
 
 
-async def test_search_keeps_its_stations_when_the_catalogue_fails() -> None:
-    """Station search worked before the catalogue did, and must not depend on it."""
+async def test_a_failing_catalogue_fails_the_search() -> None:
+    """Core keeps a returned result for a day, so one without its tracks must not be returned."""
     provider, _ = _searching_provider()
     provider._fetch_search_results = AsyncMock(  # type: ignore[method-assign]
         side_effect=ProviderUnavailableError("down")
     )
-    results = await provider.search("coldplay", [MediaType.RADIO, MediaType.TRACK])
-    assert [radio.name for radio in results.radio] == ["Coldplay Radio"]
-    assert results.tracks == []
     with pytest.raises(ProviderUnavailableError):
-        await provider.search("no such station", [MediaType.RADIO, MediaType.TRACK])
+        await provider.search("coldplay", [MediaType.RADIO, MediaType.TRACK])
 
 
 async def test_a_rate_limited_search_is_reported() -> None:
@@ -1016,56 +1013,21 @@ async def test_a_looked_up_track_without_rights_is_unavailable() -> None:
     assert (await provider.get_track("TR:1809020")).available is False
 
 
-async def test_a_track_carries_its_disc_by_either_route() -> None:
-    """A library row takes its disc from get_track, and must agree with the album listing."""
-    record = {**_ALBUM_TRACKS["TR:21356"], "volumeNumber": 2}
+async def test_a_follow_up_lookup_cannot_replace_the_album() -> None:
+    """Only the details name the album's tracks, so a bare record must not empty the listing."""
     provider, _, _ = _detailing_provider(
-        {**_ALBUM_SIBLINGS, **_ALBUM_TRACKS, "TR:21356": record}, {"TR:21356": record}
+        _ALBUM_SIBLINGS, {**_ALBUM_TRACKS, _ALBUM_ID: {"name": "Double Live"}}
     )
-    listed = (await provider.get_album_tracks(_ALBUM_ID))[0]
-    looked_up = await provider.get_track("TR:21356")
-    assert (listed.disc_number, looked_up.disc_number) == (2, 2)
+    annotate = provider._annotate_objects
 
+    async def _with_album(pandora_ids: list[str]) -> dict[str, Any]:
+        return {**await annotate(pandora_ids), _ALBUM_ID: {"name": "Double Live"}}
 
-async def test_a_multi_disc_album_fetches_the_discs_details_leaves_out() -> None:
-    """Album details name no disc, so without another lookup the discs would interleave."""
-    ids = ["TR:1", "TR:2", "TR:3", "TR:4"]
-    details: dict[str, Any] = {
-        track_id: {**_ALBUM_TRACKS["TR:21356"], "trackNumber": number}
-        for track_id, number in zip(ids, [1, 2, 1, 2], strict=True)
-    }
-    volumes = zip(ids, [1, 1, 2, 2], strict=True)
-    annotated = {
-        track_id: {**details[track_id], "volumeNumber": disc} for track_id, disc in volumes
-    }
-    album = {**_ALBUM_SIBLINGS[_ALBUM_ID], "tracks": ids}
-    provider, _, annotate_calls = _detailing_provider(
-        {**_ALBUM_SIBLINGS, _ALBUM_ID: album, **details}, annotated
-    )
+    provider._annotate_objects = _with_album  # type: ignore[method-assign]
+    await provider.get_album_tracks(_ALBUM_ID)
+    await asyncio.sleep(0)
     tracks = await provider.get_album_tracks(_ALBUM_ID)
-    assert [(t.disc_number, t.track_number) for t in tracks] == [(1, 1), (1, 2), (2, 1), (2, 2)]
-    assert [call["pandoraIds"] for call in annotate_calls] == [ids]
-
-
-@pytest.mark.parametrize(
-    "answer",
-    [
-        ProviderUnavailableError("down"),
-        {_ALBUM_ID: {"name": "Double Live"}},
-        {"TR:1": {"volumeNumber": 1}, "TR:2": {"volumeNumber": 2}},
-    ],
-    ids=["failure", "album without tracks", "tracks without rights"],
-)
-async def test_a_disc_lookup_cannot_lose_a_complete_album(answer: Any) -> None:
-    """Only disc numbers are taken from it, so nothing it lacks or breaks empties the listing."""
-    record = {**_ALBUM_TRACKS["TR:21356"], "trackNumber": 1}
-    album = {**_ALBUM_SIBLINGS[_ALBUM_ID], "tracks": ["TR:1", "TR:2"]}
-    provider, _, _ = _detailing_provider(
-        {**_ALBUM_SIBLINGS, _ALBUM_ID: album, "TR:1": record, "TR:2": record}
-    )
-    provider._annotate_objects = AsyncMock(side_effect=[answer])  # type: ignore[method-assign]
-    tracks = await provider.get_album_tracks(_ALBUM_ID)
-    assert [track.item_id for track in tracks] == ["TR:1", "TR:2"]
+    assert [track.item_id for track in tracks] == list(_ALBUM_TRACK_IDS)
 
 
 async def test_a_refused_login_leaves_no_unannotated_fragment() -> None:

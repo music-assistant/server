@@ -163,7 +163,6 @@ def parse_track_record(
         version=version,
         duration=int(record.get("duration") or 0),
         track_number=int(record.get("trackNumber") or 0),
-        disc_number=int(record.get("volumeNumber") or 0),
         provider_mappings={
             ProviderMapping(
                 item_id=track_id,

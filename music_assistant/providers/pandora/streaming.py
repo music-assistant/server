@@ -286,8 +286,8 @@ class PandoraStreamingManager:
             "POST",
             PLAYBACK_SOURCE_ENDPOINT,
             data=payload,
-            # a preload is indistinguishable from a start here, and a preload must not stop
-            # playback the user started on another device
+            # a preload is indistinguishable from a start here, so it never forces a takeover on
+            # top of the stream Pandora gives to the device that asked last
             exhausted_retry_reasons=NO_STREAM_TAKEOVER,
         )
         item = result.get("item")
