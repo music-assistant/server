@@ -181,16 +181,8 @@ class AnnouncementsMixin(_PlayerControllerBase):
             CONF_ENTRY_ANNOUNCE_VOLUME_STRATEGY.key,
             None,
         )
-        if volume_strategy is None:
-            # nothing stored: a player whose announcement route ignores the level defaults
-            # to no adjustment, so it never gets an untunable bump; everyone else keeps the
-            # regular strategy. The config entry default stays stable so an explicit choice
-            # is never silently dropped when a device's capability changes.
-            volume_strategy = (
-                CONF_ENTRY_ANNOUNCE_VOLUME_STRATEGY.default_value
-                if player is None or self.announce_output_supports_volume(player)
-                else "none"
-            )
+        if volume_strategy is None and player is not None:
+            volume_strategy = self.get_default_announcement_volume_strategy(player)
         volume_strategy_volume = self.mass.config.get_player_value(
             player_id,
             CONF_ENTRY_ANNOUNCE_VOLUME.key,
@@ -230,6 +222,18 @@ class AnnouncementsMixin(_PlayerControllerBase):
             )
             volume_level = min(int(announce_volume_max), volume_level)
         return None if volume_level is None else int(volume_level)
+
+    def get_default_announcement_volume_strategy(self, player: Player) -> str:
+        """
+        Return the announcement volume strategy a player uses when none is configured.
+
+        :param player: The player an announcement would be played on.
+        """
+        if self.announce_output_supports_volume(player):
+            return cast("str", CONF_ENTRY_ANNOUNCE_VOLUME_STRATEGY.default_value)
+        # the announcement route ignores the level, so no adjustment by default: the
+        # player never gets an untunable bump
+        return "none"
 
     def announce_output_supports_volume(self, player: Player) -> bool:
         """

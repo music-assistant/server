@@ -40,6 +40,7 @@ from music_assistant.constants import (
     ATTR_IDLE_SINCE,
     ATTR_MUTE_LOCK,
     ATTR_PREVIOUS_VOLUME,
+    CONF_ANNOUNCE_VOLUME_STRATEGY,
     CONF_ENTRY_TTS_PRE_ANNOUNCE,
     CONF_MAX_VOLUME,
     CONF_MIN_VOLUME,
@@ -303,6 +304,26 @@ class TestGetAnnouncementVolume:
             assert controller.announce_output_supports_volume(player) is True
             # percentual default applies: 40 + (40/100) * 85 = 74
             assert controller.get_announcement_volume("p1", None) == 74
+
+    @pytest.mark.parametrize(
+        ("features", "expected"),
+        [(set(), "none"), ({AnnouncementFeature.SUPPORTS_VOLUME}, "percentual")],
+    )
+    def test_default_strategy_follows_the_announce_route(
+        self, mock_mass: MagicMock, features: set[AnnouncementFeature], expected: str
+    ) -> None:
+        """A player whose announcement route ignores the level defaults to no adjustment."""
+        controller, player = self._player(mock_mass, features, 40)
+        assert controller.get_default_announcement_volume_strategy(player) == expected
+
+    def test_picked_strategy_wins_over_the_none_default(self, mock_mass: MagicMock) -> None:
+        """A strategy the user picked applies on a player whose route ignores the level."""
+        mock_mass.config.get_player_value = MagicMock(
+            side_effect=_player_config_stub({CONF_ANNOUNCE_VOLUME_STRATEGY: "percentual"})
+        )
+        controller, _player = self._player(mock_mass, set(), 40)
+        # 40 + (40/100) * 85 = 74
+        assert controller.get_announcement_volume("p1", None) == 74
 
 
 class TestNativeRouteIgnoresWantedVolume:
