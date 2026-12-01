@@ -102,7 +102,7 @@ def _parse_metadata(
     ):
         position = min(duration, max(0.0, offset + capture_seconds))
         metadata.duration = round(duration)
-        metadata.elapsed_time = int(position)
+        metadata.elapsed_time = round(position)
         metadata.elapsed_time_last_updated = captured_at
         return (
             True,

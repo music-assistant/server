@@ -315,6 +315,27 @@ def test_recognition_timing(
     assert metadata.elapsed_time_last_updated == (1000 if position is not None else None)
 
 
+@pytest.mark.parametrize(("offset", "position"), [(30.25, 33), (30.75, 34)])
+def test_recognition_rounds_position_at_capture_end(
+    monkeypatch: pytest.MonkeyPatch, offset: float, position: int
+) -> None:
+    """Keep the capture-end anchor when the match and its response take time."""
+    body = json.dumps(
+        {
+            "status": "matched",
+            "match": {
+                "offset_seconds": offset,
+                "metadata": {"title": "Song", "artists": ["Artist"], "duration": 240},
+            },
+        }
+    ).encode()
+    _, metadata, _ = _parse_metadata(body, StreamMetadata(title="Live"), 3, 1000)
+    monkeypatch.setattr("music_assistant_models.streamdetails.time.time", lambda: 1002.0)
+    assert metadata.elapsed_time == position
+    assert metadata.elapsed_time_last_updated == 1000
+    assert metadata.corrected_elapsed_time == position + 2
+
+
 @pytest.mark.parametrize(("offset", "next_interval"), [(30, 60), (220, 20)])
 async def test_next_capture_uses_audio_elapsed_during_server_request(
     monkeypatch: pytest.MonkeyPatch, offset: int, next_interval: int
