@@ -3355,6 +3355,16 @@ class TestSyncProgress:
         assert provider._stream_metadata.elapsed_time == 32
         assert provider._streaming_progress_ms == 32000
 
+    async def test_progress_keeps_its_fraction(self) -> None:
+        """Progress is published with its fraction of a second."""
+        provider = _make_provider()
+        provider._actual_duration_ms = 200000
+        provider._ynison = _mock_ynison()
+
+        await provider._sync_progress(30250, 0, "player1")
+
+        assert provider._stream_metadata.elapsed_time == 30.25
+
     async def test_no_player_id_skips_trigger(self) -> None:
         """When player_id is None, does not trigger player update."""
         provider = _make_provider()

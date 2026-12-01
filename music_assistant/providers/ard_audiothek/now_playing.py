@@ -73,9 +73,7 @@ class OnAirItem:
         duration = None
         if self.is_song and self.start and self.end and self.end > self.start:
             duration = int((self.end - self.start).total_seconds())
-        elapsed = (
-            max(0, int((at - self.start).total_seconds())) if duration and self.start else None
-        )
+        elapsed = max(0, (at - self.start).total_seconds()) if duration and self.start else None
         return StreamMetadata(
             title=self.title,
             artist=self.artist,
