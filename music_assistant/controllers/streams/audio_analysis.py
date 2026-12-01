@@ -1231,53 +1231,6 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
         )
         return rows[0] if rows else None
 
-    async def replace_audio_analysis(
-        self,
-        streamdetails: StreamDetails,
-        aa_provider_domain: str,
-        expected: Mapping[str, Any],
-        analysis: AudioAnalysisData,
-        analysis_version: int,
-    ) -> bool:
-        """Store an analysis only if the expected provider row is unchanged."""
-        self._require_database()
-        if (field_name := _first_non_finite_field(analysis)) is not None:
-            raise ValueError(f"audio analysis contains a non-finite value in {field_name}")
-        if (prov_key := self._analysis_provider_key(streamdetails.provider)) is None:
-            return False
-        header, payload = encode(analysis)
-        cursor = await self.database.execute(
-            f"UPDATE {AA_TABLE_ANALYSIS} SET header=:header, payload=:payload, "
-            "analysis_version=:version WHERE id=:id AND aa_provider_domain=:domain "
-            "AND item_id=:item_id AND provider=:provider AND media_type=:media_type "
-            "AND analysis_version=:old_version AND CAST(header AS BLOB)=:old_header "
-            "AND payload=:old_payload",
-            {
-                "header": header,
-                "payload": payload,
-                "version": analysis_version,
-                "id": expected["id"],
-                "domain": aa_provider_domain,
-                "item_id": streamdetails.item_id,
-                "provider": prov_key,
-                "media_type": streamdetails.media_type.value,
-                "old_version": expected["analysis_version"],
-                "old_header": expected["header"],
-                "old_payload": expected["payload"],
-            },
-        )
-        changed = bool(cursor.rowcount == 1)
-        await cursor.close()
-        await self.database.commit()
-        if changed:
-            await self.clear_analysis_failure(
-                streamdetails.item_id,
-                streamdetails.provider,
-                aa_provider_domain,
-                streamdetails.media_type,
-            )
-        return changed
-
     async def get_audio_analysis_count(
         self,
         aa_provider_domain: str,

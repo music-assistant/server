@@ -166,11 +166,7 @@ class AudioAnalysisProvider(Provider):
             self.domain,
             media_type=streamdetails.media_type,
         )
-        if (
-            stored_version is not None
-            and stored_version >= self.analysis_version
-            and not await self._reanalyze_stored(session_id, streamdetails)
-        ):
+        if stored_version is not None and stored_version >= self.analysis_version:
             return False
         if self.has_unloadable_models and not await self.ensure_models_loaded():
             return False
@@ -249,7 +245,14 @@ class AudioAnalysisProvider(Provider):
                     await self._record_failure(session, str(err), None)
             if analysis is not None and session is not None and session.stored:
                 try:
-                    stored = await self._persist_analysis(session_id, session, analysis)
+                    await self.mass.streams.audio_analysis.set_audio_analysis(
+                        item_id=session.streamdetails.item_id,
+                        provider_instance_id_or_domain=session.streamdetails.provider,
+                        aa_provider_domain=self.domain,
+                        analysis=analysis,
+                        analysis_version=self.analysis_version,
+                        media_type=session.streamdetails.media_type,
+                    )
                 except Exception as err:
                     # Persisting (DB write + provider lookup) must never break session
                     # cleanup below, so the catch stays broad — logged and skipped.
@@ -257,12 +260,6 @@ class AudioAnalysisProvider(Provider):
                         "set_audio_analysis raised for %s: %s", self.domain, err, exc_info=err
                     )
                 else:
-                    if not stored:
-                        self.logger.warning(
-                            "Analysis changed during processing for %s", self.domain
-                        )
-                        self._sessions.pop(session_id, None)
-                        return
                     try:
                         await self.post_analysis(session.streamdetails, analysis)
                     except Exception as err:
@@ -424,24 +421,6 @@ class AudioAnalysisProvider(Provider):
     async def _load_models(self) -> None:
         """Load heavy models into memory. Override when has_unloadable_models is True."""
         return
-
-    async def _reanalyze_stored(self, session_id: str, streamdetails: StreamDetails) -> bool:
-        """Return whether a current stored analysis should be replaced."""
-        return False
-
-    async def _persist_analysis(
-        self, session_id: str, session: AnalysisSessionData, analysis: AudioAnalysisData
-    ) -> bool:
-        """Store an analysis and return whether it was persisted."""
-        await self.mass.streams.audio_analysis.set_audio_analysis(
-            item_id=session.streamdetails.item_id,
-            provider_instance_id_or_domain=session.streamdetails.provider,
-            aa_provider_domain=self.domain,
-            analysis=analysis,
-            analysis_version=self.analysis_version,
-            media_type=session.streamdetails.media_type,
-        )
-        return True
 
     def _free_models(self) -> None:
         """Drop references to heavy models so memory can be reclaimed. Override as needed."""

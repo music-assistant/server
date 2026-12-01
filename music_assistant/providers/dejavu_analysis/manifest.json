@@ -7,15 +7,6 @@
   "codeowners": ["@dmoo500"],
   "requirements": ["audio-fingerprint @ git+https://github.com/dmoo500/audio-fingerprint.git@4f8b5d7b98554d14e8cc66a64c49305dbce408c2"],
   "documentation": "https://github.com/dmoo500/audio-fingerprint-server",
-  "menu_actions": [
-    {
-      "id": "recreate_fingerprint",
-      "label": "Recreate fingerprint on next playback",
-      "media_types": ["track"],
-      "scope": "library.write",
-      "icon": "mdi-fingerprint"
-    }
-  ],
   "multi_instance": false,
   "builtin": false,
   "icon": "fingerprint"

@@ -24,25 +24,21 @@ from audio_fingerprint import (
     WindowSampler,
 )
 from audio_fingerprint.codec import ENCODING_ID, decode_document, encode_document
-from music_assistant_models.config_entries import ConfigActionResult, ConfigEntry
+from music_assistant_models.config_entries import ConfigEntry
 from music_assistant_models.enums import ConfigEntryType, ExternalID, MediaType
 from music_assistant_models.errors import InvalidDataError
-from music_assistant_models.media_items import Track
 from yarl import URL
 
 from music_assistant.controllers.streams.audio_analysis_codec import decode_extra_data
 from music_assistant.helpers.app_vars import app_var
 from music_assistant.models.audio_analysis import AudioAnalysisData, AudioAnalysisError
-from music_assistant.models.audio_analysis_provider import (
-    AnalysisSessionData,
-    AudioAnalysisProvider,
-)
+from music_assistant.models.audio_analysis_provider import AudioAnalysisProvider
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
     from music_assistant_models.config_entries import ProviderConfig
-    from music_assistant_models.media_items import AudioFormat
+    from music_assistant_models.media_items import AudioFormat, Track
     from music_assistant_models.provider import ProviderManifest
     from music_assistant_models.streamdetails import StreamDetails
 
@@ -75,7 +71,6 @@ class FingerprintSession:
     metadata: dict[str, Any]
     hashes: list[tuple[str, int]] = field(default_factory=list)
     release_hints: dict[str, str] = field(default_factory=dict)
-    force_upload: bool = False
 
 
 async def setup(
@@ -103,8 +98,6 @@ class DejavuAnalysisProvider(AudioAnalysisProvider):
         self._capability_destination: str | None = None
         self._availability_supported = False
         self._release_hints_supported = False
-        self._retry_sessions: dict[str, Mapping[str, Any]] = {}
-        self._expected_rows: dict[str, Mapping[str, Any]] = {}
         self._destination = self._configured_destination()
         if self._destination and not self.config.get_value(CONF_KEY):
             raise InvalidDataError("An API key is required when sharing fingerprints")
@@ -125,47 +118,6 @@ class DejavuAnalysisProvider(AudioAnalysisProvider):
             ),
         )
 
-    async def handle_menu_action(
-        self, action_id: str, uri: str, player_id: str | None
-    ) -> ConfigActionResult | None:
-        """Request a fresh fingerprint when a track is next played completely."""
-        if action_id != "recreate_fingerprint":
-            return await super().handle_menu_action(action_id, uri, player_id)
-        item = await self.mass.music.get_item_by_uri(uri)
-        if not isinstance(item, Track):
-            raise InvalidDataError("The selected item is not a track")
-        marked = 0
-        seen: set[tuple[str, str]] = set()
-        for mapping in item.provider_mappings:
-            key = (mapping.provider_instance, mapping.item_id)
-            if key in seen:
-                continue
-            seen.add(key)
-            row = await self.mass.streams.audio_analysis.get_provider_analysis_row(
-                mapping.item_id, mapping.provider_instance, self.domain
-            )
-            if row is None:
-                continue
-            try:
-                header = await self._run_offloaded(self._retry_header, row["header"])
-            except (ValueError, TypeError, UnicodeError) as err:
-                self.logger.warning("Cannot reset fingerprint marker: %s", err)
-                continue
-            if (
-                header is not None
-                and await self.mass.streams.audio_analysis.replace_analysis_header(
-                    row["id"], self.domain, row["header"], header
-                )
-            ):
-                marked += 1
-        if not marked:
-            raise InvalidDataError(
-                "No accepted fingerprint marker is available to recreate for this track"
-            )
-        return ConfigActionResult(
-            translation_key="recreate_fingerprint",
-        )
-
     async def process_pcm_chunk(self, session_id: str, pcm_chunk: bytes) -> None:
         """Extract fingerprints from the server's already-decoded playback PCM."""
         if (data := self._data.get(session_id)) is None:
@@ -178,18 +130,9 @@ class DejavuAnalysisProvider(AudioAnalysisProvider):
         if len(data.hashes) > MAX_RESULT_HASHES:
             raise AudioAnalysisError("Fingerprint count exceeds the analysis limit")
 
-    async def finalize(self, session_id: str) -> None:
-        """Finalize the analysis and release its expected row."""
-        try:
-            await super().finalize(session_id)
-        finally:
-            self._expected_rows.pop(session_id, None)
-
     async def cancel(self, session_id: str) -> None:
         """Discard interrupted analysis without uploading partial windows."""
         self._data.pop(session_id, None)
-        self._retry_sessions.pop(session_id, None)
-        self._expected_rows.pop(session_id, None)
         await super().cancel(session_id)
 
     async def unload(self, is_removed: bool = False) -> None:
@@ -201,8 +144,6 @@ class DejavuAnalysisProvider(AudioAnalysisProvider):
             await asyncio.gather(self._recovery_task, return_exceptions=True)
         await super().unload(is_removed)
         self._data.clear()
-        self._retry_sessions.clear()
-        self._expected_rows.clear()
 
     async def post_analysis(
         self, streamdetails: StreamDetails, analysis: AudioAnalysisData
@@ -219,62 +160,10 @@ class DejavuAnalysisProvider(AudioAnalysisProvider):
             if row is not None and acknowledgement is not None:
                 await self._store_marker(row, analysis.extra_data, acknowledgement)
 
-    async def _reanalyze_stored(self, session_id: str, streamdetails: StreamDetails) -> bool:
-        """Check a previously accepted submission before repeating an analysis."""
-        if (
-            streamdetails.media_type != MediaType.TRACK
-            or streamdetails.seek_position
-            or not streamdetails.duration
-            or not math.isfinite(streamdetails.duration)
-        ):
-            return False
-        row = await self.mass.streams.audio_analysis.get_provider_analysis_row(
-            streamdetails.item_id, streamdetails.provider, self.domain, streamdetails.media_type
-        )
-        if row is None:
-            return False
-        try:
-            extra = await self._run_offloaded(decode_extra_data, row["header"])
-        except (ValueError, TypeError, UnicodeError) as err:
-            self.logger.warning("Cannot read fingerprint analysis: %s", err)
-            return False
-        if not isinstance(extra, dict):
-            return False
-        if extra.get("retry_requested") is True:
-            self._retry_sessions[session_id] = row
-            return True
-        destination = self._configured_destination()
-        if destination is None or extra.get("upload_destination") != destination:
-            return False
-        submission_id = extra.get("submission_id")
-        if not isinstance(submission_id, str) or not re.fullmatch(r"[a-f0-9]{64}", submission_id):
-            return False
-        if await self._submission_status(destination, submission_id) != "deleted":
-            return False
-        current = await self.mass.streams.audio_analysis.get_provider_analysis_row(
-            streamdetails.item_id, streamdetails.provider, self.domain, streamdetails.media_type
-        )
-        if current is None or current["id"] != row["id"] or current["header"] != row["header"]:
-            return False
-        self._retry_sessions[session_id] = row
-        return True
-
-    async def _persist_analysis(
-        self, session_id: str, session: AnalysisSessionData, analysis: AudioAnalysisData
-    ) -> bool:
-        """Persist a retry only if its original analysis still exists unchanged."""
-        if (row := self._expected_rows.get(session_id)) is None:
-            return await super()._persist_analysis(session_id, session, analysis)
-        return await self.mass.streams.audio_analysis.replace_audio_analysis(
-            session.streamdetails, self.domain, row, analysis, self.analysis_version
-        )
-
     async def _start_analysis(
         self, session_id: str, streamdetails: StreamDetails, audio_format: AudioFormat
     ) -> bool:
         """Accept finite tracks starting at zero and retain only planned windows."""
-        expected_row = self._retry_sessions.pop(session_id, None)
-        force_upload = expected_row is not None
         if streamdetails.media_type != MediaType.TRACK or streamdetails.seek_position:
             self.logger.debug("Skipping non-track or seeked fingerprint analysis")
             return False
@@ -308,10 +197,7 @@ class DejavuAnalysisProvider(AudioAnalysisProvider):
                     "Fingerprint metadata lacks required fields or a recording identifier; the receiver must "
                     "hold this contribution pending metadata"
                 )
-            if (
-                not force_upload
-                and (await self._availability(destination, [metadata]))[0] == "full"
-            ):
+            if (await self._availability(destination, [metadata]))[0] == "full":
                 self.logger.debug(
                     "Skipping fingerprint analysis for %s: already available on server",
                     metadata.get("title") or "unknown track",
@@ -331,10 +217,7 @@ class DejavuAnalysisProvider(AudioAnalysisProvider):
             destination,
             metadata,
             release_hints=release_hints,
-            force_upload=force_upload,
         )
-        if expected_row is not None:
-            self._expected_rows[session_id] = expected_row
         return True
 
     async def _finalize(self, session_id: str) -> AudioAnalysisData | None:
@@ -368,8 +251,6 @@ class DejavuAnalysisProvider(AudioAnalysisProvider):
         if len(body.encode("utf-8")) > MAX_RESULT_BYTES:
             raise AudioAnalysisError("Fingerprint result exceeds the storage limit")
         extra: dict[str, Any] = {"dejavu": document, "upload_destination": data.destination}
-        if data.force_upload:
-            extra["force_upload"] = True
         if data.release_hints:
             # Keep local hints outside the document so older plugins can still replay it.
             extra["release_hints"] = data.release_hints
@@ -505,7 +386,7 @@ class DejavuAnalysisProvider(AudioAnalysisProvider):
         ]
         statuses = await self._availability(destination, metadata)
         for (row, extra), status in zip(pending, statuses, strict=True):
-            if status != "full" or extra.get("force_upload"):
+            if status != "full":
                 acknowledgement = await self._upload(extra, availability_checked=True)
                 if acknowledgement is not None:
                     await self._store_marker(row, extra, acknowledgement)
@@ -520,7 +401,6 @@ class DejavuAnalysisProvider(AudioAnalysisProvider):
         document = extra.get("dejavu")
         if (
             not availability_checked
-            and not extra.get("force_upload")
             and destination
             and extra.get("upload_destination") == destination
             and isinstance(document, dict)
@@ -563,7 +443,7 @@ class DejavuAnalysisProvider(AudioAnalysisProvider):
                     cache_key, provider=self.domain, allow_bypass=False
                 )
                 if isinstance(status, dict):
-                    if status.get("accepted") is True and not extra.get("force_upload"):
+                    if status.get("accepted") is True:
                         return None
                     if (retry_at := status.get("retry_at", 0)) > time.time():
                         self._retry_at = retry_at
@@ -680,66 +560,6 @@ class DejavuAnalysisProvider(AudioAnalysisProvider):
             and capabilities["release_hints_version"] == 1
         )
 
-    async def _submission_status(self, destination: str, submission_id: str) -> str | None:
-        """Check the status of an accepted submission without treating errors as deletion."""
-        try:
-            async with self._upload_lock:
-                if (
-                    self.unloading
-                    or self._upload_blocked
-                    or self._configured_destination() != destination
-                    or self._retry_at > time.time()
-                ):
-                    return None
-                await self._check_capabilities(destination)
-                headers = await self._upload_headers()
-                await self._pace_request()
-                if self.unloading or self._configured_destination() != destination:
-                    return None
-                async with self.mass.http_session.get(
-                    f"{destination}/{submission_id}",
-                    headers=headers,
-                    timeout=aiohttp.ClientTimeout(total=10),
-                    allow_redirects=False,
-                ) as response:
-                    if response.status == 429 or response.status >= 500:
-                        raise self._defer_requests(response.status, response.headers)
-                    raw = await self._read_response(
-                        response, 4096, "Fingerprint submission status exceeds the size limit"
-                    )
-                    data = json.loads(raw)
-                    if (
-                        self.unloading
-                        or self._configured_destination() != destination
-                        or await self._upload_headers() != headers
-                    ):
-                        return None
-                    if response.status == 404 and data == {"detail": "Submission not found"}:
-                        return "deleted"
-                    if (
-                        response.status != 200
-                        or not isinstance(data, dict)
-                        or data.get("id") != submission_id
-                        or data.get("state")
-                        not in ("queued", "processing", "processed", "pending_metadata", "failed")
-                    ):
-                        self.logger.warning(
-                            "Invalid fingerprint submission status: HTTP %s", response.status
-                        )
-                        return None
-                    return str(data["state"])
-        except (
-            UploadDeferred,
-            InvalidDataError,
-            TimeoutError,
-            aiohttp.ClientError,
-            ValueError,
-            TypeError,
-            UnicodeError,
-        ) as err:
-            self.logger.warning("Fingerprint submission status check failed: %s", err)
-            return None
-
     async def _store_marker(
         self,
         row: Mapping[str, Any],
@@ -773,18 +593,6 @@ class DejavuAnalysisProvider(AudioAnalysisProvider):
             "submission_id": submission_id,
             "submission_status": status,
         }
-        return json.dumps(header, sort_keys=True, separators=(",", ":"), allow_nan=False)
-
-    @staticmethod
-    def _retry_header(raw: bytes) -> str | None:
-        header = json.loads(raw)
-        if not isinstance(header, dict) or not isinstance(header.get("extra_data"), dict):
-            return None
-        extra = header["extra_data"]
-        submission_id = extra.get("submission_id")
-        if not isinstance(submission_id, str) or not re.fullmatch(r"[a-f0-9]{64}", submission_id):
-            return None
-        extra["retry_requested"] = True
         return json.dumps(header, sort_keys=True, separators=(",", ":"), allow_nan=False)
 
     async def _availability(self, destination: str, metadata: list[dict[str, Any]]) -> list[str]:

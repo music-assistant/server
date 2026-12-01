@@ -19,7 +19,7 @@ from aiohttp import ClientSession, web
 from audio_fingerprint.codec import ENCODING_ID, decode_document
 from music_assistant_models.enums import ConfigEntryType, ContentType, ExternalID, MediaType
 from music_assistant_models.errors import InvalidDataError
-from music_assistant_models.media_items import Album, Artist, AudioFormat, ProviderMapping, Track
+from music_assistant_models.media_items import Album, Artist, AudioFormat, Track
 from music_assistant_models.queue_item import QueueItem
 from music_assistant_models.streamdetails import StreamDetails
 from music_assistant_models.unique_list import UniqueList
@@ -361,18 +361,6 @@ def _response(provider: DejavuAnalysisProvider, status: int, document: dict[str,
     provider.mass.http_session.post.return_value = context
 
 
-def _status_response(provider: DejavuAnalysisProvider, status: int, data: dict[str, Any]) -> None:
-    assert isinstance(provider.mass, MagicMock)
-    response = MagicMock(status=status, headers={})
-    response.content.readexactly = AsyncMock(
-        side_effect=asyncio.IncompleteReadError(json.dumps(data).encode(), 4097)
-    )
-    context = MagicMock()
-    context.__aenter__ = AsyncMock(return_value=response)
-    context.__aexit__ = AsyncMock(return_value=False)
-    provider.mass.http_session.get.return_value = context
-
-
 @pytest.mark.parametrize("ack_status", ["queued", "processed", "pending_metadata"])
 async def test_acknowledged_analysis_is_replaced_with_small_marker(ack_status: str) -> None:
     """A first successful upload replaces the same document without another playback."""
@@ -401,46 +389,6 @@ async def test_acknowledged_analysis_is_replaced_with_small_marker(ack_status: s
     assert len(call.args[3]) < len(header)
 
 
-@pytest.mark.parametrize(
-    ("http_status", "data", "recreates"),
-    [
-        (404, {"detail": "Submission not found"}, True),
-        (404, {"detail": "Not Found"}, False),
-        (401, {"detail": "Unauthorized"}, False),
-        (503, {"detail": "Unavailable"}, False),
-        (200, {"id": "a" * 64, "state": "pending_metadata"}, False),
-    ],
-)
-async def test_only_confirmed_missing_submission_restarts_analysis(
-    http_status: int, data: dict[str, Any], recreates: bool
-) -> None:
-    """Other API errors and pending submissions never invalidate a stored marker."""
-    provider = await _provider(upload=True)
-    assert isinstance(provider.mass, MagicMock)
-    destination = provider._configured_destination()
-    assert destination is not None
-    provider._capability_destination = destination
-    extra = {
-        "upload_destination": destination,
-        "submission_id": "a" * 64,
-        "submission_status": "queued",
-    }
-    header, _ = encode(AudioAnalysisData(duration=5, extra_data=extra))
-    row = {"id": 7, "header": header.encode()}
-    provider.mass.streams.audio_analysis.get_audio_analysis_version.return_value = 2
-    provider.mass.streams.audio_analysis.get_provider_analysis_row.return_value = row
-    _status_response(provider, http_status, data)
-    provider._availability = AsyncMock(return_value=["full"])  # type: ignore[method-assign]
-    stream = _stream()
-
-    assert await provider.start_analysis("retry", stream, stream.audio_format) is recreates
-    provider.mass.streams.audio_analysis.replace_analysis_header.assert_not_awaited()
-    if recreates:
-        assert provider._data["retry"].force_upload
-        await provider.cancel("retry")
-        assert not provider._data
-
-
 async def test_marker_replacement_retains_concurrently_changed_analysis() -> None:
     """A late acknowledgement cannot replace a different stored fingerprint."""
     provider = await _provider(upload=True)
@@ -467,127 +415,6 @@ async def test_unmarked_document_is_not_checked_on_playback() -> None:
     provider.mass.streams.audio_analysis.replace_analysis_header.assert_not_awaited()
     provider.mass.http_session.get.assert_not_called()
     provider.mass.http_session.post.assert_not_called()
-
-
-async def test_marker_status_is_not_checked_for_another_destination() -> None:
-    """An old server's marker must not be checked against the new server."""
-    provider = await _provider(upload=True)
-    assert isinstance(provider.mass, MagicMock)
-    header, _ = encode(
-        AudioAnalysisData(
-            extra_data={
-                "upload_destination": "https://old.example/api/v1/dejavu/submissions",
-                "submission_id": "a" * 64,
-                "submission_status": "queued",
-            }
-        )
-    )
-    provider.mass.streams.audio_analysis.get_audio_analysis_version.return_value = 2
-    provider.mass.streams.audio_analysis.get_provider_analysis_row.return_value = {
-        "id": 7,
-        "header": header.encode(),
-    }
-    stream = _stream()
-    assert not await provider.start_analysis("other", stream, stream.audio_format)
-    provider.mass.http_session.get.assert_not_called()
-
-
-async def test_deleted_marker_does_not_override_a_concurrent_change() -> None:
-    """A marker replaced while the status request runs is never retried."""
-    provider = await _provider(upload=True)
-    assert isinstance(provider.mass, MagicMock)
-    destination = provider._configured_destination()
-    assert destination is not None
-    provider._capability_destination = destination
-    header, _ = encode(
-        AudioAnalysisData(
-            extra_data={
-                "upload_destination": destination,
-                "submission_id": "a" * 64,
-                "submission_status": "queued",
-            }
-        )
-    )
-    provider.mass.streams.audio_analysis.get_audio_analysis_version.return_value = 2
-    provider.mass.streams.audio_analysis.get_provider_analysis_row.side_effect = [
-        {"id": 7, "header": header.encode()},
-        {"id": 8, "header": b"changed"},
-    ]
-    _status_response(provider, 404, {"detail": "Submission not found"})
-    stream = _stream()
-    assert not await provider.start_analysis("changed", stream, stream.audio_format)
-    assert not provider._data
-
-
-async def test_forced_retry_ignores_stale_upload_acceptance() -> None:
-    """A deleted server submission can be submitted again despite the old cache entry."""
-    provider = await _provider(upload=True)
-    assert isinstance(provider.mass, MagicMock)
-    extra = await _envelope(provider)
-    extra["force_upload"] = True
-    provider.mass.cache.get.return_value = {"accepted": True}
-    body = json.dumps(
-        decode_document(extra["dejavu"]), sort_keys=True, separators=(",", ":"), allow_nan=False
-    )
-    submission_id = hashlib.sha256(body.encode()).hexdigest()
-    _response(provider, 202, {"submission_id": submission_id, "status": "queued"})
-    assert await provider._upload(extra) == (submission_id, "queued")
-    provider.mass.http_session.post.assert_called_once()
-
-
-async def test_track_action_requests_retry_without_deleting_other_data() -> None:
-    """The track action keeps the marker until a complete new analysis succeeds."""
-    provider = await _provider(upload=True)
-    assert isinstance(provider.mass, MagicMock)
-    destination = provider._configured_destination()
-    extra = {
-        "upload_destination": destination,
-        "submission_id": "a" * 64,
-        "submission_status": "processed",
-    }
-    header, _ = encode(AudioAnalysisData(duration=5, extra_data=extra))
-    row: dict[str, Any] = {"id": 7, "header": header.encode()}
-    provider.mass.streams.audio_analysis.get_provider_analysis_row.return_value = row
-    track = _repair_track()
-    track.provider_mappings = {
-        ProviderMapping(item_id="track", provider_domain="test", provider_instance="test")
-    }
-    provider.mass.music.get_item_by_uri = AsyncMock(return_value=track)
-    result = await provider.handle_menu_action("recreate_fingerprint", "library://track/1", None)
-    assert result is not None
-    call = provider.mass.streams.audio_analysis.replace_analysis_header.await_args
-    assert call is not None
-    marker = json.loads(call.args[3])["extra_data"]
-    assert marker == {**extra, "retry_requested": True}
-    provider.mass.streams.audio_analysis.delete_audio_analysis.assert_not_called()
-
-    row["header"] = call.args[3].encode()
-    provider.mass.streams.audio_analysis.get_audio_analysis_version.return_value = 2
-    stream = _stream()
-    assert await provider.start_analysis("retry", stream, stream.audio_format)
-    assert provider._data["retry"].force_upload
-    await provider.cancel("retry")
-    assert json.loads(row["header"])["extra_data"]["retry_requested"] is True
-
-
-async def test_track_action_preserves_unconfirmed_fingerprint() -> None:
-    """A requested retry cannot discard an unuploaded or private analysis."""
-    provider = await _provider(upload=True)
-    assert isinstance(provider.mass, MagicMock)
-    extra = await _envelope(provider)
-    header, _ = encode(AudioAnalysisData(extra_data=extra))
-    provider.mass.streams.audio_analysis.get_provider_analysis_row.return_value = {
-        "id": 7,
-        "header": header.encode(),
-    }
-    track = _repair_track()
-    track.provider_mappings = {
-        ProviderMapping(item_id="track", provider_domain="test", provider_instance="test")
-    }
-    provider.mass.music.get_item_by_uri = AsyncMock(return_value=track)
-    with pytest.raises(InvalidDataError, match="No accepted fingerprint marker"):
-        await provider.handle_menu_action("recreate_fingerprint", "library://track/1", None)
-    provider.mass.streams.audio_analysis.replace_analysis_header.assert_not_awaited()
 
 
 async def test_marker_is_scoped_to_its_audio_analysis_row(tmp_path: Path) -> None:
@@ -630,85 +457,6 @@ async def test_marker_is_scoped_to_its_audio_analysis_row(tmp_path: Path) -> Non
             AA_TABLE_ANALYSIS, {"item_id": "track", "aa_provider_domain": "loudness_analysis"}
         )
         assert loudness_after == loudness_before
-    finally:
-        await database.close()
-
-
-@pytest.mark.parametrize("concurrent_change", ["none", "header", "payload", "deleted", "second"])
-async def test_retry_persistence_preserves_concurrent_changes(
-    tmp_path: Path, concurrent_change: str
-) -> None:
-    """A completed retry is stored and uploaded only while its original row is unchanged."""
-    provider = await _provider(upload=True)
-    assert isinstance(provider.mass, MagicMock)
-    database = DatabaseConnection(str(tmp_path / AA_DB_FILENAME))
-    await database.setup()
-    try:
-        await create_analysis_tables(database)
-        controller = AudioAnalysisController(MagicMock(mass=provider.mass))
-        controller._database = database
-        controller._database_ready = True
-        source = MagicMock(spec=MusicProvider)
-        source.configure_mock(domain="test", instance_id="test", is_streaming_provider=False)
-        provider.mass.get_provider.return_value = source
-        provider.mass.streams.audio_analysis = controller
-        await controller.set_audio_analysis(
-            "track",
-            "test",
-            provider.domain,
-            AudioAnalysisData(
-                duration=5,
-                extra_data={
-                    "upload_destination": provider._configured_destination(),
-                    "submission_id": "a" * 64,
-                    "submission_status": "queued",
-                    "retry_requested": True,
-                },
-            ),
-            2,
-        )
-        stream = _stream()
-        assert await provider.start_analysis("first", stream, stream.audio_format)
-        if concurrent_change == "second":
-            assert await provider.start_analysis("second", stream, stream.audio_format)
-        row = provider._expected_rows["first"]
-        if concurrent_change == "header":
-            header, _ = encode(AudioAnalysisData(extra_data={"newer": True}))
-            assert await controller.replace_analysis_header(
-                row["id"], provider.domain, row["header"], header
-            )
-        elif concurrent_change == "payload":
-            cursor = await database.execute(
-                f"UPDATE {AA_TABLE_ANALYSIS} SET payload=:payload WHERE id=:id",
-                {"payload": b"changed", "id": row["id"]},
-            )
-            await cursor.close()
-            await database.commit()
-        elif concurrent_change == "deleted":
-            await database.delete(AA_TABLE_ANALYSIS, {"id": row["id"]})
-        before = await controller.get_provider_analysis_row("track", "test", provider.domain)
-        analysis = AudioAnalysisData(duration=5, extra_data={"new": True})
-        provider._finalize = AsyncMock(return_value=analysis)  # type: ignore[method-assign]
-        provider._upload = AsyncMock(return_value=None)  # type: ignore[method-assign]
-        await provider.finalize("first")
-        if concurrent_change == "second":
-            before_second = await controller.get_provider_analysis_row(
-                "track", "test", provider.domain
-            )
-            await provider.finalize("second")
-            assert (
-                await controller.get_provider_analysis_row("track", "test", provider.domain)
-                == before_second
-            )
-        after = await controller.get_provider_analysis_row("track", "test", provider.domain)
-        if concurrent_change in ("none", "second"):
-            assert after is not None
-            assert json.loads(after["header"])["extra_data"] == {"new": True}
-            provider._upload.assert_awaited_once()
-        else:
-            assert after == before
-            provider._upload.assert_not_awaited()
-        assert not provider._expected_rows
     finally:
         await database.close()
 
