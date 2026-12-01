@@ -65,7 +65,7 @@ def parse_track(
                 item_id=track_id,
                 provider_domain=provider.domain,
                 provider_instance=provider.instance_id,
-                audio_format=provider._audio_format(),
+                audio_format=provider.audio_format(),
                 url=obj.get("songDetailURL"),
                 available=available,
             )

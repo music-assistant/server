@@ -325,7 +325,7 @@ class PandoraProvider(MusicProvider):
         return StreamDetails(
             provider=self.instance_id,
             item_id=item_id,
-            audio_format=self._audio_format(),
+            audio_format=self.audio_format(),
             media_type=MediaType.TRACK,
             stream_type=StreamType.HTTP,
             path=track["audioURL"],
@@ -396,6 +396,12 @@ class PandoraProvider(MusicProvider):
             # This is called as part of handling a STREAM_VIOLATION 429, so mark that reason as
             # already exhausted to prevent _api_request from retrying on another 429.
             exhausted_retry_reasons=frozenset({RETRY_REASON_STREAM_VIOLATION}),
+        )
+
+    def audio_format(self) -> AudioFormat:
+        """Return the audio format the fragments are requested in."""
+        return AudioFormat(
+            content_type=ContentType.MP3 if self._use_high_quality() else ContentType.AAC
         )
 
     async def _authenticate(self, username: str, password: str) -> None:
@@ -751,12 +757,6 @@ class PandoraProvider(MusicProvider):
             provider=self.instance_id,
             category=CACHE_CATEGORY_FEEDBACK,
             persistent=True,
-        )
-
-    def _audio_format(self) -> AudioFormat:
-        """Return the audio format the fragments are requested in."""
-        return AudioFormat(
-            content_type=ContentType.MP3 if self._use_high_quality() else ContentType.AAC
         )
 
     def _use_high_quality(self) -> bool:
