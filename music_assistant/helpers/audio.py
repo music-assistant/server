@@ -38,7 +38,7 @@ if TYPE_CHECKING:
     from music_assistant_models.streamdetails import StreamDetails
 
     from music_assistant.mass import MusicAssistant
-    from music_assistant.models.player import Player
+    from music_assistant.models.player_protocol import PlayerProtocol
 
 LOGGER = logging.getLogger(f"{MASS_LOGGER_NAME}.helpers.audio")
 
@@ -46,6 +46,11 @@ HTTP_HEADERS = {"User-Agent": MASS_USER_AGENT}
 HTTP_HEADERS_ICY = {**HTTP_HEADERS, "Icy-MetaData": "1"}
 
 SLOW_PROVIDERS = ("tidal", "ytmusic", "apple_music")
+
+_CONTROL_CHARS_RE: Final = re.compile(r"[\x00-\x1f\x7f]")
+
+# Size of the wave header in front of every WAV stream, see create_streaming_wave_header.
+WAVE_HEADER_SIZE: Final[int] = 44
 
 # Mapping of audio format identifiers to their correct IANA MIME types
 # where the format name differs from the MIME subtype.
@@ -265,11 +270,12 @@ def create_wave_header(
     return file.getvalue()
 
 
-def create_streaming_wave_header(audio_format: AudioFormat) -> bytes:
+def create_streaming_wave_header(audio_format: AudioFormat, data_size: int | None = None) -> bytes:
     """
-    Generate a wave header for a stream whose length is not known up front.
+    Generate the wave header of a stream.
 
     :param audio_format: The PCM format the audio behind the header is in.
+    :param data_size: Size of that audio in bytes, or None when it is not known up front.
     """
     channels = audio_format.channels
     sample_rate = audio_format.sample_rate
@@ -278,16 +284,21 @@ def create_streaming_wave_header(audio_format: AudioFormat) -> bytes:
     block_align = channels * (bits_per_sample // 8)
     # RIFF size & data size both set to 0xFFFFFFFF so clients honoring the WAV
     # length fields don't cut the stream off (create_wave_header hardcodes ~6.7h).
+    riff_size = data_chunk_size = 0xFFFFFFFF
+    if data_size is not None:
+        # a size these fields can not hold leaves them as they are
+        riff_size = min(WAVE_HEADER_SIZE - 8 + data_size, riff_size)
+        data_chunk_size = min(data_size, data_chunk_size)
     return (
         b"RIFF"
-        + struct.pack("<L", 0xFFFFFFFF)
+        + struct.pack("<L", riff_size)
         + b"WAVE"
         + b"fmt "
         + struct.pack(
             "<LHHLLHH", 16, 1, channels, sample_rate, byte_rate, block_align, bits_per_sample
         )
         + b"data"
-        + struct.pack("<L", 0xFFFFFFFF)
+        + struct.pack("<L", data_chunk_size)
     )
 
 
@@ -369,9 +380,14 @@ def build_concat_filelist(paths: list[str], verify_ssl: bool = True) -> str:
 
     :param paths: The file paths to include, in playback order.
     :param verify_ssl: Whether the certificate of an https part must be verified.
+    :raises InvalidDataError: If a path contains a control character.
     """
     lines = []
     for path in paths:
+        # A line break would end the file directive early, and no valid part path holds
+        # control characters, so refuse them instead of escaping.
+        if _CONTROL_CHARS_RE.search(path):
+            raise InvalidDataError(f"Invalid character in multi-part path: {path!r}")
         # The concat demuxer uses single quotes as delimiters, so a literal quote in the
         # path must be written as '\'' to prevent the path being truncated at the quote.
         escaped_path = path.replace("'", "'\\''")
@@ -424,7 +440,7 @@ async def audio_source_silence_keepalive(
     inner: AsyncGenerator[bytes],
     pcm_format: AudioFormat,
     silence_chunk_ms: int = 100,
-    idle_threshold_s: float | None = None,
+    idle_threshold_s: float = 0.3,
 ) -> AsyncGenerator[bytes]:
     """
     Wrap a live AudioSource PCM stream and emit silence during idle gaps.
@@ -432,8 +448,8 @@ async def audio_source_silence_keepalive(
     Plugin providers exposing an AudioSource may stop yielding bytes while the
     upstream device is paused (e.g. user paused in the Spotify app). Without
     bytes flowing the downstream consumer (ffmpeg / the player) may disconnect.
-    This wrapper inserts ``silence_chunk_ms`` worth of zero bytes whenever the
-    inner generator hasn't produced for ``idle_threshold_s`` seconds, while
+    Once the inner generator hasn't produced for ``idle_threshold_s`` seconds,
+    this wrapper emits zero bytes at realtime for the whole idle period, while
     relaying real bytes immediately when they arrive.
 
     Only meaningful for PCM streams — injecting raw zero bytes into a compressed
@@ -445,11 +461,9 @@ async def audio_source_silence_keepalive(
         silence chunk so it lines up to a frame boundary).
     :param silence_chunk_ms: Duration of each silence chunk in milliseconds.
     :param idle_threshold_s: Seconds without input before silence is inserted.
-        Defaults to the chunk duration so silence flows at realtime — critical
-        for keeping HTTP consumers (Sonos, Chromecast) connected.
+        The default rides out short event loop stalls without injecting
+        silence into a live source.
     """
-    if idle_threshold_s is None:
-        idle_threshold_s = silence_chunk_ms / 1000
     frame_size = pcm_format.channels * (pcm_format.bit_depth // 8)
     bytes_per_second = (
         pcm_format.sample_rate * frame_size if pcm_format.content_type.is_pcm() else 0
@@ -467,36 +481,113 @@ async def audio_source_silence_keepalive(
     silence_bytes = max(frame_size, (raw_silence_bytes // frame_size) * frame_size)
     silence_chunk = b"\x00" * silence_bytes
     queue: asyncio.Queue[bytes | Exception | None] = asyncio.Queue(maxsize=8)
-
-    async def _producer() -> None:
-        try:
-            async with aclosing(inner) as managed_inner:
-                async for chunk in managed_inner:
-                    await queue.put(chunk)
-        except (Exception, asyncio.CancelledError) as err:
-            task = asyncio.current_task()
-            assert task is not None
-            # Cancellation must not wait for a queue the closing consumer no longer drains.
-            if task.cancelling():
-                raise
-            # A source-raised cancellation is a clean end, matching FFmpeg feeder semantics.
-            await queue.put(None if isinstance(err, asyncio.CancelledError) else err)
-        else:
-            await queue.put(None)
-
-    producer_task = asyncio.create_task(_producer())
+    chunk_s = silence_bytes / bytes_per_second
+    loop = asyncio.get_running_loop()
+    producer_task = asyncio.create_task(_relay_to_queue(inner, queue))
     try:
+        last_audio = loop.time()
+        silence_sent_s = 0.0
         while True:
-            try:
-                item = await asyncio.wait_for(queue.get(), timeout=idle_threshold_s)
-            except TimeoutError:
-                yield silence_chunk
-                continue
+            if not queue.empty():
+                # wait_for with a zero timeout cancels the get before it reads a queued item
+                item = queue.get_nowait()
+            else:
+                # After the threshold, silence catches up with idle time one chunk per wait.
+                due = silence_sent_s + chunk_s if silence_sent_s else idle_threshold_s
+                try:
+                    item = await asyncio.wait_for(
+                        queue.get(), timeout=max(0.0, last_audio + due - loop.time())
+                    )
+                except TimeoutError:
+                    # after a loop stall the producer may have queued audio during the timeout
+                    if queue.empty():
+                        yield silence_chunk
+                        silence_sent_s += chunk_s
+                    continue
+            last_audio = loop.time()
+            silence_sent_s = 0.0
             if item is None:
                 break
             if isinstance(item, Exception):
                 raise item
             yield item
+    finally:
+        producer_task.cancel()
+        with suppress(asyncio.CancelledError):
+            await producer_task
+
+
+async def audio_source_head_start(
+    inner: AsyncGenerator[bytes],
+    pcm_format: AudioFormat,
+    head_start_s: float,
+) -> AsyncGenerator[bytes]:
+    """
+    Wrap a live AudioSource PCM stream to keep it a head start ahead of real time with silence.
+
+    A live source has no audio ahead of itself, while some players give up on a stream that
+    does not run ahead of their playback. The stream starts with ``head_start_s`` seconds of
+    silence, and gets silence again whenever the audio handed over falls under half of that
+    ahead of real time: during a gap in the source, or from a source clock slower than the
+    player's.
+
+    Only meaningful for PCM streams: for a non-PCM ``pcm_format``, and for a head start of 0,
+    the wrapper is a transparent pass-through.
+
+    :param inner: The underlying async generator yielding raw PCM bytes.
+    :param pcm_format: PCM format the inner generator emits.
+    :param head_start_s: Seconds of audio to start with and to keep ahead of real time.
+    """
+    frame_size = pcm_format.channels * (pcm_format.bit_depth // 8)
+    bytes_per_second = (
+        pcm_format.sample_rate * frame_size if pcm_format.content_type.is_pcm() else 0
+    )
+    if head_start_s <= 0 or bytes_per_second <= 0:
+        async for chunk in inner:
+            yield chunk
+        return
+
+    def _silence(seconds: float) -> bytes:
+        return bytes(int(seconds * pcm_format.sample_rate) * frame_size)
+
+    top_up_below = head_start_s / 2
+    queue: asyncio.Queue[bytes | Exception | None] = asyncio.Queue(maxsize=8)
+    loop = asyncio.get_running_loop()
+    producer_task = asyncio.create_task(_relay_to_queue(inner, queue))
+    try:
+        started = loop.time()
+        handed_over = 0
+        # the tail of a chunk that is no whole frame waits for the next chunk, so silence
+        # never lands inside a frame
+        partial = b""
+        silence = _silence(head_start_s)
+        yield silence
+        handed_over += len(silence)
+        while True:
+            if queue.empty():
+                lead = handed_over / bytes_per_second - (loop.time() - started)
+                if lead < top_up_below:
+                    silence = _silence(head_start_s - lead)
+                    yield silence
+                    handed_over += len(silence)
+                    continue
+                try:
+                    item = await asyncio.wait_for(queue.get(), timeout=lead - top_up_below)
+                except TimeoutError:
+                    continue
+            else:
+                # audio that arrived while the consumer was busy goes out before any silence
+                item = queue.get_nowait()
+            if item is None:
+                break
+            if isinstance(item, Exception):
+                raise item
+            audio = partial + item
+            whole = len(audio) - len(audio) % frame_size
+            partial = audio[whole:]
+            if whole:
+                yield audio[:whole]
+                handed_over += whole
     finally:
         producer_task.cancel()
         with suppress(asyncio.CancelledError):
@@ -606,10 +697,13 @@ def calculate_content_length(
     :param fmt: The audio format to estimate size for.
     :param seconds: Duration in seconds.
     """
-    pcm_size = int(fmt.sample_rate * (fmt.bit_depth / 8) * fmt.channels * seconds)
+    # whole frames: a length with a fraction of a second would else end inside one
+    pcm_size = int(fmt.sample_rate * seconds) * (fmt.bit_depth // 8) * fmt.channels
     if fmt.content_type.is_pcm():
         return pcm_size
-    if fmt.content_type in (ContentType.WAV, ContentType.AIFF, ContentType.DSF):
+    if fmt.content_type == ContentType.WAV:
+        return WAVE_HEADER_SIZE + pcm_size
+    if fmt.content_type in (ContentType.AIFF, ContentType.DSF):
         return pcm_size
     if fmt.bit_rate and fmt.bit_rate < 10000:
         return int(((fmt.bit_rate * 1000) / 8) * seconds)
@@ -628,10 +722,11 @@ def calculate_content_length(
     return int((320000 / 8) * seconds)
 
 
-# Bump whenever an encoder setting in get_ffmpeg_args moves the encoded size. The
-# content-length cache holds measured bytes, so a stale entry announces a body we no
-# longer produce. Older entries are never read again and expire on their own.
-OUTPUT_ENCODING_REVISION: Final[int] = 2
+# Bump whenever an encoder setting in get_ffmpeg_args, or the header get_ffmpeg_stream
+# writes, moves the encoded size. The content-length cache holds measured bytes, so a
+# stale entry announces a body we no longer produce. Older entries are never read again
+# and expire on their own.
+OUTPUT_ENCODING_REVISION: Final[int] = 3
 
 
 def get_output_format_key(fmt: AudioFormat) -> str:
@@ -723,7 +818,7 @@ PROBED_DURATION_CACHE_PROVIDER = "audio"
 PROBED_DURATION_CACHE_EXPIRATION = 365 * 86400  # 1 year
 
 
-async def get_probed_duration(mass: MusicAssistant, uri: str) -> int | None:
+async def get_probed_duration(mass: MusicAssistant, uri: str) -> float | None:
     """
     Get the duration determined during an earlier playback of the given item, if any.
 
@@ -734,7 +829,7 @@ async def get_probed_duration(mass: MusicAssistant, uri: str) -> int | None:
     :param uri: The media item URI (e.g. "overcast--1://podcast_episode/abc").
     :return: The duration in seconds, or None if the item was never played.
     """
-    duration: int | None = await mass.cache.get(
+    duration: float | None = await mass.cache.get(
         uri,
         provider=PROBED_DURATION_CACHE_PROVIDER,
         category=PROBED_DURATION_CACHE_CATEGORY,
@@ -742,7 +837,7 @@ async def get_probed_duration(mass: MusicAssistant, uri: str) -> int | None:
     return duration
 
 
-async def store_probed_duration(mass: MusicAssistant, uri: str, duration: int) -> None:
+async def store_probed_duration(mass: MusicAssistant, uri: str, duration: float) -> None:
     """
     Store the duration of an item that was determined while streaming it.
 
@@ -761,6 +856,50 @@ async def store_probed_duration(mass: MusicAssistant, uri: str, duration: int) -
         provider=PROBED_DURATION_CACHE_PROVIDER,
         category=PROBED_DURATION_CACHE_CATEGORY,
         persistent=True,
+    )
+
+
+MEASURED_DURATION_CACHE_CATEGORY = 52
+MEASURED_DURATION_CACHE_PROVIDER = "audio"
+MEASURED_DURATION_CACHE_EXPIRATION = 365 * 86400  # 1 year
+
+
+async def get_measured_duration(mass: MusicAssistant, uri: str) -> float | None:
+    """
+    Get the exact length an earlier stream measured for the audio of a provider's item, if any.
+
+    Use for an item whose source reports no length of its own.
+
+    :param mass: The MusicAssistant instance (for cache access).
+    :param uri: The uri of the provider's own item (e.g. "spotify--1://track/abc").
+    :return: The length in seconds, or None if no length was measured for the item.
+    """
+    duration: float | None = await mass.cache.get(
+        uri,
+        provider=MEASURED_DURATION_CACHE_PROVIDER,
+        category=MEASURED_DURATION_CACHE_CATEGORY,
+    )
+    return duration
+
+
+async def store_measured_duration(mass: MusicAssistant, uri: str, duration: float) -> None:
+    """
+    Store the exact length of the audio of a provider's item, measured by decoding it to its end.
+
+    A length that is stored already is not written again.
+
+    :param mass: The MusicAssistant instance (for cache access).
+    :param uri: The uri of the provider's own item (e.g. "spotify--1://track/abc").
+    :param duration: The length in seconds.
+    """
+    if await get_measured_duration(mass, uri) == duration:
+        return
+    await mass.cache.set(
+        uri,
+        duration,
+        expiration=MEASURED_DURATION_CACHE_EXPIRATION,
+        provider=MEASURED_DURATION_CACHE_PROVIDER,
+        category=MEASURED_DURATION_CACHE_CATEGORY,
     )
 
 
@@ -849,42 +988,45 @@ def get_bit_rate(fmt: AudioFormat) -> int:
 
 def resolve_output_player_ids(
     mass: MusicAssistant,
-    player_ids: Iterable[str],
+    protocol_ids: Iterable[str],
 ) -> set[str]:
     """
-    Resolve output destinations to their user-facing player identifiers.
+    Resolve output destinations a device protocol reports to their user-facing player identifiers.
 
     :param mass: Music Assistant instance.
-    :param player_ids: Player or protocol-player identifiers to resolve.
+    :param protocol_ids: Ids as a device protocol reports them (its group members): an id
+        names a protocol first, a player only when no protocol has it.
     :return: Deduplicated user-facing player identifiers.
     """
     resolved_ids: set[str] = set()
-    for player_id in player_ids:
-        player = mass.players.get_player(player_id)
-        resolved_ids.add(
-            player.protocol_parent_id if player and player.protocol_parent_id else player_id
-        )
+    for protocol_id in protocol_ids:
+        player = mass.players.get_player_by_protocol(protocol_id)
+        resolved_ids.add(player.player_id if player else protocol_id)
     return resolved_ids
 
 
-def is_grouping_preventing_dsp(player: Player) -> bool:
+def is_grouping_preventing_dsp(player: PlayerProtocol) -> bool:
     """
     Check if grouping is preventing DSP from being applied to this leader/PlayerGroup.
 
     If this returns True, no DSP should be applied to the player.
     This function will not check if the Player is in a group, the caller should do that first.
+
+    :param player: The protocol that renders the audio of the player.
     """
-    # We require the caller to handle non-leader cases themselves since player.state.synced_to
+    # We require the caller to handle non-leader cases themselves since synced_to
     # can be unreliable in some edge cases
-    multi_device_dsp_supported = PlayerFeature.MULTI_DEVICE_DSP in player.state.supported_features
-    child_count = len(player.state.group_members) if player.state.group_members else 0
+    multi_device_dsp_supported = PlayerFeature.MULTI_DEVICE_DSP in player.supported_features
+    # a protocol that leads no group reports no members, or only itself
+    members = player.group_members
+    child_count = 0 if members == [player.protocol_id] else len(members)
 
     is_multiple_devices: bool
     if player.provider.domain == "player_group":
         # PlayerGroups have no leader, so having a child count of 1 means
         # the group actually contains only a single player.
         is_multiple_devices = child_count > 1
-    elif player.state.type == PlayerType.GROUP:
+    elif player.type == PlayerType.GROUP:
         # This is an group player external to Music Assistant.
         is_multiple_devices = True
     else:
@@ -972,3 +1114,28 @@ def get_normalization_mode(
 
     # simply return the preference
     return preference
+
+
+async def _relay_to_queue(
+    inner: AsyncGenerator[bytes], queue: asyncio.Queue[bytes | Exception | None]
+) -> None:
+    """
+    Put the chunks of a stream on a queue, followed by None at its end or the error it raised.
+
+    :param inner: The stream to relay.
+    :param queue: The queue its consumer reads from.
+    """
+    try:
+        async with aclosing(inner) as managed_inner:
+            async for chunk in managed_inner:
+                await queue.put(chunk)
+    except (Exception, asyncio.CancelledError) as err:
+        task = asyncio.current_task()
+        assert task is not None
+        # Cancellation must not wait for a queue the closing consumer no longer drains.
+        if task.cancelling():
+            raise
+        # A source-raised cancellation is a clean end, matching FFmpeg feeder semantics.
+        await queue.put(None if isinstance(err, asyncio.CancelledError) else err)
+    else:
+        await queue.put(None)

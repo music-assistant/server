@@ -206,7 +206,8 @@ Manages individual WebSocket connections:
    External URL when the sign-in started there or over Remote Access (judged by the return URL,
    or for a native app by how its websocket connection came in), else on the base URL
    (`WebserverController.get_auth_callback_base`)
-4. **Token Exchange**: Code exchanged for HA access token
+4. **Token Exchange**: Code exchanged for HA access token. The server exchanges the code itself;
+   as add-on it reaches Home Assistant on its internal URL first, then the external and cloud URL
 5. **User Lookup/Creation**: User found or created with HA provider link
 6. **Token Generation**: A short-lived MA token is created and the callback answers with
    [oauth_callback.html](../../helpers/resources/oauth_callback.html), which carries the token and
@@ -372,6 +373,12 @@ only 64 KiB when it advertises nothing. On `http_proxy` that bounds the binary b
 therefore has to expect chunking well before the cap: pieces are 64 KiB by preference, sized
 down only when the cap cannot fit that much base64 plus the frame's JSON envelope.
 
+A client may split an oversized command on `ma-api` into the same frames, sent in order and one
+message at a time, and the gateway reassembles them before forwarding. A chunk frame out of
+sequence, one that does not decode, or a message of 4 MiB or more closes the session, since the
+local WebSocket would reject a message that large. Servers without this reassembly close the
+session on any chunk frame, so a client should only chunk what the channel could not carry whole.
+
 **Adding a new label** is not backwards compatible by itself: servers from before the routing
 table mistake an unknown label for the API channel, which breaks the entire remote session
 instead of just the new feature. A client must therefore feature-detect on `schema_version`
@@ -530,6 +537,11 @@ Remote Client → WebRTC Data Channel → Gateway → Local WebSocket API
    resolved for the caller must be one of that user's music sources
    (`mass.music.get_visible_provider` / `resolve_visible_provider`, which leave the other
    provider types unrestricted), never the plain `mass.get_provider` lookup
+5. Give an argument that takes a player or queue id one of the names in `PLAYER_ID_ARGUMENTS`
+   ([helpers/api.py](../../helpers/api.py)). A player keeps answering to its legacy ids, and
+   it is in those arguments that every API transport resolves them before the handler runs.
+   `source` and `source_id` are the exception: they also take source ids that are no queue,
+   so the players controller resolves them, not the dispatcher
 
 ### Testing Authentication
 
@@ -576,7 +588,8 @@ async def admin_command():
 ```
 
 A tuple of scopes (`required_scope=(Scope.CONFIG_PROVIDERS_OWN, Scope.LIBRARY_WRITE)`) means the
-caller needs one of them.
+caller needs one of them. `required_scope=Scope.ALL` (`*`) means administrators only: only the
+builtin admin role holds it, and a custom role can not be granted it.
 
 Scopes are granted to users through their role, see `ROLE_SCOPES` in
 [helpers/auth_middleware.py](helpers/auth_middleware.py) for the builtin role definitions.

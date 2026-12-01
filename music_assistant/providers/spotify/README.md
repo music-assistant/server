@@ -32,7 +32,8 @@ audio prefs, wire models) is shared infrastructure owned by the Spotify Connect 
   with a Premium account) → `soloist --pair` against a flow-private data dir, which the
   provider adopts into `<storage>/spotify/<instance_id>/soloist-data` on the next load.
   A fresh setup preselects Soloist; existing configs without a backend value keep using
-  librespot, and a reconfigure preselects that for them.
+  librespot, and a reconfigure preselects that for them. Consent and key are skipped when
+  another Soloist setup on the server has a key to take over (`find_reusable_api_key`).
 - **The pairing has to be the same account as the sign-in**, or the library and the audio
   come from different places. The engine records the paired account as its per-user state
   directory (`settings/Users/<username>-user`, the canonical username, i.e. the signed-in
@@ -118,6 +119,16 @@ audio prefs, wire models) is shared infrastructure owned by the Spotify Connect 
   takes the device over: that fails the item being streamed and the queue moves on. A
   pause from the app or Web API stalls the stream, so the run stops the queue on it. Play
   in Music Assistant resumes at the same position; play in the Spotify app does not.
+- **A fresh run asks before it takes the account from another device.** With no run up,
+  `playing_elsewhere` asks Spotify where the account plays (`GET me/player`, within 2 s)
+  and names the device when it plays right now and is not "Music Assistant Playback". The
+  streams core then plays the item from another account or source the user may use. The
+  `playing_elsewhere` option decides what happens when none is left: take the account over
+  (the default), or leave it playing and refuse the item, naming that device. Taking over
+  with nothing else left needs no answer, so a home with one account and no other music
+  service sends no request. No answer, a rate limit or nothing playing (204) lets the run
+  start. While a run is up Music Assistant itself is the device, so nothing is asked.
+  Librespot never takes the account over and is never asked about it.
 - **The engine must not crossfade**: Music Assistant mixes the boundary itself from the
   tail it holds back, which is what keeps waveforms, beat grids and light sync aligned
   with what is heard — a fade baked into the bytes would shift every track's start

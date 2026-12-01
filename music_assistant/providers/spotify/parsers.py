@@ -153,7 +153,7 @@ def parse_track(
         provider=provider.instance_id,
         name=name,
         version=version,
-        duration=int(track_obj["duration_ms"] / 1000),
+        duration=track_obj["duration_ms"] / 1000,
         provider_mappings={
             ProviderMapping(
                 item_id=track_obj["id"],
@@ -292,7 +292,7 @@ def parse_podcast_episode(
         item_id=episode_obj["id"],
         provider=provider.instance_id,
         name=episode_obj["name"],
-        duration=episode_obj["duration_ms"] // 1000 if episode_obj.get("duration_ms") else 0,
+        duration=episode_obj["duration_ms"] / 1000 if episode_obj.get("duration_ms") else 0,
         podcast=podcast,
         position=0,
         provider_mappings={
@@ -358,9 +358,9 @@ def parse_audiobook(audiobook_obj: dict[str, Any], provider: SpotifyProvider) ->
 
     if "duration_ms" in audiobook_obj:
         provider.logger.debug(
-            f"Found duration_ms in audiobook object: {audiobook_obj['duration_ms']}"
+            "Found duration_ms in audiobook object: %s", audiobook_obj["duration_ms"]
         )
-        audiobook.duration = audiobook_obj["duration_ms"] // 1000
+        audiobook.duration = audiobook_obj["duration_ms"] / 1000
     else:
         provider.logger.debug(
             "No duration_ms found in main audiobook object - will calculate from chapters"

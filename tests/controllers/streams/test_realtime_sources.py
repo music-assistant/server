@@ -29,7 +29,7 @@ from music_assistant_models.media_items import (
     Track,
 )
 from music_assistant_models.queue_item import QueueItem
-from music_assistant_models.streamdetails import StreamDetails
+from music_assistant_models.streamdetails import StreamDetails, StreamMetadata
 
 from music_assistant.controllers.streams import controller as controller_mod
 from music_assistant.controllers.streams.audio import (
@@ -154,6 +154,17 @@ async def _empty_mix(*_args: object, **_kwargs: object) -> AsyncGenerator[bytes]
     no_audio: tuple[bytes, ...] = ()
     for chunk in no_audio:
         yield chunk
+
+
+def _delivered_buffer() -> SimpleNamespace:
+    """Build the bare buffer of a source that delivered everything, which a flow stream uses."""
+    return SimpleNamespace(
+        eof=True,
+        cancelled=False,
+        has_error=False,
+        max_size_seconds=300,
+        release_if_unneeded=lambda: None,
+    )
 
 
 def _buffer(duration_available: float, ready: bool, eof: bool = False) -> AudioBuffer:
@@ -641,7 +652,7 @@ async def test_smartfade_realtime_current_item_fades_once_its_source_is_done(
         display_name="Queue",
         index_in_buffer=0,
     )
-    player = SimpleNamespace(player_id="player-1", name="Player")
+    player = SimpleNamespace(protocol_id="player-1", name="Player")
     mass = MagicMock()
     mass.player_queues.get.return_value = queue
     mass.player_queues.load_next_queue_item = AsyncMock(return_value=next_item)
@@ -768,7 +779,7 @@ async def _run_smartfade_boundary(
 
     monkeypatch.setattr(audio, "get_queue_item_stream", _item_stream)
     stream = audio.get_queue_item_stream_with_smartfade(
-        cast("Any", SimpleNamespace(player_id="player-1", name="Player")),
+        cast("Any", SimpleNamespace(protocol_id="player-1", name="Player")),
         cast("Any", current_item),
         pcm_format,
         crossfade_mode=CrossfadeMode.STANDARD_CROSSFADE,
@@ -830,7 +841,7 @@ async def test_the_live_post_handover_streams_into_the_next_request(
         available=True,
     )
     queue = SimpleNamespace(queue_id="queue-1", display_name="Queue", index_in_buffer=0)
-    player = SimpleNamespace(player_id="player-1", name="Player")
+    player = SimpleNamespace(protocol_id="player-1", name="Player")
     mass = MagicMock()
     mass.player_queues.get.return_value = queue
     # the next item's own boundary has nothing to blend into
@@ -1068,7 +1079,7 @@ def _smartfade_waiting_for_its_source(
 
     monkeypatch.setattr(audio, "get_queue_item_stream", _item_stream)
     stream = audio.get_queue_item_stream_with_smartfade(
-        cast("Any", SimpleNamespace(player_id="player-1", name="Player")),
+        cast("Any", SimpleNamespace(protocol_id="player-1", name="Player")),
         cast("Any", current_item),
         pcm_format,
         crossfade_mode=CrossfadeMode.STANDARD_CROSSFADE,
@@ -1315,7 +1326,7 @@ async def test_smartfade_a_source_still_delivering_hands_over_gapless(
         display_name="Queue",
         index_in_buffer=0,
     )
-    player = SimpleNamespace(player_id="player-1", name="Player")
+    player = SimpleNamespace(protocol_id="player-1", name="Player")
     mass = MagicMock()
     mass.player_queues.get.return_value = queue
     mass.player_queues.load_next_queue_item = AsyncMock(return_value=next_item)
@@ -1380,7 +1391,7 @@ async def test_flow_realtime_item_yields_all_audio_as_plain_concatenation(
     realtime_details = SimpleNamespace(
         tail_overlap=None,
         audio_format=pcm_format,
-        buffer=SimpleNamespace(eof=True, cancelled=False, has_error=False, max_size_seconds=300),
+        buffer=_delivered_buffer(),
         fade_in=False,
         stream_error=False,
         uri="test://realtime",
@@ -1437,10 +1448,10 @@ async def test_flow_realtime_item_yields_all_audio_as_plain_concatenation(
     mass.config.get_raw_core_config_value.return_value = 8
     mass.streams.audio_processing.update_item_context = MagicMock()
     mass.player_queues.queue_buffer_completed = MagicMock()
-    player = MagicMock()
-    player.config.get_value.return_value = "fixed_48000"
-    player.get_supported_sample_rates.return_value = []
-    mass.players.get_player.return_value = player
+    protocol = MagicMock()
+    protocol.config.get_value.return_value = "fixed_48000"
+    protocol.get_supported_sample_rates.return_value = []
+    mass.players.get_output_protocol.return_value = protocol
     audio = StreamsAudio(cast("Any", mass))
     audio.setup()
     build = AsyncMock()
@@ -1518,7 +1529,7 @@ async def test_smartfade_unaligned_chunks_still_crossfade(
         available=True,
     )
     queue = SimpleNamespace(queue_id="queue-1", display_name="Queue", index_in_buffer=0)
-    player = SimpleNamespace(player_id="player-1", name="Player")
+    player = SimpleNamespace(protocol_id="player-1", name="Player")
     mass = MagicMock()
     mass.player_queues.get.return_value = queue
     mass.player_queues.load_next_queue_item = AsyncMock(return_value=next_item)
@@ -1607,7 +1618,7 @@ async def test_smartfade_short_remainder_still_crossfades(
         available=True,
     )
     queue = SimpleNamespace(queue_id="queue-1", display_name="Queue", index_in_buffer=0)
-    player = SimpleNamespace(player_id="player-1", name="Player")
+    player = SimpleNamespace(protocol_id="player-1", name="Player")
     mass = MagicMock()
     mass.player_queues.get.return_value = queue
     mass.player_queues.load_next_queue_item = AsyncMock(return_value=next_item)
@@ -1701,7 +1712,7 @@ async def test_smartfade_stub_remainder_does_not_crossfade(
         available=True,
     )
     queue = SimpleNamespace(queue_id="queue-1", display_name="Queue", index_in_buffer=0)
-    player = SimpleNamespace(player_id="player-1", name="Player")
+    player = SimpleNamespace(protocol_id="player-1", name="Player")
     mass = MagicMock()
     mass.player_queues.get.return_value = queue
     mass.player_queues.load_next_queue_item = AsyncMock(return_value=next_item)
@@ -1754,7 +1765,7 @@ async def test_flow_reports_no_fade_for_a_realtime_item_until_one_renders(
     realtime_details = SimpleNamespace(
         tail_overlap=None,
         audio_format=pcm_format,
-        buffer=SimpleNamespace(eof=True, cancelled=False, has_error=False, max_size_seconds=300),
+        buffer=_delivered_buffer(),
         fade_in=False,
         stream_error=False,
         uri="test://realtime",
@@ -1790,10 +1801,10 @@ async def test_flow_reports_no_fade_for_a_realtime_item_until_one_renders(
     mass.config.get_raw_core_config_value.return_value = 8
     update_item_context = MagicMock()
     mass.streams.audio_processing.update_item_context = update_item_context
-    player = MagicMock()
-    player.config.get_value.return_value = "fixed_48000"
-    player.get_supported_sample_rates.return_value = []
-    mass.players.get_player.return_value = player
+    protocol = MagicMock()
+    protocol.config.get_value.return_value = "fixed_48000"
+    protocol.get_supported_sample_rates.return_value = []
+    mass.players.get_output_protocol.return_value = protocol
     audio = StreamsAudio(cast("Any", mass))
     audio.setup()
 
@@ -1826,7 +1837,7 @@ async def test_flow_standard_fade_only_holds_back_its_overlap(
     first_details = SimpleNamespace(
         tail_overlap=None,
         audio_format=pcm_format,
-        buffer=SimpleNamespace(eof=True, cancelled=False, has_error=False, max_size_seconds=300),
+        buffer=_delivered_buffer(),
         fade_in=False,
         stream_error=False,
         uri="test://first",
@@ -1883,10 +1894,10 @@ async def test_flow_standard_fade_only_holds_back_its_overlap(
     mass.player_queues.get.return_value = queue
     mass.streams.get_crossfade_mode.return_value = CrossfadeMode.SMART_CROSSFADE
     mass.config.get_raw_core_config_value.return_value = 8
-    player = MagicMock()
-    player.config.get_value.return_value = "fixed_48000"
-    player.get_supported_sample_rates.return_value = []
-    mass.players.get_player.return_value = player
+    protocol = MagicMock()
+    protocol.config.get_value.return_value = "fixed_48000"
+    protocol.get_supported_sample_rates.return_value = []
+    mass.players.get_output_protocol.return_value = protocol
     audio = StreamsAudio(cast("Any", mass))
     audio.setup()
     audio.crossfade_allowed = MagicMock(return_value=True)  # type: ignore[method-assign]
@@ -1946,7 +1957,7 @@ def _flow_waiting_for_its_source(
     first_details = SimpleNamespace(
         tail_overlap=None,
         audio_format=pcm_format,
-        buffer=SimpleNamespace(eof=True, cancelled=False, has_error=False, max_size_seconds=300),
+        buffer=_delivered_buffer(),
         fade_in=False,
         stream_error=False,
         uri="test://first",
@@ -2003,10 +2014,10 @@ def _flow_waiting_for_its_source(
     mass.player_queues.prepare_next_audio_buffer.return_value = preparation
     mass.streams.get_crossfade_mode.return_value = CrossfadeMode.STANDARD_CROSSFADE
     mass.config.get_raw_core_config_value.return_value = 8
-    player = MagicMock()
-    player.config.get_value.return_value = "fixed_48000"
-    player.get_supported_sample_rates.return_value = []
-    mass.players.get_player.return_value = player
+    protocol = MagicMock()
+    protocol.config.get_value.return_value = "fixed_48000"
+    protocol.get_supported_sample_rates.return_value = []
+    mass.players.get_output_protocol.return_value = protocol
     audio = StreamsAudio(cast("Any", mass))
     audio.setup()
     audio.crossfade_allowed = MagicMock(return_value=True)  # type: ignore[method-assign]
@@ -2112,9 +2123,6 @@ class _FakeStreamResponse:
         """Record that the connection was ended."""
         self.force_closed = True
 
-    def enable_chunked_encoding(self) -> None:
-        """Accept the chunked-profile branch."""
-
     async def prepare(self, request: Any) -> None:
         """Accept the response start."""
 
@@ -2127,6 +2135,7 @@ def _single_item_handler(
     is_realtime: bool,
     capture_ffmpeg: pytest.MonkeyPatch | None = None,
     player_provider_domain: str = "test",
+    media_type: MediaType = MediaType.TRACK,
 ) -> tuple[Any, MagicMock, dict[str, Any]]:
     """
     Return a single-item stream handler rigged to stop early.
@@ -2134,7 +2143,7 @@ def _single_item_handler(
     Without ``capture_ffmpeg`` it stops once the PCM format is picked; with it, the
     handler runs on to the encode ffmpeg call and records its keyword arguments.
     """
-    streamdetails = _make_stream_details(MediaType.TRACK, is_realtime=is_realtime)
+    streamdetails = _make_stream_details(media_type, is_realtime=is_realtime)
     queue_item = SimpleNamespace(
         queue_id="queue-1",
         queue_item_id="item-1",
@@ -2143,7 +2152,7 @@ def _single_item_handler(
         duration=180,
         streamdetails=streamdetails,
         media_item=None,
-        media_type=MediaType.TRACK,
+        media_type=media_type,
         available=True,
         extra_attributes={},
         image=None,
@@ -2163,11 +2172,10 @@ def _single_item_handler(
     )
     mass.player_queues.get_item.return_value = queue_item
     mass.config.get_raw_core_config_value.return_value = 8
-    player = MagicMock(player_id="player-1", protocol_parent_id=None)
-    player.provider.domain = player_provider_domain
-    player.state.supported_features = {PlayerFeature.GAPLESS_PLAYBACK}
-    player.state.name = "Player"
-    mass.players.get_player.return_value = player
+    protocol = MagicMock(protocol_id="player-1", display_name="Player")
+    protocol.provider.domain = player_provider_domain
+    protocol.supported_features = {PlayerFeature.GAPLESS_PLAYBACK}
+    mass.players.get_output_protocol.return_value = protocol
 
     seen: dict[str, Any] = {}
 
@@ -2185,6 +2193,7 @@ def _single_item_handler(
     controller.audio = audio
     controller._open_item_streams = {}
     controller._ended_item_streams = {}
+    controller._items_served_to_end = {}
     controller.logger = MagicMock()
     controller._log_request = MagicMock()
     controller.get_crossfade_mode = MagicMock(return_value=CrossfadeMode.SMART_CROSSFADE)
@@ -2203,7 +2212,7 @@ def _single_item_handler(
                 content_type=ContentType.FLAC, sample_rate=44100, bit_depth=16, channels=2
             )
         )
-        player.get_config_value = MagicMock(return_value="default")
+        protocol.requires_content_length = False
         controller._update_audio_processing_context = MagicMock()
 
         def _capture_ffmpeg_args(**kwargs: Any) -> None:
@@ -2212,7 +2221,9 @@ def _single_item_handler(
 
         capture_ffmpeg.setattr(controller_mod, "get_ffmpeg_stream", _capture_ffmpeg_args)
         capture_ffmpeg.setattr(
-            controller_mod, "web", SimpleNamespace(StreamResponse=_FakeStreamResponse)
+            controller_mod,
+            "web",
+            SimpleNamespace(StreamResponse=_FakeStreamResponse, HTTPNotFound=web.HTTPNotFound),
         )
     return controller, request, seen
 
@@ -2261,20 +2272,24 @@ async def test_single_item_handler_keeps_crossfade_for_a_buffered_item() -> None
 
 
 @pytest.mark.parametrize(
-    ("is_realtime", "profile"),
-    [(False, PacingProfile.DEFAULT), (True, PacingProfile.NEAR_REALTIME)],
-    ids=["default", "realtime"],
+    ("media_type", "is_realtime", "profile"),
+    [
+        (MediaType.TRACK, False, PacingProfile.BUFFERED),
+        (MediaType.TRACK, True, PacingProfile.REALTIME),
+        (MediaType.RADIO, True, PacingProfile.RADIO),
+        (MediaType.AUDIO_SOURCE, True, PacingProfile.LOW_LATENCY),
+    ],
+    ids=["buffered", "realtime", "radio", "live-source"],
 )
 async def test_single_item_handler_paces_by_source(
     monkeypatch: pytest.MonkeyPatch,
+    media_type: MediaType,
     is_realtime: bool,
     profile: PacingProfile,
 ) -> None:
-    """A buffered item gets the default; a source that feeds just-in-time a gentler pace."""
+    """A single item gets the head start of the kind of its source, whatever its player."""
     controller, request, seen = _single_item_handler(
-        is_realtime=is_realtime,
-        capture_ffmpeg=monkeypatch,
-        player_provider_domain="sonos",
+        is_realtime=is_realtime, capture_ffmpeg=monkeypatch, media_type=media_type
     )
 
     with pytest.raises(_FfmpegArgsCaptured):
@@ -2337,11 +2352,10 @@ def _flow_handler(
     )
     mass.player_queues.flow_stream_finished.return_value = False
     mass.player_queues.get_item.return_value = start_queue_item
-    mass.config.get_raw_player_config_value.return_value = "disabled"
-    player = MagicMock(player_id="player-1", protocol_parent_id=None)
-    player.get_config_value = MagicMock(return_value="default")
-    player.state.name = "Player"
-    mass.players.get_player.return_value = player
+    mass.config.get_protocol_value.return_value = "disabled"
+    protocol = MagicMock(protocol_id="player-1", display_name="Player", group_members=[])
+    protocol.requires_content_length = False
+    mass.players.get_output_protocol.return_value = protocol
 
     audio = MagicMock()
     audio.select_flow_pcm_format = AsyncMock(return_value=TEST_PCM_FORMAT)
@@ -2359,6 +2373,7 @@ def _flow_handler(
     controller._log_request = MagicMock()
     controller._update_audio_processing_context = MagicMock()
     controller._open_item_streams = {}
+    controller._flow_bytes_sent = {}
     controller._active_output_streams = 0
     controller._flow_mode_owners = {}
     controller._boundary_mix_owners = {}
@@ -2371,7 +2386,11 @@ def _flow_handler(
         raise _FfmpegArgsCaptured
 
     monkeypatch.setattr(controller_mod, "get_ffmpeg_stream", _capture_ffmpeg_args)
-    monkeypatch.setattr(controller_mod, "web", SimpleNamespace(StreamResponse=_FakeStreamResponse))
+    monkeypatch.setattr(
+        controller_mod,
+        "web",
+        SimpleNamespace(StreamResponse=_FakeStreamResponse, HTTPNotFound=web.HTTPNotFound),
+    )
 
     request = MagicMock()
     request.method = "GET"
@@ -2402,7 +2421,7 @@ async def test_flow_is_always_paced_close_to_playback(
     with pytest.raises(_FfmpegArgsCaptured):
         await controller.serve_queue_flow_stream(request)
 
-    assert seen["extra_input_args"] == output_pacing_args(PacingProfile.NEAR_REALTIME)
+    assert seen["extra_input_args"] == output_pacing_args()
 
 
 async def test_flow_passes_on_encoded_audio_without_waiting_for_a_full_chunk(
@@ -2434,7 +2453,9 @@ async def test_flow_with_icy_framing_writes_small_blocks_and_counts_to_the_inter
     a near-realtime player below its restart threshold (server#7147).
     """
     controller, request, _ = _flow_handler(monkeypatch, is_realtime=False)
-    controller.mass.config.get_raw_player_config_value.return_value = "full"
+    controller.mass.config.get_protocol_value.return_value = "full"
+    controller._audio_analysis = MagicMock()
+    controller._audio_analysis.shown_stream_metadata.return_value = None
     request.headers = {"Icy-MetaData": "1"}
     seen: dict[str, Any] = {}
     written: list[bytes] = []
@@ -2455,9 +2476,30 @@ async def test_flow_with_icy_framing_writes_small_blocks_and_counts_to_the_inter
     assert seen["chunk_size"] == ICY_WRITE_SIZE
     stream = b"".join(written)
     metadata = controller_mod._icy_metadata_block(
-        controller.mass.player_queues.get.return_value, full=True
+        controller.audio_analysis,
+        controller.mass.player_queues.get.return_value.current_item,
+        full=True,
     )
     assert stream == b"a" * 256_000 + metadata + b"a" * 44_000
+
+
+def test_icy_title_is_the_metadata_shown_for_the_stream() -> None:
+    """The ICY title relayed to a player is what its stream shows, recognised or its own."""
+    streamdetails = _make_stream_details(MediaType.RADIO, is_realtime=True)
+    queue = SimpleNamespace(
+        current_item=SimpleNamespace(name="Station", streamdetails=streamdetails, image=None)
+    )
+    audio_analysis = MagicMock()
+    audio_analysis.shown_stream_metadata.return_value = StreamMetadata(
+        title="Recognised", artist="Someone"
+    )
+
+    metadata = controller_mod._icy_metadata_block(
+        audio_analysis, cast("Any", queue.current_item), full=False
+    )
+
+    audio_analysis.shown_stream_metadata.assert_called_once_with(streamdetails)
+    assert metadata[1:].rstrip(b"\x00") == b"StreamTitle='Someone - Recognised';"
 
 
 async def test_flow_producer_learns_when_its_player_left(monkeypatch: pytest.MonkeyPatch) -> None:

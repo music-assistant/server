@@ -1,0 +1,49 @@
+name: Bot relay
+
+# Tells music-assistant/pr-triage that someone may have written to Bot-MArley, so it answers now and not at the next
+# poll. It sends an event type and nothing else: pr-triage reads the comments itself.
+
+on:  # yamllint disable-line rule:truthy
+  issue_comment:
+    types:
+      - created
+  workflow_run:
+    workflows: [PR review comment]
+    types: [completed]
+
+permissions: {}
+
+jobs:
+  wake:
+    name: Wake
+    # People only (344840164 is Bot-MArley). Conversation comments: on a pull request, naming the bot or by its author.
+    # Inline comments: any, through the PR review comment run, whose event and actor GitHub sets.
+    if: >-
+      github.repository_owner == 'music-assistant' && (
+        (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success' &&
+         github.event.workflow_run.event == 'pull_request_review_comment' &&
+         github.event.workflow_run.actor.type == 'User' && github.event.workflow_run.actor.id != 344840164) ||
+        (github.event_name == 'issue_comment' && github.event.issue.pull_request &&
+         github.event.comment.user.type == 'User' && github.event.comment.user.id != 344840164 &&
+         (contains(github.event.comment.body, '@bot-marley') ||
+          github.event.comment.user.id == github.event.issue.user.id))
+      )
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Create a token for pr-triage
+        id: token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          # A secret, not a variable like in the other workflows: this file is shared by every monitored repo and
+          # the organization secret reaches all of them, the variable doesn't.
+          client-id: ${{ secrets.MUSIC_ASSISTANT_BOT_CLIENT_ID }}
+          private-key: ${{ secrets.MUSIC_ASSISTANT_BOT_PRIVATE_KEY }}
+          owner: music-assistant
+          repositories: pr-triage
+          permission-contents: write
+
+      - name: Wake the poller
+        env:
+          GH_TOKEN: ${{ steps.token.outputs.token }}
+        run: gh api -X POST repos/music-assistant/pr-triage/dispatches -f event_type=bot-wake
