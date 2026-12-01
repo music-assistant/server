@@ -290,6 +290,7 @@ async def test_dropouts_without_a_lighter_level_reports(
     assert step.result is not None
     assert step.result["player_id"] == PLAYER_ID
     assert step.result["problem"] == "dropouts"
+    assert step.result["summary"] == "Playback stutters, drops out or stops after a few seconds"
     quality = "High quality, compressed" if already_compressed else "Lossless, compressed"
     assert f"Playback quality: {quality}" in step.result["details"]
     on_player_config_change.assert_not_awaited()
@@ -343,6 +344,7 @@ async def test_pause_between_tracks_with_flow_mode_on_reports(mass: MusicAssista
     assert step.step_id == REPORT_STEP_ID
     assert step.result is not None
     assert step.result["problem"] == "pause_between_tracks"
+    assert step.result["summary"] == "A pause or stop between tracks"
     assert "Enable queue flow mode: on" in step.result["details"]
 
 
@@ -355,8 +357,9 @@ async def test_not_listed_reports_the_player_without_its_name(mass: MusicAssista
     assert step.type == FlowStepType.FINISH
     assert step.step_id == REPORT_STEP_ID
     assert step.result is not None
-    assert set(step.result) == {"player_id", "problem", "details"}
+    assert set(step.result) == {"player_id", "problem", "summary", "details"}
     assert step.result["problem"] == ""
+    assert step.result["summary"] == ""
     details = step.result["details"]
     assert details.splitlines() == [
         "Device: Test Manufacturer Test Model",

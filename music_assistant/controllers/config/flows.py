@@ -351,7 +351,8 @@ class SetupFlowMixin:
         The flow asks what the user notices and offers the change of the player's settings that
         helps, which it saves. When there is nothing left to change it finishes on the
         ``report_issue`` step instead, with nothing saved and a result that holds the
-        ``player_id``, the ``problem`` and the ``details`` of the player to report.
+        ``player_id``, the ``problem``, its English ``summary`` and the English ``details`` of
+        the player to report.
 
         :param player_id: The player to troubleshoot.
         """

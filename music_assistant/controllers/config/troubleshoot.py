@@ -39,7 +39,8 @@ if TYPE_CHECKING:
     from music_assistant.models.setup_flow import SetupSession
 
 # FINISH step that hands the client a report of the problem, with nothing saved; its result
-# holds the player_id, the problem (empty when not listed) and the details of the player
+# holds the player_id, the problem (empty when not listed), its summary and the details of the
+# player, both in English
 REPORT_STEP_ID: Final[str] = "report_issue"
 # FINISH step once the chosen settings are saved
 SAVED_STEP_ID: Final[str] = "saved"
@@ -96,10 +97,12 @@ async def run_player_troubleshooter(player: Player, session: SetupSession) -> No
             session, player, changes, PROBLEM_PAUSE_BETWEEN_TRACKS, CONF_FLOW_MODE_HINT
         )
     else:
+        reported_problem = "" if problem == PROBLEM_NOT_LISTED else problem
         session.finish_step_id = REPORT_STEP_ID
         await session.finish(
             {
-                "problem": "" if problem == PROBLEM_NOT_LISTED else problem,
+                "problem": reported_problem,
+                "summary": _get_report_summary(session.mass, reported_problem),
                 "details": _get_report_details(session.mass, player, settings),
             }
         )
@@ -283,6 +286,19 @@ def _get_flow_mode_changes(settings: _PlaybackSettings) -> list[ConfigEntry]:
     if flow_mode is None or flow_mode.value:
         return []
     return [replace(flow_mode, value=True)]
+
+
+def _get_report_summary(mass: MusicAssistant, problem: str) -> str:
+    """
+    Return the problem as one line of plain English for a problem report; empty without one.
+
+    :param mass: The MusicAssistant instance.
+    :param problem: The problem the user picked, empty when it is not listed.
+    """
+    if not problem:
+        return ""
+    key = f"config_entries.{CONF_PROBLEM}.options.{problem}"
+    return mass.translations.get_translation(key, owner=mass.players.translation_owner) or problem
 
 
 def _get_report_details(mass: MusicAssistant, player: Player, settings: _PlaybackSettings) -> str:
