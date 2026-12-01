@@ -33,7 +33,9 @@ if TYPE_CHECKING:
 
 CAPTURE_LENGTHS = (3, 5, 10, 15)
 MATCH_INTERVAL = 30
+MIN_MATCH_INTERVAL = 20
 MAX_MATCH_INTERVAL = 60
+CONF_MATCH_INTERVAL = "match_interval"
 RETRY_INTERVAL = 5
 MAX_RESPONSE_BYTES = 65536
 MAX_CAPTURE_BYTES = 16 * 1024 * 1024
@@ -53,6 +55,7 @@ class LiveSession:
     last_capture: int = 0
     capture_index: int = 0
     interval: float = RETRY_INTERVAL
+    match_interval: float | None = None
     task: asyncio.Task[None] | None = None
     stopped: bool = False
     metadata: StreamMetadata | None = None
@@ -110,6 +113,17 @@ def _parse_metadata(
             max(RETRY_INTERVAL, min(MAX_MATCH_INTERVAL, duration - position + CAPTURE_LENGTHS[0])),
         )
     return True, metadata, None
+
+
+def _configured_match_interval(config: ProviderConfig) -> int:
+    value = config.get_value(CONF_MATCH_INTERVAL, MAX_MATCH_INTERVAL)
+    if (
+        not isinstance(value, int)
+        or isinstance(value, bool)
+        or not MIN_MATCH_INTERVAL <= value <= MAX_MATCH_INTERVAL
+    ):
+        raise ValueError("Invalid recognition interval")
+    return value
 
 
 async def _read_response(response: aiohttp.ClientResponse) -> bytes:
@@ -179,7 +193,29 @@ class FingerprintRecognizer(AudioAnalysisProvider):
                 default_value=[],
                 options=options,
             ),
+            ConfigEntry(
+                key=CONF_MATCH_INTERVAL,
+                type=ConfigEntryType.INTEGER,
+                default_value=MAX_MATCH_INTERVAL,
+                range=(MIN_MATCH_INTERVAL, MAX_MATCH_INTERVAL),
+                advanced=True,
+                validate=lambda value: (
+                    isinstance(value, int)
+                    and not isinstance(value, bool)
+                    and MIN_MATCH_INTERVAL <= value <= MAX_MATCH_INTERVAL
+                ),
+            ),
         )
+
+    async def update_config(self, config: ProviderConfig, changed_keys: set[str]) -> None:
+        """Apply recognition interval changes without interrupting active sessions."""
+        interval_key = f"values/{CONF_MATCH_INTERVAL}"
+        if interval_key in changed_keys:
+            interval = _configured_match_interval(config)
+            for session in self._live.values():
+                if session.match_interval is not None:
+                    session.interval = min(session.match_interval, interval)
+        await super().update_config(config, changed_keys - {interval_key})
 
     async def process_pcm_chunk(self, session_id: str, pcm_chunk: bytes) -> None:
         """Copy a bounded capture without blocking the live stream."""
@@ -368,6 +404,7 @@ class FingerprintRecognizer(AudioAnalysisProvider):
                 self._show_metadata(session_id, session, session.placeholder)
                 session.capture_index = 0
                 session.interval = MATCH_INTERVAL
+                session.match_interval = None
                 return
             async with self._request_lock:
                 if self._disabled:
@@ -406,9 +443,14 @@ class FingerprintRecognizer(AudioAnalysisProvider):
                 captured_at,
             )
             if matched:
+                match_interval = _configured_match_interval(self.config)
                 session.capture_index = 0
-                session.interval = next_interval if next_interval is not None else MATCH_INTERVAL
+                session.match_interval = (
+                    next_interval if next_interval is not None else MAX_MATCH_INTERVAL
+                )
+                session.interval = min(session.match_interval, match_interval)
             else:
+                session.match_interval = None
                 was_longest = session.capture_index == len(CAPTURE_LENGTHS) - 1
                 session.capture_index = min(session.capture_index + 1, len(CAPTURE_LENGTHS) - 1)
                 session.interval = MATCH_INTERVAL if was_longest else RETRY_INTERVAL

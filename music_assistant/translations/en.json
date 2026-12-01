@@ -1554,6 +1554,8 @@
   "provider.dejavu_fingerprint_recognize.config_entries.api_key.label": "Recognition API key",
   "provider.dejavu_fingerprint_recognize.config_entries.application_key.description": "Required when the fingerprint server uses the APISIX gateway.",
   "provider.dejavu_fingerprint_recognize.config_entries.application_key.label": "Application key",
+  "provider.dejavu_fingerprint_recognize.config_entries.match_interval.description": "After a track is recognized, check again at this interval and near its expected end when timing is available. Shorter intervals can detect unexpected track changes sooner, but send more requests to the fingerprint server.",
+  "provider.dejavu_fingerprint_recognize.config_entries.match_interval.label": "Recognition interval (seconds)",
   "provider.dejavu_fingerprint_recognize.config_entries.server_url.description": "HTTPS address of the fingerprint server. HTTP is allowed only for localhost.",
   "provider.dejavu_fingerprint_recognize.config_entries.server_url.label": "Fingerprint server URL",
   "provider.dejavu_fingerprint_recognize.config_entries.sources.description": "Only selected live inputs that allow audio analysis are recognized. Audio stays in memory; fingerprints are sent to the configured server.",

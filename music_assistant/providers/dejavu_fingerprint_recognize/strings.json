@@ -15,6 +15,10 @@
     "sources": {
       "label": "Live inputs to recognize",
       "description": "Only selected live inputs that allow audio analysis are recognized. Audio stays in memory; fingerprints are sent to the configured server."
+    },
+    "match_interval": {
+      "label": "Recognition interval (seconds)",
+      "description": "After a track is recognized, check again at this interval and near its expected end when timing is available. Shorter intervals can detect unexpected track changes sooner, but send more requests to the fingerprint server."
     }
   },
   "manifest": {

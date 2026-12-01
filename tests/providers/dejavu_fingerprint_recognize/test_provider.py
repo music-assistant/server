@@ -13,6 +13,7 @@ import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestServer
 from music_assistant_models.enums import ContentType, MediaType, ProviderFeature
+from music_assistant_models.errors import InvalidConfigValueError
 from music_assistant_models.media_items import AudioFormat
 from music_assistant_models.streamdetails import StreamDetails, StreamMetadata
 
@@ -25,7 +26,7 @@ from music_assistant.providers.dejavu_fingerprint_recognize import (
 from music_assistant.providers.dejavu_fingerprint_recognize.extract import extract
 
 
-def _provider(url: str) -> FingerprintRecognizer:
+def _provider(url: str, match_interval: int = 60) -> FingerprintRecognizer:
     mass = MagicMock()
     mass.create_task = asyncio.create_task
     mass.config.get_raw_core_config_value.return_value = False
@@ -37,9 +38,10 @@ def _provider(url: str) -> FingerprintRecognizer:
         "api_key": "test-key",
         "application_key": "test-app-key",
         "sources": ["input|source"],
+        "match_interval": match_interval,
         "log_level": "GLOBAL",
     }
-    config.get_value.side_effect = lambda key: values.get(key)
+    config.get_value.side_effect = lambda key, default=None: values.get(key, default)
     mass.config.get.return_value = {
         "server_url": url,
         "api_key": "test-key",
@@ -336,11 +338,23 @@ def test_recognition_rounds_position_at_capture_end(
     assert metadata.corrected_elapsed_time == position + 2
 
 
-@pytest.mark.parametrize(("offset", "next_interval"), [(30, 60), (220, 20)])
+@pytest.mark.parametrize(
+    ("offset", "match_interval", "next_interval"),
+    [
+        (30, 60, 60),
+        (220, 60, 20),
+        (30, 20, 20),
+        (30, 40, 40),
+        (236, 20, 5),
+        (None, 20, 20),
+        (None, 40, 40),
+        (None, 60, 60),
+    ],
+)
 async def test_next_capture_uses_audio_elapsed_during_server_request(
-    monkeypatch: pytest.MonkeyPatch, offset: int, next_interval: int
+    monkeypatch: pytest.MonkeyPatch, offset: int | None, match_interval: int, next_interval: int
 ) -> None:
-    """Wait for the song boundary or 60 seconds from the capture, including request time."""
+    """Recheck at the configured interval or song boundary, including request time."""
     received = asyncio.Event()
     release = asyncio.Event()
     sizes: list[int] = []
@@ -366,7 +380,7 @@ async def test_next_capture_uses_audio_elapsed_during_server_request(
     app.router.add_post("/api/v1/dejavu/recognize/landmarks", recognize)
     server = TestServer(app)
     await server.start_server()
-    provider = _provider(f"http://127.0.0.1:{server.port}")
+    provider = _provider(f"http://127.0.0.1:{server.port}", match_interval)
     fmt = AudioFormat(content_type=ContentType.PCM_S16LE, sample_rate=44100, channels=1)
     second = b"\0" * (44100 * 2)
     try:
@@ -384,14 +398,14 @@ async def test_next_capture_uses_audio_elapsed_during_server_request(
             for _ in range(3):
                 await provider.process_pcm_chunk("session", second)
             await received.wait()
-            for _ in range(10):
+            for _ in range(2):
                 await provider.process_pcm_chunk("session", second)
             release.set()
             assert session.task is not None
             await session.task
             assert session.interval == next_interval
             provider._next_request = 0
-            for _ in range(next_interval - 11):
+            for _ in range(next_interval - 3):
                 await provider.process_pcm_chunk("session", second)
             assert len(sizes) == 1
             await provider.process_pcm_chunk("session", second)
@@ -402,6 +416,49 @@ async def test_next_capture_uses_audio_elapsed_during_server_request(
     finally:
         release.set()
         await server.close()
+
+
+async def test_recognition_interval_rejects_values_outside_the_range() -> None:
+    """Enforce the supported interval even when the API receives invalid values."""
+    provider = _provider("http://127.0.0.1")
+    cast("MagicMock", provider.mass).providers = []
+    entry = next(
+        entry for entry in await provider.get_config_entries() if entry.key == "match_interval"
+    )
+    assert entry.advanced
+    for value in (19, 61, True):
+        with pytest.raises(InvalidConfigValueError):
+            entry.parse_value(value)
+    for value in (20, 60):
+        assert entry.parse_value(value) == value
+
+
+async def test_interval_change_updates_active_session_without_losing_backoff() -> None:
+    """Apply interval changes without reloading or bypassing a server backoff."""
+    provider = _provider("http://127.0.0.1")
+    await provider.handle_async_init()
+    fmt = AudioFormat(content_type=ContentType.PCM_S16LE, sample_rate=44100, channels=1)
+    assert await provider._start_analysis("session", _stream(), fmt)
+    session = provider._live["session"]
+    session.match_interval = 25
+    session.interval = 25
+    provider._next_request = asyncio.get_running_loop().time() + 120
+    deadline = provider._next_request
+    config = MagicMock()
+    config.get_value.return_value = 20
+    await provider.update_config(config, {"values/match_interval"})
+    assert session.interval == 20
+    assert provider._next_request == deadline
+    assert provider._live["session"] is session
+    cast("MagicMock", provider.mass).call_later.assert_not_called()
+    for _ in range(25):
+        await provider.process_pcm_chunk("session", b"\0" * (44100 * 2))
+    assert session.task is None
+    config.get_value.return_value = 40
+    await provider.update_config(config, {"values/match_interval"})
+    assert session.interval == 25
+    assert provider._next_request == deadline
+    await provider.cancel("session")
 
 
 async def test_competing_session_retries_without_consuming_its_interval(
@@ -524,7 +581,7 @@ async def test_live_recognition_grows_captures_after_misses(
                 assert sizes == [length * 44100 for length in CAPTURE_LENGTHS[: attempt + 1]]
                 provider._next_request = 0
             assert session.capture_index == 0
-            assert session.interval == 30
+            assert session.interval == 60
             last_report = cast("MagicMock", provider.report_stream_metadata).call_args.args[1]
             assert (last_report.title, last_report.artist, last_report.album) == (
                 "Song",
@@ -554,7 +611,7 @@ async def test_retry_after_stops_requests_without_losing_session(
     server = TestServer(app)
     await server.start_server()
     port = server.port
-    provider = _provider(f"http://127.0.0.1:{port}")
+    provider = _provider(f"http://127.0.0.1:{port}", 20)
     fmt = AudioFormat(content_type=ContentType.PCM_S16LE, sample_rate=44100, channels=1)
     try:
         async with aiohttp.ClientSession() as client:
@@ -605,7 +662,7 @@ async def test_server_error_retries_with_shortest_capture(
     app.router.add_post("/api/v1/dejavu/recognize/landmarks", recognize)
     server = TestServer(app)
     await server.start_server()
-    provider = _provider(f"http://127.0.0.1:{server.port}")
+    provider = _provider(f"http://127.0.0.1:{server.port}", 20)
     fmt = AudioFormat(content_type=ContentType.PCM_S16LE, sample_rate=44100, channels=1)
     try:
         async with aiohttp.ClientSession() as client:
