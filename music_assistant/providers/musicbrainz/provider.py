@@ -197,7 +197,8 @@ class MusicbrainzProvider(MetadataProvider):
                 # streaming link MusicBrainz relates to the wrong artist looks just like this
                 self.logger.info(
                     "MusicBrainz relates %s to the artist '%s' (%s/artist/%s), whose name differs "
-                    "from '%s'. The link may be wrong. If so, correct it on MusicBrainz.",
+                    "from '%s'. The link may be wrong. If so, correct it on MusicBrainz, then "
+                    "refresh the artist.",
                     url,
                     details.name,
                     MUSICBRAINZ_WEB_URL,
