@@ -139,27 +139,46 @@ async def test_a_member_takes_the_name_when_it_joins_and_drops_it_when_it_leaves
     await _wait_for_names(sendspin, laptop="Laptop", phone="Musiccontrols", tablet="Musiccontrols")
 
 
-async def test_a_group_keeps_the_name_when_its_leader_leaves(mass: MusicAssistant) -> None:
-    """The members that stay keep showing the name of the sync group under a new leader."""
+async def test_the_name_goes_with_the_leader_that_leaves(mass: MusicAssistant) -> None:
+    """The sync group goes on with its leader, and the members it lost drop its name."""
     sendspin = await _add_players(mass, PHONE, TABLET, LAPTOP)
     group = await _create_group(mass, PHONE, TABLET, LAPTOP)
     await _protocol(group)._form_syncgroup()
     await _wait_for_names(
         sendspin, phone="Musiccontrols", tablet="Musiccontrols", laptop="Musiccontrols"
     )
-    names = {"phone": "Musiccontrols", "tablet": "Musiccontrols", "laptop": "Musiccontrols"}
     leader = _leader(sendspin, group)
-
+    others = [x for x in OWN_NAMES if x != leader]
     client = sendspin.server_api.get_client(leader)
     assert client is not None
-    await client.ungroup()
-    names.pop(leader.removeprefix("client-"))
-    await _wait_for_names(sendspin, **names)
 
-    await mass.players.cmd_set_members(
-        group.player_id, player_ids_to_remove=[_player_id(sendspin, leader)]
+    await client.handle_leave()
+    players = [mass.players.get_player(_player_id(sendspin, x)) for x in others]
+    await _wait_for(lambda: all(x is not None and x.active_group is None for x in players))
+    await _wait_for(lambda: all(_name(sendspin, x) != "Musiccontrols" for x in others))
+    assert group.group_members == [_player_id(sendspin, leader)]
+    assert _name(sendspin, leader) == "Musiccontrols"
+
+
+async def test_a_member_that_leaves_by_itself_drops_the_name(mass: MusicAssistant) -> None:
+    """A client that leaves its group gets the default name for its own Sendspin group."""
+    sendspin = await _add_players(mass, PHONE, TABLET, LAPTOP)
+    group = await _create_group(mass, PHONE, TABLET, LAPTOP)
+    await _protocol(group)._form_syncgroup()
+    await _wait_for_names(
+        sendspin, phone="Musiccontrols", tablet="Musiccontrols", laptop="Musiccontrols"
     )
-    await _wait_for_names(sendspin, **{leader.removeprefix("client-"): OWN_NAMES[leader]})
+    member = next(x for x in OWN_NAMES if x != _leader(sendspin, group))
+    client = sendspin.server_api.get_client(member)
+    player = mass.players.get_player(_player_id(sendspin, member))
+    assert client is not None
+    assert player is not None
+
+    await client.handle_leave()
+    await _wait_for(lambda: player.active_group is None)
+    names = dict.fromkeys((x.removeprefix("client-") for x in OWN_NAMES), "Musiccontrols")
+    names[member.removeprefix("client-")] = OWN_NAMES[member]
+    await _wait_for_names(sendspin, **names)
 
 
 async def test_a_member_that_joins_does_not_change_the_name_meanwhile(
