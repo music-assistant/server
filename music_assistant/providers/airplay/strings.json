@@ -60,6 +60,9 @@
     "pair_now": {
       "label": "Set up now"
     },
+    "remove_password": {
+      "label": "Remove the stored password"
+    },
     "verbose_ptp_logging": {
       "label": "Verbose PTP daemon logging",
       "description": "Log the shared PTP clock daemon's per-packet timing trace (Announce/Sync/Follow_Up) when verbose logging is active. Only useful when diagnosing multi-room clock sync issues; it floods the log at ~10 lines per second."
@@ -80,6 +83,10 @@
     "pair_password": {
       "title": "Enter the device password",
       "description": "This device is protected with a password. Enter it below to connect."
+    },
+    "password_removal_offer": {
+      "title": "Remove the stored device password (optional)",
+      "description": "A device password is stored for this player, but the device doesn't report needing one. Remove it only if no AirPlay password is set on the device. You can skip this to keep the stored password."
     },
     "streaming_repair_offer": {
       "title": "Pair again (optional)",
