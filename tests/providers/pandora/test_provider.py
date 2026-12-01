@@ -17,7 +17,10 @@ from music_assistant.providers.pandora import provider as provider_module
 from music_assistant.providers.pandora.constants import (
     API_RATE_LIMIT,
     API_RATE_PERIOD,
+    CONF_QUALITY,
     PLAYBACK_SOURCE_ENDPOINT,
+    QUALITY_HIGH,
+    QUALITY_STANDARD,
     STATIONS_ENDPOINT,
 )
 from music_assistant.providers.pandora.fragments import (
@@ -625,7 +628,7 @@ class _LoginResponse:
         return self._payload
 
 
-async def _login(monkeypatch: pytest.MonkeyPatch, flags: list[str]) -> PandoraProvider:
+async def _login(monkeypatch: pytest.MonkeyPatch, flags: list[str] | None) -> PandoraProvider:
     """Run a real _authenticate against a canned login payload carrying the given flags."""
     provider = _provider()
     provider.http_session = _LoginResponse(  # type: ignore[assignment]
@@ -728,3 +731,65 @@ async def test_an_account_without_on_demand_recovers_from_expired_tracks(
     for track_id in ("TR:S0", "TR:from-an-older-fragment"):
         with pytest.raises(MediaNotFoundError):
             await provider.get_stream_details(track_id, MediaType.TRACK)
+
+
+async def _selectable_qualities(provider: PandoraProvider) -> list[Any]:
+    """Return the audio qualities the options page lets the user pick."""
+    entries = {entry.key: entry for entry in await provider.get_config_entries()}
+    return [option.value for option in entries[CONF_QUALITY].options if not option.disabled]
+
+
+@pytest.mark.parametrize(
+    ("flags", "expected"),
+    [
+        (["highQualityStreamingAvailable"], [QUALITY_STANDARD, QUALITY_HIGH]),
+        (["adSupportedReplay", "adSupportedSkip"], [QUALITY_STANDARD]),
+        ([], [QUALITY_STANDARD, QUALITY_HIGH]),
+        (None, [QUALITY_STANDARD, QUALITY_HIGH]),
+    ],
+    ids=["paid", "free", "no flags", "null flags"],
+)
+async def test_high_quality_is_selectable_unless_the_account_lacks_it(
+    monkeypatch: pytest.MonkeyPatch, flags: list[str] | None, expected: list[str]
+) -> None:
+    """An account Pandora reports no flags for may be a paid one, so it keeps the choice."""
+    provider = await _login(monkeypatch, flags)
+    assert await _selectable_qualities(provider) == expected
+
+
+async def test_high_quality_is_selectable_before_the_login() -> None:
+    """The entries are resolved on every load before the login, when nothing is known yet."""
+    provider = PandoraProvider.__new__(PandoraProvider)
+    assert await _selectable_qualities(provider) == [QUALITY_STANDARD, QUALITY_HIGH]
+
+
+@pytest.mark.parametrize(
+    ("available", "quality", "expected"),
+    [
+        (True, QUALITY_HIGH, "mp3-hifi"),
+        (True, QUALITY_STANDARD, "aacplus"),
+        (False, QUALITY_HIGH, "aacplus"),
+        (None, QUALITY_HIGH, "aacplus"),
+    ],
+)
+async def test_high_quality_is_only_requested_when_the_account_has_it(
+    available: bool | None, quality: str, expected: str
+) -> None:
+    """A stored High outlives the account's entitlement and must fall back to Standard."""
+    provider = _provider()
+    provider.config = Mock(instance_id="pandora--test", get_value=Mock(return_value=quality))
+    provider._high_quality_available = available
+    request = AsyncMock(return_value={"tracks": _tracks()})
+    provider._api_request = request  # type: ignore[method-assign]
+    await provider.get_dynamic_radio_tracks(STATION_ID)
+    assert request.await_args is not None
+    assert request.await_args.kwargs["data"]["audioFormat"] == expected
+
+
+async def test_a_stored_high_survives_the_option_being_disabled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The choice has to be there again when the account is upgraded."""
+    provider = await _login(monkeypatch, ["adSupportedSkip"])
+    entry = next(e for e in await provider.get_config_entries() if e.key == CONF_QUALITY)
+    assert entry.parse_value(QUALITY_HIGH, allow_none=False) == QUALITY_HIGH

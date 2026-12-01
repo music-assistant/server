@@ -2256,6 +2256,7 @@
   "provider.overcast.setup_flow.user.title": "Connect Overcast",
   "provider.pandora.config_entries.password.description": "Your Pandora password",
   "provider.pandora.config_entries.quality.description": "Audio quality to request from Pandora. High quality is only available with an active Pandora subscription. If your account is not eligible for high-quality streaming, standard quality will be used regardless of this setting.",
+  "provider.pandora.config_entries.quality.disabled_reasons.high": "Your Pandora account does not include high quality audio.",
   "provider.pandora.config_entries.quality.label": "Audio quality",
   "provider.pandora.config_entries.quality.option_descriptions.high": "Requires an active Pandora subscription; otherwise playback falls back to Standard.",
   "provider.pandora.config_entries.quality.option_descriptions.standard": "Always available, on any account.",
