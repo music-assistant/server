@@ -2,6 +2,14 @@
   "manifest": {
     "description": "Creates landmark fingerprints during playback for an opt-in song recognition service."
   },
+  "menu_actions": {
+    "recreate_fingerprint": {
+      "label": "Recreate fingerprint on next playback"
+    }
+  },
+  "config_actions": {
+    "recreate_fingerprint": "The fingerprint will be recreated on the next complete playback."
+  },
   "config_entries": {
     "upload_enabled": {
       "label": "Share fingerprints",
