@@ -235,8 +235,10 @@ async def test_dropouts_also_proposes_radio_and_live_sources_on_a_lossless_level
         CONF_RADIO_PLAYBACK_QUALITY: "follow_station",
         CONF_LIVE_SOURCE_PLAYBACK_QUALITY: live_value,
     }
-    # the real entries of the settings, without their advanced marking
+    # the real entries of the settings, without their advanced marking, and required: a
+    # cleared one would be reset to its default
     assert not any(entry.advanced for entry in step.entries)
+    assert all(entry.required for entry in step.entries if entry.type != ConfigEntryType.LABEL)
 
 
 async def test_dropouts_with_compressed_quality_proposes_live_sources(mass: MusicAssistant) -> None:

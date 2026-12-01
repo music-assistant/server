@@ -153,7 +153,7 @@ async def _offer_changes(
     entries = [
         ConfigEntry(key=hint_key, type=ConfigEntryType.LABEL),
         # what these depend on in the settings, such as the switch of their protocol, is not
-        # on this form
+        # on this form; required, as clearing one would reset it to its default instead
         *(
             replace(
                 entry,
@@ -161,6 +161,7 @@ async def _offer_changes(
                 depends_on_value=None,
                 depends_on_value_not=None,
                 advanced=False,
+                required=True,
             )
             for entry in changes
         ),
