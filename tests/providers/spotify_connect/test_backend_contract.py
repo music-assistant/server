@@ -1266,7 +1266,7 @@ def test_translate_event_maps_metadata_fields() -> None:
     assert metadata.artist == "Main Artist"
     assert metadata.album == "The Album"
     assert metadata.image_url == "http://img.invalid/c.jpg"
-    assert metadata.duration == 215
+    assert metadata.duration == 215.5
     assert metadata.position == 32.9
 
 

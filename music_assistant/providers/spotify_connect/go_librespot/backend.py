@@ -463,7 +463,7 @@ class GoLibrespotBackend(SpotifyConnectBackend):
                     artist=artists[0] if artists else None,
                     album=data.get("album_name"),
                     image_url=data.get("album_cover_url"),
-                    duration=duration_ms // 1000 if duration_ms else None,
+                    duration=duration_ms / 1000 if duration_ms else None,
                     position=int(data.get("position", 0)) / 1000,
                 ),
             )
