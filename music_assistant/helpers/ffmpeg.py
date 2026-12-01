@@ -137,9 +137,9 @@ class FFMpeg(AsyncProcess):
         # values; output_stream_info is informational (useful for logging / future UI use).
         self.input_stream_info: FFMpegStreamInfo | None = None
         self.output_stream_info: FFMpegStreamInfo | None = None
-        # Source duration in (whole) seconds as detected from the ffmpeg input log line,
+        # Source duration in seconds as detected from the ffmpeg input log line,
         # or None if not yet parsed / not reported (e.g. live radio streams).
-        self.parsed_duration: int | None = None
+        self.parsed_duration: float | None = None
         # ffmpeg only guessed the duration from the bitrate, as it does without a header
         self.duration_estimated = False
         self._stdin_feeder_task: asyncio.Task[None] | None = None
@@ -483,19 +483,19 @@ async def probe_audio_stream(
     return _parse_ffprobe_stream_info(stdout)
 
 
-def parse_ffmpeg_duration(line: str) -> int | None:
+def parse_ffmpeg_duration(line: str) -> float | None:
     """
     Extract the source duration in seconds from an ffmpeg 'Duration: ...' log line.
 
     :param line: A single ffmpeg stderr log line.
-    :returns: Duration in whole seconds, or None if the line does not contain
+    :returns: Duration in seconds, or None if the line does not contain
         a parseable duration (e.g. 'Duration: N/A' on live streams).
     """
     match = _FFMPEG_DURATION_RE.search(line)
     if not match:
         return None
     hours, minutes, seconds = match.groups()
-    return int(hours) * 3600 + int(minutes) * 60 + int(float(seconds))
+    return int(hours) * 3600 + int(minutes) * 60 + float(seconds)
 
 
 async def get_ffmpeg_stream(

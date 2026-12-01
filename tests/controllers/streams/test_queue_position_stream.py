@@ -139,7 +139,7 @@ def _url_controller() -> Any:
     protocol = MagicMock()
     protocol.config.get_value.side_effect = lambda _key, default=None: default
     protocol.flow_mode = False
-    protocol.output_codec = ContentType.FLAC
+    protocol.output_codec_for.return_value = ContentType.FLAC
     protocol.supports_feature.return_value = True
     mass.players.get_output_protocol.return_value = protocol
     mass.player_queues.get.return_value = SimpleNamespace(

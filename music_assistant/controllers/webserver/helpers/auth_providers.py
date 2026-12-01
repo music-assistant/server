@@ -13,6 +13,7 @@ from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any, Final, TypedDict, cast
 from urllib.parse import urlparse
 
+from aiohttp import ClientConnectorError
 from hass_client import HomeAssistantClient
 from hass_client.exceptions import BaseHassClientError
 from hass_client.utils import base_url, get_auth_url, get_token, get_websocket_url
@@ -27,6 +28,8 @@ from music_assistant.helpers.pkce import pkce_challenge
 from music_assistant.helpers.util import is_public_url, join_task
 
 if TYPE_CHECKING:
+    from hass_client.models import TokenDetails
+
     from music_assistant import MusicAssistant
     from music_assistant.controllers.webserver.auth import AuthenticationManager
     from music_assistant.controllers.webserver.helpers.login_flow import PendingLogin
@@ -736,29 +739,13 @@ class HomeAssistantOAuthProvider(LoginProvider):
         """
         if not (code := params.get("code")):
             raise AuthenticationFailed("No authorization code received")
-        ha_url = await self._get_external_ha_url()
-        if not ha_url:
-            raise AuthenticationFailed("Home Assistant URL not configured")
 
         try:
             # Use base_url of callback as client_id (same as HA provider does)
             client_id = base_url(pending.redirect_uri)
-
-            # Use hass_client's get_token utility - no client_secret needed!
-            try:
-                token_details = await get_token(
-                    ha_url, code, client_id=client_id, code_verifier=pending.idp_code_verifier
-                )
-            except Exception as token_error:
-                self.logger.error(
-                    "Failed to get token from HA: %s (client_id: %s, ha_url: %s)",
-                    token_error,
-                    client_id,
-                    ha_url,
-                )
-                raise AuthenticationFailed(
-                    "Home Assistant did not accept the sign-in"
-                ) from token_error
+            ha_url, token_details = await self._exchange_code(
+                code, client_id, pending.idp_code_verifier
+            )
 
             access_token = token_details.get("access_token")
             if not access_token:
@@ -867,6 +854,21 @@ class HomeAssistantOAuthProvider(LoginProvider):
         # Fallback to configured URL
         return ha_url
 
+    async def _get_code_exchange_ha_urls(self) -> list[str]:
+        """Return the Home Assistant URLs this server exchanges a sign-in code on, in order."""
+        if not (ha_url := self._ha_url):
+            return []
+        if "supervisor" not in ha_url.lower():
+            return [ha_url]
+        # the add-on runs on the Home Assistant host, where the internal URL is reachable
+        network_urls = await self._get_network_urls()
+        candidates = (
+            network_urls.get("internal"),
+            network_urls.get("external"),
+            network_urls.get("cloud"),
+        )
+        return list(dict.fromkeys(url for url in candidates if url))
+
     @property
     def _ha_url(self) -> str | None:
         """Return the Home Assistant URL the hass provider is configured with."""
@@ -902,6 +904,43 @@ class HomeAssistantOAuthProvider(LoginProvider):
             }
             self._network_urls_expires_at = time.monotonic() + HA_NETWORK_URLS_TTL
             return self._network_urls
+
+    async def _exchange_code(
+        self, code: str, client_id: str, code_verifier: str
+    ) -> tuple[str, TokenDetails]:
+        """
+        Exchange the code of a sign-in for Home Assistant tokens.
+
+        :param code: The authorization code of the sign-in.
+        :param client_id: The client_id the code was issued to.
+        :param code_verifier: The PKCE code verifier of the sign-in.
+        :return: The Home Assistant URL that accepted the code and the tokens it returned.
+        :raises AuthenticationFailed: If no Home Assistant URL is known or Home Assistant does
+            not accept the code.
+        """
+        ha_urls = await self._get_code_exchange_ha_urls()
+        for ha_url in ha_urls:
+            try:
+                # Use hass_client's get_token utility - no client_secret needed!
+                token_details = await get_token(
+                    ha_url, code, client_id=client_id, code_verifier=code_verifier
+                )
+            except Exception as token_error:
+                # a failed connection never reached Home Assistant, so the code is still unused
+                if isinstance(token_error, ClientConnectorError) and ha_url != ha_urls[-1]:
+                    self.logger.debug("Cannot reach Home Assistant on %s: %s", ha_url, token_error)
+                    continue
+                self.logger.error(
+                    "Failed to get token from HA: %s (client_id: %s, ha_url: %s)",
+                    token_error,
+                    client_id,
+                    ha_url,
+                )
+                raise AuthenticationFailed(
+                    "Home Assistant did not accept the sign-in"
+                ) from token_error
+            return ha_url, token_details
+        raise AuthenticationFailed("Home Assistant URL not configured")
 
     async def _fetch_ha_user_id_via_websocket(self, ha_url: str, access_token: str) -> str | None:
         """

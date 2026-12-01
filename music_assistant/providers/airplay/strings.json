@@ -108,6 +108,7 @@
     "connection_refused": "The device refused the connection. Run the setup for this player to pair it again.",
     "show_dashboard_failed": "Failed to show the dashboard on {0}.",
     "pairing_backoff": "The device is refusing new pairing attempts after too many tries. Restart the device, then start pairing once and wait for the pairing code.",
+    "pairing_refused": "The device refused the connection attempt for now. Try again in a moment.",
     "pairing_failed": "Pairing did not complete. Make sure the device is awake and reachable, then try again.",
     "pairing_wrong_pin": "The device rejected the pairing code. Start pairing again and enter the new code shown on its screen."
   },

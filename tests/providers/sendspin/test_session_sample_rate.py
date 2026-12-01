@@ -27,6 +27,7 @@ from music_assistant_models.streamdetails import StreamDetails
 
 from music_assistant.constants import (
     CONF_FLOW_MODE_SAMPLE_RATE,
+    CONF_PLAYBACK_QUALITY,
     FLOW_MODE_SAMPLE_RATE_48000,
     FLOW_MODE_SAMPLE_RATE_96000,
     FLOW_MODE_SAMPLE_RATE_BIT_PERFECT,
@@ -37,11 +38,7 @@ from music_assistant.controllers.streams import StreamsController
 from music_assistant.controllers.streams.audio import StreamsAudio
 from music_assistant.models.player import PlayerMedia
 from music_assistant.providers.sendspin.playback import SendspinPlaybackSession
-from music_assistant.providers.sendspin.player import (
-    CONF_PREFERRED_SENDSPIN_FORMAT,
-    SENDSPIN_FORMAT_AUTOMATIC,
-    SendspinPlayer,
-)
+from music_assistant.providers.sendspin.player import SendspinPlayer
 from music_assistant.providers.sendspin.provider import SendspinProvider
 from music_assistant.providers.squeezelite.bridge_role import SlimprotoBridgeRole
 from tests.common import MockProvider, attach_mock, mock_player_mass
@@ -71,43 +68,44 @@ FLAC_48K = SupportedAudioFormat(codec=AudioCodec.FLAC, channels=2, sample_rate=4
 FLAC_44K = SupportedAudioFormat(codec=AudioCodec.FLAC, channels=2, sample_rate=44100, bit_depth=16)
 FLAC_96K = SupportedAudioFormat(codec=AudioCodec.FLAC, channels=2, sample_rate=96000, bit_depth=24)
 OPUS_48K = SupportedAudioFormat(codec=AudioCodec.OPUS, channels=2, sample_rate=48000, bit_depth=16)
+PCM_96K = SupportedAudioFormat(codec=AudioCodec.PCM, channels=2, sample_rate=96000, bit_depth=24)
 # a member that stays in the group when its leader leaves
-_OTHER_MEMBER: tuple[list[SupportedAudioFormat], str, SupportedAudioFormat | None] = (
+_OTHER_MEMBER: tuple[list[SupportedAudioFormat], str | None, SupportedAudioFormat | None] = (
     [FLAC_48K, FLAC_44K],
-    SENDSPIN_FORMAT_AUTOMATIC,
+    None,
     None,
 )
-# per member, leader first: its formats, its configured format and the format it asks for
+# per member, leader first: its formats, its playback quality and the format it asks for
 _MEMBER_SET_UPS: dict[
-    str, list[tuple[list[SupportedAudioFormat], str, SupportedAudioFormat | None]]
+    str, list[tuple[list[SupportedAudioFormat], str | None, SupportedAudioFormat | None]]
 ] = {
     "48k leader, 44.1/48k member": [
-        ([FLAC_48K], SENDSPIN_FORMAT_AUTOMATIC, None),
-        ([FLAC_48K, FLAC_44K], SENDSPIN_FORMAT_AUTOMATIC, None),
+        ([FLAC_48K], None, None),
+        ([FLAC_48K, FLAC_44K], None, None),
     ],
     "member asks 48k of 96/48k": [
-        ([FLAC_48K], SENDSPIN_FORMAT_AUTOMATIC, None),
-        ([FLAC_96K, FLAC_48K], SENDSPIN_FORMAT_AUTOMATIC, FLAC_48K),
+        ([FLAC_48K], None, None),
+        ([FLAC_96K, FLAC_48K], None, FLAC_48K),
     ],
     "member asks 44.1k of 48/44.1k": [
-        ([FLAC_48K], SENDSPIN_FORMAT_AUTOMATIC, None),
-        ([FLAC_48K, FLAC_44K], SENDSPIN_FORMAT_AUTOMATIC, FLAC_44K),
+        ([FLAC_48K], None, None),
+        ([FLAC_48K, FLAC_44K], None, FLAC_44K),
     ],
     "hi-res member": [
-        ([FLAC_48K], SENDSPIN_FORMAT_AUTOMATIC, None),
-        ([FLAC_48K, FLAC_96K, FLAC_44K], SENDSPIN_FORMAT_AUTOMATIC, None),
+        ([FLAC_48K], None, None),
+        ([FLAC_48K, FLAC_96K, FLAC_44K], None, None),
     ],
-    "hand-picked 48k member of 96/48k": [
-        ([FLAC_48K, FLAC_44K], SENDSPIN_FORMAT_AUTOMATIC, None),
-        ([FLAC_96K, FLAC_48K], "flac:48000:16:2", None),
+    "compressed member of 96/48k FLAC and Opus": [
+        ([FLAC_48K, FLAC_44K], None, None),
+        ([FLAC_96K, FLAC_48K, OPUS_48K], "compressed", None),
     ],
-    "hand-picked 96k leader": [
-        ([FLAC_48K, FLAC_96K], "flac:96000:24:2", None),
-        ([FLAC_48K, FLAC_44K], SENDSPIN_FORMAT_AUTOMATIC, None),
+    "uncompressed leader of 48k FLAC and 96k PCM": [
+        ([FLAC_48K, PCM_96K], "lossless_uncompressed", None),
+        ([FLAC_48K, FLAC_44K], None, None),
     ],
     "lossy leader, hi-res member": [
-        ([OPUS_48K, FLAC_44K], SENDSPIN_FORMAT_AUTOMATIC, None),
-        ([FLAC_96K, FLAC_48K], SENDSPIN_FORMAT_AUTOMATIC, None),
+        ([OPUS_48K, FLAC_44K], None, None),
+        ([FLAC_96K, FLAC_48K], None, None),
     ],
 }
 
@@ -161,16 +159,22 @@ async def test_session_follows_first_track_rate() -> None:
     assert role.preferred_format == SendspinAudioFormat(44100, 16, 2)
 
 
-async def test_explicit_format_is_not_overridden() -> None:
-    """An explicitly configured Sendspin format wins over the session sample rate."""
-    player, role = _player([FLAC_44K, FLAC_48K], preferred_format="flac:48000:16:2")
+async def test_playback_quality_picks_the_codec_the_session_rate_plays_in() -> None:
+    """A level picks its codec out of the client's formats, at the session sample rate."""
+    pcm_44k = SupportedAudioFormat(
+        codec=AudioCodec.PCM, channels=2, sample_rate=44100, bit_depth=24
+    )
+    player, role = _player(
+        [FLAC_48K, FLAC_44K, PCM_96K, pcm_44k], playback_quality="lossless_uncompressed"
+    )
     session = _session(player, sample_rate=44100)
 
     await session._follow_session_sample_rate([PLAYER_ID])
     pcm_format, _ = session._select_session_pcm_formats()
 
-    assert pcm_format.sample_rate == 48000
-    assert role.preferred_format == SendspinAudioFormat(48000, 16, 2)
+    assert pcm_format.sample_rate == 44100
+    assert role.preferred_codec == AudioCodec.PCM
+    assert role.preferred_format == SendspinAudioFormat(44100, 24, 2)
 
 
 async def test_rate_missing_in_top_codec_keeps_client_default() -> None:
@@ -187,12 +191,12 @@ async def test_rate_missing_in_top_codec_keeps_client_default() -> None:
 
 
 def test_supported_rates_follow_the_codec_in_use() -> None:
-    """Only rates of the client's top codec, or of an explicit format, are reported."""
-    automatic, _ = _player([OPUS_48K, FLAC_44K])
-    explicit, _ = _player([OPUS_48K, FLAC_44K], preferred_format="flac:44100:16:2")
+    """Only rates of the codec of the playback quality, by default the top codec, are reported."""
+    by_default, _ = _player([OPUS_48K, FLAC_44K])
+    lossless, _ = _player([OPUS_48K, FLAC_44K], playback_quality="lossless_compressed")
 
-    assert automatic.supported_sample_rates == [(48000, 16)]
-    assert explicit.supported_sample_rates == [(44100, 16)]
+    assert by_default.supported_sample_rates == [(48000, 16)]
+    assert lossless.supported_sample_rates == [(44100, 16)]
 
 
 async def test_session_without_queue_item_returns_to_client_default() -> None:
@@ -209,9 +213,9 @@ async def test_session_without_queue_item_returns_to_client_default() -> None:
     assert role._state().preferred_format_override is None
 
 
-async def test_unlisted_explicit_format_reports_client_rates() -> None:
-    """An explicit format the client no longer lists does not limit the supported rates."""
-    player, _ = _player([FLAC_48K, FLAC_44K], preferred_format="flac:96000:24:2")
+async def test_level_the_client_does_not_offer_reports_its_top_codec_rates() -> None:
+    """A level whose codec the client does not offer reports the rates of the client's codec."""
+    player, _ = _player([FLAC_48K, FLAC_44K], playback_quality="compressed")
 
     assert player.supported_sample_rates == [(44100, 16), (48000, 16)]
 
@@ -309,10 +313,10 @@ async def test_group_of_48k_members_stays_at_48k() -> None:
 
 
 async def test_group_session_does_not_go_above_the_track_rate() -> None:
-    """A member with a configured 96 kHz format does not lift a 44.1 kHz track above 48 kHz."""
+    """A member whose level only plays 96 kHz does not lift a 44.1 kHz track above 48 kHz."""
     leader, _ = _player([FLAC_48K])
     member, member_role = _player(
-        [FLAC_48K, FLAC_96K], player_id=MEMBER_ID, preferred_format="flac:96000:24:2"
+        [FLAC_48K, PCM_96K], player_id=MEMBER_ID, playback_quality="lossless_uncompressed"
     )
     _group(leader, member)
     session = _session(leader, sample_rate=44100)
@@ -355,9 +359,9 @@ async def test_lossy_member_counts_with_at_most_48k(monkeypatch: pytest.MonkeyPa
     assert pcm_format.sample_rate == 48000
 
 
-async def test_hand_picked_leader_format_does_not_cap_the_group() -> None:
-    """A leader with a configured 48 kHz format keeps it, while the group runs at 96 kHz."""
-    leader, leader_role = _player([FLAC_48K, FLAC_96K], preferred_format="flac:48000:16:2")
+async def test_compressed_leader_does_not_cap_the_group() -> None:
+    """A leader set to the compressed level plays Opus at 48 kHz, while the group runs at 96 kHz."""
+    leader, leader_role = _player([FLAC_48K, FLAC_96K, OPUS_48K], playback_quality="compressed")
     member, _ = _player([FLAC_48K, FLAC_96K], player_id=MEMBER_ID)
     _group(leader, member)
     session = _session(leader, sample_rate=96000)
@@ -365,6 +369,7 @@ async def test_hand_picked_leader_format_does_not_cap_the_group() -> None:
     await session._follow_session_sample_rate([PLAYER_ID, MEMBER_ID])
     pcm_format, _ = session._select_session_pcm_formats()
 
+    assert leader_role.preferred_codec == AudioCodec.OPUS
     assert leader_role.preferred_format == SendspinAudioFormat(48000, 16, 2)
     assert pcm_format.sample_rate == 96000
 
@@ -704,7 +709,7 @@ def _player(
     formats: list[SupportedAudioFormat],
     *,
     player_id: str = PLAYER_ID,
-    preferred_format: str = SENDSPIN_FORMAT_AUTOMATIC,
+    playback_quality: str | None = None,
     flow_mode: str = FLOW_MODE_SAMPLE_RATE_SMART,
 ) -> tuple[SendspinPlayer, PlayerV1Role]:
     """Build an un-initialized SendspinPlayer around a real player role."""
@@ -722,7 +727,7 @@ def _player(
         return_value=MagicMock(enabled=False)
     )
     config_values = {
-        CONF_PREFERRED_SENDSPIN_FORMAT: preferred_format,
+        CONF_PLAYBACK_QUALITY: playback_quality,
         CONF_FLOW_MODE_SAMPLE_RATE: flow_mode,
     }
     player = SendspinPlayer.__new__(SendspinPlayer)
@@ -743,27 +748,30 @@ def _player(
     player.mass = MagicMock()
     player.mass.streams.audio = audio
     player.mass.players.get_player.return_value = player
+    player.mass.config.get_protocol_value.side_effect = lambda _protocol_id, key, default=None: (
+        config_values.get(key, default)
+    )
     return player, role
 
 
 def _group_of(
-    members: list[tuple[list[SupportedAudioFormat], str, SupportedAudioFormat | None]],
+    members: list[tuple[list[SupportedAudioFormat], str | None, SupportedAudioFormat | None]],
     modes: list[str],
 ) -> list[SendspinPlayer]:
     """
     Return the players of a new group set up as described, leader first.
 
-    :param members: Per player its formats, its configured format and the format it asks for.
+    :param members: Per player its formats, its playback quality and the format it asks for.
     :param modes: Per player its sample rate setting.
     """
     players = []
-    for index, ((formats, preferred_format, requested), mode) in enumerate(
+    for index, ((formats, playback_quality, requested), mode) in enumerate(
         zip(members, modes, strict=True)
     ):
         player, role = _player(
             formats,
             player_id=f"client-{index}",
-            preferred_format=preferred_format,
+            playback_quality=playback_quality,
             flow_mode=mode,
         )
         if requested is not None:

@@ -23,7 +23,6 @@ from music_assistant_models.enums import (
 from music_assistant_models.errors import MusicAssistantError
 
 from music_assistant.constants import (
-    CONF_ENTRY_PREFER_WAV_FOR_LIVE_SOURCES_DEFAULT_ENABLED,
     CONF_ENTRY_SYNC_ADJUST,
     VERBOSE_LOG_LEVEL,
     PlaybackQuality,
@@ -39,8 +38,10 @@ from .constants import (
     CONF_ENTRY_VISUALIZATION,
     CONF_STORED_POWER,
     CONF_STORED_VOLUME,
+    LOW_SAMPLE_RATES,
     REPEATMODE_BY_LMS_VALUE,
     REPEATMODE_MAP,
+    SAMPLE_RATES,
     STATE_MAP,
 )
 
@@ -115,16 +116,21 @@ class SqueezelitePlayer(PlayerProtocol):
         else:
             self._attr_supported_features.add(PlayerFeature.POWER)
         max_sr = int(self.client.max_sample_rate)
+        # the lower rates only for a player that cannot play 44.1 kHz: every other player
+        # keeps getting lower rate sources resampled to 44.1 kHz and up
+        sample_rates = SAMPLE_RATES if max_sr >= 44100 else LOW_SAMPLE_RATES
         self._attr_supported_sample_rates = [
-            (sr, bd)
-            for sr in (44100, 48000, 88200, 96000, 176400, 192000)
-            if sr <= max_sr
-            for bd in (16, 24)
+            (sr, bd) for sr in sample_rates if sr <= max_sr for bd in (16, 24)
         ]
 
     @property
     def default_playback_quality(self) -> PlaybackQuality:
         """Return the playback quality level to use when the user picked none."""
+        return PlaybackQuality.LOSSLESS_UNCOMPRESSED
+
+    @property
+    def default_live_source_quality(self) -> PlaybackQuality:
+        """Return the uncompressed level, which plays a live source with the shortest delay."""
         return PlaybackQuality.LOSSLESS_UNCOMPRESSED
 
     async def on_config_updated(self) -> None:
@@ -200,7 +206,6 @@ class SqueezelitePlayer(PlayerProtocol):
             CONF_ENTRY_SYNC_ADJUST,
             CONF_ENTRY_DISPLAY,
             CONF_ENTRY_VISUALIZATION,
-            CONF_ENTRY_PREFER_WAV_FOR_LIVE_SOURCES_DEFAULT_ENABLED,
         ]
 
     async def volume_set(self, volume_level: int) -> None:
@@ -367,6 +372,8 @@ class SqueezelitePlayer(PlayerProtocol):
     ) -> None:
         """Handle playback of an url on the slimproto player."""
         mime_type = get_mime_type(url.rsplit(".", maxsplit=1)[-1].split("?", maxsplit=1)[0])
+        # the whole track, to match the position in the track that is reported
+        duration = media.duration or media.stream_duration
         # MediaMetadata has no source and queue item ids; they ride along so
         # current_media can be restored from the client
         metadata = cast(
@@ -377,8 +384,7 @@ class SqueezelitePlayer(PlayerProtocol):
                 "album": media.album,
                 "artist": media.artist,
                 "image_url": media.image_url,
-                # the whole track, to match the position in the track that is reported
-                "duration": media.duration or media.stream_duration,
+                "duration": None if duration is None else round(duration),
                 "source_id": media.source_id,
                 "queue_item_id": media.queue_item_id,
             },
@@ -393,7 +399,7 @@ class SqueezelitePlayer(PlayerProtocol):
         )
         output_threshold = 1 if low_latency_stream else 20
         # the stream buffer (KB) has to fill from the audio a stream hands over at once when
-        # it starts (REALTIME_BURST), also for a quiet passage in FLAC, or the player only
+        # it starts (STREAM_HEAD_START), also for a quiet passage in FLAC, or the player only
         # starts seconds later
         stream_threshold = 64
         await self.client.play_url(

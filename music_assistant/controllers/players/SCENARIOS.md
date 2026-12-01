@@ -1923,10 +1923,10 @@ to switch on, and Den is a member again once it has stopped (GROUP-25).
 
 ### GROUP-38 · A group that only reads as playing is started on all its members
 
-Downstairs plays on Kitchen and Office, without Den, whose plug works again. Kitchen and Office
-play the track out, or Kitchen plays something of its own instead: Downstairs still reads as
-playing while its queue does not play. A resume of its queue switches Den's plug on, and
-Downstairs plays on all three once Den has started up.
+Downstairs plays on Kitchen and Office, without Den, whose plug works again. Kitchen plays
+something of its own instead, or, for a sync group, Kitchen and Office play the track out:
+Downstairs still reads as playing while its queue does not play. A resume of its queue switches
+Den's plug on, and Downstairs plays on all three once Den has started up.
 
 - End-to-end: **possible with** a power control the lab can switch and can make refuse.
 - Proven by: `test_group_power_on.py::test_a_resume_of_a_group_that_still_reads_as_playing_waits_for_its_members`
@@ -2091,13 +2091,14 @@ and Den. A play on Downstairs plays on from where the music stopped.
   - `test_group_stop.py::test_a_powered_sync_group_that_is_stopped_between_two_leaders_stays_on_and_silent`
   - `test_group_stop.py::test_a_sync_group_stopped_between_two_leaders_plays_on_from_there_when_it_is_played`
 
-### GROUP-69 · A group whose music just ended lets its members go when it is stopped
+### GROUP-69 · A group whose speakers just stopped lets them go when it is stopped
 
-Downstairs, a sync group or a universal group of Kitchen and Office, plays its music to the end and
-holds its members for 10 s more. When Downstairs or Office is stopped in that time, or Downstairs
-is ungrouped, Kitchen and Office are free at once. Music that is played on Office in that time
-starts at once when Downstairs is a sync group with a fixed member list: Downstairs lets Office go
-first.
+Downstairs, a sync group or a universal group of Kitchen and Office, is idle as soon as both have
+stopped playing it, and holds them for 10 s more: a sync group once its music has ended, a
+universal group while its stream still runs. When Downstairs or Office is stopped in that time, or
+Downstairs is ungrouped, Kitchen and Office are free at once. Music that is played on Office in
+that time starts at once when Downstairs is a sync group with a fixed member list: Downstairs lets
+Office go first.
 
 - End-to-end: **yes**. Two virtual Squeezelite players.
 - Proven by:
@@ -2819,6 +2820,18 @@ and shows as paused as a speaker without a pause of its own does; play plays the
   - `tests/providers/sonos/test_player.py::test_a_speaker_stops_on_a_pause_it_could_not_resume`
   - `tests/providers/dlna/test_lifecycle.py::test_a_renderer_set_to_stop_for_a_pause_stops_on_a_pause`
   - `tests/providers/musiccast/test_player.py::test_a_zone_that_plays_from_music_assistant_stops_on_a_pause`
+
+### PAUSE-23 · A playing player stays playing through an announcement until its music is back
+
+A speaker plays a track of its queue with a sleep timer to the end of the track, and an
+announcement plays on it. The speaker takes a second and a half to start the music again after the
+clip. The player and its queue stay playing all along: clients never see them go idle, not for the
+clip and not while the music starts again, and the sleep timer stays set.
+
+- End-to-end: **possible with** a player of the lab that plays an announcement while it plays a
+  track of its queue.
+- Proven by:
+  `test_announcements.py::test_a_player_stays_playing_while_its_music_starts_again_after_an_announcement`
 
 ## A live source that pauses
 

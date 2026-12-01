@@ -2382,3 +2382,27 @@ def test_media_item_to_playlist_item_keeps_every_instance_of_a_domain() -> None:
         "opensubsonic--userA",
         "opensubsonic--userB",
     }
+
+
+@pytest.mark.parametrize(("duration", "length"), [(240, "240"), (240.0, "240"), (240.6, "241")])
+def test_media_item_to_playlist_item_writes_whole_seconds(duration: float, length: str) -> None:
+    """A playlist holds whole seconds: a whole duration as it is, a fraction rounded."""
+    track = Track(
+        item_id="abc123",
+        provider="spotify",
+        name="Everything In Its Right Place",
+        duration=duration,
+        provider_mappings={
+            ProviderMapping(
+                item_id="abc123",
+                provider_domain="spotify",
+                provider_instance="spotify_1",
+                audio_format=AudioFormat(content_type=ContentType.FLAC),
+            ),
+        },
+    )
+
+    playlist_item = media_item_to_playlist_item(track)
+
+    assert playlist_item.length == length
+    assert f"#EXTINF:{length}," in generate_m3u("Kid A", [playlist_item])
