@@ -2316,10 +2316,18 @@ class MusicProvider(MediaCatalogMixin, RecommendationsMixin, AudioStreamMixin, P
                             prov_map.in_library = True
                         library_item = await self.mass.music.podcasts.add_item_to_library(prov_item)
                         db_id = int(library_item.item_id)
-                    elif self._library_item_needs_update(sync_details, prov_item) or (
+                    elif (
+                        self._library_item_needs_update(sync_details, prov_item)
                         # the genre scan drops any genre link missing from the saved
                         # genres, so new provider genres must be saved to keep their links
-                        not set(prov_item.metadata.genres or ()) <= sync_details.genres
+                        or not set(prov_item.metadata.genres or ()) <= sync_details.genres
+                        # the service's episode count changed
+                        or self.mass.music.podcasts.episode_count_to_store(
+                            sync_details.total_episodes,
+                            prov_item.total_episodes,
+                            sync_details.provider_mappings,
+                        )
+                        != sync_details.total_episodes
                     ):
                         library_item = await self.mass.music.podcasts.update_item_in_library(
                             sync_details.item_id, prov_item

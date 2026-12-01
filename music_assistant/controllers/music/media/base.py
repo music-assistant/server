@@ -324,6 +324,7 @@ class PodcastSyncDetails(LibraryItemSyncDetails):
     """Lightweight sync snapshot of a library podcast."""
 
     genres: set[str]
+    total_episodes: int
 
 
 _RANDOM_ORDER_PRIME: Final[int] = (1 << 31) - 1

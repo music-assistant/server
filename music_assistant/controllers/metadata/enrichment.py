@@ -834,6 +834,7 @@ class MetadataEnrichmentMixin:
         # prefer local providers over online providers
         unique_keys: set[str] = set()
         prov_images: UniqueList[MediaItemImage] | None = None
+        episode_count = 0
         for prov_mapping in sorted(
             podcast.provider_mappings, key=lambda x: x.priority, reverse=True
         ):
@@ -856,13 +857,15 @@ class MetadataEnrichmentMixin:
                 podcast.metadata.update(prov_item.metadata)
                 if podcast.publisher is None and prov_item.publisher:
                     podcast.publisher = prov_item.publisher
-                if not podcast.total_episodes and prov_item.total_episodes:
-                    podcast.total_episodes = prov_item.total_episodes
+                episode_count = max(episode_count, prov_item.total_episodes or 0)
 
         # no way to select a cover for podcasts, so replace rather than merge the
         # images to keep it in sync with the provider; revisit if a picker is added
         if prov_images is not None:
             podcast.metadata.images = prov_images
+        # the details a refresh reads may be cached, so only the sync lowers the count
+        if episode_count > (podcast.total_episodes or 0):
+            podcast.total_episodes = episode_count
 
         # update final item in library database
         # set timestamp, used to determine when this function was last called
