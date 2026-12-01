@@ -63,7 +63,6 @@ from .constants import (
     CONF_PAIRING_PIN,
     CONF_PASSWORD_INVALID,
     CONF_RAOP_CREDENTIALS,
-    CONF_REMOVE_PASSWORD,
     CONF_STORED_VOLUME,
     CONF_STREAMING_MODE,
     FALLBACK_VOLUME,
@@ -1562,17 +1561,15 @@ class AirPlayPlayer(PlayerProtocol):
         The two are evaluated independently: a device that is already paired can
         still be missing its password (or have had it rejected), which is exactly
         the state a receiver ends up in when it gains password protection after
-        it was set up. A stored password the device does not announce is offered
-        for removal.
+        it was set up.
 
         :param session: The setup flow session used to interact with the user.
         :param collected: The values collected so far; updated in place.
         """
-        # Taken before the pairing so a password entered in this run is not offered for removal.
-        # Never cleared unasked: a device can enforce a password it does not announce.
-        offer_removal = (
-            bool(self.device_password) and not self.password_required and not self.password_invalid
-        )
+        if self.device_password and not self.password_required:
+            # A leftover password the device does not ask for. One it enforces without
+            # announcing is rejected on the next connect and asked for again.
+            self.mass.config.set_protocol_value(self.protocol_id, CONF_PASSWORD, None)
         if (
             self.carries_home_theater
             and self.setup_reason == "pairing_required"
@@ -1583,12 +1580,10 @@ class AirPlayPlayer(PlayerProtocol):
             # the speakers of a set take no pairing, only the password stored on the set
             if self.needs_password_setup:
                 await self._ask_device_password(session)
-        else:
-            password_collected = await self._run_protocol_pairing(session, collected)
-            if not password_collected and self.needs_password_setup:
-                await self._ask_device_password(session)
-        if offer_removal and await self._offer_password_removal(session):
-            self.mass.config.set_protocol_value(self.protocol_id, CONF_PASSWORD, None)
+            return
+        password_collected = await self._run_protocol_pairing(session, collected)
+        if not password_collected and self.needs_password_setup:
+            await self._ask_device_password(session)
 
     async def _run_protocol_pairing(
         self, session: SetupSession, collected: dict[str, ConfigValueType]
@@ -1743,21 +1738,6 @@ class AirPlayPlayer(PlayerProtocol):
             step_id="homepods_only_offer",
         )
         return bool(values[CONF_HOMEPODS_ONLY])
-
-    async def _offer_password_removal(self, session: SetupSession) -> bool:
-        """Ask whether to remove the stored password of a device that announces none."""
-        values = await session.form(
-            [
-                ConfigEntry(
-                    key=CONF_REMOVE_PASSWORD,
-                    type=ConfigEntryType.BOOLEAN,
-                    default_value=False,
-                    category="protocol_generic",
-                )
-            ],
-            step_id="password_removal_offer",
-        )
-        return bool(values[CONF_REMOVE_PASSWORD])
 
     async def _prepare_streaming_pairing(
         self, protocol: StreamingProtocol, *, pin_pairing: bool

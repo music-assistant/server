@@ -28,7 +28,6 @@ from music_assistant.providers.airplay.constants import (
     CONF_PAIRING_PASSWORD,
     CONF_PAIRING_PIN,
     CONF_RAOP_CREDENTIALS,
-    CONF_REMOVE_PASSWORD,
 )
 from music_assistant.providers.airplay.control_player import AirPlayControlPlayer
 from music_assistant.providers.airplay.player import AirPlayPlayer
@@ -774,8 +773,8 @@ async def test_ready_player_is_not_asked_for_a_password() -> None:
     pairing_cls.assert_not_called()
 
 
-async def test_stored_password_of_an_unprotected_device_can_be_removed() -> None:
-    """A password stored for a device that announces none is offered for removal."""
+async def test_stored_password_of_an_unprotected_device_is_removed() -> None:
+    """Running the setup drops a password stored for a device that announces none."""
 
     async def finish(_session: SetupSession, _values: dict[str, Any]) -> dict[str, str]:
         return {"player_id": "test_player"}
@@ -787,48 +786,8 @@ async def test_stored_password_of_an_unprotected_device_can_be_removed() -> None
 
     with patch(_PAIRING_TARGET):
         task = asyncio.create_task(player.run_setup_flow(session))
-        await _pump(session, task, lambda _step: {CONF_REMOVE_PASSWORD: True})
+        await _wait_for(lambda: session.finished)
+        await task
 
-    forms = [step.step_id for step in _published_steps(mass) if step.type == FlowStepType.FORM]
-    assert forms == ["password_removal_offer"]
+    assert not [step for step in _published_steps(mass) if step.type == FlowStepType.FORM]
     assert player.device_password is None
-
-
-async def test_declined_password_removal_keeps_the_stored_password() -> None:
-    """Skipping the removal offer keeps the stored password."""
-
-    async def finish(_session: SetupSession, _values: dict[str, Any]) -> dict[str, str]:
-        return {"player_id": "test_player"}
-
-    session, mass = _make_session(finish)
-    player = _streaming_player(flags="0x4")
-    player._store_device_password("hunter2")
-
-    with patch(_PAIRING_TARGET):
-        task = asyncio.create_task(player.run_setup_flow(session))
-        await _pump(session, task, lambda _step: {CONF_REMOVE_PASSWORD: False})
-
-    forms = [step.step_id for step in _published_steps(mass) if step.type == FlowStepType.FORM]
-    assert forms == ["password_removal_offer"]
-    assert player.device_password == "hunter2"
-
-
-async def test_password_reentered_in_the_same_run_is_not_offered_for_removal() -> None:
-    """A rejected password entered again during the flow is not offered for removal right after."""
-
-    async def finish(_session: SetupSession, _values: dict[str, Any]) -> dict[str, str]:
-        return {"player_id": "test_player"}
-
-    session, mass = _make_session(finish)
-    # a device that enforces a password it does not announce
-    player = _streaming_player(flags="0x4")
-    player._store_device_password("old")
-    player.set_password_invalid(True)
-
-    with patch(_PAIRING_TARGET):
-        task = asyncio.create_task(player.run_setup_flow(session))
-        await _pump(session, task, lambda _step: {CONF_PAIRING_PASSWORD: "hunter2"})
-
-    forms = [step.step_id for step in _published_steps(mass) if step.type == FlowStepType.FORM]
-    assert forms == ["pair_password"]
-    assert player.device_password == "hunter2"

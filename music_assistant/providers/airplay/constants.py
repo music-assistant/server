@@ -393,7 +393,6 @@ CONF_PAIRING_PASSWORD: Final[str] = "pairing_password"  # noqa: S105 - config ke
 CONF_COMPANION_PAIRING_PIN: Final[str] = "companion_pairing_pin"
 CONF_MRP_PAIRING_PIN: Final[str] = "mrp_pairing_pin"
 CONF_PAIR_NOW: Final[str] = "pair_now"
-CONF_REMOVE_PASSWORD: Final[str] = "remove_password"  # noqa: S105 - config key
 
 FALLBACK_VOLUME: Final[int] = 20
 AIRPLAY_VOLUME_MUTE: Final[float] = -144.0
