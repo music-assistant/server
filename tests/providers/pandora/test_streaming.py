@@ -4,16 +4,17 @@ from __future__ import annotations
 
 import asyncio
 import base64
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Callable
 from typing import Any, Self
 from unittest.mock import AsyncMock, Mock
 
 import aiohttp
 import pytest
 from music_assistant_models.enums import ContentType, StreamType
-from music_assistant_models.errors import AudioError, MediaNotFoundError
+from music_assistant_models.errors import AudioError
 from music_assistant_models.streamdetails import StreamDetails
 
+from music_assistant.constants import STREAM_STALL_TIMEOUT
 from music_assistant.providers.pandora import streaming as streaming_module
 from music_assistant.providers.pandora.constants import NO_STREAM_TAKEOVER, PLAYBACK_SOURCE_ENDPOINT
 from music_assistant.providers.pandora.provider import PandoraProvider, StreamViolationError
@@ -88,9 +89,9 @@ def test_decode_xor_key_validates_base64() -> None:
     raw = bytes(range(64))
     encoded = base64.b64encode(raw).decode("ascii")
     assert decode_xor_key(encoded) == raw
-    with pytest.raises(MediaNotFoundError):
+    with pytest.raises(AudioError):
         decode_xor_key("")
-    with pytest.raises(MediaNotFoundError):
+    with pytest.raises(AudioError):
         decode_xor_key("not-valid-base64!!!")
 
 
@@ -166,6 +167,7 @@ async def test_get_stream_details_requests_playback_source_with_listener_id() ->
         "item_id": "TR:16611283",
         "url": "https://audio-iad1.pandora.com/access/?token=abc",
         "key": key_b64,
+        "encoding": "aacplus",
     }
 
 
@@ -192,14 +194,14 @@ async def test_get_stream_details_without_key_returns_http_stream() -> None:
 
 
 async def test_get_stream_details_rejects_missing_url_or_bad_key() -> None:
-    """Missing audioUrl or invalid base64 key fails loudly with MediaNotFoundError."""
+    """Missing audioUrl or invalid base64 key fails loudly with AudioError."""
     provider = _provider()
 
     async def _missing_url(*args: Any, **kwargs: Any) -> dict[str, Any]:  # noqa: ARG001
         return {"item": {"duration": 180}}
 
     provider._api_request = _missing_url  # type: ignore[method-assign]
-    with pytest.raises(MediaNotFoundError):
+    with pytest.raises(AudioError):
         await provider.streaming_manager.get_stream_details("TR:NOURL")
 
     async def _bad_key(*args: Any, **kwargs: Any) -> dict[str, Any]:  # noqa: ARG001
@@ -211,7 +213,7 @@ async def test_get_stream_details_rejects_missing_url_or_bad_key() -> None:
         }
 
     provider._api_request = _bad_key  # type: ignore[method-assign]
-    with pytest.raises(MediaNotFoundError):
+    with pytest.raises(AudioError):
         await provider.streaming_manager.get_stream_details("TR:BADKEY")
 
 
@@ -423,8 +425,14 @@ def _encrypted_stream(
 ) -> tuple[PandoraProvider, _StreamSession, StreamDetails, AsyncMock]:
     """Build a provider streaming the given CDN responses in 80-byte windows, without waiting."""
     monkeypatch.setattr(streaming_module, "_RANGE_WINDOW", 80)
-    sleep = AsyncMock()
+    clock = [0.0]
+
+    async def _advance(delay: float) -> None:
+        clock[0] += delay
+
+    sleep = AsyncMock(side_effect=_advance)
     monkeypatch.setattr(asyncio, "sleep", sleep)
+    monkeypatch.setattr(streaming_module, "monotonic", lambda: clock[0])
     provider = _provider()
     session = _StreamSession(responses)
     provider.http_session = session  # type: ignore[assignment]
@@ -506,7 +514,7 @@ async def test_a_long_retry_after_ends_the_track(monkeypatch: pytest.MonkeyPatch
     """Nothing is sent into a wait too long to play through."""
     limited = _StreamResponse(429, headers={"Retry-After": "600"})
     provider, session, details, _ = _encrypted_stream(monkeypatch, [limited])
-    with pytest.raises(AudioError, match="600"):
+    with pytest.raises(AudioError, match="in time"):
         await _read(provider, details)
     assert len(session.requests) == 1
 
@@ -628,6 +636,7 @@ async def test_a_refreshed_url_without_a_key_is_not_decrypted(
         return_value={"item": {"audioUrl": "https://audio/x"}}
     )
     assert await _read(provider, details) == _PLAIN
+    assert "key" not in details.data
 
 
 async def test_a_416_on_the_first_request_is_an_error(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -649,14 +658,99 @@ async def test_a_short_retry_after_does_not_shorten_the_backoff(
     sleep.assert_awaited_once_with(2.0)
 
 
-async def test_waits_stay_below_the_stall_limit(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize(
+    "answer",
+    [
+        lambda: _StreamResponse(503),
+        lambda: _StreamResponse(503, headers={"Retry-After": "15"}),
+        lambda: _StreamResponse(206, [TimeoutError()]),
+        lambda: _StreamResponse(206, [aiohttp.SocketTimeoutError()]),
+        lambda: _StreamResponse(206, []),
+    ],
+    ids=["503", "Retry-After", "timeout", "socket timeout", "no data"],
+)
+async def test_waits_stay_below_the_stall_limit(
+    monkeypatch: pytest.MonkeyPatch, answer: Callable[[], _StreamResponse]
+) -> None:
     """Core drops a stream that stays silent for 20 seconds, so waiting longer is pointless."""
     provider, _, details, sleep = _encrypted_stream(
-        monkeypatch, [_StreamResponse(503) for _ in range(7)]
+        monkeypatch, [_part(0, 80), *[answer() for _ in range(9)]]
     )
     with pytest.raises(AudioError):
         await _read(provider, details)
-    assert sum(call.args[0] for call in sleep.await_args_list) < 20
+    assert sum(call.args[0] for call in sleep.await_args_list) < STREAM_STALL_TIMEOUT
+
+
+def test_a_silent_connection_is_retried_before_core_gives_up() -> None:
+    """A read that times out after core dropped the stream is never retried."""
+    timeout = streaming_module._STREAM_TIMEOUT
+    assert timeout.connect is not None
+    assert timeout.sock_read is not None
+    first_retry = streaming_module._STALL_DELAYS[0]
+    assert timeout.connect + timeout.sock_read + first_retry < STREAM_STALL_TIMEOUT
+
+
+@pytest.mark.parametrize("error", [aiohttp.SocketTimeoutError, aiohttp.ConnectionTimeoutError])
+async def test_aiohttp_timeouts_are_stalls(
+    monkeypatch: pytest.MonkeyPatch, error: type[Exception]
+) -> None:
+    """They are connection errors too, but a stall needs the longer wait."""
+    provider, _, details, sleep = _encrypted_stream(
+        monkeypatch, [_StreamResponse(206, [error()]), _part(0, 80), _part(80, 160)]
+    )
+    assert await _read(provider, details) == _PLAIN
+    sleep.assert_awaited_once_with(2.0)
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [_StreamResponse(206, []), _StreamResponse(204), _part(80, 100, "*")],
+    ids=["empty 206", "204", "short 206"],
+)
+async def test_an_unknown_size_ends_only_past_the_end(
+    monkeypatch: pytest.MonkeyPatch, answer: _StreamResponse
+) -> None:
+    """Without a size, an empty or short answer says nothing about the end of the file."""
+    start = 100 if answer.status == 206 and answer.headers else 80
+    parts = [_part(start, min(start + 80, 160), "*"), _StreamResponse(416)]
+    provider, _, details, _ = _encrypted_stream(monkeypatch, [_part(0, 80, "*"), answer, *parts])
+    assert await _read(provider, details) == _PLAIN
+
+
+async def test_busy_answers_do_not_add_up_over_a_track(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A full window in between means the CDN recovered."""
+    responses = [_StreamResponse(503), _StreamResponse(503), _part(0, 80)]
+    responses += [_StreamResponse(503), _StreamResponse(503), _part(80, 160)]
+    provider, _, details, _ = _encrypted_stream(monkeypatch, responses)
+    assert await _read(provider, details) == _PLAIN
+
+
+async def test_a_different_file_is_refused(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Its bytes would be spliced into the middle of the other one."""
+    provider, _, details, _ = _encrypted_stream(
+        monkeypatch, [_part(0, 80), _part(80, 160, total=200)]
+    )
+    with pytest.raises(AudioError, match="different file"):
+        await _read(provider, details)
+
+
+async def test_a_changed_encoding_is_refused(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The decoder was opened for the first encoding."""
+    provider, _, details, _ = _encrypted_stream(monkeypatch, [_StreamResponse(403)])
+    details.data["encoding"] = "aacplus"
+    item = {"audioUrl": "https://audio/x", "key": "AQID", "encoding": "mp3-hifi"}
+    provider._api_request = AsyncMock(return_value={"item": item})  # type: ignore[method-assign]
+    with pytest.raises(AudioError, match="encoding"):
+        await _read(provider, details)
+
+
+async def test_resolved_details_carry_the_encoding() -> None:
+    """A refresh compares against it."""
+    provider = _provider()
+    item = {"audioUrl": "https://audio/x", "key": "AQID", "encoding": "aacplus"}
+    provider._api_request = AsyncMock(return_value={"item": item})  # type: ignore[method-assign]
+    details = await provider.streaming_manager.get_stream_details("TR:1")
+    assert details.data["encoding"] == "aacplus"
 
 
 async def test_a_malformed_response_does_not_expose_the_url(
@@ -670,6 +764,7 @@ async def test_a_malformed_response_does_not_expose_the_url(
         await _read(provider, details)
     assert "secret-sig" not in str(exc_info.value)
     assert exc_info.value.__cause__ is None
+    assert exc_info.value.__suppress_context__ or exc_info.value.__context__ is None
 
 
 @pytest.mark.parametrize("error", [aiohttp.ConnectionTimeoutError, aiohttp.ClientPayloadError])
@@ -685,6 +780,7 @@ async def test_exhausted_retries_do_not_expose_the_url(
     with pytest.raises(AudioError) as exc_info:
         await _read(provider, details)
     assert exc_info.value.__cause__ is None
+    assert exc_info.value.__suppress_context__ or exc_info.value.__context__ is None
     assert "secret-sig" not in str(exc_info.value)
 
 
@@ -731,3 +827,16 @@ async def test_a_violation_while_refreshing_is_named(monkeypatch: pytest.MonkeyP
     )
     with pytest.raises(AudioError, match="Take over stream"):
         await _read(provider, details)
+
+
+async def test_time_spent_playing_is_not_silence(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The stream waits for the player most of the time, and a retry late in a track is fine."""
+    provider, _, details, sleep = _encrypted_stream(
+        monkeypatch, [_part(0, 80), _StreamResponse(503), _part(80, 160)]
+    )
+    received = b""
+    async for chunk in provider.get_audio_stream(details):
+        received += chunk
+        await asyncio.sleep(100)
+    assert received == _PLAIN
+    assert [call.args[0] for call in sleep.await_args_list] == [100, 2.0, 100]

@@ -214,3 +214,22 @@ async def test_only_starting_a_station_takes_the_stream_over() -> None:
         ADD_FEEDBACK_ENDPOINT: NO_STREAM_TAKEOVER,
         DELETE_FEEDBACK_ENDPOINT: NO_STREAM_TAKEOVER,
     }
+
+
+async def test_a_later_fragment_does_not_take_the_stream_over() -> None:
+    """Only the first fragment of a station is a start the user asked for."""
+    provider = _provider()
+    request = AsyncMock(
+        side_effect=lambda *_, **__: {"tracks": [{"pandoraId": "TR:1", "audioURL": "u"}]}
+    )
+    provider._api_request = request  # type: ignore[method-assign]
+    await provider.get_dynamic_radio_tracks("station")
+    await provider.get_stream_details("TR:1", MediaType.TRACK)
+    await provider.get_dynamic_radio_tracks("station")
+    reasons = [call.kwargs["exhausted_retry_reasons"] for call in request.await_args_list]
+    assert reasons == [frozenset(), NO_STREAM_TAKEOVER]
+
+
+def test_an_account_streams_once_at_a_time() -> None:
+    """Pandora allows one stream per account."""
+    assert _provider().max_concurrent_streams == 1

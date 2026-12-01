@@ -7,11 +7,12 @@ import base64
 import binascii
 import time
 import uuid
+from time import monotonic
 from typing import TYPE_CHECKING, Any
 
 import aiohttp
 from music_assistant_models.enums import ContentType, MediaType, StreamType
-from music_assistant_models.errors import AudioError, MediaNotFoundError
+from music_assistant_models.errors import AudioError
 from music_assistant_models.media_items import AudioFormat
 from music_assistant_models.streamdetails import StreamDetails
 
@@ -33,15 +34,16 @@ if TYPE_CHECKING:
 
 _CHUNK_SIZE = 65536
 _RANGE_WINDOW = 2 * 1024 * 1024
-_STREAM_TIMEOUT = aiohttp.ClientTimeout(total=None, connect=10, sock_read=30)
+_STREAM_TIMEOUT = aiohttp.ClientTimeout(total=None, connect=5, sock_read=8)
 _MAX_STREAM_RETRIES = 6
 # An expired URL needs one refresh; a second covers a URL that expired on the way
 _MAX_URL_REFRESHES = 2
 _URL_REFRESH_DELAY = 1.0
-# Core gives up on a stream that stays silent for 20 seconds, so waits stay below that
-_MAX_CDN_RETRY_AFTER = 15
 _TCP_DROP_DELAYS = (0.5, 1.0, 2.0)
 _STALL_DELAYS = (2.0, 4.0, 8.0)
+# Core drops a stream that stays silent for 20 seconds, so a retry that would go out later than
+# this after the last audio ends the track instead, with an error that names the cause
+_MAX_SILENCE = 16.0
 _CLIENT_FEATURES = ["RewardInteractions", "AudioMessages", "ReturnTrackSourceStationId"]
 
 
@@ -50,16 +52,16 @@ def decode_xor_key(encoded_key: str) -> bytes:
     Decode and validate a base64 Pandora per-file XOR decryption key.
 
     :param encoded_key: Base64-encoded key returned by Pandora's playback/source endpoint.
-    :raises MediaNotFoundError: When the key is empty or invalid base64.
+    :raises AudioError: When the key is empty or invalid base64.
     """
     if not isinstance(encoded_key, str) or not encoded_key:
-        raise MediaNotFoundError("Missing Pandora decryption key")
+        raise AudioError("Missing Pandora decryption key")
     try:
         key_bytes = base64.b64decode(encoded_key, validate=True)
     except (ValueError, binascii.Error) as err:
-        raise MediaNotFoundError("Invalid Pandora decryption key") from err
+        raise AudioError("Invalid Pandora decryption key") from err
     if not key_bytes:
-        raise MediaNotFoundError("Empty Pandora decryption key")
+        raise AudioError("Empty Pandora decryption key")
     return key_bytes
 
 
@@ -117,12 +119,12 @@ class PandoraStreamingManager:
         Resolve StreamDetails (including any per-file decryption key) for an on-demand track.
 
         :param item_id: Pandora track id (e.g. ``TR:...``).
-        :raises MediaNotFoundError: When Pandora returns no playable stream for the track.
+        :raises AudioError: When Pandora returns no playable stream for the track.
         """
         item = await self._fetch_playback_source(item_id)
         audio_url = item.get("audioUrl")
         if not isinstance(audio_url, str) or not audio_url:
-            raise MediaNotFoundError(f"No on-demand stream URL available for track {item_id}")
+            raise AudioError(f"No on-demand stream URL available for track {item_id}")
 
         duration = int(item.get("duration") or 0)
         audio_format = audio_format_for_encoding(
@@ -159,6 +161,7 @@ class PandoraStreamingManager:
                 "item_id": item_id,
                 "url": audio_url,
                 "key": raw_key,
+                "encoding": item.get("encoding"),
             },
         )
 
@@ -174,7 +177,7 @@ class PandoraStreamingManager:
         del seek_position
         data = streamdetails.data
         if not isinstance(data, dict) or not isinstance(data.get("url"), str):
-            raise MediaNotFoundError(f"Missing Pandora stream metadata for {streamdetails.item_id}")
+            raise AudioError(f"Missing Pandora stream metadata for {streamdetails.item_id}")
 
         key_bytes = decode_xor_key(data["key"]) if data.get("key") else b""
         bytes_yielded = 0
@@ -184,10 +187,10 @@ class PandoraStreamingManager:
         retry_delay = 0.0
         # size of the file, once a Content-Range has named it
         total: int | None = None
+        last_audio = monotonic()
 
         while True:
-            if retry_delay > 0:
-                await asyncio.sleep(retry_delay)
+            await self._wait_to_retry(retry_delay, last_audio)
 
             window_end = bytes_yielded + _RANGE_WINDOW - 1
             try:
@@ -214,24 +217,21 @@ class PandoraStreamingManager:
                         # Do not include the signed CDN URL in exceptions or logs
                         raise AudioError(f"Failed to fetch Pandora stream: HTTP {response.status}")
 
-                    content_range = response.headers.get("Content-Range", "")
-                    # a response that names no size does not change the size of the file
-                    total = self._content_range_total(content_range) or total
-                    if response.status == 206 and not self._starts_at(content_range, bytes_yielded):
-                        raise AudioError("Pandora's CDN answered with another part of the file")
+                    total = self._check_range(response, bytes_yielded, total)
                     bytes_before = bytes_yielded
                     async for chunk in self._iter_decrypted_response(
                         response, key_bytes, bytes_before
                     ):
                         bytes_yielded += len(chunk)
                         yield chunk
+                        last_audio = monotonic()
 
                     if response.status == 200 and total is None:
                         return
                     received = bytes_yielded - bytes_before
-                    # a server may answer with less than the requested range, so a short body
-                    # only means the end when the size of the file is unknown
-                    if bytes_yielded >= total if total is not None else received < _RANGE_WINDOW:
+                    # a server may answer with less than the requested range, so a short body is
+                    # no end: without a size, only a 416 for the next range is
+                    if total is not None and bytes_yielded >= total:
                         return
                     if received >= min(_CHUNK_SIZE, _RANGE_WINDOW):
                         attempt = busy_answers = refreshes = 0
@@ -292,7 +292,7 @@ class PandoraStreamingManager:
         )
         item = result.get("item")
         if not isinstance(item, dict):
-            raise MediaNotFoundError(f"Pandora returned no playable item for {item_id}")
+            raise AudioError(f"Pandora returned no playable item for {item_id}")
         return item
 
     async def _refresh_after_expiry(
@@ -318,6 +318,8 @@ class PandoraStreamingManager:
         new_url = item.get("audioUrl")
         if not isinstance(new_url, str) or not new_url:
             raise AudioError(f"Refreshed Pandora stream URL missing for {source_id}")
+        if item.get("encoding") != data.get("encoding"):
+            raise AudioError(f"Pandora changed the encoding of {source_id} while it played")
         data["url"] = new_url
         new_key = item.get("key")
         if new_key:
@@ -358,8 +360,6 @@ class PandoraStreamingManager:
         if busy_answers >= len(_STALL_DELAYS):
             raise AudioError(f"Pandora's CDN keeps answering HTTP {response.status}")
         retry_after = parse_retry_after(response.headers.get("Retry-After"))
-        if retry_after > _MAX_CDN_RETRY_AFTER:
-            raise AudioError(f"Pandora's CDN asked to wait {retry_after} seconds")
         self.logger.warning("Pandora's CDN answered HTTP %s, retrying", response.status)
         return max(_STALL_DELAYS[busy_answers], retry_after)
 
@@ -367,10 +367,11 @@ class PandoraStreamingManager:
         self, err: Exception, attempt: int, bytes_yielded: int
     ) -> tuple[int, float]:
         """Increment retry state on a dropped or stalled connection, or raise on any other error."""
-        if isinstance(err, aiohttp.ClientPayloadError | aiohttp.ClientConnectionError):
-            return self._handle_stream_error(attempt, bytes_yielded, _TCP_DROP_DELAYS, "dropped")
+        # first, as aiohttp's timeouts are connection errors too
         if isinstance(err, TimeoutError):
             return self._handle_stream_error(attempt, bytes_yielded, _STALL_DELAYS, "stalled")
+        if isinstance(err, aiohttp.ClientPayloadError | aiohttp.ClientConnectionError):
+            return self._handle_stream_error(attempt, bytes_yielded, _TCP_DROP_DELAYS, "dropped")
         # without its cause, for the signed CDN URL in its text
         raise AudioError(f"Pandora stream failed ({type(err).__name__})") from None
 
@@ -395,6 +396,27 @@ class PandoraStreamingManager:
             return next_attempt, delay
         # without its cause: aiohttp names the signed CDN URL in the text of some of them
         raise AudioError(f"Pandora stream {label} after retries were exhausted") from None
+
+    async def _wait_to_retry(self, delay: float, last_audio: float) -> None:
+        """Wait before a retry, raising if it would go out after core dropped the silent stream."""
+        if delay <= 0:
+            return
+        if monotonic() - last_audio + delay > _MAX_SILENCE:
+            raise AudioError("Pandora's audio did not come back in time")
+        await asyncio.sleep(delay)
+
+    def _check_range(
+        self, response: aiohttp.ClientResponse, offset: int, total: int | None
+    ) -> int | None:
+        """Return the size of the file, raising if the response is not the part that was asked."""
+        content_range = response.headers.get("Content-Range", "")
+        named_total = self._content_range_total(content_range)
+        if named_total and total and named_total != total:
+            raise AudioError("Pandora's CDN answered with a different file")
+        if response.status == 206 and not self._starts_at(content_range, offset):
+            raise AudioError("Pandora's CDN answered with another part of the file")
+        # a response that names no size does not change the size of the file
+        return named_total or total
 
     @staticmethod
     def _starts_at(content_range: str, offset: int) -> bool:

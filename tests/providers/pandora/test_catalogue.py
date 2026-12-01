@@ -1106,3 +1106,17 @@ async def test_a_stream_held_by_another_device_is_named() -> None:
     )
     with pytest.raises(AudioError, match="Take over stream"):
         await provider.get_stream_details("TR:1809020", MediaType.TRACK)
+
+
+async def test_a_track_with_unknown_rights_is_available() -> None:
+    """Only an explicit refusal makes a looked-up track unavailable."""
+    provider, _ = _annotating_provider(_CATALOGUE_TRACK)
+    assert (await provider.get_track("TR:1809020")).available is True
+
+
+async def test_a_retained_record_outlives_the_entitlement() -> None:
+    """Queue history stays resolvable from what a fragment already holds."""
+    provider, _ = _annotating_provider({**_HYDRATED, **_CATALOGUE_TRACK})
+    await provider.get_dynamic_radio_tracks(STATION_ID)
+    provider._on_demand_available = False
+    assert (await provider.get_track("TR:1809020")).name == "Catalogue Song"
