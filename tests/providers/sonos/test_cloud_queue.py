@@ -6,7 +6,7 @@ from collections import deque
 from collections.abc import Awaitable, Callable
 from types import MethodType
 from typing import cast
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, call
 
 import pytest
 from aiosonos.exceptions import FailedCommand
@@ -1385,19 +1385,25 @@ async def test_a_lost_connection_is_only_reported_as_a_warning_on_a_stream(
 async def test_the_speakers_retry_of_a_failure_is_not_reported_again(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """The speaker re-sends the same report until it gives up, which is one failure."""
+    """
+    The speaker resends its reports, and reports one failure in an update and a final report.
+
+    That is one failure, warned about once, of which the final report still releases the item.
+    """
     player = _player_for_error_reports()
     cloud_queue = _make_cloud_queue()
     request = MagicMock()
-    request.json = AsyncMock(return_value={"items": [_error_report()]})
 
     with caplog.at_level(logging.WARNING, logger="test.sonos.cloud_queue"):
-        await cloud_queue._handle_sonos_queue_time_played(player, request)
-        request.json = AsyncMock(return_value={"items": [_error_report("final")]})
-        await cloud_queue._handle_sonos_queue_time_played(player, request)
+        for report_type in ("update", "update", "final", "final"):
+            request.json = AsyncMock(return_value={"items": [_error_report(report_type)]})
+            await cloud_queue._handle_sonos_queue_time_played(player, request)
 
     assert caplog.text.count("ERROR_LSE") == 1
-    player.release_failed_item.assert_called_once_with("track0@3", playing_on=True)
+    assert player.release_failed_item.call_args_list == [
+        call("track0@3", playing_on=True),
+        call("track0@3", playing_on=False),
+    ]
 
 
 async def test_a_failure_reported_only_through_the_cloud_queue_releases_the_item() -> None:

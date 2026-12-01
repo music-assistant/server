@@ -249,6 +249,18 @@ async def test_a_failure_the_speaker_plays_on_after_loads_nothing(
     assert speaker.reloads == []
 
 
+async def test_the_final_report_of_a_failure_the_speaker_played_on_after_loads_it_again(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The speaker reports that failure again in its final report, under the same report id."""
+    speaker = await _playing(monkeypatch)
+
+    await speaker.report("update")
+    await speaker.report("final")
+
+    assert len(speaker.reloads) == 1
+
+
 async def test_one_load_is_loaded_again_once(monkeypatch: pytest.MonkeyPatch) -> None:
     """The speaker reports the end of one stream in several ways, which is one reload."""
     speaker = await _playing(monkeypatch)
