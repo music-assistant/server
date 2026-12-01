@@ -102,7 +102,8 @@ class PandoraProvider(MusicProvider):
     _csrf_token: str | None = None
     _sessions: dict[str, PandoraStationSession]
     _socks_proxy: bool = False
-    _high_quality_available: bool = False
+    # None until a login has told, and when Pandora reports no flags for the account
+    _high_quality_available: bool | None = None
     # per instance: Pandora limits the account, and each instance logs in to its own
     throttler: ThrottlerManager
     # held across a whole rating or clear, see set_favorite
@@ -124,7 +125,7 @@ class PandoraProvider(MusicProvider):
                 default_value=QUALITY_STANDARD,
                 options=[
                     ConfigValueOption(QUALITY_STANDARD),
-                    ConfigValueOption(QUALITY_HIGH),
+                    ConfigValueOption(QUALITY_HIGH, disabled=self._high_quality_available is False),
                 ],
             ),
             ConfigEntry(
@@ -439,7 +440,7 @@ class PandoraProvider(MusicProvider):
                 # What this account is entitled to. Pandora sends config and flags as null
                 # on some accounts, so read through them rather than guarding after the fact.
                 flags = read_account_flags(response_data)
-                self._high_quality_available = ACCOUNT_FLAG_HIGH_QUALITY in flags
+                self._high_quality_available = ACCOUNT_FLAG_HIGH_QUALITY in flags if flags else None
 
                 self.logger.info(
                     "Successfully authenticated with Pandora "
@@ -880,4 +881,7 @@ class PandoraProvider(MusicProvider):
         This allows a graceful fallback to standard quality if the account is not eligible for
         high-quality streaming, while still respecting the user's preference if they are eligible.
         """
-        return self._high_quality_available and self.config.get_value(CONF_QUALITY) == QUALITY_HIGH
+        return (
+            self._high_quality_available is True
+            and self.config.get_value(CONF_QUALITY) == QUALITY_HIGH
+        )
