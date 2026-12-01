@@ -138,11 +138,17 @@
       },
       "recently_played": {
         "name": "Recently Played"
+      },
+      "recently_played_collections": {
+        "name": "Recently Played Albums & Playlists"
       }
     },
     "recommendations": {
       "recently_played": {
         "name": "Recently played on Spotify"
+      },
+      "recently_played_collections": {
+        "name": "Recently played albums and playlists on Spotify"
       }
     },
     "playlist": {
