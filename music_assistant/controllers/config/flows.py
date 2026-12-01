@@ -28,6 +28,11 @@ from music_assistant_models.setup_flow import SetupFlowStep
 
 from music_assistant.constants import CONF_PLAYER_PROTOCOLS, CONF_PROVIDERS
 from music_assistant.controllers.config.helpers import _AUTH_ERROR_CODES
+from music_assistant.controllers.config.troubleshoot import (
+    REPORT_STEP_ID,
+    get_group_leader_values,
+    run_player_troubleshooter,
+)
 from music_assistant.helpers.api import api_command
 from music_assistant.helpers.util import import_module_in_thread, load_provider_module
 from music_assistant.models.setup_flow import (
@@ -146,6 +151,10 @@ class SetupFlowMixin:
         def update_provider_last_error(self, instance_id: str, error: Any) -> None: ...  # noqa: D102
 
         async def get_player_config(self, player_id: str) -> Any: ...  # noqa: D102
+
+        async def save_player_config(  # noqa: D102
+            self, player_id: str, values: dict[str, ConfigValueType]
+        ) -> Any: ...
 
         async def _create_provider_instance(
             self,
@@ -334,6 +343,38 @@ class SetupFlowMixin:
             FlowStepType.ABORT, player.translation_owner, reason="nothing_to_configure"
         )
 
+    @api_command("config/players/troubleshoot", required_scope=Scope.CONFIG_PLAYERS_WRITE)
+    async def troubleshoot_player(self, player_id: str) -> SetupFlowStep:
+        """
+        Start the troubleshooter for the playback problems of a player.
+
+        The flow asks what the user notices and offers the change of the player's settings that
+        helps, which it saves. When there is nothing left to change it finishes on the
+        ``report_issue`` step instead, with nothing saved and a result that holds the
+        ``player_id``, the ``problem``, its English ``summary`` and the English ``details`` of
+        the player to report.
+
+        :param player_id: The player to troubleshoot.
+        """
+        player = self.mass.players.get_player(player_id)
+        if player is None:
+            msg = f"Player {player_id} not found"
+            raise KeyError(msg)
+        return await self._start_flow(
+            flow_coro=partial(run_player_troubleshooter, player),
+            context=SetupFlowContext(
+                kind="troubleshoot",
+                reason="user",
+                domain=player.provider_id.split("--", maxsplit=1)[0],
+                instance_id=player.provider_id,
+                player_id=player_id,
+            ),
+            target_key=f"player_troubleshoot:{player_id}",
+            required_scope=Scope.CONFIG_PLAYERS_WRITE,
+            finish_handler=self._finish_player_troubleshoot,
+            translation_owner=self.mass.players.translation_owner,
+        )
+
     @api_command("config/flows/submit")
     async def submit_setup_flow(
         self, flow_id: str, values: dict[str, ConfigValueType]
@@ -426,6 +467,7 @@ class SetupFlowMixin:
         finish_handler: Callable[
             [SetupSession, dict[str, ConfigValueType]], Awaitable[dict[str, str]]
         ],
+        translation_owner: str | None = None,
     ) -> SetupFlowStep:
         """Register and start a new flow, returning its first published step."""
         # imported here: the webserver helpers pull in the full auth stack,
@@ -446,7 +488,7 @@ class SetupFlowMixin:
         ):
             await self._abort_flow(existing_flow, reason="replaced")
         flow_id = uuid4().hex
-        session = SetupSession(self.mass, flow_id, context, finish_handler)
+        session = SetupSession(self.mass, flow_id, context, finish_handler, translation_owner)
         flow = ActiveSetupFlow(session=session, target_key=target_key, access=access)
         self._setup_flows[flow_id] = flow
         LOGGER.debug("Starting setup flow %s for %s", flow_id, target_key)
@@ -616,6 +658,40 @@ class SetupFlowMixin:
                 object_id=player_id,
                 data=await self.get_player_config(player_id),
             )
+        return {"player_id": player_id}
+
+    async def _finish_player_troubleshoot(
+        self, session: SetupSession, values: dict[str, ConfigValueType]
+    ) -> dict[str, str]:
+        """
+        Finish handler for player troubleshoot flows: save the chosen settings of the player.
+
+        The values are keyed like the config of the player. A player synced to a group leader
+        gets them saved on the leader as well, which fetches the audio for the group. A flow
+        that ends on the report step saves nothing: its values are the report, handed to the
+        client as the result.
+        """
+        player_id = session.context.player_id
+        assert player_id is not None  # always set for player flows
+        if session.finish_step_id == REPORT_STEP_ID:
+            return {"player_id": player_id, **{key: str(value) for key, value in values.items()}}
+        player = self.mass.players.get_player(player_id)
+        if player is None:
+            raise SetupFlowError(f"Player {player_id} is not available")
+        values_by_player = {player_id: values}
+        if (leader_values := await get_group_leader_values(self.mass, player, values)) is not None:
+            leader, values_for_leader = leader_values
+            values_by_player[leader.player_id] = values_for_leader
+        for target_id, target_values in values_by_player.items():
+            try:
+                await self.save_player_config(target_id, target_values)
+            except Exception as err:
+                raise SetupFlowError(
+                    str(err) or err.__class__.__name__,
+                    translation_key=getattr(err, "translation_key", None),
+                    translation_args=getattr(err, "translation_args", None),
+                    translation_owner=getattr(err, "translation_owner", None),
+                ) from err
         return {"player_id": player_id}
 
     def _protocol_flow_context(self, protocol: PlayerProtocol) -> SetupFlowContext:
