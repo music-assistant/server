@@ -1,7 +1,9 @@
 """Constants for the Pandora music provider."""
 
 # API Endpoints
-API_BASE = "https://www.pandora.com/api/v1"
+API_HOST = "https://www.pandora.com/api"
+API_BASE = f"{API_HOST}/v1"
+CATALOG_ANNOTATE_ENDPOINT = f"{API_HOST}/v4/catalog/annotateObjects"
 LOGIN_ENDPOINT = f"{API_BASE}/auth/login"
 STATIONS_ENDPOINT = f"{API_BASE}/station/getStations"
 PLAYLIST_FRAGMENT_ENDPOINT = f"{API_BASE}/playlist/getFragment"
@@ -11,6 +13,8 @@ ADD_FEEDBACK_ENDPOINT = f"{API_BASE}/station/addFeedback"
 DELETE_FEEDBACK_ENDPOINT = f"{API_BASE}/station/deleteFeedback"
 # errorString of the HTTP 400 deleteFeedback answers for an id Pandora no longer holds
 FEEDBACK_NOT_FOUND_ERROR = "FEEDBACK_DOES_NOT_EXIST"
+
+CATALOG_ART_BASE_URL = "https://content-images.p-cdn.com/"
 
 # Request rate per provider instance. Pandora publishes no limit for its web API; four per
 # second lets the longest recovery go out without waiting: a request answered 401, the CSRF
@@ -72,6 +76,11 @@ QUALITY_STANDARD = "standard"
 
 ACCOUNT_FLAG_HIGH_QUALITY = "highQualityStreamingAvailable"
 ACCOUNT_FLAG_ON_DEMAND = "onDemand"
+
+NO_ON_DEMAND_MESSAGE = "On-demand playback is not available on this Pandora account"
+
+# Catalogue records only change when Pandora corrects them
+CATALOG_CACHE_EXPIRATION = 3600 * 24
 
 # Web client identity fields sent to /api/v1/playback/source for on-demand playback
 WEB_CLIENT_VERSION = "1.301.0"

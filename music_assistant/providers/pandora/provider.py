@@ -26,6 +26,7 @@ from music_assistant_models.errors import (
     MediaNotFoundError,
     MusicAssistantError,
     ProviderUnavailableError,
+    ResourceTemporarilyUnavailable,
 )
 from music_assistant_models.media_items import (
     Album,
@@ -46,6 +47,7 @@ from music_assistant.constants import (
     CONF_SOCKS_URL,
     CONF_USERNAME,
 )
+from music_assistant.controllers.cache import use_cache
 from music_assistant.helpers.aiohttp_client import create_clientsession, get_socks5_url
 from music_assistant.helpers.throttle_retry import ThrottlerManager
 from music_assistant.models.music_provider import MusicProvider
@@ -57,12 +59,15 @@ from .constants import (
     API_RATE_LIMIT,
     API_RATE_PERIOD,
     CACHE_CATEGORY_FEEDBACK,
+    CATALOG_ANNOTATE_ENDPOINT,
+    CATALOG_CACHE_EXPIRATION,
     CONF_QUALITY,
     CONF_TAKEOVER_ACTION,
     DELETE_FEEDBACK_ENDPOINT,
     FEEDBACK_CACHE_EXPIRATION,
     FEEDBACK_NOT_FOUND_ERROR,
     LOGIN_ENDPOINT,
+    NO_ON_DEMAND_MESSAGE,
     PLAYBACK_RESUMED_ENDPOINT,
     PLAYLIST_FRAGMENT_ENDPOINT,
     QUALITY_HIGH,
@@ -83,7 +88,15 @@ from .helpers import (
     handle_pandora_error,
     read_account_flags,
 )
-from .parsers import parse_album, parse_artist, parse_station, parse_track
+from .parsers import (
+    parse_album,
+    parse_album_record,
+    parse_artist,
+    parse_artist_record,
+    parse_station,
+    parse_track,
+    parse_track_record,
+)
 from .streaming import PandoraStreamingManager
 
 if TYPE_CHECKING:
@@ -260,21 +273,26 @@ class PandoraProvider(MusicProvider):
         # Already-served tracks are withheld: the queue controller only de-duplicates refill
         # candidates against its unplayed tail, so a served track that scrolls out of that
         # tail would otherwise be re-added here and then fail once the fragment has moved on.
-        return [parse_track(self, track) for track in fragment.pending]
+        return [parse_track(self, track, fragment.annotations) for track in fragment.pending]
 
     async def get_track(self, prov_track_id: str) -> Track:
         """Get full track details by id."""
-        if (track := self._find_track(prov_track_id)) is None:
-            raise MediaNotFoundError(f"Track {prov_track_id} not found")
-        return parse_track(self, track)
+        if (found := self._find_track_with_fragment(prov_track_id)) is not None:
+            track, fragment = found
+            return parse_track(self, track, fragment.annotations)
+        records = await self._get_catalogue_records(prov_track_id)
+        return parse_track_record(self, records[prov_track_id], prov_track_id, records)
 
     async def get_album(self, prov_album_id: str) -> Album:
         """
-        Get the album a station track belongs to.
+        Get an album by its catalogue id, or by the id of a station track it holds.
 
-        Fragments carry no album identifier of their own, so an album is addressed by the id of
-        one of its tracks - see `parse_album`, which mints the album that way.
+        :param prov_album_id: A catalogue album id (`AL:…`), or the id of a station track whose
+            album has no known catalogue id.
         """
+        if prov_album_id.startswith("AL:"):
+            records = await self._get_catalogue_records(prov_album_id)
+            return parse_album_record(self, records[prov_album_id], prov_album_id, records)
         if (track := self._find_track(prov_album_id)) and (
             album := parse_album(self, track, prov_album_id)
         ):
@@ -287,14 +305,21 @@ class PandoraProvider(MusicProvider):
 
         :param prov_album_id: The Pandora album id.
         """
-        if (track := self._find_track(prov_album_id)) is None:
+        if (found := self._find_track_with_fragment(prov_album_id)) is None:
             raise MediaNotFoundError(f"Album {prov_album_id} not found")
-        # Pandora has no album catalogue, so the album only holds the station track it was
-        # created from. Playing a chosen station track on demand requires an on-demand entitlement.
-        return [parse_track(self, track, available=self._on_demand_available)]
+        track, fragment = found
+        # a station album only holds the track it is keyed by. Playing a chosen station track on demand requires an on-demand entitlement.
+        return [parse_track(self, track, fragment.annotations, available=self._on_demand_available)]
 
     async def get_artist(self, prov_artist_id: str) -> Artist:
-        """Get artist details; Pandora identifies station artists by name only."""
+        """
+        Get an artist by its catalogue id, or by name for a station artist.
+
+        :param prov_artist_id: A catalogue artist id (`AR:…`) or an artist name.
+        """
+        if prov_artist_id.startswith("AR:"):
+            records = await self._get_catalogue_records(prov_artist_id)
+            return parse_artist_record(self, records[prov_artist_id], prov_artist_id)
         return parse_artist(self, prov_artist_id)
 
     async def get_stream_details(self, item_id: str, media_type: MediaType) -> StreamDetails:
@@ -624,7 +649,71 @@ class PandoraProvider(MusicProvider):
             raise MediaNotFoundError(
                 f"Pandora returned no playable tracks for {session.station_id}"
             )
-        return session.add_fragment(tracks, time.time())
+        fetched_at = time.time()
+        return session.add_fragment(tracks, fetched_at, await self._hydrate(tracks))
+
+    async def _hydrate(self, tracks: list[dict[str, Any]]) -> dict[str, Any]:
+        """
+        Return catalogue records for the given fragment tracks, keyed by Pandora id.
+
+        Empty when the account has no on-demand playback or the lookup fails.
+
+        :param tracks: The raw tracks of one fragment.
+        """
+        if not self._on_demand_available:
+            return {}
+        try:
+            return await self._annotate_objects([track["pandoraId"] for track in tracks])
+        except (
+            InvalidDataError,
+            MediaNotFoundError,
+            ProviderUnavailableError,
+            ResourceTemporarilyUnavailable,
+            TimeoutError,
+        ) as err:
+            self.logger.warning("Could not annotate Pandora fragment tracks: %s", err)
+            return {}
+
+    async def _annotate_objects(self, pandora_ids: list[str]) -> dict[str, Any]:
+        """
+        Return catalogue records for the given ids in one request, keyed by Pandora id.
+
+        :param pandora_ids: Catalogue ids of any type (`TR:…`, `AL:…`, `AR:…`).
+        """
+        response = await self._api_request(
+            "POST",
+            CATALOG_ANNOTATE_ENDPOINT,
+            data={"pandoraIds": pandora_ids, "annotateAlbumTracks": False},
+            # a metadata lookup never takes the stream over from another device
+            exhausted_retry_reasons=frozenset({RETRY_REASON_STREAM_VIOLATION}),
+        )
+        return {key: value for key, value in response.items() if isinstance(value, dict)}
+
+    async def _get_catalogue_records(self, pandora_id: str) -> dict[str, Any]:
+        """
+        Return the record of one id along with those of its album and artist, keyed by id.
+
+        :param pandora_id: Catalogue id to look up.
+        :raises MediaNotFoundError: If Pandora holds no record for the id, or the account has no
+            on-demand playback and no retained fragment holds the record.
+        """
+        if (annotations := self._find_annotations(pandora_id)) is not None:
+            return annotations
+        self._require_on_demand()
+        return await self._fetch_catalogue_records(pandora_id)
+
+    @use_cache(CATALOG_CACHE_EXPIRATION)
+    async def _fetch_catalogue_records(self, pandora_id: str) -> dict[str, Any]:
+        """Fetch the records Pandora answers one id with; raise if its own is missing."""
+        records = await self._annotate_objects([pandora_id])
+        if pandora_id not in records:
+            raise MediaNotFoundError(f"Pandora has no record for {pandora_id}")
+        return records
+
+    def _require_on_demand(self) -> None:
+        """Raise MediaNotFoundError if the account has no on-demand playback."""
+        if not self._on_demand_available:
+            raise MediaNotFoundError(NO_ON_DEMAND_MESSAGE)
 
     async def _get_stations(self) -> AsyncGenerator[Radio]:
         """Retrieve the user's stations from the provider."""
@@ -645,8 +734,15 @@ class PandoraProvider(MusicProvider):
         return session
 
     def _find_track(self, prov_track_id: str) -> dict[str, Any] | None:
+        """Return raw track data from the freshest retained fragment holding it, or None."""
+        found = self._find_track_with_fragment(prov_track_id)
+        return found[0] if found is not None else None
+
+    def _find_track_with_fragment(
+        self, prov_track_id: str
+    ) -> tuple[dict[str, Any], PandoraFragment] | None:
         """
-        Return raw track data from the freshest retained fragment holding it, or None.
+        Return raw track data and the freshest retained fragment holding it, or None.
 
         The id no longer names a station, so every retained session is searched. At most
         `MAX_ACTIVE_SESSIONS` sessions hold at most `MAX_RETAINED_FRAGMENTS` fragments of about
@@ -656,13 +752,23 @@ class PandoraProvider(MusicProvider):
         song resolve differently from one lookup to the next.
         """
         holders = [
-            (fragment, track)
+            (track, fragment)
             for session in self._sessions.values()
             for fragment in session.fragments
             if (track := fragment.find(prov_track_id)) is not None
         ]
-        freshest = max(holders, key=lambda holder: holder[0].fetched_at, default=None)
-        return freshest[1] if freshest is not None else None
+        return max(holders, key=lambda holder: holder[1].fetched_at, default=None)
+
+    def _find_annotations(self, pandora_id: str) -> dict[str, Any] | None:
+        """Return the annotations of the freshest retained fragment holding the id, or None."""
+        holders = [
+            fragment
+            for session in self._sessions.values()
+            for fragment in session.fragments
+            if pandora_id in fragment.annotations
+        ]
+        freshest = max(holders, key=lambda fragment: fragment.fetched_at, default=None)
+        return freshest.annotations if freshest is not None else None
 
     def _find_rated_track(self, prov_track_id: str) -> dict[str, Any] | None:
         """Return raw track data from the retained fragment that last served it, or None."""
