@@ -1888,6 +1888,12 @@ class PlayerProtocol(ABC):
             return codecs[PlaybackQuality.COMPRESSED]
         return self.output_codec
 
+    @final
+    def _universal_group_protocol(self, media: PlayerMedia) -> PlayerProtocol | None:
+        """Return the protocol of the group that handed over the stream of a universal group."""
+        group = self.mass.players.get_player(media.source_id) if media.source_id else None
+        return group.own_protocol if group is not None else None
+
 
 __all__ = [
     # explicitly re-export the models we imported from the models package,
