@@ -48,6 +48,8 @@ provider authors.
 
 Always run `pre-commit run --all-files` after a code change to ensure the new code adheres to the project standards.
 
+When the developer has the [end-to-end test lab](https://github.com/music-assistant/end-to-end-test-lab), its [`docs/pr-gate.md`](https://github.com/music-assistant/end-to-end-test-lab/blob/main/docs/pr-gate.md) maps the changed files to the lab runs a PR needs.
+
 ## Provider Development
 
 Providers are modular: music (sources), player (speakers), metadata (art/lyrics), plugin (extras). See `_demo_*_provider` directories for annotated templates when creating new providers.
