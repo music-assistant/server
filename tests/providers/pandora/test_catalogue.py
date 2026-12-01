@@ -1047,6 +1047,35 @@ async def test_a_multi_disc_album_fetches_the_discs_details_leaves_out() -> None
     assert [call["pandoraIds"] for call in annotate_calls] == [ids]
 
 
+@pytest.mark.parametrize(
+    "answer",
+    [
+        ProviderUnavailableError("down"),
+        {_ALBUM_ID: {"name": "Double Live"}},
+        {"TR:1": {"volumeNumber": 1}, "TR:2": {"volumeNumber": 2}},
+    ],
+    ids=["failure", "album without tracks", "tracks without rights"],
+)
+async def test_a_disc_lookup_cannot_lose_a_complete_album(answer: Any) -> None:
+    """Only disc numbers are taken from it, so nothing it lacks or breaks empties the listing."""
+    record = {**_ALBUM_TRACKS["TR:21356"], "trackNumber": 1}
+    album = {**_ALBUM_SIBLINGS[_ALBUM_ID], "tracks": ["TR:1", "TR:2"]}
+    provider, _, _ = _detailing_provider(
+        {**_ALBUM_SIBLINGS, _ALBUM_ID: album, "TR:1": record, "TR:2": record}
+    )
+    provider._annotate_objects = AsyncMock(side_effect=[answer])  # type: ignore[method-assign]
+    tracks = await provider.get_album_tracks(_ALBUM_ID)
+    assert [track.item_id for track in tracks] == ["TR:1", "TR:2"]
+
+
+async def test_a_refused_login_leaves_no_unannotated_fragment() -> None:
+    """Retaining it would serve the station ids the account does not use elsewhere."""
+    provider = _breaking_provider(LoginFailed("refused"))
+    with pytest.raises(LoginFailed):
+        await provider.get_dynamic_radio_tracks(STATION_ID)
+    assert provider._sessions[STATION_ID].current is None
+
+
 async def test_a_track_names_its_artist_without_the_artists_record() -> None:
     """A compilation's tracks have artists of their own, and core refuses a track without one."""
     guest = {**_ALBUM_TRACKS["TR:21355"], "artistId": "AR:1", "artistName": "Guest"}

@@ -708,23 +708,24 @@ class PandoraProvider(MusicProvider):
             raise MediaNotFoundError(
                 f"Pandora returned no playable tracks for {session.station_id}"
             )
-        fragment = session.add_fragment(tracks, time.time())
-        fragment.annotations = await self._hydrate(tracks)
-        return fragment
+        fetched_at = time.time()
+        # annotated before it is retained, so a refused login leaves no fragment without ids
+        annotations = await self._hydrate([track["pandoraId"] for track in tracks])
+        return session.add_fragment(tracks, fetched_at, annotations)
 
-    async def _hydrate(self, tracks: list[dict[str, Any]]) -> dict[str, Any]:
+    async def _hydrate(self, track_ids: list[str]) -> dict[str, Any]:
         """
-        Return catalogue records for the given fragment tracks, keyed by Pandora id.
+        Return catalogue records that enrich the given tracks, keyed by Pandora id.
 
         Empty when the account has no on-demand playback or the lookup fails.
 
-        :param tracks: The raw tracks of one fragment.
+        :param track_ids: The catalogue ids of the tracks.
         """
         if not self._on_demand_available:
             return {}
         try:
             async with asyncio.timeout(ANNOTATE_TIMEOUT):
-                return await self._annotate_objects([track["pandoraId"] for track in tracks])
+                return await self._annotate_objects(track_ids)
         except (
             InvalidDataError,
             MediaNotFoundError,
@@ -732,7 +733,7 @@ class PandoraProvider(MusicProvider):
             ResourceTemporarilyUnavailable,
             TimeoutError,
         ) as err:
-            self.logger.warning("Could not annotate Pandora fragment tracks: %s", err)
+            self.logger.warning("Could not annotate Pandora tracks: %s", err)
             return {}
 
     async def _annotate_objects(self, pandora_ids: list[str]) -> dict[str, Any]:
@@ -793,11 +794,14 @@ class PandoraProvider(MusicProvider):
             for track_id in track_ids
             if isinstance(record := records.get(track_id), dict)
         ]
-        # the records of this endpoint name no disc, which only matters once numbers repeat
-        if len(set(numbers)) < len(numbers):
-            missing = track_ids
         if missing:
-            records = {**records, **await self._annotate_objects(missing)}
+            records = {**records, **await self._annotate_objects(missing), album_id: album}
+        # the records of this endpoint name no disc, which only matters once numbers repeat
+        elif len(set(numbers)) < len(numbers):
+            annotated = await self._hydrate(track_ids)
+            for track_id in track_ids:
+                if disc := annotated.get(track_id, {}).get("volumeNumber"):
+                    records[track_id] = {**records[track_id], "volumeNumber": disc}
         return records
 
     def _require_on_demand(self) -> None:

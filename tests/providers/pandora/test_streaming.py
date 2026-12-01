@@ -669,7 +669,58 @@ async def test_a_malformed_response_does_not_expose_the_url(
     with pytest.raises(AudioError) as exc_info:
         await _read(provider, details)
     assert "secret-sig" not in str(exc_info.value)
-    assert exc_info.value.__suppress_context__
+    assert exc_info.value.__cause__ is None
+
+
+@pytest.mark.parametrize("error", [aiohttp.ConnectionTimeoutError, aiohttp.ClientPayloadError])
+async def test_exhausted_retries_do_not_expose_the_url(
+    monkeypatch: pytest.MonkeyPatch, error: type[Exception]
+) -> None:
+    """Core logs the deepest cause of an error, and aiohttp names the URL in some of them."""
+    drops = [
+        _StreamResponse(206, [error("timeout to https://audio/?token=secret-sig")])
+        for _ in range(7)
+    ]
+    provider, _, details, _ = _encrypted_stream(monkeypatch, drops)
+    with pytest.raises(AudioError) as exc_info:
+        await _read(provider, details)
+    assert exc_info.value.__cause__ is None
+    assert "secret-sig" not in str(exc_info.value)
+
+
+@pytest.mark.parametrize("status", [200, 204, 206, 416])
+async def test_a_size_named_by_a_dropped_response_counts(
+    monkeypatch: pytest.MonkeyPatch, status: int
+) -> None:
+    """The answer after the drop cannot end the track short of the size the first one named."""
+    dropped = _StreamResponse(
+        206,
+        [_CIPHER[:40], aiohttp.ClientPayloadError("drop")],
+        headers={"Content-Range": "bytes 0-79/160"},
+    )
+    answers = [_StreamResponse(status) for _ in range(7)]
+    provider, _, details, _ = _encrypted_stream(monkeypatch, [dropped, *answers])
+    with pytest.raises(AudioError):
+        await _read(provider, details)
+
+
+async def test_drops_do_not_use_up_the_busy_answers(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A connection that was dropped before still gets its 503 retried."""
+    drops = [_StreamResponse(206, [aiohttp.ClientPayloadError("drop")]) for _ in range(3)]
+    provider, _, details, _ = _encrypted_stream(
+        monkeypatch, [*drops, _StreamResponse(503), _part(0, 80), _part(80, 160)]
+    )
+    assert await _read(provider, details) == _PLAIN
+
+
+async def test_a_full_window_renews_the_retries(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Drops spread over a track must not add up."""
+    responses: list[_StreamResponse] = []
+    for start in (0, 80):
+        responses += [_StreamResponse(206, [aiohttp.ClientPayloadError("x")]) for _ in range(5)]
+        responses.append(_part(start, start + 80))
+    provider, _, details, _ = _encrypted_stream(monkeypatch, responses)
+    assert await _read(provider, details) == _PLAIN
 
 
 async def test_a_violation_while_refreshing_is_named(monkeypatch: pytest.MonkeyPatch) -> None:
