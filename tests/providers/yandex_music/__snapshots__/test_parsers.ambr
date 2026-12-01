@@ -379,6 +379,7 @@
     'audio_metadata': None,
     'date_added': None,
     'disc_number': 0,
+    'disc_subtitle': None,
     'duration': 180,
     'external_ids': list([
     ]),
@@ -599,6 +600,7 @@
     'audio_metadata': None,
     'date_added': None,
     'disc_number': 0,
+    'disc_subtitle': None,
     'duration': 240,
     'external_ids': list([
     ]),
