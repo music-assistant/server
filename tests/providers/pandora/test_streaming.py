@@ -11,11 +11,12 @@ from unittest.mock import AsyncMock, Mock
 import aiohttp
 import pytest
 from music_assistant_models.enums import ContentType, StreamType
-from music_assistant_models.errors import MediaNotFoundError
+from music_assistant_models.errors import AudioError, MediaNotFoundError
 from music_assistant_models.streamdetails import StreamDetails
 
 from music_assistant.providers.pandora import streaming as streaming_module
-from music_assistant.providers.pandora.constants import PLAYBACK_SOURCE_ENDPOINT
+from music_assistant.providers.pandora.constants import NO_STREAM_TAKEOVER, PLAYBACK_SOURCE_ENDPOINT
+from music_assistant.providers.pandora.provider import PandoraProvider
 from music_assistant.providers.pandora.streaming import (
     PandoraStreamingManager,
     audio_format_for_encoding,
@@ -404,11 +405,158 @@ async def test_get_audio_stream_retries_transient_drop_and_raises_on_http_error(
     assert received == plaintext
     assert session.requests[1][1]["Range"] == "bytes=40-119"
 
-    # HTTP 500 must fail loudly without exposing the signed CDN URL
+    # a persistent HTTP error must fail loudly without exposing the signed CDN URL
     manager = PandoraStreamingManager(
-        Mock(http_session=_StreamSession([_StreamResponse(500)]), logger=Mock())
+        Mock(http_session=_StreamSession([_StreamResponse(404)]), logger=Mock())
     )
-    with pytest.raises(MediaNotFoundError, match="HTTP 500") as exc_info:
+    with pytest.raises(AudioError, match="HTTP 404") as exc_info:
         async for _chunk in manager.get_audio_stream(details):
             pass
     assert "secret-sig" not in str(exc_info.value)
+
+
+_KEY = bytes(range(1, 65))
+
+
+def _encrypted_stream(
+    monkeypatch: pytest.MonkeyPatch, responses: list[_StreamResponse]
+) -> tuple[PandoraProvider, _StreamSession, StreamDetails, AsyncMock]:
+    """Build a provider streaming the given CDN responses in 80-byte windows, without waiting."""
+    monkeypatch.setattr(streaming_module, "_RANGE_WINDOW", 80)
+    sleep = AsyncMock()
+    monkeypatch.setattr(asyncio, "sleep", sleep)
+    provider = _provider()
+    session = _StreamSession(responses)
+    provider.http_session = session  # type: ignore[assignment]
+    details = StreamDetails(
+        provider="pandora--test",
+        item_id="TR:5",
+        audio_format=audio_format_for_encoding("aacplus"),
+        stream_type=StreamType.CUSTOM,
+        data={
+            "item_id": "TR:5",
+            "url": "https://audio-iad1.pandora.com/access/?token=secret-sig",
+            "key": base64.b64encode(_KEY).decode("ascii"),
+        },
+    )
+    return provider, session, details, sleep
+
+
+_PLAIN = bytes((i * 19) % 256 for i in range(160))
+_CIPHER = _xor_encrypt(_PLAIN, _KEY)
+
+
+def _part(start: int, end: int, total: int | str = 160) -> _StreamResponse:
+    """Build a 206 response carrying the given bytes of the file."""
+    return _StreamResponse(
+        206, [_CIPHER[start:end]], headers={"Content-Range": f"bytes {start}-{end - 1}/{total}"}
+    )
+
+
+async def _read(provider: PandoraProvider, details: StreamDetails) -> bytes:
+    """Return everything the provider streams."""
+    return b"".join([chunk async for chunk in provider.get_audio_stream(details)])
+
+
+async def test_a_short_range_answer_does_not_end_the_track(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A server may answer with less than was asked for; only the file's size tells the end."""
+    provider, session, details, _ = _encrypted_stream(
+        monkeypatch, [_part(0, 30), _part(30, 110), _part(110, 160)]
+    )
+    assert await _read(provider, details) == _PLAIN
+    assert [headers["Range"] for _, headers in session.requests] == [
+        "bytes=0-79",
+        "bytes=30-109",
+        "bytes=110-189",
+    ]
+
+
+async def test_an_empty_range_answer_does_not_repeat_forever(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Answers that never carry data end in an error."""
+    empty = [_StreamResponse(206, [], headers={"Content-Range": "bytes 0-0/160"}) for _ in range(7)]
+    provider, _, details, _ = _encrypted_stream(monkeypatch, empty)
+    with pytest.raises(AudioError, match="no data"):
+        await _read(provider, details)
+
+
+@pytest.mark.parametrize("status", [429, 500, 503])
+async def test_a_brief_cdn_error_is_retried(monkeypatch: pytest.MonkeyPatch, status: int) -> None:
+    """One failed window must not end a track a dropped connection would not have ended."""
+    provider, session, details, sleep = _encrypted_stream(
+        monkeypatch, [_part(0, 80), _StreamResponse(status), _part(80, 160)]
+    )
+    assert await _read(provider, details) == _PLAIN
+    assert len(session.requests) == 3
+    sleep.assert_awaited_once_with(2.0)
+
+
+async def test_a_retry_waits_as_long_as_the_cdn_asks(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A Retry-After is waited out before the next request."""
+    limited = _StreamResponse(429, headers={"Retry-After": "7"})
+    provider, _, details, sleep = _encrypted_stream(
+        monkeypatch, [_part(0, 80), limited, _part(80, 160)]
+    )
+    assert await _read(provider, details) == _PLAIN
+    sleep.assert_awaited_once_with(7)
+
+
+async def test_a_long_retry_after_ends_the_track(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Nothing is sent into a wait too long to play through."""
+    limited = _StreamResponse(429, headers={"Retry-After": "600"})
+    provider, session, details, _ = _encrypted_stream(monkeypatch, [limited])
+    with pytest.raises(AudioError, match="600"):
+        await _read(provider, details)
+    assert len(session.requests) == 1
+
+
+async def test_a_lasting_cdn_error_ends_in_an_audio_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Retries run out by name, without the signed URL in the message."""
+    provider, _, details, _ = _encrypted_stream(
+        monkeypatch, [_StreamResponse(503) for _ in range(7)]
+    )
+    with pytest.raises(AudioError, match="HTTP 503") as exc_info:
+        await _read(provider, details)
+    assert "secret-sig" not in str(exc_info.value)
+
+
+async def test_a_range_past_the_end_is_the_end(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A file that ends on a window boundary, its size unnamed, ends in a 416."""
+    provider, _, details, _ = _encrypted_stream(
+        monkeypatch, [_part(0, 80, "*"), _part(80, 160, "*"), _StreamResponse(416)]
+    )
+    assert await _read(provider, details) == _PLAIN
+
+
+async def test_a_refused_range_before_the_end_is_an_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A 416 short of the file's size is not the end of the track."""
+    provider, _, details, _ = _encrypted_stream(monkeypatch, [_part(0, 80), _StreamResponse(416)])
+    with pytest.raises(AudioError, match="HTTP 416"):
+        await _read(provider, details)
+
+
+async def test_a_lasting_refusal_is_refreshed_twice_at_most(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A region block answers 403 forever, and must not turn into a run of API requests."""
+    provider, _, details, sleep = _encrypted_stream(
+        monkeypatch, [_StreamResponse(403) for _ in range(7)]
+    )
+    refresh = AsyncMock(return_value={"item": {"audioUrl": "https://audio/x", "key": "AQID"}})
+    provider._api_request = refresh  # type: ignore[method-assign]
+    with pytest.raises(AudioError, match="HTTP 403"):
+        await _read(provider, details)
+    assert refresh.await_count == 2
+    sleep.assert_awaited_once_with(1.0)
+
+
+async def test_resolving_a_track_leaves_other_devices_and_the_explicit_filter_alone() -> None:
+    """Preloads resolve tracks too, and the filter on the account is the user's choice."""
+    provider = _provider()
+    request = AsyncMock(return_value={"item": {"audioUrl": "https://audio/x", "key": "AQID"}})
+    provider._api_request = request  # type: ignore[method-assign]
+    await provider.streaming_manager.get_stream_details("TR:1")
+    assert request.await_args is not None
+    assert request.await_args.kwargs["exhausted_retry_reasons"] == NO_STREAM_TAKEOVER
+    assert request.await_args.kwargs["data"]["skipExplicitCheck"] is False

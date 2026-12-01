@@ -11,15 +11,16 @@ from typing import TYPE_CHECKING, Any
 
 import aiohttp
 from music_assistant_models.enums import ContentType, MediaType, StreamType
-from music_assistant_models.errors import MediaNotFoundError
+from music_assistant_models.errors import AudioError, MediaNotFoundError
 from music_assistant_models.media_items import AudioFormat
 from music_assistant_models.streamdetails import StreamDetails
 
 from music_assistant.helpers.datetime import utc
+from music_assistant.helpers.throttle_retry import parse_retry_after
 
 from .constants import (
+    NO_STREAM_TAKEOVER,
     PLAYBACK_SOURCE_ENDPOINT,
-    RETRY_REASON_STREAM_VIOLATION,
     WEB_CLIENT_VERSION,
     WEB_DEVICE_CODE,
     WEB_VENDOR_ID,
@@ -34,6 +35,11 @@ _CHUNK_SIZE = 65536
 _RANGE_WINDOW = 2 * 1024 * 1024
 _STREAM_TIMEOUT = aiohttp.ClientTimeout(total=None, connect=10, sock_read=30)
 _MAX_STREAM_RETRIES = 6
+# An expired URL needs one refresh; a second covers a URL that expired on the way
+_MAX_URL_REFRESHES = 2
+_URL_REFRESH_DELAY = 1.0
+# A CDN asking for a longer wait than this ends the track rather than stalling it
+_MAX_CDN_RETRY_AFTER = 30
 _TCP_DROP_DELAYS = (0.5, 1.0, 2.0)
 _STALL_DELAYS = (2.0, 4.0, 8.0)
 _CLIENT_FEATURES = ["RewardInteractions", "AudioMessages", "ReturnTrackSourceStationId"]
@@ -173,10 +179,13 @@ class PandoraStreamingManager:
         key_bytes = decode_xor_key(data["key"]) if data.get("key") else b""
         bytes_yielded = 0
         attempt = 0
+        refreshes = 0
         retry_delay = 0.0
+        # size of the file, once a Content-Range has named it
+        total: int | None = None
 
         while True:
-            if attempt > 0:
+            if retry_delay > 0:
                 await asyncio.sleep(retry_delay)
 
             window_end = bytes_yielded + _RANGE_WINDOW - 1
@@ -187,20 +196,23 @@ class PandoraStreamingManager:
                     timeout=_STREAM_TIMEOUT,
                 ) as response:
                     if response.status in (401, 403, 410):
-                        key_bytes, attempt = await self._refresh_after_expiry(
-                            data,
-                            streamdetails.item_id,
-                            response.status,
-                            bytes_yielded,
-                            attempt,
+                        refreshes += 1
+                        key_bytes = await self._refresh_after_expiry(
+                            data, streamdetails.item_id, response.status, bytes_yielded, refreshes
                         )
-                        retry_delay = 0.0
+                        # the first refresh goes out at once, as a URL expires routinely
+                        retry_delay = _URL_REFRESH_DELAY if refreshes > 1 else 0.0
+                        continue
+                    if response.status == 416 and bytes_yielded and total in (None, bytes_yielded):
+                        return
+                    if response.status == 429 or response.status >= 500:
+                        attempt, retry_delay = self._handle_busy_cdn(
+                            response, attempt, bytes_yielded
+                        )
                         continue
                     if response.status >= 400:
                         # Do not include the signed CDN URL in exceptions or logs
-                        raise MediaNotFoundError(
-                            f"Failed to fetch Pandora stream: HTTP {response.status}"
-                        )
+                        raise AudioError(f"Failed to fetch Pandora stream: HTTP {response.status}")
 
                     bytes_before = bytes_yielded
                     async for chunk in self._iter_decrypted_response(
@@ -211,13 +223,19 @@ class PandoraStreamingManager:
 
                     if response.status == 200:
                         return
+                    total = self._content_range_total(response.headers.get("Content-Range", ""))
                     received = bytes_yielded - bytes_before
-                    if received < _RANGE_WINDOW or self._is_content_range_eof(
-                        response.headers.get("Content-Range", ""), window_end
-                    ):
+                    # a server may answer with less than the requested range, so a short body
+                    # only means the end when the size of the file is unknown
+                    if bytes_yielded >= total if total is not None else received < _RANGE_WINDOW:
                         return
-                    attempt = 0
-                    retry_delay = 0.0
+                    if received:
+                        attempt = refreshes = 0
+                        retry_delay = 0.0
+                    else:
+                        attempt, retry_delay = self._handle_stream_error(
+                            None, attempt, bytes_yielded, _TCP_DROP_DELAYS, "answered no data"
+                        )
             except asyncio.CancelledError:
                 raise
             except (
@@ -233,9 +251,7 @@ class PandoraStreamingManager:
                     err, attempt, bytes_yielded, _STALL_DELAYS, "stalled"
                 )
 
-    async def _fetch_playback_source(
-        self, item_id: str, *, allow_stream_violation_retry: bool = True
-    ) -> dict[str, Any]:
+    async def _fetch_playback_source(self, item_id: str) -> dict[str, Any]:
         """Request playback source metadata (URL and per-file key) for an on-demand item."""
         now_ms = str(int(time.time() * 1000))
         payload: dict[str, Any] = {
@@ -270,20 +286,17 @@ class PandoraStreamingManager:
             "onDemandArtistMessageToken": "",
             "repeat": None,
             "shuffle": False,
-            "skipExplicitCheck": True,
+            "skipExplicitCheck": False,
             "sortOrder": None,
             "sourceId": item_id,
         }
-        exhausted = (
-            frozenset()
-            if allow_stream_violation_retry
-            else frozenset({RETRY_REASON_STREAM_VIOLATION})
-        )
         result = await self.provider._api_request(
             "POST",
             PLAYBACK_SOURCE_ENDPOINT,
             data=payload,
-            exhausted_retry_reasons=exhausted,
+            # a preload is indistinguishable from a start here, and a preload must not stop
+            # playback the user started on another device
+            exhausted_retry_reasons=NO_STREAM_TAKEOVER,
         )
         item = result.get("item")
         if not isinstance(item, dict):
@@ -296,33 +309,30 @@ class PandoraStreamingManager:
         item_id: str,
         status: int,
         bytes_yielded: int,
-        attempt: int,
-    ) -> tuple[bytes, int]:
-        """Refresh an expired CDN audio URL and key, raising if retries are exhausted."""
-        next_attempt = attempt + 1
-        if next_attempt > _MAX_STREAM_RETRIES:
-            raise MediaNotFoundError(
-                f"Pandora stream URL expired (HTTP {status}) after retries exhausted"
-            )
+        refreshes: int,
+    ) -> bytes:
+        """Refresh an expired CDN audio URL and return its key, raising once refreshes run out."""
+        if refreshes > _MAX_URL_REFRESHES:
+            raise AudioError(f"Pandora stream URL was refused (HTTP {status}) after refreshing it")
         self.logger.debug(
             "Pandora stream URL expired (HTTP %s) at %d bytes, refreshing (attempt %d/%d)",
             status,
             bytes_yielded,
-            next_attempt,
-            _MAX_STREAM_RETRIES,
+            refreshes,
+            _MAX_URL_REFRESHES,
         )
         source_id = data.get("item_id") or item_id
-        item = await self._fetch_playback_source(str(source_id), allow_stream_violation_retry=False)
+        item = await self._fetch_playback_source(str(source_id))
         new_url = item.get("audioUrl")
         if not isinstance(new_url, str) or not new_url:
-            raise MediaNotFoundError(f"Refreshed Pandora stream URL missing for {source_id}")
+            raise AudioError(f"Refreshed Pandora stream URL missing for {source_id}")
         data["url"] = new_url
         new_key = item.get("key")
         if new_key:
             data["key"] = new_key
-            return decode_xor_key(new_key), next_attempt
+            return decode_xor_key(new_key)
         data.pop("key", None)
-        return b"", next_attempt
+        return b""
 
     async def _iter_decrypted_response(
         self,
@@ -351,9 +361,21 @@ class PandoraStreamingManager:
             yield decrypt_xor_chunk(chunk, key_bytes, file_offset)
             file_offset += len(chunk)
 
+    def _handle_busy_cdn(
+        self, response: aiohttp.ClientResponse, attempt: int, bytes_yielded: int
+    ) -> tuple[int, float]:
+        """Increment retry state on a 429 or 5xx, waiting at least as long as the CDN asks."""
+        retry_after = parse_retry_after(response.headers.get("Retry-After"))
+        if retry_after > _MAX_CDN_RETRY_AFTER:
+            raise AudioError(f"Pandora's CDN asked to wait {retry_after} seconds")
+        attempt, delay = self._handle_stream_error(
+            None, attempt, bytes_yielded, _STALL_DELAYS, f"answered HTTP {response.status}"
+        )
+        return attempt, max(delay, retry_after)
+
     def _handle_stream_error(
         self,
-        err: Exception,
+        err: Exception | None,
         attempt: int,
         bytes_yielded: int,
         delays: tuple[float, ...],
@@ -371,17 +393,10 @@ class PandoraStreamingManager:
                 _MAX_STREAM_RETRIES,
             )
             return next_attempt, delay
-        raise MediaNotFoundError(f"Pandora stream {label} after retries were exhausted") from err
+        raise AudioError(f"Pandora stream {label} after retries were exhausted") from err
 
     @staticmethod
-    def _is_content_range_eof(content_range: str, window_end: int) -> bool:
-        """Return True when ``Content-Range`` indicates ``window_end`` reached the last byte."""
-        if not content_range.startswith("bytes "):
-            return False
-        try:
-            _, range_spec = content_range.split(" ", 1)
-            _, total_str = range_spec.split("/", 1)
-            total_str = total_str.strip()
-            return total_str.isdigit() and window_end >= int(total_str) - 1
-        except ValueError:
-            return False
+    def _content_range_total(content_range: str) -> int | None:
+        """Return the file size a ``Content-Range`` header names, or None when it names none."""
+        total = content_range.rpartition("/")[2].strip()
+        return int(total) if total.isdecimal() else None

@@ -23,6 +23,10 @@ CATALOG_ART_BASE_URL = "https://content-images.p-cdn.com/"
 # fetch and login that follow, and the retry.
 API_RATE_LIMIT = 4
 API_RATE_PERIOD = 1.0
+# How long to hold requests back after a 429 that names no Retry-After
+RATE_LIMIT_COOLDOWN = 30
+# Catalogue records only enrich a station's tracks, so the station waits no longer for them
+ANNOTATE_TIMEOUT = 5
 
 # Pandora Error Code Categories
 # Authentication and authorization failures
@@ -70,6 +74,8 @@ PANDORA_ERROR_CODES = {
 
 RETRY_REASON_AUTH = "auth"
 RETRY_REASON_STREAM_VIOLATION = "stream_violation"
+# For a request that must not stop playback on another device of the account
+NO_STREAM_TAKEOVER = frozenset({RETRY_REASON_STREAM_VIOLATION})
 
 CONF_TAKEOVER_ACTION = "takeover_stream"
 CONF_QUALITY = "quality"
@@ -79,6 +85,10 @@ QUALITY_STANDARD = "standard"
 ACCOUNT_FLAG_HIGH_QUALITY = "highQualityStreamingAvailable"
 ACCOUNT_FLAG_ON_DEMAND = "onDemand"
 
+STREAM_IN_USE_MESSAGE = (
+    "Pandora is already playing on another device. Use 'Take over stream' on the provider "
+    "configuration page to play here instead."
+)
 NO_ON_DEMAND_MESSAGE = "On-demand playback is not available on this Pandora account"
 
 # Catalogue records only change when Pandora corrects them
