@@ -14,7 +14,7 @@ aiojellyfin==0.14.1
 aiolibdatachannel @ git+https://github.com/music-assistant/aiolibdatachannel@feat/certpem-testdrive
 aiomusiccast==0.15.0
 aiosendspin[server]==11.0.0
-aioslimproto==3.6.10
+aioslimproto @ https://github.com/music-assistant/aioslimproto/archive/978573894428f5314b98308e2ba3bbd6c89f89b6.tar.gz
 aiosonos==0.5.2
 aiosqlite==0.22.1
 aiosxm==0.3.1
