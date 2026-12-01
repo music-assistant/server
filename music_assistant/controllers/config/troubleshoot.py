@@ -248,19 +248,18 @@ def _get_dropout_changes(settings: _PlaybackSettings) -> list[ConfigEntry]:
     """
     Return the playback quality entries, set to the values that make the player play compressed.
 
-    Empty when the player plays compressed already, or has no compressed level to go to.
+    Empty when everything plays compressed already, or the player has no compressed level to go
+    to.
 
     :param settings: The playback settings of the player.
     """
     quality = settings.entries.get(CONF_PLAYBACK_QUALITY)
     compressed = PlaybackQuality.COMPRESSED.value
-    if (
-        quality is None
-        or _get_effective_value(quality) == compressed
-        or not _offers(quality, compressed)
-    ):
+    if quality is None or not _offers(quality, compressed):
         return []
-    changes = [replace(quality, value=compressed)]
+    changes: list[ConfigEntry] = []
+    if _get_effective_value(quality) != compressed:
+        changes.append(replace(quality, value=compressed))
     # radio and live sources follow the playback quality, unless they are set to a lossless
     # level of their own (or default to one)
     radio = settings.entries.get(CONF_RADIO_PLAYBACK_QUALITY)

@@ -239,6 +239,20 @@ async def test_dropouts_also_proposes_radio_and_live_sources_on_a_lossless_level
     assert not any(entry.advanced for entry in step.entries)
 
 
+async def test_dropouts_with_compressed_quality_proposes_live_sources(mass: MusicAssistant) -> None:
+    """A player that plays compressed already is offered its live sources on a lossless level."""
+    _attach_player(mass, _SonosLikeProtocol)
+    await mass.config.save_player_config(PLAYER_ID, {CONF_PLAYBACK_QUALITY: "compressed"})
+
+    step = await _pick(mass, "dropouts")
+
+    assert step.type == FlowStepType.FORM
+    assert _setting_entries(step) == {CONF_LIVE_SOURCE_PLAYBACK_QUALITY: "compressed"}
+    await mass.config.submit_setup_flow(step.flow_id, _setting_entries(step))
+
+    assert await _value(mass, PLAYER_ID, CONF_LIVE_SOURCE_PLAYBACK_QUALITY) == "compressed"
+
+
 async def test_dropouts_sets_the_protocol_the_player_plays_through(mass: MusicAssistant) -> None:
     """The settings offered and saved are those of the output the player prefers."""
     player, _ = _attach_player(mass)
