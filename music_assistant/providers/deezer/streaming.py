@@ -34,6 +34,7 @@ from music_assistant_models.errors import AudioError, MediaNotFoundError, Retrie
 from music_assistant_models.media_items import AudioFormat, MediaItemType
 from music_assistant_models.streamdetails import StreamDetails
 
+from music_assistant.controllers.cache import forget_cached
 from music_assistant.helpers.app_vars import app_var
 from music_assistant.helpers.datetime import utc, utc_timestamp
 
@@ -49,7 +50,6 @@ from .constants import (
 from .gw_client import DeezerGWAuthError, DeezerGWError
 from .helpers import (
     fetch_all_audiobook_chapter_edges,
-    fetch_all_bookmarks,
     parse_flac_streaminfo,
 )
 from .parsers import parse_audio_format, parse_bookmark_time
@@ -90,7 +90,7 @@ class DeezerStreamingManager:
         """
         if media_type != MediaType.PODCAST_EPISODE:
             return (False, 0, None)
-        bookmarks = await fetch_all_bookmarks(self.provider.gql_client)
+        bookmarks = await self.provider.media_manager.get_podcast_bookmarks()
         if item_id in bookmarks:
             is_played, position_ms, bookmarked_at = bookmarks[item_id]
             return (is_played, position_ms, parse_bookmark_time(bookmarked_at))
@@ -127,6 +127,7 @@ class DeezerStreamingManager:
             await self.provider.gql_client.bookmark_podcast_episode(
                 episode_id=prov_item_id, offset=position
             )
+        await forget_cached(self.provider.media_manager.get_podcast_bookmarks)
 
     async def on_stream_started(self, streamdetails: StreamDetails) -> None:
         """Handle callback when a track starts playing."""
@@ -147,6 +148,27 @@ class DeezerStreamingManager:
         if media_type == MediaType.AUDIOBOOK:
             return await self._get_audiobook_stream_details(item_id)
         return await self._get_track_stream_details(item_id)
+
+    # -- Audio stream (Blowfish decryption) --
+
+    async def get_audio_stream(
+        self, streamdetails: StreamDetails, seek_position: int = 0
+    ) -> AsyncGenerator[bytes]:
+        """Return the audio stream for the provider item."""
+        if streamdetails.media_type == MediaType.AUDIOBOOK and isinstance(streamdetails.data, dict):
+            async for chunk in self._stream_audiobook_chapters(streamdetails, seek_position):
+                yield chunk
+            return
+        async for chunk in self._stream_encrypted_track(streamdetails, seek_position):
+            yield chunk
+
+    async def on_streamed(self, streamdetails: StreamDetails) -> None:
+        """Handle callback when an item completed streaming."""
+        if not isinstance(streamdetails.data, dict) or "start_ts" not in streamdetails.data:
+            return
+        await self.provider.gw_client.log_listen(last_track=streamdetails)
+
+    # -- Stream details --
 
     async def _get_track_stream_details(self, item_id: str) -> StreamDetails:
         """Return stream details for a regular Deezer track."""
@@ -333,17 +355,6 @@ class DeezerStreamingManager:
 
     # -- Audio stream (Blowfish decryption) --
 
-    async def get_audio_stream(
-        self, streamdetails: StreamDetails, seek_position: int = 0
-    ) -> AsyncGenerator[bytes]:
-        """Return the audio stream for the provider item."""
-        if streamdetails.media_type == MediaType.AUDIOBOOK and isinstance(streamdetails.data, dict):
-            async for chunk in self._stream_audiobook_chapters(streamdetails, seek_position):
-                yield chunk
-            return
-        async for chunk in self._stream_encrypted_track(streamdetails, seek_position):
-            yield chunk
-
     async def _stream_audiobook_chapters(
         self, streamdetails: StreamDetails, seek_position: int = 0
     ) -> AsyncGenerator[bytes]:
@@ -457,12 +468,6 @@ class DeezerStreamingManager:
                     chunk_index += 1
                     del buffer[:2048]
         yield bytes(buffer)
-
-    async def on_streamed(self, streamdetails: StreamDetails) -> None:
-        """Handle callback when an item completed streaming."""
-        if not isinstance(streamdetails.data, dict) or "start_ts" not in streamdetails.data:
-            return
-        await self.provider.gw_client.log_listen(last_track=streamdetails)
 
     def _start_listen(self, streamdetails: StreamDetails) -> None:
         """Record when the given track or chapter started playing and report it to Deezer."""

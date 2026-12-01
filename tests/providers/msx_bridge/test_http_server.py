@@ -15,8 +15,9 @@ import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestClient as AiohttpTestClient
 from aiohttp.test_utils import TestServer, make_mocked_request
-from music_assistant_models.config_entries import PlayerConfig
+from music_assistant_models.config_entries import ConfigEntry, PlayerConfig
 from music_assistant_models.enums import (
+    ConfigEntryType,
     ContentType,
     MediaType,
     PlaybackState,
@@ -34,11 +35,13 @@ from music_assistant_models.player_queue import PlayerQueue
 from music_assistant_models.queue_item import QueueItem
 from music_assistant_models.streamdetails import StreamDetails
 
+from music_assistant.constants import CONF_PLAYBACK_QUALITY
 from music_assistant.controllers.streams.constants import PacingProfile, output_pacing_args
 from music_assistant.controllers.webserver.helpers.auth_middleware import (
     current_user,
     impersonated_user,
 )
+from music_assistant.models.media_capabilities import AudioSourceRefusedError
 from music_assistant.providers.msx_bridge.audio_stream import (
     AudioPipeline,
     _collect_prebuffer,
@@ -49,6 +52,7 @@ from music_assistant.providers.msx_bridge.http_server import MSXHTTPServer
 from music_assistant.providers.msx_bridge.mappers import map_track_to_msx
 from music_assistant.providers.msx_bridge.player import MSXPlayer
 from music_assistant.providers.msx_bridge.provider import MSXBridgeProvider
+from music_assistant.providers.msx_bridge.queue_handshake import queue_items_to_tracks
 
 from .factories import album as make_album
 from .factories import artist as make_artist
@@ -1311,6 +1315,24 @@ async def test_run_stream_task_logs_expected_errors_and_unregisters(
     assert "msx_test" not in server.audio.active_stream_tasks
 
 
+async def test_run_stream_task_leaves_a_refusing_source_to_the_streams_controller(
+    provider: MSXBridgeProvider,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A source refusing the player ends the stream without an error logged here."""
+    server = MSXHTTPServer(provider, 0)
+
+    async def _refuse() -> None:
+        raise AudioSourceRefusedError("No AirPlay client is streaming to this receiver")
+
+    stream_task = asyncio.create_task(_refuse())
+    with pytest.raises(AudioSourceRefusedError):
+        await server.audio.run_stream_task("msx_test", stream_task, None)
+
+    assert "Stream error for player msx_test" not in caplog.text
+    assert "msx_test" not in server.audio.active_stream_tasks
+
+
 async def test_run_stream_task_propagates_unexpected_error_and_unregisters(
     provider: MSXBridgeProvider,
 ) -> None:
@@ -2206,11 +2228,11 @@ async def test_msx_audio_plays_queued_library_item_without_play_media(
 @pytest.mark.parametrize(
     ("media_type", "is_realtime", "profile"),
     [
-        (MediaType.TRACK, False, PacingProfile.REALTIME),
-        (MediaType.RADIO, True, PacingProfile.REALTIME),
+        (MediaType.TRACK, False, PacingProfile.BUFFERED),
+        (MediaType.RADIO, True, PacingProfile.RADIO),
         (MediaType.TRACK, True, PacingProfile.REALTIME),
         (MediaType.AUDIO_SOURCE, True, PacingProfile.LOW_LATENCY),
-        (MediaType.FLOW_STREAM, False, PacingProfile.REALTIME),
+        (MediaType.FLOW_STREAM, False, PacingProfile.BUFFERED),
     ],
     ids=["buffered-track", "radio", "realtime-track", "live-source", "group-flow"],
 )
@@ -2346,19 +2368,26 @@ async def test_msx_audio_arms_wait_before_enqueue(
 # --- Audio params ---
 
 
-@pytest.mark.parametrize("codec", [None, "mp3", "aac", "flac"])
+@pytest.mark.parametrize(
+    ("playback_quality", "codec"),
+    [
+        (None, ContentType.MP3),
+        ("compressed", ContentType.MP3),
+        ("lossless_compressed", ContentType.FLAC),
+    ],
+)
 async def test_independent_audio_uses_saved_tv_codec(
-    provider: MSXBridgeProvider, mass_mock: Mock, codec: str | None
+    provider: MSXBridgeProvider, mass_mock: Mock, playback_quality: str | None, codec: ContentType
 ) -> None:
-    """Registration preserves each TV's codec and defaults new configurations to MP3."""
-    entries = await MSXPlayer(provider, "msx_test").get_config_entries()
+    """Registration preserves each TV's playback quality and defaults new configurations to MP3."""
+    entry = ConfigEntry(key=CONF_PLAYBACK_QUALITY, type=ConfigEntryType.STRING)
     config = PlayerConfig.parse(
-        entries,
+        [entry],
         {
             "provider": provider.instance_id,
             "player_id": "msx_test",
             "enabled": True,
-            "values": {"output_codec": codec} if codec is not None else {},
+            "values": {entry.key: playback_quality} if playback_quality is not None else {},
         },
     )
     mass_mock.config.get_base_protocol_config.return_value = config
@@ -2371,8 +2400,7 @@ async def test_independent_audio_uses_saved_tv_codec(
     with patch.object(pipeline, "serve_independent", return_value=web.Response()) as serve:
         await pipeline.serve(request, player, media)
 
-    assert config.get_value("output_codec") == (codec or "mp3")
-    assert serve.call_args.args[4].content_type == ContentType(codec or "mp3")
+    assert serve.call_args.args[4].content_type == codec
 
 
 @pytest.mark.parametrize("codec", ["mp3", "aac", "flac"])
@@ -2433,6 +2461,48 @@ def test_format_msx_track_duration_only(provider: MSXBridgeProvider) -> None:
     item = map_track_to_msx(track, "http://localhost", "msx_test", provider, context_uri=track.uri)
     assert item.title_header == "{txt:msx-white:Test Track}"
     assert item.title_footer == "3:00"
+
+
+@pytest.mark.parametrize(
+    ("duration", "footer", "seconds"),
+    [
+        (180, "Test Artist · 3:00", 180),
+        (180.0, "Test Artist · 3:00", 180),
+        (180.6, "Test Artist · 3:01", 181),
+    ],
+)
+def test_format_msx_track_shows_whole_seconds(
+    provider: MSXBridgeProvider, duration: float, footer: str, seconds: int
+) -> None:
+    """A whole duration reads as before, one with a fraction as the nearest second."""
+    track = _make_track()
+    track.duration = duration
+    assert track.uri is not None
+
+    item = map_track_to_msx(track, "http://localhost", "msx_test", provider, context_uri=track.uri)
+
+    assert item.title_footer == footer
+    assert item.duration == seconds
+    assert type(item.duration) is int
+
+
+@pytest.mark.parametrize(("duration", "seconds"), [(180, 180), (180.0, 180), (180.6, 181)])
+def test_track_api_and_native_playlist_hold_whole_seconds(
+    provider: MSXBridgeProvider, duration: float, seconds: int
+) -> None:
+    """The TV gets a whole duration as it is, one with a fraction as the nearest second."""
+    queue_item = _make_queue_item("library://track/1")
+    queue_item.duration = duration
+    assert isinstance(queue_item.media_item, Track)
+    queue_item.media_item.duration = duration
+
+    (playlist_track,) = queue_items_to_tracks([queue_item])
+    formatted = MSXHTTPServer(provider, 0)._format_track(queue_item.media_item)["duration"]
+
+    assert playlist_track.duration == seconds
+    assert type(playlist_track.duration) is int
+    assert formatted == seconds
+    assert type(formatted) is int
 
 
 # --- Async iteration helpers for stream mocking ---

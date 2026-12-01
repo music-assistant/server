@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import random
-from collections import Counter
+from collections import Counter, deque
 from itertools import groupby
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
@@ -19,12 +19,14 @@ from music_assistant.controllers.player_queues.managed_pool import (
     DynamicSource,
     ManagedPool,
     PoolWeightModel,
+    _MaterializedSource,
     allocate_refill,
     gate_tracks,
 )
 
 NOW = 1_000_000_000
 HOUR = 3600
+DAY = 24 * HOUR
 WEEK = 7 * 24 * HOUR
 GAP = 3 * HOUR
 
@@ -237,16 +239,67 @@ def test_repeat_gap_hard_exclusion() -> None:
 
 
 def test_singleton_window_vs_duplicate_gap() -> None:
-    """A track 5h old is buried as a singleton (week window) but fresh as a duplicate (3h gap)."""
+    """A 5h-old track waits behind fresh ones as a singleton, not as a duplicate (3h gap)."""
     windows = RecencyWindows(song_seconds=WEEK, duplicate_gap_seconds=GAP)
-    singleton = _source(["s"], multiplicity=1)
-    duplicate = _source(["d"], multiplicity=2)
+    singleton = _source(["s", "s_fresh"], multiplicity=1)
+    duplicate = _source(["d", "d_fresh"], multiplicity=2)
     snapshot = _snapshot({"s": NOW - 5 * HOUR, "d": NOW - 5 * HOUR})
     result = allocate_refill(
-        [singleton, duplicate], slots=10, pool_keys=set(), snapshot=snapshot, windows=windows
+        [singleton, duplicate], slots=3, pool_keys=set(), snapshot=snapshot, windows=windows
     )
     assert "s" not in _ids(result)
     assert "d" in _ids(result)
+
+
+def test_singleton_keeps_share_with_tracks_heard_this_week() -> None:
+    """A singleton whose tracks were all heard this week keeps its share, oldest play first."""
+    windows = RecencyWindows(song_seconds=WEEK, duplicate_gap_seconds=GAP)
+    playlist = _source(["p1", "p2", "p3", "p4"])
+    mix = _source([f"m{i}" for i in range(20)], fill_mode=DynamicFillMode.DYNAMIC)
+    snapshot = _snapshot(
+        {"p1": NOW - 2 * DAY, "p2": NOW - 6 * DAY, "p3": NOW - DAY, "p4": NOW - 4 * DAY}
+    )
+    result = allocate_refill(
+        [playlist, mix], slots=4, pool_keys=set(), snapshot=snapshot, windows=windows
+    )
+    assert [tid for tid in _ids(result) if tid.startswith("p")] == ["p2", "p4"]
+
+
+def test_singleton_never_offers_track_within_duplicate_gap() -> None:
+    """A singleton's track played within the duplicate gap is held back, even with room to spare."""
+    windows = RecencyWindows(song_seconds=WEEK, duplicate_gap_seconds=GAP)
+    playlist = _source(["hot", "warm"])
+    mix = _source([f"m{i}" for i in range(20)], fill_mode=DynamicFillMode.DYNAMIC)
+    snapshot = _snapshot({"hot": NOW - HOUR, "warm": NOW - 2 * DAY})
+    result = allocate_refill(
+        [playlist, mix], slots=10, pool_keys=set(), snapshot=snapshot, windows=windows
+    )
+    assert "warm" in _ids(result)
+    assert "hot" not in _ids(result)
+
+
+def test_duplicated_source_keeps_its_order_on_the_gap() -> None:
+    """A source added twice offers tracks heard this week in its own order, never within the gap."""
+    windows = RecencyWindows(song_seconds=WEEK, duplicate_gap_seconds=GAP)
+    source = _source(["recent", "hot", "old"], multiplicity=2)
+    snapshot = _snapshot({"recent": NOW - DAY, "hot": NOW - HOUR, "old": NOW - 6 * DAY})
+    result = allocate_refill(
+        [source], slots=10, pool_keys=set(), snapshot=snapshot, windows=windows
+    )
+    assert _ids(result) == ["recent", "old"]
+
+
+def test_singleton_with_fresh_tracks_left_offers_those_first() -> None:
+    """A singleton with fresh tracks left fills its share from them, in its own order."""
+    windows = RecencyWindows(song_seconds=WEEK, duplicate_gap_seconds=GAP)
+    heard = [f"h{i}" for i in range(5)]
+    playlist = _source(heard + [f"f{i}" for i in range(20)])
+    mix = _source([f"m{i}" for i in range(20)], fill_mode=DynamicFillMode.DYNAMIC)
+    snapshot = _snapshot(dict.fromkeys(heard, NOW - 2 * DAY))
+    result = allocate_refill(
+        [playlist, mix], slots=10, pool_keys=set(), snapshot=snapshot, windows=windows
+    )
+    assert [tid for tid in _ids(result) if not tid.startswith("m")] == [f"f{i}" for i in range(5)]
 
 
 def test_least_recently_played_first() -> None:
@@ -342,7 +395,7 @@ def test_no_duplicates_across_sources() -> None:
 
 def test_all_gated_falls_back_ungated() -> None:
     """When every candidate is within the window, the ungated least-recently-played set is used."""
-    windows = RecencyWindows(song_seconds=WEEK)
+    windows = RecencyWindows(song_seconds=WEEK, duplicate_gap_seconds=GAP)
     source = _source(["a", "b", "c"])
     snapshot = _snapshot({"a": NOW - HOUR, "b": NOW - 2 * HOUR, "c": NOW - 3 * HOUR})
     result = allocate_refill([source], slots=2, pool_keys=set(), snapshot=snapshot, windows=windows)
@@ -483,3 +536,25 @@ async def test_fill_reconciles_after_smart_fade_reordering(
     call = reconcile.await_args
     assert call is not None
     assert call.args[2] == reordered
+
+
+@pytest.mark.asyncio
+async def test_reconcile_rotates_only_tracks_held_back() -> None:
+    """A singleton's track within the gap rotates to the back; one heard this week keeps its place."""
+    pool = ManagedPool(MagicMock())
+    source = _source(["heard", "hot", "fresh", "taken"])
+    mat = _MaterializedSource(
+        media_item=source.media_item,
+        multiplicity=1,
+        tracks=deque(source.candidates),
+        dispatched=set(),
+        fully_paged=True,
+    )
+    pool._materialized["q1"] = {"test://track/seed": mat}
+    snapshot = _snapshot({"heard": NOW - 2 * DAY, "hot": NOW - HOUR})
+    windows = RecencyWindows(song_seconds=WEEK, duplicate_gap_seconds=GAP)
+
+    await pool._reconcile_tracks("q1", [source], [_track("taken")], snapshot, windows)
+
+    assert _ids(list(mat.tracks)) == ["heard", "fresh", "hot"]
+    assert mat.dispatched == {"taken"}

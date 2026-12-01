@@ -135,15 +135,22 @@ class _Household:
         player._config.name = None
         player.connected = True
         player.cloud_queue_id = None
+        player.group_queue_id = None
         player._flow_queue_id = None
+        player._flow_media = None
         player.cloud_queue_item_generation = 1
         player._window_item_ids = {}
+        player._window_open_end = None
         player._served_bindings = {}
         player._evicted_cloud_queue = None
         player._queue_session_id = "session1"
         player._hand_over_tasks = set()
+        player._stepping_out = False
+        player._taken_over_item_id = None
         player.client = MagicMock()
         player.client.subscribe.side_effect = subscribe
+        # what a speaker that is asked for its groups answers is not read here
+        player.client.api.groups.get_groups = AsyncMock()
         group = player.client.player.group
         # the group it coordinates plays the moved copy of our queue, not a session of its own
         group.active_service = MusicService.MUSIC_ASSISTANT
@@ -253,6 +260,27 @@ async def test_the_hand_over_waits_for_the_new_coordinator_to_report_the_role() 
     home.report_coordinator(True)
     home.deliver()
     await hand_over
+
+    home.transfer.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_a_new_coordinator_that_does_not_report_the_role_by_itself_is_asked() -> None:
+    """The groups event of the new coordinator can be seconds late, so its groups are asked for."""
+    home = _Household()
+    home.report_coordinator(False)
+
+    async def _answer(*_args: object, **_kwargs: object) -> MagicMock:
+        # its connection learns of the role from the answer
+        home.report_coordinator(True)
+        home.deliver()
+        return MagicMock()
+
+    cast("MagicMock", home.bathroom.client).api.groups.get_groups.side_effect = _answer
+
+    with patch.object(player_module, "MOVED_GROUP_TIMEOUT", 1):
+        home.office._on_group_coordinator_changed(_moved())
+        await home.scheduled.pop()
 
     home.transfer.assert_awaited_once()
 
@@ -419,8 +447,10 @@ async def test_a_new_coordinator_given_a_play_in_the_meantime_is_left_alone() ->
 async def test_a_moved_group_of_a_group_players_queue_stops_playback() -> None:
     """Only a player's own queue is handed over; a group player's stops, as core dissolves it."""
     home = _Household()
-    home.office.cloud_queue_id = SYNC_GROUP
+    home.office.cloud_queue_id = home.office.group_queue_id = SYNC_GROUP
     home.serve(f"mass:{SYNC_GROUP}")
+    # no track the speaker that took over plays on by itself: it is not served as a file
+    home.mass.streams.serves_as_file.return_value = False
     # the group player's queue does not follow this player's report
     home.queue.state = PlaybackState.PLAYING
 

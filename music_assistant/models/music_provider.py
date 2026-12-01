@@ -230,6 +230,36 @@ class ProviderStreamHeldError(ProviderStreamLimitError, ProviderStreamHeldErrorB
         self.limit = limit
 
 
+class ProviderPlayingElsewhereError(ProviderStreamLimitError):
+    """
+    Raised when the account of a provider plays on a device outside Music Assistant.
+
+    The provider asked not to take the account from that device (see
+    ``MusicProvider.playing_elsewhere``). Callers handle it like any ProviderStreamLimitError.
+    """
+
+    translation_key = "provider_stream_held"
+
+    def __init__(self, provider: MusicProvider, device_name: str) -> None:
+        """
+        Initialize the error.
+
+        :param provider: Provider instance whose account plays elsewhere.
+        :param device_name: Name of the device the account plays on.
+        """
+        limit = provider.max_concurrent_streams
+        assert limit is not None
+        # skips ProviderStreamLimitError.__init__, which phrases the message in terms
+        # of the budget and the time spent waiting for it
+        MusicAssistantError.__init__(
+            self,
+            f"{provider.name} is already playing on {device_name}",
+            translation_args=[provider.name, device_name],
+        )
+        self.provider_instance = provider.instance_id
+        self.limit = limit
+
+
 def provider_fetch_log_level(err: Exception) -> int:
     """Return the log level for a provider fetch failure the caller skips over."""
     # an item a provider no longer lists is expected to stay that way, so it must not
@@ -552,6 +582,19 @@ class MusicProvider(MediaCatalogMixin, RecommendationsMixin, AudioStreamMixin, P
         """
         if self._stream_slots is not None:
             self._stream_slots.end_reservation(queue_id)
+
+    async def playing_elsewhere(self, alternative_available: bool) -> str | None:
+        """
+        Return a device outside Music Assistant that a new stream must not take this account from.
+
+        Asked right before a stream opens a new source on this provider. A device name makes
+        the stream play the item from another source, or fail naming that device when no
+        other source can play it. None lets the stream start, and is also the answer when it
+        is not known where the account plays.
+
+        :param alternative_available: Whether another source can still play the item.
+        """
+        return None
 
     @property
     def is_streaming_provider(self) -> bool:

@@ -4,12 +4,21 @@ from __future__ import annotations
 
 from typing import Final
 
-from music_assistant_models.enums import SortDirection, SortField
+from music_assistant_models.enums import MediaType, SortDirection, SortField
 
 CONF_RESET_DB = "reset_db"
 DEFAULT_SYNC_INTERVAL = 12 * 60  # default sync interval in minutes
 # the playlog stores whole seconds, so closer resume positions count as unchanged
 RESUME_POSITION_TOLERANCE_SECONDS: Final[int] = 2
+
+# kinds of item that are never stored in the library: audio sources and sound effects are
+# live provider content, and of a podcast only the podcast itself is stored, not its episodes
+NON_LIBRARY_MEDIA_TYPES: Final[tuple[MediaType, ...]] = (
+    MediaType.AUDIO_SOURCE,
+    MediaType.SOUND_EFFECT,
+    MediaType.PODCAST_EPISODE,
+)
+
 CONF_SYNC_INTERVAL = "sync_interval"
 CONF_DELETED_PROVIDERS = "deleted_providers"
 CONF_KEEP_REMASTERS_APART: Final[str] = "keep_remasters_apart"
@@ -23,7 +32,10 @@ DB_FREE_SPACE_MARGIN: Final[int] = 100 * 1024 * 1024
 # tracks longer that this will not be included in radio mode
 RADIO_TRACK_MAX_DURATION_SECS: Final[int] = 20 * 60
 DYNAMIC_RADIO_BASE_SAMPLE_SIZE: Final[int] = 5
-DYNAMIC_RADIO_DYNAMIC_TARGET: Final[int] = 50
+DYNAMIC_RADIO_DYNAMIC_TARGET: Final[int] = 25
+# similar tracks the random walk from a single track seed collects before it stops; it takes
+# several hops to reach, so the batches of that seed vary
+DYNAMIC_RADIO_WALK_TARGET: Final[int] = 50
 
 CACHE_CATEGORY_SEARCH_RESULTS: Final[int] = 10
 # the listings assembled from the providers (the tracks of an album, ...), kept as a whole
@@ -78,6 +90,7 @@ RECOMMENDATIONS_BROWSE_SCHEME: Final[str] = "discover"
 
 # browse scheme of the folder that holds the live sources
 LIVE_SOURCES_BROWSE_SCHEME: Final[str] = "live_sources"
+PROVIDER_GROUP_BROWSE_PREFIX: Final[str] = "browse_group--"
 
 # max items a library recommendation row returns when browsed in full,
 # instead of the handful its Discover row shows

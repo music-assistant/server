@@ -9,7 +9,7 @@ from contextlib import suppress
 from copy import deepcopy
 from dataclasses import replace
 from io import BytesIO
-from typing import TYPE_CHECKING, ClassVar, cast
+from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 from aiosendspin.models import AudioCodec, MediaCommand
 from aiosendspin.models.core import DynamicPairMethodDescriptor
@@ -19,6 +19,7 @@ from aiosendspin.models.management import (
     SetStaticPairingCodeConfig,
 )
 from aiosendspin.models.types import (
+    ArtworkSource,
     GoodbyeReason,
     PairAbortReason,
     PairMethod,
@@ -79,6 +80,7 @@ from music_assistant_models.config_entries import (
 from music_assistant_models.constants import PLAYER_CONTROL_NONE
 from music_assistant_models.enums import (
     ConfigEntryType,
+    ContentType,
     EventType,
     IdentifierType,
     MediaType,
@@ -94,9 +96,16 @@ from music_assistant_models.player import DeviceInfo
 from PIL import Image
 
 from music_assistant.constants import (
+    ATTR_ANNOUNCEMENT_HELD_QUEUE,
+    ATTR_ANNOUNCEMENT_IN_PROGRESS,
     CONF_ALLOW_AUDIO_ANALYSIS,
+    CONF_ENTRY_CROSSFADE_DIFFERENT_SAMPLE_RATES,
     CONF_ENTRY_FLOW_MODE_SAMPLE_RATE,
+    CONF_PLAYBACK_QUALITY,
+    PlaybackQuality,
 )
+from music_assistant.controllers.config.players import create_playback_quality_config_entry
+from music_assistant.controllers.streams.audio import bit_depth_of_source
 from music_assistant.controllers.streams.audio_analysis import SMART_FADES_ANALYSIS_DOMAIN
 from music_assistant.helpers.util import is_valid_mac_address
 from music_assistant.models.player import (
@@ -156,7 +165,11 @@ from .helpers import (
     pin_code_format,
     speaks_legacy_wire,
 )
-from .playback import ANCHOR_REBASE_SIGNIFICANT_US, SendspinPlaybackSession
+from .playback import (
+    ANCHOR_REBASE_SIGNIFICANT_US,
+    SendspinPlaybackSession,
+    later_item_sample_rate,
+)
 
 # Supported group commands for Sendspin players
 SUPPORTED_GROUP_COMMANDS = [
@@ -183,9 +196,10 @@ _CONTROL_FEATURES = {
 # A player that accepts either command takes the configured delay.
 _OUTPUT_DELAY_COMMANDS = frozenset({PlayerCommand.SET_OUTPUT_DELAY, PlayerCommand.SET_STATIC_DELAY})
 
-# Config constants for Sendspin audio format
-CONF_PREFERRED_SENDSPIN_FORMAT = "preferred_sendspin_format"
-SENDSPIN_FORMAT_AUTOMATIC = "automatic"
+# A crossfade is mixed at one sample rate before it reaches a Sendspin client.
+_CROSSFADE_DIFFERENT_SAMPLE_RATES_HIDDEN = ConfigEntry.from_dict(
+    {**CONF_ENTRY_CROSSFADE_DIFFERENT_SAMPLE_RATES.to_dict(), "hidden": True}
+)
 
 # Player types that can render a line-in, so groups and pairs stay selectable.
 SOURCE_AUTOSTART_TARGET_TYPES = {
@@ -193,49 +207,6 @@ SOURCE_AUTOSTART_TARGET_TYPES = {
     PlayerType.MULTI_CHANNEL,
     PlayerType.GROUP,
 }
-
-
-def format_to_option_value(fmt: SupportedAudioFormat) -> str:
-    """Convert SupportedAudioFormat to "codec:sample_rate:bit_depth:channels"."""
-    return f"{fmt.codec.value}:{fmt.sample_rate}:{fmt.bit_depth}:{fmt.channels}"
-
-
-def option_value_to_format(value: str) -> tuple[AudioCodec, SendspinAudioFormat] | None:
-    """
-    Parse option value back to (AudioCodec, SendspinAudioFormat).
-
-    :param value: Option value in format "codec:sample_rate:bit_depth:channels".
-    :return: Tuple of (AudioCodec, SendspinAudioFormat) or None if parsing fails.
-    """
-    try:
-        codec_str, sample_rate_str, bit_depth_str, channels_str = value.split(":")
-        codec = AudioCodec(codec_str)
-        audio_format = SendspinAudioFormat(
-            sample_rate=int(sample_rate_str),
-            bit_depth=int(bit_depth_str),
-            channels=int(channels_str),
-        )
-        return (codec, audio_format)
-    except ValueError, KeyError:
-        return None
-
-
-def format_to_display_string(fmt: SupportedAudioFormat) -> str:
-    """Convert to display string like "FLAC 48kHz/24bit stereo"."""
-    codec_name = fmt.codec.name
-    sample_rate_khz = fmt.sample_rate / 1000
-    # Format sample rate: show as integer if whole number, otherwise one decimal
-    if sample_rate_khz == int(sample_rate_khz):
-        sample_rate_str = f"{int(sample_rate_khz)}kHz"
-    else:
-        sample_rate_str = f"{sample_rate_khz:.1f}kHz"
-    if fmt.channels == 2:
-        channels_str = "stereo"
-    elif fmt.channels == 1:
-        channels_str = "mono"
-    else:
-        channels_str = f"{fmt.channels}ch"
-    return f"{codec_name} {sample_rate_str}/{fmt.bit_depth}bit {channels_str}"
 
 
 _MANAGEMENT_ACTIONS = {
@@ -260,6 +231,9 @@ PAIR_PIN_ENTRY_TIMEOUT = 120.0
 PAIR_CONFIRM_TIMEOUT = 30.0
 # Seconds a Cast-bridged member gets to report its Sendspin app ready.
 CAST_APP_READY_TIMEOUT = 30.0
+# Seconds a playback start is held back for the Sendspin apps of the Cast-bridged
+# members of its group.
+CAST_MEMBERS_READY_TIMEOUT = 10.0
 
 # PlayerMedia fields behind MEDIA_IDENTITY_KEYS, derived so the same-item check in
 # play_media() cannot drift from what update_state() treats as a media change.
@@ -349,6 +323,18 @@ def _member_clients(
     return [c for c in clients if provider.multi_channel_player_of(c.client_id) is None]
 
 
+def _known_duration(media: PlayerMedia) -> float | None:
+    """Return the duration of the media in seconds, or None when the player does not know it."""
+    # some players report a duration of -1 for a stream without a known length
+    return media.duration if media.duration and media.duration > 0 else None
+
+
+def _content_type(codec: AudioCodec) -> ContentType:
+    """Return the content type of a Sendspin codec."""
+    # every codec the server encodes (PCM, FLAC, Opus) has a content type of the same value
+    return ContentType(codec.value)
+
+
 if TYPE_CHECKING:
     from aiosendspin.models.core import ClientHelloPayload
     from aiosendspin.models.management import ManagementResultData, PairingMethodConfig
@@ -363,7 +349,10 @@ if TYPE_CHECKING:
 
     from music_assistant.controllers.player_queues.state import PlayerQueueData
     from music_assistant.models.setup_flow import SetupSession
-    from music_assistant.providers.chromecast.sendspin_bridge import SendspinBridgeManager
+    from music_assistant.providers.chromecast.sendspin_bridge import (
+        SendspinBridgeManager,
+        SendspinChromecastBridge,
+    )
     from music_assistant.providers.hass import HomeAssistantProvider
 
     from .provider import PinPairingSession, SendspinProvider
@@ -493,6 +482,28 @@ class SendspinBasePlayer(PlayerProtocol):
         self._attr_session_only = False
 
     @property
+    def can_hand_over_session(self) -> bool:
+        """Return True: the Sendspin group plays on for its members when its leader leaves."""
+        return True
+
+    @property
+    def playback_quality_codecs(self) -> dict[PlaybackQuality, ContentType]:
+        """Return the codec of each playback quality level the client offers, while connected."""
+        if (player_role := self._player_role) is None:
+            return {}
+        codecs = [_content_type(fmt.codec) for fmt in player_role.get_supported_formats() or []]
+        return {PlaybackQuality.from_codec(codec): codec for codec in codecs}
+
+    @property
+    def default_playback_quality(self) -> PlaybackQuality:
+        """Return the level of the codec the client prefers, the one of its first format."""
+        if (player_role := self._player_role) is not None and (
+            formats := player_role.get_supported_formats()
+        ):
+            return PlaybackQuality.from_codec(_content_type(formats[0].codec))
+        return super().default_playback_quality
+
+    @property
     def needs_setup(self) -> bool:
         """
         Whether the device is encrypted but not yet usable for playback.
@@ -517,6 +528,16 @@ class SendspinBasePlayer(PlayerProtocol):
         # Deliberately also while the device already plays: the audio input cannot be
         # split out of the setup state, so the one-time input choice is prompted for here.
         return not self.api.active_roles or self._source_input_pending
+
+    @property
+    def replaces_enqueued_media(self) -> bool:
+        """Return if the player can replace its next item, which every audio role must cut."""
+        return self._attr_replaces_enqueued_media and all(
+            role.supports_timestamped_clear()
+            for client in self.api.group.clients
+            for role in client.active_roles
+            if role.get_audio_requirements() is not None
+        )
 
     @property
     def setup_reason(self) -> str | None:
@@ -726,8 +747,12 @@ class SendspinBasePlayer(PlayerProtocol):
         if "source" not in self._negotiated_families():
             return False
         info = self.api.info_or_none
-        support = info.source_support if info else None
-        features = support.features if support else None
+        if info is None:
+            return False
+        # Clients on the current spec always report a signal and send no source@v1_support.
+        if info.source_support is None:
+            return True
+        features = info.source_support.features
         return bool(features and features.line_sense)
 
     @property
@@ -1487,7 +1512,7 @@ class SendspinPlayer(SendspinBasePlayer):
     # stop counts only while the app is waited for: during the status refresh before it,
     # the outgoing session's natural end stops the group too and must not drop the start.
     _play_generation: int = 0
-    _pending_cast_app_ready: asyncio.Future[None] | None = None
+    _pending_cast_app_ready: asyncio.Future[Any] | None = None
     _content_takeover_pending: bool = False
     # Item (uri and queue item id) of the metadata last published to the group.
     _published_item: tuple[str, str | None] | None = None
@@ -1495,6 +1520,13 @@ class SendspinPlayer(SendspinBasePlayer):
     _published_metadata: Metadata | None = None
     # Server-clock time that metadata takes effect at, when it was scheduled ahead.
     _published_effective_us: int | None = None
+    # Queue item id, server-clock start and start position in ms of the metadata scheduled
+    # on the group.
+    _scheduled_item: tuple[str | None, int, int] | None = None
+    # Album artwork URL scheduled on the group, and the server-clock time it takes effect.
+    _scheduled_artwork: tuple[str | None, int] | None = None
+    # The queue the metadata last published was held for at the position of an announcement.
+    _published_held_queue_id: str | None = None
     playback_session: SendspinPlaybackSession
     # set once the format a client asks for could not be read from its player role
     _requested_format_unreadable: ClassVar[bool] = False
@@ -1507,16 +1539,11 @@ class SendspinPlayer(SendspinBasePlayer):
     control_features_pinned: bool = False
     # stops taking the volume reports of the client before the protocol follows it itself
     _stop_taking_volume_reports: Callable[[], None] | None = None
-    # sample rate an automatic Sendspin format follows, set by the last playback session
+    # sample rate the Sendspin format follows, set by the item the session sends
     _session_sample_rate: int | None = None
     # bit depth a lossless output of that session has, None when it has no first item: a
     # bridge reads it
     session_bit_depth: int | None = None
-
-    @property
-    def requires_flow_mode(self) -> bool:
-        """Return if the player requires flow mode."""
-        return True
 
     def __init__(
         self,
@@ -1534,6 +1561,14 @@ class SendspinPlayer(SendspinBasePlayer):
             PlayerFeature.SET_MEMBERS,
             PlayerFeature.MULTI_DEVICE_DSP,
         }
+        if not provider.server_api.allow_noncompliant_clients:
+            # Items played one by one switch format within the stream, which legacy
+            # clients cannot follow.
+            self._attr_supported_features |= {
+                PlayerFeature.ENQUEUE,
+                PlayerFeature.GAPLESS_PLAYBACK,
+            }
+            self._attr_replaces_enqueued_media = True
         self._metadata_generation = 0
         self._content_takeover_pending = False
         self._metadata_lock = asyncio.Lock()
@@ -1548,29 +1583,21 @@ class SendspinPlayer(SendspinBasePlayer):
                 self._sync_control_features(player_role.state_supported_commands)
 
     @property
+    def default_playback_quality(self) -> PlaybackQuality:
+        """Return the level of the codec the client picks itself, while the server sets none."""
+        if (player_role := self._player_role) is not None and (
+            own := self._default_format(player_role)
+        ) is not None:
+            return PlaybackQuality.from_codec(_content_type(own.codec))
+        return super().default_playback_quality
+
+    @property
     def supported_sample_rates(self) -> list[tuple[int, int]] | None:
         """Return the (sample_rate, bit_depth) tuples of the Sendspin formats this player plays."""
         # not cached: the player role / reported formats can change after the
         # client (re)registers, so we always re-resolve from the live role state
-        config_value = cast(
-            "str",
-            self.config.get_value(CONF_PREFERRED_SENDSPIN_FORMAT, SENDSPIN_FORMAT_AUTOMATIC),
-        )
         if (player_role := self._player_role) is not None:
-            if config_value != SENDSPIN_FORMAT_AUTOMATIC and (
-                parsed := option_value_to_format(config_value)
-            ):
-                codec, audio_format = parsed
-                # a format the client no longer lists falls back to the client's default
-                if any(
-                    fmt.codec == codec
-                    and fmt.sample_rate == audio_format.sample_rate
-                    and fmt.bit_depth == audio_format.bit_depth
-                    and fmt.channels == audio_format.channels
-                    for fmt in player_role.get_supported_formats() or []
-                ):
-                    return [(audio_format.sample_rate, audio_format.bit_depth)]
-            formats = self._top_codec_formats(player_role)
+            formats = self._codec_formats(player_role)
             rates = sorted({(fmt.sample_rate, fmt.bit_depth) for fmt in formats})
             if rates:
                 return rates
@@ -1802,42 +1829,56 @@ class SendspinPlayer(SendspinBasePlayer):
             "Received PLAY_MEDIA command on player %s with uri %s", self.display_name, media.uri
         )
 
-        # Cast-only: launch the Sendspin Cast app and wait for it before start(). The
-        # stream would otherwise run on while the app launches (several seconds), and
-        # the device would miss the start of the track. The fresh future also cancels
-        # any stale pending one from a previous timed-out attempt.
+        # Cast-only: launch the Sendspin Cast app, also on the group members, and wait for
+        # it before start(). The stream would otherwise run on while the app launches
+        # (several seconds), and the device would miss the start of the track, or all of
+        # a short one. The fresh future also cancels any stale pending one from a previous
+        # timed-out attempt.
         bridge = (
             mgr.get_bridge_by_client_id(self.protocol_id)
             if (mgr := self._get_cast_bridge_manager())
             else None
         )
+        member_bridges = self._cast_bridges_to_wait_for()
         self._play_generation += 1
         generation = self._play_generation
         cast_app_ready: asyncio.Future[None] | None = None
-        if bridge is not None:
-            await bridge.refresh_cast_app_state()
+        members_ready: dict[SendspinChromecastBridge, asyncio.Future[None]] = {}
+        if bridges := [b for b in (bridge, *member_bridges) if b is not None]:
+            await asyncio.gather(*(b.refresh_cast_app_state() for b in bridges))
             if generation != self._play_generation:
                 # stopped or replaced during the refresh
                 return
-            cast_app_ready = bridge.reset_cast_app_ready()
+            if bridge is not None:
+                cast_app_ready = bridge.reset_cast_app_ready()
+            members_ready = {
+                b: ready for b in member_bridges if not (ready := b.reset_cast_app_ready()).done()
+            }
 
         prev_media_identity = self._media_identity()
         self._attr_current_media = media
         self._attr_elapsed_time = None
         self._attr_elapsed_time_last_updated = None
 
-        if bridge is not None and cast_app_ready is not None:
-            if not cast_app_ready.done():
-                # End the current playback rather than keep its stream for a successor:
-                # the device isn't receiving it, its progress would run on under the new
-                # media while the app launches, and a failed launch would leave it open.
-                await self.playback_session.cancel("new media requested")
-                if generation != self._play_generation:
-                    # stopped or regrouped during the cancel: don't launch for it
-                    return
-                bridge.launch_cast_app()
-            if not await self._wait_for_cast_app(cast_app_ready, generation):
+        bridges_to_launch = list(members_ready)
+        if bridge is not None and cast_app_ready is not None and not cast_app_ready.done():
+            bridges_to_launch.append(bridge)
+        if bridges_to_launch:
+            # End the current playback rather than keep its stream for a successor:
+            # the device isn't receiving it, its progress would run on under the new
+            # media while the app launches, and a failed launch would leave it open.
+            await self.playback_session.cancel("new media requested")
+            if generation != self._play_generation:
+                # stopped or regrouped during the cancel: don't launch for it
                 return
+            for bridge_to_launch in bridges_to_launch:
+                bridge_to_launch.launch_cast_app()
+        if cast_app_ready is not None and not await self._wait_for_cast_app(
+            cast_app_ready, generation
+        ):
+            return
+        if members_ready and not await self._wait_for_member_cast_apps(members_ready, generation):
+            return
 
         # The spec reserves stream/end for queue-empty, not track changes.
         await self.playback_session.cancel("new media requested", keep_stream=True)
@@ -1858,6 +1899,27 @@ class SendspinPlayer(SendspinBasePlayer):
                 task_id=f"sendspin_metadata_{self.protocol_id}",
                 abort_existing=True,
             )
+
+    async def enqueue_next_media(self, media: PlayerMedia) -> None:
+        """Handle enqueuing of the next queue item on the player."""
+        if self.playback_session.set_next_media(media):
+            return
+        if await self.playback_session.replace_next_media(media):
+            return
+        if not media.source_id or (queue := self.mass.player_queues.get(media.source_id)) is None:
+            return
+        # Restart from the current position like a seek, after which the queue hands over the
+        # new next item again.
+        self.logger.debug(
+            "The stream cannot take the next item anymore, restarting %s at %.1fs",
+            self.display_name,
+            queue.corrected_elapsed_time,
+        )
+        position = int(queue.corrected_elapsed_time)
+        if queue.current_item is not None and queue.current_item.duration:
+            # the position can run past the reported duration, which a seek refuses
+            position = min(position, int(queue.current_item.duration))
+        self.mass.create_task(self.mass.player_queues.seek(queue.queue_id, position))
 
     async def on_config_updated(self) -> None:
         """Handle logic when the PlayerConfig is first loaded or updated."""
@@ -1888,42 +1950,53 @@ class SendspinPlayer(SendspinBasePlayer):
 
     async def follow_session_sample_rate(
         self,
-        start_streamdetails: StreamDetails | None,
+        item_streamdetails: StreamDetails | None,
         *,
         crossfade_enabled: bool = False,
         overlay_active: bool = False,
+        later_item: bool = False,
     ) -> None:
         """
-        Match an automatic Sendspin format to the sample rate of a new playback session.
+        Match the Sendspin format to the sample rate of the item the session sends.
 
-        The rate follows the player's sample rate setting for the first item of the session.
-        Without a first item, the client's own default format is used.
-        An explicitly configured Sendspin format keeps its sample rate; a bridge may play it
-        in fewer bits when the audio of the session has no more.
+        The rate follows the player's sample rate setting for that item, in the codec of its
+        playback quality setting. Without an item, the client plays its own first format in
+        that codec.
 
-        :param start_streamdetails: Stream details of the first item of the session, if any.
+        :param item_streamdetails: Stream details of the item the session sends, if any.
         :param crossfade_enabled: Whether the session blends the audio of its items.
         :param overlay_active: Whether an audio overlay is mixed into the session.
+        :param later_item: The item follows another one this player played in the session.
         """
-        if start_streamdetails is None:
+        if later_item and any(
+            isinstance(role, BridgePlayerRole) for role in self.api.roles_by_family("player")
+        ):
+            # a bridge restarts its stream to change formats, so it keeps the session's first one
+            return
+        if item_streamdetails is None:
             self._session_sample_rate = None
             self.session_bit_depth = None
         else:
             pcm_format = await self.mass.streams.audio.select_flow_pcm_format(
                 self,
-                start_streamdetails=start_streamdetails,
+                start_streamdetails=item_streamdetails,
                 crossfade_enabled=crossfade_enabled,
                 overlay_active=overlay_active,
             )
-            self._session_sample_rate = pcm_format.sample_rate
+            sample_rate = pcm_format.sample_rate
+            if later_item and self._session_sample_rate is not None:
+                sample_rate = later_item_sample_rate(
+                    self.config, sample_rate, self._session_sample_rate
+                )
+            self._session_sample_rate = sample_rate
             # the codec only stands for a lossless one here
             output_format = await self.mass.streams.audio.get_output_format(
                 "flac",
                 self,
-                pcm_format.sample_rate,
+                sample_rate,
                 pcm_format.bit_depth,
-                media_type=start_streamdetails.media_type,
-                source_bit_depth=start_streamdetails.audio_format.bit_depth,
+                media_type=item_streamdetails.media_type,
+                source_bit_depth=bit_depth_of_source(item_streamdetails),
             )
             self.session_bit_depth = output_format.bit_depth
         await self._apply_preferred_format()
@@ -1935,14 +2008,9 @@ class SendspinPlayer(SendspinBasePlayer):
         Return the Sendspin format and codec this player plays in a session starting with an item.
 
         :param start_streamdetails: Stream details of the first item of the session.
-        :return: The format and codec, or None when the format of this player does not follow
-            the session: an explicitly configured format, or a client without a player role.
+        :return: The format and codec, or None for a client without a player role.
         """
-        player_role = self._player_role
-        config_value = self.config.get_value(
-            CONF_PREFERRED_SENDSPIN_FORMAT, SENDSPIN_FORMAT_AUTOMATIC
-        )
-        if player_role is None or config_value != SENDSPIN_FORMAT_AUTOMATIC:
+        if (player_role := self._player_role) is None:
             return None
         pcm_format = await self.mass.streams.audio.select_flow_pcm_format(
             self, start_streamdetails=start_streamdetails
@@ -2124,9 +2192,44 @@ class SendspinPlayer(SendspinBasePlayer):
         # queue may only now place the track in the flow stream.
         self._schedule_position_republish()
 
+    def on_upcoming_item_changed(self) -> None:
+        """Schedule the metadata of the item that plays next in the playback session."""
+        # legacy clients never get the next item's metadata ahead
+        if self.synced_to is not None or self.requires_flow_mode:
+            return
+        self.mass.create_task(
+            self._schedule_upcoming_metadata(),
+            task_id=f"sendspin_upcoming_metadata_{self.protocol_id}",
+            abort_existing=True,
+        )
+
+    def announcement_held(self) -> bool:
+        """Return whether an announcement holds the queue this player plays from."""
+        if self.player is None or not (
+            queue_id := self.player.extra_data.get(ATTR_ANNOUNCEMENT_HELD_QUEUE)
+        ):
+            return False
+        return (
+            self._announcement_held_position_ms(self.mass.player_queues.get(queue_id)) is not None
+        )
+
     def on_queue_updated(self, queue_id: str) -> None:
         """Push the repeat and shuffle state of the queue this player is playing."""
         current_media = self._player_media
+        queue = self.mass.player_queues.get(queue_id)
+        if (
+            current_media is None
+            and queue_id == self._published_held_queue_id
+            and self.synced_to is None
+            and self._announcement_held_position_ms(queue) is None
+        ):
+            # the announcement is over and the music did not come back: clear what was held
+            self.mass.create_task(
+                self.send_current_media_metadata(),
+                task_id=f"sendspin_metadata_{self.protocol_id}",
+                abort_existing=True,
+            )
+            return
         if (
             self.synced_to is not None
             or self._content_takeover_pending
@@ -2135,16 +2238,26 @@ class SendspinPlayer(SendspinBasePlayer):
             or not current_media.queue_item_id
         ):
             return
-        repeat, shuffle = self._queue_repeat_shuffle(self.mass.player_queues.get(queue_id))
+        repeat, shuffle = self._queue_repeat_shuffle(queue)
         self._publish_repeat_shuffle(repeat, shuffle=shuffle)
+        if self._published_held != (self._announcement_held_position_ms(queue) is not None):
+            self.mass.create_task(
+                self.send_current_media_metadata(),
+                task_id=f"sendspin_metadata_{self.protocol_id}",
+                abort_existing=True,
+            )
 
-    async def send_current_media_metadata(self) -> None:  # noqa: PLR0915
+    async def send_current_media_metadata(self) -> None:
         """Send the current media metadata to the sendspin group."""
         if not self.available or self._content_takeover_pending:
             return
         generation = self._metadata_generation
         current_media = self._player_media
         if current_media is None:
+            if self._published_held and self.announcement_held():
+                # the clip of an announcement ended and the music is not back yet: the held
+                # track stays on the clients instead of an empty one
+                return
             async with self._metadata_lock:
                 await self._clear_current_media_metadata(generation=generation)
             return
@@ -2167,20 +2280,7 @@ class SendspinPlayer(SendspinBasePlayer):
         if not self._metadata_publish_allowed(generation):
             return
 
-        album_artist: str | None = None
-        if queue_item and queue_item.media_item and is_track(queue_item.media_item):
-            album_mapping = queue_item.media_item.album
-            full_album: Album | None = None
-            if album_mapping is not None:
-                if isinstance(album_mapping, Album):
-                    full_album = album_mapping
-                else:
-                    result = await self.mass.music.get_library_item_by_prov_id(
-                        MediaType.ALBUM, album_mapping.item_id, album_mapping.provider
-                    )
-                    full_album = result if isinstance(result, Album) else None
-                if full_album and full_album.artists:
-                    album_artist = full_album.artist_str
+        album_artist = await self._album_artist(queue_item)
         if not self._metadata_publish_allowed(generation):
             return
 
@@ -2199,9 +2299,11 @@ class SendspinPlayer(SendspinBasePlayer):
         track_progress = metadata.track_progress
         if track_progress is None:
             return
-        metadata, timestamp_us = self._timeline_anchored(
+        metadata, timestamp_us, held_ms = self._held_or_anchored(
             metadata, queue, queue_item, is_playing=is_playing
         )
+        if held_ms is not None:
+            track_progress, is_playing = held_ms, False
 
         if not self._metadata_publish_allowed(generation):
             return
@@ -2211,14 +2313,19 @@ class SendspinPlayer(SendspinBasePlayer):
                 return
 
             if (controller_role := self._controller_role) is not None:
-                controller_role.set_seek_max_ms(
-                    int(current_media.duration * 1000) if current_media.duration else None
-                )
+                duration = _known_duration(current_media)
+                controller_role.set_seek_max_ms(round(duration * 1000) if duration else None)
             if (metadata_role := self._metadata_role) is not None:
                 metadata_role.set_metadata(metadata, timestamp_us=timestamp_us)
                 self._published_item = (current_media.uri, current_media.queue_item_id)
                 self._published_metadata = metadata
                 self._published_effective_us = timestamp_us
+                self._published_held_queue_id = (
+                    current_media.source_id if held_ms is not None else None
+                )
+                # this metadata replaces the scheduled metadata
+                self._scheduled_item = None
+        self.on_upcoming_item_changed()
 
         if not self._metadata_publish_allowed(generation):
             return
@@ -2243,35 +2350,17 @@ class SendspinPlayer(SendspinBasePlayer):
         """Return all (provider/player specific) Config Entries for the player."""
         entries: list[ConfigEntry] = []
         entries.extend(await super().get_config_entries())
-        # Build dynamic format options from player's supported formats
         player_role = self._player_role
-        if player_role is not None:
-            supported_formats = player_role.get_supported_formats()
-            if supported_formats:
-                format_options = [
-                    ConfigValueOption(SENDSPIN_FORMAT_AUTOMATIC),
-                ]
-                for fmt in supported_formats:
-                    format_options.append(
-                        ConfigValueOption(
-                            format_to_option_value(fmt), title=format_to_display_string(fmt)
-                        )
-                    )
-                entries.append(
-                    ConfigEntry(
-                        key=CONF_PREFERRED_SENDSPIN_FORMAT,
-                        type=ConfigEntryType.STRING,
-                        category="protocol_generic",
-                        default_value=SENDSPIN_FORMAT_AUTOMATIC,
-                        options=format_options,
-                        advanced=True,
-                    )
-                )
-                # an automatic format follows the session sample rate picked by this setting
-                sample_rate_entry = deepcopy(CONF_ENTRY_FLOW_MODE_SAMPLE_RATE)
-                sample_rate_entry.depends_on = CONF_PREFERRED_SENDSPIN_FORMAT
-                sample_rate_entry.depends_on_value = SENDSPIN_FORMAT_AUTOMATIC
-                entries.append(sample_rate_entry)
+        if self.playback_quality_codecs:
+            # a new level applies to the stream that plays, which a restart would only cut off
+            quality_entry = create_playback_quality_config_entry(self)
+            quality_entry.requires_reload = False
+            entries.append(quality_entry)
+            # the format follows the session sample rate picked by this setting
+            sample_rate_entry = deepcopy(CONF_ENTRY_FLOW_MODE_SAMPLE_RATE)
+            sample_rate_entry.depends_on = None
+            entries.append(sample_rate_entry)
+        entries.append(_CROSSFADE_DIFFERENT_SAMPLE_RATES_HIDDEN)
 
         if player_role is not None and not _OUTPUT_DELAY_COMMANDS.isdisjoint(
             player_role.state_supported_commands
@@ -2566,6 +2655,44 @@ class SendspinPlayer(SendspinBasePlayer):
         """Return whether the player this protocol is attached to is playing."""
         return self.player is not None and self.player.playback_state == PlaybackState.PLAYING
 
+    @property
+    def _published_held(self) -> bool:
+        """Return whether the metadata last published was held at the position of an announcement."""
+        return self._published_held_queue_id is not None
+
+    @staticmethod
+    def _announcement_held_position_ms(queue: PlayerQueue | None) -> int | None:
+        """Return the position in ms an announcement holds the queue at, None if it does not."""
+        if queue is None or not queue.extra_attributes.get(ATTR_ANNOUNCEMENT_IN_PROGRESS):
+            return None
+        return max(0, int(queue.elapsed_time * 1000))
+
+    def _held_or_anchored(
+        self,
+        metadata: Metadata,
+        queue: PlayerQueue | None,
+        queue_item: QueueItem | None,
+        *,
+        is_playing: bool,
+    ) -> tuple[Metadata, int | None, int | None]:
+        """
+        Return the metadata to publish, the server-clock time it takes effect at and the held position.
+
+        :param metadata: The metadata of the track as the player plays it.
+        :param queue: The queue the track plays from.
+        :param queue_item: The queue item of the track.
+        :param is_playing: Whether the player is playing.
+        """
+        held_ms = self._announcement_held_position_ms(queue)
+        if held_ms is None:
+            metadata, timestamp_us = self._timeline_anchored(
+                metadata, queue, queue_item, is_playing=is_playing
+            )
+            return metadata, timestamp_us, None
+        # the clip of an announcement plays on the device: the track stands still where
+        # the music resumes from, instead of counting along with the clip
+        return replace(metadata, track_progress=held_ms, playback_speed=0), None, held_ms
+
     def _media_identity(self) -> tuple[object, ...] | None:
         """Return the current media values that trigger on_player_media_updated when changed."""
         if (current_media := self._player_media) is None:
@@ -2619,46 +2746,75 @@ class SendspinPlayer(SendspinBasePlayer):
                 self._pending_cast_app_ready = None
         return generation == self._play_generation
 
+    def _cast_bridges_to_wait_for(self) -> list[SendspinChromecastBridge]:
+        """
+        Return the bridges of the other group members whose Cast app a playback start waits for.
+
+        Empty while the group plays, so that a member that does not come up only holds back a
+        start from idle, not every track change and seek.
+        """
+        if not (mgr := self._get_cast_bridge_manager()) or self.api.group.has_active_stream:
+            return []
+        bridges = (
+            mgr.get_bridge_by_client_id(client.client_id)
+            for client in self.api.group.clients
+            if client is not self.api
+        )
+        return [b for b in bridges if b is not None and b.cast_player.available]
+
+    async def _wait_for_member_cast_apps(
+        self,
+        members_ready: dict[SendspinChromecastBridge, asyncio.Future[None]],
+        generation: int,
+    ) -> bool:
+        """
+        Give the Sendspin Cast apps of the group members time to report ready.
+
+        Playback starts without a member that fails or does not make it in time.
+
+        :param members_ready: The cast-ready future of each member to wait for, by its bridge.
+        :param generation: The play_media call's playback generation.
+        :return: Whether playback should still start: False once stopped or replaced.
+        """
+        waiter = asyncio.ensure_future(
+            asyncio.wait(members_ready.values(), timeout=CAST_MEMBERS_READY_TIMEOUT)
+        )
+        self._pending_cast_app_ready = waiter
+        try:
+            # unlike awaiting the waiter itself, this returns when an abort cancels it
+            await asyncio.wait([waiter])
+        finally:
+            waiter.cancel()
+            if self._pending_cast_app_ready is waiter:
+                self._pending_cast_app_ready = None
+        if generation != self._play_generation:
+            return False
+        if late := [
+            bridge.cast_player.display_name
+            for bridge, ready in members_ready.items()
+            if not ready.done()
+        ]:
+            self.logger.warning(
+                "Starting playback on %s without waiting longer for the Cast app on %s",
+                self.display_name,
+                ", ".join(late),
+            )
+        return True
+
     def _abort_pending_cast_start(self) -> None:
-        """Drop a playback start that is still waiting for the Sendspin Cast app."""
+        """Drop a playback start that is still waiting for a Sendspin Cast app."""
         self._play_generation += 1
         if (pending := self._pending_cast_app_ready) is not None and not pending.done():
             pending.cancel()
 
     async def _apply_preferred_format(self) -> None:
-        """Read config and set/clear the players preferred format."""
+        """Set the client's format for the playback quality setting and the session sample rate."""
         player_role = self._player_role
         if player_role is None:
             return
-
-        config_value = cast(
-            "str",
-            self.config.get_value(CONF_PREFERRED_SENDSPIN_FORMAT, SENDSPIN_FORMAT_AUTOMATIC),
+        player_role.set_preferred_format(
+            *self._session_format(player_role, self._session_sample_rate)
         )
-        if config_value == SENDSPIN_FORMAT_AUTOMATIC:
-            # Automatic mode: follow the session sample rate, else let the client decide.
-            player_role.set_preferred_format(
-                *self._session_format(player_role, self._session_sample_rate)
-            )
-            return
-
-        parsed = option_value_to_format(config_value)
-        if parsed is None:
-            self.logger.warning(
-                "Invalid audio format config value '%s' for player %s",
-                config_value,
-                self.display_name,
-            )
-            return
-
-        codec, audio_format = parsed
-        if not player_role.set_preferred_format(audio_format, codec):
-            self.logger.warning(
-                "Failed to set preferred audio format %s %s for player %s",
-                codec.name,
-                audio_format,
-                self.display_name,
-            )
 
     def _played_session_format(
         self, player_role: PlayerRoleProtocol, session_sample_rate: int
@@ -2690,19 +2846,29 @@ class SendspinPlayer(SendspinBasePlayer):
         """
         Return the client's format for a session sample rate, or (None, None) for its default.
 
-        Only formats in the codec of the client's own top choice are considered.
+        Only formats in the codec the client is streamed in are considered (see
+        `_codec_formats`). Without one at the session sample rate, the first format in that
+        codec is used.
 
         :param player_role: The player role of this client.
         :param session_sample_rate: The sample rate the session follows, None for none.
         """
-        formats = self._top_codec_formats(player_role)
-        if not formats or session_sample_rate in (None, formats[0].sample_rate):
+        formats = self._codec_formats(player_role)
+        if not formats:
             return None, None
         default = formats[0]
         candidates = [fmt for fmt in formats if fmt.sample_rate == session_sample_rate]
-        if not candidates:
+        own = self._default_format(player_role)
+        if candidates and session_sample_rate != default.sample_rate:
+            best = max(
+                candidates, key=lambda fmt: (fmt.channels == default.channels, fmt.bit_depth)
+            )
+        elif own is not None and own.codec == default.codec:
+            # the codec the client picks itself: it plays its own format in it while the
+            # server sets none
             return None, None
-        best = max(candidates, key=lambda fmt: (fmt.channels == default.channels, fmt.bit_depth))
+        else:
+            best = default
         audio_format = SendspinAudioFormat(
             sample_rate=best.sample_rate, bit_depth=best.bit_depth, channels=best.channels
         )
@@ -2742,15 +2908,26 @@ class SendspinPlayer(SendspinBasePlayer):
                 )
             return None
 
-    @staticmethod
-    def _top_codec_formats(player_role: PlayerRoleProtocol) -> list[SupportedAudioFormat]:
+    def _codec_formats(self, player_role: PlayerRoleProtocol) -> list[SupportedAudioFormat]:
         """
-        Return the client's formats in the codec of its own top choice, in client priority order.
+        Return the client's formats in the codec it is streamed in, in client priority order.
+
+        That is the codec of the playback quality setting when the client offers it, else the
+        codec the client picks itself.
 
         :param player_role: The player role of this client.
         """
         formats = player_role.get_supported_formats() or []
-        return [fmt for fmt in formats if fmt.codec == formats[0].codec]
+        # the stored level rather than the default of the entry: that default is worked out
+        # when the client attaches, before the client has said which format it asks for
+        level = self.mass.config.get_protocol_value(self.protocol_id, CONF_PLAYBACK_QUALITY)
+        picked = [
+            fmt for fmt in formats if PlaybackQuality.from_codec(_content_type(fmt.codec)) == level
+        ]
+        if picked:
+            return picked
+        own = self._default_format(player_role)
+        return [fmt for fmt in formats if own is not None and fmt.codec == own.codec]
 
     async def _apply_static_delay(self) -> None:
         """Read config and send the output delay command if supported."""
@@ -2801,6 +2978,7 @@ class SendspinPlayer(SendspinBasePlayer):
             else:
                 await artwork_role.set_album_artwork(image)
                 self.last_sent_artwork_url = artwork_url
+                self._scheduled_artwork = None
 
     async def _send_album_artwork(
         self, current_media: PlayerMedia, *, generation: int | None = None
@@ -2812,28 +2990,157 @@ class SendspinPlayer(SendspinBasePlayer):
         :param generation: Metadata generation allowed to publish.
         """
         generation = self._metadata_generation if generation is None else generation
+        self._settle_scheduled_artwork()
         # image_url is resolved per-source upstream (radio / Spotify Connect / queue items).
         artwork_url = current_media.image_url
         if self._metadata_publish_allowed(generation) and artwork_url != self.last_sent_artwork_url:
             if artwork_url is not None:
-                # Fetch from the resolved URL so the bytes match artwork_url, even when
-                # radio now-playing art differs from the queue item's own image.
-                try:
-                    image_data = await self.mass.metadata.get_thumbnail(
-                        artwork_url, provider="builtin"
-                    )
-                except MediaNotFoundError:
-                    # artwork file was removed from disk; skip rather than crash the send
-                    image_data = None
-                if isinstance(image_data, bytes):
-                    # decode through the guard so undecodable art (e.g. SVG) is skipped, not crashed
-                    image = await self._decode_artwork(image_data)
-                    if image is not None:
-                        await self._publish_artwork(image, artwork_url, generation)
+                image = await self._fetch_album_artwork(artwork_url)
+                if image is not None:
+                    await self._publish_artwork(image, artwork_url, generation)
             else:
                 await self._publish_artwork(None, None, generation)
 
         return artwork_url
+
+    async def _fetch_album_artwork(self, artwork_url: str) -> Image.Image | None:
+        """
+        Return the album artwork at the given URL, or None when it cannot be loaded.
+
+        :param artwork_url: The resolved image URL of the media.
+        """
+        # Fetch from the resolved URL so the bytes match artwork_url, even when
+        # radio now-playing art differs from the queue item's own image.
+        try:
+            image_data = await self.mass.metadata.get_thumbnail(artwork_url, provider="builtin")
+        except MediaNotFoundError:
+            # artwork file was removed from disk; skip rather than crash the send
+            return None
+        if not isinstance(image_data, bytes):
+            return None
+        # decode through the guard so undecodable art (e.g. SVG) is skipped, not crashed
+        return await self._decode_artwork(image_data)
+
+    async def _schedule_upcoming_metadata(self) -> None:
+        """Schedule the metadata and album artwork of the next session item at its start."""
+        generation = self._metadata_generation
+        published_item = self._published_item
+        upcoming = self.playback_session.upcoming_item()
+        # Clients hold one scheduled update, so wait until the playing item is published.
+        if self._metadata_update_pending():
+            return
+        if (
+            upcoming is None
+            or published_item is None
+            or published_item[1] != upcoming[0].queue_item_id
+        ):
+            await self._cancel_upcoming_metadata(generation)
+            return
+        _, media, start_us = upcoming
+        if (
+            (player := self.player) is None
+            or not media.source_id
+            or not media.queue_item_id
+            or (queue := self.mass.player_queues.get(media.source_id)) is None
+            or (queue_item := self.mass.player_queues.get_item(queue.queue_id, media.queue_item_id))
+            is None
+        ):
+            await self._cancel_upcoming_metadata(generation)
+            return
+        next_media = player.queue_item_media(queue, queue_item)
+        self._settle_scheduled_artwork()
+        artwork: tuple[str | None, int] | None = None
+        if next_media.image_url != self.last_sent_artwork_url:
+            artwork = (next_media.image_url, start_us)
+        # A crossfade starts the item's own audio past its start.
+        start_ms = (
+            int(queue_item.streamdetails.seek_position * 1000) if queue_item.streamdetails else 0
+        )
+        scheduled_item = (media.queue_item_id, start_us, start_ms)
+        if self._scheduled_item == scheduled_item and self._scheduled_artwork == artwork:
+            return
+        album_artist = await self._album_artist(queue_item)
+        metadata = replace(
+            self._build_current_media_metadata(
+                next_media, queue_item, album_artist, is_playing=self._player_playing
+            ),
+            track_progress=start_ms,
+        )
+        image: Image.Image | None = None
+        if artwork is not None and artwork != self._scheduled_artwork and next_media.image_url:
+            image = await self._fetch_album_artwork(next_media.image_url)
+            if image is None:
+                artwork = None
+        async with self._metadata_lock:
+            if (
+                not self._metadata_publish_allowed(generation)
+                or self._published_item != published_item
+            ):
+                return
+            if (metadata_role := self._metadata_role) is not None:
+                metadata_role.set_metadata(metadata, timestamp_us=start_us)
+                self._scheduled_item = scheduled_item
+            if (artwork_role := self._artwork_role) is not None and (
+                artwork != self._scheduled_artwork
+            ):
+                # aiosendspin takes the change before it sends, so record it before awaiting
+                self._scheduled_artwork = artwork
+                if artwork is None:
+                    await artwork_role.cancel_scheduled(ArtworkSource.ALBUM)
+                else:
+                    await artwork_role.set_album_artwork(image, timestamp_us=start_us)
+
+    async def _cancel_upcoming_metadata(self, generation: int) -> None:
+        """
+        Cancel the metadata and album artwork scheduled for the next item.
+
+        :param generation: Metadata generation allowed to publish.
+        """
+        self._settle_scheduled_artwork()
+        if self._scheduled_item is None and self._scheduled_artwork is None:
+            return
+        async with self._metadata_lock:
+            if not self._metadata_publish_allowed(generation):
+                return
+            if (metadata_role := self._metadata_role) is not None:
+                metadata_role.cancel_scheduled()
+            scheduled_artwork, self._scheduled_artwork = self._scheduled_artwork, None
+            self._scheduled_item = None
+            if scheduled_artwork is not None and (artwork_role := self._artwork_role):
+                await artwork_role.cancel_scheduled(ArtworkSource.ALBUM)
+
+    def _settle_scheduled_artwork(self) -> None:
+        """Count the scheduled album artwork as sent once its start time has passed."""
+        if self._scheduled_artwork is None:
+            return
+        artwork_url, start_us = self._scheduled_artwork
+        provider = cast("SendspinProvider", self.provider)
+        if start_us <= provider.server_api.clock.now_us():
+            self.last_sent_artwork_url = artwork_url
+            self._scheduled_artwork = None
+
+    async def _album_artist(self, queue_item: QueueItem | None) -> str | None:
+        """
+        Return the album artist of a queue item's track, if known.
+
+        :param queue_item: The queue item to look up.
+        """
+        if not queue_item or not queue_item.media_item or not is_track(queue_item.media_item):
+            return None
+        album_mapping = queue_item.media_item.album
+        if album_mapping is None:
+            return None
+        full_album: Album | None
+        if isinstance(album_mapping, Album):
+            full_album = album_mapping
+        else:
+            result = await self.mass.music.get_library_item_by_prov_id(
+                MediaType.ALBUM, album_mapping.item_id, album_mapping.provider
+            )
+            full_album = result if isinstance(result, Album) else None
+        if full_album and full_album.artists:
+            return full_album.artist_str
+        return None
 
     async def _send_artist_artwork(
         self, current_item: QueueItem, *, generation: int | None = None
@@ -2924,11 +3231,14 @@ class SendspinPlayer(SendspinBasePlayer):
             track_number = track.track_number or None
             if track.album is not None:
                 year = track.album.year
-        track_duration = current_media.duration or 0
+        track_duration_ms = round((_known_duration(current_media) or 0) * 1000)
         is_playing = self._player_playing
         track_progress = self._compute_track_progress_ms(current_media, is_playing=is_playing)
-        if track_duration:
-            track_progress = min(track_progress, int(track_duration * 1000))
+        if track_duration_ms:
+            track_progress = min(track_progress, track_duration_ms)
+        speed = (
+            float(queue_item.extra_attributes.get("playback_speed") or 1.0) if queue_item else 1.0
+        )
 
         return Metadata(
             title=current_media.title,
@@ -2938,9 +3248,9 @@ class SendspinPlayer(SendspinBasePlayer):
             artwork_url=current_media.image_url,
             year=year,
             track=track_number,
-            track_duration=track_duration * 1000,
+            track_duration=track_duration_ms,
             track_progress=track_progress,
-            playback_speed=1000 if is_playing else 0,
+            playback_speed=round(speed * 1000) if is_playing else 0,
         )
 
     async def _clear_current_media_metadata(self, *, generation: int | None = None) -> None:
@@ -2966,7 +3276,10 @@ class SendspinPlayer(SendspinBasePlayer):
         self.last_sent_artist_artwork_url = None
         self._published_item = None
         self._published_metadata = None
+        self._published_held_queue_id = None
         self._published_effective_us = None
+        self._scheduled_item = None
+        self._scheduled_artwork = None
         self._last_beat_queue_item_id = None
         self._last_beat_anchor_us = None
 
@@ -3037,6 +3350,8 @@ class SendspinPlayer(SendspinBasePlayer):
             queue_item = self.mass.player_queues.get_item(
                 current_media.source_id, current_media.queue_item_id
             )
+        if self._announcement_held_position_ms(queue) is not None:
+            return
         is_playing = self._player_playing
         track_progress = self._compute_track_progress_ms(current_media, is_playing=is_playing)
         await self._send_beat_schedule(
@@ -3164,12 +3479,17 @@ class SendspinPlayer(SendspinBasePlayer):
         """
         Return the server-clock time the current track's audio starts, and its seek position.
 
-        None until the first chunk commits, or while the flow log hasn't recorded the track.
+        None until the first chunk commits, or while the track's start isn't known yet.
 
         :param queue: The queue the track plays from.
         :param queue_item: The track playing now.
         :param now_us: The server clock now.
         """
+        if queue is not None and not queue.flow_mode and not self.requires_flow_mode:
+            item_start_us = self.playback_session.item_start_us(queue_item.queue_item_id, now_us)
+            if item_start_us is None or queue_item.streamdetails is None:
+                return None
+            return item_start_us, queue_item.streamdetails.seek_position
         timeline_start_us = self.playback_session.flow_track_anchor_us(0)
         if timeline_start_us is None:
             return None
@@ -3221,6 +3541,9 @@ class SendspinPlayer(SendspinBasePlayer):
         if media.source_id and media.queue_item_id:
             queue = self.mass.player_queues.get(media.source_id)
             queue_item = self.mass.player_queues.get_item(media.source_id, media.queue_item_id)
+        if self._announcement_held_position_ms(queue) is not None:
+            # the timeline now is the one of the clip, the track stands still where it is held
+            return
         # Drop the stored timestamp: the position from the timeline counts as of now.
         base = replace(published, timestamp_us=None)
         metadata, timestamp_us = self._timeline_anchored(
@@ -3241,6 +3564,9 @@ class SendspinPlayer(SendspinBasePlayer):
             metadata_role.set_metadata(metadata, timestamp_us=timestamp_us)
             self._published_metadata = metadata
             self._published_effective_us = timestamp_us
+            self._published_held_queue_id = None
+            self._scheduled_item = None
+        self.on_upcoming_item_changed()
 
     async def _send_beat_schedule(
         self,

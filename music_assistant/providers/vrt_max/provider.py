@@ -319,7 +319,7 @@ class VrtMaxProvider(MusicProvider):
         try:
             access_token = await self._auth.get_access_token()
             target = await self._fetch_resume_target(prov_item_id)
-            total = target.duration or media_item.duration or 0
+            total = target.duration or round(media_item.duration or 0)
             at = total if (fully_played and total) else position
             await self._client.post_resume_point(target, at, access_token, total=total)
         except (VrtAuthError, VrtApiError) as err:
