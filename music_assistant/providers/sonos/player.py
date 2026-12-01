@@ -278,8 +278,11 @@ class SonosPlayer(PlayerProtocol):
         # (position, queue item served) by the id the speaker held for that position when it
         # fetched it: kept across window rebuilds, which move the items to other positions
         self._served_bindings: dict[str, tuple[int, str]] = {}
-        # failures already logged, so the speaker's resends are not logged again
-        self.reported_playback_errors: deque[str] = deque(maxlen=REPORTED_ERROR_HISTORY)
+        # (report id, whether the speaker played on) of the failures already handled, so the
+        # speaker's resends are not handled again
+        self.reported_playback_errors: deque[tuple[str, bool]] = deque(
+            maxlen=REPORTED_ERROR_HISTORY
+        )
         # the playback session and the items in it the speaker ran out of audio on
         self._ran_dry: tuple[str | None, set[str]] = (None, set())
         self._announcement_media: PlayerMedia | None = None
@@ -1173,8 +1176,9 @@ class SonosPlayer(PlayerProtocol):
         Hand the source of a queue item the speaker failed to play over to the next track.
 
         A queue in flow mode has no next track on the speaker: its stream restarts instead.
-        Nothing is released while the queue restarts the load the item is from. A stream that is
-        no item of our queue is loaded again once the speaker gave up on it.
+        Nothing is released while the speaker plays on in the item, or while the queue restarts
+        the load the item is from. A stream that is no item of our queue is loaded again once
+        the speaker gave up on it.
 
         :param wire_item_id: The failed item's id as the speaker reports it.
         :param playing_on: Whether the speaker plays on in the item, as it does after a failure
@@ -1197,6 +1201,10 @@ class SonosPlayer(PlayerProtocol):
         if self._plays_flow_item_as(wire_item_id):
             # a speaker that fails on the stream stops, as on its own play after a pause
             self._restart_flow_stream()
+            return
+        if playing_on:
+            # its source still fills what the speaker plays: a final report follows once the
+            # speaker gave up on the item
             return
         queue_data = self.mass.player_queues.queue_data_or_none(queue_id)
         if (

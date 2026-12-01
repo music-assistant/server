@@ -322,10 +322,15 @@ class SonosCloudQueue:
             )
             return
         report_id = item.get("reportId")
+        playing_on = item.get("type") == "update"
+        reported_before = False
         if report_id:
-            if report_id in player.reported_playback_errors:
+            # the speaker reports a failure in an update while it plays on in the item, and
+            # again under the same report id in its final report once it is done with it
+            if (report_id, playing_on) in player.reported_playback_errors:
                 return
-            player.reported_playback_errors.append(report_id)
+            reported_before = (report_id, not playing_on) in player.reported_playback_errors
+            player.reported_playback_errors.append((report_id, playing_on))
         wire_id = item.get("id", "")
         title = (
             player.current_media.title
@@ -336,7 +341,7 @@ class SonosCloudQueue:
         # still believes the track is playing
         self.logger.log(
             logging.DEBUG
-            if player.lost_connection_to_file(error.get("status"), wire_id)
+            if reported_before or player.lost_connection_to_file(error.get("status"), wire_id)
             else logging.WARNING,
             "Speaker %s reported %s (%s) for %s",
             player.display_name,
@@ -346,4 +351,4 @@ class SonosCloudQueue:
         )
         player.note_failure(error.get("status"), wire_id)
         if wire_id:
-            player.release_failed_item(wire_id, playing_on=item.get("type") == "update")
+            player.release_failed_item(wire_id, playing_on=playing_on)
