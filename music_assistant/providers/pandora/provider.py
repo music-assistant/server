@@ -61,6 +61,7 @@ from .constants import (
     CACHE_CATEGORY_FEEDBACK,
     CATALOG_ANNOTATE_ENDPOINT,
     CATALOG_CACHE_EXPIRATION,
+    CATALOG_DETAILS_ENDPOINT,
     CONF_QUALITY,
     CONF_TAKEOVER_ACTION,
     DELETE_FEEDBACK_ENDPOINT,
@@ -307,15 +308,30 @@ class PandoraProvider(MusicProvider):
 
     async def get_album_tracks(self, prov_album_id: str) -> list[Track]:
         """
-        Get the tracks of an album, listed but not playable.
+        Get an album's tracks, in the order Pandora lists them.
 
-        :param prov_album_id: The Pandora album id.
+        :param prov_album_id: A catalogue album id (`AL:…`), or the track id a station album is
+            keyed by.
+        :raises MediaNotFoundError: If the album is unknown, or it is a catalogue album and the
+            account has no on-demand playback.
         """
-        if (found := self._find_track_with_fragment(prov_album_id)) is None:
-            raise MediaNotFoundError(f"Album {prov_album_id} not found")
-        track, fragment = found
-        # a station album only holds the track it is keyed by. Playing a chosen station track on demand requires an on-demand entitlement.
-        return [parse_track(self, track, fragment.annotations, available=self._on_demand_available)]
+        if not prov_album_id.startswith("AL:"):
+            if (found := self._find_track_with_fragment(prov_album_id)) is None:
+                raise MediaNotFoundError(f"Album {prov_album_id} not found")
+            track, fragment = found
+            # a station album only holds the track it is keyed by. Playing a chosen station
+            # track on demand requires an on-demand entitlement.
+            return [
+                parse_track(self, track, fragment.annotations, available=self._on_demand_available)
+            ]
+        self._require_on_demand()
+        records = await self._fetch_album_records(prov_album_id)
+        tracks: list[Track] = []
+        for track_id in records[prov_album_id].get("tracks") or []:
+            record = records.get(track_id)
+            if isinstance(record, dict) and (record.get("rightsInfo") or {}).get("hasInteractive"):
+                tracks.append(parse_track_record(self, record, track_id, records))
+        return tracks
 
     async def get_artist(self, prov_artist_id: str) -> Artist:
         """
@@ -714,6 +730,27 @@ class PandoraProvider(MusicProvider):
         records = await self._annotate_objects([pandora_id])
         if pandora_id not in records:
             raise MediaNotFoundError(f"Pandora has no record for {pandora_id}")
+        return records
+
+    @use_cache(CATALOG_CACHE_EXPIRATION)
+    async def _fetch_album_records(self, album_id: str) -> dict[str, Any]:
+        """Fetch the records of an album and its tracks; raise if the album's own is missing."""
+        response = await self._api_request(
+            "POST",
+            CATALOG_DETAILS_ENDPOINT,
+            data={"pandoraId": album_id},
+            exhausted_retry_reasons=frozenset({RETRY_REASON_STREAM_VIOLATION}),
+        )
+        records: dict[str, Any] = response.get("annotations") or {}
+        if not isinstance(album := records.get(album_id), dict):
+            raise MediaNotFoundError(f"Pandora has no record for {album_id}")
+        missing = [
+            track_id
+            for track_id in album.get("tracks") or []
+            if not isinstance(records.get(track_id), dict)
+        ]
+        if missing:
+            records = {**records, **await self._annotate_objects(missing)}
         return records
 
     def _require_on_demand(self) -> None:

@@ -4,6 +4,7 @@
 API_HOST = "https://www.pandora.com/api"
 API_BASE = f"{API_HOST}/v1"
 CATALOG_ANNOTATE_ENDPOINT = f"{API_HOST}/v4/catalog/annotateObjects"
+CATALOG_DETAILS_ENDPOINT = f"{API_HOST}/v4/catalog/getDetails"
 LOGIN_ENDPOINT = f"{API_BASE}/auth/login"
 STATIONS_ENDPOINT = f"{API_BASE}/station/getStations"
 PLAYLIST_FRAGMENT_ENDPOINT = f"{API_BASE}/playlist/getFragment"
