@@ -139,8 +139,9 @@ class MetadataEnrichmentMixin:
 
         After a move the artist has the new MusicBrainz id and is merged with a library artist
         that already has it. The old artist's Discogs id, biography, links and online images
-        are dropped, and so are its pages that linking through MusicBrainz added and that are
-        not in a library. An artist of a local source keeps its id, as that may come from tags.
+        are dropped, and so are its pages that linking through MusicBrainz added. An artist
+        keeps its id when it comes from a local source, as the id may come from tags, or when a
+        page its stored MusicBrainz artist lists is in the library.
 
         :param artist: The library artist.
         :return: The library artist, as stored after a move.
@@ -1123,7 +1124,11 @@ class MetadataEnrichmentMixin:
             for mapping in artist.provider_mappings
             if (mapping.provider_domain, mapping.item_id) not in explained
         }
-        if not unexplained:
+        # a page the stored artist lists that is in the library backs the stored artist, so one
+        # page MusicBrainz files elsewhere does not move an artist that is right
+        if not unexplained or any(
+            mapping.in_library for mapping in artist.provider_mappings - unexplained
+        ):
             return None
         lookup = replace(artist, provider_mappings=unexplained, external_ids=set())
         identified = await self._identify_artist(musicbrainz, lookup, [], [], True)
@@ -1136,11 +1141,10 @@ class MetadataEnrichmentMixin:
         if self.link_providers_via_musicbrainz:
             # the old artist's pages on other services, which a library update would add back
             for mapping in artist.provider_mappings - unexplained:
-                if not mapping.in_library:
-                    await self.mass.music.artists.remove_provider_mapping(
-                        artist.item_id, mapping.provider_instance, mapping.item_id
-                    )
-                    artist.provider_mappings.discard(mapping)
+                await self.mass.music.artists.remove_provider_mapping(
+                    artist.item_id, mapping.provider_instance, mapping.item_id
+                )
+                artist.provider_mappings.discard(mapping)
         self.logger.info(
             'Artist "%s" moved on MusicBrainz from %s to %s',
             artist.name,

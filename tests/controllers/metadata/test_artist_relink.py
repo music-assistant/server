@@ -260,16 +260,18 @@ async def test_musicbrainz_without_an_answer_keeps_everything(
     assert stored.mbid == FACES_MBID
 
 
-async def test_old_artists_page_in_the_library_is_kept(library: MusicAssistant) -> None:
-    """A page of the old artist the user has in a library stays, the id still moves."""
-    faces_in_library = _mapping(SPOTIFY, FACES_SPOTIFY_ID, in_library=True)
-    artist = await _broken_artist(library, OWN_TIDAL, faces_in_library)
+async def test_artist_backed_by_a_page_in_the_library_stays(library: MusicAssistant) -> None:
+    """A page the stored artist lists that is in the library keeps the artist where it is."""
+    stored_artists_page = _mapping(SPOTIFY, FACES_SPOTIFY_ID, in_library=True)
+    artist = await _broken_artist(library, OWN_TIDAL, stored_artists_page)
 
-    with _musicbrainz(GEORGIA_SATELLITES):
+    with _musicbrainz(GEORGIA_SATELLITES) as musicbrainz:
         await library.metadata.follow_musicbrainz_relink(artist)
 
+    musicbrainz.identify_artist.assert_not_called()
     stored = await library.music.artists.get_library_item(artist.item_id)
-    assert stored.mbid == GEORGIA_SATELLITES_MBID
+    assert stored.mbid == FACES_MBID
+    assert stored.get_external_id(ExternalID.DISCOGS) == FACES_DISCOGS
     assert {x.provider_instance for x in stored.provider_mappings} == {TIDAL, SPOTIFY}
 
 
