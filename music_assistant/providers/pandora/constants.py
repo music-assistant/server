@@ -5,6 +5,7 @@ API_BASE = "https://www.pandora.com/api/v1"
 LOGIN_ENDPOINT = f"{API_BASE}/auth/login"
 STATIONS_ENDPOINT = f"{API_BASE}/station/getStations"
 PLAYLIST_FRAGMENT_ENDPOINT = f"{API_BASE}/playlist/getFragment"
+PLAYBACK_SOURCE_ENDPOINT = f"{API_BASE}/playback/source"
 PLAYBACK_RESUMED_ENDPOINT = f"{API_BASE}/station/playbackResumed"
 ADD_FEEDBACK_ENDPOINT = f"{API_BASE}/station/addFeedback"
 DELETE_FEEDBACK_ENDPOINT = f"{API_BASE}/station/deleteFeedback"
@@ -70,6 +71,12 @@ QUALITY_HIGH = "high"
 QUALITY_STANDARD = "standard"
 
 ACCOUNT_FLAG_HIGH_QUALITY = "highQualityStreamingAvailable"
+ACCOUNT_FLAG_ON_DEMAND = "onDemand"
+
+# Web client identity fields sent to /api/v1/playback/source for on-demand playback
+WEB_CLIENT_VERSION = "1.301.0"
+WEB_DEVICE_CODE = "1880"
+WEB_VENDOR_ID = 100
 
 # Feedback sent to Pandora, kept per track so clearing a like or dislike can remove it again:
 # Pandora deletes feedback by its id, and the fragment that held the track is long gone by then

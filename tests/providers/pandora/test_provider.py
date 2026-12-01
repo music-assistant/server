@@ -17,6 +17,7 @@ from music_assistant.providers.pandora import provider as provider_module
 from music_assistant.providers.pandora.constants import (
     API_RATE_LIMIT,
     API_RATE_PERIOD,
+    PLAYBACK_SOURCE_ENDPOINT,
     STATIONS_ENDPOINT,
 )
 from music_assistant.providers.pandora.fragments import (
@@ -25,6 +26,7 @@ from music_assistant.providers.pandora.fragments import (
     MAX_RETAINED_FRAGMENTS,
 )
 from music_assistant.providers.pandora.provider import PandoraProvider
+from music_assistant.providers.pandora.streaming import PandoraStreamingManager
 
 STATION_ID = "4360491625318318161"
 
@@ -69,8 +71,11 @@ def _provider(
     provider.logger = Mock()
     provider.http_session = Mock(closed=False)
     provider._sessions = {}
+    provider._listener_id = None
     provider._high_quality_available = False
+    provider._on_demand_available = False
     provider.throttler = ThrottlerManager(rate_limit=API_RATE_LIMIT, period=API_RATE_PERIOD)
+    provider.streaming_manager = PandoraStreamingManager(provider)
     provider._feedback_lock = asyncio.Lock()
     pending = list(payloads or [_tracks()])
     station_list = stations or []
@@ -645,3 +650,54 @@ async def test_authentication_leaves_a_free_account_unentitled(
     """A login without the flag must not leave it set from a previous account."""
     provider = await _login(monkeypatch, ["adSupportedSkip"])
     assert provider._high_quality_available is False
+    assert provider._on_demand_available is False
+
+
+async def test_authentication_records_on_demand_entitlement_and_listener_id(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A login carrying onDemand records both the entitlement and listener id."""
+    provider = await _login(monkeypatch, ["onDemand", "highQualityStreamingAvailable"])
+    assert provider._on_demand_available is True
+    assert provider._high_quality_available is True
+    assert provider._listener_id == "listener"
+
+
+async def test_album_tracks_are_available_for_on_demand_accounts() -> None:
+    """On-demand accounts can play individual tracks from an album listing."""
+    provider = _provider()
+    provider._on_demand_available = True
+    await provider.get_dynamic_radio_tracks(STATION_ID)
+    tracks = await provider.get_album_tracks("TR:S0")
+    assert [(track.item_id, track.available) for track in tracks] == [("TR:S0", True)]
+
+
+async def test_stream_details_fall_back_to_on_demand_when_entitled() -> None:
+    """An on-demand account resolves tracks outside active radio fragments via playback/source."""
+    provider = _provider()
+    provider._on_demand_available = True
+    seen_urls: list[str] = []
+
+    async def _fake_api_request(
+        method: str,  # noqa: ARG001
+        url: str,
+        data: dict[str, Any] | None = None,  # noqa: ARG001
+        **kwargs: Any,  # noqa: ARG001
+    ) -> dict[str, Any]:
+        seen_urls.append(url)
+        return {
+            "item": {
+                "pandoraId": "TR:OD1",
+                "audioUrl": "https://audio-iad1.pandora.com/access/?token=signed",
+                "key": "AQIDBAUGBwg=",
+                "encoding": "aacplus",
+                "duration": 207,
+            }
+        }
+
+    provider._api_request = _fake_api_request  # type: ignore[method-assign, assignment]
+    details = await provider.get_stream_details("TR:OD1", MediaType.TRACK)
+    assert seen_urls == [PLAYBACK_SOURCE_ENDPOINT]
+    assert details.stream_type is StreamType.CUSTOM
+    assert details.duration == 207
+    assert details.data["key"] == "AQIDBAUGBwg="

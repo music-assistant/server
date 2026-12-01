@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import time
+from contextlib import aclosing
 from typing import TYPE_CHECKING, Any
 
 import aiohttp
@@ -51,6 +52,7 @@ from music_assistant.models.music_provider import MusicProvider
 
 from .constants import (
     ACCOUNT_FLAG_HIGH_QUALITY,
+    ACCOUNT_FLAG_ON_DEMAND,
     ADD_FEEDBACK_ENDPOINT,
     API_RATE_LIMIT,
     API_RATE_PERIOD,
@@ -82,6 +84,7 @@ from .helpers import (
     read_account_flags,
 )
 from .parsers import parse_album, parse_artist, parse_station, parse_track
+from .streaming import PandoraStreamingManager
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Sequence
@@ -96,11 +99,14 @@ class PandoraProvider(MusicProvider):
 
     _auth_token: str | None = None
     _csrf_token: str | None = None
+    _listener_id: str | None = None
     _sessions: dict[str, PandoraStationSession]
     _socks_proxy: bool = False
     _high_quality_available: bool = False
+    _on_demand_available: bool = False
     # per instance: Pandora limits the account, and each instance logs in to its own
     throttler: ThrottlerManager
+    streaming_manager: PandoraStreamingManager
     # held across a whole rating or clear, see set_favorite
     _feedback_lock: asyncio.Lock
 
@@ -152,6 +158,7 @@ class PandoraProvider(MusicProvider):
         self._sessions = {}
         # every request takes a slot, the login included
         self.throttler = ThrottlerManager(rate_limit=API_RATE_LIMIT, period=API_RATE_PERIOD)
+        self.streaming_manager = PandoraStreamingManager(self)
         self._feedback_lock = asyncio.Lock()
 
         # Authenticate with Pandora
@@ -283,8 +290,8 @@ class PandoraProvider(MusicProvider):
         if (track := self._find_track(prov_album_id)) is None:
             raise MediaNotFoundError(f"Album {prov_album_id} not found")
         # Pandora has no album catalogue, so the album only holds the station track it was
-        # created from. Playing a chosen station track on demand is a paid Pandora feature.
-        return [parse_track(self, track, available=False)]
+        # created from. Playing a chosen station track on demand requires an on-demand entitlement.
+        return [parse_track(self, track, available=self._on_demand_available)]
 
     async def get_artist(self, prov_artist_id: str) -> Artist:
         """Get artist details; Pandora identifies station artists by name only."""
@@ -306,6 +313,8 @@ class PandoraProvider(MusicProvider):
         ]
         playable = [holder for holder in holders if not holder[0].urls_expired(now)]
         if not playable:
+            if self._on_demand_available:
+                return await self.streaming_manager.get_stream_details(item_id)
             if holders:
                 # the signed URLs have outlived their TTL, which is what a long pause looks
                 # like from here. Refusing keeps the failure named rather than an opaque
@@ -333,6 +342,21 @@ class PandoraProvider(MusicProvider):
             can_seek=can_seek,
             allow_seek=can_seek,
         )
+
+    async def get_audio_stream(
+        self, streamdetails: StreamDetails, seek_position: int = 0
+    ) -> AsyncGenerator[bytes]:
+        """
+        Stream and decrypt a Pandora on-demand track.
+
+        :param streamdetails: The StreamDetails returned by ``get_stream_details``.
+        :param seek_position: Seek position in seconds (handled by ffmpeg when ``can_seek`` is False).
+        """
+        async with aclosing(
+            self.streaming_manager.get_audio_stream(streamdetails, seek_position)
+        ) as stream:
+            async for chunk in stream:
+                yield chunk
 
     async def set_favorite(
         self, prov_item_id: str, media_type: MediaType, favorite: bool | None
@@ -441,12 +465,15 @@ class PandoraProvider(MusicProvider):
                 # What this account is entitled to. Pandora sends config and flags as null
                 # on some accounts, so read through them rather than guarding after the fact.
                 flags = read_account_flags(response_data)
+                self._listener_id = str(response_data.get("listenerId") or "") or None
                 self._high_quality_available = ACCOUNT_FLAG_HIGH_QUALITY in flags
+                self._on_demand_available = ACCOUNT_FLAG_ON_DEMAND in flags
 
                 self.logger.info(
                     "Successfully authenticated with Pandora "
-                    "(high-quality streaming available: %s)",
+                    "(high-quality streaming available: %s, on-demand available: %s)",
                     self._high_quality_available,
+                    self._on_demand_available,
                 )
 
         except aiohttp.ClientError as err:
