@@ -1670,6 +1670,15 @@ class TestCurrentMedia:
         assert media.elapsed_time == 42
         assert media.elapsed_time_last_updated == NOW - 3
 
+    def test_live_source_position_keeps_its_fraction(self) -> None:
+        """A live source position with a fraction of a second is published as reported."""
+        metadata = StreamMetadata(title="Song", elapsed_time=32.9, elapsed_time_last_updated=NOW)
+
+        state = _derive(session=_session(stream_metadata=metadata))
+
+        assert state.current_media is not None
+        assert state.current_media.elapsed_time == 32.9
+
     def test_silent_live_source_shows_as_itself(self) -> None:
         """A source that reports nothing shows its own name and artwork."""
         media = _derive(session=_session(), session_image_url="http://img/source.jpg").current_media
@@ -2111,6 +2120,25 @@ class TestMediaPositionAnchor:
         assert state.current_media.elapsed_time == 90
         assert state.current_media.elapsed_time_last_updated == NOW
         assert effects.media_position_jumped is True
+
+    def test_adopted_anchor_keeps_its_fraction(self) -> None:
+        """A position adopted after a seek is published with its fraction of a second."""
+        previous, _ = self._playing(10, NOW - 5)
+
+        state, _ = derive_player_state(
+            make_state_inputs(
+                previous_state=previous,
+                own=_own(
+                    playback_state=PlaybackState.PLAYING,
+                    current_media=PlayerMedia(
+                        uri="http://stream", elapsed_time=90.4, elapsed_time_last_updated=NOW
+                    ),
+                ),
+            )
+        )
+
+        assert state.current_media is not None
+        assert state.current_media.elapsed_time == 90.4
 
     def test_another_item_adopts_its_anchor_without_a_jump(self) -> None:
         """A new item starts from its own position, which is no seek."""
