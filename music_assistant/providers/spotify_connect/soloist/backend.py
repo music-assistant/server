@@ -1014,7 +1014,7 @@ def _entity_metadata(item: SoloistEntity) -> BackendTrackMetadata:
         artist=_creator_name(decorations.get("creators")),
         album=_nested_entity_name(decorations.get("parent")),
         image_url=_cover_url(decorations),
-        duration=int(duration_ms) // 1000 if isinstance(duration_ms, int | float) else None,
+        duration=duration_ms / 1000 if isinstance(duration_ms, int | float) else None,
     )
 
 

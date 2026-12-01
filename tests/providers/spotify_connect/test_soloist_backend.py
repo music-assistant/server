@@ -598,7 +598,7 @@ async def test_track_changed_maps_decorations() -> None:
     assert metadata.artist == "Main Artist"
     assert metadata.album == "The Album"
     assert metadata.image_url == "http://img.invalid/c.jpg"
-    assert metadata.duration == 210
+    assert metadata.duration == 210.999
     assert metadata.position == 0
 
 

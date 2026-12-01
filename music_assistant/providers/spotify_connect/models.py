@@ -75,7 +75,7 @@ class BackendTrackMetadata:
     artist: str | None = None
     album: str | None = None
     image_url: str | None = None
-    duration: int | None = None
+    duration: float | None = None
     position: float = 0
 
 
