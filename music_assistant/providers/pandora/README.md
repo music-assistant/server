@@ -25,10 +25,11 @@ goes to the device that asked for a track last: playing or preloading an on-dema
 another device, which is how one account is meant to work.
 
 When Pandora reports a stream violation, the provider forces a takeover (`playbackResumed`) and
-retries for starting a station, listing the stations and rating a track. A station is looked up
-before it starts, so refusing the listing would keep it from playing. A later fragment, an
-on-demand track, a catalogue search and a catalogue lookup end in an error instead. The "Take over
-stream" button forces a takeover at any time.
+retries in two cases: starting a station (its first fragment), and looking a station up by id,
+which happens before it starts. Every other request ends in an error instead, so that nothing but
+a station the user asked for stops another device: listing the stations for library sync, browse
+and search, rating a track or clearing a rating, a later fragment, an on-demand track, a catalogue
+search and a catalogue lookup. The "Take over stream" button forces a takeover at any time.
 
 ## Stations
 
@@ -45,8 +46,6 @@ it through the streaming manager, and any other account gets an error that says 
 encrypted with a repeating XOR. Encrypted audio is fetched in ranges and decrypted while it is
 passed on to ffmpeg; it is not kept. The URL and key stay in `StreamDetails.data`, which is never
 serialized. An expired URL is refreshed and the stream resumes at the byte it had reached.
-
-The quality setting applies to stations. Pandora picks the quality of on-demand tracks.
 
 ## Catalogue ids
 
