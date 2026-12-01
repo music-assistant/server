@@ -588,6 +588,9 @@ protocol path (RAOP, AirPlay 2 RAOP-compat and native).
    then feeds a fresh ffmpeg into the same stdin, awaits `[STATUS] audio` and
    sends one shared `START`.
    Standby keeps each protocol connection alive for the same flush-refill resume.
+   The park is sent with `STANDBY_TIMEOUT_MS` set to the pause timeout plus 90 s,
+   so the binary's own 120 s idle timeout never ends a park before the pause
+   timeout stops it.
    A flow that ends because it is being superseded leaves the stdin open for the
    replacement rather than closing it, since closing it ends the stream for good.
    The EOF is sent anyway once the queue stops loading that replacement, or at

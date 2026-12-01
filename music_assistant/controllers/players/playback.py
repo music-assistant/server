@@ -1128,7 +1128,7 @@ class PlaybackMixin(_PlayerControllerBase):
         :param player_id: player_id of the player.
         """
         self.mass.call_later(
-            self.mass.player_queues._get_pause_timeout(),
+            self.mass.player_queues.pause_timeout,
             self._end_fake_pause,
             player_id,
             task_id=f"fake_pause_{player_id}",
