@@ -17,11 +17,12 @@ from __future__ import annotations
 
 import math
 import random
+from types import SimpleNamespace
 from typing import cast
 from unittest.mock import AsyncMock, MagicMock, Mock
 
 import pytest
-from music_assistant_models.enums import MediaType, PlaybackState, QueueOption
+from music_assistant_models.enums import MediaType, PlaybackState, PlayerType, QueueOption
 from music_assistant_models.errors import MediaNotFoundError, MusicAssistantError
 from music_assistant_models.media_items import Album, ItemMapping, ProviderMapping, Radio, Track
 from music_assistant_models.player_queue import PlayerQueue
@@ -400,6 +401,80 @@ async def test_add_dynamic_radio_onto_linear_queue_keeps_a_play_next_pick_in_fro
     assert ids.count("wish") == 1
     # the pool is sized against the kept current track and the pick
     assert len(ids) == 2 + MANAGED_POOL_TARGET - 1
+
+
+async def test_play_next_picks_that_fill_the_pool_target_keep_a_new_mix_from_failing() -> None:
+    """A linear queue whose play-next picks fill the pool target becomes dynamic without an error."""
+    random.seed(4)
+    ctrl = _controller(RecencySnapshot(now=NOW))
+    _linear_playing_queue(ctrl)
+    album = _album("alb")
+    album_tracks = [_track(f"a{i}", artist="AlbArtist") for i in range(MANAGED_POOL_TARGET + 5)]
+    ctrl._media_resolver._resolve_media_items = AsyncMock(  # type: ignore[method-assign]
+        side_effect=lambda item, *_args, **_kwargs: (
+            [ResolvedItem(track) for track in album_tracks]
+            if item is album
+            else [ResolvedItem(item)]
+        )
+    )
+    ctrl.get_tracks_for_playback = AsyncMock(  # type: ignore[method-assign]
+        side_effect=lambda item: list(album_tracks) if item is album else []
+    )
+    ctrl.get_dynamic_source_tracks = AsyncMock(  # type: ignore[method-assign]
+        return_value=[_track(f"d{i}", artist=f"Artist{i}") for i in range(40)]
+    )
+
+    await ctrl._handle_play_media("q1", album, QueueOption.NEXT)
+    await ctrl._handle_play_media("q1", _radio("dyn"), QueueOption.ADD)
+
+    assert ctrl._queue_data["q1"].queue.is_dynamic
+    assert _ids(ctrl) == ["current", *(track.item_id for track in album_tracks)]
+
+
+async def test_add_on_dynamic_queue_keeps_the_order_of_same_artist_tracks() -> None:
+    """What an ADD mixes in keeps its own order, also where adjacent tracks share an artist."""
+    random.seed(4)
+    ctrl = _controller(RecencySnapshot(now=NOW))
+    _dynamic_playing_queue(ctrl, [_track(f"d{i}", artist=f"Artist{i}") for i in range(40)])
+    _add_tail(ctrl, [_track(f"t{i}", artist=f"Tail{i}") for i in range(10)])
+    playlist = _album("pl")
+    playlist_tracks = [
+        _track("p0", artist="Same"),
+        _track("p1", artist="Same"),
+        _track("p2", artist="Other"),
+    ]
+    ctrl.get_tracks_for_playback = AsyncMock(  # type: ignore[method-assign]
+        side_effect=lambda item: list(playlist_tracks) if item is playlist else []
+    )
+
+    await ctrl._handle_play_media("q1", playlist, QueueOption.ADD)
+
+    assert [item_id for item_id in _ids(ctrl) if item_id.startswith("p")] == ["p0", "p1", "p2"]
+
+
+async def test_transfer_keeps_the_play_next_picks() -> None:
+    """A transferred queue keeps knowing which of its items were picked to play next."""
+    ctrl = _controller(RecencySnapshot(now=NOW))
+    _linear_playing_queue(ctrl)
+    await ctrl._handle_play_media("q1", _track("wish", artist="Wish"), QueueOption.NEXT)
+    picks = set(ctrl._queue_data["q1"].play_next_item_ids)
+    target = PlayerQueue(
+        queue_id="target", active=False, display_name="Target", available=True, items=0
+    )
+    ctrl._queue_data["target"] = PlayerQueueData(queue=target)
+    ctrl._check_player_permission = Mock()  # type: ignore[method-assign]
+    ctrl.mass.players.get_player = Mock(  # type: ignore[method-assign]
+        return_value=SimpleNamespace(type=PlayerType.PLAYER, active_group=None, synced_to=None)
+    )
+    ctrl.stop = AsyncMock()  # type: ignore[method-assign]
+    ctrl.load = AsyncMock()  # type: ignore[method-assign]
+    ctrl.update_items = Mock()  # type: ignore[method-assign]
+    ctrl._resolve_default_toggles = Mock()  # type: ignore[method-assign]
+
+    await ctrl.transfer_queue("q1", "target", auto_play=False)
+
+    assert picks
+    assert ctrl._queue_data["target"].play_next_item_ids == picks
 
 
 async def test_play_next_mixed_batch_transition_plays_track_once() -> None:

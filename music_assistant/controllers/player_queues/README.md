@@ -389,14 +389,14 @@ Two distinct refill paths share the same "running low" trigger:
 
 An enqueue that makes a queue dynamic, or replaces the sources of one, rebuilds the upcoming tail:
 what the player holds or has asked for stays, the rest makes way for a fresh pool over all sources.
-On a queue that already is dynamic, an add (or a play next of another dynamic source) drops
-nothing. The item becomes one more source, and only that source is fetched: its share of the pool
-target (by how often it was added, against all of the queue's sources) is mixed in at random
-places among the upcoming items, in its own order. A play next of anything else does not become a
-source: its tracks go right behind what the player holds, as a block in their own order. The queue
-remembers those play-next picks (runtime only), so what an add mixes in goes behind the ones still
-upcoming, and a linear queue that an add or a play next makes dynamic keeps them in front of its
-new pool.
+On a queue that already is dynamic, an add (or a play next of another dynamic source) drops nothing.
+The item becomes one more source, and only that source is fetched: its share of the pool target (by
+how often it was added, against all of the queue's sources) is mixed in at random places among the
+upcoming items, in its own order, so each add grows the upcoming list by that share and the top-ups
+only refill it once it runs low. A play next of anything else does not become a source: its tracks
+go right behind what the player holds, as a block in their own order. The queue remembers those
+play-next picks (runtime only), so what an add mixes in goes behind the ones still upcoming, and a
+linear queue that an add or a play next makes dynamic keeps them in front of its new pool.
 
 Repeat ONE/ALL temporarily masks the effective autoplay flag off. The queue keeps its saved
 autoplay preference — either a pinned per-queue override or the current global default — so turning

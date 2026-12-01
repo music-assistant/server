@@ -222,6 +222,9 @@ class ManagedPool:
             pool_song_keys=pool_song_keys,
             snapshot=snapshot,
             windows=windows,
+            # the queue spreads these among its upcoming items, so spacing them here would only
+            # change their order
+            space_artists=False,
         )
         await self._reconcile_tracks(queue_id, added_sources, chosen, snapshot, windows)
         return chosen
@@ -443,6 +446,7 @@ def allocate_refill(
     weight_model: PoolWeightModel = POOL_WEIGHT_MODEL,
     preceding_artists: set[str] | None = None,
     pool_song_keys: set[tuple[str, str]] | None = None,
+    space_artists: bool = True,
 ) -> list[Track]:
     """
     Pick the next batch of tracks for the managed pool, weighted per source and recency-gated.
@@ -466,6 +470,8 @@ def allocate_refill(
         seam with the current tail); the first added track is kept clear of it.
     :param pool_song_keys: Fuzzy same-song keys of the tracks already in the queue, so a different
         release/version of an already-queued song is skipped as well.
+    :param space_artists: Space the batch so adjacent tracks avoid sharing an artist; off keeps
+        each source's candidate order.
     """
     if slots <= 0 or not sources:
         return []
@@ -510,7 +516,7 @@ def allocate_refill(
         if chosen_set
         else _ungated_fallback(sources, slots, pool_keys, pool_song_keys, snapshot)
     )
-    return _space_tracks(batch, preceding_artists)
+    return _space_tracks(batch, preceding_artists) if space_artists else batch
 
 
 def gate_tracks(

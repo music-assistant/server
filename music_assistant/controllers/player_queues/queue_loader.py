@@ -1494,7 +1494,8 @@ class QueueLoaderMixin(_PlayerQueuesBase):
                 for track in pool_tracks
                 if can_be_enqueued(track)
             ]
-            if not queue_items:
+            # kept picks that already fill the pool target leave the mix to the next top-up
+            if not queue_items and not picks:
                 raise MediaNotFoundError(
                     "No playable items found", translation_key="no_playable_items"
                 )
