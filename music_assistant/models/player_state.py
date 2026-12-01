@@ -648,7 +648,7 @@ def queue_item_media(
             duration=media_item.duration,
             source_id=queue.queue_id,
             queue_item_id=queue_item.queue_item_id,
-            elapsed_time=int(queue.elapsed_time),
+            elapsed_time=queue.elapsed_time,
             elapsed_time_last_updated=queue.elapsed_time_last_updated,
         )
 
@@ -661,7 +661,7 @@ def queue_item_media(
         duration=queue_item.duration,
         source_id=queue.queue_id,
         queue_item_id=queue_item.queue_item_id,
-        elapsed_time=int(queue.elapsed_time),
+        elapsed_time=queue.elapsed_time,
         elapsed_time_last_updated=queue.elapsed_time_last_updated,
     )
 
@@ -1382,7 +1382,7 @@ def _resolve_position(
     if primary is not None:
         return primary, primary_last_updated
     if fallback is not None:
-        return int(fallback), fallback_last_updated
+        return fallback, fallback_last_updated
     return None, None
 
 

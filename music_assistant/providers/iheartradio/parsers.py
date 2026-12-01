@@ -348,10 +348,10 @@ def parse_now_playing(
     if not (title := now_playing.get("title")):
         return None
     duration = int(now_playing.get("trackDuration") or 0) or None
-    elapsed: int | None = None
+    elapsed: float | None = None
     if start_time := _as_epoch_seconds(now_playing.get("startTime")):
         # the payload only dates the track's start, so progress follows the wall clock
-        elapsed = max(0, int(time.time() - start_time))
+        elapsed = max(0, time.time() - start_time)
         if duration:
             elapsed = min(elapsed, duration)
     return StreamMetadata(

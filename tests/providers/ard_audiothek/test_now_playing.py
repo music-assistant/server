@@ -119,6 +119,16 @@ def test_song_with_cover() -> None:
     assert metadata.elapsed_time_last_updated == now.timestamp()
 
 
+def test_song_progress_keeps_its_fraction() -> None:
+    """The progress the listener hears keeps its fraction of a second."""
+    heard_at = SONG_START + timedelta(seconds=62.5)
+
+    on_air = _history(_entry(_song())).on_air(heard_at)
+
+    assert on_air is not None
+    assert on_air.metadata(heard_at, heard_at).elapsed_time == 62.5
+
+
 def test_song_with_default_cover_shows_program_image() -> None:
     """The generic note picture is no cover, the program picture shows until one is found."""
     entry = _entry(_song(image_url=DEFAULT_COVER), images=[{"url": PROGRAM_IMAGE}])

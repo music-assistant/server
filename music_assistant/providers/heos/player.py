@@ -465,7 +465,7 @@ class HeosPlayer(PlayerProtocol):
                 duration=int(now_playing.duration / 1000) if now_playing.duration else None,
                 source_id=str(now_playing.source_id),
                 elapsed_time=(
-                    int(now_playing.current_position / 1000)
+                    now_playing.current_position / 1000
                     if now_playing.current_position is not None
                     else None
                 ),
