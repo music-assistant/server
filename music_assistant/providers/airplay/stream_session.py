@@ -38,6 +38,7 @@ from .constants import (
     AIRPLAY_STALL_RESYNC_MAX_HOLDOFF,
     AIRPLAY_STALL_SETTLE_SECONDS,
     AIRPLAY_STALL_SHIFT_TOLERANCE_MS,
+    AIRPLAY_STANDBY_TIMEOUT_MARGIN,
     AIRPLAY_START_LEAD_MS,
     ClockReadiness,
     StreamingProtocol,
@@ -396,12 +397,18 @@ class AirPlayStreamSession:
             self._audio_source_task.cancel()
             with suppress(asyncio.CancelledError):
                 await self._audio_source_task
+        # the queue stops a paused player at the pause timeout, so the binary's own bound
+        # on a park must outlast that
+        standby_timeout_ms = (
+            self.mass.player_queues.pause_timeout + AIRPLAY_STANDBY_TIMEOUT_MARGIN
+        ) * 1000
+        park_command = f"STANDBY_TIMEOUT_MS={standby_timeout_ms}\nACTION=STANDBY"
         for player in list(self.sync_clients):
             if ffmpeg := self._player_ffmpeg.pop(player.protocol_id, None):
                 await ffmpeg.kill()
             if not player.renders_audio:
                 # the music is parked whether or not a member that is not heard parks along
-                if not await self._command_silent_member(player, "ACTION=STANDBY"):
+                if not await self._command_silent_member(player, park_command):
                     # it joins again once the music plays again, as one that found none to join
                     self._silent_member_joins.pop(player.protocol_id, None)
                     await self.remove_client(player, reason="standby command was not delivered")
@@ -409,7 +416,7 @@ class AirPlayStreamSession:
             stream = player.stream
             assert stream
             try:
-                command_delivered = await stream.send_cli_command("ACTION=STANDBY")
+                command_delivered = await stream.send_cli_command(park_command)
             except Exception as err:  # noqa: BLE001 - any failure falls back to a cold restart
                 self.prov.logger.warning(
                     "Could not park AirPlay player %s: %s", player.protocol_id, err

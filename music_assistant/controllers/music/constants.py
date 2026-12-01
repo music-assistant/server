@@ -32,7 +32,10 @@ DB_FREE_SPACE_MARGIN: Final[int] = 100 * 1024 * 1024
 # tracks longer that this will not be included in radio mode
 RADIO_TRACK_MAX_DURATION_SECS: Final[int] = 20 * 60
 DYNAMIC_RADIO_BASE_SAMPLE_SIZE: Final[int] = 5
-DYNAMIC_RADIO_DYNAMIC_TARGET: Final[int] = 50
+DYNAMIC_RADIO_DYNAMIC_TARGET: Final[int] = 25
+# similar tracks the random walk from a single track seed collects before it stops; it takes
+# several hops to reach, so the batches of that seed vary
+DYNAMIC_RADIO_WALK_TARGET: Final[int] = 50
 
 CACHE_CATEGORY_SEARCH_RESULTS: Final[int] = 10
 # the listings assembled from the providers (the tracks of an album, ...), kept as a whole
@@ -87,6 +90,7 @@ RECOMMENDATIONS_BROWSE_SCHEME: Final[str] = "discover"
 
 # browse scheme of the folder that holds the live sources
 LIVE_SOURCES_BROWSE_SCHEME: Final[str] = "live_sources"
+PROVIDER_GROUP_BROWSE_PREFIX: Final[str] = "browse_group--"
 
 # max items a library recommendation row returns when browsed in full,
 # instead of the handful its Discover row shows

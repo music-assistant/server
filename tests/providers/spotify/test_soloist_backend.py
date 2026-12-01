@@ -82,11 +82,12 @@ CHAPTER_A = "spotify:episode:ch1"
 CHAPTER_B = "spotify:episode:ch2"
 CHAPTER_C = "spotify:episode:ch3"
 
-# Stands in for an engine that honours SIGINT but takes a moment to exit on it,
-# longer than the (shortened) wait close() grants the run's log reader.
+# Stands in for an engine that honours SIGINT but takes a moment to exit on it:
+# longer than the (shortened) wait close() grants the run's log reader, yet well
+# within the time close() then waits for the exit before it sends SIGKILL.
 _SLOW_EXIT_ENGINE = (
     "import signal, sys, time; "
-    "signal.signal(signal.SIGINT, lambda *_: (time.sleep(1), sys.exit(0))); "
+    "signal.signal(signal.SIGINT, lambda *_: (time.sleep(0.5), sys.exit(0))); "
     "sys.stdout.write('ready\\n'); sys.stdout.flush(); time.sleep(30)"
 )
 
@@ -385,7 +386,7 @@ def _make_run(
     tmp_path: Path,
     uri: str = TRACK_A,
     seek_ms: int = 0,
-    duration: int | None = 180,
+    duration: float | None = 180,
     *,
     streamdetails: StreamDetails | None = None,
     backend: SoloistBackend | None = None,
@@ -588,6 +589,20 @@ async def _cross_fed_boundary(run: _EngineRun) -> tuple[_Item, _Item]:
     return outgoing, upcoming
 
 
+async def _play_on_into_fed_item(run: _EngineRun) -> tuple[_Item, _Item]:
+    """Have the engine report a fed TRACK_B with 2.4 s of a 4 s TRACK_A still to be captured."""
+    outgoing = run.current_item
+    await run._handle_event(
+        _playback_event("playing", uri=TRACK_A, position_ms=0, duration_ms=4_000)
+    )
+    await _feed(run)
+    await _capture(run, _audio(1.6))
+    await run._handle_event(_queue_event())
+    await run._handle_event(_track_event(TRACK_B))
+    assert run._next is not None
+    return outgoing, run._next
+
+
 def test_scrub_leaves_mid_track_silence_alone(tmp_path: Path) -> None:
     """A quiet passage outside the tail zone is content (the shaper owns the lead)."""
     run = _make_run(tmp_path)
@@ -595,6 +610,19 @@ def test_scrub_leaves_mid_track_silence_alone(tmp_path: Path) -> None:
     item.read_bytes = 10 * _BYTES_PER_SECOND
     assert run._scrub(item, b"\x00" * 1024) == b"\x00" * 1024
     assert run._scrub(item, b"\x01" * 64) == b"\x01" * 64
+
+
+@pytest.mark.parametrize(
+    ("duration", "duration_ms"), [(180, 180_000), (180.0, 180_000), (256.013, 256_013)]
+)
+def test_an_item_holds_its_length_in_whole_milliseconds(
+    tmp_path: Path, duration: float, duration_ms: int
+) -> None:
+    """The length of the stream details is taken in milliseconds, the fraction included."""
+    item = _make_run(tmp_path, duration=duration).current_item
+
+    assert item.duration_ms == duration_ms
+    assert type(item.duration_ms) is int
 
 
 def test_scrub_refuses_padding_in_the_items_tail_zone(tmp_path: Path) -> None:
@@ -1428,6 +1456,23 @@ async def test_the_item_before_a_refused_one_ends_where_the_paused_engine_stoppe
     assert await asyncio.wait_for(_collect(run, outgoing), 1) == _audio(1.5)
 
 
+async def test_the_item_before_a_refused_one_ends_short_of_a_cut_reported_ahead(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A cut that waits for the rest of the track ends the item once the paused engine sends none."""
+    monkeypatch.setattr(soloist_backend, "_READ_SLICE_S", 0.01)
+    run = _live_run(tmp_path)
+    outgoing, _ = await _play_on_into_fed_item(run)
+    assert outgoing.end_at == 4 * _BYTES_PER_SECOND
+    await run._handle_event(_playback_event("paused", uri=TRACK_A, position_ms=0))
+
+    await _read_quiet_fifo(run, 0.1)
+    assert outgoing.delivery_done
+    _sink(run).suspend.assert_awaited()
+    assert run._error is None
+    assert await asyncio.wait_for(_collect(run, outgoing), 1) == _audio(1.6)
+
+
 async def test_an_item_the_engine_paused_short_of_its_cut_ends_at_once(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1516,11 +1561,123 @@ async def test_a_rounded_length_does_not_replace_the_exact_one(tmp_path: Path) -
     assert run._new_item(TRACK_A, 0, switched=False).engine_duration_ms == 2_400
 
 
+def _length_report(run: _EngineRun) -> MagicMock:
+    """Return the mocked report of the length of a stream's audio to the streams controller."""
+    return cast("MagicMock", run.mass.streams.report_source_length)
+
+
+async def test_the_exact_length_is_reported_for_the_stream_of_its_item(tmp_path: Path) -> None:
+    """A fresh run first hears a rounded length, which is not that of the audio it hands over."""
+    run = _live_run(tmp_path)
+    streamdetails = run.current_item.streamdetails
+    await run._handle_event(
+        _playback_event("buffering", uri=TRACK_A, position_ms=0, duration_ms=215_000)
+    )
+    _length_report(run).assert_not_called()
+
+    await run._handle_event(
+        _playback_event("playing", uri=TRACK_A, position_ms=0, duration_ms=215_487)
+    )
+    _length_report(run).assert_called_once_with(streamdetails, 215.487)
+    # the pause at the end of the item rounds it again
+    await run._handle_event(
+        _playback_event("paused", uri=TRACK_A, position_ms=0, duration_ms=215_000)
+    )
+    _length_report(run).assert_called_once()
+
+
+async def test_a_length_the_engine_corrects_is_reported_again(tmp_path: Path) -> None:
+    """The stream of an item always holds the last exact length the engine gave for it."""
+    run = _live_run(tmp_path)
+    streamdetails = run.current_item.streamdetails
+    for duration_ms in (215_487, 215_513):
+        await run._handle_event(
+            _playback_event("playing", uri=TRACK_A, position_ms=0, duration_ms=duration_ms)
+        )
+    assert _length_report(run).call_args_list == [
+        call(streamdetails, 215.487),
+        call(streamdetails, 215.513),
+    ]
+
+
+@pytest.mark.parametrize(
+    "described_first", [False, True], ids=["moved-on-first", "described-first"]
+)
+async def test_the_exact_length_of_a_fed_item_is_reported_once_its_stream_takes_it(
+    tmp_path: Path, described_first: bool
+) -> None:
+    """The engine gives the length of the item it moves on to before a stream asks for that item."""
+    run = _live_run(tmp_path)
+    await _feed(run)
+    await _capture(run, _audio(1.5))
+    await run._handle_event(_queue_event())
+    events = [
+        _track_event(TRACK_B),
+        _playback_event("playing", uri=TRACK_B, position_ms=0, duration_ms=200_513),
+    ]
+    for event in reversed(events) if described_first else events:
+        await run._handle_event(event)
+    upcoming = run._next
+    assert upcoming is not None
+    _length_report(run).assert_not_called()
+
+    streamdetails = _streamdetails_for(uri=TRACK_B)
+    assert await run.claim(TRACK_B, 0, streamdetails) is upcoming
+    _length_report(run).assert_called_once_with(streamdetails, 200.513)
+
+
+async def test_a_rounded_length_of_a_fed_item_is_not_reported(tmp_path: Path) -> None:
+    """A stream that takes an item the engine only described in whole seconds waits for more."""
+    run = _live_run(tmp_path)
+    await _feed(run)
+    await _capture(run, _audio(1.5))
+    await run._handle_event(_queue_event())
+    await run._handle_event(
+        _playback_event("buffering", uri=TRACK_B, position_ms=0, duration_ms=201_000)
+    )
+    await run._handle_event(_track_event(TRACK_B))
+    streamdetails = _streamdetails_for(uri=TRACK_B)
+    upcoming = await run.claim(TRACK_B, 0, streamdetails)
+    assert upcoming is not None
+    assert upcoming.engine_duration_ms == 201_000
+    _length_report(run).assert_not_called()
+
+    await run._handle_event(
+        _playback_event("playing", uri=TRACK_B, position_ms=0, duration_ms=200_513)
+    )
+    _length_report(run).assert_called_once_with(streamdetails, 200.513)
+
+
+async def test_a_seek_reports_the_exact_length_for_the_stream_that_takes_over(
+    tmp_path: Path,
+) -> None:
+    """The length is that of the whole item, wherever the stream that replaces another starts."""
+    run = _live_run(tmp_path)
+    await run._handle_event(_playback_event("playing", uri=TRACK_A, duration_ms=215_487))
+    _confirm_seeks(run)
+    _length_report(run).reset_mock()
+    streamdetails = _streamdetails_for(uri=TRACK_A)
+
+    await run.move_to(TRACK_A, 30_000, streamdetails)
+    _length_report(run).assert_called_once_with(streamdetails, 215.487)
+
+
+async def test_the_length_of_a_chapter_is_not_reported_for_its_audiobook(tmp_path: Path) -> None:
+    """The stream of an audiobook carries all of its chapters, so no chapter tells its length."""
+    streamdetails = _streamdetails_for(uri=AUDIOBOOK, media_type=MediaType.AUDIOBOOK)
+    run = _make_run(tmp_path, uri=CHAPTER_A, streamdetails=streamdetails)
+    await run._handle_event(
+        _playback_event("playing", uri=CHAPTER_A, position_ms=0, duration_ms=600_250)
+    )
+    assert run.current_item.engine_duration_ms == 600_250
+    _length_report(run).assert_not_called()
+
+
 @pytest.mark.parametrize(
     ("short_s", "status"),
     [
         # further from its cut than an exact length can move it: a stalled engine
-        (1.5, "paused"),
+        (3.5, "paused"),
         # an engine still going owes the rest of the item
         (0.5, "playing"),
     ],
@@ -1877,6 +2034,54 @@ async def test_a_fed_item_takes_over_at_the_exact_engine_length(tmp_path: Path) 
     assert claimed.media_key == details_b.uri
     assert await _collect(run, outgoing) == _audio(1.5) + _audio(0.5, 2)
     assert _cushioned(claimed) == _audio(0.5, 3)
+
+
+async def test_a_track_played_on_into_starts_where_the_one_before_it_ends(tmp_path: Path) -> None:
+    """
+    The engine reports the next track of an album ahead of the capture and plays on into it.
+
+    The outgoing item keeps its audio up to its exact end, and the next one starts
+    right there.
+    """
+    run = _live_run(tmp_path)
+    outgoing, upcoming = await _play_on_into_fed_item(run)
+    assert outgoing.end_at == 4 * _BYTES_PER_SECOND
+
+    await _capture(run, _audio(2.4) + _audio(0.5, 2))
+    assert run.current_item is upcoming
+    assert await _collect(run, outgoing) == _audio(4)
+    assert _cushioned(upcoming) == _audio(0.5, 2)
+
+
+@pytest.mark.parametrize(
+    ("ahead_s", "status", "fed", "cut_s"),
+    [
+        # the rest of the track is still to come
+        (2.4, "playing", True, 4.0),
+        (3.0, "playing", True, 4.0),
+        # further ahead than the engine reports the track it plays on into
+        (3.5, "playing", True, 0.5),
+        # a report that trails the exact end keeps its own bound
+        (-1.2, "playing", True, 5.2),
+        # a length that may be rounded cannot tell it from a track cut short
+        (2.4, "buffering", True, 1.6),
+        # the engine only plays on into the item queued on it
+        (2.4, "playing", False, 1.6),
+    ],
+)
+async def test_only_a_queued_track_reported_shortly_ahead_is_played_on_into(
+    tmp_path: Path, ahead_s: float, status: str, fed: bool, cut_s: float
+) -> None:
+    """Any other change reported ahead of the exact end cuts the item where it was reported."""
+    run = _live_run(tmp_path)
+    item = run.current_item
+    await run._handle_event(_playback_event(status, uri=TRACK_A, position_ms=0, duration_ms=4_000))
+    if fed:
+        await _feed(run)
+    await _capture(run, _audio(4 - ahead_s))
+    await run._handle_event(_queue_event())
+    await run._handle_event(_track_event(TRACK_B))
+    assert item.end_at == round(cut_s * _BYTES_PER_SECOND)
 
 
 @pytest.mark.parametrize(
@@ -2523,6 +2728,17 @@ async def test_a_switched_item_drops_at_most_the_switch_trim(tmp_path: Path) -> 
     assert upcoming.shaper.lead_skipped == budget
     # silence beyond the budget is content
     assert _cushioned(upcoming) == _silence(2)[budget:] + _audio(1)
+
+
+async def test_an_item_played_on_into_keeps_the_silence_it_starts_with(tmp_path: Path) -> None:
+    """No switch silence precedes an item the engine played on into: its capture is all its own."""
+    run = _live_run(tmp_path)
+    _, upcoming = await _play_on_into_fed_item(run)
+
+    await _capture(run, _audio(2.4) + _silence(0.3) + _audio(1, 2))
+    assert run.current_item is upcoming
+    assert upcoming.shaper.lead_skipped == 0
+    assert _cushioned(upcoming) == _silence(0.3) + _audio(1, 2)
 
 
 async def test_a_warm_play_gets_the_exact_cut_counted_from_its_first_sample(

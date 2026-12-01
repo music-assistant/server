@@ -31,7 +31,7 @@ from music_assistant_models.player import DeviceInfo
 from music_assistant_models.player import Player as PlayerState
 from music_assistant_models.unique_list import UniqueList
 
-from music_assistant.constants import CONF_PROVIDERS
+from music_assistant.constants import CONF_ENTRY_ANNOUNCE_VOLUME_STRATEGY, CONF_PROVIDERS
 from music_assistant.controllers.config import ConfigController
 from music_assistant.controllers.players import PlayerController
 from music_assistant.controllers.players.constants import PlayerLockPurpose
@@ -324,7 +324,8 @@ def use_player_registry(mass: MagicMock | MusicAssistant) -> MagicMock:
     Give a mass a mocked players controller that looks players and protocols up for real.
 
     Its registries are empty: ``attach_mock()`` fills them. No player control or live
-    audio source exists.
+    audio source exists, and every player defaults to the regular announcement volume
+    strategy.
 
     :param mass: The (mocked) MusicAssistant instance.
     """
@@ -351,6 +352,9 @@ def use_player_registry(mass: MagicMock | MusicAssistant) -> MagicMock:
     players.is_live_audio_source = MagicMock(return_value=False)
     players.get_player_control = MagicMock(return_value=None)
     players.player_controls = MagicMock(return_value=[])
+    players.get_default_announcement_volume_strategy = MagicMock(
+        return_value=CONF_ENTRY_ANNOUNCE_VOLUME_STRATEGY.default_value
+    )
     players.scale_volume_from_device = MagicMock(side_effect=lambda _player_id, volume: volume)
     mass.players = players
     return players

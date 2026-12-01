@@ -105,7 +105,7 @@ A player gives the final value of every field of its state under the name of tha
 `player.volume_level`, `player.group_members`, `player.available` are what it published last, the
 values of `player.state`. That is what code reads to know how the player is. What those values are
 derived from is private to the player, except where other code has to ask what is true of the
-device right now. Four of those questions have a final value next to them:
+device right now. Five of those questions have a final value next to them:
 
 | Final value | What is true right now |
 |---|---|
@@ -113,6 +113,7 @@ device right now. Four of those questions have a final value next to them:
 | `type`: the type it published | `reported_type`: the type its own protocol reports now, else the stored one; the attach, merge and removal code reads it, before a change is published, and it is the type that is stored |
 | `protocols`: all protocols that belong to it, attached or not (`PlayerProtocolInfo`) | `attached_protocols`: the protocol objects that are attached, by id |
 | `provider`: the provider instance id it published | `provider_id`: the instance id its attached protocols give it now, else the stored one |
+| `playback_state`: the state it published; playing while an announcement plays in place of its music | `device_playback_state`: the state its device reports; what a wait for a start or a stop of the device reads |
 
 What a player reports for its device comes from its `device_protocol`: its own protocol, else its
 most preferred audio protocol. Its device info also carries the identifiers its other protocols
@@ -491,7 +492,7 @@ comes with `mark_state_dirty()`; the controller does that on all its notificatio
 value at once calls `player.update_state()` first (`refresh_state()` when the change is not one of
 the player's own inputs). Code that has to know what is true of the device at this moment asks the
 member that says so: `available_for_playback`, `offline_by_power_control`, `attached_protocols`,
-`reported_type`, `resolve_output_protocol()`.
+`reported_type`, `device_playback_state`, `resolve_output_protocol()`.
 
 A change of the position anchor alone is published only when the position jumped. For a change
 that is published, the controller ([state_updates.py](state_updates.py)):
@@ -645,17 +646,17 @@ controller does that.
 
 A command that starts a group player waits for the members that are switched off at their power
 control: a play, a resume, a play of an item or of media on its queue, a play or a power on of
-the group player, a selection of a source that plays, a next, a previous or a seek on a group
-player that does not play, a play on a member that goes to its group, and a queue transfer that
-plays on it. Before it takes any lock it powers those members on and waits until they have started
-up, all at once and each for its own start-up time (`_power_on_members`). Then it runs as it
+the group player, a selection of a source that plays, a next, a previous, a seek or a skip on a
+group player that does not play, a play on a member that goes to its group, and a queue transfer
+that plays on it. Before it takes any lock it powers those members on and waits until they have
+started up, all at once and each for its own start-up time (`_power_on_members`). Then it runs as it
 does for a group whose members are on, so the group starts once, on all of them. `cmd_set_members`
 does the same for the players it adds to a leader or a group. The user who sends the command
 needs access to the group player (or the leader), not to each member.
 
-A group player does not play, for a next, a previous or a seek, when its queue does not read as
-playing at the moment the command arrives (`PlayerQueue.state`). A next and a previous still
-return at once: the move to the other item, which they put off for a second, waits for the
+A group player does not play, for a next, a previous, a seek or a skip, when its queue does not
+read as playing at the moment the command arrives (`PlayerQueue.state`). A next and a previous
+still return at once: the move to the other item, which they put off for a second, waits for the
 members. Further presses meanwhile join that wait, so the group starts once, with the last item,
 and a wait that is called off ends that move without an error. A start that arrives before that
 move has played takes its place (`_drop_pending_step`): the move is dropped while its wait goes
@@ -688,10 +689,10 @@ the stop that frees a stream slot for another queue.
 
 Only such a command switches a member on; nothing does because a state changed. A play on a group
 player that plays already is ignored, as on any player, and switches nothing on. Neither does a
-next, a previous or a seek on a group player that plays, nor a selection of a queue as its source,
-which starts nothing. Every other command that starts the group waits for its members also while
-the group plays, and what it plays goes on meanwhile. What a command runs under the lock of the
-group leaves the members as they are, and so does playback that the server continues by itself
+next, a previous, a seek or a skip on a group player that plays, nor a selection of a queue as its
+source, which starts nothing. Every other command that starts the group waits for its members also
+while the group plays, and what it plays goes on meanwhile. What a command runs under the lock of
+the group leaves the members as they are, and so does playback that the server continues by itself
 (`without_member_power_on`): the next items of a queue that played out and a restart of what plays
 for a changed setting. An announcement to a group switches no member on either, also not when it
 resumes the group afterwards: it plays on the members that are on. An announcement to one
@@ -717,7 +718,12 @@ and still waits for another one, holds that off.
   or leads others: played as media, it takes the player out of its group, or the members off the
   leader, for the clip and puts them back afterwards. An announcement to a group player plays on all
   its members: it goes to each member when they can start it together, else the group plays it as
-  media. An announcement holds the player (and its group) for as long as it plays.
+  media. An announcement holds the player (and its group) for as long as it plays. One that plays
+  in place (natively and lined up with other players, see `AnnouncementFeature.COORDINATES_START`)
+  leaves the player in its group and holds that player alone, so announcements to several members
+  of one group play at the same time. A player whose music stops for an announcement played as
+  media stays published as playing, with its queue at the position the music stopped at, until the
+  music plays again.
 - **Audio sources** ([audio_sources.py](audio_sources.py)): a live source of a provider (an
   `AudioSource`, such as Spotify Connect) plays on a player independently of its queue. Any
   provider type can deliver them by mixing in `AudioSourceMixin`
@@ -727,7 +733,12 @@ and still waits for another one, holds that off.
   has the player silenced (`PlayerProtocol.hold`) and shown as paused with `pause_audio_source`,
   and plays on by selecting the source again. This fake pause (`Player.fake_paused`) is the
   player's: it shows over an idle output and ends when the player plays again, is stopped, loses
-  the source, or after the pause timeout of the queues. The session outlives it. A source carries
+  the source, or after the pause timeout of the queues. The members of a group and the players
+  synced to a leader show the fake pause of their group or leader, and a sync group keeps its
+  members meanwhile. The session outlives it. The same fake pause shows the pause of the player's
+  own queue on a player that can not pause, or whose output would stop for it
+  (`PlayerProtocol.stops_on_pause`): the queue is stopped with its session, the output silenced
+  with `hold`, and play starts the queue again from where it was paused. A source carries
   its own name and the player it belongs to; `get_audio_source_name` composes the name for where it
   is shown: the name alone on that player, with the player's name after it elsewhere. An input a
   speaker offers from another speaker of its system, such as the line-in of another Sonos speaker,
@@ -833,9 +844,12 @@ A command holds the lock of the player it works on, and of no player it only pas
 - A command that works on the player under its group uses `get_group_and_player_lock`. It takes
   the lock of the group holding the player (following the same redirect as `cmd_set_members`),
   then the player's own, and holds both from the release of the group to the command on the
-  player. A power off, an announcement, a source selection, a member change on a player under a
-  static group, a play media that takes the player out of its group and the queue play actions
-  use it.
+  player. A power off, an announcement that does not play in place, a source selection, a member
+  change on a player under a static group, a play media that takes the player out of its group and
+  the queue play actions use it.
+- An announcement that plays in place leaves the player in its group and holds the player's lock
+  alone. When the player has lost that route by the time the audio is ready, the announcement lets
+  go of that lock first and then takes the group's and the player's as above.
 - A playback command that is redirected to the owner (stop, play, resume, and play media with the
   override off) works on the owner and holds the owner's lock alone. The owner's handler locks
   each member it works on itself; a universal group plays each member in a task of its own, which
@@ -897,7 +911,7 @@ Group changes nobody issued as a command:
   busy error ends the check.
 
 A playback command on a synced player (play, stop, resume, ...) is redirected to the owner of its
-playback: the sync leader, or the group holding that leader when it is captured by one. That
+playback: the sync leader, or the group holding that leader or the player itself. That
 redirect, worked out under the owner's lock, is what puts the command under the group's lock rather
 than the leader's. The playback commands flagged with `handle_player_command(to_playback_owner=True)`
 and the sleep timer commands need the caller's access to that owner as well as to the player they
@@ -906,8 +920,8 @@ name. Taking the player out of its group (ungroup, power off, select source, pla
 
 ## What a Provider Has to Do
 
-The contract for a provider is in `DEVELOPMENT.md` ("Building your own Player Provider"), and
-`providers/_demo_player_provider` is the annotated example. In short:
+This is the contract for a player provider; `providers/_demo_player_provider` is the annotated
+example.
 
 1. Implement one `PlayerProtocol` per device and report its role (`_attr_role`) and its type
    (`PlayerType.PLAYER`, unless it is a group, a set of speakers or another kind of client the
@@ -928,15 +942,26 @@ The contract for a provider is in `DEVELOPMENT.md` ("Building your own Player Pr
    self._attr_device_info.add_identifier(IdentifierType.IP_ADDRESS, ip_address)
    self._attr_device_info.add_identifier(IdentifierType.UUID, uuid)
    ```
+   Every zone of a multi-zone chassis reports its zone as `ZONE` next to the identifiers of the
+   chassis: `MAIN_ZONE` for the zone where the protocols of the chassis that report no zone
+   (AirPlay, DLNA) play, its own id for every other zone.
 3. `await mass.players.register(protocol)` when the device is found, `unregister(protocol_id)`
    when it is gone, `remove_protocol(protocol_id)` when the provider forgets it. The controller
    attaches a registered protocol once it knows its player, which can be after `register` returns:
    `on_attach` tells when.
-4. Claim per-device resources in `on_attach` and release them in `on_detach`; forget what the
-   provider keeps about a device in `on_remove`, or in `on_protocol_removed` for a device it may
-   hold no object for.
-5. `discover_players()` offers every known device that has no attached protocol, and is safe to
-   repeat: every discovery request of the controller (see [Lifecycle](#lifecycle)) runs it.
+4. Claim per-device resources in `on_attach` and release them in `on_detach`. `self.player` is
+   already `None` when `on_detach` runs, so a protocol releases what it holds itself. The same
+   object can be attached again later, when the controller moves it to another player or changes
+   its role: whatever `on_detach` ends, `on_attach` starts again. Forget what the provider keeps
+   about a device in `on_remove`, or in `on_protocol_removed` for a device it may hold no object
+   for. `on_remove` also reaches a protocol that is not attached, as long as its provider holds
+   the object: the controller keeps those only weakly, so a provider with a configured device list
+   keeps the object of every device on it.
+5. `discover_players()` offers the known devices without an attached protocol that the discovery
+   of the server can not find again, such as a device list in the config, and is safe to repeat.
+   Every discovery request of the controller (see [Lifecycle](#lifecycle)) replays the cached mDNS
+   records of the provider's `mdns_discovery` types, reruns the SSDP search of its
+   `upnp_discovery` targets and then runs it.
 6. Ask `mass.players.wants_protocol(protocol_id)` before setting up a connection for a device.
    Pass the protocol object too when a client can connect either as a device or as a player of its
    own: whether the stored config applies depends on that.
@@ -948,6 +973,23 @@ The contract for a provider is in `DEVELOPMENT.md` ("Building your own Player Pr
    that is incomplete. It names only protocol ids of the provider itself, and the provider
    registers no protocol for a speaker while its set names it. A protocol of another provider that
    still finds such a speaker gets a new player, which the user removes.
+8. Leave the power of other players to the controller (see [Power](#power)). Whether another
+   player takes part in what a protocol does (a member of its group, the target of a handover) is
+   the `available` that player published. A player that is off or starting up at a power control
+   that cuts its power is available while its device can not play (`offline_by_power_control`): a
+   command powers it on and waits for its start-up time before it reaches the protocol, and a
+   protocol never switches such a player on itself. Playback that a protocol restarts by itself,
+   which is no command of a user, runs inside `with mass.players.without_member_power_on():`. The
+   members that play along right now come from `mass.players.iter_group_members()`.
+9. A protocol that keeps a connection to its device overrides `on_power_cut` and
+   `on_power_restored`; one that connects for every stream needs neither. In `on_power_cut`:
+   close the connection, call off a reconnect that waits or runs, read unavailable and publish
+   that. `on_power_restored` starts from that same state, as it is also called when `on_power_cut`
+   was not (a play within the first seconds of a cut) and can be called twice: close what is left
+   of an earlier connection, connect anew and return once the device is reached or can not be.
+   The controller ends the call after `POWER_RESTORE_TIMEOUT`, so leave a retry behind for a
+   device that is not up yet. Either call can overlap a detach: after an `await`, check that the
+   protocol is still attached before going on. The Sonos and Chromecast protocols do this.
 
 **Important Notes:**
 - **Always validate MAC addresses** using `is_valid_mac_address()` before adding them
@@ -962,6 +1004,13 @@ The contract for a provider is in `DEVELOPMENT.md` ("Building your own Player Pr
   protocol itself and from what is true of the player right now (`attached_protocols`,
   `resolve_output_protocol()`), never from a final value of its own player: during that update
   `self.player.<field>` is still the previous value
+- What a protocol reports about grouping names protocol ids of its own provider, and a group
+  protocol names its members by player id; the grouping as users see it is on the player
+  (`self.player.group_members`, `self.player.synced_to`, `self.player.active_group`)
+- Data that only lives while the server runs (`extra_data`, the stop and external source markers)
+  stays on `self.player`
+- The config of a protocol has no name: the name the user gave the device is
+  `self.player.config.name`
 
 ## Scenarios
 

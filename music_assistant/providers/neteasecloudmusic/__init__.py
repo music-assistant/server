@@ -567,6 +567,425 @@ class NeteaseCloudMusicProvider(MusicProvider):
 
         return items
 
+    async def search(
+        self,
+        search_query: str,
+        media_types: list[MediaType],
+        limit: int = 5,
+    ) -> SearchResults:
+        """Perform search on NetEase Cloud Music."""
+        result = SearchResults()
+        track_results: list[Track] = []
+        artist_results: list[Artist] = []
+        album_results: list[Album] = []
+        playlist_results: list[Playlist] = []
+        search_plan = self._search_plan(media_types)
+        responses = await asyncio.gather(
+            *[
+                self._search_single(search_query, type_code=type_code, limit=limit)
+                for _, type_code in search_plan
+            ],
+            return_exceptions=True,
+        )
+        for idx, (media_type, _) in enumerate(search_plan):
+            response = responses[idx]
+            if isinstance(response, BaseException):
+                self.logger.debug("NCM search failed for media_type=%s: %s", media_type, response)
+                continue
+            data = _extract_data(response)
+            search_result = data.get("result")
+            if not isinstance(search_result, dict):
+                continue
+            if media_type == MediaType.TRACK:
+                track_results.extend(self._parse_search_tracks(search_result, limit))
+            elif media_type == MediaType.ARTIST:
+                artist_results.extend(self._parse_search_artists(search_result, limit))
+            elif media_type == MediaType.ALBUM:
+                album_results.extend(self._parse_search_albums(search_result, limit))
+            elif media_type == MediaType.PLAYLIST:
+                playlist_results.extend(self._parse_search_playlists(search_result, limit))
+        result.tracks = track_results
+        await self._enrich_tracks_with_cover(track_results)
+        result.artists = artist_results
+        result.albums = album_results
+        result.playlists = playlist_results
+        return result
+
+    @use_cache(3600 * 24)
+    async def get_artist(self, prov_artist_id: str) -> Artist:
+        """Get full artist details by id."""
+        payload = await self._client.get(
+            "/artist/detail",
+            params={"id": prov_artist_id},
+            cookie=self._cookie,
+        )
+        data = _extract_data(payload)
+        artist_obj = data.get("artist")
+        if not isinstance(artist_obj, dict):
+            raise MediaNotFoundError(f"Artist {prov_artist_id} not found")
+        return self._parse_artist(artist_obj)
+
+    @use_cache(3600 * 24, allow_expired_cache=True)
+    async def get_artist_albums(self, prov_artist_id: str) -> list[Album]:
+        """Get albums for an artist."""
+        limit = 100
+        offset = 0
+        seen_album_ids: set[str] = set()
+        albums: list[Album] = []
+        for _ in range(50):
+            payload = await self._client.get(
+                "/artist/album",
+                params={"id": prov_artist_id, "limit": limit, "offset": offset},
+                cookie=self._cookie,
+            )
+            data = _extract_data(payload)
+            raw_albums = data.get("hotAlbums") or data.get("albums")
+            if not isinstance(raw_albums, list) or not raw_albums:
+                break
+
+            for album_obj in raw_albums:
+                if not isinstance(album_obj, dict):
+                    continue
+                album_id = str(album_obj.get("id") or album_obj.get("albumId") or "").strip()
+                if album_id and album_id in seen_album_ids:
+                    continue
+                with suppress(InvalidDataError):
+                    album = self._parse_album(album_obj)
+                    albums.append(album)
+                    seen_album_ids.add(album.item_id)
+
+            has_more = bool(data.get("more") or data.get("hasMore"))
+            offset += limit
+            if (not has_more and len(raw_albums) < limit) or len(albums) >= ARTIST_ALBUMS_LIMIT:
+                break
+        return albums[:ARTIST_ALBUMS_LIMIT]
+
+    @use_cache(3600 * 24, allow_expired_cache=True)
+    async def get_artist_toptracks(self, prov_artist_id: str) -> list[Track]:
+        """Get top tracks for given artist."""
+        payload = await self._client.get(
+            "/artist/top/song",
+            params={"id": prov_artist_id},
+            cookie=self._cookie,
+        )
+        data = _extract_data(payload)
+        songs = data.get("songs")
+        if not isinstance(songs, list):
+            return []
+        tracks: list[Track] = []
+        for song_obj in songs:
+            if not isinstance(song_obj, dict):
+                continue
+            with suppress(InvalidDataError):
+                track = self._parse_track(song_obj)
+                if track.duration <= 0:
+                    # Album payload duration fields are authoritative for this endpoint;
+                    # keep an explicit fallback here to avoid zero-length tracks.
+                    duration = _parse_track_duration_seconds(song_obj)
+                    if duration > 0:
+                        track.duration = duration
+                tracks.append(track)
+        return tracks
+
+    @use_cache(3600 * 24)
+    async def get_album(self, prov_album_id: str) -> Album:
+        """Get full album details by id."""
+        payload = await self._client.get(
+            "/album",
+            params={"id": prov_album_id},
+            cookie=self._cookie,
+        )
+        data = _extract_data(payload)
+        album_obj = data.get("album")
+        if not isinstance(album_obj, dict):
+            raise MediaNotFoundError(f"Album {prov_album_id} not found")
+        return self._parse_album(album_obj)
+
+    @use_cache(allow_expired_cache=True)
+    async def get_album_tracks(self, prov_album_id: str) -> list[Track]:
+        """Get album tracks for album id."""
+        payload = await self._client.get(
+            "/album",
+            params={"id": prov_album_id},
+            cookie=self._cookie,
+        )
+        data = _extract_data(payload)
+        songs = data.get("songs")
+        if not isinstance(songs, list):
+            return []
+        tracks: list[Track] = []
+        for song_obj in songs:
+            if not isinstance(song_obj, dict):
+                continue
+            with suppress(InvalidDataError):
+                tracks.append(self._parse_track(song_obj))
+        return tracks
+
+    @use_cache()
+    async def get_track(self, prov_track_id: str) -> Track:
+        """Get full track details by id."""
+        songs = await self._get_song_detail(prov_track_id)
+        if not songs:
+            raise MediaNotFoundError(f"Track {prov_track_id} not found")
+        song_obj = songs[0]
+        with suppress(InvalidDataError, ResourceTemporarilyUnavailable):
+            quality_obj = await self._get_song_music_detail(prov_track_id)
+            if isinstance(quality_obj, dict):
+                song_obj = self._merge_quality_objects(song_obj, quality_obj)
+        track = self._parse_track(song_obj)
+        with suppress(InvalidDataError, ResourceTemporarilyUnavailable):
+            lyric_payload = await self._client.get(
+                "/lyric",
+                params={"id": prov_track_id},
+                cookie=self._cookie,
+            )
+            lyric_data = _extract_data(lyric_payload)
+            lrc = (
+                lyric_data.get("lrc", {}).get("lyric")
+                if isinstance(lyric_data.get("lrc"), dict)
+                else ""
+            )
+            tlyric = (
+                lyric_data.get("tlyric", {}).get("lyric")
+                if isinstance(lyric_data.get("tlyric"), dict)
+                else ""
+            )
+            lrc_text = str(lrc or "").strip()
+            tlyric_text = str(tlyric or "").strip()
+            if lrc_text and _LRC_TIMESTAMP_PATTERN.search(lrc_text):
+                track.metadata.lrc_lyrics = lrc_text
+                track.metadata.lyrics = _lrc_to_plain_text(lrc_text) or lrc_text
+            elif lrc_text:
+                track.metadata.lyrics = lrc_text
+            elif tlyric_text:
+                track.metadata.lyrics = tlyric_text
+        return track
+
+    async def get_playlist(self, prov_playlist_id: str) -> Playlist:
+        """Get full playlist details by id."""
+        # dynamic playlists are built from their own short-TTL payload caches;
+        # they must not be pinned by the long-lived static playlist cache below
+        if prov_playlist_id in _DYNAMIC_PLAYLIST_META:
+            return await self._build_dynamic_playlist_for_id(prov_playlist_id)
+        if heart_parts := self._parse_heart_mode_playlist_id(prov_playlist_id):
+            seed_song_id, source_playlist_id = heart_parts
+            return self._build_dynamic_playlist(
+                f"{_PLAYLIST_HEART_MODE_PREFIX}:{seed_song_id}:{source_playlist_id}",
+                "Heart Mode",
+                translation_key="heart_mode",
+                image_url=await self._get_heart_mode_image_url(seed_song_id, source_playlist_id),
+            )
+        if prov_playlist_id == _PLAYLIST_HEART_MODE_PREFIX:
+            if playlist := await self._build_heart_mode_dynamic_playlist():
+                return playlist
+            raise MediaNotFoundError("Heart mode is currently unavailable, please try again later")
+        return await self._get_static_playlist_details_cached(prov_playlist_id)
+
+    async def get_playlist_tracks(
+        self,
+        prov_playlist_id: str,
+        page: int = 0,
+    ) -> Sequence[Track]:
+        """Get all playlist tracks for given playlist id."""
+        if prov_playlist_id == _PLAYLIST_DAILY_RECOMMEND_ID:
+            if page > 0:
+                return []
+            tracks = await self._get_daily_recommend_tracks()
+            for idx, track in enumerate(tracks, start=1):
+                track.position = idx
+            return tracks
+        if source_playlist_id := _RADAR_SOURCE_PLAYLIST_IDS.get(prov_playlist_id):
+            return await self._get_playlist_tracks_cached(
+                source_playlist_id, page, account_scope=self._uid
+            )
+        if prov_playlist_id == _PLAYLIST_PERSONAL_FM_ID:
+            if page > 0:
+                return []
+            tracks = await self._pick_personal_fm_tracks(fresh=True, target_count=12)
+            for idx, track in enumerate(tracks, start=1):
+                track.position = idx
+            return tracks
+        if heart_parts := self._parse_heart_mode_playlist_id(prov_playlist_id):
+            if page > 0:
+                return []
+            seed_song_id, source_playlist_id = heart_parts
+            tracks = await self._pick_heart_mode_tracks(
+                seed_song_id,
+                source_playlist_id,
+                count=20,
+            )
+            for idx, track in enumerate(tracks, start=1):
+                track.position = idx
+            return tracks
+        if prov_playlist_id == _PLAYLIST_HEART_MODE_PREFIX:
+            if page > 0:
+                return []
+            if playlist := await self._build_heart_mode_dynamic_playlist():
+                heart_parts = self._parse_heart_mode_playlist_id(playlist.item_id)
+                if heart_parts:
+                    seed_song_id, source_playlist_id = heart_parts
+                    tracks = await self._pick_heart_mode_tracks(
+                        seed_song_id,
+                        source_playlist_id,
+                        count=20,
+                    )
+                    for idx, track in enumerate(tracks, start=1):
+                        track.position = idx
+                    return tracks
+            return []
+
+        return await self._get_playlist_tracks_cached(prov_playlist_id, page)
+
+    async def get_library_artists(self) -> AsyncGenerator[Artist]:
+        """Retrieve favorite artists from NCM."""
+        limit = 200
+        offset = 0
+        for _ in range(100):
+            payload = await self._client.get(
+                "/artist/sublist",
+                params={"limit": limit, "offset": offset, "cookie": self._cookie},
+                cookie=self._cookie,
+            )
+            data = _extract_data(payload)
+            artists = data.get("data")
+            if artists is None:
+                artists = data.get("artists")
+            if not isinstance(artists, list):
+                raise InvalidDataError("Netease artist sublist contains no artist list")
+            if not artists:
+                break
+            for artist_obj in artists:
+                if not isinstance(artist_obj, dict):
+                    self.report_skipped_sync_item(
+                        MediaType.ARTIST,
+                        None,
+                        InvalidDataError("Netease artist sublist contains a non-object entry"),
+                    )
+                    continue
+                try:
+                    yield self._parse_artist(artist_obj)
+                except InvalidDataError as err:
+                    self.report_skipped_sync_item(MediaType.ARTIST, None, err)
+            has_more = bool(data.get("more") or data.get("hasMore"))
+            offset += limit
+            if not has_more and len(artists) < limit:
+                break
+
+    async def get_library_albums(self) -> AsyncGenerator[Album]:
+        """Retrieve favorite albums from NCM."""
+        limit = 200
+        offset = 0
+        for _ in range(100):
+            payload = await self._client.get(
+                "/album/sublist",
+                params={"limit": limit, "offset": offset, "cookie": self._cookie},
+                cookie=self._cookie,
+            )
+            data = _extract_data(payload)
+            albums = data.get("data")
+            if albums is None:
+                albums = data.get("albums")
+            if not isinstance(albums, list):
+                raise InvalidDataError("Netease album sublist contains no album list")
+            if not albums:
+                break
+            for album_obj in albums:
+                if not isinstance(album_obj, dict):
+                    self.report_skipped_sync_item(
+                        MediaType.ALBUM,
+                        None,
+                        InvalidDataError("Netease album sublist contains a non-object entry"),
+                    )
+                    continue
+                try:
+                    yield self._parse_album(album_obj)
+                except InvalidDataError as err:
+                    self.report_skipped_sync_item(MediaType.ALBUM, None, err)
+            has_more = bool(data.get("more") or data.get("hasMore"))
+            offset += limit
+            if not has_more and len(albums) < limit:
+                break
+
+    async def get_library_tracks(self) -> AsyncGenerator[Track]:
+        """Retrieve liked tracks from NCM."""
+        payload = await self._client.get(
+            "/likelist",
+            params={"uid": self._uid, "cookie": self._cookie},
+            cookie=self._cookie,
+        )
+        data = _extract_data(payload)
+        ids = data.get("ids")
+        if ids is None:
+            ids = payload.get("ids")
+        if not isinstance(ids, list):
+            raise InvalidDataError("Netease liked-track response contains no id list")
+        track_ids: list[str] = []
+        for item in ids:
+            item_id = str(item)
+            if item_id.isdigit():
+                track_ids.append(item_id)
+                continue
+            self.report_skipped_sync_item(
+                MediaType.TRACK,
+                None,
+                InvalidDataError("Netease liked-track response contains an invalid id"),
+            )
+        chunk_size = 200
+        for idx in range(0, len(track_ids), chunk_size):
+            chunk_ids = track_ids[idx : idx + chunk_size]
+            songs = await self._get_song_detail(",".join(chunk_ids))
+            fetched_ids: set[str] = set()
+            for song_obj in songs:
+                fetched_ids.add(str(song_obj.get("id") or song_obj.get("songId") or "").strip())
+                try:
+                    yield self._parse_track(song_obj)
+                except InvalidDataError as err:
+                    self.report_skipped_sync_item(MediaType.TRACK, None, err)
+            # the liked list is authoritative, so a track the detail call left out is still
+            # in the library and must not be read as removed
+            for missing_id in chunk_ids:
+                if missing_id not in fetched_ids:
+                    self.report_skipped_sync_item(
+                        MediaType.TRACK,
+                        missing_id,
+                        MediaNotFoundError(f"NCM did not return track {missing_id}"),
+                    )
+
+    async def get_library_playlists(self) -> AsyncGenerator[Playlist]:
+        """Retrieve user playlists from NCM."""
+        payload = await self._client.get(
+            "/user/playlist",
+            params={"uid": self._uid, "limit": 1000, "offset": 0, "cookie": self._cookie},
+            cookie=self._cookie,
+        )
+        data = _extract_data(payload)
+        playlists = data.get("playlist")
+        if not isinstance(playlists, list):
+            raise InvalidDataError("Netease user-playlist response contains no playlist list")
+        for playlist_obj in playlists:
+            if not isinstance(playlist_obj, dict):
+                self.report_skipped_sync_item(
+                    MediaType.PLAYLIST,
+                    None,
+                    InvalidDataError("Netease user-playlist response contains a non-object entry"),
+                )
+                continue
+            try:
+                yield self._parse_playlist(playlist_obj)
+            except InvalidDataError as err:
+                self.report_skipped_sync_item(MediaType.PLAYLIST, None, err)
+
+    async def get_stream_details(self, item_id: str, media_type: MediaType) -> StreamDetails:
+        """Return streamdetails for track."""
+        if media_type == MediaType.TRACK:
+            return await self._get_track_stream_details(
+                item_id,
+                stream_item_id=item_id,
+                media_type=MediaType.TRACK,
+                allow_seek=True,
+            )
+        raise UnsupportedFeaturedException(f"Unsupported media type {media_type}")
+
     def _get_item_mapping(self, media_type: MediaType, item_id: str, name: str) -> ItemMapping:
         """Create generic item mapping."""
         return ItemMapping(
@@ -1147,220 +1566,6 @@ class NeteaseCloudMusicProvider(MusicProvider):
                 playlists_result.append(self._parse_playlist(playlist))
         return playlists_result
 
-    async def search(
-        self,
-        search_query: str,
-        media_types: list[MediaType],
-        limit: int = 5,
-    ) -> SearchResults:
-        """Perform search on NetEase Cloud Music."""
-        result = SearchResults()
-        track_results: list[Track] = []
-        artist_results: list[Artist] = []
-        album_results: list[Album] = []
-        playlist_results: list[Playlist] = []
-        search_plan = self._search_plan(media_types)
-        responses = await asyncio.gather(
-            *[
-                self._search_single(search_query, type_code=type_code, limit=limit)
-                for _, type_code in search_plan
-            ],
-            return_exceptions=True,
-        )
-        for idx, (media_type, _) in enumerate(search_plan):
-            response = responses[idx]
-            if isinstance(response, BaseException):
-                self.logger.debug("NCM search failed for media_type=%s: %s", media_type, response)
-                continue
-            data = _extract_data(response)
-            search_result = data.get("result")
-            if not isinstance(search_result, dict):
-                continue
-            if media_type == MediaType.TRACK:
-                track_results.extend(self._parse_search_tracks(search_result, limit))
-            elif media_type == MediaType.ARTIST:
-                artist_results.extend(self._parse_search_artists(search_result, limit))
-            elif media_type == MediaType.ALBUM:
-                album_results.extend(self._parse_search_albums(search_result, limit))
-            elif media_type == MediaType.PLAYLIST:
-                playlist_results.extend(self._parse_search_playlists(search_result, limit))
-        result.tracks = track_results
-        await self._enrich_tracks_with_cover(track_results)
-        result.artists = artist_results
-        result.albums = album_results
-        result.playlists = playlist_results
-        return result
-
-    @use_cache(3600 * 24)
-    async def get_artist(self, prov_artist_id: str) -> Artist:
-        """Get full artist details by id."""
-        payload = await self._client.get(
-            "/artist/detail",
-            params={"id": prov_artist_id},
-            cookie=self._cookie,
-        )
-        data = _extract_data(payload)
-        artist_obj = data.get("artist")
-        if not isinstance(artist_obj, dict):
-            raise MediaNotFoundError(f"Artist {prov_artist_id} not found")
-        return self._parse_artist(artist_obj)
-
-    @use_cache(3600 * 24, allow_expired_cache=True)
-    async def get_artist_albums(self, prov_artist_id: str) -> list[Album]:
-        """Get albums for an artist."""
-        limit = 100
-        offset = 0
-        seen_album_ids: set[str] = set()
-        albums: list[Album] = []
-        for _ in range(50):
-            payload = await self._client.get(
-                "/artist/album",
-                params={"id": prov_artist_id, "limit": limit, "offset": offset},
-                cookie=self._cookie,
-            )
-            data = _extract_data(payload)
-            raw_albums = data.get("hotAlbums") or data.get("albums")
-            if not isinstance(raw_albums, list) or not raw_albums:
-                break
-
-            for album_obj in raw_albums:
-                if not isinstance(album_obj, dict):
-                    continue
-                album_id = str(album_obj.get("id") or album_obj.get("albumId") or "").strip()
-                if album_id and album_id in seen_album_ids:
-                    continue
-                with suppress(InvalidDataError):
-                    album = self._parse_album(album_obj)
-                    albums.append(album)
-                    seen_album_ids.add(album.item_id)
-
-            has_more = bool(data.get("more") or data.get("hasMore"))
-            offset += limit
-            if (not has_more and len(raw_albums) < limit) or len(albums) >= ARTIST_ALBUMS_LIMIT:
-                break
-        return albums[:ARTIST_ALBUMS_LIMIT]
-
-    @use_cache(3600 * 24, allow_expired_cache=True)
-    async def get_artist_toptracks(self, prov_artist_id: str) -> list[Track]:
-        """Get top tracks for given artist."""
-        payload = await self._client.get(
-            "/artist/top/song",
-            params={"id": prov_artist_id},
-            cookie=self._cookie,
-        )
-        data = _extract_data(payload)
-        songs = data.get("songs")
-        if not isinstance(songs, list):
-            return []
-        tracks: list[Track] = []
-        for song_obj in songs:
-            if not isinstance(song_obj, dict):
-                continue
-            with suppress(InvalidDataError):
-                track = self._parse_track(song_obj)
-                if track.duration <= 0:
-                    # Album payload duration fields are authoritative for this endpoint;
-                    # keep an explicit fallback here to avoid zero-length tracks.
-                    duration = _parse_track_duration_seconds(song_obj)
-                    if duration > 0:
-                        track.duration = duration
-                tracks.append(track)
-        return tracks
-
-    @use_cache(3600 * 24)
-    async def get_album(self, prov_album_id: str) -> Album:
-        """Get full album details by id."""
-        payload = await self._client.get(
-            "/album",
-            params={"id": prov_album_id},
-            cookie=self._cookie,
-        )
-        data = _extract_data(payload)
-        album_obj = data.get("album")
-        if not isinstance(album_obj, dict):
-            raise MediaNotFoundError(f"Album {prov_album_id} not found")
-        return self._parse_album(album_obj)
-
-    @use_cache(allow_expired_cache=True)
-    async def get_album_tracks(self, prov_album_id: str) -> list[Track]:
-        """Get album tracks for album id."""
-        payload = await self._client.get(
-            "/album",
-            params={"id": prov_album_id},
-            cookie=self._cookie,
-        )
-        data = _extract_data(payload)
-        songs = data.get("songs")
-        if not isinstance(songs, list):
-            return []
-        tracks: list[Track] = []
-        for song_obj in songs:
-            if not isinstance(song_obj, dict):
-                continue
-            with suppress(InvalidDataError):
-                tracks.append(self._parse_track(song_obj))
-        return tracks
-
-    @use_cache()
-    async def get_track(self, prov_track_id: str) -> Track:
-        """Get full track details by id."""
-        songs = await self._get_song_detail(prov_track_id)
-        if not songs:
-            raise MediaNotFoundError(f"Track {prov_track_id} not found")
-        song_obj = songs[0]
-        with suppress(InvalidDataError, ResourceTemporarilyUnavailable):
-            quality_obj = await self._get_song_music_detail(prov_track_id)
-            if isinstance(quality_obj, dict):
-                song_obj = self._merge_quality_objects(song_obj, quality_obj)
-        track = self._parse_track(song_obj)
-        with suppress(InvalidDataError, ResourceTemporarilyUnavailable):
-            lyric_payload = await self._client.get(
-                "/lyric",
-                params={"id": prov_track_id},
-                cookie=self._cookie,
-            )
-            lyric_data = _extract_data(lyric_payload)
-            lrc = (
-                lyric_data.get("lrc", {}).get("lyric")
-                if isinstance(lyric_data.get("lrc"), dict)
-                else ""
-            )
-            tlyric = (
-                lyric_data.get("tlyric", {}).get("lyric")
-                if isinstance(lyric_data.get("tlyric"), dict)
-                else ""
-            )
-            lrc_text = str(lrc or "").strip()
-            tlyric_text = str(tlyric or "").strip()
-            if lrc_text and _LRC_TIMESTAMP_PATTERN.search(lrc_text):
-                track.metadata.lrc_lyrics = lrc_text
-                track.metadata.lyrics = _lrc_to_plain_text(lrc_text) or lrc_text
-            elif lrc_text:
-                track.metadata.lyrics = lrc_text
-            elif tlyric_text:
-                track.metadata.lyrics = tlyric_text
-        return track
-
-    async def get_playlist(self, prov_playlist_id: str) -> Playlist:
-        """Get full playlist details by id."""
-        # dynamic playlists are built from their own short-TTL payload caches;
-        # they must not be pinned by the long-lived static playlist cache below
-        if prov_playlist_id in _DYNAMIC_PLAYLIST_META:
-            return await self._build_dynamic_playlist_for_id(prov_playlist_id)
-        if heart_parts := self._parse_heart_mode_playlist_id(prov_playlist_id):
-            seed_song_id, source_playlist_id = heart_parts
-            return self._build_dynamic_playlist(
-                f"{_PLAYLIST_HEART_MODE_PREFIX}:{seed_song_id}:{source_playlist_id}",
-                "Heart Mode",
-                translation_key="heart_mode",
-                image_url=await self._get_heart_mode_image_url(seed_song_id, source_playlist_id),
-            )
-        if prov_playlist_id == _PLAYLIST_HEART_MODE_PREFIX:
-            if playlist := await self._build_heart_mode_dynamic_playlist():
-                return playlist
-            raise MediaNotFoundError("Heart mode is currently unavailable, please try again later")
-        return await self._get_static_playlist_details_cached(prov_playlist_id)
-
     @use_cache(3600 * 3, cache_checksum=_CACHE_VERSION)
     async def _get_playlist_tracks_cached(
         self,
@@ -1399,200 +1604,6 @@ class NeteaseCloudMusicProvider(MusicProvider):
                 track.position = offset + idx
                 result.append(track)
         return result
-
-    async def get_playlist_tracks(
-        self,
-        prov_playlist_id: str,
-        page: int = 0,
-    ) -> Sequence[Track]:
-        """Get all playlist tracks for given playlist id."""
-        if prov_playlist_id == _PLAYLIST_DAILY_RECOMMEND_ID:
-            if page > 0:
-                return []
-            tracks = await self._get_daily_recommend_tracks()
-            for idx, track in enumerate(tracks, start=1):
-                track.position = idx
-            return tracks
-        if source_playlist_id := _RADAR_SOURCE_PLAYLIST_IDS.get(prov_playlist_id):
-            return await self._get_playlist_tracks_cached(
-                source_playlist_id, page, account_scope=self._uid
-            )
-        if prov_playlist_id == _PLAYLIST_PERSONAL_FM_ID:
-            if page > 0:
-                return []
-            tracks = await self._pick_personal_fm_tracks(fresh=True, target_count=12)
-            for idx, track in enumerate(tracks, start=1):
-                track.position = idx
-            return tracks
-        if heart_parts := self._parse_heart_mode_playlist_id(prov_playlist_id):
-            if page > 0:
-                return []
-            seed_song_id, source_playlist_id = heart_parts
-            tracks = await self._pick_heart_mode_tracks(
-                seed_song_id,
-                source_playlist_id,
-                count=20,
-            )
-            for idx, track in enumerate(tracks, start=1):
-                track.position = idx
-            return tracks
-        if prov_playlist_id == _PLAYLIST_HEART_MODE_PREFIX:
-            if page > 0:
-                return []
-            if playlist := await self._build_heart_mode_dynamic_playlist():
-                heart_parts = self._parse_heart_mode_playlist_id(playlist.item_id)
-                if heart_parts:
-                    seed_song_id, source_playlist_id = heart_parts
-                    tracks = await self._pick_heart_mode_tracks(
-                        seed_song_id,
-                        source_playlist_id,
-                        count=20,
-                    )
-                    for idx, track in enumerate(tracks, start=1):
-                        track.position = idx
-                    return tracks
-            return []
-
-        return await self._get_playlist_tracks_cached(prov_playlist_id, page)
-
-    async def get_library_artists(self) -> AsyncGenerator[Artist]:
-        """Retrieve favorite artists from NCM."""
-        limit = 200
-        offset = 0
-        for _ in range(100):
-            payload = await self._client.get(
-                "/artist/sublist",
-                params={"limit": limit, "offset": offset, "cookie": self._cookie},
-                cookie=self._cookie,
-            )
-            data = _extract_data(payload)
-            artists = data.get("data")
-            if artists is None:
-                artists = data.get("artists")
-            if not isinstance(artists, list):
-                raise InvalidDataError("Netease artist sublist contains no artist list")
-            if not artists:
-                break
-            for artist_obj in artists:
-                if not isinstance(artist_obj, dict):
-                    self.report_skipped_sync_item(
-                        MediaType.ARTIST,
-                        None,
-                        InvalidDataError("Netease artist sublist contains a non-object entry"),
-                    )
-                    continue
-                try:
-                    yield self._parse_artist(artist_obj)
-                except InvalidDataError as err:
-                    self.report_skipped_sync_item(MediaType.ARTIST, None, err)
-            has_more = bool(data.get("more") or data.get("hasMore"))
-            offset += limit
-            if not has_more and len(artists) < limit:
-                break
-
-    async def get_library_albums(self) -> AsyncGenerator[Album]:
-        """Retrieve favorite albums from NCM."""
-        limit = 200
-        offset = 0
-        for _ in range(100):
-            payload = await self._client.get(
-                "/album/sublist",
-                params={"limit": limit, "offset": offset, "cookie": self._cookie},
-                cookie=self._cookie,
-            )
-            data = _extract_data(payload)
-            albums = data.get("data")
-            if albums is None:
-                albums = data.get("albums")
-            if not isinstance(albums, list):
-                raise InvalidDataError("Netease album sublist contains no album list")
-            if not albums:
-                break
-            for album_obj in albums:
-                if not isinstance(album_obj, dict):
-                    self.report_skipped_sync_item(
-                        MediaType.ALBUM,
-                        None,
-                        InvalidDataError("Netease album sublist contains a non-object entry"),
-                    )
-                    continue
-                try:
-                    yield self._parse_album(album_obj)
-                except InvalidDataError as err:
-                    self.report_skipped_sync_item(MediaType.ALBUM, None, err)
-            has_more = bool(data.get("more") or data.get("hasMore"))
-            offset += limit
-            if not has_more and len(albums) < limit:
-                break
-
-    async def get_library_tracks(self) -> AsyncGenerator[Track]:
-        """Retrieve liked tracks from NCM."""
-        payload = await self._client.get(
-            "/likelist",
-            params={"uid": self._uid, "cookie": self._cookie},
-            cookie=self._cookie,
-        )
-        data = _extract_data(payload)
-        ids = data.get("ids")
-        if ids is None:
-            ids = payload.get("ids")
-        if not isinstance(ids, list):
-            raise InvalidDataError("Netease liked-track response contains no id list")
-        track_ids: list[str] = []
-        for item in ids:
-            item_id = str(item)
-            if item_id.isdigit():
-                track_ids.append(item_id)
-                continue
-            self.report_skipped_sync_item(
-                MediaType.TRACK,
-                None,
-                InvalidDataError("Netease liked-track response contains an invalid id"),
-            )
-        chunk_size = 200
-        for idx in range(0, len(track_ids), chunk_size):
-            chunk_ids = track_ids[idx : idx + chunk_size]
-            songs = await self._get_song_detail(",".join(chunk_ids))
-            fetched_ids: set[str] = set()
-            for song_obj in songs:
-                fetched_ids.add(str(song_obj.get("id") or song_obj.get("songId") or "").strip())
-                try:
-                    yield self._parse_track(song_obj)
-                except InvalidDataError as err:
-                    self.report_skipped_sync_item(MediaType.TRACK, None, err)
-            # the liked list is authoritative, so a track the detail call left out is still
-            # in the library and must not be read as removed
-            for missing_id in chunk_ids:
-                if missing_id not in fetched_ids:
-                    self.report_skipped_sync_item(
-                        MediaType.TRACK,
-                        missing_id,
-                        MediaNotFoundError(f"NCM did not return track {missing_id}"),
-                    )
-
-    async def get_library_playlists(self) -> AsyncGenerator[Playlist]:
-        """Retrieve user playlists from NCM."""
-        payload = await self._client.get(
-            "/user/playlist",
-            params={"uid": self._uid, "limit": 1000, "offset": 0, "cookie": self._cookie},
-            cookie=self._cookie,
-        )
-        data = _extract_data(payload)
-        playlists = data.get("playlist")
-        if not isinstance(playlists, list):
-            raise InvalidDataError("Netease user-playlist response contains no playlist list")
-        for playlist_obj in playlists:
-            if not isinstance(playlist_obj, dict):
-                self.report_skipped_sync_item(
-                    MediaType.PLAYLIST,
-                    None,
-                    InvalidDataError("Netease user-playlist response contains a non-object entry"),
-                )
-                continue
-            try:
-                yield self._parse_playlist(playlist_obj)
-            except InvalidDataError as err:
-                self.report_skipped_sync_item(MediaType.PLAYLIST, None, err)
 
     async def _get_recommend_payload_cached(
         self,
@@ -2002,17 +2013,6 @@ class NeteaseCloudMusicProvider(MusicProvider):
         if preview_fallback is not None:
             return preview_fallback
         raise UnplayableMediaError(f"No playable stream URL returned for track {track_id}")
-
-    async def get_stream_details(self, item_id: str, media_type: MediaType) -> StreamDetails:
-        """Return streamdetails for track."""
-        if media_type == MediaType.TRACK:
-            return await self._get_track_stream_details(
-                item_id,
-                stream_item_id=item_id,
-                media_type=MediaType.TRACK,
-                allow_seek=True,
-            )
-        raise UnsupportedFeaturedException(f"Unsupported media type {media_type}")
 
     async def _get_personal_fm_image_url(
         self, daily_rows: list[dict[str, Any]] | None = None

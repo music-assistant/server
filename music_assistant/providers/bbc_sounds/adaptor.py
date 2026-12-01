@@ -10,11 +10,13 @@ This adaptor maps those objects to the most sensible type for MA.
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
+from importlib import metadata
 from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 from auntie_sounds.models import (
     Category,
     Collection,
+    EpisodeTypes,
     LiveStation,
     MenuItem,
     Playlist,
@@ -64,6 +66,8 @@ from music_assistant.providers.bbc_sounds.naming import (
 if TYPE_CHECKING:
     from music_assistant.providers.bbc_sounds import BBCSoundsProvider
 
+LIBRARY_VERSION = metadata.version("auntie-sounds")
+
 
 def _audio_format(stream: str) -> AudioFormat:
     return AudioFormat(content_type=ContentType.try_parse(stream))
@@ -76,7 +80,9 @@ class ConversionError(MusicAssistantError):
 class ImageProvider:
     """Handles image URL resolution and MediaItemImage creation."""
 
-    ICON_BASE_URL = "https://cdn.jsdelivr.net/gh/kieranhogg/auntie-sounds@3.0.0/assets/icons/solid"
+    ICON_BASE_URL = (
+        f"https://cdn.jsdelivr.net/gh/kieranhogg/auntie-sounds@{LIBRARY_VERSION}/assets/icons/solid"
+    )
 
     ICON_MAPPING: ClassVar[dict[str, str]] = {
         ValidMenuIDs.LIVE: "listen_live",
@@ -265,10 +271,6 @@ class StationConverter(BaseConverter):
             item_id=station.item_id,
             provider=station.provider,
             audio_format=_audio_format(source_obj.stream),
-            data={
-                "provider": self.context.provider.instance_id,
-                "station": station.item_id,
-            },
         )
 
     async def convert(self, source_obj: Any) -> Radio:
@@ -347,7 +349,6 @@ class PodcastConverter(BaseConverter):
             stream_details = StreamDetails(
                 stream_metadata=StreamMetadata(
                     title=episode.name,
-                    uri=source_obj.stream,
                 ),
                 media_type=MediaType.PODCAST_EPISODE,
                 stream_type=StreamType.HLS,
@@ -358,8 +359,6 @@ class PodcastConverter(BaseConverter):
                 allow_seek=True,
                 can_seek=True,
                 duration=(episode.duration or None),
-                seek_position=(int(episode.position) if episode.position else 0),
-                seconds_streamed=(int(episode.position) if episode.position else 0),
             )
         elif episode and isinstance(episode, Track) and source_obj.stream:
             if source_obj.network and source_obj.network.id == "bbc_webonly":
@@ -367,7 +366,7 @@ class PodcastConverter(BaseConverter):
             else:
                 title = programme_source(source_obj) or ""
 
-            metadata = StreamMetadata(title=title, uri=source_obj.stream)
+            metadata = StreamMetadata(title=title)
             if episode.metadata.images:
                 metadata.image_url = episode.metadata.images[0].path
 
@@ -389,7 +388,7 @@ class PodcastConverter(BaseConverter):
         if isinstance(source_obj, (Podcast, RadioSeries)) or self.context.force_type is MAPodcast:
             return await self._convert_podcast(source_obj)
         if isinstance(source_obj, PodcastEpisode):
-            return await self._convert_podcast_episode(source_obj)
+            return await self._convert_episode(source_obj)
         if isinstance(source_obj, RadioShow):
             return await self._convert_radio_show(source_obj)
         if isinstance(source_obj, RadioClip) or self.context.force_type is Track:
@@ -402,10 +401,7 @@ class PodcastConverter(BaseConverter):
     async def _convert_podcast(self, podcast: Podcast | RadioSeries) -> MAPodcast:
         name = self._get_attr(podcast, "titles.primary") or self._get_attr(podcast, "title")
         description = self._get_synopsis(podcast)
-        image_url = self._get_attr(podcast, "image_url") or self._get_attr(
-            podcast, "sub_items.image_url"
-        )
-
+        image_url = podcast.image_url
         metadata = ImageProvider.create_metadata_with_image(
             image_url, self.context.provider.instance_id, description
         )
@@ -420,42 +416,43 @@ class PodcastConverter(BaseConverter):
             provider_mappings={self._create_provider_mapping(item_id)},
         )
 
-    async def _convert_podcast_episode(self, episode: PodcastEpisode) -> MAPodcastEpisode:
-        # 0 is MA's unknown duration, and None fails when the item is rebuilt from a dict
-        duration = self._get_attr(episode, "duration.value", 0)
-        resume_position_ms = (
-            self._get_attr(episode, "progress.value") * 1000 if episode.progress else None
+    async def _convert_episode(self, item: EpisodeTypes) -> MAPodcastEpisode:
+        """
+        Convert any of the episode types to a podcast episode.
+
+        Position is 0 because an episode's place in its podcast, and its season,
+        are only known after, when get_podcast_episodes lists the whole podcast.
+        """
+        if not item.pid:
+            raise ConversionError(f"No pid for episode {item}")
+        podcast = (
+            await PodcastConverter(self.context).convert(item.container) if item.container else None
         )
-        description = self._get_synopsis(episode)
+        if not isinstance(podcast, MAPodcast):
+            raise ConversionError(f"No podcast for episode {item}")
 
-        # Handle parent podcast
-        podcast = None
-        if hasattr(episode, "container") and episode.container:
-            podcast = await PodcastConverter(self.context).convert(episode.container)
-
-        if not podcast or not isinstance(podcast, MAPodcast):
-            raise ConversionError(f"No podcast for episode {episode}")
-        if not episode or not episode.pid:
-            raise ConversionError(f"No podcast episode for {episode}")
-
-        ma_episode = MAPodcastEpisode(
-            item_id=episode.pid,
-            name=programme_title(episode, self.context.title_parts),
+        episode = MAPodcastEpisode(
+            item_id=item.pid,
+            name=programme_title(item, self.context.title_parts),
             provider=self.context.provider.instance_id,
-            duration=duration,
+            # 0 is MA's unknown duration
+            duration=self._get_attr(item, "duration.value", 0),
             position=0,
-            resume_position_ms=resume_position_ms,
+            episode_number=item.episode_number,
+            resume_position_ms=(
+                self._get_attr(item, "progress.value") * 1000 if item.progress else None
+            ),
             metadata=ImageProvider.create_metadata_with_image(
-                url=episode.image_url,
+                url=item.image_url,
                 provider=self.context.provider.instance_id,
-                description=description,
+                description=self._get_synopsis(item),
             ),
             podcast=podcast,
-            provider_mappings={self._create_provider_mapping(episode.pid)},
-            uri=episode.stream,
+            provider_mappings={self._create_provider_mapping(item.pid)},
         )
-        ma_episode.metadata.release_date = release_date(episode)
-        return ma_episode
+        # A show played from a schedule has the broadcast time, which beats its release date
+        episode.metadata.release_date = item.start or release_date(item)
+        return episode
 
     def _show_is_a_track(self, show: RadioShow) -> bool:
         """
@@ -473,92 +470,36 @@ class PodcastConverter(BaseConverter):
         return not container
 
     async def _convert_radio_show(self, show: RadioShow) -> MAPodcastEpisode | Track:
-        # 0 is MA's unknown duration, and None fails when the item is rebuilt from a dict
-        duration = self._get_attr(show, "duration.value", 0)
-        resume_position_ms = (
-            self._get_attr(show, "progress.value") * 1000 if show.progress else None
-        )
-        if not show or not show.pid:
+        if not show.pid:
             raise ConversionError(f"No radio show for {show}")
-
-        name = programme_title(show, self.context.title_parts)
-        if self._show_is_a_track(show):
-            return Track(
-                item_id=show.pid,
-                name=name,
-                provider=self.context.provider.instance_id,
-                duration=duration,
-                metadata=ImageProvider.create_metadata_with_image(
-                    url=show.image_url,
-                    provider=self.context.provider.instance_id,
-                    description=self._get_synopsis(show),
-                ),
-                provider_mappings={self._create_provider_mapping(show.pid)},
-            )
-
-        # Handle as episode
-        podcast = None
-        if hasattr(show, "container") and show.container:
-            podcast = await PodcastConverter(self.context).convert(cast("Podcast", show.container))
-
-        if not podcast or not isinstance(podcast, MAPodcast):
-            raise ConversionError(f"No podcast for episode for {show}")
-
-        episode = MAPodcastEpisode(
+        if not self._show_is_a_track(show):
+            return await self._convert_episode(show)
+        return Track(
             item_id=show.pid,
-            name=name,
+            name=programme_title(show, self.context.title_parts),
             provider=self.context.provider.instance_id,
-            duration=duration,
-            resume_position_ms=resume_position_ms,
+            # 0 is MA's unknown duration
+            duration=self._get_attr(show, "duration.value", 0),
             metadata=ImageProvider.create_metadata_with_image(
                 url=show.image_url,
                 provider=self.context.provider.instance_id,
                 description=self._get_synopsis(show),
             ),
-            podcast=podcast,
             provider_mappings={self._create_provider_mapping(show.pid)},
-            position=1,
         )
-        episode.metadata.release_date = release_date(show)
-        return episode
 
     async def _convert_radio_clip(self, clip: RadioClip) -> Track | MAPodcastEpisode:
-        duration = self._get_attr(clip, "duration.value", 0)
-        description = self._get_synopsis(clip)
-
         if not clip or not clip.pid:
             raise ConversionError(f"No clip for {clip}")
-
         if self.context.force_type is MAPodcastEpisode:
-            podcast = None
-            if hasattr(clip, "container") and clip.container:
-                podcast = await PodcastConverter(self.context).convert(
-                    cast("Podcast", clip.container)
-                )
-
-            if not podcast or not isinstance(podcast, MAPodcast):
-                raise ConversionError(f"No podcast for episode for {clip}")
-            episode = MAPodcastEpisode(
-                item_id=clip.pid,
-                name=programme_title(clip, self.context.title_parts),
-                provider=self.context.provider.instance_id,
-                duration=duration,
-                metadata=ImageProvider.create_metadata_with_image(
-                    clip.image_url, self.context.provider.instance_id, description
-                ),
-                provider_mappings={self._create_provider_mapping(clip.pid)},
-                podcast=podcast,
-                position=0,
-            )
-            episode.metadata.release_date = release_date(clip)
-            return episode
+            return await self._convert_episode(clip)
         return Track(
             item_id=clip.pid,
             name=programme_title(clip, self.context.title_parts),
             provider=self.context.provider.instance_id,
-            duration=duration,
+            duration=self._get_attr(clip, "duration.value", 0),
             metadata=ImageProvider.create_metadata_with_image(
-                clip.image_url, self.context.provider.instance_id, description
+                clip.image_url, self.context.provider.instance_id, self._get_synopsis(clip)
             ),
             provider_mappings={self._create_provider_mapping(clip.pid)},
         )
@@ -773,57 +714,16 @@ class Adaptor:
         context = self._create_context(force_type=MAPodcastEpisode)
         return await LiveProgrammeConverter(context).convert(programme)
 
-    def _get_provider_mapping(self, item_id: str) -> ProviderMapping:
-        return ProviderMapping(
-            item_id=item_id,
-            provider_domain=self.provider.domain,
-            provider_instance=self.provider.instance_id,
-        )
-
-    def _create_context(
-        self,
-        path_parts: list[str] | None = None,
-        force_type: (
-            type[
-                Track
-                | Radio
-                | MAPodcast
-                | MAPodcastEpisode
-                | BrowseFolder
-                | RecommendationFolder
-                | RecommendedMenuItem
-            ]
-            | None
-        ) = None,
-        title_parts: TitleParts = TitleParts.LISTING,
-    ) -> Context:
-        return Context(
-            provider=self.provider,
-            path_parts=path_parts,
-            force_type=force_type,
-            title_parts=title_parts,
-        )
-
-    async def new_streamable_object(
-        self,
-        source_obj: SoundsTypes | None,
-        force_type: type[Track | Radio | MAPodcastEpisode] | None = None,
-        path_parts: list[str] | None = None,
-    ) -> StreamDetails | None:
+    async def new_streamable_object(self, source_obj: SoundsTypes | None) -> StreamDetails | None:
         """
-        Convert an auntie-sounds object to appropriate Music Assistant object.
+        Get the stream details of an auntie-sounds object.
 
-        Args:
-            source_obj: The source object from Sounds API via auntie-sounds
-            force_type: Force conversion to specific type if the expected target type is known
-            path_parts: Path parts for browse items to construct the object's path
-
-        Returns:
-            Converted Music Assistant media item or None if no converter found
+        :param source_obj: The source object from the Sounds API via auntie-sounds.
+        :returns: stream details or None if no converter found
         """
         if source_obj is None:
             return None
-        context = self._create_context(path_parts, force_type)
+        context = self._create_context()
 
         converters: list[BaseConverter] = [
             StationConverter(context),
@@ -940,3 +840,34 @@ class Adaptor:
         self.logger.warning("No converter found for type %s", type(source_obj).__name__)
         self.logger.debug(source_obj)
         return None
+
+    def _get_provider_mapping(self, item_id: str) -> ProviderMapping:
+        return ProviderMapping(
+            item_id=item_id,
+            provider_domain=self.provider.domain,
+            provider_instance=self.provider.instance_id,
+        )
+
+    def _create_context(
+        self,
+        path_parts: list[str] | None = None,
+        force_type: (
+            type[
+                Track
+                | Radio
+                | MAPodcast
+                | MAPodcastEpisode
+                | BrowseFolder
+                | RecommendationFolder
+                | RecommendedMenuItem
+            ]
+            | None
+        ) = None,
+        title_parts: TitleParts = TitleParts.LISTING,
+    ) -> Context:
+        return Context(
+            provider=self.provider,
+            path_parts=path_parts,
+            force_type=force_type,
+            title_parts=title_parts,
+        )

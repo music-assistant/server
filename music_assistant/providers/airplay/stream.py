@@ -77,6 +77,9 @@ if TYPE_CHECKING:
 # and only the pending ack is answered with a failure.
 CLI_ERROR_AUTH_REQUIRED: Final[str] = "auth_required"
 CLI_ERROR_AUTH_FAILED: Final[str] = "auth_failed"
+# The receiver turned the pairing attempt away for now (backoff, busy) without
+# judging a secret.
+CLI_ERROR_PAIRING_REFUSED: Final[str] = "pairing_refused"
 # A receiver that wants a password challenges with 401. A 403 is a flat refusal
 # of the pairing handshake itself, which no password can satisfy, so it must not
 # be read as a verdict on one.
@@ -211,6 +214,9 @@ class AirPlayStream:
         # Whether the stream awaits its first state report since connecting or the last
         # START. A receiver can echo a play command for that start before it arrives.
         self.start_pending: bool = False
+        # The native level the session starts at, read when connecting (None when the
+        # device keeps its own level, see AirPlayPlayer.native_start_volume).
+        self._native_start_volume: int | None = None
         # Receiver storm guard state: last-honored monotonic time per remote
         # transport command, plus a counter of suppressed repeats.
         self._remote_command_last: dict[str, float] = {}
@@ -351,6 +357,9 @@ class AirPlayStream:
         # Covers the echo a receiver sends before START, e.g. while the group awaits
         # its members' clock readiness.
         self.start_pending = True
+        # Read before the receiver is reached: a device that sets a level of its own when
+        # a session starts may have reported it by the time the session is connected.
+        self._native_start_volume = self.player.native_start_volume
         args = await self._build_cli_args(use_shared_ptp)
         self.player.logger.debug("Starting cliairplay for player %s", self.player.protocol_id)
         self._cli_proc = AsyncProcess(args, stdin=True, stdout=True, stderr=True, name="cliairplay")
@@ -374,8 +383,9 @@ class AirPlayStream:
         are not dropped.
 
         :raises PlayerCommandFailed: If the binary reported that the device needs
-            a password, rejected the configured one, or never opened the command
-            pipe that carries playback commands.
+            a password, rejected the configured one, turned the pairing attempt
+            away for now, or never opened the command pipe that carries playback
+            commands.
         :raises TimeoutError: If the connection was not established for any other
             reason (including an unreported one).
         """
@@ -412,16 +422,24 @@ class AirPlayStream:
         # connect, so its delivery continues on a background task.
         await self._send_current_metadata(defer_artwork_followup=True)
         # An AirPlay volume command writes the receiver's own volume and persists there
-        # after the session ends, so it is only sent when nothing else owns this output's
-        # volume: otherwise the device keeps playing at the level its own app or remote is
-        # set to. A latched mute would start the stream silent, so it does travel along.
-        # A device whose audio is not heard (the Apple TV of a set) gets neither.
+        # after the session ends, so the level of this output is only sent when nothing
+        # else owns its volume: otherwise the device keeps playing at the level its own app
+        # or remote is set to. A latched mute would start the stream silent, so it does
+        # travel along. A device whose audio is not heard (the Apple TV of a set) gets
+        # neither.
         if self.player.renders_audio and (self.player.owns_volume or self.player.volume_muted):
             # Repeat after 2 seconds because some players ignore the first volume command
             # (https://github.com/music-assistant/support/issues/3330). The repeat reads
             # the level when it fires, so it never replays a value that changed since.
             await self._send_current_volume()
             self.mass.call_later(2, self._send_current_volume)
+        elif self.player.renders_audio and (level := self._native_start_volume) is not None:
+            # A device that sets a level of its own when a session starts without one is
+            # handed the native level it had before connecting. The repeat also corrects a
+            # level the device only sets after this first command, but never undoes a
+            # volume command given through Music Assistant meanwhile.
+            await self.send_cli_command(f"VOLUME={level}")
+            self.mass.call_later(2, self._resend_native_start_volume, level, time.monotonic())
         # settle the position and any artwork that missed the bundle budget
         # on top of the identity push above
         self.player.on_player_media_updated()
@@ -1043,7 +1061,7 @@ class AirPlayStream:
 
     def _full_media_duration(self, metadata: PlayerMedia) -> int:
         """
-        Return the media's full track duration in seconds.
+        Return the media's full track duration in whole seconds.
 
         The queue rewrites ``PlayerMedia.duration`` to the REMAINING time on a
         seek (the stream-restart convention for players whose position resets
@@ -1065,7 +1083,7 @@ class AirPlayStream:
                 ) or queue_item.duration
                 if full_duration:
                     return min(int(full_duration), 3600)
-        return min(metadata.duration or 0, 3600)
+        return min(int(metadata.duration or 0), 3600)
 
     async def _render_artwork_bounded(
         self, artwork_url: str, metadata_generation: int
@@ -1348,6 +1366,7 @@ class AirPlayStream:
             buffered_formats=<hex> buffered_known=<0|1>
           [STATUS] mrp path=<command> status=<http status>
           [EVENT] remote command=<play|pause|play_pause|next|previous>
+          [EVENT] remote command=skip interval_ms=<signed int>
         """
         if not self._cli_proc:
             return
@@ -1375,7 +1394,11 @@ class AirPlayStream:
 
     def _parse_remote_event(self, line: str) -> None:
         """Dispatch a normalized remote command reported by cliairplay."""
-        command_value = line.removeprefix("[EVENT] remote command=").strip()
+        event = line.removeprefix("[EVENT] remote command=").strip()
+        command_value, _, arguments = event.partition(" ")
+        if command_value == AirPlayRemoteCommand.SKIP:
+            self._parse_remote_skip(arguments.split())
+            return
         try:
             command = AirPlayRemoteCommand(command_value)
         except ValueError:
@@ -1411,6 +1434,20 @@ class AirPlayStream:
         self._remote_commands_suppressed = 0
         prov = cast("AirPlayProvider", self.prov)
         prov.handle_remote_command(self.player, command)
+
+    def _parse_remote_skip(self, arguments: list[str]) -> None:
+        """Dispatch a skip forward or back asked of the receiver."""
+        fields = dict(argument.partition("=")[::2] for argument in arguments)
+        try:
+            interval_ms = int(fields.get("interval_ms", ""))
+        except ValueError:
+            interval_ms = 0
+        if not interval_ms:
+            self.player.logger.warning("Ignoring a remote skip without an interval")
+            return
+        # not held against the last one: two skips of the same length are two commands
+        prov = cast("AirPlayProvider", self.prov)
+        prov.handle_remote_command(self.player, AirPlayRemoteCommand.SKIP, interval_ms=interval_ms)
 
     def _parse_mrp_status(self, line: str) -> None:
         """
@@ -1549,7 +1586,7 @@ class AirPlayStream:
           [STATUS] announce_started at_unix_ms=<ms> duration_ms=<ms>
           [STATUS] announce_done [cancelled=1]
           [STATUS] error code=<slug> http=<int> detail="<short text>"
-            (auth_required/auth_failed/connect_failed are terminal; the
+            (auth_required/auth_failed/pairing_refused/connect_failed are terminal; the
              start_failed/flush_failed/announce_failed command slugs answer
              a pending ack)
           [ERROR] <message>
@@ -1914,6 +1951,19 @@ class AirPlayStream:
         volume = 0 if self.player.volume_muted else self.player.volume_level
         await self.send_cli_command(f"VOLUME={volume}")
 
+    async def _resend_native_start_volume(self, level: int, sent_at: float) -> None:
+        """
+        Send the native start volume again, unless it no longer applies or was overruled.
+
+        It is overruled by a volume command given through Music Assistant since it was sent.
+
+        :param level: The native level the session started at.
+        :param sent_at: When that level was first sent, as a time.monotonic() timestamp.
+        """
+        if self.player.native_start_volume is None or self.player.volume_commanded_since(sent_at):
+            return
+        await self.send_cli_command(f"VOLUME={level}")
+
     async def _cleanup_failed_start(self) -> None:
         """Release all resources owned by a cliairplay process that failed to start."""
         self._stopping = True
@@ -1967,7 +2017,7 @@ class AirPlayStream:
         command_delivered = await self.commands_pipe.write(command.encode("utf-8"))
         if command_delivered:
             self.player.last_command_sent = time.time()
-            if command.startswith("VOLUME="):
+            if command.startswith(("VOLUME=", "VOLUME_DB=")):
                 # the receiver echoes every level it is handed back over DACP
                 self.player.suppress_volume_reports()
         return command_delivered
@@ -2042,6 +2092,13 @@ class AirPlayStream:
         error = self._connect_error
         if error and error.http_status == CLI_STATUS_REFUSED:
             return self._connection_refused_error()
+        if error and error.code == CLI_ERROR_PAIRING_REFUSED:
+            return PlayerCommandFailed(
+                f"{self.player.display_name} refused the connection attempt for now. "
+                "Try again in a moment.",
+                translation_key="pairing_refused",
+                translation_owner=self.player.translation_owner,
+            )
         if error and error.code == CLI_ERROR_AUTH_REQUIRED:
             return self._password_required_error()
         if error and error.code == CLI_ERROR_AUTH_FAILED:

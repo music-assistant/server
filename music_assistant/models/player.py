@@ -52,6 +52,8 @@ from music_assistant_models.unique_list import UniqueList
 from propcache import under_cached_property as cached_property
 
 from music_assistant.constants import (
+    ATTR_ANNOUNCEMENT_HELD_QUEUE,
+    ATTR_DEVICE_PLAYBACK_STATE,
     ATTR_FAKE_MUTE,
     ATTR_FAKE_POWER,
     ATTR_FAKE_VOLUME,
@@ -639,6 +641,7 @@ class Player:
         # after applying any config overrides and other transformations,
         # such as the display name and player controls.
         # the state is updated when calling 'update_state' and is what is sent over the API.
+        self._device_playback_state = PlaybackState.IDLE
         self._state = PlayerState(
             player_id=player_id,
             provider=self.provider_id,
@@ -902,6 +905,17 @@ class Player:
     def current_item_id(self) -> str | None:
         """Return the id of the queue item the player has loaded, else the uri of its media."""
         return self._state.current_item_id
+
+    @property
+    def device_playback_state(self) -> PlaybackState:
+        """
+        Return the playback state the device itself reports.
+
+        It differs from the published playback state only while an announcement holds
+        the queue, which keeps the player published as playing across the stops of the
+        device that the announcement needs.
+        """
+        return self._device_playback_state
 
     @property
     def config(self) -> PlayerConfig:
@@ -1295,53 +1309,6 @@ class Player:
         """
         return self._config.get_value(key, default)
 
-    @overload
-    def get_output_config_value(
-        self, key: str, default: _ConfigValueT, *, return_type: builtins.type[_ConfigValueT] = ...
-    ) -> _ConfigValueT: ...
-
-    @overload
-    def get_output_config_value(
-        self, key: str, default: ConfigValueType = ..., *, return_type: builtins.type[_ConfigValueT]
-    ) -> _ConfigValueT: ...
-
-    @overload
-    def get_output_config_value(
-        self, key: str, default: ConfigValueType = ..., *, return_type: None = ...
-    ) -> ConfigValueType: ...
-
-    def get_output_config_value(
-        self,
-        key: str,
-        default: ConfigValueType = None,
-        *,
-        return_type: builtins.type[_ConfigValueT | ConfigValueType] | None = None,
-    ) -> _ConfigValueT | ConfigValueType:
-        """
-        Return a config value resolved on the protocol that renders the audio output.
-
-        Audio/output related settings (output codec, fixed content length, output channels,
-        sample rates) live on the protocol that actually renders the audio: the
-        active audio protocol when outputting via one, otherwise the player's own
-        protocol. The output protocol's value (or its provider's entry default) takes
-        precedence; the value of the own protocol is the fallback for keys the output
-        protocol has no entry for.
-
-        :param key: The config key to retrieve.
-        :param default: Value to return when the key is not present in any config.
-        :param return_type: Optional type hint for type inference (e.g., str, int, bool).
-            Note: This parameter is used purely for static type checking and does not
-            perform runtime type validation. Callers are responsible for ensuring the
-            specified type matches the actual config value type.
-        """
-        output_protocol = self.resolve_output_protocol()
-        if output_protocol is not None and key in output_protocol.config.values:
-            return output_protocol.config.get_value(key, default)
-        own = self._own_protocol
-        if own is not None and own is not output_protocol:
-            return own.config.get_value(key, default)
-        return default
-
     def mark_state_dirty(self) -> None:
         """
         Mark the player's (final) state as dirty.
@@ -1414,6 +1381,15 @@ class Player:
         prev_state = self._state
         self._track_held_volume()
         self._state, effects = derive_player_state(self._collect_state_inputs(reachable))
+        self._device_playback_state = self._state.playback_state
+        if (
+            self.extra_data.get(ATTR_ANNOUNCEMENT_HELD_QUEUE) is not None
+            and self._device_playback_state != PlaybackState.PLAYING
+            and self._state.available
+        ):
+            # the queue plays on after the announcement, so the player does not leave playing
+            # for the stops the announcement needs, unless the device itself went away
+            self._state = replace(self._state, playback_state=PlaybackState.PLAYING)
         self._foreign_protocol_id = effects.foreign_protocol_id
         if effects.clear_active_output:
             self.logger.info("Clearing active output protocol on %s", self.name)
@@ -1701,6 +1677,11 @@ class Player:
         if self._fake_paused != value:
             self._fake_paused = value
             self.update_state()
+            # a group that reads its state from its leader shows the same state until the
+            # leader, which shows the pause of the group, is updated as well
+            for member_id in self.group_members:
+                if member_id != self.player_id:
+                    self.mass.players.trigger_player_update(member_id)
 
     @property
     def fake_pause_ending(self) -> bool:
@@ -2266,9 +2247,10 @@ class Player:
         """
         Resolve the control a volume or mute command goes to right now.
 
-        Without a selection in the config that is the active output while it plays or is
-        paused, else the native protocol while it can be reached, else the active output,
-        else any available protocol with the feature.
+        Without a selection in the config that is the native protocol while it can be
+        reached, else the active output, else any available protocol with the feature.
+        With "follow protocol" selected, the active output comes first while it plays or is
+        paused.
 
         :param feature: The feature the control has to support.
         :param conf_key: Config key holding the control selection.
@@ -2284,6 +2266,10 @@ class Player:
                 return protocol.protocol_id
             if _control := self.mass.players.get_player_control(str(conf)):
                 return _control.id
+        if not conf and self._own_controls(feature):
+            # without a selection the own protocol keeps the control, also while another
+            # output renders
+            return PLAYER_CONTROL_NATIVE
         # handle auto-select logic if not explicitly set in config
         active_protocol = self._active_output_protocol
         if (
@@ -2354,6 +2340,10 @@ class Player:
                 return protocol.protocol_id
             if _control := self.mass.players.get_player_control(str(conf)):
                 return _control.id
+        if not conf and self._own_controls(feature):
+            # without a selection the own protocol keeps the control, also while another
+            # output renders
+            return PLAYER_CONTROL_NATIVE
         # Availability is not checked - the named output is the one about to render.
         if (
             output_protocol_id != "native"
@@ -2425,6 +2415,12 @@ class Player:
                 return True
         return False
 
+    def _device_previous_state(self) -> PlayerState:
+        """Return the state published last, with the playback state the device reported."""
+        if self._state.playback_state == self._device_playback_state:
+            return self._state
+        return replace(self._state, playback_state=self._device_playback_state)
+
     def _diff_state(self, prev_state: PlayerState, reachable: bool) -> dict[str, tuple[Any, Any]]:
         """
         Return the values of the state that changed since the previous calculation.
@@ -2441,6 +2437,7 @@ class Player:
         # not part of the state: whether the device can be reached, which its availability
         # does not tell for a player that is switched off at its power control
         new_fingerprint[ATTR_REACHABLE] = reachable
+        new_fingerprint[ATTR_DEVICE_PLAYBACK_STATE] = self._device_playback_state
         self._state_fingerprint = new_fingerprint
         changed_values: dict[str, tuple[Any, Any]] = {}
         for key in prev_fingerprint.keys() | new_fingerprint.keys():
@@ -2518,7 +2515,7 @@ class Player:
             player_type=self.reported_type,
             channel_layout=own_protocol.channel_layout if own_protocol else None,
             now=time.time(),
-            previous_state=self._state,
+            previous_state=self._device_previous_state(),
             enabled=self._config.enabled,
             name=self._display_name,
             device_name=self._followed_name(),

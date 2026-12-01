@@ -6,16 +6,18 @@ import asyncio
 from contextlib import suppress
 from typing import TYPE_CHECKING, TypedDict, cast
 
-from music_assistant_models.enums import IdentifierType, PlaybackState, PlayerFeature
+from music_assistant_models.enums import ContentType, IdentifierType, PlaybackState, PlayerFeature
 from music_assistant_models.errors import MusicAssistantError
 from music_assistant_models.player import DeviceInfo, PlayerMedia
 from propcache import under_cached_property as cached_property
 
+from music_assistant.constants import PlaybackQuality
 from music_assistant.helpers.util import is_valid_mac_address
 from music_assistant.models.player_protocol import PlayerProtocol
 from music_assistant.providers.snapcast.constants import (
     SNAPCLIENT_LIVENESS_POLL_INTERVAL,
     SNAPCLIENT_STALE_THRESHOLD,
+    SNAPSERVER_CODEC_CONTENT_TYPES,
 )
 from music_assistant.providers.snapcast.ma_stream import SnapcastMAStream
 from music_assistant.providers.sync_group.constants import SGP_PREFIX
@@ -96,6 +98,29 @@ class SnapCastPlayer(PlayerProtocol):
     def requires_flow_mode(self) -> bool:
         """Return if the player requires flow mode."""
         return True
+
+    @property
+    def can_hand_over_session(self) -> bool:
+        """Return True: the Snapcast group plays on for its members when its leader leaves."""
+        return True
+
+    @property
+    def playback_quality_codecs(self) -> dict[PlaybackQuality, ContentType]:
+        """
+        Return the playback quality level of the codec of the built-in Snapserver.
+
+        The codec is a setting of the Snapcast provider. With an external Snapserver, Music
+        Assistant does not know it, so there are no levels.
+        """
+        codec = SNAPSERVER_CODEC_CONTENT_TYPES.get(self.snap_provider.transport_codec or "")
+        if codec is None:
+            return {}
+        return {PlaybackQuality.from_codec(codec): codec}
+
+    @property
+    def default_playback_quality(self) -> PlaybackQuality:
+        """Return the playback quality level of the codec of the built-in Snapserver."""
+        return next(iter(self.playback_quality_codecs), super().default_playback_quality)
 
     @property
     def synced_to(self) -> str | None:

@@ -10,16 +10,16 @@
     "sendspin_static_delay_disconnected": {
       "label": "You can adjust the playback delay again once this device is back."
     },
-    "preferred_sendspin_format": {
-      "label": "Preferred audio format",
-      "description": "Select the audio format to use for playback on this player. Automatic uses the player's preferred codec, at the rate set by \"Sample rate selection\".",
-      "options": {
-        "automatic": "Automatic (player's preferred codec)"
+    "playback_quality": {
+      "disabled_reasons": {
+        "lossless_uncompressed": "This player does not accept the format of this level (uncompressed PCM).",
+        "lossless_compressed": "This player does not accept the format of this level (FLAC).",
+        "compressed": "This player does not accept the format of this level (Opus)."
       }
     },
     "flow_mode_sample_rate": {
       "label": "Sample rate selection",
-      "description": "Select the sample rate of the audio sent to this player. By default, it follows the sample rate of the first track that is played. Only applies when the preferred audio format is set to automatic."
+      "description": "Select the sample rate of the audio sent to this player. By default, it follows the sample rate of the first track that is played."
     },
     "allow_legacy_clients": {
       "label": "Allow legacy clients",

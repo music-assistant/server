@@ -5,7 +5,7 @@
 Brotli>=1.0.9
 aioaudiobookshelf==0.2.2
 aiodns>=4.0.4
-aiofiles==24.1.0
+aiofiles==25.1.0
 aiohttp==3.14.4
 aiohttp_asyncmdnsresolver==0.2.0
 aiohttp-fast-zlib==0.3.0
@@ -13,13 +13,13 @@ aiohttp-socks==0.12.0
 aiojellyfin==0.14.1
 aiolibdatachannel @ git+https://github.com/music-assistant/aiolibdatachannel@feat/certpem-testdrive
 aiomusiccast==0.15.0
-aiosendspin[server]==10.3.0
-aioslimproto==3.6.8
-aiosonos==0.5.1
+aiosendspin[server]==11.0.0
+aioslimproto==3.6.10
+aiosonos==0.5.2
 aiosqlite==0.22.1
 aiosxm==0.3.1
 aiovban==1.1.0
-alexapy==1.30.0
+alexapy==1.37.0
 async-upnp-client==0.49.0
 audible==0.13.1
 audio-fingerprint @ git+https://github.com/dmoo500/audio-fingerprint.git@4f8b5d7b98554d14e8cc66a64c49305dbce408c2
@@ -53,8 +53,8 @@ lyricsgenius==3.12.2
 markdownify==1.2.3
 mashumaro==3.22
 modern_colorthief==0.3.0
-music-assistant-frontend @ https://github.com/music-assistant/frontend/releases/download/2.17.382/music_assistant_frontend-2.17.382-py3-none-any.whl#sha256=3eb4cec6f9388dcfe5449b5884273e5906d4ed6b1a4e8be8ad385b1f5be83168
-music-assistant-models==1.1.251
+music-assistant-frontend @ https://github.com/music-assistant/frontend/releases/download/2.17.386/music_assistant_frontend-2.17.386-py3-none-any.whl#sha256=126583e213a4a6e3f23059341287039f01c856d3379bd74636ba4cfd348d28ec
+music-assistant-models==1.1.255
 mutagen==1.48.1
 niconico.py-ma==3.0.0
 nnAudio==0.3.4
@@ -85,7 +85,6 @@ pywam==0.2.3
 pywidevine==1.9.0
 pywiim==2.3.0
 PyYAML==6.0.3
-qqmusic-api-python==0.8.2
 radios==0.3.2
 rokuecp==0.19.5
 segno==1.6.6
@@ -104,14 +103,14 @@ transformers==5.23.0
 usearch==2.26.6
 uv>=0.8.0
 websocket-client==1.9.2
-wiim==0.3.1
+wiim==0.4.1
 xmltodict==1.0.4
 ya-dialogs-api==2.4.0
 ya-passport-auth[ma]==2.2.0
 yadisk==3.4.1
 yandex-music[async]==3.2.1
 yappi @ git+https://github.com/sumerc/yappi@d6593ea0bce0a13c65bd44511c3cee858b5985e8
-yoto-api==4.5.1
+yoto-api==4.6.0
 ytmusicapi==1.12.3
 zeroconf==0.151.5
 zvuk-music[async]==0.6.3

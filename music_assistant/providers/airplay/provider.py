@@ -209,8 +209,19 @@ class AirPlayProvider(PlayerProvider):
             exit_task.cancel()
             await asyncio.gather(ready_task, exit_task, return_exceptions=True)
 
-    def handle_remote_command(self, player: AirPlayPlayer, command: AirPlayRemoteCommand) -> None:
-        """Dispatch a transport command received from an AirPlay receiver."""
+    def handle_remote_command(
+        self,
+        player: AirPlayPlayer,
+        command: AirPlayRemoteCommand,
+        interval_ms: int | None = None,
+    ) -> None:
+        """
+        Dispatch a transport command received from an AirPlay receiver.
+
+        :param player: The player whose receiver sent the command.
+        :param command: The command received.
+        :param interval_ms: The distance of a skip, in milliseconds; negative skips back.
+        """
         # a speaker of a set controls its set
         if (owner := player.owner) is None:
             return
@@ -238,6 +249,10 @@ class AirPlayProvider(PlayerProvider):
                 self.mass.create_task(self.mass.players.cmd_next_track(player_id))
             case AirPlayRemoteCommand.PREVIOUS:
                 self.mass.create_task(self.mass.players.cmd_previous_track(player_id))
+            case AirPlayRemoteCommand.SKIP if interval_ms:
+                self.mass.create_task(
+                    self.mass.players.cmd_skip(player_id, round(interval_ms / 1000))
+                )
 
     def get_set_carrier(self, set_id: str) -> AirPlayPlayer | None:
         """
@@ -1589,8 +1604,8 @@ class AirPlayProvider(PlayerProvider):
             elif "dmcp.device-volume=" in path and not player.ignore_volume_reports:
                 # This is a bit annoying as this can be either the device confirming a new volume
                 # we've sent or the device requesting a new volume itself.
-                # In case of a small rounding difference, we ignore this,
-                # to prevent an endless pingpong of volume changes
+                # The player hands a new level back exactly as reported, so it cannot start
+                # a pingpong of volume changes
                 airplay_volume = float(path.split("dmcp.device-volume=", 1)[-1])
                 if airplay_volume <= AIRPLAY_VOLUME_MUTE:
                     player._attr_volume_muted = True
@@ -1606,7 +1621,7 @@ class AirPlayProvider(PlayerProvider):
                                 player.stream.send_cli_command(f"VOLUME={player.volume_level or 0}")
                             )
                     volume = convert_airplay_volume(airplay_volume)
-                    player.update_volume_from_device(volume)
+                    player.update_volume_from_device(volume, airplay_volume)
             elif "dmcp.volume=" in path:
                 # volume change request from device (e.g. volume buttons)
                 volume = int(path.split("dmcp.volume=", 1)[-1])
@@ -1689,9 +1704,9 @@ class AirPlayProvider(PlayerProvider):
 
         Those releases marked a player whenever the binary reported an auth-shaped
         rejection, without separating a password challenge from a device that
-        refused the handshake outright. The refusals put players that have no
-        password at all into a setup flow only a password could leave, so the
-        verdicts are dropped and left to be earned again on the next connect.
+        refused the handshake or the pairing attempt. The refusals put players that
+        have no password at all into a setup flow only a password could leave, so
+        the verdicts are dropped and left to be earned again on the next connect.
         """
         if self.mass.config.get_raw_provider_config_value(
             self.instance_id, CONF_PASSWORD_MARKERS_REVIEWED, False

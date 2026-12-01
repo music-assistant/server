@@ -1376,7 +1376,7 @@ for more details.
 
         """
 
-        async def _update_by_session(session_helper: SessionHelper, duration: int) -> bool:
+        async def _update_by_session(session_helper: SessionHelper, duration: float) -> bool:
             now = time.time()
             time_listened = now - session_helper.last_sync_time
             if time_listened > PLAYBACK_REPORT_INTERVAL_SECONDS * 2 + 10:
