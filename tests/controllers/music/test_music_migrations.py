@@ -49,32 +49,30 @@ MEDIA_TABLES = (
 )
 
 
-@pytest.mark.parametrize("existing_column", [None, "disc_subtitle"])
-async def test_disc_subtitle_migration_preserves_rows_and_is_repeatable(
-    database: DatabaseConnection, existing_column: str | None
+async def test_migration_adds_disc_subtitle_column_to_album_tracks(
+    database: DatabaseConnection,
 ) -> None:
-    """Old, partially migrated and already migrated relationships retain their positions."""
+    """A pre-75 database keeps its album track rows and gets an empty disc_subtitle column."""
     await database.execute(
         "CREATE TABLE album_tracks (track_id INTEGER, album_id INTEGER, "
-        "disc_number INTEGER, track_number INTEGER"
-        + (f", {existing_column} TEXT" if existing_column else "")
-        + ")"
+        "disc_number INTEGER, track_number INTEGER)"
     )
     await database.execute(
         "INSERT INTO album_tracks (track_id, album_id, disc_number, track_number) VALUES (1, 2, 3, 4)"
     )
-    if existing_column:
-        await database.execute("UPDATE album_tracks SET disc_subtitle = 'Keep this label'")
+    mass = MagicMock()
+    mass.cache.clear = AsyncMock()
+
+    # a second run must not fail on the column the first run added
     for _ in range(2):
-        await migrations._add_disc_subtitle_columns(database, MagicMock())
-    row = (await database.get_rows_from_query("SELECT * FROM album_tracks"))[0]
-    assert (row["track_id"], row["album_id"], row["disc_number"], row["track_number"]) == (
-        1,
-        2,
-        3,
-        4,
-    )
-    assert row["disc_subtitle"] == ("Keep this label" if existing_column else None)
+        await migrate_database(
+            mass, database, MagicMock(), prev_version=74, create_tables=AsyncMock()
+        )
+
+    rows = await database.get_rows_from_query("SELECT * FROM album_tracks")
+    assert [dict(row) for row in rows] == [
+        {"track_id": 1, "album_id": 2, "disc_number": 3, "track_number": 4, "disc_subtitle": None}
+    ]
 
 
 # the aliases the schema 69 step adds to the classical genre
