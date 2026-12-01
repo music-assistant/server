@@ -138,11 +138,14 @@ async def library(music_mass: MusicAssistant) -> AsyncIterator[MusicAssistant]:
 
 @contextmanager
 def _musicbrainz(
-    identified: MusicBrainzArtist | None, by_name: bool = False, error: Exception | None = None
+    identified: MusicBrainzArtist | None,
+    by_name: bool = False,
+    error: Exception | None = None,
+    stored: MusicBrainzArtist = FACES,
 ) -> Iterator[MagicMock]:
-    """Serve the test providers and a MusicBrainz storing Faces as the artist's MusicBrainz id."""
+    """Serve the test providers and a MusicBrainz knowing the artist's stored MusicBrainz id."""
     musicbrainz = MagicMock()
-    musicbrainz.get_artist_details = AsyncMock(return_value=FACES, side_effect=error)
+    musicbrainz.get_artist_details = AsyncMock(return_value=stored, side_effect=error)
     musicbrainz.identify_artist = AsyncMock(
         return_value=IdentifiedArtist(identified, by_name) if identified else None
     )
@@ -207,6 +210,28 @@ async def test_artist_moves_to_the_artist_its_own_pages_lead_to(library: MusicAs
     assert [image.path for image in stored.metadata.images or []] == ["georgia-tidal.jpg"]
     assert not stored.metadata.links
     assert stored.metadata.description is None
+
+
+async def test_artist_moves_when_its_stored_artist_has_two_links_on_a_service(
+    library: MusicAssistant,
+) -> None:
+    """Each page the stored artist lists counts as its own, also on a service it has two on."""
+    faces_with_two_spotify_links = _mb_artist(
+        FACES_MBID,
+        "Faces",
+        f"https://open.spotify.com/artist/{FACES_SPOTIFY_ID}",
+        "https://open.spotify.com/artist/4Z8W4fKeB5YxbusRsdQVPb",
+    )
+    artist = await _broken_artist(library, OWN_TIDAL, OWN_YTMUSIC, FACES_SPOTIFY)
+
+    with _musicbrainz(GEORGIA_SATELLITES, stored=faces_with_two_spotify_links) as musicbrainz:
+        await library.metadata.follow_musicbrainz_relink(artist)
+
+    lookup = musicbrainz.identify_artist.await_args.args[0]
+    assert lookup.provider_mappings == {OWN_TIDAL, OWN_YTMUSIC}
+    stored = await library.music.artists.get_library_item(artist.item_id)
+    assert stored.mbid == GEORGIA_SATELLITES_MBID
+    assert {x.provider_instance for x in stored.provider_mappings} == {TIDAL, YTMUSIC}
 
 
 @pytest.mark.parametrize(

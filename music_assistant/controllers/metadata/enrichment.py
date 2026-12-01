@@ -1113,10 +1113,12 @@ class MetadataEnrichmentMixin:
         self, musicbrainz: MusicbrainzProvider, artist: Artist, details: MusicBrainzArtist
     ) -> str | None:
         """Move an artist to the MusicBrainz artist its own links now lead to and return its id."""
+        # one link at a time, as a service with two links would otherwise be left out
         explained = {
             (mapping.provider_domain, mapping.item_id)
+            for url in relation_urls(details.relations)
             for mapping in await provider_mappings_from_urls(
-                self.mass, relation_urls(details.relations), MediaType.ARTIST, set()
+                self.mass, [url], MediaType.ARTIST, set()
             )
         }
         unexplained = {
