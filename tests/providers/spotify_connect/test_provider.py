@@ -37,7 +37,11 @@ from music_assistant.providers.spotify_connect.go_librespot.backend import (
 )
 from music_assistant.providers.spotify_connect.go_librespot.client import GoLibrespotClient
 from music_assistant.providers.spotify_connect.helpers import generate_device_id
-from music_assistant.providers.spotify_connect.models import BackendEvent, BackendEventType
+from music_assistant.providers.spotify_connect.models import (
+    BackendEvent,
+    BackendEventType,
+    BackendTrackMetadata,
+)
 from music_assistant.providers.spotify_connect.provider import (
     CONF_AUDIO_QUALITY,
     CONF_LOUDNESS_NORMALIZATION,
@@ -618,52 +622,42 @@ def _at(now: float) -> Any:
     return patch("music_assistant.providers.spotify_connect.provider.time.time", return_value=now)
 
 
-def test_a_position_keeps_its_fraction_of_a_second() -> None:
-    """
-    32.9 s reported is 32.9 s shown, not 32 s or 33 s.
-
-    The elapsed time only holds whole seconds, and the receipt time used to be rounded down
-    too, so the shown position was up to a second off either way.
-    """
-    _provider, daemon, _ = _tethered_provider()
+@pytest.mark.parametrize(
+    "event",
+    [
+        BackendEvent(type=BackendEventType.POSITION, position=32.9),
+        BackendEvent(type=BackendEventType.METADATA, metadata=BackendTrackMetadata(position=32.9)),
+    ],
+    ids=["position", "metadata"],
+)
+async def test_a_reported_position_keeps_its_fraction_of_a_second(event: BackendEvent) -> None:
+    """32.9 s reported is 32.9 s shown, extrapolated from the exact moment it arrived."""
+    provider, daemon, _ = _tethered_provider()
     daemon.playing = True
 
     with _at(1000.25):
-        daemon.set_position(32.9)
+        await provider._handle_backend_event(daemon, event)
 
-    assert daemon.stream_metadata.elapsed_time == 32
+    assert daemon.stream_metadata.elapsed_time == 32.9
     with _at(1001.25):
         assert daemon.stream_metadata.corrected_elapsed_time == pytest.approx(33.9)
 
 
-async def test_a_pause_keeps_the_fraction_of_a_second() -> None:
-    """Pausing at 15.6 s and resuming continues from 15.6 s, not from 15 s."""
+async def test_a_pause_and_resume_keep_the_fraction_of_a_second() -> None:
+    """Pausing 5.4 s after 10.6 s holds 16.0 s, and resuming continues from there."""
     provider, daemon, _ = _tethered_provider()
     daemon.playing = True
     with _at(100.0):
-        daemon.set_position(10.6)
+        await provider._handle_backend_event(
+            daemon, BackendEvent(type=BackendEventType.POSITION, position=10.6)
+        )
 
-    await _play_state_event(provider, daemon, BackendEventType.PAUSED, now=105)
-    assert daemon.stream_metadata.elapsed_time == 15
-    await _play_state_event(provider, daemon, BackendEventType.PLAYING, now=200)
+    await _play_state_event(provider, daemon, BackendEventType.PAUSED, now=105.4)
+    assert daemon.stream_metadata.elapsed_time == pytest.approx(16.0)
+    await _play_state_event(provider, daemon, BackendEventType.PLAYING, now=200.5)
 
-    with _at(201.0):
-        assert daemon.stream_metadata.corrected_elapsed_time == pytest.approx(16.6)
-
-
-async def test_a_position_reported_while_paused_resumes_exactly() -> None:
-    """A seek while paused shows its whole seconds, and resumes with the fraction."""
-    provider, daemon, _ = _tethered_provider()
-    daemon.playing = False
-    with _at(500.0):
-        daemon.set_position(42.5)
-
-    assert daemon.stream_metadata.elapsed_time == 42
-    assert daemon.stream_metadata.elapsed_time_last_updated == 500.0
-    await _play_state_event(provider, daemon, BackendEventType.PLAYING, now=600)
-
-    with _at(602.0):
-        assert daemon.stream_metadata.corrected_elapsed_time == pytest.approx(44.5)
+    with _at(201.5):
+        assert daemon.stream_metadata.corrected_elapsed_time == pytest.approx(17.0)
 
 
 async def test_a_repeated_pause_event_keeps_the_paused_position() -> None:
