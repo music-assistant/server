@@ -754,3 +754,85 @@ def test_scan_errors_reset_on_successful_read() -> None:
         errors.record_dir_error(err, is_root=False)
     assert not errors.aborted
     assert errors.failed_dirs == (helpers.MAX_CONSECUTIVE_SCAN_ERRORS - 1) * 2
+
+
+def _resolve_album_dir(track_dir: str, album_name: str, artist: str) -> str | None:
+    """Resolve an album folder the way album parsing does: the exact pass, then the looser one."""
+    return helpers.get_album_dir(
+        track_dir, album_name, exact_only=True, album_artists=(artist,)
+    ) or helpers.get_album_dir(track_dir, album_name)
+
+
+@pytest.mark.parametrize(
+    ("artist", "album_name", "track_dir", "expected"),
+    [
+        ("Weezer", "Weezer", "/music/Weezer/1994 - Weezer", "/music/Weezer/1994 - Weezer"),
+        ("Weezer", "Weezer", "/music/Weezer/Weezer (2001)", "/music/Weezer/Weezer (2001)"),
+        (
+            "Weezer",
+            "Weezer",
+            "/music/Weezer/Weezer (Blue Album)",
+            "/music/Weezer/Weezer (Blue Album)",
+        ),
+        (
+            "Weezer",
+            "Weezer",
+            "/music/Weezer/1994 - Weezer (CD)",
+            "/music/Weezer/1994 - Weezer (CD)",
+        ),
+        (
+            "Weezer",
+            "Weezer",
+            "/music/Weezer/1994 - Weezer [CD]",
+            "/music/Weezer/1994 - Weezer [CD]",
+        ),
+        ("Weezer", "Weezer", "/music/Weezer/Weezer", "/music/Weezer/Weezer"),
+        ("Weezer", "Weezer", "/music/Weezer/Weezer/CD2", "/music/Weezer/Weezer"),
+        ("Weezer", "Weezer", "/music/Weezer/Weezer/Weezer CD2", "/music/Weezer/Weezer"),
+        ("Weezer", "Pinkerton", "/music/Weezer/Pinkerton/Disc 1", "/music/Weezer/Pinkerton"),
+        (
+            "Weezer",
+            "Pinkerton",
+            "/music/Weezer/Pinkerton/Pinkerton (Bonus Disc)",
+            "/music/Weezer/Pinkerton",
+        ),
+        (
+            "Pink Floyd",
+            "The Wall",
+            "/music/Pink Floyd/The Wall/The Wall Disc One",
+            "/music/Pink Floyd/The Wall",
+        ),
+        (
+            "The Beatles",
+            "Abbey Road",
+            "/music/The Beatles/Abbey Road/Abbey Road (Remaster)",
+            "/music/The Beatles/Abbey Road",
+        ),
+        (
+            "Avril Lavigne",
+            "Let Go",
+            "/music/Avril Lavigne/Let Go (2002)",
+            "/music/Avril Lavigne/Let Go (2002)",
+        ),
+    ],
+    ids=[
+        "year then artist",
+        "artist then year",
+        "artist then edition",
+        "format label in brackets",
+        "format label in square brackets",
+        "artist only",
+        "disc folder",
+        "named disc folder",
+        "other album disc folder",
+        "other album bonus disc folder",
+        "other album disc in words folder",
+        "other album remaster subfolder",
+        "other album with year",
+    ],
+)
+def test_self_titled_album_folder_is_not_the_artist_folder(
+    artist: str, album_name: str, track_dir: str, expected: str
+) -> None:
+    """A self-titled album resolves to its own folder, and subfolders to the album above them."""
+    assert _resolve_album_dir(track_dir, album_name, artist) == expected
