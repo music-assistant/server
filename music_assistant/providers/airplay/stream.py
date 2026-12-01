@@ -18,7 +18,7 @@ from http import HTTPStatus
 from typing import TYPE_CHECKING, Any, Final, cast
 from uuid import uuid4
 
-from music_assistant_models.enums import PlaybackState
+from music_assistant_models.enums import MediaType, PlaybackState
 from music_assistant_models.errors import PlayerCommandFailed
 
 from music_assistant.constants import VERBOSE_LOG_LEVEL
@@ -34,6 +34,7 @@ from music_assistant.providers.airplay.constants import (
     AIRPLAY_DEFAULT_PORT,
     AIRPLAY_JOIN_START_ACK_TIMEOUT_MS,
     AIRPLAY_PCM_FORMAT,
+    AIRPLAY_REMOTE_SEEK_REPEAT_SECONDS,
     AIRPLAY_START_ACK_TIMEOUT_MS,
     AIRPLAY_STOP_ACK_TIMEOUT,
     CLI_PROBLEM_MARKERS,
@@ -41,6 +42,7 @@ from music_assistant.providers.airplay.constants import (
     CONF_BUFFER_DEPTH,
     CONF_ENCRYPTION,
     CONF_RAOP_CREDENTIALS,
+    PROGRESS_RESEND_DRIFT_S,
     RAOP_DEFAULT_PORT,
     STREAMING_MODE_AP2_COMPAT,
     STREAMING_MODE_AP2_NTP,
@@ -56,6 +58,7 @@ from music_assistant.providers.airplay.helpers import (
     generate_active_remote_id,
     get_cli_binary,
     get_decoded_property,
+    media_progress,
     serialize_txt_records,
 )
 
@@ -221,6 +224,8 @@ class AirPlayStream:
         # transport command, plus a counter of suppressed repeats.
         self._remote_command_last: dict[str, float] = {}
         self._remote_commands_suppressed: int = 0
+        # the last remote seek reported: its target and monotonic time
+        self._remote_seek_last: tuple[str, float] = ("", 0.0)
         # Set when the binary reports the first audio bytes of the current
         # start cycle arriving on its stdin ([STATUS] audio). Together with
         # `connected` this makes readiness fully event-driven, so START can
@@ -256,6 +261,8 @@ class AirPlayStream:
         self._metadata_lock = asyncio.Lock()
         self._artwork_render_generations: set[int] = set()
         self._last_progress_sent: int | None = None
+        # when the last progress was sent: the receiver counts on from it while playing
+        self._last_progress_sent_at: float = 0.0
         # Media position (seconds) mapped to the first sample of the current
         # START anchor. The binary reports "playing elapsed_ms" relative to that
         # anchor (resetting to ~0 at each START), so elapsed is this base plus
@@ -812,6 +819,18 @@ class AirPlayStream:
             )
         return audible_unix_ms
 
+    def announce_position_at(self, audible_unix_ms: int) -> None:
+        """
+        Send the receiver its position once a start instant becomes audible.
+
+        :param audible_unix_ms: The acknowledged audible start instant, in unix milliseconds.
+        """
+        self.mass.create_task(
+            self._send_start_progress_anchor(audible_unix_ms, self._progress_anchor_generation),
+            task_id=f"airplay_progress_after_start_{self._stream_id}",
+            abort_existing=True,
+        )
+
     def rebase_position(self, position_ms: int) -> None:
         """
         Re-map reported progress onto a start instant that moved after the command.
@@ -966,13 +985,15 @@ class AirPlayStream:
                 elif not metadata.image_url or not needs_artwork:
                     self._metadata_artwork_checksum = artwork_checksum
             if progress is not None and (
-                self._last_progress_sent is None or abs(progress - self._last_progress_sent) >= 2
+                self._last_progress_sent is None
+                or abs(progress - self._receiver_progress()) >= PROGRESS_RESEND_DRIFT_S
             ):
                 # duration rides along so the seek-rebased remaining time
                 # reaches the device without re-sending the metadata identity
                 duration_cmd = f"DURATION={duration}\n" if metadata else ""
                 if await self.send_cli_command(f"{duration_cmd}PROGRESS={progress}"):
                     self._last_progress_sent = progress
+                    self._last_progress_sent_at = time.time()
 
         if artwork_url is not None:
             if defer_artwork_followup:
@@ -1394,10 +1415,16 @@ class AirPlayStream:
 
     def _parse_remote_event(self, line: str) -> None:
         """Dispatch a normalized remote command reported by cliairplay."""
-        event = line.removeprefix("[EVENT] remote command=").strip()
-        command_value, _, arguments = event.partition(" ")
+        parts = line.removeprefix("[EVENT] remote command=").split()
+        if not parts:
+            self.player.logger.warning("Ignoring an empty cliairplay remote command")
+            return
+        command_value, *arguments = parts
+        if command_value == AirPlayRemoteCommand.SEEK:
+            self._parse_remote_seek(arguments)
+            return
         if command_value == AirPlayRemoteCommand.SKIP:
-            self._parse_remote_skip(arguments.split())
+            self._parse_remote_skip(arguments)
             return
         try:
             command = AirPlayRemoteCommand(command_value)
@@ -1434,6 +1461,26 @@ class AirPlayStream:
         self._remote_commands_suppressed = 0
         prov = cast("AirPlayProvider", self.prov)
         prov.handle_remote_command(self.player, command)
+
+    def _parse_remote_seek(self, arguments: list[str]) -> None:
+        """Dispatch a scrub on the receiver; the provider lets a drag settle first."""
+        fields = dict(argument.partition("=")[::2] for argument in arguments)
+        position_ms = fields.get("position_ms", "")
+        if not position_ms.isdigit():
+            self.player.logger.warning("Ignoring a remote seek without a position")
+            return
+        # MediaRemote re-sends an unfulfilled command at ~10 Hz (see the storm guard
+        # in _parse_remote_event); a repeat of the same target is not a new scrub,
+        # for as long as the repeats keep coming
+        now = time.monotonic()
+        last_target, last_at = self._remote_seek_last
+        self._remote_seek_last = (position_ms, now)
+        if position_ms == last_target and now - last_at < AIRPLAY_REMOTE_SEEK_REPEAT_SECONDS:
+            return
+        prov = cast("AirPlayProvider", self.prov)
+        prov.handle_remote_command(
+            self.player, AirPlayRemoteCommand.SEEK, position_ms=int(position_ms)
+        )
 
     def _parse_remote_skip(self, arguments: list[str]) -> None:
         """Dispatch a skip forward or back asked of the receiver."""
@@ -1882,7 +1929,24 @@ class AirPlayStream:
             and state_media.queue_item_id == metadata.queue_item_id
         ):
             return state_media
+        # A live source only names itself on the session media ("Spotify Connect
+        # (Kitchen)"); the state media carries the track it plays right now.
+        if (
+            metadata is not None
+            and metadata.media_type == MediaType.AUDIO_SOURCE
+            and state_media is not None
+            and not state_media.queue_item_id
+            and state_media.title
+        ):
+            return state_media
         return metadata
+
+    def _receiver_progress(self) -> float:
+        """Return where the receiver's own progress is now, counted on from the last one sent."""
+        last = self._last_progress_sent or 0
+        if self.player.playback_state != PlaybackState.PLAYING:
+            return last
+        return last + max(0.0, time.time() - self._last_progress_sent_at)
 
     async def _send_start_progress_anchor(self, audible_unix_ms: int, generation: int) -> None:
         """
@@ -1908,9 +1972,10 @@ class AirPlayStream:
                 or not self.connected
             ):
                 return
-            progress = int(self._start_position + max(0, cli_clock_time(clock) - audible))
+            progress = round(self._start_position + max(0, cli_clock_time(clock) - audible))
             if await self.send_cli_command(f"PROGRESS={progress}"):
                 self._last_progress_sent = progress
+                self._last_progress_sent_at = time.time()
 
     async def _send_current_metadata(
         self, send_artwork: bool = True, defer_artwork_followup: bool = False
@@ -1925,7 +1990,7 @@ class AirPlayStream:
         metadata = self._current_metadata()
         if not metadata:
             return
-        progress = int(metadata.corrected_elapsed_time or 0)
+        progress = media_progress(metadata, self.player.playback_state == PlaybackState.PLAYING)
         await self.send_metadata(
             progress,
             metadata,

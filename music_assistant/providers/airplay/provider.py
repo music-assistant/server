@@ -44,6 +44,7 @@ from music_assistant.models.player_provider import PlayerProvider
 
 from .constants import (
     AIRPLAY_DISCOVERY_TYPE,
+    AIRPLAY_REMOTE_SEEK_SETTLE_SECONDS,
     AIRPLAY_VOLUME_MUTE,
     CLI_PROBLEM_MARKERS,
     COMPANION_DISCOVERY_TYPE,
@@ -213,6 +214,7 @@ class AirPlayProvider(PlayerProvider):
         self,
         player: AirPlayPlayer,
         command: AirPlayRemoteCommand,
+        position_ms: int | None = None,
         interval_ms: int | None = None,
     ) -> None:
         """
@@ -220,6 +222,7 @@ class AirPlayProvider(PlayerProvider):
 
         :param player: The player whose receiver sent the command.
         :param command: The command received.
+        :param position_ms: The target of a seek, in milliseconds.
         :param interval_ms: The distance of a skip, in milliseconds; negative skips back.
         """
         # a speaker of a set controls its set
@@ -249,6 +252,14 @@ class AirPlayProvider(PlayerProvider):
                 self.mass.create_task(self.mass.players.cmd_next_track(player_id))
             case AirPlayRemoteCommand.PREVIOUS:
                 self.mass.create_task(self.mass.players.cmd_previous_track(player_id))
+            case AirPlayRemoteCommand.SEEK if position_ms is not None:
+                self.mass.call_later(
+                    AIRPLAY_REMOTE_SEEK_SETTLE_SECONDS,
+                    self.mass.players.cmd_seek,
+                    player_id,
+                    round(position_ms / 1000),
+                    task_id=f"airplay_remote_seek_{player_id}",
+                )
             case AirPlayRemoteCommand.SKIP if interval_ms:
                 self.mass.create_task(
                     self.mass.players.cmd_skip(player_id, round(interval_ms / 1000))

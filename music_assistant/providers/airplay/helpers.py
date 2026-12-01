@@ -24,6 +24,7 @@ from .constants import AIRPLAY_BUFFER_DEPTH_DEFAULTS, AIRPLAY_DISCOVERY_TYPE
 
 if TYPE_CHECKING:
     from music_assistant_models.config_entries import PlayerConfig
+    from music_assistant_models.player import PlayerMedia
     from zeroconf.asyncio import AsyncServiceInfo
 
     from music_assistant.helpers.timeline_clock import TimelineClock
@@ -585,3 +586,19 @@ def _parse_stereo_pair(discovery_info: AsyncServiceInfo) -> SetMembership | None
         name=get_decoded_property(discovery_info, "gpn") or None,
         kind=SetKind.STEREO_PAIR,
     )
+
+
+def media_progress(media: PlayerMedia, playing: bool) -> int:
+    """
+    Return the position of the media in whole seconds, counted on only while it plays.
+
+    corrected_elapsed_time counts on from the last update whether or not the media played
+    since, so a player that still shows paused (a resume the receiver has not confirmed
+    yet) would add the whole pause to the position it sends.
+
+    :param media: The media whose position to return.
+    :param playing: Whether the player plays it.
+    """
+    if not playing and isinstance(media.elapsed_time, (int, float)):
+        return round(media.elapsed_time)
+    return round(media.corrected_elapsed_time or 0)

@@ -13,7 +13,7 @@ from typing import Any, cast
 from unittest.mock import ANY, AsyncMock, MagicMock, call, patch
 
 import pytest
-from music_assistant_models.enums import ContentType, PlaybackState
+from music_assistant_models.enums import ContentType, MediaType, PlaybackState
 from music_assistant_models.errors import PlayerCommandFailed
 from music_assistant_models.media_items import AudioFormat
 
@@ -805,8 +805,13 @@ async def test_stdout_reader_dispatches_remote_events_once() -> None:
     player = _make_player()
     stream = AirPlayStream(player)
     process = MagicMock()
-    commands = [c for c in AirPlayRemoteCommand if c is not AirPlayRemoteCommand.SKIP]
+    commands = [
+        c
+        for c in AirPlayRemoteCommand
+        if c not in (AirPlayRemoteCommand.SEEK, AirPlayRemoteCommand.SKIP)
+    ]
     output = "".join(f"[EVENT] remote command={command}\n" for command in commands)
+    output += "[EVENT] remote command=seek position_ms=83250\n"
     output += "[EVENT] remote command=skip interval_ms=30000\n"
     process.read = AsyncMock(side_effect=[output.encode(), b""])
     stream._cli_proc = process
@@ -815,49 +820,70 @@ async def test_stdout_reader_dispatches_remote_events_once() -> None:
 
     assert player.provider.handle_remote_command.call_args_list == [
         *(call(player, command) for command in commands),
+        call(player, AirPlayRemoteCommand.SEEK, position_ms=83250),
         call(player, AirPlayRemoteCommand.SKIP, interval_ms=30000),
     ]
 
 
-@pytest.mark.parametrize("interval_ms", [30000, -30000])
-def test_parse_remote_skip(interval_ms: int) -> None:
-    """A skip asked of the receiver is dispatched with its distance, negative for a skip back."""
-    player = _make_player()
-    stream = AirPlayStream(player)
-
-    stream._parse_remote_event(f"[EVENT] remote command=skip interval_ms={interval_ms}")
-
-    player.provider.handle_remote_command.assert_called_once_with(
-        player, AirPlayRemoteCommand.SKIP, interval_ms=interval_ms
-    )
-
-
-@pytest.mark.parametrize("arguments", ["", " interval_ms=x", " interval_ms=0"])
-def test_parse_remote_skip_without_an_interval_is_ignored(
-    arguments: str, caplog: pytest.LogCaptureFixture
+def test_parse_remote_seek_without_a_position_is_ignored(
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """A skip reported without a usable interval is ignored with a warning."""
+    """A scrub reported without a usable position is ignored with a warning."""
     player = _make_player()
     stream = AirPlayStream(player)
 
     with caplog.at_level(logging.WARNING):
-        stream._parse_remote_event(f"[EVENT] remote command=skip{arguments}")
+        stream._parse_remote_event("[EVENT] remote command=seek position_ms=x")
+        stream._parse_remote_event("[EVENT] remote command=seek")
 
     player.provider.handle_remote_command.assert_not_called()
-    assert "Ignoring a remote skip without an interval" in caplog.text
+    assert caplog.text.count("Ignoring a remote seek without a position") == 2
 
 
-def test_a_repeated_remote_skip_is_dispatched_each_time() -> None:
-    """Two skips of the same length are two commands, however close together."""
+def test_an_empty_remote_command_is_ignored(caplog: pytest.LogCaptureFixture) -> None:
+    """An empty remote command line is ignored, so the stdout reader keeps going."""
     player = _make_player()
     stream = AirPlayStream(player)
 
-    for _ in range(2):
-        stream._parse_remote_event("[EVENT] remote command=skip interval_ms=30000")
+    with caplog.at_level(logging.WARNING):
+        stream._parse_remote_event("[EVENT] remote command=")
+        stream._parse_remote_event("[EVENT] remote command=   ")
+
+    player.provider.handle_remote_command.assert_not_called()
+    assert caplog.text.count("Ignoring an empty cliairplay remote command") == 2
+
+
+def test_a_repeated_remote_seek_is_dispatched_once() -> None:
+    """A receiver re-sending the same seek target is not a new scrub."""
+    player = _make_player()
+    stream = AirPlayStream(player)
+
+    for _ in range(3):
+        stream._parse_remote_event("[EVENT] remote command=seek position_ms=83250")
+    stream._parse_remote_event("[EVENT] remote command=seek position_ms=90000")
 
     assert player.provider.handle_remote_command.call_args_list == [
-        call(player, AirPlayRemoteCommand.SKIP, interval_ms=30000),
-        call(player, AirPlayRemoteCommand.SKIP, interval_ms=30000),
+        call(player, AirPlayRemoteCommand.SEEK, position_ms=83250),
+        call(player, AirPlayRemoteCommand.SEEK, position_ms=90000),
+    ]
+
+
+def test_a_remote_seek_that_keeps_repeating_is_dispatched_once() -> None:
+    """A receiver that keeps re-sending a seek target is ignored until it stops."""
+    player = _make_player()
+    stream = AirPlayStream(player)
+
+    # five reports 0.3 s apart, then the same target once more after a pause
+    with patch(
+        "music_assistant.providers.airplay.stream.time.monotonic",
+        side_effect=[10.0, 10.3, 10.6, 10.9, 11.2, 12.0],
+    ):
+        for _ in range(6):
+            stream._parse_remote_event("[EVENT] remote command=seek position_ms=83250")
+
+    assert player.provider.handle_remote_command.call_args_list == [
+        call(player, AirPlayRemoteCommand.SEEK, position_ms=83250),
+        call(player, AirPlayRemoteCommand.SEEK, position_ms=83250),
     ]
 
 
@@ -3857,6 +3883,20 @@ def test_current_metadata_without_queue_item_never_swaps_sources() -> None:
     assert stream._current_metadata() is session_media
 
 
+def test_current_metadata_of_a_live_source_is_what_it_plays() -> None:
+    """A live source names only itself on the session media: the track playing is pushed."""
+    player = _make_player()
+    stream = AirPlayStream(player)
+    session_media = MagicMock(
+        queue_item_id=None, media_type=MediaType.AUDIO_SOURCE, title="Spotify Connect (Kitchen)"
+    )
+    stream.session = MagicMock(media=session_media)
+    track = MagicMock(queue_item_id=None, title="The World Is Crowded")
+    player.player.current_media = track
+
+    assert stream._current_metadata() is track
+
+
 @pytest.mark.asyncio
 async def test_deferred_artwork_followup_does_not_block_the_metadata_push() -> None:
     """
@@ -5029,3 +5069,84 @@ async def test_the_stereo_pair_losing_the_stream_of_its_first_homepod_stops() ->
         await stream._stderr_reader()
 
     pair.provider.mass.create_task.assert_any_call("stop-coro")
+
+
+@pytest.mark.parametrize(
+    ("state", "progress", "resent"),
+    [
+        # the receiver counted on to 13 meanwhile: a source back at 10 is corrected
+        (PlaybackState.PLAYING, 10, True),
+        # the receiver counted on to 13 by itself: nothing to correct
+        (PlaybackState.PLAYING, 13, False),
+        # a paused receiver does not count on
+        (PlaybackState.PAUSED, 10, False),
+    ],
+    ids=["playing_drifted", "playing_in_step", "paused_in_step"],
+)
+async def test_progress_is_resent_against_the_receivers_own_count(
+    state: PlaybackState, progress: int, resent: bool
+) -> None:
+    """
+    A receiver counts on from the last progress it was sent; only drift from that is resent.
+
+    :param state: The player's playback state.
+    :param progress: The progress of the update.
+    :param resent: Whether the update reaches the receiver.
+    """
+    stream = AirPlayStream(_make_player())
+    stream._cli_proc = _make_cli_proc()
+    cast("MagicMock", stream.player).playback_state = state
+    stream._last_progress_sent = 10
+    stream._last_progress_sent_at = 1000.0
+    with (
+        patch.object(stream, "send_cli_command", new_callable=AsyncMock) as send,
+        patch("music_assistant.providers.airplay.stream.time.time", return_value=1003.0),
+    ):
+        await stream.send_metadata(progress, None)
+
+    if resent:
+        send.assert_awaited_once_with(f"PROGRESS={progress}")
+    else:
+        send.assert_not_awaited()
+
+
+@pytest.mark.parametrize("interval_ms", [30000, -30000])
+def test_parse_remote_skip(interval_ms: int) -> None:
+    """A skip asked of the receiver is dispatched with its distance, negative for a skip back."""
+    player = _make_player()
+    stream = AirPlayStream(player)
+
+    stream._parse_remote_event(f"[EVENT] remote command=skip interval_ms={interval_ms}")
+
+    player.provider.handle_remote_command.assert_called_once_with(
+        player, AirPlayRemoteCommand.SKIP, interval_ms=interval_ms
+    )
+
+
+@pytest.mark.parametrize("arguments", ["", " interval_ms=x", " interval_ms=0"])
+def test_parse_remote_skip_without_an_interval_is_ignored(
+    arguments: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A skip reported without a usable interval is ignored with a warning."""
+    player = _make_player()
+    stream = AirPlayStream(player)
+
+    with caplog.at_level(logging.WARNING):
+        stream._parse_remote_event(f"[EVENT] remote command=skip{arguments}")
+
+    player.provider.handle_remote_command.assert_not_called()
+    assert "Ignoring a remote skip without an interval" in caplog.text
+
+
+def test_a_repeated_remote_skip_is_dispatched_each_time() -> None:
+    """Two skips of the same length are two commands, however close together."""
+    player = _make_player()
+    stream = AirPlayStream(player)
+
+    for _ in range(2):
+        stream._parse_remote_event("[EVENT] remote command=skip interval_ms=30000")
+
+    assert player.provider.handle_remote_command.call_args_list == [
+        call(player, AirPlayRemoteCommand.SKIP, interval_ms=30000),
+        call(player, AirPlayRemoteCommand.SKIP, interval_ms=30000),
+    ]
