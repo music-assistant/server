@@ -41,6 +41,14 @@ CONF_AUDIO_QUALITY = "audio_quality"
 # Whether Spotify's own loudness normalization is used instead of MA's. Only
 # meaningful on the soloist backend: librespot hands over the untouched file.
 CONF_SPOTIFY_NORMALIZATION = "spotify_normalization"
+# Whether playback takes the account over from a device outside Music Assistant when no
+# other source can play the item. Only meaningful on the soloist backend: librespot
+# fetches each item on its own and never takes the account over.
+CONF_PLAYING_ELSEWHERE = "playing_elsewhere"
+PLAYING_ELSEWHERE_TAKE_OVER = "take_over"
+PLAYING_ELSEWHERE_LEAVE_PLAYING = "leave_playing"
+# seconds a playback start waits for Spotify to say where the account plays
+PLAYING_ELSEWHERE_TIMEOUT = 2
 # The playback session registers under this name, so it shows up as a device in
 # the user's Spotify apps for as long as Music Assistant is playing. Deliberately
 # not plain "Music Assistant": that is what the Spotify Connect provider calls

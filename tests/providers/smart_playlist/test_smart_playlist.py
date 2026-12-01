@@ -1100,6 +1100,7 @@ def _radio_track(item_id: str, duration: int = 200) -> MagicMock:
     track.uri = f"test://track/{item_id}"
     track.name = f"Track {item_id}"
     track.duration = duration
+    track.metadata.popularity = None
     return track
 
 
@@ -1242,7 +1243,7 @@ async def test_tracks_from_seeds_single_batch_meets_dynamic_target() -> None:
 
 @pytest.mark.asyncio
 async def test_tracks_from_seeds_accumulates_batches_for_large_target() -> None:
-    """Static: a single ~55-track batch can't fill a target of 100, so batches accumulate."""
+    """Static: a single ~30-track batch can't fill a target of 100, so batches accumulate."""
     mass = MagicMock()
     manifest = MagicMock()
     manifest.domain = "smart_playlist"
@@ -1315,8 +1316,6 @@ async def test_tracks_from_seeds_static_gets_headroom_above_target(
 @pytest.mark.asyncio
 async def test_tracks_from_seeds_survives_an_unproductive_radio_batch() -> None:
     """A batch that redraws only already-seen base tracks must not end accumulation."""
-    # this seed makes an early batch redraw only base tracks it has already used
-    random.seed(141)
     mass = MagicMock()
     manifest = MagicMock()
     manifest.domain = "smart_playlist"
@@ -1330,14 +1329,17 @@ async def test_tracks_from_seeds_survives_an_unproductive_radio_batch() -> None:
     ctrl.get = AsyncMock(return_value=seed)
     mass.music.get_controller = MagicMock(return_value=ctrl)
 
-    base_tracks = [_radio_track(f"base_{i}") for i in range(40)]
-    mass.player_queues.get_tracks_for_playback = AsyncMock(return_value=base_tracks)
+    # the second batch redraws the first batch's base tracks, whose few similar tracks the first
+    # batch already added in full, so it adds nothing; every later batch draws fresh base tracks
+    base_batches = [[_radio_track(f"base_{batch}_{i}") for i in range(5)] for batch in range(20)]
+    base_batches.insert(1, base_batches[0])
+    mass.player_queues.get_tracks_for_playback = AsyncMock(side_effect=base_batches)
     # a base track always yields the same similar tracks, so redraws dedupe like real Tracks do
     similar_by_base: dict[str, list[MagicMock]] = {}
 
     def _similar(item_id: str, _provider: str, **_kwargs: Any) -> list[MagicMock]:
         if item_id not in similar_by_base:
-            similar_by_base[item_id] = [_radio_track(f"{item_id}_sim_{i}") for i in range(25)]
+            similar_by_base[item_id] = [_radio_track(f"{item_id}_sim_{i}") for i in range(5)]
         return similar_by_base[item_id]
 
     mass.music.tracks.similar_tracks = AsyncMock(side_effect=_similar)
@@ -1903,6 +1905,13 @@ async def test_count_tracks_returns_count_and_duration(tmp_path: Any) -> None:
     result = await plugin.count_tracks(SmartPlaylistRules(limit=10).to_dict())
     assert result["count"] == 3
     assert result["duration_seconds"] == 600
+
+    # durations with a fraction add up to a total in whole seconds
+    for track in tracks:
+        track.duration = 200.4
+    result = await plugin.count_tracks(SmartPlaylistRules(limit=10).to_dict())
+    assert result["duration_seconds"] == 601
+    assert type(result["duration_seconds"]) is int
 
 
 # ---------------------------------------------------------------------------

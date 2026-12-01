@@ -2916,6 +2916,38 @@ async def test_metadata_line_breaks_are_replaced() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("duration", "queue_item_duration", "told"),
+    [(180, None, "180"), (180.0, None, "180"), (180.6, None, "180"), (60, 180.6, "180")],
+    ids=["whole", "whole_as_float", "fraction", "fraction_of_the_queue_item"],
+)
+async def test_metadata_duration_is_sent_in_whole_seconds(
+    duration: float, queue_item_duration: float | None, told: str
+) -> None:
+    """The receiver gets whole seconds, cut like the progress that is sent along with it."""
+    player = _make_player()
+    stream = AirPlayStream(player)
+    stream._cli_proc = _make_cli_proc()
+    metadata = MagicMock(
+        title="Track",
+        artist="Artist",
+        album="Album",
+        duration=duration,
+        queue_item_id="item1",
+        source_id="queue1" if queue_item_duration else None,
+        image_url=None,
+    )
+    player.provider.mass.player_queues.get_item.return_value = MagicMock(
+        streamdetails=None, duration=queue_item_duration
+    )
+
+    with patch.object(stream, "send_cli_command", new_callable=AsyncMock) as send_command:
+        await stream.send_metadata(None, metadata, send_artwork=False)
+
+    assert f"DURATION={told}" in send_command.await_args_list[0].args[0].splitlines()
+
+
+@pytest.mark.asyncio
 async def test_wait_for_connection_pushes_metadata_immediately() -> None:
     """
     Track metadata is pushed the instant the binary can receive it.
@@ -4648,6 +4680,24 @@ async def test_refused_connection_never_marks_the_password_invalid(code: str) ->
 
     stream._handle_status_line(f'[STATUS] error code={code} http=403 detail="refused"')
 
+    player.set_password_invalid.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_pairing_refusal_asks_to_retry_without_marking_the_password() -> None:
+    """A device that turns a pairing attempt away for now says nothing about a password."""
+    player = _make_player()
+    stream = AirPlayStream(player)
+    stream._handle_status_line('[STATUS] error code=pairing_refused http=0 detail="backoff"')
+    stream._process_ended.set()
+
+    with (
+        patch.object(stream, "_cli_proc", MagicMock()),
+        pytest.raises(PlayerCommandFailed) as err,
+    ):
+        await stream.wait_for_connection()
+
+    assert err.value.translation_key == "pairing_refused"
     player.set_password_invalid.assert_not_called()
 
 

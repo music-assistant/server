@@ -32,6 +32,23 @@ class VBANStatsReporter:
         self._stream_details = stream_details
         self._reset(stream_id, call_interval=5)
 
+    def update(self, instance_id: str, vban_bytes_len: int) -> None:
+        """Update stats."""
+        if not self._active or instance_id != self._stream_id:
+            return
+        self._packet_count += 1
+        self._kbytes_count += vban_bytes_len / 1024
+
+    def cancel(self, instance_id: str | None = None) -> None:
+        """Cancel stats reporter."""
+        if instance_id is not None and instance_id != self._stream_id:
+            return
+        self._active = False
+        self._stream_id = None
+        if self._handle:
+            self._handle.cancel()
+            self._handle = None
+
     def _reset(self, instance_id: str, call_interval: int | None = None) -> None:
         """Reset stats."""
         if not self._active or instance_id != self._stream_id:
@@ -45,13 +62,6 @@ class VBANStatsReporter:
             else self._report_interval
         )
         self._handle = self._loop.call_later(_interval, self._report_cb, instance_id)
-
-    def update(self, instance_id: str, vban_bytes_len: int) -> None:
-        """Update stats."""
-        if not self._active or instance_id != self._stream_id:
-            return
-        self._packet_count += 1
-        self._kbytes_count += vban_bytes_len / 1024
 
     def _report_cb(self, instance_id: str) -> None:
         """Report stats callback."""
@@ -81,13 +91,3 @@ class VBANStatsReporter:
         finally:
             if self._active and instance_id == self._stream_id:
                 self._reset(instance_id)
-
-    def cancel(self, instance_id: str | None = None) -> None:
-        """Cancel stats reporter."""
-        if instance_id is not None and instance_id != self._stream_id:
-            return
-        self._active = False
-        self._stream_id = None
-        if self._handle:
-            self._handle.cancel()
-            self._handle = None

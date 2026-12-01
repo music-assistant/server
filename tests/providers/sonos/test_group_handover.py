@@ -1,11 +1,15 @@
 """Tests for a Sonos speaker that leaves the sync group it leads while the group plays on."""
 
 import asyncio
+import copy
 import json
 import logging
-from collections.abc import AsyncGenerator, Callable, Coroutine
+import time
+from collections.abc import AsyncGenerator, AsyncIterator, Callable, Coroutine
+from contextlib import asynccontextmanager
+from functools import partial
 from typing import Any, cast
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch
 
 import pytest
 from aiosonos.client import SonosLocalApiClient
@@ -17,11 +21,14 @@ from music_assistant_models.enums import MediaType, PlaybackState
 from music_assistant_models.player import PlayerMedia
 from music_assistant_models.queue_item import QueueItem
 
+from music_assistant.constants import ATTR_GROUP_MEMBERS
 from music_assistant.models.player import Player
 from music_assistant.providers.sonos import player as player_module
 from music_assistant.providers.sonos.cloud_queue import SonosCloudQueue
 from music_assistant.providers.sonos.player import SonosPlayer
 from music_assistant.providers.sonos.provider import SonosPlayerProvider
+from music_assistant.providers.sync_group.player import SyncGroupPlayer
+from tests.common import virtual_loop_clock
 from tests.providers.sonos.test_cloud_queue import (
     QUEUE_ID,
     _FakeQueues,
@@ -32,6 +39,7 @@ from tests.providers.sonos.test_cloud_queue import (
     _set_playback_quality,
 )
 from tests.providers.sonos.test_player import _connected_player
+from tests.providers.sync_group.test_sync_group import _make_mock_mass, _make_sync_group
 
 HOUSEHOLD = "Sonos_household"
 # Kitchen leads; Bathroom joined it first and Study last, which Sonos lists the other way round
@@ -43,6 +51,7 @@ BATHROOM_GROUP = f"{BATHROOM}:401"
 KITCHEN_ALONE = f"{KITCHEN}:402"
 STUDY_GROUP = f"{STUDY}:403"
 BATHROOM_ALONE = f"{BATHROOM}:404"
+STUDY_ALONE = f"{STUDY}:405"
 # the queue of the player of Kitchen itself, which is what a group made by hand plays
 KITCHEN_QUEUE = f"pl_{KITCHEN}"
 GENERATION = 7
@@ -179,10 +188,20 @@ class _Household:
         )
         self.mass = MagicMock()
         self.mass.create_task.side_effect = self._create_task
+        # the sync group whose queue plays, which follows any speaker its session moves to
+        self.sync_group = MagicMock()
+        self.sync_group.on_session_moved = AsyncMock(return_value=True)
+        group_player = MagicMock(player_id=QUEUE_ID, own_protocol=self.sync_group)
+        self.mass.players.get_player.side_effect = {QUEUE_ID: group_player}.get
+        self.mass.players.get_player_lock.side_effect = self._lock
+        # the players whose playback lock was taken, in order
+        self.locked: list[str] = []
         # what Music Assistant started in the background
         self.tasks: list[asyncio.Task[None]] = []
         # what every speaker answers getGroups with, and answered before the last move
         self.grouping = self.grouping_before = SYNCED
+        # what a leader that leaves makes of the household, by leader
+        self.moves = dict(MOVES)
         # how often a speaker still answers with the grouping before the last move
         self.asked_too_early: dict[str, int] = {}
         # the speakers that answer nothing
@@ -274,10 +293,21 @@ class _Household:
         """Return the speaker the cloud queue answers the given path for."""
         return self.cloud_queue._speaker_for(path_id)
 
+    async def leave(self, leader: str = KITCHEN) -> None:
+        """
+        Let a leader leave its group by itself, as one that is taken out in the Sonos app.
+
+        :param leader: The speaker that leads the group.
+        """
+        await self._change_group(leader, self.moves[leader][0], [], [leader])
+        # it tells of the move well before it reports its new grouping
+        await asyncio.sleep(0)
+
     async def settle(self) -> None:
         """Deliver the groups event each speaker sends by itself, and let everything finish."""
         for speaker in self.speakers.values():
-            speaker.client._handle_groups_event(cast("Any", self.grouping))
+            # each speaker sends an event of its own: a client keeps what it is handed
+            speaker.client._handle_groups_event(cast("Any", copy.deepcopy(self.grouping)))
         for _ in range(50):
             await asyncio.sleep(0)
         await asyncio.gather(*self.tasks)
@@ -295,14 +325,20 @@ class _Household:
         self.tasks.append(task)
         return task
 
+    @asynccontextmanager
+    async def _lock(self, player_id: str) -> AsyncIterator[None]:
+        """Hold the playback lock of a player."""
+        self.locked.append(player_id)
+        yield
+
     async def _groups_of(self, player_id: str) -> dict[str, Any]:
         """Answer getGroups for a speaker."""
         if player_id in self.silent:
             await asyncio.Event().wait()
         if self.asked_too_early.get(player_id, 0) > 0:
             self.asked_too_early[player_id] -= 1
-            return self.grouping_before
-        return self.grouping
+            return copy.deepcopy(self.grouping_before)
+        return copy.deepcopy(self.grouping)
 
     async def _change_group(
         self, player_id: str, group_id: str, *_args: object, **kwargs: Any
@@ -311,7 +347,7 @@ class _Household:
         leader = self.speakers[player_id]
         if kwargs.get("player_ids_to_remove", [*_args, None, None][1]) != [player_id]:
             return {"_objectType": "groupInfo"}
-        old_group_id, grouping, new_coordinator = MOVES[player_id]
+        old_group_id, grouping, new_coordinator = self.moves[player_id]
         assert group_id == old_group_id
         self.grouping_before, self.grouping = self.grouping, grouping
         # the others play on, led by one of them, and the leader that left plays nothing
@@ -366,8 +402,6 @@ class _Household:
         )
         self.mass.streams = streams
         self.mass.player_queues = streams.mass.player_queues = self.queues
-        # no queue is a sync group's whose stream the speaker renders, unless it is told so
-        self.mass.players.get_player.return_value = None
         speaker.mass = self.mass
         speaker._protocol_id = player_id
         speaker._attr_name = player_id
@@ -460,6 +494,7 @@ def _kept(speaker: SonosPlayer) -> dict[str, object]:
         "version": speaker.cloud_queue_version,
         "generation": speaker.cloud_queue_item_generation,
         "window_item_ids": speaker._window_item_ids,
+        "window_open_end": speaker._window_open_end,
         "served_bindings": speaker._served_bindings,
     }
 
@@ -471,6 +506,7 @@ CLEAN: dict[str, object] = {
     "version": 12.5,
     "generation": GENERATION + 1,
     "window_item_ids": {},
+    "window_open_end": None,
     "served_bindings": {},
 }
 
@@ -550,6 +586,21 @@ async def test_a_leader_that_steps_out_hands_its_cloud_queue_to_the_new_coordina
     assert kept["served_bindings"]
     assert _kept(home.kitchen) == CLEAN
     assert home.study.cloud_queue_id is None
+
+
+async def test_the_new_coordinator_answers_for_the_item_after_the_window_the_group_read(
+    home: _Household,
+) -> None:
+    """Test the speaker that takes the group over knows where the window it holds goes on."""
+    items = home.queues._queues[QUEUE_ID].items
+    items.extend(_make_media_queue_item(f"track{i}", MediaType.TRACK) for i in range(3, 13))
+    await home.window(QUEUE_ID, f"track0@{GENERATION}")
+
+    await _step_out(home)
+
+    assert home.bathroom.has_received_next_item(items[11])
+    assert not home.bathroom.has_received_next_item(items[12])
+    assert _kept(home.kitchen) == CLEAN
 
 
 async def test_the_new_coordinator_forgets_a_flow_stream_it_played_itself(
@@ -678,17 +729,55 @@ async def test_a_hand_over_right_after_a_change_of_track_takes_the_new_item_over
     assert home.bathroom.elapsed_time == pytest.approx(25, abs=1)
 
 
-async def test_a_position_reported_for_the_next_item_is_taken(home: _Household) -> None:
-    """Test the new coordinator's reports count again from the track that follows."""
-    await _step_out(home)
+@pytest.mark.parametrize(
+    ("leaves", "final", "update", "position"),
+    [
+        ("removed in Music Assistant", 53985, 5041, 9.49),
+        ("taken out in the Sonos app", 48451, 1703, 14.14),
+    ],
+)
+async def test_the_position_in_the_track_after_a_late_hand_over_is_not_what_the_speaker_counted(
+    home: _Household, leaves: str, final: int, update: int, position: float
+) -> None:
+    """
+    Test a speaker that took over at the end of a track is not believed in the next one either.
+
+    :param leaves: How the leader left the group, shortly before the end of its track.
+    :param final: The position in the last report on that track, in milliseconds.
+    :param update: The position in the report on the track that follows, in milliseconds.
+    :param position: Where the speaker is in the track that follows by then, in seconds.
+    """
+    ending, following = f"track0@{GENERATION}", f"track1@{GENERATION}"
+    _report(home.kitchen, named=ending, position_in=ending, seconds=177)
+    if leaves == "removed in Music Assistant":
+        await _step_out(home)
+    else:
+        await home.leave()
     await home.settle()
-    group = home.bathroom.group_controller
-    group._playback_metadata_data = cast("Any", _metadata(QUEUE_ID, "track1"))
-    home.bathroom.on_player_event(None)
+    # the track that follows plays, and the playback status has where the speaker is in it
+    _report(home.bathroom, named=following, position_in=following, seconds=position)
+    reported_at = home.bathroom.elapsed_time_last_updated
 
-    await home.report_position(QUEUE_ID, f"track1@{GENERATION}", 7)
+    await _time_played(home, {"type": "final", "id": ending, "positionMillis": final})
+    # what it played since it went over to its own download of that track
+    await _time_played(home, {"type": "update", "id": following, "positionMillis": update})
 
-    assert home.bathroom.elapsed_time == 7
+    assert home.bathroom.current_media is not None
+    assert home.bathroom.current_media.queue_item_id == "track1"
+    assert home.bathroom.elapsed_time == pytest.approx(position, abs=1)
+    assert home.bathroom.elapsed_time_last_updated == reported_at
+
+
+async def test_a_speaker_that_loaded_the_queue_itself_is_believed_on_the_position(
+    home: _Household,
+) -> None:
+    """Test the reports of a speaker that counts from the start of a track set the position."""
+    following = f"track1@{GENERATION}"
+    _report(home.kitchen, named=following, position_in=following, seconds=9.49)
+
+    await _time_played(home, {"type": "update", "id": following, "positionMillis": 5041})
+
+    assert home.kitchen.elapsed_time == 5.041
 
 
 async def test_a_position_reported_after_a_new_load_is_taken(home: _Household) -> None:
@@ -714,6 +803,80 @@ async def test_a_position_reported_after_a_new_load_is_taken(home: _Household) -
     assert home.bathroom.elapsed_time == 7
 
 
+def _report(speaker: SonosPlayer, *, named: str, position_in: str, seconds: float) -> None:
+    """
+    Let the group a speaker leads report a position and the item it names.
+
+    :param speaker: The speaker that leads the group.
+    :param named: The id of the item its metadata names, as the speaker reports it.
+    :param position_in: The id of the item its playback status has the position of.
+    :param seconds: The position its playback status reports.
+    """
+    group = speaker.group_controller
+    group._playback_status_data = cast(
+        "Any", {**PLAYING, "itemId": position_in, "positionMillis": seconds * 1000}
+    )
+    group._playback_status_last_updated = time.time()
+    item_id, generation = named.split("@")
+    group._playback_metadata_data = cast("Any", _metadata(QUEUE_ID, item_id, int(generation)))
+    speaker.on_player_event(None)
+
+
+async def _time_played(home: _Household, *items: dict[str, Any]) -> None:
+    """
+    Let the speakers that play the queue of the group send a report on what they played.
+
+    :param home: The household.
+    :param items: The items of the report, as a speaker sends them.
+    """
+    request = MagicMock()
+    request.path = f"/sonos_queue/{QUEUE_ID}/v2.3/timePlayed"
+    request.json = AsyncMock(return_value={"items": list(items)})
+    assert (await home.cloud_queue.handle_request(request)).status == 204
+
+
+@pytest.mark.parametrize("handed_over", [False, True])
+async def test_a_position_in_an_item_the_speaker_does_not_name_yet_is_not_in_the_one_it_names(
+    home: _Household, handed_over: bool
+) -> None:
+    """Test the position of the next track is not read as one in the track that ends."""
+    if handed_over:
+        await _step_out(home)
+        await home.settle()
+    leader = home.bathroom if handed_over else home.kitchen
+    ending, following = f"track0@{GENERATION}", f"track1@{GENERATION}"
+    _report(leader, named=ending, position_in=ending, seconds=118)
+    reported_at = leader.elapsed_time_last_updated
+
+    # the speaker moved on: the position comes first, the item it is in after it
+    _report(leader, named=ending, position_in=following, seconds=3)
+
+    assert leader.current_media is not None
+    assert leader.current_media.queue_item_id == "track0"
+    assert leader.elapsed_time == pytest.approx(118, abs=1)
+    assert leader.elapsed_time_last_updated == reported_at
+
+    _report(leader, named=following, position_in=following, seconds=4)
+
+    assert leader.current_media.queue_item_id == "track1"
+    assert leader.elapsed_time == pytest.approx(4, abs=1)
+    assert leader.elapsed_time_last_updated != reported_at
+
+
+async def test_a_position_in_a_new_load_is_taken_before_the_speaker_names_an_item_of_it(
+    home: _Household,
+) -> None:
+    """Test a seek shows at once, also on a speaker that names the new load seconds later."""
+    leader = home.kitchen
+    replaced, loaded = f"track0@{GENERATION}", f"track0@{GENERATION + 1}"
+    _report(leader, named=replaced, position_in=replaced, seconds=20)
+    leader.cloud_queue_item_generation = GENERATION + 1
+
+    _report(leader, named=replaced, position_in=loaded, seconds=90)
+
+    assert leader.elapsed_time == pytest.approx(90, abs=1)
+
+
 async def test_a_step_out_stops_nothing_and_loads_nothing(home: _Household) -> None:
     """Test the leader only leaves its group, also once the speakers report the move themselves."""
     await _step_out(home)
@@ -728,15 +891,334 @@ async def test_a_step_out_stops_nothing_and_loads_nothing(home: _Household) -> N
     assert home.bathroom.group_queue_id == QUEUE_ID
 
 
-async def test_a_move_made_outside_music_assistant_still_stops_the_group(home: _Household) -> None:
-    """Test a group that the speakers moved themselves is not played on by Music Assistant."""
-    await home.apis[KITCHEN].groups.modify_group_members(KITCHEN_GROUP, [], [KITCHEN])
+async def test_a_group_whose_leader_left_outside_music_assistant_plays_on(
+    home: _Household,
+) -> None:
+    """Test the sync group follows the member the speakers moved it to, and nothing is stopped."""
+    await home.window(QUEUE_ID, f"track0@{GENERATION}")
+    home.kitchen.on_queue_position_served(0, "track0")
+    kept = _kept(home.kitchen)
+
+    await home.leave()
     await home.settle()
 
+    assert all(home.commands(player_id) == [] for player_id in home.speakers)
+    assert _kept(home.bathroom) == kept
+    assert _kept(home.kitchen) == CLEAN
+    home.sync_group.on_session_moved.assert_awaited_once_with(home.kitchen, home.bathroom)
+    assert home.locked == [QUEUE_ID]
+    assert home.bathroom.playback_state == PlaybackState.PLAYING
+    assert home.bathroom.current_media is not None
+    assert home.bathroom.current_media.queue_item_id == "track0"
+    assert home.bathroom.group_members == [BATHROOM, STUDY]
+    assert home.kitchen.playback_state == PlaybackState.IDLE
+    assert home.kitchen.current_media is None
+    assert home.kitchen.group_members == []
+    assert home.kitchen._stepping_out is False
+    # only the hand-over of this move
     assert len(home.tasks) == 1
+
+
+async def test_the_member_the_speakers_chose_answers_for_the_queue_at_once(
+    home: _Household,
+) -> None:
+    """Test the member is served its part of the track before any speaker was asked a thing."""
+    item_id = f"track0@{GENERATION}"
+    window = await home.window(QUEUE_ID, item_id)
+    kept = _kept(home.kitchen)
+
+    await home.leave()
+
+    assert not home.tasks[0].done()
+    assert home.serving(QUEUE_ID) is home.bathroom
+    assert _kept(home.bathroom) == kept
+    assert await home.window(QUEUE_ID, item_id) == window
+    for api in home.apis.values():
+        api.groups.get_groups.assert_not_awaited()
+
+
+async def test_the_leader_that_left_reports_nothing_until_the_group_follows_the_member(
+    home: _Household,
+) -> None:
+    """Test the sync group is told of its new leader before the old one reports to be idle."""
+    told, go_on = asyncio.Event(), asyncio.Event()
+
+    async def _follow(*_args: object) -> bool:
+        told.set()
+        await go_on.wait()
+        return True
+
+    home.sync_group.on_session_moved.side_effect = _follow
+
+    await home.leave()
+    for speaker in home.speakers.values():
+        speaker.client._handle_groups_event(cast("Any", home.grouping))
+    async with asyncio.timeout(2):
+        await told.wait()
+
+    # its own connection has it alone and idle by now
+    assert home.kitchen.client.player.group_members == [KITCHEN]
+    assert home.reports[KITCHEN] == []
+    assert home.reports[BATHROOM]
+    assert set(home.reports[BATHROOM]) == {(PlaybackState.PLAYING, "track0")}
+    go_on.set()
+    await home.settle()
+    assert set(home.reports[KITCHEN]) == {(PlaybackState.IDLE, None)}
+    assert set(home.reports[BATHROOM]) == {(PlaybackState.PLAYING, "track0")}
+
+
+async def test_a_member_that_does_not_report_the_role_in_time_leads_the_group_all_the_same(
+    home: _Household, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Test the sync group is told of the member that holds its queue once the wait is over."""
+    monkeypatch.setattr(player_module, "GROUPS_POLL_INTERVAL", 0.01, raising=False)
+    monkeypatch.setattr(player_module, "MOVED_GROUP_TIMEOUT", 0.1)
+    home.asked_too_early[BATHROOM] = 1000
+
+    await home.leave()
+    await asyncio.gather(*home.tasks)
+
+    assert not home.bathroom.client.player.is_coordinator
+    home.sync_group.on_session_moved.assert_awaited_once_with(home.kitchen, home.bathroom)
+    assert home.serving(QUEUE_ID) is home.bathroom
+    assert home.commands(BATHROOM) == []
+    assert home.kitchen._stepping_out is False
+    assert home.kitchen.playback_state == PlaybackState.IDLE
+
+
+async def test_the_member_that_took_the_group_over_is_followed_in_its_turn(
+    home: _Household,
+) -> None:
+    """Test a second leader that leaves by itself hands the group over the same way."""
+    kept = _kept(home.kitchen)
+    await home.leave()
+    await home.settle()
+
+    await home.leave(BATHROOM)
+    await home.settle()
+
+    assert _kept(home.study) == kept
+    assert [call.args for call in home.sync_group.on_session_moved.await_args_list] == [
+        (home.kitchen, home.bathroom),
+        (home.bathroom, home.study),
+    ]
+    assert home.study.playback_state == PlaybackState.PLAYING
+    assert home.bathroom.playback_state == PlaybackState.IDLE
+    assert all(home.commands(player_id) == [] for player_id in home.speakers)
+
+
+@pytest.mark.parametrize(
+    "state",
+    [
+        "gets its tracks as flac",
+        "paused",
+        "the sync group does not follow",
+    ],
+)
+async def test_a_move_made_outside_music_assistant_still_stops_the_group(
+    make_home: Callable[..., _Household], state: str
+) -> None:
+    """Test only a sync group that plays a file on is followed; any other one stops as before."""
+    home = make_home(
+        "lossless_compressed" if state == "gets its tracks as flac" else "lossless_uncompressed"
+    )
+    if state == "paused":
+        home.kitchen.group_controller._playback_status_data = cast(
+            "Any", {**PLAYING, "playbackState": "PLAYBACK_STATE_PAUSED"}
+        )
+    elif state == "the sync group does not follow":
+        home.sync_group.on_session_moved.return_value = False
+
+    await home.leave()
+    await home.settle()
+
     assert home.commands(BATHROOM) == STOP
     assert home.kitchen.group_queue_id is None
     assert home.bathroom.group_queue_id is None
+    assert home.kitchen._stepping_out is False
+    if state != "the sync group does not follow":
+        home.sync_group.on_session_moved.assert_not_awaited()
+        assert len(home.tasks) == 1
+
+
+@pytest.mark.parametrize("state", ["paused", "the sync group does not follow"])
+async def test_a_move_that_is_not_followed_after_a_hand_over_stops_the_speaker_it_went_to(
+    home: _Household, monkeypatch: pytest.MonkeyPatch, state: str
+) -> None:
+    """Test the speaker is stopped without a groups event of its own, and no speaker keeps the queue."""
+    monkeypatch.setattr(player_module, "GROUPS_POLL_INTERVAL", 0.01, raising=False)
+    monkeypatch.setattr(player_module, "MOVED_GROUP_TIMEOUT", 1)
+    await home.leave()
+    # the queue names its next track while the group changes hands
+    await home.kitchen.enqueue_next_media(
+        PlayerMedia(
+            uri="library://track/1",
+            media_type=MediaType.TRACK,
+            source_id=QUEUE_ID,
+            queue_item_id="track1",
+            queue_session_id="session",
+        )
+    )
+    await home.settle()
+    assert home.serving(QUEUE_ID) is home.bathroom
+    if state == "paused":
+        home.bathroom.group_controller._playback_status_data = cast(
+            "Any", {**PLAYING, "playbackState": "PLAYBACK_STATE_PAUSED"}
+        )
+    else:
+        home.sync_group.on_session_moved.return_value = False
+
+    await home.leave(BATHROOM)
+    # the speaker that took over sends no groups event of its own
+    await asyncio.gather(*home.tasks)
+
+    assert home.commands(STUDY) == STOP
+    for speaker in home.speakers.values():
+        assert speaker.cloud_queue_id is None
+        assert speaker.group_queue_id is None
+    assert home.serving(QUEUE_ID) is None
+
+
+def _real_sync_group(home: _Household, *members: str, dynamic: bool = True) -> SyncGroupPlayer:
+    """
+    Put a real sync group behind the queue of a household, led by Kitchen.
+
+    The group is told of what its members report, as the players controller tells it.
+
+    :param home: The household.
+    :param members: The speakers that are members of the group, its leader first.
+    :param dynamic: Whether the members of the group can change.
+    """
+    mass = _make_mock_mass()
+    member_ids = [f"pl_{player_id}" for player_id in members]
+    group = _make_sync_group(mass, dynamic=dynamic, members=member_ids)
+    group.update_state = MagicMock()  # type: ignore[method-assign, misc]
+    group._schedule_idle_grace_timer = MagicMock()  # type: ignore[method-assign]
+    held: dict[str, list[str]] = {}
+
+    def _held_by(speaker: SonosPlayer) -> list[str]:
+        return [f"pl_{player_id}" for player_id in speaker.group_members]
+
+    def _tell_group(speaker: SonosPlayer, report: Callable[[], None]) -> None:
+        report()
+        player_id = f"pl_{speaker.protocol_id}"
+        previous, current = held[player_id], _held_by(speaker)
+        held[player_id] = current
+        if player_id in group.group_members:
+            changed = {ATTR_GROUP_MEMBERS: (previous, current)} if previous != current else {}
+            group.on_group_member_updated(cast("Player", speaker.player), changed)
+
+    for speaker in home.speakers.values():
+        player = cast("MagicMock", speaker.player)
+        mass.players._players[player.player_id] = player
+        player.device_protocol = speaker
+        player.attached_protocols = {speaker.protocol_id: speaker}
+        player.resolve_output_protocol.return_value = speaker
+        cast("MagicMock", speaker.provider).domain = "sonos"
+        type(player).group_members = PropertyMock(side_effect=partial(_held_by, speaker))
+        type(player).playback_state = PropertyMock(
+            side_effect=lambda speaker=speaker: speaker.playback_state
+        )
+        held[player.player_id] = _held_by(speaker)
+        speaker.update_state = MagicMock(  # type: ignore[method-assign, misc]
+            side_effect=partial(_tell_group, speaker, speaker.update_state)
+        )
+    group.sync_leader = cast("Player", home.kitchen.player)
+    group._attr_group_members = member_ids
+    group._attr_static_group_members = [] if dynamic else list(member_ids)
+    group._update_attributes()
+    home.mass.players.get_player.side_effect = {QUEUE_ID: group.player}.get
+    return group
+
+
+async def _regroup(home: _Household, *groups: tuple[str, str, list[str]]) -> None:
+    """
+    Let the speakers report a grouping that was made in the Sonos app.
+
+    :param home: The household.
+    :param groups: The groups of the household: the group id, its coordinator and its players.
+    """
+    home.grouping_before, home.grouping = home.grouping, _groups(*groups)
+    await home.settle()
+
+
+async def test_a_dynamic_group_keeps_up_with_speakers_regrouped_in_the_sonos_app(
+    home: _Household,
+) -> None:
+    """Test the group follows its leader out, lists it once it is back and follows the other way."""
+    group = _real_sync_group(home, KITCHEN, BATHROOM)
+    study = (STUDY_ALONE, STUDY, [STUDY])
+    await _regroup(home, (KITCHEN_GROUP, KITCHEN, [KITCHEN, BATHROOM]), study)
+    group_ids = (f"{KITCHEN}:{i}" for i in range(500, 600))
+
+    for leader, member in ((KITCHEN, BATHROOM), (BATHROOM, KITCHEN), (KITCHEN, BATHROOM)):
+        # the leader is taken out in the Sonos app
+        moved, alone = next(group_ids), next(group_ids)
+        home.moves[leader] = (
+            home.speakers[leader].group_controller.id,
+            _groups((moved, member, [member]), (alone, leader, [leader]), study),
+            member,
+        )
+        await home.leave(leader)
+        await home.settle()
+
+        assert group.sync_leader is home.speakers[member].player
+        assert group._attr_group_members == [f"pl_{member}"]
+        assert home.serving(QUEUE_ID) is home.speakers[member]
+        assert home.speakers[member].playback_state == PlaybackState.PLAYING
+        assert home.speakers[leader].playback_state == PlaybackState.IDLE
+        assert home.speakers[leader].cloud_queue_id is None
+
+        # and added to the group that plays again, in the Sonos app as well
+        await _regroup(home, (moved, member, [member, leader]), study)
+
+        assert group._attr_group_members == [f"pl_{member}", f"pl_{leader}"]
+        assert group.counts_in(f"pl_{leader}")
+    assert all(home.commands(player_id) == [] for player_id in home.speakers)
+
+
+@pytest.mark.parametrize("dynamic", [True, False])
+async def test_a_speaker_that_joins_in_the_sonos_app_is_a_member_of_a_dynamic_group_only(
+    home: _Household, dynamic: bool
+) -> None:
+    """Test a group with fixed members does not take a speaker that is none of them."""
+    group = _real_sync_group(home, KITCHEN, STUDY, dynamic=dynamic)
+    await _regroup(
+        home, (KITCHEN_GROUP, KITCHEN, [KITCHEN, STUDY]), (BATHROOM_ALONE, BATHROOM, [BATHROOM])
+    )
+
+    await _regroup(home, (KITCHEN_GROUP, KITCHEN, [KITCHEN, STUDY, BATHROOM]))
+
+    assert group.counts_in(f"pl_{BATHROOM}") is dynamic
+    assert group._attr_group_members == [
+        f"pl_{player_id}" for player_id in (KITCHEN, STUDY, *([BATHROOM] if dynamic else []))
+    ]
+    assert all(home.commands(player_id) == [] for player_id in home.speakers)
+
+
+@pytest.mark.parametrize("dynamic", [True, False])
+async def test_a_move_to_a_speaker_the_group_does_not_list_yet(
+    home: _Household, dynamic: bool
+) -> None:
+    """Test a dynamic group follows the speaker and lists it; fixed members stop the music."""
+    # Bathroom joined Kitchen in the Sonos app, which the group was not told of
+    group = _real_sync_group(home, KITCHEN, STUDY, dynamic=dynamic)
+
+    await home.leave()
+    await home.settle()
+
+    if dynamic:
+        assert group.sync_leader is home.bathroom.player
+        assert group._attr_group_members == [f"pl_{BATHROOM}", f"pl_{STUDY}"]
+        assert home.serving(QUEUE_ID) is home.bathroom
+        assert home.bathroom.playback_state == PlaybackState.PLAYING
+        assert all(home.commands(player_id) == [] for player_id in home.speakers)
+        return
+    assert group.sync_leader is home.kitchen.player
+    assert group._attr_group_members == [f"pl_{KITCHEN}", f"pl_{STUDY}"]
+    assert home.commands(BATHROOM) == STOP
+    assert home.serving(QUEUE_ID) is None
+    assert all(speaker.cloud_queue_id is None for speaker in home.speakers.values())
 
 
 async def test_the_new_coordinator_hands_the_group_over_in_its_turn(home: _Household) -> None:
@@ -767,17 +1249,21 @@ async def test_the_new_coordinator_hands_the_group_over_in_its_turn(home: _House
     ids=["every speaker", "the new coordinator"],
 )
 async def test_a_speaker_that_was_asked_too_early_is_asked_again(
-    home: _Household, monkeypatch: pytest.MonkeyPatch, asked: tuple[str, ...]
+    home: _Household, asked: tuple[str, ...]
 ) -> None:
     """Test a speaker that still answers with the group it was in does not end the hand-over."""
-    monkeypatch.setattr(player_module, "GROUPS_POLL_INTERVAL", 0.01, raising=False)
-    monkeypatch.setattr(player_module, "MOVED_GROUP_TIMEOUT", 1)
     home.tells_of_move = False
     for player_id in asked:
         home.asked_too_early[player_id] = 2
+    loop = asyncio.get_running_loop()
 
-    await _step_out(home)
-    await asyncio.gather(*home.tasks)
+    # the polls and their deadline run on loop time, which a busy CI worker does not move
+    with (
+        virtual_loop_clock(),
+        patch("music_assistant.providers.sonos.player.time.monotonic", lambda: loop.time()),
+    ):
+        await _step_out(home)
+        await asyncio.gather(*home.tasks)
 
     assert home.bathroom.group_queue_id == QUEUE_ID
     assert _kept(home.kitchen) == CLEAN

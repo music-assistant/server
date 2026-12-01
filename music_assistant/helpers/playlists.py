@@ -1068,7 +1068,7 @@ def media_item_to_playlist_item(full_item: MediaItem) -> PlaylistItem:
     return PlaylistItem(
         path=primary_uri,
         title=title,
-        length=str(duration) if duration else None,
+        length=str(round(duration)) if duration else None,
         metadata=metadata,
         providers=prov_infos,
         images=images,

@@ -11,7 +11,9 @@ that is topped up as it plays down. Each source has a *fill mode*:
   once and then drops out rather than recycling the same tracks as they age out of the recency
   window. A recency-denied track rotates to the back of its deque (a fair second chance) instead of
   being dropped, and the deque is bounded (paging in more as it drains) so a huge source can't
-  balloon internal state.
+  balloon internal state. A source added once offers its tracks heard within the song window after
+  its fresh ones (never one played within the duplicate gap), so a small playlist keeps its share
+  next to an endless source.
 
 Each top-up apportions slots across the sources by weight (per-base quota by default, so adding a
 source more than once weights it up) and gates every candidate against the shared ``RecencyEngine``
@@ -322,14 +324,12 @@ class ManagedPool:
                 continue
             if not (uri := _uri(source.media_item)) or (mat := materialized.get(uri)) is None:
                 continue
-            # a duplicated source repeats on the short gap, a singleton on the long song window
-            window = windows.duplicate_gap_seconds if mat.multiplicity > 1 else windows.song_seconds
             kept: deque[Track] = deque()
             denied: deque[Track] = deque()
             for track in mat.tracks:
                 if track.item_id in chosen_ids:
                     mat.dispatched.add(track.item_id)  # handed to the queue: never offer it again
-                elif window and snapshot.track_recent(track, window):
+                elif _held_back(track, mat.multiplicity, snapshot, windows):
                     denied.append(track)  # too recent for now: a fair second chance, at the back
                 else:
                     kept.append(track)
@@ -392,13 +392,14 @@ def allocate_refill(
     """
     Pick the next batch of tracks for the managed pool, weighted per source and recency-gated.
 
-    Slots are apportioned across sources by weight; each source's candidates are hard-gated against
-    the recency snapshot (a within-window track is excluded entirely). A dynamic batch is ordered
+    Slots are apportioned across sources by weight; each source's candidates are gated against the
+    recency snapshot (a track inside its source's gate is dropped). A dynamic batch is ordered
     least-recently-played first and de-prioritizes recently-heard artists; a finite (TRACKS) source
-    keeps its own materialized order. If gating leaves nothing, an ungated least-recently-played
-    fallback is returned so playback never stalls. The selected source groups are randomly
-    interleaved while retaining each source's candidate order, then spaced so no two adjacent tracks
-    share an artist.
+    keeps its own materialized order. A finite source added once offers its tracks heard within the
+    song window after its fresh ones (least-recently-played first, never within the duplicate gap),
+    so it keeps its share. If gating leaves nothing, an ungated least-recently-played fallback is
+    returned so playback never stalls. The selected source groups are randomly interleaved while
+    retaining each source's candidate order, then spaced so no two adjacent tracks share an artist.
 
     :param sources: The queue's dynamic sources, each with its already-fetched candidate tracks.
     :param slots: How many tracks to add (0 or fewer returns nothing).
@@ -492,19 +493,25 @@ def _eligible(
     Return a source's candidates minus pool/recency-blocked ones.
 
     A finite (TRACKS) source keeps its materialized deque order so it plays through coherently; a
-    dynamic batch is ordered fresh-artist first (recently-heard artists nudged back), then
-    least-recently-played.
+    finite source added once follows those with its tracks heard within the song window but not
+    within the duplicate gap, least-recently-played first. A dynamic batch is ordered fresh-artist
+    first (recently-heard artists nudged back), then least-recently-played.
     """
     # a deliberately-duplicated source uses the short repeat-gap, a singleton the long song window
     window = windows.duplicate_gap_seconds if source.multiplicity > 1 else windows.song_seconds
     if source.fill_mode == DynamicFillMode.TRACKS:
-        return [
-            track
-            for track in source.candidates
-            if track not in pool_keys
-            and pool_song_keys.isdisjoint(song_keys(track))
-            and not snapshot.track_recent(track, window)
-        ]
+        fresh: list[Track] = []
+        heard: list[Track] = []
+        for track in source.candidates:
+            if track in pool_keys or not pool_song_keys.isdisjoint(song_keys(track)):
+                continue
+            if not snapshot.track_recent(track, window):
+                fresh.append(track)
+            elif not _held_back(track, source.multiplicity, snapshot, windows):
+                heard.append(track)
+        # only a source added once has heard tracks (its window is the song window, not the gap)
+        heard.sort(key=lambda track: snapshot.last_played(track) or 0)
+        return fresh + heard
     scored: list[tuple[int, int, int, Track]] = []
     for track in source.candidates:
         if track in pool_keys or not pool_song_keys.isdisjoint(song_keys(track)):
@@ -524,6 +531,27 @@ def _eligible(
         )
     scored.sort(key=lambda entry: (entry[0], entry[1], entry[2]))
     return [entry[3] for entry in scored]
+
+
+def _held_back(
+    track: Track, multiplicity: int, snapshot: RecencySnapshot, windows: RecencyWindows
+) -> bool:
+    """
+    Return True when a finite source may not offer the track in this refill.
+
+    A source added more than once holds back a track played within the duplicate gap; a source
+    added once holds back a track played within both the song window and the duplicate gap.
+
+    :param track: The source track to test.
+    :param multiplicity: How often the source was added to the queue.
+    :param snapshot: The play-history snapshot to gate against.
+    :param windows: The configured recency windows.
+    """
+    if multiplicity > 1:
+        return snapshot.track_recent(track, windows.duplicate_gap_seconds)
+    return snapshot.track_recent(track, windows.song_seconds) and snapshot.track_recent(
+        track, windows.duplicate_gap_seconds
+    )
 
 
 def _weight(source: DynamicSource, weight_model: PoolWeightModel) -> int:

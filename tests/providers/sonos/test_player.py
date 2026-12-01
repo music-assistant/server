@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+from collections import deque
 from collections.abc import Coroutine
 from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -44,6 +45,7 @@ from music_assistant.providers.sonos.const import (
     UPNP_PORT,
 )
 from music_assistant.providers.sonos.player import SonosPlayer, _has_device_feature
+from tests.providers.sonos.test_cloud_queue import _error_report, _make_cloud_queue
 
 if TYPE_CHECKING:
     from aiosonos.api.models import DiscoveryInfo as SonosDiscoveryInfo
@@ -73,14 +75,19 @@ def _bind_player(mass: MusicAssistant | MagicMock) -> tuple[SonosPlayer, MagicMo
     player._woken_from_sleep = False
     player.cloud_queue_id = None
     player.group_queue_id = None
+    player._loaded_session_id = None
     player._stepping_out = False
     player._taken_over_item_id = None
     player.cloud_queue_item_generation = 0
     player._window_item_ids = {}
+    player._window_open_end = None
     player._served_bindings = {}
+    player._loaded_session_id = None
+    player._ran_dry = (None, set())
     player._evicted_cloud_queue = None
     player._flow_queue_id = None
     player._flow_media = None
+    player._stream_media = None
     player._queue_session_id = None
     player._hand_over_tasks = set()
     player._airplay_rejoin_members = set()
@@ -161,6 +168,23 @@ def _scheduled_tasks(mass: MagicMock) -> list[Coroutine[Any, Any, None]]:
     scheduled: list[Coroutine[Any, Any, None]] = []
     mass.create_task.side_effect = lambda coro, **_kwargs: scheduled.append(coro)
     return scheduled
+
+
+def _make_reporting_player() -> SonosPlayer:
+    """Create a speaker that plays the load of generation 3 of cloud queue queue1."""
+    player = _make_named_player("Slaapkamer")
+    player.cloud_queue_id = "queue1"
+    player.cloud_queue_item_generation = 3
+    player.reported_playback_errors = deque(maxlen=16)
+    cast("MagicMock", player.mass).player_queues.release_failed_item_source = AsyncMock()
+    return player
+
+
+async def _report_time_played(player: SonosPlayer, item: dict[str, object]) -> None:
+    """Let the speaker send a timePlayed report on one item of its cloud queue."""
+    request = MagicMock()
+    request.json = AsyncMock(return_value={"items": [item]})
+    await _make_cloud_queue()._handle_sonos_queue_time_played(player, request)
 
 
 async def _connect_player(player: SonosPlayer, client: MagicMock) -> None:
@@ -822,7 +846,9 @@ def test_a_404_from_another_service_is_logged_as_a_warning(
         player._on_playback_error(event)
 
     assert len([record for record in caplog.records if record.levelno >= logging.WARNING]) == 1
-    assert "could not play Long Run 11 and reported ERROR_PLAYBACK_FAILED" in caplog.text
+    assert (
+        "Kantoor reported ERROR_PLAYBACK_FAILED (ERROR_NO_RESOURCE) for Long Run 11" in caplog.text
+    )
 
 
 def test_a_playback_error_from_the_speaker_is_logged_as_a_warning(
@@ -837,8 +863,36 @@ def test_a_playback_error_from_the_speaker_is_logged_as_a_warning(
 
     assert len([record for record in caplog.records if record.levelno >= logging.WARNING]) == 1
     assert (
-        "could not play Long Run 11 and reported ERROR_PLAYBACK_FAILED (ERROR_DISALLOWED_BY_POLICY)"
+        "Kantoor reported ERROR_PLAYBACK_FAILED (ERROR_DISALLOWED_BY_POLICY) for Long Run 11"
         in caplog.text
+    )
+
+
+@pytest.mark.parametrize("served_as_file", [True, False], ids=["file", "stream"])
+def test_a_lost_connection_is_only_a_warning_on_a_stream(
+    caplog: pytest.LogCaptureFixture, served_as_file: bool
+) -> None:
+    """
+    Test a lost connection to a file is logged at debug, and one to a stream as a warning.
+
+    The speaker reports it at the end of every MP3 file that ends short of its declared
+    size, and plays that file to its end.
+    """
+    player = _make_named_player("Kantoor")
+    player.cloud_queue_id = "queue1"
+    player.cloud_queue_item_generation = 3
+    mass = cast("MagicMock", player.mass)
+    mass.streams.serves_as_file.return_value = served_as_file
+    _scheduled_tasks(mass)
+
+    with caplog.at_level(logging.DEBUG, logger="test.sonos.player"):
+        player._on_playback_error(_playback_error(reason="ERROR_LOST_CONNECTION"))
+
+    mass.player_queues.get_item.assert_called_once_with("queue1", "abc")
+    warnings = [record for record in caplog.records if record.levelno >= logging.WARNING]
+    assert len(warnings) == (0 if served_as_file else 1)
+    assert "Kantoor reported ERROR_PLAYBACK_FAILED (ERROR_LOST_CONNECTION) for Long Run 11" in (
+        caplog.text
     )
 
 
@@ -893,6 +947,43 @@ async def test_a_failed_track_releases_the_track_at_its_position() -> None:
     assert len(scheduled) == 1
     await scheduled[0]
     mass.player_queues.release_failed_item_source.assert_awaited_once_with("queue1", "guest")
+
+
+async def test_a_final_report_of_a_failed_track_hands_its_source_over() -> None:
+    """Test a failure in the final report on a track releases that track's source."""
+    player = _make_reporting_player()
+    mass = cast("MagicMock", player.mass)
+    scheduled = _scheduled_tasks(mass)
+
+    await _report_time_played(player, _error_report("final"))
+
+    assert len(scheduled) == 1
+    await scheduled[0]
+    mass.player_queues.release_failed_item_source.assert_awaited_once_with("queue1", "track0")
+
+
+async def test_a_track_keeps_its_source_while_the_speaker_plays_on_after_a_failure(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """
+    Test a failure the speaker reports in an update, and plays on after, releases nothing.
+
+    The final report of that failure comes under the same report id once the speaker is done
+    with the track: it releases the source then, without a second warning.
+    """
+    player = _make_reporting_player()
+    mass = cast("MagicMock", player.mass)
+    scheduled = _scheduled_tasks(mass)
+
+    with caplog.at_level(logging.WARNING):
+        await _report_time_played(player, _error_report("update"))
+        assert not scheduled
+        await _report_time_played(player, _error_report("final"))
+
+    assert caplog.text.count("ERROR_LSE") == 1
+    assert len(scheduled) == 1
+    await scheduled[0]
+    mass.player_queues.release_failed_item_source.assert_awaited_once_with("queue1", "track0")
 
 
 def _report_playing_our_queue(group: MagicMock, wire_item_id: str) -> None:
@@ -1044,6 +1135,21 @@ def test_a_failure_of_an_earlier_load_of_a_track_leaves_its_fresh_source_alone(
 
     cast("MagicMock", player.mass).create_task.assert_not_called()
     assert "Ignoring the failure of abc@3" in caplog.text
+
+
+def test_a_speaker_that_keeps_running_out_of_audio_is_named_once(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The third item in a playback session the speaker ran dry on gets one warning."""
+    player = _make_named_player("Kantoor")
+
+    with caplog.at_level(logging.WARNING, logger="test.sonos.player"):
+        for item_id in ("a@3", "a@3", "b@3", "c@3", "d@3"):
+            player._on_playback_error(_playback_error(reason="ERROR_BUFFERING", itemId=item_id))
+        player._loaded_session_id = "session-2"
+        player.note_failure("ERROR_LSE", "a@4")
+
+    assert caplog.text.count("Kantoor keeps running out of audio") == 1
 
 
 def test_a_track_refused_by_our_stream_server_has_no_source_to_release() -> None:

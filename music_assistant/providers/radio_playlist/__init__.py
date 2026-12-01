@@ -11,7 +11,9 @@ seed.
 
 from __future__ import annotations
 
+import math
 import random
+from statistics import quantiles
 from typing import TYPE_CHECKING
 from urllib.parse import unquote
 
@@ -34,6 +36,7 @@ from music_assistant.constants import DYNAMIC_PLAYLIST_SAMPLE_SIZE
 from music_assistant.controllers.music.constants import (
     DYNAMIC_RADIO_BASE_SAMPLE_SIZE,
     DYNAMIC_RADIO_DYNAMIC_TARGET,
+    DYNAMIC_RADIO_WALK_TARGET,
     RADIO_TRACK_MAX_DURATION_SECS,
 )
 from music_assistant.helpers.track_filter import get_track_filter
@@ -126,12 +129,32 @@ class RadioPlaylistProvider(PluginProvider):
 
         :param seeds: Seed media items (Track, Artist, Album, Playlist, ...) used as sources.
         :param include_base_tracks: When True, interleave the sampled base tracks into the result
-            using the BDDBDD pattern. When False, only similar tracks are returned.
+            using the BDDBDD pattern, apart from those a published track filter rejects. When
+            False, only similar tracks are returned.
         :param target_size: Maximum number of dynamic (similar) tracks to sample into the result.
             When ``include_base_tracks`` is True, base tracks are added on top of this cap.
         :param preferred_provider_instances: Provider instance IDs preferred for similar lookups.
         :raises UnsupportedFeaturedException: When no base tracks could be derived from any seed.
         """
+        # the mix is fresh through its own random sampling, so a caller's cache bypass (a queue
+        # refill of a dynamic playlist) must not reach the seed and similar-track lookups
+        async with self.mass.cache.handle_refresh(False):
+            return await self._generate_dynamic_tracks(
+                seeds,
+                include_base_tracks=include_base_tracks,
+                target_size=target_size,
+                preferred_provider_instances=preferred_provider_instances,
+            )
+
+    async def _generate_dynamic_tracks(
+        self,
+        seeds: list[MediaItemType],
+        *,
+        include_base_tracks: bool,
+        target_size: int,
+        preferred_provider_instances: list[str] | None,
+    ) -> list[Track]:
+        """Generate the dynamic track pool, as described on `get_dynamic_tracks`."""
         seen: set[Track] = set()
         available_base_tracks: list[Track] = []
         for seed in random.sample(seeds, len(seeds)):
@@ -157,11 +180,6 @@ class RadioPlaylistProvider(PluginProvider):
             available_base_tracks,
             min(DYNAMIC_RADIO_BASE_SAMPLE_SIZE, len(available_base_tracks)),
         )
-        # a consumer (e.g. the player queue) may publish a best-effort filter to pre-skip tracks it
-        # would discard anyway; keep the original base sample if filtering would leave no seed
-        active_filter = get_track_filter()
-        if active_filter is not None:
-            base_tracks = [t for t in base_tracks if active_filter.allows(t)] or base_tracks
 
         if len(seeds) == 1 and seeds[0].media_type == MediaType.TRACK:
             # a single track seed fetches one deterministic similar list, so every batch would be
@@ -170,55 +188,93 @@ class RadioPlaylistProvider(PluginProvider):
                 base_tracks, preferred_provider_instances
             )
         else:
-            dynamic_tracks = set()
-            for base_track in base_tracks:
-                for allow_lookup in (False, True):
-                    try:
-                        similar = await self.mass.music.tracks.similar_tracks(
-                            base_track.item_id,
-                            base_track.provider,
-                            limit=None,
-                            allow_lookup=allow_lookup,
-                            preferred_provider_instances=preferred_provider_instances,
-                        )
-                    except MusicAssistantError:
-                        continue
-                    eligible_tracks = {
-                        track
-                        for track in similar
-                        if track not in base_tracks
-                        and track not in dynamic_tracks
-                        and track.duration <= RADIO_TRACK_MAX_DURATION_SECS
-                        and (active_filter is None or active_filter.allows(track))
-                    }
-                    if eligible_tracks:
-                        dynamic_tracks.update(eligible_tracks)
-                        break
-                if len(dynamic_tracks) >= DYNAMIC_RADIO_DYNAMIC_TARGET:
-                    break
+            dynamic_tracks = await self._spread_similar_tracks(
+                base_tracks,
+                max(target_size, DYNAMIC_RADIO_DYNAMIC_TARGET),
+                preferred_provider_instances,
+            )
 
         result: list[Track] = []
-        dynamic_tracks_list = list(dynamic_tracks)
+        # shuffled once, so a similar track lands in the result at most once
+        similar_tracks = random.sample(list(dynamic_tracks), len(dynamic_tracks))
         if include_base_tracks:
-            result.append(base_tracks[0])
-            if len(base_tracks) > 1:
-                for base_track in base_tracks[1:]:
-                    result.append(base_track)
-                    if len(dynamic_tracks_list) > 2:
-                        result += random.sample(dynamic_tracks_list, 2)
-                    else:
-                        result += dynamic_tracks_list
-        remaining_dynamic = [t for t in dynamic_tracks_list if t not in result]
-        if remaining_dynamic:
-            result += random.sample(remaining_dynamic, min(len(remaining_dynamic), target_size))
+            # a consumer (e.g. the player queue) may publish a best-effort filter to pre-skip tracks
+            # it would discard anyway; a base track it rejects still served as a seed, and the base
+            # tracks stay when nothing else would be returned (the consumer then repeats them)
+            active_filter = get_track_filter()
+            result_base_tracks = [
+                track
+                for track in base_tracks
+                if active_filter is None or active_filter.allows(track)
+            ] or (base_tracks if not similar_tracks else [])
+            for index, base_track in enumerate(result_base_tracks):
+                result.append(base_track)
+                if index > 0:
+                    result += similar_tracks[:2]
+                    del similar_tracks[:2]
+        result += similar_tracks[:target_size]
         return result
+
+    async def _spread_similar_tracks(
+        self,
+        base_tracks: list[Track],
+        pool_size: int,
+        preferred_provider_instances: list[str] | None,
+    ) -> set[Track]:
+        """
+        Collect an even share of each base track's better-known eligible similar tracks.
+
+        :param base_tracks: The sampled base tracks, each used as a seed.
+        :param pool_size: How many similar tracks to collect across all seeds.
+        :param preferred_provider_instances: Provider instance IDs preferred for similar lookups.
+        """
+        active_filter = get_track_filter()
+        eligible_per_seed: list[set[Track]] = []
+        for base_track in base_tracks:
+            for allow_lookup in (False, True):
+                try:
+                    similar = await self.mass.music.tracks.similar_tracks(
+                        base_track.item_id,
+                        base_track.provider,
+                        limit=None,
+                        allow_lookup=allow_lookup,
+                        preferred_provider_instances=preferred_provider_instances,
+                    )
+                except MusicAssistantError:
+                    continue
+                eligible_tracks = {
+                    track
+                    for track in similar
+                    if track not in base_tracks
+                    and track.duration <= RADIO_TRACK_MAX_DURATION_SECS
+                    and (active_filter is None or active_filter.allows(track))
+                }
+                if eligible_tracks:
+                    eligible_per_seed.append(eligible_tracks)
+                    break
+        if not eligible_per_seed:
+            return set()
+        kept_tracks = _drop_least_popular(
+            {track for eligible_tracks in eligible_per_seed for track in eligible_tracks}
+        )
+        # one seed's share is capped, so a single odd seed cannot dominate the batch
+        per_seed_limit = math.ceil(pool_size / len(eligible_per_seed))
+        dynamic_tracks: set[Track] = set()
+        for eligible_tracks in eligible_per_seed:
+            candidates = [
+                track
+                for track in eligible_tracks
+                if track in kept_tracks and track not in dynamic_tracks
+            ]
+            dynamic_tracks.update(random.sample(candidates, min(per_seed_limit, len(candidates))))
+        return dynamic_tracks
 
     async def _walk_similar_tracks(
         self,
         base_tracks: list[Track],
         preferred_provider_instances: list[str] | None,
     ) -> set[Track]:
-        """Collect eligible similar tracks along a short random walk from a single track seed."""
+        """Collect better-known eligible similar tracks along a walk from a single track seed."""
         active_filter = get_track_filter()
         dynamic_tracks: set[Track] = set()
         walk_track = base_tracks[0]
@@ -242,12 +298,12 @@ class RadioPlaylistProvider(PluginProvider):
                 and track.duration <= RADIO_TRACK_MAX_DURATION_SECS
                 and (active_filter is None or active_filter.allows(track))
             )
-            if len(dynamic_tracks) >= DYNAMIC_RADIO_DYNAMIC_TARGET:
+            if len(dynamic_tracks) >= DYNAMIC_RADIO_WALK_TARGET:
                 break
             # the walk deliberately ignores recency: a recently played track is still a valid
             # stepping stone, and when the mix is exhausted every direct neighbor is recent
             walk_track = random.choice(similar)  # noqa: S311 - track selection
-        return dynamic_tracks
+        return _drop_least_popular(dynamic_tracks)
 
     async def _resolve_seed(self, prov_playlist_id: str) -> MediaItemType:
         """Resolve a radio-playlist item id (the seed's URI, raw or url-encoded) to the seed item."""
@@ -259,3 +315,24 @@ class RadioPlaylistProvider(PluginProvider):
         if isinstance(seed, BrowseFolder):
             raise MediaNotFoundError(f"Radio playlist seed is not a media item: {seed_uri}")
         return seed
+
+
+def _drop_least_popular(tracks: set[Track]) -> set[Track]:
+    """
+    Return the tracks without the least popular quarter of those that carry a popularity.
+
+    Tracks without a popularity are kept, and fewer than four popularities keep all tracks.
+
+    :param tracks: The candidate similar tracks.
+    """
+    popularities = [
+        track.metadata.popularity for track in tracks if track.metadata.popularity is not None
+    ]
+    if len(popularities) < 4:
+        return tracks
+    threshold = quantiles(popularities, n=4)[0]
+    return {
+        track
+        for track in tracks
+        if track.metadata.popularity is None or track.metadata.popularity >= threshold
+    }

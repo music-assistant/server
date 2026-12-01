@@ -61,6 +61,16 @@ def test_a_cast_player_fetches_files(model_name: str, cast_type: str) -> None:
 
 
 @pytest.mark.parametrize(
+    ("model_name", "cast_type"),
+    [("Google Nest Mini", CAST_TYPE_AUDIO), ("Google Cast Group", CAST_TYPE_GROUP)],
+    ids=["device", "group"],
+)
+def test_a_cast_player_requires_complete_files(model_name: str, cast_type: str) -> None:
+    """A receiver stops with an error on a file that ends early, so its files never do."""
+    assert _player(model_name, cast_type).requires_complete_files is True
+
+
+@pytest.mark.parametrize(
     ("model_name", "cast_type", "manufacturer"),
     [
         ("Chromecast Audio", CAST_TYPE_AUDIO, "Google Inc."),

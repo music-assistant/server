@@ -959,7 +959,7 @@ class SendspinPlaybackSession:
                 source_stream = await self.player.mass.streams.open_audio_source_stream(
                     media, self.player.protocol_id
                 )
-            # let automatic Sendspin formats follow the first item's sample rate, then
+            # let the Sendspin formats follow the first item's sample rate, then
             # refresh the session PCM format from the members' preferred outputs before
             # building any pipelines; member ffmpeg pipelines and pre-computed filter
             # params depend on this rate so the cache must also be cleared
@@ -1652,7 +1652,8 @@ class SendspinPlaybackSession:
             # Skip this on cancellation/error paths to avoid stop-event races with transitions.
             if producer_stopped_cleanly and not self._cancel_requested:
                 with suppress(Exception):
-                    await self.player.api.group.stop()
+                    # the clip of an announcement ends where the held track stands still
+                    await self.player.api.group.stop(keep_progress=self.player.announcement_held())
 
     # -- Join injection --------------------------------------------------------
 

@@ -30,6 +30,7 @@ from music_assistant.constants import (
     CONF_PLAYER_SPLIT_TREE,
     CONF_PLAYERS,
     CONF_SENDSPIN_ONE_OUTPUT_MIGRATED,
+    CONF_SMART_FADES_BELOW_RECOMMENDED_MIGRATED,
 )
 from music_assistant.controllers.config.controller import ConfigController
 
@@ -40,6 +41,7 @@ RECOVERED = {
     CONF_PLAYER_SPLIT_TREE: True,
     CONF_AIRPLAY_SYNC_ADJUST_SIGN_MIGRATED: True,
     CONF_SENDSPIN_ONE_OUTPUT_MIGRATED: True,
+    CONF_SMART_FADES_BELOW_RECOMMENDED_MIGRATED: True,
 }
 
 

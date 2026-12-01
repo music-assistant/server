@@ -53,8 +53,8 @@ class _EvictionServerApi:
         await self.pairing_store.remove_record(client_id)
         self.unpaired.append(client_id)
 
-    async def untrust_unpaired(self, client_id: str) -> None:
-        await self.pairing_store.remove_trusted_unpaired(client_id)
+    async def revoke_unpaired(self, client_id: str) -> None:
+        await self.pairing_store.remove_unpaired_approval(client_id)
 
 
 class _FakeAuth:

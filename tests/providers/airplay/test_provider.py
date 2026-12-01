@@ -1441,7 +1441,7 @@ def test_stale_password_markers_are_dropped_once() -> None:
 
     config.set_protocol_value.assert_called_once_with("ap_latched", "password_invalid", False)
     config.set_raw_provider_config_value.assert_called_once_with(
-        INSTANCE_ID, "password_markers_reviewed", True
+        INSTANCE_ID, "password_markers_reviewed_v2", True
     )
 
 
@@ -1469,6 +1469,18 @@ def test_password_markers_are_reviewed_only_on_the_first_load() -> None:
 
     config.set_protocol_value.assert_not_called()
     config.get.assert_not_called()
+
+
+def test_markers_reviewed_by_an_earlier_release_are_reviewed_again() -> None:
+    """Markers written for a pairing refusal after the first review are dropped once more."""
+    prov, config = _password_marker_provider(reviewed=False, markers={"ap_latched": True})
+    config.get_raw_provider_config_value.side_effect = lambda _instance_id, key, _default: (
+        key == "password_markers_reviewed"
+    )
+
+    prov._drop_unverified_password_markers()
+
+    config.set_protocol_value.assert_called_once_with("ap_latched", "password_invalid", False)
 
 
 def test_a_failed_review_is_retried_on_the_next_load() -> None:

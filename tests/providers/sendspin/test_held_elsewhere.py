@@ -17,7 +17,7 @@ from aiosendspin.noise.trust_store import (
     InMemoryServerPairingStore,
     PskCategory,
     ServerPairingRecord,
-    TrustedUnpairedClient,
+    UnpairedApproval,
 )
 from aiosendspin.server import ClientConnectedEvent, ClientDisconnectedEvent
 from music_assistant_models.enums import FlowStepType, PlayerFeature
@@ -70,13 +70,11 @@ class _HeldServerApi:
     def get_client(self, client_id: str) -> Any:
         return self._client
 
-    async def trust_unpaired(
+    async def approve_unpaired(
         self, client_id: str, *, approved_roles: AbstractSet[str] | None = None
     ) -> None:
-        await self.pairing_store.add_trusted_unpaired(
-            TrustedUnpairedClient(
-                client_id=client_id, approved_roles=frozenset(approved_roles or ())
-            )
+        await self.pairing_store.add_unpaired_approval(
+            UnpairedApproval(client_id=client_id, approved_roles=frozenset(approved_roles or ()))
         )
 
 
@@ -140,7 +138,7 @@ async def test_a_held_device_approved_or_paired_here_stays_playable(paired: bool
             )
         )
     else:
-        await api.pairing_store.add_trusted_unpaired(TrustedUnpairedClient(client_id="c1"))
+        await api.pairing_store.add_unpaired_approval(UnpairedApproval(client_id="c1"))
     provider, _player = _make_provider(api)
 
     await _refuse(provider)
@@ -165,7 +163,7 @@ async def test_approving_a_held_device_clears_its_setup_state() -> None:
     await _refuse(provider)
     player.update_state.reset_mock()
 
-    await provider.set_trusted_unpaired("c1", enabled=True, allow_input=True)
+    await provider.set_unpaired_approval("c1", enabled=True, allow_input=True)
 
     assert not provider.is_held_unapproved("c1")
     player.update_state.assert_called()
@@ -182,7 +180,7 @@ async def test_approving_a_refused_device_dials_it(reason: GoodbyeReason, dialed
     provider.event_cb(cast("SendspinServer", None), ClientDisconnectedEvent("c1", reason))
     await _settle()
 
-    await provider.set_trusted_unpaired("c1", enabled=True)
+    await provider.set_unpaired_approval("c1", enabled=True)
 
     assert api.dialed == (["ws://device/sendspin"] if dialed else [])
 
@@ -249,7 +247,7 @@ async def test_a_device_that_refused_this_server_can_be_paired_again(
 ) -> None:
     """It will not reconnect on its own, so the player offers to pair it by dialing it."""
     api = _HeldServerApi()
-    await api.pairing_store.add_trusted_unpaired(TrustedUnpairedClient(client_id="c1"))
+    await api.pairing_store.add_unpaired_approval(UnpairedApproval(client_id="c1"))
     provider, player = _make_provider(api)
     server = cast("SendspinServer", None)
     provider.event_cb(server, ClientConnectedEvent("c1"))
@@ -369,8 +367,8 @@ async def test_a_busy_refusal_stops_pairing_instead_of_dialing_again() -> None:
     _attach_mass(player)
     start_pin_pairing = provider.start_pin_pairing
 
-    async def _refused(client_id: str, *, static: bool = False) -> Any:
-        pin_session = await start_pin_pairing(client_id, static=static)
+    async def _refused(client_id: str) -> Any:
+        pin_session = await start_pin_pairing(client_id)
         pin_session.awaiting_pin = False
         pin_session.can_retry = True
         pin_session.error = RemotePairingAbortError(PairAbortReason.CONCURRENT_ATTEMPT)
@@ -385,29 +383,6 @@ async def test_a_busy_refusal_stops_pairing_instead_of_dialing_again() -> None:
     assert provider.start_calls == 1
 
 
-async def test_a_held_device_is_dialed_for_pairing_without_management(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A held device is reached by the pairing dial, never over management."""
-    api = _PinServerApi(
-        _offer(PairMethod.STATIC_PAIRING_CODE),
-        await_pin=False,
-        management_capable=True,
-        legacy_wire=True,
-        connected=False,
-    )
-    cast("Any", api.get_client("c")).connection = None
-    cast("Any", api).get_client_url = lambda _client_id: "ws://device/sendspin"
-    provider, _refreshed = _make_pin_provider(api, monkeypatch)
-    provider._held_elsewhere.add("c")
-
-    pin_session = await provider.start_pin_pairing("c", static=True)
-    assert pin_session.task is not None
-    await pin_session.task
-
-    assert api.calls == ["pair"]
-
-
 async def test_cancelling_a_pairing_dial_before_it_attaches_withdraws_it(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -419,7 +394,7 @@ async def test_cancelling_a_pairing_dial_before_it_attaches_withdraws_it(
     cast("Any", api).get_client_url = lambda _client_id: "ws://device/sendspin"
     provider, _refreshed = _make_pin_provider(api, monkeypatch)
     provider._held_elsewhere.add("c")
-    pin_session = await provider.start_pin_pairing("c", static=True)
+    pin_session = await provider.start_pin_pairing("c")
 
     async with asyncio.timeout(1):
         await provider.cancel_pin_pairing("c")

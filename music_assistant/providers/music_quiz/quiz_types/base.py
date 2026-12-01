@@ -33,7 +33,6 @@ from music_assistant.constants import (
     VARIOUS_ARTISTS_MBID,
     VARIOUS_ARTISTS_NAME,
 )
-from music_assistant.controllers.music.constants import DYNAMIC_RADIO_DYNAMIC_TARGET
 from music_assistant.controllers.music.recency import RecencyWindows
 from music_assistant.helpers.compare import compare_strings
 from music_assistant.helpers.datetime import utc
@@ -64,6 +63,7 @@ GENRE_TRACK_PAGE_SIZE = 100
 MAX_GENRE_TRACK_COUNT = 500
 MAX_SUGGESTION_COUNT = 12
 PLAYBACK_REPLACEMENT_RESERVE = 4
+MAX_SIMILAR_TRACK_COUNT = 50
 QUIZ_TRACK_RECENCY_SECONDS = 24 * 60 * 60
 MIN_RELEASE_YEAR = 1000
 RELEASE_YEAR_LOOKUP_BUDGET_SECONDS = 2.0
@@ -404,7 +404,7 @@ class QuizType(ABC):
             )
             return
         target_size = min(
-            DYNAMIC_RADIO_DYNAMIC_TARGET,
+            MAX_SIMILAR_TRACK_COUNT,
             max(
                 DYNAMIC_PLAYLIST_SAMPLE_SIZE,
                 self.config.round_count

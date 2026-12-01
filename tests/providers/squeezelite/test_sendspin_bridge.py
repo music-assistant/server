@@ -4113,6 +4113,20 @@ async def test_the_stream_starts_with_what_the_group_plays(rig: _Rig) -> None:
     assert rig.client.play_url.await_args.kwargs["metadata"] == _metadata("One")
 
 
+@pytest.mark.parametrize(("duration", "told"), [(240.0, 240), (240.6, 241)])
+async def test_the_duration_of_what_plays_is_told_in_whole_seconds(
+    rig: _Rig, duration: float, told: int
+) -> None:
+    """A slimproto player gets whole seconds: a fraction as the nearest one."""
+    rig.protocol.player.current_media = replace(_media("One"), duration=duration)
+
+    await rig.start_stream()
+
+    sent = rig.client.play_url.await_args.kwargs["metadata"]["duration"]
+    assert sent == told
+    assert type(sent) is int
+
+
 async def test_a_track_change_reaches_the_player(rig: _Rig) -> None:
     """The stream plays on from track to track: the player is told what it plays now."""
     rig.protocol.player.current_media = _media("One")
