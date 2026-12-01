@@ -21,4 +21,4 @@ https://contributors.music-assistant.io
 - The `README.md` in the folder of a controller or provider explains its design, such as the [players controller](music_assistant/controllers/players/README.md), which also holds the contract for player providers.
 - The demo providers in `music_assistant/providers/_demo_*` are annotated starting points for a new provider.
 
-To change this guide, open a pull request on [the contributors site](https://github.com/music-assistant/developers.music-assistant.io).
+To change this guide, open a pull request on [the contributors site](https://github.com/music-assistant/contributors.music-assistant.io).
