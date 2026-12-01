@@ -1639,6 +1639,10 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
                 self._queue_data[source_queue_id].credited_albums
             )
             self._queue_data[target_queue_id].userid = self._queue_data[source_queue_id].userid
+            # the items move with their ids, so the play-next picks stay picks on the target
+            self._queue_data[target_queue_id].play_next_item_ids = set(
+                self._queue_data[source_queue_id].play_next_item_ids
+            )
             target_queue.resume_pos = source_resume_pos
             target_queue.elapsed_time = source_resume_pos
             target_queue.elapsed_time_last_updated = time.time()
@@ -3422,6 +3426,7 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
         queue.smart_shuffle_active = self.is_smart_shuffle_active(queue)
         queue.ended = False
         self._queue_data[queue_id].announcement_position = None
+        self._queue_data[queue_id].play_next_item_ids.clear()
         if queue.state != PlaybackState.IDLE:
             if not skip_stop:
                 self.mass.create_task(self.stop(queue_id))
