@@ -78,11 +78,6 @@ class MSXPlayer(PlayerProtocol):
         self._accepted_position = False
 
     @property
-    def requires_flow_mode(self) -> bool:
-        """MSX plays individual tracks — flow mode breaks progress tracking."""
-        return False
-
-    @property
     def playback_methods(self) -> set[PlaybackMethod]:
         """Return track by track, as the TV app asks for each next track, and the continuous stream."""
         return {PlaybackMethod.TRACK_BY_TRACK, PlaybackMethod.CONTINUOUS}

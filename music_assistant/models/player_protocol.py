@@ -14,6 +14,7 @@ state of its own: the state of its player is derived from what all its protocols
 from __future__ import annotations
 
 import builtins
+import logging
 import time
 from abc import ABC
 from collections.abc import AsyncIterator, Callable
@@ -74,6 +75,8 @@ if TYPE_CHECKING:
     from .player_provider import PlayerProvider
     from .setup_flow import SetupSession
     from .troubleshoot import TroubleshootProblem
+
+LOGGER = logging.getLogger(__name__)
 
 # TypeVar for config value type inference
 _ConfigValueT = TypeVar("_ConfigValueT", bound=ConfigValueType)
@@ -178,6 +181,17 @@ class PlayerProtocol(ABC):
     # Set this on players that may stop at the end of an item instead of playing the next one.
     _attr_end_of_item_advance_delay: float | None = None
 
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        """Warn once about a protocol class that overrides the deprecated `requires_flow_mode`."""
+        super().__init_subclass__(**kwargs)
+        if "requires_flow_mode" in cls.__dict__:
+            LOGGER.warning(
+                "%s.%s overrides requires_flow_mode, which is deprecated and stops being read "
+                "in a later release: declare playback_methods instead",
+                cls.__module__,
+                cls.__qualname__,
+            )
+
     def __init__(self, provider: PlayerProvider, protocol_id: str) -> None:
         """Initialize the protocol object."""
         # set mass as public variable
@@ -248,7 +262,11 @@ class PlayerProtocol(ABC):
 
     @property
     def requires_flow_mode(self) -> bool:
-        """Return if the player needs flow mode for (queue) playback."""
+        """
+        Return if the player needs flow mode for (queue) playback.
+
+        Deprecated: a provider declares `playback_methods` instead.
+        """
         # Default implementation: True if the player does not support PlayerFeature.ENQUEUE
         return PlayerFeature.ENQUEUE not in self.supported_features
 
@@ -384,8 +402,11 @@ class PlayerProtocol(ABC):
         """
         Return the playback methods the player can play a queue with.
 
-        A method left out is listed as unavailable in the settings.
+        A method left out is listed as unavailable in the settings. The default is the player
+        queue and the continuous stream for a player with `PlayerFeature.ENQUEUE`, else the
+        continuous stream only.
         """
+        # read for a provider that still overrides the deprecated requires_flow_mode
         if self.requires_flow_mode:
             return {PlaybackMethod.CONTINUOUS}
         return {PlaybackMethod.PLAYER_QUEUE, PlaybackMethod.CONTINUOUS}

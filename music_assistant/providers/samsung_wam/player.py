@@ -89,11 +89,6 @@ class WamPlayer(PlayerProtocol):
     # --- Properties ---
 
     @property
-    def requires_flow_mode(self) -> bool:
-        """Force flow mode for WAM as native gapless queueing is unsupported."""
-        return True
-
-    @property
     def requires_content_length(self) -> bool:
         """Return if the speaker needs a Content-Length on a stream that has no length."""
         return True

@@ -97,6 +97,7 @@ from music_assistant.constants import (
     CONF_ENTRY_CROSSFADE_DIFFERENT_SAMPLE_RATES,
     CONF_ENTRY_FLOW_MODE_SAMPLE_RATE,
     CONF_PLAYBACK_QUALITY,
+    PlaybackMethod,
     PlaybackQuality,
 )
 from music_assistant.controllers.config.players import create_playback_quality_config_entry
@@ -2089,7 +2090,7 @@ class SendspinPlayer(SendspinBasePlayer):
     def on_upcoming_item_changed(self) -> None:
         """Schedule the metadata of the item that plays next in the playback session."""
         # legacy clients never get the next item's metadata ahead
-        if self.synced_to is not None or self.requires_flow_mode:
+        if self.synced_to is not None or PlaybackMethod.PLAYER_QUEUE not in self.playback_methods:
             return
         self.mass.create_task(
             self._schedule_upcoming_metadata(),
@@ -3454,7 +3455,11 @@ class SendspinPlayer(SendspinBasePlayer):
         :param queue_item: The track playing now.
         :param now_us: The server clock now.
         """
-        if queue is not None and not queue.flow_mode and not self.requires_flow_mode:
+        if (
+            queue is not None
+            and not queue.flow_mode
+            and PlaybackMethod.PLAYER_QUEUE in self.playback_methods
+        ):
             item_start_us = self.playback_session.item_start_us(queue_item.queue_item_id, now_us)
             if item_start_us is None or queue_item.streamdetails is None:
                 return None
