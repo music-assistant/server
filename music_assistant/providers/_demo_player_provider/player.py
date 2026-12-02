@@ -18,6 +18,7 @@ from music_assistant.models.player_protocol import PlayerProtocol
 
 if TYPE_CHECKING:
     from music_assistant.models.player import Player
+    from music_assistant.models.troubleshoot import TroubleshootProblem
 
     from .provider import DemoPlayerprovider
 
@@ -131,6 +132,15 @@ class DemoPlayer(PlayerProtocol):
                 description="This is a demo player setting.",
             ),
         ]
+
+    async def get_troubleshoot_problems(self) -> list[TroubleshootProblem]:
+        """Return the problems the troubleshooter offers for a player playing through this protocol."""
+        # OPTIONAL
+        # the troubleshooter of a player shows each as a card next to its own playback problems,
+        # and offers the settings of this protocol that it names (see DEVELOPMENT.md). A protocol
+        # with a delay setting offers it for a player that is out of sync, for the user to set:
+        # return [TroubleshootProblem(PROBLEM_OUT_OF_SYNC, settings={CONF_SYNC_ADJUST: None})]
+        return []
 
     async def power(self, powered: bool) -> None:
         """Handle POWER command on the player."""

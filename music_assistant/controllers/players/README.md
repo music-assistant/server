@@ -96,9 +96,10 @@ stored record or when a device is new. It holds:
   `audio_protocols`, most preferred first;
 - the ids of all protocols that belong to it, also those that are away;
 - its own config (name, controls, volume limits, announcements, icon, ...);
-- what it keeps for itself while it lives: the active output, the active MA source and when an
-  idle player forgets it, the sleep timer, the stop flag, the fake pause, the external-pause
-  bookkeeping, a power on or power off under way, the palette, `extra_data`;
+- what it keeps for itself while it lives: the active output and the one it played through last,
+  the active MA source and when an idle player forgets it, the sleep timer, the stop flag, the fake
+  pause, the external-pause bookkeeping, a power on or power off under way, the palette,
+  `extra_data`;
 - the resolution of its power, volume and mute control and of the output that renders.
 
 A player gives the final value of every field of its state under the name of that field:

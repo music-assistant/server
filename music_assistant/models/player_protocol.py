@@ -72,6 +72,7 @@ if TYPE_CHECKING:
     from .player import Player
     from .player_provider import PlayerProvider
     from .setup_flow import SetupSession
+    from .troubleshoot import TroubleshootProblem
 
 # TypeVar for config value type inference
 _ConfigValueT = TypeVar("_ConfigValueT", bound=ConfigValueType)
@@ -1239,6 +1240,17 @@ class PlayerProtocol(ABC):
         :param action: The action id of the pressed button (an entry's ``action`` key).
         """
         raise ActionUnavailable(f"Unknown action: {action}")
+
+    async def get_troubleshoot_problems(self) -> list[TroubleshootProblem]:
+        """
+        Return the problems the troubleshooter offers for a player playing through this protocol.
+
+        Each problem shows as a card next to the playback problems the troubleshooter offers
+        itself, with the settings of this protocol in the config of its player. Leave a problem
+        out while its settings can not help, such as with a setting that has no effect on how this
+        protocol plays right now.
+        """
+        return []
 
     async def run_setup_flow(self, session: SetupSession) -> None:
         """
