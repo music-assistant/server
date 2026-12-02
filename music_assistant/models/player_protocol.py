@@ -1730,6 +1730,20 @@ class PlayerProtocol(ABC):
 
     @property
     @final
+    def can_crossfade(self) -> bool:
+        """
+        Return if the player(protocol) can crossfade the tracks of a queue with its playback method.
+
+        That is with a continuous stream, or with the next track handed over ahead of time to a
+        player that plays gapless.
+        """
+        return self.flow_mode or (
+            self.playback_method is PlaybackMethod.PLAYER_QUEUE
+            and PlayerFeature.GAPLESS_PLAYBACK in self.supported_features
+        )
+
+    @property
+    @final
     def underlying_protocol_id(self) -> str | None:
         """
         Return the id of the protocol this (derived) protocol runs on top of, if any.

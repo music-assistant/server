@@ -82,7 +82,6 @@ from music_assistant.controllers.streams.announcements import (
 from music_assistant.controllers.streams.audio import (
     StreamsAudio,
     bit_depth_of_source,
-    overlay_active,
     overlay_mixed_in,
 )
 from music_assistant.controllers.streams.audio_analysis import AudioAnalysisController
@@ -918,27 +917,12 @@ class StreamsController(CoreController):
         if not session_id or not queue_item_id:
             raise InvalidDataError("Can not resolve stream URL: Invalid PlayerMedia data")
         queue_id = media.source_id
-        queue = self.mass.player_queues.get(queue_id) if queue_id else None
-        crossfade_needs_flow_mode = (
-            # crossfade only applies to tracks; if the queue has it enabled but the player(protocol)
-            # does not support gapless playback, we need to enforce flow mode
-            media.media_type == MediaType.TRACK
-            and queue is not None
-            and queue.crossfade_enabled
-            and protocol_player
-            and not protocol_player.supports_feature(PlayerFeature.GAPLESS_PLAYBACK)
-        )
-        # the audio overlay is mixed into the queue's continuous (flow) stream;
-        # per-item requests would restart the overlay at every track boundary
-        overlay_needs_flow_mode = queue is not None and overlay_active(queue)
         # Determine flow_mode based on the actual player's capabilities.
         # This is done here (just-in-time) because the player's protocol determines this
         flow_mode = (
             protocol_player is not None
             and (
                 protocol_player.flow_mode
-                or crossfade_needs_flow_mode
-                or overlay_needs_flow_mode
                 or (queue_id is not None and self._needs_flow_mode(queue_id, protocol_player))
             )
             and media.media_type not in (MediaType.RADIO, MediaType.AUDIO_SOURCE)
@@ -2109,23 +2093,9 @@ class StreamsController(CoreController):
             queue_id = media.source_id
             queue = self.mass.player_queues.get(queue_id)
             queue_session_id = media.queue_session_id
-            crossfade_needs_flow_mode = (
-                # crossfade only applies to tracks; if the queue has it enabled but the
-                # player(protocol) does not support gapless playback, we need to enforce flow mode
-                media.media_type == MediaType.TRACK
-                and queue is not None
-                and queue.crossfade_enabled
-                and protocol_player
-                and not protocol_player.supports_feature(PlayerFeature.GAPLESS_PLAYBACK)
-            )
-            # the audio overlay is mixed into the queue's continuous (flow) stream;
-            # per-item requests would restart the overlay at every track boundary
-            overlay_needs_flow_mode = queue is not None and overlay_active(queue)
             flow_mode = (
                 force_flow_mode
                 or (protocol_player is not None and protocol_player.flow_mode)
-                or crossfade_needs_flow_mode
-                or overlay_needs_flow_mode
                 or self._needs_flow_mode(queue_id, protocol_player)
             )
             if media.media_type in (MediaType.RADIO, MediaType.AUDIO_SOURCE):
@@ -3176,9 +3146,9 @@ class StreamsController(CoreController):
                     player.display_name,
                 )
             else:
-                self.logger.warning(
-                    "Crossfade disabled: Player %s does not support gapless playback, "
-                    "consider enabling flow mode to enable crossfade on this player.",
+                self.logger.debug(
+                    'Crossfade disabled: player %s does not play gapless, pick "Continuous '
+                    'stream" as its playback method to crossfade on this player',
                     player.display_name,
                 )
             crossfade_mode = CrossfadeMode.DISABLED
