@@ -2829,47 +2829,48 @@ class TestAnotherGroupTakesTheLeader:
         assert everywhere.sync_leader is new_leader
 
     @pytest.mark.parametrize(
-        ("dynamic", "preset_members", "hands_over"),
-        [(True, [], True), (False, [], False), (True, ["front"], False)],
+        ("dynamic", "live_members"),
+        [
+            (True, ["front", "middle", "rear"]),
+            # the new group's form already took middle out of the session of the first
+            (True, ["front", "rear"]),
+            (False, ["front", "middle", "rear"]),
+        ],
     )
     async def test_a_dynamic_group_with_players_left_plays_on_without_the_taken_ones(
-        self, dynamic: bool, preset_members: list[str], hands_over: bool
+        self, dynamic: bool, live_members: list[str]
     ) -> None:
         """
-        A dynamic group removes the taken players and plays on, any other group is released.
+        A dynamic group removes the taken players and plays on, a fixed group is released.
 
         :param dynamic: Whether the first group allows changing its members.
-        :param preset_members: The members the first group can not lose.
-        :param hands_over: Whether the first group plays on with the players left to it.
+        :param live_members: The players its leader holds when the new group forms.
         """
         mass = _make_mock_mass()
         front = _make_member(mass, "front", playback_state=PlaybackState.PLAYING)
-        front.state.group_members = UniqueList(["front", "middle", "rear"])
+        front.state.group_members = UniqueList(live_members)
         for player_id in ("middle", "rear", "back"):
             _make_member(mass, player_id)
         dog = _make_sync_group(
             mass, "syncgroup_dog", dynamic=dynamic, members=["front", "middle", "rear"]
         )
         everywhere = _make_sync_group(
-            mass, "syncgroup_everywhere", dynamic=False, members=["front", "back"]
+            mass, "syncgroup_everywhere", dynamic=False, members=["front", "middle", "back"]
         )
         dog._attr_group_members = ["front", "middle", "rear"]
-        dog._attr_static_group_members = preset_members
-        everywhere._attr_group_members = ["front", "back"]
+        everywhere._attr_group_members = ["front", "middle", "back"]
         dog.sync_leader = front
+        dog._update_attributes()
 
         with (
             patch.object(SyncGroupPlayer, "update_state"),
             patch.object(everywhere, "_select_sync_leader", return_value=front),
-            patch.object(dog, "set_members", AsyncMock()) as dog_set_members,
         ):
             await everywhere._form_syncgroup()
 
-        if hands_over:
-            dog_set_members.assert_awaited_once_with(player_ids_to_remove=["front"])
-        else:
-            dog_set_members.assert_not_awaited()
-        assert dog.is_active_session is hands_over
+        assert dog.is_active_session is dynamic
+        assert dog.sync_leader is not front
+        assert dog._attr_group_members == (["rear"] if dynamic else ["front", "middle", "rear"])
         assert everywhere.sync_leader is front
 
 
