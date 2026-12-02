@@ -48,6 +48,7 @@ def zone_protocol_id(instance_id: str, zone_id: int) -> str:
     return f"{instance_id}_zone_{zone_id}"
 
 
+# no ENQUEUE, so a queue plays in flow mode: AmpliPi plays a single stream URL
 PLAYER_FEATURES = {
     PlayerFeature.PLAY_MEDIA,
     PlayerFeature.PAUSE,
@@ -81,11 +82,6 @@ class AmpliPiZonePlayer(PlayerProtocol):
     def zone_id(self) -> int:
         """Return the AmpliPi zone id of this player."""
         return self._zone_id
-
-    @property
-    def requires_flow_mode(self) -> bool:
-        """Return if the player requires flow mode (AmpliPi plays a single stream URL)."""
-        return True
 
     async def volume_set(self, volume_level: int) -> None:
         """Handle VOLUME_SET command on the player."""

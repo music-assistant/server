@@ -391,11 +391,6 @@ class AirPlayPlayer(PlayerProtocol):
         self.update_state()
 
     @property
-    def requires_flow_mode(self) -> bool:
-        """Return if the player requires flow mode."""
-        return True
-
-    @property
     def supported_features(self) -> set[PlayerFeature]:
         """Return the supported features of this player."""
         # PAUSE is always advertised, including while synced. This keeps the AirPlay

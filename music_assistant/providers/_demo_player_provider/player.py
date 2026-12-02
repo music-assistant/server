@@ -13,6 +13,7 @@ from music_assistant_models.enums import (
 )
 from music_assistant_models.player import PlayerOptionValueType, PlayerSource
 
+from music_assistant.constants import PlaybackMethod
 from music_assistant.models.player import PlayerMedia
 from music_assistant.models.player_protocol import PlayerProtocol
 
@@ -79,6 +80,20 @@ class DemoPlayer(PlayerProtocol):
         # used in conjunction with the needs_poll property.
         # this should return the interval in seconds to poll the player for state updates.
         return 5 if self._attr_playback_state == PlaybackState.PLAYING else 30
+
+    @property
+    def playback_methods(self) -> set[PlaybackMethod]:
+        """Return the playback methods the player can play a queue with."""
+        # OPTIONAL
+        # The default is the player queue (the next track is handed over ahead of time with
+        # enqueue_next_media) and the continuous stream for a player with
+        # PlayerFeature.ENQUEUE, else the continuous stream only. Override this when that
+        # does not fit your player, for example one that asks for each next track itself
+        # (PlaybackMethod.TRACK_BY_TRACK). The user picks one of these in the playback method
+        # setting; without a choice the player queue plays when offered, else the continuous
+        # stream: override default_playback_method for another default.
+        # This demo player takes no next track, so it plays a queue as one continuous stream.
+        return {PlaybackMethod.CONTINUOUS}
 
     @property
     def source_list(self) -> list[PlayerSource]:
@@ -278,9 +293,9 @@ class DemoPlayer(PlayerProtocol):
         # a single item from the queue on the player and the uri within the media
         # object will then contain the URL to play that single queue item.
 
-        # If your player provider does not support enqueuing of items,
-        # the queue controller will simply call this play_media method for
-        # each item in the queue to play them one by one.
+        # If your player provider does not support enqueuing of items, it can declare
+        # PlaybackMethod.TRACK_BY_TRACK in playback_methods: the queue controller will then
+        # simply call this play_media method for each item in the queue to play them one by one.
 
         # In order to support true gapless and/or enqueuing, we offer the option of
         # 'flow_mode' playback. In that case the queue controller will stitch together

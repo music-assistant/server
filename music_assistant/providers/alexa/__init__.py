@@ -331,11 +331,6 @@ class AlexaPlayer(PlayerProtocol):
         self._skill_request_lock = asyncio.Lock()
 
     @property
-    def requires_flow_mode(self) -> bool:
-        """Return if the player requires flow mode."""
-        return True
-
-    @property
     def api(self) -> AlexaAPI:
         """Get the AlexaAPI instance for this player."""
         provider = cast("AlexaProvider", self.provider)

@@ -16,6 +16,7 @@ from music_assistant_models.dsp import DSPConfig
 from music_assistant_models.errors import AudioError, MediaNotFoundError
 from music_assistant_models.media_items.audio_format import AudioFormat
 
+from music_assistant.constants import PlaybackMethod
 from music_assistant.models.player import PlayerMedia
 from music_assistant.providers.sendspin.playback import (
     SendspinPlaybackSession,
@@ -145,7 +146,7 @@ def _player() -> MagicMock:
     player = MagicMock()
     type(player).current_media = property(lambda self: self._attr_current_media)
     player.player_id = "leader"
-    player.requires_flow_mode = False
+    player.playback_methods = {PlaybackMethod.PLAYER_QUEUE, PlaybackMethod.CONTINUOUS}
     player.mass.config.get_player_dsp_config.return_value = DSPConfig(enabled=False)
     player.mass.config.get_raw_player_config_value.return_value = "stereo"
     player.mass.streams.audio.fade_pending.return_value = False
@@ -285,13 +286,13 @@ async def test_the_last_audio_is_sent_while_the_players_can_still_play_it_in_tim
     assert ended == [(audio_end_us - _LAST_AUDIO_LEAD_US, False)]
 
 
-async def test_a_player_that_requires_flow_mode_plays_no_next_item(
+async def test_a_player_without_the_player_queue_plays_no_next_item(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A session of such a player ends with its stream, also when a next item was handed over."""
     first = _media("item-1")
     player = _player()
-    player.requires_flow_mode = True
+    player.playback_methods = {PlaybackMethod.CONTINUOUS}
     player._attr_current_media = first
     player.mass.player_queues.get_next_item.side_effect = _next_item_in(["item-1", "item-2"])
     player.mass.streams.get_stream.side_effect = lambda *_args, **_kwargs: _chunks(2)
@@ -602,7 +603,7 @@ async def test_a_next_item_that_replaces_one_sent_ahead_restarts_at_the_position
 def test_beats_of_a_track_resumed_mid_way_start_before_its_audio() -> None:
     """A track resumed at a position has its file start that far before its first sample."""
     player = MagicMock()
-    player.requires_flow_mode = False
+    player.playback_methods = {PlaybackMethod.PLAYER_QUEUE, PlaybackMethod.CONTINUOUS}
     player.playback_session.item_start_us.return_value = _T0
     item = SimpleNamespace(queue_item_id="item-1", streamdetails=SimpleNamespace(seek_position=5.0))
 

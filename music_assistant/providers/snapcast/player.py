@@ -95,11 +95,6 @@ class SnapCastPlayer(PlayerProtocol):
         return cast("SnapCastProvider", self.provider)
 
     @property
-    def requires_flow_mode(self) -> bool:
-        """Return if the player requires flow mode."""
-        return True
-
-    @property
     def can_hand_over_session(self) -> bool:
         """Return True: the Snapcast group plays on for its members when its leader leaves."""
         return True
