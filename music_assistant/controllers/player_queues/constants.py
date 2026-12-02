@@ -192,6 +192,11 @@ PLAYED_TO_END_MARGIN = 2
 # this close to the length of the item stopped at its end: reports lag and lengths are rounded.
 END_OF_ITEM_MARGIN = 5
 
+# Seconds a player that plays track by track stands at the end of an item before the queue starts
+# the next one on it: a skip or stop given at that moment takes the player first, while a longer
+# wait only lengthens the gap between the tracks.
+TRACK_BY_TRACK_ADVANCE_DELAY = 1
+
 # A player that can replace its next item gets an edit of it about a second later. The next item
 # stays in place once it starts within this many seconds, where the edit would come too late.
 NEXT_ITEM_REPLACE_MARGIN = 5

@@ -219,19 +219,30 @@ report yet that it plays and when a stop ended it before that. So it never refil
 ends a queue on behalf of a playback that is no longer its last. It also gives up when the
 player is still held at the timeout of that lock.
 
-A queue whose player goes idle on an item that has a next one is left as it is: the player was
-handed that next item and plays it by itself. A protocol whose players may stop there instead
-sets `PlayerProtocol.end_of_item_advance_delay` (DLNA does: a renderer can refuse its next track,
-or stop at the end of one): its player gets that many seconds to play on, and the queue then
-starts the next item on it. The step is for the end of an item only: all of the item's audio went
-out to the player in that stream session (`StreamsController.served_to_end`), and the last
-position the queue saw while it played lies within `END_OF_ITEM_MARGIN` seconds of the item's
-length. A stop made on the player itself in those last seconds cannot be told from that end. The
-step leaves alone a queue halted by a command, the stop of a sleep timer, a queue in flow mode, an
-item without an end (radio, a live source), a queue that is not the active source of its player,
-a member of a group and a player that is switched off. Like the check above it runs in a task of
-its own, waits for the command that holds the player's playback lock, and gives up when the queue
-is not idle any more, moved to another item or started another stream session.
+What happens when a queue's player goes idle on an item that has a next one follows the playback
+method of the protocol the queue plays through (`get_playback_protocol`, the protocol of the
+leader for a sync group; a sync group without a leader is left as it is):
+
+- **Queued on the player** (`PlaybackMethod.PLAYER_QUEUE`): the player was handed that next item
+  ahead of time and plays it by itself, so the queue leaves it as it is. A protocol whose players
+  may stop there instead sets `PlayerProtocol.end_of_item_advance_delay` (DLNA does: a renderer
+  can refuse its next track, or stop at the end of one): its player gets that many seconds to play
+  on, and the queue then starts the next item on it.
+- **Track by track** (`PlaybackMethod.TRACK_BY_TRACK`): the player is handed no next item, so the
+  queue starts it, after `TRACK_BY_TRACK_ADVANCE_DELAY`: a command given at that moment (a skip, a
+  stop) gets the player first. A protocol whose player asks for each next item itself
+  (`PlayerProtocol.requests_next_item`, such as the MSX bridge) is left alone.
+- **Continuous stream**: the stream has no item ends of its own.
+
+The step is for the end of an item only: all of the item's audio went out to the player in that
+stream session (`StreamsController.served_to_end`), and the last position the queue saw while it
+played lies within `END_OF_ITEM_MARGIN` seconds of the item's length. A stop made on the player
+itself in those last seconds cannot be told from that end. The step leaves alone a queue halted by
+a command, the stop of a sleep timer, a queue in flow mode, an item without an end (radio, a live
+source), a queue that is not the active source of its player, a member of a group and a player that
+is switched off. Like the check above it runs in a task of its own, waits for the command that
+holds the player's playback lock, and gives up when the queue is not idle any more, moved to
+another item or started another stream session.
 
 Data flow: player state → diff against the previous snapshot → updated `PlayerQueue` fields →
 signalled events + cache write.
@@ -240,7 +251,9 @@ signalled events + cache write.
 
 To make playback gapless and to support crossfades, the controller anticipates the upcoming item:
 it computes the next index, pre-resolves that item's stream details via the Streams Controller, and
-hands the next item to the player ahead of time. Warming the *next track's* audio buffer is not part
+hands the next item to the player ahead of time. A flow stream has none to hand over, and a
+player that plays track by track (`PlaybackMethod.TRACK_BY_TRACK`, read from the protocol the queue
+plays through) gets its next item once the current one ended. Warming the *next track's* audio buffer is not part
 of this enqueue path — it is triggered by the Streams Controller near the end of the streamed track,
 via a callback into the queue controller, and always targets the item after the streamed one.
 Buffers and crossfade data are released when the queue stops or is cleared, or its player refuses

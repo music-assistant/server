@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncGenerator, AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
@@ -23,6 +23,7 @@ from music_assistant.controllers.players.constants import PlayerLockPurpose
 from music_assistant.controllers.streams.constants import STREAM_SLOT_WAIT_TIMEOUT
 from music_assistant.models.music_provider import MusicProvider, ProviderStreamLimitError
 from tests.common import bare_player_controller
+from tests.controllers.player_queues import player_kinds
 from tests.controllers.streams.stream_slot_rig import (
     QUEUE_ID,
     SESSION_ID,
@@ -66,6 +67,7 @@ async def test_enqueue_next_item_waits_for_playing_player_update(index_in_buffer
     mass.players = MagicMock()
     mass.players.wait_for_player_update = MagicMock(side_effect=wait_for_player_update)
     mass.players.get_player = MagicMock(return_value=player)
+    mass.players.get_playback_protocol = MagicMock(return_value=player_kinds.gapless_player_queue())
     mass.players.enqueue_next_media = AsyncMock()
     controller.mass = mass
 
@@ -137,6 +139,7 @@ def _handover_controller() -> tuple[
     mass = MagicMock()
     mass.players.wait_for_player_update = MagicMock(side_effect=_already_playing)
     mass.players.get_player = MagicMock(return_value=player)
+    mass.players.get_playback_protocol = MagicMock(return_value=player_kinds.gapless_player_queue())
     mass.players.get_player_lock = players.get_player_lock
     mass.players.enqueue_next_media = AsyncMock()
     controller.mass = mass
@@ -274,6 +277,95 @@ async def test_a_stale_handover_hands_over_the_item_that_follows_now() -> None:
 
     handed_over = mass.players.enqueue_next_media.await_args.kwargs["media"]
     assert handed_over.queue_item_id == items[2].queue_item_id
+
+
+@pytest.mark.parametrize(
+    ("player_kind", "flow_mode", "hands_over"),
+    [
+        (player_kinds.gapless_player_queue, False, True),
+        (player_kinds.player_queue_without_gapless, False, True),
+        (player_kinds.player_queue_set_to_continuous, True, False),
+        (player_kinds.continuous_only, True, False),
+        (player_kinds.dlna_renderer, False, True),
+        (lambda: player_kinds.sync_group(player_kinds.gapless_player_queue()), False, True),
+        (lambda: player_kinds.sync_group(None), False, True),
+        (player_kinds.universal_group, True, False),
+    ],
+    ids=[
+        "gapless player queue",
+        "player queue without gapless",
+        "player queue set to the continuous stream",
+        "continuous stream only",
+        "DLNA renderer",
+        "sync group led by a gapless player queue",
+        "sync group without a leader",
+        "universal group",
+    ],
+)
+async def test_every_kind_of_player_that_ships_is_handed_its_next_track_as_before(
+    player_kind: Callable[[], Any], flow_mode: bool, hands_over: bool
+) -> None:
+    """A player that plays from its own queue gets its next track, a continuous stream does not."""
+    controller, mass, _players, items = _handover_controller()
+    mass.players.get_playback_protocol.return_value = player_kind()
+    controller._queue_data["q1"].queue.flow_mode = flow_mode
+
+    controller._enqueue_next_item("q1", items[1])
+
+    assert mass.call_later.called is hands_over
+    if hands_over:
+        await _start_scheduled_handover(mass)
+        mass.players.enqueue_next_media.assert_awaited_once()
+
+
+@pytest.mark.parametrize(
+    "player_kind",
+    [
+        player_kinds.track_by_track,
+        player_kinds.msx_tv,
+        lambda: player_kinds.sync_group(player_kinds.track_by_track()),
+    ],
+    ids=["track by track", "MSX TV", "sync group led by a player that plays track by track"],
+)
+async def test_a_player_that_plays_track_by_track_is_handed_no_next_track(
+    player_kind: Callable[[], Any],
+) -> None:
+    """It gets its next track once the current one ended, never ahead of time."""
+    controller, mass, _players, items = _handover_controller()
+    mass.players.get_playback_protocol.return_value = player_kind()
+
+    controller._enqueue_next_item("q1", items[1])
+    controller.update_next_item_on_player("q1", force=True)
+
+    mass.call_later.assert_not_called()
+    mass.players.enqueue_next_media.assert_not_awaited()
+
+
+async def test_a_radio_station_on_a_continuous_stream_player_is_handed_its_next_track() -> None:
+    """A station plays as a stream of its own there, and what follows it is handed over."""
+    controller, mass, _players, items = _handover_controller()
+    mass.players.get_playback_protocol.return_value = player_kinds.player_queue_set_to_continuous()
+    # a radio station or a live source is no flow stream, on any player
+    controller._queue_data["q1"].queue.flow_mode = False
+
+    controller._enqueue_next_item("q1", items[1])
+
+    await _start_scheduled_handover(mass)
+    mass.players.enqueue_next_media.assert_awaited_once()
+
+
+async def test_a_handover_for_a_leader_that_now_plays_track_by_track_is_dropped() -> None:
+    """A group re-led while the handover waited hands nothing to its new leader."""
+    controller, mass, _players, items = _handover_controller()
+
+    controller._enqueue_next_item("q1", items[1])
+    mass.players.get_playback_protocol.return_value = player_kinds.sync_group(
+        player_kinds.track_by_track()
+    )
+    await _start_scheduled_handover(mass)
+
+    mass.players.enqueue_next_media.assert_not_awaited()
+    assert "Not enqueuing" in cast("MagicMock", controller.logger).debug.call_args.args[0]
 
 
 def _make_queue_item(queue_id: str, item_id: str) -> QueueItem:

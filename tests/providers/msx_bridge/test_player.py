@@ -45,6 +45,12 @@ def test_init_defaults(player: MSXPlayer) -> None:
     assert player.default_playback_method is PlaybackMethod.TRACK_BY_TRACK
 
 
+def test_the_tv_app_asks_for_each_next_track_itself(player: MSXPlayer) -> None:
+    """The queue leaves the TV alone at the end of a track and hands it no next track."""
+    assert player.playback_method is PlaybackMethod.TRACK_BY_TRACK
+    assert player.requests_next_item is True
+
+
 def test_init_custom_params(provider: Any) -> None:
     """MSXPlayer should accept a custom name."""
     p = MSXPlayer(provider, "msx_custom", name="Living Room TV")

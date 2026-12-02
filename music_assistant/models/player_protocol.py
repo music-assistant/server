@@ -404,7 +404,9 @@ class PlayerProtocol(ABC):
 
         A method left out is listed as unavailable in the settings. The default is the player
         queue and the continuous stream for a player with `PlayerFeature.ENQUEUE`, else the
-        continuous stream only.
+        continuous stream only. A player that plays track by track gets each next item from the
+        queue once it went idle at the end of an item, so it must report its position while it
+        plays (see also `requests_next_item`).
         """
         # read for a provider that still overrides the deprecated requires_flow_mode
         if self.requires_flow_mode:
@@ -427,6 +429,16 @@ class PlayerProtocol(ABC):
         if isinstance(conf_method, str) and conf_method in self.playback_methods:
             return PlaybackMethod(conf_method)
         return self.default_playback_method
+
+    @property
+    def requests_next_item(self) -> bool:
+        """
+        Return if the player asks for the next item of a queue itself when it plays track by track.
+
+        The queue then leaves such a player alone at the end of an item, instead of starting
+        the next item on it.
+        """
+        return False
 
     def live_stream_head_start(self, codec: ContentType) -> float:
         """
@@ -718,9 +730,10 @@ class PlayerProtocol(ABC):
         """
         Return the seconds after which the queue plays on for a player that stopped at an item end.
 
-        A player that stopped at the end of an item while a next one is pending gets that much
-        time to play on by itself, also when it was handed the next item, before the queue
-        starts that item on it. None leaves the player alone.
+        Read while the player plays from its own queue (`PlaybackMethod.PLAYER_QUEUE`). A player
+        that stopped at the end of an item while a next one is pending gets that much time to
+        play on by itself, also when it was handed the next item, before the queue starts that
+        item on it. None leaves the player alone.
         """
         return self._attr_end_of_item_advance_delay
 
