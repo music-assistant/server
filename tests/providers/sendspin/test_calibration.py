@@ -1233,6 +1233,7 @@ def _stub_players(provider: SendspinCalibration, session_members: dict[str, str]
         player.state.volume_level = 42
         player.state.synced_to = None
         player.state.active_group = None
+        player.state.group_members = []
         player.state.active_source = None
         player.state.current_media = None
         player.state.supported_features = set()

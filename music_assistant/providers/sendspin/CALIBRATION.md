@@ -87,8 +87,17 @@ the inactivity timeout that stops a phone that walked away from leaving a house
 muted. Each speaker's restore steps are attempted independently, so one that has
 disconnected can not leave the others silent or grouped. Every member leaves the
 calibration group before any is put back, so one that was synced to another can
-rejoin it. Grouping powers a speaker on, so one that was off is switched back off
-rather than resumed.
+rejoin it. A speaker that led a group of its own gives that group up to join the
+session, so the players that were synced to it are recorded too and added back to
+it; one that is a member itself rejoins through its own snapshot. Grouping powers a
+speaker on, so one that was off is switched back off rather than resumed.
+
+Whether a member is still there to take a command is not read from the availability
+of its player alone: a player stays available for up to three minutes after its
+Sendspin client dropped its connection, and a volume or mute sent to it then goes
+nowhere. So the session also asks the provider whether the client is connected
+(`is_player_client_disconnected`), and a member whose client is gone is treated as
+one that has left.
 
 The inactivity timeout is three minutes, and a client pushes it back with
 `keep_alive` a few times within that: a phone that walked out of range for a moment
@@ -149,8 +158,8 @@ zero:
   than with the next save of the config, and puts them back when it loads.
 
 A delay that still could not be put back is logged by value for the user to set by
-hand, as is a speaker left at volume zero because it was away when the session
-ended.
+hand, as is a speaker left muted or at volume zero because it was away when the
+session ended.
 
 ### Which player a session holds
 

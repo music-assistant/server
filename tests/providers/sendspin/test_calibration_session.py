@@ -330,6 +330,26 @@ async def test_stop_restores_volume_mute_grouping_and_playback() -> None:
     shared.close.assert_awaited_once()
 
 
+async def test_stop_gives_a_leader_its_followers_back() -> None:
+    """A member that led a group of its own gets the followers outside the session back."""
+    leader = _make_player("leader", group_members=["leader", "follower", "member", "gone"])
+    mass = _make_mass(
+        leader,
+        _make_player("member", synced_to="leader"),
+        _make_player("follower", domain="airplay", synced_to="leader"),
+    )
+    session = await _start(mass, ["leader", "member"])
+
+    await session.stop()
+
+    # 'member' rejoins through its own snapshot and 'gone' is no longer there, so
+    # neither is added a second time
+    assert [
+        (call.args[0], call.kwargs["player_ids_to_add"])
+        for call in mass.players.cmd_set_members.await_args_list
+    ] == [("leader", ["follower"]), ("leader", ["member"])]
+
+
 async def test_stop_restores_a_session_that_was_never_soloed() -> None:
     """
     A session that dies before the first measurement still hands the speakers back.
@@ -1440,6 +1460,7 @@ def _make_player(player_id: str, *, domain: str = "sendspin", **overrides: objec
         "volume_level": 42,
         "synced_to": None,
         "active_group": None,
+        "group_members": [],
         "mute_control": PLAYER_CONTROL_NATIVE,
         "volume_control": PLAYER_CONTROL_NATIVE,
         "supported_features": {PlayerFeature.SET_MEMBERS},

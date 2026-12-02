@@ -175,6 +175,8 @@ class PlayerSnapshot:
     powered: bool
     synced_to: str | None
     active_group: str | None
+    # the players that were synced to this one, without the player itself
+    followers: tuple[str, ...]
     active_source: str | None
     current_media: PlayerMedia | None
     volume_level: int | None
@@ -726,6 +728,19 @@ class CalibrationSession:
             raise
 
     async def _restore_grouping(self, player: Player, snapshot: PlayerSnapshot) -> None:
+        """Put a player back in the group it belonged to, or give it its own followers back."""
+        await self._rejoin_previous_leader(player, snapshot)
+        # a follower that is a member itself rejoins through its own snapshot
+        followers = [
+            follower_id
+            for follower_id in snapshot.followers
+            if follower_id not in self._snapshots
+            and can_take_commands(self.sendspin, self.mass.players.get_player(follower_id))
+        ]
+        if followers:
+            await self.mass.players.cmd_set_members(player.player_id, player_ids_to_add=followers)
+
+    async def _rejoin_previous_leader(self, player: Player, snapshot: PlayerSnapshot) -> None:
         """
         Rejoin a player to the sync leader or group player it belonged to.
 
@@ -1149,6 +1164,9 @@ def _snapshot(player: Player) -> PlayerSnapshot:
         powered=player.state.power_control == PLAYER_CONTROL_NONE or bool(player.state.powered),
         synced_to=player.state.synced_to,
         active_group=player.state.active_group,
+        followers=tuple(
+            member_id for member_id in player.state.group_members if member_id != player.player_id
+        ),
         active_source=player.state.active_source,
         current_media=player.state.current_media,
         volume_level=player.state.volume_level,
