@@ -1062,6 +1062,7 @@ class SyncGroupPlayer(PlayerProtocol):
                         leader.name,
                     )
                     self._attr_group_members.remove(member_id)
+            self._release_superseded_groups()
             already_synced = set(leader.group_members)
             members_to_sync = [
                 x
@@ -1214,6 +1215,37 @@ class SyncGroupPlayer(PlayerProtocol):
             # state unchanged (idle grace after the queue ended) no event would refresh them
             for member_id in self._attr_group_members:
                 self.mass.players.trigger_player_update(member_id)
+
+    def _release_session(self) -> None:
+        """Forget the session of this group, leaving its players as they are."""
+        self._cancel_idle_grace_timer()
+        self._cancel_reform_timer()
+        self._playback_start_at = float("-inf")
+        self.sync_leader = None
+        self._update_attributes()
+        self.update_state()
+        for member_id in self._attr_group_members:
+            self.mass.players.trigger_player_update(member_id)
+
+    def _release_superseded_groups(self) -> None:
+        """Release the other sync groups whose leader now belongs to this group."""
+        for protocol in self.provider.protocols:
+            if (
+                protocol is self
+                or not isinstance(protocol, SyncGroupPlayer)
+                or (other_leader := protocol.sync_leader) is None
+                or other_leader.player_id not in self._attr_group_members
+            ):
+                continue
+            # its leader plays our session now: stopping or dissolving that group
+            # would stop and ungroup this one
+            self.logger.info(
+                "Releasing syncgroup %s: its leader %s now plays in syncgroup %s",
+                protocol.display_name,
+                other_leader.name,
+                self.display_name,
+            )
+            protocol._release_session()
 
     def _select_sync_leader(
         self,

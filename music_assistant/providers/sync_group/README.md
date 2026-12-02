@@ -222,6 +222,9 @@ This mirrors how a typical AVR or stereo system behaves: turn it on, it's an act
 3. Leader starts playback, synced members follow
 ```
 
+A group that forms with the leader of another group's session as a member (or as its own
+leader) takes that session over: the other group goes idle, and stopping it leaves this group be.
+
 ### Pausing a Live Source
 
 ```
