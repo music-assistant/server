@@ -48,6 +48,7 @@ from music_assistant.helpers.images import (
     get_image_data,
     get_image_thumb,
     invalidate_cached_image,
+    is_svg_data,
     validate_custom_image,
 )
 from music_assistant.helpers.security import is_safe_path
@@ -454,7 +455,10 @@ class ImageProxyMixin:
         :param flatten_transparency: Composite alpha onto white and keep JPEG when True.
         """
         if image_format == "svg":
-            return await get_image_data(self.mass, path, provider), "svg"
+            image_data = await get_image_data(self.mass, path, provider)
+            if not is_svg_data(image_data):
+                raise FileNotFoundError(f"Image is not an SVG: {path}")
+            return image_data, "svg"
         thumbnail_bytes = await get_image_thumb(
             self.mass,
             path,
