@@ -28,6 +28,7 @@ from music_assistant.providers.filesystem_local.constants import (
     CONF_ENTRY_LIBRARY_SYNC_TRACKS,
     CONF_ENTRY_MISSING_ALBUM_ARTIST,
     CONF_ENTRY_PROPAGATE_GENRES,
+    CONF_ENTRY_REREAD_ALL_FILES,
     SUPPORTED_EXTENSIONS,
     WALK_EXTENSIONS,
     content_type_config_entry,
@@ -87,6 +88,7 @@ class WebDAVFileSystemProvider(LocalFileSystemProvider):
             CONF_ENTRY_LIBRARY_SYNC_PODCASTS,
             CONF_ENTRY_LIBRARY_SYNC_AUDIOBOOKS,
             CONF_ENTRY_PROPAGATE_GENRES,
+            CONF_ENTRY_REREAD_ALL_FILES,
         )
 
     @property
