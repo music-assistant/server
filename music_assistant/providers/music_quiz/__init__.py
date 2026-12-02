@@ -110,6 +110,7 @@ from music_assistant.helpers.shared_playback import (
     SENDSPIN_DOMAIN,
     SharedPlaybackMode,
     SharedPlaybackSession,
+    check_listen_in_access,
     is_remote_session_host,
 )
 from music_assistant.helpers.uri import parse_uri
@@ -329,7 +330,8 @@ class MusicQuizPlugin(PluginProvider):
         )
         for command, handler in guest_commands:
             self._unregister_handles.append(self.mass.register_api_command(command, handler))
-        # listen-in commands control playback on the guest's own device
+        # listen-in commands are open to guests, who hold no control scope and can
+        # only use their own device
         listen_in_commands: tuple[tuple[str, _ApiHandler], ...] = (
             ("music_quiz/listen_in", self.listen_in),
             ("music_quiz/stop_listen_in", self.stop_listen_in),
@@ -337,9 +339,7 @@ class MusicQuizPlugin(PluginProvider):
         )
         for command, handler in listen_in_commands:
             self._unregister_handles.append(
-                self.mass.register_api_command(
-                    command, handler, required_scope=Scope.PLAYERS_CONTROL
-                )
+                self.mass.register_api_command(command, handler, required_scope=Scope.PLAYERS_READ)
             )
 
     async def unload(self, is_removed: bool = False) -> None:
@@ -792,7 +792,7 @@ class MusicQuizPlugin(PluginProvider):
         :param web_player_id: The player_id of the guest's web player.
         :raises InsufficientPermissions: if the current user may not use the web player.
         """
-        self.mass.players.check_player_access(web_player_id)
+        check_listen_in_access(self.mass, web_player_id)
         # hold the playback lock across resolving and joining the session so a
         # guest can never be attached to a session that is being torn down
         async with self._playback_lock:
@@ -809,7 +809,7 @@ class MusicQuizPlugin(PluginProvider):
         :param web_player_id: The player_id of the guest's web player.
         :raises InsufficientPermissions: if the current user may not use the web player.
         """
-        self.mass.players.check_player_access(web_player_id)
+        check_listen_in_access(self.mass, web_player_id)
         async with self._playback_lock:
             if self._playback_session is not None:
                 await self._playback_session.remove_guest_listener(web_player_id)

@@ -300,6 +300,23 @@ def test_party_playback_command_capabilities(command: str, capabilities: set[Cap
     assert decision.required_capabilities == frozenset(str(c) for c in capabilities)
 
 
+@pytest.mark.parametrize(
+    "command",
+    [
+        "party/listen_in",
+        "party/stop_listen_in",
+        "music_quiz/listen_in",
+        "music_quiz/stop_listen_in",
+        "sendspin/pair_web_player",
+    ],
+)
+def test_guest_player_commands_need_player_control(command: str) -> None:
+    """Commands a guest reaches with a read scope still regroup or pair a player."""
+    decision = resolve_command_policy(command, Scope.PLAYERS_READ, None)
+    assert decision.required_capabilities == frozenset({str(Capability.CONTROL_PLAYERS)})
+    assert decision.annotations["readOnlyHint"] is False
+
+
 def test_party_url_requires_system_admin() -> None:
     """The party URL mints a guest user and join code, so it is not a read."""
     decision = resolve_command_policy("party/url", Scope.PROVIDERS_READ, None)

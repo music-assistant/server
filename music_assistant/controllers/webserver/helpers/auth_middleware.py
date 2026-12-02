@@ -38,7 +38,8 @@ USER_CONTEXT_KEY = "authenticated_user"
 # identifies itself over Home Assistant Ingress
 INGRESS_CLIENT_KEY: Final = "ingress_client_key"
 
-_GUEST_SCOPES: Final[frozenset[Scope]] = frozenset(
+# Scopes every role holds, apart from the guest role, which only reads players and queues
+_BASE_SCOPES: Final[frozenset[Scope]] = frozenset(
     {
         Scope.LIBRARY_READ,
         Scope.PLAYERS_READ,
@@ -49,7 +50,11 @@ _GUEST_SCOPES: Final[frozenset[Scope]] = frozenset(
         Scope.CONFIG_PLAYERS_READ,
     }
 )
-_MEMBER_SCOPES: Final[frozenset[Scope]] = _GUEST_SCOPES | {
+_GUEST_SCOPES: Final[frozenset[Scope]] = _BASE_SCOPES - {
+    Scope.PLAYERS_CONTROL,
+    Scope.QUEUES_CONTROL,
+}
+_MEMBER_SCOPES: Final[frozenset[Scope]] = _BASE_SCOPES | {
     Scope.LIBRARY_WRITE,
     Scope.CONFIG_PROVIDERS_READ,
     Scope.CONFIG_CORE_READ,
@@ -227,8 +232,8 @@ def custom_role_scopes(scopes: Iterable[Scope]) -> list[Scope]:
     """
     Return the sorted scopes a custom role holds when it is granted the given scopes.
 
-    A custom role always holds the scopes of a guest, and the scopes that a granted
-    scope is of no use without.
+    A custom role always reads the library, players, player settings, queues and providers,
+    controls players and queues, and holds the scopes that a granted scope is of no use without.
 
     :param scopes: The scopes to grant the custom role.
     :raises InvalidDataError: If a custom role can not be granted one of the scopes.
@@ -241,7 +246,7 @@ def custom_role_scopes(scopes: Iterable[Scope]) -> list[Scope]:
         )
     for scope in list(granted):
         granted |= _CUSTOM_ROLE_IMPLIED_SCOPES.get(scope, frozenset())
-    return sorted(granted | _GUEST_SCOPES)
+    return sorted(granted | _BASE_SCOPES)
 
 
 def set_custom_role_scopes(role_scopes: Mapping[str, Iterable[Scope]]) -> None:

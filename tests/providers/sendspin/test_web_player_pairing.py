@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
+from unittest.mock import AsyncMock
 
 import pytest
 from aiosendspin.models.types import PairMethod
@@ -11,7 +12,7 @@ from aiosendspin.noise.keys import PSK_SIZE, b64url_encode
 from aiosendspin.noise.pairing import PairingError
 from aiosendspin.noise.pairing_token import PSKPairingToken, encode_psk_token
 from aiosendspin.noise.trust_store import PskCategory
-from music_assistant_models.auth import User, UserRole
+from music_assistant_models.auth import Scope, User, UserRole
 from music_assistant_models.errors import InvalidCommand
 
 import music_assistant.providers.sendspin.provider as provider_module
@@ -19,6 +20,7 @@ from music_assistant.controllers.webserver.helpers.auth_middleware import set_cu
 from music_assistant.providers.sendspin.player import SendspinBasePlayer
 
 from .test_pin_session import _FakeServerApi, _make_provider, _offer
+from .test_server_start import _make_provider as _make_loadable_provider
 
 if TYPE_CHECKING:
     from aiosendspin.server.client import SendspinClient
@@ -87,6 +89,19 @@ def _make_web_provider(
     )
     monkeypatch.setattr(provider_module, "WEB_PLAYER_CONNECT_TIMEOUT", 0.3)
     return provider, refreshed
+
+
+async def test_pair_web_player_is_open_to_a_guest() -> None:
+    """Pairing the own web player takes the player read scope, which a guest holds."""
+    provider, mass, _server_api = _make_loadable_provider(AsyncMock())
+
+    await provider.loaded_in_mass()
+
+    scopes = {
+        call.args[0]: call.kwargs.get("required_scope")
+        for call in mass.register_api_command.call_args_list
+    }
+    assert scopes["sendspin/pair_web_player"] == Scope.PLAYERS_READ
 
 
 async def test_pair_web_player_pairs_with_the_token_psk(monkeypatch: pytest.MonkeyPatch) -> None:

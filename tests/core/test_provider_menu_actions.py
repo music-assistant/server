@@ -79,7 +79,7 @@ PLAY = {
     "id": "play_on_frame",
     "label": "Play on the frame",
     "media_types": ["track"],
-    "scope": "queues.control",
+    "scope": "queues.read",
     "requires_player": True,
 }
 EDIT = {**SHOW, "id": "change_library", "label": "Change the library", "scope": "library.write"}
