@@ -128,7 +128,6 @@ async def mass(mass_minimal: MusicAssistant) -> AsyncGenerator[MusicAssistant]:
     players.on_player_config_change = AsyncMock()
     players.on_protocol_config_change = AsyncMock()
     players.translation_owner = "core.players"
-    players.all_players = MagicMock(side_effect=lambda **_: list(players.iter_players()))
     for name in ("_select_best_output_protocol", "_get_grouped_output_protocol"):
         setattr(players, name, MethodType(getattr(PlayerController, name), players))
     mass_minimal.player_queues = MagicMock()

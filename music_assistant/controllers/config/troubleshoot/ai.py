@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING, Any, Final
 from music_assistant_models.config_entries import ConfigEntry, ConfigValueOption
 from music_assistant_models.enums import ConfigEntryType
 
+from music_assistant.constants import CONF_PROVIDERS
 from music_assistant.controllers.config.troubleshoot.helpers import (
     describe_settings,
     get_effective_value,
@@ -166,7 +167,7 @@ async def run_ai_troubleshooter(
     """
     mass = session.mass
     description = await _ask_description(session, engine)
-    prompt, settings = await _build_prompt(mass, description, target)
+    prompt, settings = _build_prompt(mass, description, target)
     if (reply := await _get_reply(session, engine, prompt)) is None:
         return AIOutcome(description=description)
     suggestions = get_suggested_changes(reply.settings, settings)
@@ -251,7 +252,7 @@ def get_suggested_changes(
     return changes
 
 
-async def _build_prompt(
+def _build_prompt(
     mass: MusicAssistant, description: str, target: AITarget
 ) -> tuple[str, dict[str, ConfigEntry]]:
     """
@@ -267,7 +268,7 @@ async def _build_prompt(
     settings = {
         key: entry for key, entry in target.settings.items() if _takes_fixed_value(mass, entry)
     }
-    personal_names = await _get_personal_names(mass)
+    personal_names = _get_personal_names(mass)
     details = [_redact(line, personal_names) for line in target.details]
     errors = [_redact(line, personal_names) for line in _get_error_lines(mass, target.logger_names)]
     prompt = ""
@@ -479,18 +480,19 @@ def _get_error_lines(mass: MusicAssistant, logger_names: tuple[str, ...]) -> lis
     ]
 
 
-async def _get_personal_names(mass: MusicAssistant) -> dict[str, str]:
+def _get_personal_names(mass: MusicAssistant) -> dict[str, str]:
     """
-    Return the personal names of players and providers, with what replaces them.
+    Return the personal names of all players and providers, with what replaces them.
 
     These are the names of the players and of their devices, and the names of the providers,
-    which by default hold an account or a server, as in "Spotify [account]".
+    which by default hold an account or a server, as in "Spotify [account]". The names of those
+    the user may not see count as well, as errors can mention them.
 
     :param mass: The MusicAssistant instance.
     """
     names: dict[str, str] = {}
     devices: list[Player | PlayerProtocol] = [
-        *mass.players.all_players(return_unavailable=True, return_disabled=True),
+        *mass.players.iter_players(return_unavailable=True, return_disabled=True),
         *mass.players.iter_protocols(),
     ]
     # a device named after its make or model has no personal name
@@ -501,9 +503,12 @@ async def _get_personal_names(mass: MusicAssistant) -> dict[str, str]:
     for device in devices:
         if device.name and not any(device.name.casefold() in model for model in models):
             names[device.name] = "<player>"
-    for conf in await mass.config.get_provider_configs():
-        manifest_name = mass.get_provider_manifest(conf.domain).name
-        for name in (conf.name, conf.default_name):
+    for raw_conf in mass.config.get(CONF_PROVIDERS, {}).values():
+        try:
+            manifest_name: str | None = mass.get_provider_manifest(raw_conf["domain"]).name
+        except KeyError:
+            manifest_name = None
+        for name in (raw_conf.get("name"), raw_conf.get("default_name")):
             if not name or name == manifest_name:
                 continue
             names[name] = "<provider>"

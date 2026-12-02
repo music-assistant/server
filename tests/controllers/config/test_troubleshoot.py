@@ -870,6 +870,28 @@ async def test_describe_leaves_out_what_is_private(
         assert private not in prompt
 
 
+async def test_describe_hides_names_the_user_may_not_see(
+    mass: MusicAssistant, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Names of players and accounts the user may not see are taken out of the errors too."""
+    ai_query = use_ai_engine(mass, monkeypatch, AI_REPLY)
+    _attach_player(mass)
+    # the player is outside what the user may see
+    cast("MagicMock", mass.players).all_players.side_effect = lambda **_: []
+    provider = _add_provider(mass, owner=OWNER_ID)
+    _add_provider(mass, OTHER_INSTANCE_ID, owner=OTHER_ID, default_name="Test Music [bob]")
+    assert provider is not None
+    set_current_user(User(user_id=OWNER_ID, username=OWNER_ID, role=UserRole.USER))
+    try:
+        raise RuntimeError("boom")  # noqa: TRY301 - an error the provider logs
+    except RuntimeError:
+        provider.logger.exception("Kitchen and bob lost the session")
+
+    await _describe_at_provider(mass)
+
+    assert "<player> and <provider> lost the session" in _sent_prompt(ai_query)
+
+
 async def test_describe_shortens_a_long_prompt(
     mass: MusicAssistant, monkeypatch: pytest.MonkeyPatch
 ) -> None:
