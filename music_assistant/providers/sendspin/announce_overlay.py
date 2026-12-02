@@ -1,0 +1,272 @@
+"""
+An announcement clip mixed over the audio of a Sendspin playback session.
+
+The overlay sits at a fixed place in the session audio. Every chunk the session produces
+passes through it: the music is turned down, the clip is added on top, and the music
+comes back up after it. The clip is wrapped in ducked silence, see
+music_assistant.helpers.announcements.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from contextlib import suppress
+from typing import TYPE_CHECKING
+
+import numpy as np
+
+from music_assistant.helpers.announcements import (
+    ANNOUNCEMENT_DUCK_DB,
+    ANNOUNCEMENT_DUCK_LEAD_S,
+    ANNOUNCEMENT_DUCK_TAIL_S,
+)
+from music_assistant.helpers.audio import resample_pcm_audio
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+    from music_assistant_models.media_items.audio_format import AudioFormat
+
+# How long the music takes to go down before the clip and to come back up after it.
+DUCK_RAMP_S = 0.2
+
+
+class AnnouncementOverlay:
+    """
+    One announcement clip, placed in the audio of a playback session.
+
+    The session starts it at an offset in its audio and tells it which audio it sent, so
+    the overlay knows the server-clock time it starts and ends at.
+    """
+
+    def __init__(self, key: str, clip: bytes, pcm_format: AudioFormat) -> None:
+        """
+        Initialize the overlay. The session starts it.
+
+        :param key: Identity of the announcement audio.
+        :param clip: The announcement audio, as 32-bit float PCM.
+        :param pcm_format: The format of the clip, which is that of the session audio.
+        """
+        self.key = key
+        self.pcm_format = pcm_format
+        # server-clock time the session may not start the overlay before
+        self.not_before_us: int | None = None
+        # the announcement calls that play this overlay
+        self.users = 0
+        self.start_offset_us: int | None = None
+        # server-clock time the lead-in starts at, known once that audio was sent; None
+        # when the session audio stopped before that
+        self.started: asyncio.Future[int | None] = asyncio.get_running_loop().create_future()
+        self._clip = _to_frames(clip, pcm_format)
+        self._music_gain = 10 ** (ANNOUNCEMENT_DUCK_DB / 20)
+        self._volume_gains: list[float] = []
+        self._end_us: int | None = None
+        self._placed = asyncio.Event()
+        self._cancelled = asyncio.Event()
+
+    @property
+    def pending(self) -> bool:
+        """Return whether the session still has to place the overlay in its audio."""
+        return not self._placed.is_set()
+
+    @property
+    def cancelled(self) -> bool:
+        """Return whether the audio the overlay plays over stopped."""
+        return self._cancelled.is_set()
+
+    @property
+    def duration_us(self) -> int:
+        """Return the length of the overlay: lead-in, clip, tail and the music coming back."""
+        return _to_us(self._total_frames, self.pcm_format.sample_rate)
+
+    @property
+    def clip_end_us(self) -> int:
+        """Return where the announcement audio ends, counted from the start of the overlay."""
+        return _to_us(self._lead_frames + len(self._clip), self.pcm_format.sample_rate)
+
+    @property
+    def end_offset_us(self) -> int | None:
+        """Return where the overlay ends in the session audio, None until it started."""
+        if self.start_offset_us is None:
+            return None
+        return self.start_offset_us + self.duration_us
+
+    def add_volume_gain(self, gain: float) -> None:
+        """
+        Register how much louder a player plays for the announcement.
+
+        The music under the clip is turned down further by the smallest gain registered,
+        so it keeps the duck level on that player and is never quieter than that on another.
+
+        :param gain: Amplitude the player's volume change multiplies its audio by, 1.0
+            for a player whose volume stays as it is.
+        """
+        self._volume_gains.append(gain)
+
+    def start(self, offset_us: int) -> None:
+        """
+        Place the overlay in the session audio.
+
+        :param offset_us: Where the lead-in starts in the session audio.
+        """
+        self.start_offset_us = offset_us
+        self._placed.set()
+        duck = 10 ** (ANNOUNCEMENT_DUCK_DB / 20)
+        volume_gain = min(self._volume_gains, default=1.0)
+        # never louder than the music was
+        self._music_gain = min(1.0, duck / volume_gain) if volume_gain > 0 else 1.0
+
+    def mix(self, pcm: bytes, offset_us: int, pcm_format: AudioFormat) -> bytes:
+        """
+        Return a chunk of session audio with the overlay mixed in.
+
+        :param pcm: The chunk, as 32-bit float PCM.
+        :param offset_us: Where the chunk starts in the session audio.
+        :param pcm_format: The format of the chunk.
+        """
+        if self.start_offset_us is None or pcm_format != self.pcm_format:
+            return pcm
+        frames = _to_frames(pcm, pcm_format)
+        position = round((offset_us - self.start_offset_us) * pcm_format.sample_rate / 1_000_000)
+        first = max(0, position)
+        last = min(self._total_frames, position + len(frames))
+        if first >= last:
+            return pcm
+        mixed = frames.copy()
+        part = mixed[first - position : last - position]
+        part *= self._music_gains(first, last)[:, np.newaxis]
+        clip_first = max(first, self._lead_frames)
+        clip_last = min(last, self._lead_frames + len(self._clip))
+        if clip_first < clip_last:
+            mixed[clip_first - position : clip_last - position] += self._clip[
+                clip_first - self._lead_frames : clip_last - self._lead_frames
+            ]
+        np.clip(mixed, -1.0, 1.0, out=mixed)
+        return mixed.tobytes()
+
+    def on_committed(self, offset_us: int, start_us: int, duration_us: int) -> None:
+        """
+        Take note of session audio that was sent to the players.
+
+        :param offset_us: Where the audio starts in the session audio.
+        :param start_us: The server-clock time the audio plays at.
+        :param duration_us: The length of the audio.
+        """
+        if (start_offset_us := self.start_offset_us) is None:
+            return
+        if not self.started.done() and offset_us <= start_offset_us < offset_us + duration_us:
+            self.started.set_result(start_us + start_offset_us - offset_us)
+        end_offset_us = start_offset_us + self.duration_us
+        if offset_us < end_offset_us <= offset_us + duration_us:
+            self._end_us = start_us + end_offset_us - offset_us
+
+    def fail(self, error: BaseException) -> None:
+        """
+        End an overlay that cannot be mixed in.
+
+        :param error: Why the announcement cannot play.
+        """
+        self._placed.set()
+        if not self.started.done():
+            self.started.set_exception(error)
+            # read by whoever waits for the start, and by nobody when none does
+            self.started.exception()
+
+    def cancel(self) -> None:
+        """End the overlay because the audio it plays over stopped."""
+        self._placed.set()
+        self._cancelled.set()
+        if not self.started.done():
+            self.started.set_result(None)
+
+    async def wait_placed(self) -> None:
+        """Wait until the session placed the overlay in its audio, or could not."""
+        await self._placed.wait()
+
+    async def wait_until(self, instant_us: int, now_us: Callable[[], int]) -> bool:
+        """
+        Wait for a server-clock time.
+
+        :param instant_us: The server-clock time to wait for.
+        :param now_us: Returns the current server-clock time.
+        :return: False when the audio the overlay plays over stopped before that time.
+        """
+        while not self._cancelled.is_set() and (remaining_us := instant_us - now_us()) > 0:
+            with suppress(TimeoutError):
+                await asyncio.wait_for(self._cancelled.wait(), remaining_us / 1_000_000)
+        return not self._cancelled.is_set()
+
+    async def wait_ended(self, now_us: Callable[[], int]) -> None:
+        """
+        Wait until the overlay played to its end, or the audio it plays over stopped.
+
+        :param now_us: Returns the current server-clock time.
+        """
+        if (start_us := await self.started) is None:
+            return
+        # the end moves along with audio that is sent later than planned
+        while await self.wait_until(
+            end_us := self._end_us or start_us + self.duration_us, now_us
+        ) and end_us != (self._end_us or start_us + self.duration_us):
+            pass
+
+    async def convert(self, pcm_format: AudioFormat) -> None:
+        """
+        Follow the session to another audio format.
+
+        :param pcm_format: The format the session audio continues in.
+        """
+        if pcm_format == self.pcm_format:
+            return
+        clip = b"".join(
+            [
+                chunk
+                async for chunk in resample_pcm_audio(
+                    self._clip.tobytes(), self.pcm_format, pcm_format
+                )
+            ]
+        )
+        self._clip = _to_frames(clip, pcm_format)
+        self.pcm_format = pcm_format
+
+    @property
+    def _lead_frames(self) -> int:
+        """Return the length of the ducked silence before the clip, in frames."""
+        return int(self.pcm_format.sample_rate * ANNOUNCEMENT_DUCK_LEAD_S)
+
+    @property
+    def _ramp_frames(self) -> int:
+        """Return how long the music takes to go down or come back up, in frames."""
+        return int(self.pcm_format.sample_rate * DUCK_RAMP_S)
+
+    @property
+    def _total_frames(self) -> int:
+        """Return the length of the overlay, in frames."""
+        tail_frames = int(self.pcm_format.sample_rate * ANNOUNCEMENT_DUCK_TAIL_S)
+        return self._lead_frames + len(self._clip) + tail_frames + self._ramp_frames
+
+    def _music_gains(self, first: int, last: int) -> np.ndarray:
+        """
+        Return the gain of the music for a range of frames of the overlay.
+
+        :param first: The first frame, counted from the start of the overlay.
+        :param last: The frame after the last one.
+        """
+        ramp_frames = self._ramp_frames
+        frames = np.arange(first, last, dtype=np.float64)
+        # down over the first ramp, up again over the last one
+        down = np.clip(frames / ramp_frames, 0.0, 1.0)
+        up = np.clip((frames - (self._total_frames - ramp_frames)) / ramp_frames, 0.0, 1.0)
+        return (1.0 - (1.0 - self._music_gain) * (down - up)).astype(np.float32)
+
+
+def _to_frames(pcm: bytes, pcm_format: AudioFormat) -> np.ndarray:
+    """Return 32-bit float PCM as an array of frames, one row per frame."""
+    frame_size = 4 * pcm_format.channels
+    samples = np.frombuffer(pcm[: len(pcm) - len(pcm) % frame_size], dtype="<f4")
+    return samples.reshape(-1, pcm_format.channels)
+
+
+def _to_us(frames: int, sample_rate: int) -> int:
+    """Return the duration of a number of frames in microseconds."""
+    return frames * 1_000_000 // sample_rate

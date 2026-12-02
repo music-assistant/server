@@ -88,6 +88,28 @@ async def test_enrichment_applies_name_and_announce_entity() -> None:
     hass.get_media_player_device_infos.assert_awaited_once_with([MAC], platform="esphome")
 
 
+async def test_enrichment_keeps_the_firmware_version_home_assistant_knows() -> None:
+    """The firmware version tells whether the speaker keeps its audio at a timed clear."""
+    hass = _hass_provider(
+        {
+            MAC: {
+                "name": "Kitchen Speaker",
+                "announce_entity_id": ENTITY_ID,
+                "sw_version": "25.11.0 (ESPHome 2026.11.2)",
+            }
+        }
+    )
+    player = _player()
+    provider = _provider(hass)
+    await provider._apply_hass_esphome_enrichment([player])
+    assert player.hass_sw_version == "25.11.0 (ESPHome 2026.11.2)"
+
+    # a device Home Assistant no longer knows loses it again
+    hass.get_media_player_device_infos = AsyncMock(return_value={})
+    await provider._apply_hass_esphome_enrichment([player])
+    assert player.hass_sw_version is None
+
+
 async def test_enrichment_matches_an_encrypted_client_by_its_hello_mac() -> None:
     """A key-based client id is no MAC, so the MAC reported in the hello is looked up."""
     hass = _hass_provider({MAC: {"name": "Kitchen Speaker", "announce_entity_id": ENTITY_ID}})

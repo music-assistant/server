@@ -294,6 +294,51 @@ Sendspin players support:
 - **Playback control** - Play, pause, stop, next, previous
 - **Repeat/Shuffle** - Queue control from clients, or control of the external source that plays, such as Spotify Connect. Clients are not offered the commands that source cannot do
 
+## Announcements
+
+While a session plays, an announcement is mixed into its audio: the music goes down, the
+clip plays on top at the announcement volume and the music comes back. The stream is not
+interrupted and a group stays in sync. A player that plays nothing has nothing to mix
+into, so it offers no announcement of its own then and the players controller plays the
+clip as a stream.
+
+- **Where the mix happens.** `AnnouncementOverlay` sits at a fixed place in the session
+  audio, before the DSP of the members, so one mix is in sync on every channel and gets
+  the DSP of each player. Every chunk the session produces passes through it. The clip is
+  wrapped in ducked silence (`helpers/announcements.py`, shared with AirPlay): a lead-in,
+  the clip, a tail.
+- **Audio that was sent already.** A session sends up to 30 seconds ahead. The commit loop
+  cuts the stream at the first chunk the players can still take a replacement for (their
+  lead time plus a margin), with a timed `stream/clear`, takes the chunks from the cut on
+  out of its history and commits them again with the overlay mixed in. The member DSP
+  processes start over and take the queued audio again, in order with what the producer
+  feeds them. A live source (radio, line-in, Spotify Connect) has nothing sent ahead to
+  replace: the clip starts with the audio that is sent next. A clip that runs past the
+  last audio plays out over silence.
+- **Which session.** One mix is heard on every player of a session. So an announcement is
+  mixed in for a player that plays alone, and for the members of a group player that
+  announces: those calls share the overlay of their session, and sessions that play for
+  one group start at one planned instant. A player addressed alone while it plays with
+  others is not mixed in.
+- **Volume.** Each call sets the volume of its own player in the lead-in and puts it back
+  in the tail. A client plays audio its output delay before its timestamp and changes its
+  volume when the command arrives, so each command is sent that much earlier. The music
+  under the clip is turned down further by what the volume change adds (the volume curve
+  of the spec, amplitude = (volume / 100)^1.5), so it keeps the duck level; in a group the
+  player that changes least decides. A player without a volume to set gets the clip at
+  the level it plays at.
+- **Clients that drop their audio.** A client that does not know the timed clear drops
+  all its audio at the cut. `timed_clear.py` lists the versions known to: a session with
+  such a client, with a bridged player or with legacy clients allowed is not mixed into.
+  For an ESPHome device the version Home Assistant knows decides, as a device with a
+  project of its own does not report its ESPHome version.
+- **The Home Assistant relay.** An ESPHome speaker can also announce through its Home
+  Assistant entity. That is the route while the mix is not possible for it and such an
+  entity is known; it ducks but takes no volume. Without either, the player offers no
+  announcement and the players controller plays it.
+- **End.** The call returns when the server clock passes the end of the overlay. A stop,
+  a seek or new media ends the playback and the overlay with it; the volume is put back.
+
 ## Files
 
 | File | Description |
@@ -301,6 +346,9 @@ Sendspin players support:
 | `provider.py` | Main provider class, handles WebRTC signaling and server lifecycle |
 | `player.py` | Player implementation with playback, grouping, and metadata handling |
 | `playback.py` | Playback pipeline with DSP channel processing and timed frame commits |
+| `announce.py` | Announcements mixed into playback: which session, the volume around the clip |
+| `announce_overlay.py` | The mix itself: the clip placed in the session audio, with the music ducked |
+| `timed_clear.py` | The clients known to drop their audio at a timed `stream/clear` |
 | `sources.py` | Line-in sources of source-role clients, with their clock bridge and autostart |
 | `calibration.py` | Speaker calibration: the calibration track and the `sendspin/calibration/` API commands |
 | `calibration_session.py` | A calibration session: grouping, isolating and restoring the speakers, and the offset to static delay maths |

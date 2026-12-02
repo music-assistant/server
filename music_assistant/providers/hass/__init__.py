@@ -149,6 +149,8 @@ class DeviceMediaPlayerInfo(TypedDict):
     name: str | None
     # first enabled media_player entity of the device that supports announcements
     announce_entity_id: str | None
+    # firmware version of the device as its integration reports it
+    sw_version: str | None
 
 
 class HassRegistryEntity(NamedTuple):
@@ -475,8 +477,8 @@ class HomeAssistantProvider(PluginProvider):
         Correlate devices (by MAC address) to their HA name and media_player entity.
 
         Used for devices that are natively connected to Music Assistant but also
-        present in Home Assistant, to pick up their HA device name and their
-        (announcement-capable) media_player entity.
+        present in Home Assistant, to pick up their HA device name, their firmware
+        version and their (announcement-capable) media_player entity.
 
         :param mac_addresses: Device MAC addresses to look up (case-insensitive).
         :param platform: The HA integration domain the devices and their media_player entities
@@ -544,6 +546,7 @@ class HomeAssistantProvider(PluginProvider):
                     ),
                     None,
                 ),
+                sw_version=device.get("sw_version"),
             )
             for mac, device in device_by_mac.items()
         }

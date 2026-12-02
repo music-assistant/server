@@ -158,6 +158,7 @@ from music_assistant.providers.sendspin.security import (
     get_or_create_server_identity,
 )
 from music_assistant.providers.sendspin.sources import SendspinSources
+from music_assistant.providers.sendspin.timed_clear import keeps_audio_at_timed_clear
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Collection, Sequence
@@ -177,6 +178,7 @@ if TYPE_CHECKING:
     from music_assistant.controllers.webserver.auth import AuthenticationManager
     from music_assistant.models.player import Player
     from music_assistant.providers.hass import HomeAssistantProvider
+    from music_assistant.providers.sendspin.announce import SessionAnnouncement
 
 
 SUPPORTED_FEATURES = {
@@ -439,6 +441,13 @@ class SendspinProvider(AudioSourceMixin, PlayerProvider):
         self._refused_here = {}
         self._unencrypted_clients = set()
         self._announced_clients = set()
+        # Announcements that are mixed into a playback session, by the id of the player
+        # that leads the session and the key of the announcement audio (see announce.py).
+        self.session_announcements: dict[tuple[str, str], SessionAnnouncement] = {}
+        # Shared instants (server clock, in microseconds) of the announcements of group
+        # players, by group player id and the key of the announcement audio: the sessions
+        # that play for one group start the clip together (see shared_announcement_instant).
+        self.announce_plans: dict[tuple[str, str], int] = {}
         self._pin_sessions: dict[str, PinPairingSession] = {}
         self._pending_pairing_evictions: set[str] = set()
         self._running_pairing_evictions: set[asyncio.Task[None]] = set()
@@ -1268,6 +1277,21 @@ class SendspinProvider(AudioSourceMixin, PlayerProvider):
         """
         return self._multi_channel_speakers.get(client_id)
 
+    def keeps_audio_at_timed_clear(self, client: SendspinClient) -> bool:
+        """
+        Return whether a client keeps the audio it buffered before a timed stream/clear.
+
+        :param client: The client.
+        """
+        if self.is_silent_client(client.client_id):
+            return True
+        protocol = self.get_protocol(client.client_id)
+        info = client.info_or_none
+        return keeps_audio_at_timed_clear(
+            info.device_info if info is not None else None,
+            protocol.hass_sw_version if isinstance(protocol, SendspinPlayer) else None,
+        )
+
     def is_silent_client(self, client_id: str) -> bool:
         """
         Return whether a client renders no audio: a virtual or a multi-channel player.
@@ -1802,6 +1826,7 @@ class SendspinProvider(AudioSourceMixin, PlayerProvider):
                 mac_players.append((player, mac_address))
             elif isinstance(player, SendspinPlayer):
                 player.set_hass_announce_entity(None)
+                player.hass_sw_version = None
         if not mac_players:
             return
         hass = cast("HomeAssistantProvider | None", self.mass.get_provider("hass"))
@@ -1809,6 +1834,7 @@ class SendspinProvider(AudioSourceMixin, PlayerProvider):
             for player, _ in mac_players:
                 if isinstance(player, SendspinPlayer):
                     player.set_hass_announce_entity(None)
+                    player.hass_sw_version = None
             return
         try:
             device_infos = await hass.get_media_player_device_infos(
@@ -1824,6 +1850,10 @@ class SendspinProvider(AudioSourceMixin, PlayerProvider):
             if isinstance(player, SendspinPlayer):
                 player.set_hass_announce_entity(
                     device_info["announce_entity_id"] if device_info is not None else None
+                )
+                # tells whether the firmware keeps its audio at a timed clear
+                player.hass_sw_version = (
+                    device_info.get("sw_version") if device_info is not None else None
                 )
 
     async def _refresh_hass_esphome_enrichment(self) -> None:
