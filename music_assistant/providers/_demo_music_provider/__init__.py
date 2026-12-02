@@ -82,6 +82,7 @@ if TYPE_CHECKING:
 
     from music_assistant.mass import MusicAssistant
     from music_assistant.models import ProviderInstanceType
+    from music_assistant.models.troubleshoot import TroubleshootProblem
 
 
 SUPPORTED_FEATURES = {
@@ -172,6 +173,25 @@ class MyDemoMusicprovider(MusicProvider):
         Remove this method entirely when your provider declares no ACTION entries.
         """
         return await super().handle_config_action(action)
+
+    async def get_troubleshoot_problems(self) -> list[TroubleshootProblem]:
+        """
+        Return the problems the troubleshooter offers for this provider, as they apply right now.
+
+        Each problem shows as a card next to the ones the troubleshooter offers itself, such as
+        an error or something missing from the library. Picking it offers the settings it names,
+        set to the proposed values (None leaves the value to the user), and saves what the user
+        submits. Label the card in ``strings.json`` under
+        ``config_entries.troubleshoot_problem.options.<id>`` and explain the change under
+        ``config_entries.troubleshoot_<id>.label``. See DEVELOPMENT.md for the details.
+
+        Remove this method entirely when your provider has no problems of its own to offer.
+        """
+        # example: a provider whose fast mode is experimental offers the stable one, as long as
+        # the fast one is in use
+        # if self.get_config_value("stream_mode") == "fast":
+        #     return [TroubleshootProblem("tracks_do_not_start", settings={"stream_mode": "stable"})]
+        return []
 
     async def loaded_in_mass(self) -> None:
         """Call after the provider has been loaded."""
