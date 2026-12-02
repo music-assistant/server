@@ -637,6 +637,115 @@ async def test_retry_after_stops_requests_without_losing_session(
         await server.close()
 
 
+@pytest.mark.parametrize("failure", ["connection", "timeout", "404"])
+async def test_request_errors_defer_competing_sources(
+    monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    """Defer all sources after a request error and allow another attempt afterwards."""
+    provider = _provider("http://127.0.0.1")
+    mass = cast("MagicMock", provider.mass)
+    started = asyncio.Event()
+    release = asyncio.Event()
+    response = MagicMock(status=404)
+    response.raise_for_status.side_effect = aiohttp.ClientResponseError(
+        MagicMock(real_url="http://127.0.0.1"), (), status=404
+    )
+    request = MagicMock()
+
+    async def enter() -> MagicMock:
+        started.set()
+        await release.wait()
+        if failure == "connection":
+            raise aiohttp.ClientConnectionError("connection failed")
+        if failure == "timeout":
+            raise TimeoutError
+        return response
+
+    request.__aenter__.side_effect = enter
+    mass.http_session.post.return_value = request
+    monkeypatch.setattr(
+        provider,
+        "_run_offloaded",
+        AsyncMock(return_value={"sample_count": 132300, "fingerprints": [("a" * 20, 0)]}),
+    )
+    await provider.handle_async_init()
+    fmt = AudioFormat(content_type=ContentType.PCM_S16LE, sample_rate=44100, channels=1)
+    for name in ("first", "second"):
+        assert await provider._start_analysis(name, _stream(), fmt)
+    second = b"\0" * (44100 * 2)
+    async with provider._request_lock:
+        for name in ("first", "second"):
+            for _ in range(3):
+                await provider.process_pcm_chunk(name, second)
+        await asyncio.sleep(0)
+    await started.wait()
+    await asyncio.sleep(0)
+    first_task = provider._live["first"].task
+    second_task = provider._live["second"].task
+    assert first_task is not None
+    assert second_task is not None
+    provider._next_request = 0
+    failed_at = asyncio.get_running_loop().time()
+    release.set()
+    await asyncio.gather(first_task, second_task)
+    assert mass.http_session.post.call_count == 1
+    assert provider._next_request >= failed_at + 60
+    for _ in range(10):
+        await provider.process_pcm_chunk("second", second)
+    assert mass.http_session.post.call_count == 1
+    provider._next_request = 0
+    await provider.process_pcm_chunk("second", second)
+    retry_task = provider._live["second"].task
+    assert retry_task is not None
+    await retry_task
+    assert mass.http_session.post.call_count == 2
+    await provider.cancel("first")
+    await provider.cancel("second")
+
+
+@pytest.mark.parametrize("status", [401, 403])
+async def test_authentication_errors_disable_recognition(
+    monkeypatch: pytest.MonkeyPatch, status: int
+) -> None:
+    """Stop sending requests after the server rejects the credentials."""
+    calls = 0
+
+    async def reject(_request: web.Request) -> web.Response:
+        nonlocal calls
+        calls += 1
+        return web.Response(status=status)
+
+    app = web.Application()
+    app.router.add_post("/api/v1/dejavu/recognize/landmarks", reject)
+    server = TestServer(app)
+    await server.start_server()
+    provider = _provider(f"http://127.0.0.1:{server.port}")
+    fmt = AudioFormat(content_type=ContentType.PCM_S16LE, sample_rate=44100, channels=1)
+    try:
+        async with aiohttp.ClientSession() as client:
+            cast("MagicMock", provider.mass).http_session = client
+            monkeypatch.setattr(
+                provider,
+                "_run_offloaded",
+                AsyncMock(return_value={"sample_count": 132300, "fingerprints": [("a" * 20, 0)]}),
+            )
+            await provider.handle_async_init()
+            assert await provider._start_analysis("session", _stream(), fmt)
+            for _ in range(3):
+                await provider.process_pcm_chunk("session", b"\0" * (44100 * 2))
+            task = provider._live["session"].task
+            assert task is not None
+            await task
+            assert provider._disabled
+            provider._next_request = 0
+            for _ in range(10):
+                await provider.process_pcm_chunk("session", b"\0" * (44100 * 2))
+            assert calls == 1
+            await provider.cancel("session")
+    finally:
+        await server.close()
+
+
 async def test_server_error_retries_with_shortest_capture(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

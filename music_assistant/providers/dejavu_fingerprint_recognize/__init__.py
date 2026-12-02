@@ -413,29 +413,34 @@ class FingerprintRecognizer(AudioAnalysisProvider):
                     session.last_capture = previous_capture
                     return
                 self._next_request = time.monotonic() + 2.1
-                async with self.mass.http_session.post(
-                    self._url,
-                    json=payload,
-                    headers=self._headers,
-                    timeout=aiohttp.ClientTimeout(total=20),
-                    allow_redirects=False,
-                ) as response:
-                    if response.status == 429 or response.status >= 500:
-                        self._next_request = max(
-                            self._next_request,
-                            time.monotonic()
-                            + max(60, parse_retry_after(response.headers.get("Retry-After"))),
-                        )
-                        if response.status >= 500:
-                            session.capture_index = 0
-                        self.logger.warning(
-                            "Fingerprint recognition deferred: HTTP %s", response.status
-                        )
-                        return
-                    if response.status in (401, 403):
-                        self._disabled = True
-                    response.raise_for_status()
-                    body = await _read_response(response)
+                try:
+                    async with self.mass.http_session.post(
+                        self._url,
+                        json=payload,
+                        headers=self._headers,
+                        timeout=aiohttp.ClientTimeout(total=20),
+                        allow_redirects=False,
+                    ) as response:
+                        if response.status == 429 or response.status >= 500:
+                            self._next_request = max(
+                                self._next_request,
+                                time.monotonic()
+                                + max(60, parse_retry_after(response.headers.get("Retry-After"))),
+                            )
+                            if response.status >= 500:
+                                session.capture_index = 0
+                            self.logger.warning(
+                                "Fingerprint recognition deferred: HTTP %s", response.status
+                            )
+                            return
+                        if response.status in (401, 403):
+                            self._disabled = True
+                        response.raise_for_status()
+                        body = await _read_response(response)
+                except aiohttp.ClientError, TimeoutError:
+                    if not self._disabled:
+                        self._next_request = max(self._next_request, time.monotonic() + 60)
+                    raise
             matched, metadata, next_interval = _parse_metadata(
                 body,
                 session.placeholder,
