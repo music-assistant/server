@@ -418,6 +418,29 @@ async def test_a_new_receiver_of_another_name_on_the_host_of_one_that_is_away_is
     assert scenario.mass.config.get_protocol_record("ap0a112233440a") is not None
 
 
+async def test_a_receiver_of_the_same_name_with_another_hardware_mac_on_the_old_address_is_new(
+    scenario: Scenario, provider: AirPlayProvider
+) -> None:
+    """
+    Two receivers with one factory name are two players, also when one gets the other's address.
+
+    The network hands the address of a receiver that is away to another device; where both
+    have a hardware MAC from ARP, those tell them apart.
+    """
+    scenario.arp[ADDRESS] = "00:11:22:33:44:01"
+    first = await _announce(scenario, provider, _service("Speaker", "0A:11:22:33:44:0A"))
+    player_id = _player_of(first).player_id
+    await _announce(
+        scenario, provider, _service("Speaker", "0A:11:22:33:44:0A"), ServiceStateChange.Removed
+    )
+
+    scenario.arp[ADDRESS] = "00:11:22:33:44:02"
+    other = await _announce(scenario, provider, _service("Speaker", "0A:11:22:33:44:0B"))
+
+    assert _player_of(other).player_id != player_id
+    assert scenario.mass.config.get_protocol_record("ap0a112233440a") is not None
+
+
 async def test_a_rejected_password_is_published_to_clients(
     scenario: Scenario, provider: AirPlayProvider
 ) -> None:
