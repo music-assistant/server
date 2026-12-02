@@ -4,8 +4,9 @@ Native Sendspin announcement orchestration.
 While a Sendspin session plays, an announcement is mixed into its audio: the music is
 turned down, the clip plays on top and the music comes back, without the stream being
 interrupted (see announce_overlay.py for the mix and playback.py for how the session
-replaces the audio it sent ahead). Without playback to mix into, the players controller
-plays the announcement its own way.
+replaces the audio it sent ahead). Without playback to mix into, or when the mix turns
+out not to be possible once it is asked for, the players controller plays the
+announcement its own way.
 
 One mix serves every player of a session, so an announcement is only mixed in when it
 is meant for all of them: for a player that plays alone, and for the members of a group
@@ -37,6 +38,7 @@ from music_assistant.helpers.announcements import (
     restore_announcement_volume,
     shared_announcement_instant,
 )
+from music_assistant.models.player_protocol import NativeAnnouncementUnavailable
 
 from .announce_overlay import AnnouncementOverlay
 
@@ -65,8 +67,9 @@ class SessionAnnouncement:
     volume_gains: list[float] = field(default_factory=list)
     # the calls that play it now
     users: int = 0
-    # places the clip in the session audio
-    placing: asyncio.Task[AnnouncementOverlay] | None = None
+    # Places the clip in the session audio. Done once its lead-in was sent, with the
+    # server-clock time that starts at.
+    placing: asyncio.Task[tuple[AnnouncementOverlay, int]] | None = None
     # it played, or was given up: a call that comes for it now has nothing left to play
     over: bool = False
 
@@ -82,7 +85,8 @@ async def play_announcement(
     :param player: The player the announcement targets.
     :param announcement: The announcement to play.
     :param volume_level: Optional volume level for the announcement.
-    :raises PlayerCommandFailed: If the announcement cannot be mixed in.
+    :raises NativeAnnouncementUnavailable: If the announcement cannot be mixed in (any
+        more). Nothing of it was sent to the players then.
     """
     announce_data = cast("AnnounceData | None", announcement.custom_data)
     if not announce_data or "announcement_url" not in announce_data:
@@ -106,36 +110,54 @@ async def play_announcement(
         await renderer.release(render)
 
 
-def announcement_session(player: SendspinPlayer) -> SendspinPlaybackSession | None:
+def offers_announcement(player: SendspinPlayer) -> bool:
     """
-    Return the playback session an announcement on the player is mixed into.
+    Return whether the player offers to mix an announcement into what its session plays.
 
-    None when it is not mixed in: nothing plays, the mix would be heard on players the
-    announcement is not meant for, or a client of the session would lose its audio.
+    It does while its session plays, for a player that plays alone and for the members
+    of a group player that announces: one mix is heard on every player of a session.
+    Whether the mix can start is only known when it is asked for, see play_announcement.
 
     :param player: The player the announcement targets.
     """
+    # The features of the player hold this, and the session reads those while it resolves
+    # the channel of a player. So nothing here may resolve a channel itself: not the audio
+    # requirements of a role, and nothing of the session but whether it plays.
     if player.player is None:
-        return None
-    provider = cast("SendspinProvider", player.provider)
-    # a client that does not follow the spec may not know a timed clear at all
-    if provider.server_api.allow_noncompliant_clients:
-        return None
+        return False
     session_players = player.session_players()
-    if not session_players:
-        return None
-    session = session_players[0].playback_session
-    if not session.can_mix_announcement():
-        return None
+    if not session_players or not session_players[0].playback_session.plays_audio:
+        return False
     if len(session_players) > 1 and _announcing_group_id(player) is None:
+        return False
+    # a bridged player takes no timed clear at all
+    return all(
+        role.supports_timestamped_clear()
+        for client in player.api.group.clients
+        for role in client.roles_by_family("player")
+    )
+
+
+def announcement_session(player: SendspinPlayer) -> SendspinPlaybackSession | None:
+    """
+    Return the playback session an announcement on the player can be mixed into now.
+
+    None when the player does not offer the mix (see offers_announcement), the audio its
+    session sent would keep the announcement waiting too long, or a client of the
+    session cannot have the audio it was sent replaced.
+
+    :param player: The player the announcement targets.
+    """
+    if not offers_announcement(player):
         return None
-    for client in player.api.group.clients:
-        if not provider.keeps_audio_at_timed_clear(client) or not all(
-            role.supports_timestamped_clear()
-            for role in client.active_roles
-            if role.get_audio_requirements() is not None
-        ):
-            return None
+    session = player.session_players()[0].playback_session
+    if not session.can_mix_announcement() or not all(
+        role.supports_timestamped_clear()
+        for client in player.api.group.clients
+        for role in client.active_roles
+        if role.get_audio_requirements() is not None
+    ):
+        return None
     return session
 
 
@@ -162,18 +184,15 @@ async def _announce_over_session(
     :param player: The player the announcement targets.
     :param render: The (finished) announcement render to play.
     :param volume_level: Optional volume level for the announcement.
-    :raises PlayerCommandFailed: If the announcement cannot be mixed in.
+    :raises NativeAnnouncementUnavailable: If the announcement cannot be mixed in (any more).
     """
     provider = cast("SendspinProvider", player.provider)
     session = announcement_session(player)
     if session is None or (
         len(player.session_players()) > 1 and _announcing_group_id(player, render) is None
     ):
-        # the feature is only offered while the announcement can be mixed in, so by now
-        # the playback ended or the player plays along with others
-        raise PlayerCommandFailed(
-            f"Cannot announce on {player.display_name}: "
-            "there is no playback of its own to mix the announcement into"
+        raise NativeAnnouncementUnavailable(
+            "the announcement cannot be mixed into what it plays now"
         )
     shared = _session_announcement(player, session, render)
     if shared.over:
@@ -190,9 +209,7 @@ async def _announce_over_session(
     bumped: dict[str, int] = {}
     try:
         # shielded: the mix serves every player the announcement is played for
-        overlay = await asyncio.shield(placing)
-        if (start_us := await overlay.wait_started()) is None:
-            return
+        overlay, start_us = await asyncio.shield(placing)
         player.logger.info(
             "Playing an announcement on %s, mixed into its playback", player.display_name
         )
@@ -215,7 +232,7 @@ async def _announce_over_session(
             if not placing.done():
                 placing.cancel()
             elif not placing.cancelled():
-                session.end_announcement(placing.result())
+                session.end_announcement(placing.result()[0])
 
 
 def _session_announcement(
@@ -255,15 +272,16 @@ async def _place_overlay(
     session: SendspinPlaybackSession,
     render: AnnouncementRender,
     shared: SessionAnnouncement,
-) -> AnnouncementOverlay:
+) -> tuple[AnnouncementOverlay, int]:
     """
-    Hand the clip to the session to mix it into its audio.
+    Have the session mix the clip into its audio, up to where its lead-in was sent.
 
     :param player: The player whose announcement call came first.
     :param session: The session the clip is mixed into.
     :param render: The (finished) announcement render to play.
     :param shared: The announcement as the players of the session share it.
-    :raises PlayerCommandFailed: If the session cannot mix the clip in (any more).
+    :return: The clip in the session audio and the server-clock time its lead-in starts at.
+    :raises NativeAnnouncementUnavailable: If the session cannot mix the clip in (any more).
     """
     pcm_format = session.pcm_format
     clip = b"".join([chunk async for chunk in render.get_stream(pcm_format)])
@@ -273,11 +291,18 @@ async def _place_overlay(
     # after the clip was rendered, which must not eat into the lead of the shared instant
     overlay.not_before_us = _shared_instant_us(player, render.key)
     if not session.mix_announcement(overlay):
-        raise PlayerCommandFailed(
-            f"Cannot announce on {player.display_name}: "
-            "its playback ended or plays another announcement"
+        raise NativeAnnouncementUnavailable(
+            "its playback ended, changed its audio format or plays another announcement"
         )
-    return overlay
+    try:
+        start_us = await overlay.wait_started()
+    except asyncio.CancelledError:
+        # no call waits for it any more
+        session.end_announcement(overlay)
+        raise
+    if start_us is None:
+        raise NativeAnnouncementUnavailable("its playback ended before the announcement started")
+    return overlay, start_us
 
 
 def _shared_instant_us(player: SendspinPlayer, render_key: str) -> int | None:

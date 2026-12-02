@@ -312,14 +312,16 @@ clip as a stream.
   lead time plus a margin), with a timed `stream/clear`, takes the chunks from the cut on
   out of its history and commits them again with the overlay mixed in. The member DSP
   processes start over and take the queued audio again, in order with what the producer
-  feeds them. A live source (radio, line-in, Spotify Connect) has nothing sent ahead to
-  replace: the clip starts with the audio that is sent next. A clip that runs past the
-  last audio plays out over silence.
+  feeds them. A filter that starts over without the audio before it clicks, so they first
+  take the last second of audio before the cut, and what they make of that is dropped. A
+  live source (radio, line-in, Spotify Connect) has nothing sent ahead to replace: the
+  clip starts with the audio that is sent next. A clip that runs past the last audio plays
+  out over silence.
 - **Audio that cannot be replaced.** A client that changes format with the next item only
   takes a cut from that item on, and audio in a format the session had before is not sent
   again, so the clip can only start with that item then. An announcement has to be heard
   soon: when the audio that was sent keeps it waiting for more than a few seconds, the
-  session does not offer the mix and the players controller plays the announcement.
+  session does not mix it in and the players controller plays the announcement.
 - **Which session.** One mix is heard on every player of a session. So an announcement is
   mixed in for a player that plays alone, and for the members of a group player that
   announces: those calls share the overlay of their session, also a call that comes after
@@ -330,20 +332,23 @@ clip as a stream.
   volume when the command arrives, so each command is sent that much earlier. The music
   under the clip is turned down further by what the volume change adds (the volume curve
   of the spec, amplitude = (volume / 100)^1.5), so it keeps the duck level; in a group the
-  player that changes least decides. Both only hold for the volume of the client itself: a
-  volume that goes through another control (an amplifier, a Home Assistant entity) is set
-  at the time of the audio, and the music is not turned down further for it. A player
-  without a volume to set gets the clip at the level it plays at.
-- **Clients that drop their audio.** A client that does not know the timed clear drops
-  all its audio at the cut. `timed_clear.py` lists the versions known to: a session with
-  such a client, with a bridged player or with legacy clients allowed is not mixed into.
-  For an ESPHome device the version Home Assistant knows decides, as a device with a
-  project of its own does not report its ESPHome version.
-- **The Home Assistant relay.** An ESPHome speaker can also announce through its Home
-  Assistant entity, which ducks but takes no volume. That is the route for firmware that
-  drops its audio at a timed clear, and for a speaker that is announced on alone while it
-  plays along with others. Any other speaker that cannot be mixed into, such as one that
-  plays nothing, offers no announcement and the players controller plays it.
+  player that changes most decides, so the clip is clear on every player and the music is
+  quieter than the duck level on the others. Both only hold for the volume of the client
+  itself: a volume that goes through another control (an amplifier, a Home Assistant
+  entity) is set at the time of the audio, and the music is not turned down further for
+  it. A player without a volume to set gets the clip at the level it plays at.
+- **The offer, and when it cannot be mixed in.** A player offers the announcement while
+  its session plays, for a player that plays alone or whose group player announces. Not
+  with a bridged player in the session, which takes no timed clear and announces through
+  the output it rides on. The offer is part of the features of the player, which are read
+  all the time, also by the session while it resolves the channel of a player. So it only
+  looks at what is at hand, and whether the mix can start is checked when the
+  announcement is asked for: the lead of the players, the audio that can be replaced and
+  how long the announcement would wait. When it cannot, or the mix is lost before any of
+  it was sent (the playback ended or changed its audio format while the clip was
+  rendered, or the players refused the cut), the call raises
+  `NativeAnnouncementUnavailable` and the players controller plays the announcement with
+  its default implementation.
 - **End.** The volume is put back and the call returns by the audio as it was sent: when
   the server clock passes the end of the clip and of the overlay in that audio, so a
   source that stalls moves both. A stop, a seek or new media ends the playback and the
@@ -358,7 +363,6 @@ clip as a stream.
 | `playback.py` | Playback pipeline with DSP channel processing and timed frame commits |
 | `announce.py` | Announcements mixed into playback: which session, the volume around the clip |
 | `announce_overlay.py` | The mix itself: the clip placed in the session audio, with the music ducked |
-| `timed_clear.py` | The clients known to drop their audio at a timed `stream/clear` |
 | `sources.py` | Line-in sources of source-role clients, with their clock bridge and autostart |
 | `calibration.py` | Speaker calibration: the calibration track and the `sendspin/calibration/` API commands |
 | `calibration_session.py` | A calibration session: grouping, isolating and restoring the speakers, and the offset to static delay maths |

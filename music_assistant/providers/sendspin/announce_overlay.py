@@ -45,8 +45,9 @@ class AnnouncementOverlay:
         """
         Initialize the overlay. The session starts it.
 
-        The music under the clip is turned down further by the smallest volume gain, so it
-        keeps the duck level on that player and is never quieter than that on another.
+        The music under the clip is turned down further by the largest volume gain, so it
+        keeps the duck level on that player and is quieter than that on the others: the
+        announcement is clear on every player.
 
         :param clip: The announcement audio, as 32-bit float PCM.
         :param pcm_format: The format of the clip, which is that of the session audio.
@@ -59,7 +60,7 @@ class AnnouncementOverlay:
         self.start_offset_us: int | None = None
         self._clip = _to_frames(clip, pcm_format)
         duck = 10 ** (ANNOUNCEMENT_DUCK_DB / 20)
-        volume_gain = min(volume_gains, default=1.0)
+        volume_gain = max(volume_gains, default=1.0)
         # never louder than the music was
         self._music_gain = min(1.0, duck / volume_gain) if volume_gain > 0 else 1.0
         # Server-clock times of the start of the lead-in, the end of the clip and the end
@@ -187,7 +188,7 @@ class AnnouncementOverlay:
 
         :return: The server-clock time the lead-in starts at, None when the overlay ended
             before that audio was sent.
-        :raises PlayerCommandFailed: If the session could not mix the overlay in.
+        :raises NativeAnnouncementUnavailable: If the session could not mix the overlay in.
         """
         # shielded: a caller that is cancelled must not end the wait of the others
         return await asyncio.shield(self._started)

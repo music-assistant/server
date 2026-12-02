@@ -11,8 +11,7 @@ from unittest.mock import AsyncMock, MagicMock
 import numpy as np
 import pytest
 from music_assistant_models.constants import PLAYER_CONTROL_NONE
-from music_assistant_models.enums import ContentType, PlaybackState, PlayerFeature
-from music_assistant_models.errors import PlayerCommandFailed
+from music_assistant_models.enums import ContentType, PlayerFeature
 from music_assistant_models.media_items.audio_format import AudioFormat
 from music_assistant_models.player import PlayerMedia
 
@@ -21,17 +20,16 @@ from music_assistant.helpers.announcements import (
     ANNOUNCEMENT_VOLUME_BUMP_DELAY_MS,
     ANNOUNCEMENT_VOLUME_RESTORE_PAD_MS,
 )
-from music_assistant.models.player_protocol import AnnouncementFeature
+from music_assistant.models.player_protocol import (
+    AnnouncementFeature,
+    NativeAnnouncementUnavailable,
+)
 from music_assistant.providers.sendspin import announce
 from music_assistant.providers.sendspin.announce_overlay import AnnouncementOverlay
 from music_assistant.providers.sendspin.player import SendspinPlayer
-from tests.providers.sendspin.test_hass_announce import ENTITY_ID, _hass_provider
-from tests.providers.sendspin.test_hass_announce import _player as _bare_player
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable
-
-    from music_assistant.mass import MusicAssistant
 
 PCM_FORMAT = AudioFormat(
     content_type=ContentType.PCM_F32LE, sample_rate=48000, bit_depth=32, channels=2
@@ -52,23 +50,31 @@ class _FakeSession:
     def __init__(self, leader_id: str = "leader") -> None:
         self.player = SimpleNamespace(protocol_id=leader_id)
         self.pcm_format = PCM_FORMAT
+        self.plays_audio = True
         self.mixable = True
         self.earliest_us: int | None = START_US - 1_000_000
         # whether the audio of an announcement is sent to the players at once
         self.sends_audio = True
+        # whether the players take the cut the announcement needs
+        self.takes_cut = True
         self.overlays: list[AnnouncementOverlay] = []
         self.ended: list[AnnouncementOverlay] = []
 
     def can_mix_announcement(self) -> bool:
-        return self.mixable
+        return self.plays_audio and self.mixable
 
     def earliest_announcement_us(self) -> int | None:
         return self.earliest_us
 
     def mix_announcement(self, overlay: AnnouncementOverlay) -> bool:
-        if not self.mixable or (self.overlays and self.overlays[-1] not in self.ended):
+        if not self.can_mix_announcement() or (
+            self.overlays and self.overlays[-1] not in self.ended
+        ):
             return False
         self.overlays.append(overlay)
+        if not self.takes_cut:
+            overlay.fail(NativeAnnouncementUnavailable("the audio it was sent cannot be replaced"))
+            return True
         overlay.start(0)
         if self.sends_audio:
             overlay.on_committed(0, START_US, overlay.duration_us)
@@ -108,20 +114,18 @@ def _mass(render: MagicMock) -> MagicMock:
     return mass
 
 
-def _client(*, keeps_audio: bool = True, timed_clear: bool = True) -> MagicMock:
+def _client(*, timed_clear: bool = True, family: str = "player") -> MagicMock:
     """Build a Sendspin client with one audio role."""
     role = MagicMock()
     role.supports_timestamped_clear.return_value = timed_clear
     client = MagicMock(active_roles=[role])
-    client.keeps_audio = keeps_audio
+    client.roles_by_family = MagicMock(side_effect=lambda asked: [role] if asked == family else [])
     return client
 
 
 def _provider(now_us: Callable[[], int] = lambda: START_US - 2_000_000) -> MagicMock:
     provider = MagicMock()
-    provider.server_api.allow_noncompliant_clients = False
     provider.server_api.clock.now_us = now_us
-    provider.keeps_audio_at_timed_clear = MagicMock(side_effect=lambda client: client.keeps_audio)
     provider.session_announcements = {}
     provider.announce_plans = {}
     return provider
@@ -210,16 +214,56 @@ def test_player_that_plays_alone_mixes_the_announcement_into_its_session() -> No
     session = _FakeSession()
     player = _make_player("solo", session, _mass(_render()), _provider())
 
+    assert announce.offers_announcement(player)
     assert announce.announcement_session(player) is cast("Any", session)
 
 
-def test_no_mix_without_playback_to_mix_into() -> None:
-    """An idle player, or one whose audio is about to end, is left to the controller."""
+def test_legacy_clients_get_the_mix_too() -> None:
+    """Allowing clients that may not follow the spec does not keep the mix away."""
+    session = _FakeSession()
+    provider = _provider()
+    provider.server_api.allow_noncompliant_clients = True
+    player = _make_player("solo", session, _mass(_render()), provider)
+
+    assert announce.offers_announcement(player)
+    assert announce.announcement_session(player) is cast("Any", session)
+
+
+def test_no_offer_without_playback_to_mix_into() -> None:
+    """A player whose session sends no audio, or a protocol without a player, offers nothing."""
+    session = _FakeSession()
+    player = _make_player("solo", session, _mass(_render()), _provider())
+
+    session.plays_audio = False
+    assert not announce.offers_announcement(player)
+    assert announce.announcement_session(player) is None
+    session.plays_audio = True
+    player.player = None
+    assert not announce.offers_announcement(player)
+
+
+def test_offered_mix_that_cannot_start_now_has_no_session() -> None:
+    """Whether the audio that was sent lets the announcement start soon shows when it is asked."""
     session = _FakeSession()
     session.mixable = False
     player = _make_player("solo", session, _mass(_render()), _provider())
 
+    assert announce.offers_announcement(player)
     assert announce.announcement_session(player) is None
+
+
+def test_offer_reads_nothing_that_resolves_the_channel_of_a_player() -> None:
+    """The offer is part of the player's features, which resolving a channel reads back."""
+    session = MagicMock(plays_audio=True)
+    player = _make_player("solo", cast("Any", session), _mass(_render()), _provider())
+    (client,) = player.api.group.clients
+    (role,) = client.active_roles
+
+    assert announce.offers_announcement(player)
+
+    role.get_audio_requirements.assert_not_called()
+    session.can_mix_announcement.assert_not_called()
+    session.earliest_announcement_us.assert_not_called()
 
 
 def test_member_of_a_session_only_mixes_when_its_group_announces() -> None:
@@ -228,71 +272,53 @@ def test_member_of_a_session_only_mixes_when_its_group_announces() -> None:
     mass = _mass(_render())
     member, _other = _make_group(session, mass, _provider(), "one", "two")
 
+    assert announce.offers_announcement(member)
     assert announce.announcement_session(member) is cast("Any", session)
     # addressed alone, while the others of its session play on
     mass.streams.announcement_renderer.get_for_player = MagicMock(return_value=None)
+    assert not announce.offers_announcement(member)
     assert announce.announcement_session(member) is None
 
 
-def test_no_mix_when_a_client_of_the_session_would_drop_its_audio() -> None:
-    """A client known to drop its audio at a timed clear keeps the whole session out."""
-    session = _FakeSession()
-    player = _make_player("solo", session, _mass(_render()), _provider())
-    player.api.group.clients = [_client(), _client(keeps_audio=False)]
-
-    assert announce.announcement_session(player) is None
-
-
-def test_no_mix_when_a_role_cannot_keep_audio_before_a_cut() -> None:
-    """A bridged player in the session takes no timed clear at all."""
+def test_no_offer_with_a_bridged_player_in_the_session() -> None:
+    """A bridged player takes no timed clear at all, and announces through its own output."""
     session = _FakeSession()
     player = _make_player("solo", session, _mass(_render()), _provider())
     player.api.group.clients = [_client(), _client(timed_clear=False)]
 
+    assert not announce.offers_announcement(player)
     assert announce.announcement_session(player) is None
 
 
-def test_no_mix_for_legacy_clients_or_an_unattached_protocol() -> None:
-    """Clients that may not follow the spec, and a protocol without a player, get no mix."""
+def test_no_mix_when_another_audio_role_takes_no_timed_clear() -> None:
+    """A role that is no player but gets the audio keeps the cut from being made."""
     session = _FakeSession()
-    provider = _provider()
-    player = _make_player("solo", session, _mass(_render()), provider)
+    player = _make_player("solo", session, _mass(_render()), _provider())
+    player.api.group.clients = [_client(), _client(timed_clear=False, family="visualizer")]
 
-    provider.server_api.allow_noncompliant_clients = True
-    assert announce.announcement_session(player) is None
-    provider.server_api.allow_noncompliant_clients = False
-    player.player = None
+    assert announce.offers_announcement(player)
     assert announce.announcement_session(player) is None
 
 
 # -- what the player reports and where its announcement goes ---------------------
 
 
-def _real_player(
-    monkeypatch: pytest.MonkeyPatch,
-    *,
-    mixable: bool,
-    volume: bool = True,
-    playing: bool = False,
-    session_players: int = 1,
-) -> Any:
-    """Build a real Sendspin player whose session does or does not mix announcements in."""
-    player = _bare_player()
+def _real_player(monkeypatch: pytest.MonkeyPatch, *, offers: bool, volume: bool = True) -> Any:
+    """Build a real Sendspin player that does or does not offer to mix announcements in."""
+    player = SendspinPlayer.__new__(SendspinPlayer)
+    player._protocol_id = "kitchen"
+    player._cache = {}
+    player._attr_supported_features = set()
+    player.logger = MagicMock()
     player._player = cast(
         "Any",
         SimpleNamespace(
             name="Kitchen",
             volume_control="native" if volume else PLAYER_CONTROL_NONE,
             volume_level=30 if volume else None,
-            playback_state=PlaybackState.PLAYING if playing else PlaybackState.IDLE,
         ),
     )
-    monkeypatch.setattr(
-        announce, "announcement_session", lambda _player: object() if mixable else None
-    )
-    monkeypatch.setattr(
-        SendspinPlayer, "session_players", lambda _self: [object()] * session_players
-    )
+    monkeypatch.setattr(announce, "offers_announcement", lambda _player: offers)
     return player
 
 
@@ -300,7 +326,7 @@ def test_mixing_player_announces_in_place_at_the_announcement_volume(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """While its playback can take the mix, the player announces in place, with volume."""
-    player = _real_player(monkeypatch, mixable=True)
+    player = _real_player(monkeypatch, offers=True)
 
     assert PlayerFeature.PLAY_ANNOUNCEMENT in player.supported_features
     assert player.announcement_features == {
@@ -309,7 +335,7 @@ def test_mixing_player_announces_in_place_at_the_announcement_volume(
         AnnouncementFeature.APPLIES_VOLUME,
     }
     # the feature is not stored: it goes when the playback does
-    monkeypatch.setattr(announce, "announcement_session", lambda _player: None)
+    monkeypatch.setattr(announce, "offers_announcement", lambda _player: False)
     assert PlayerFeature.PLAY_ANNOUNCEMENT not in player.supported_features
     assert player.announcement_features == {AnnouncementFeature.SUPPORTS_VOLUME}
 
@@ -318,77 +344,33 @@ def test_player_without_a_volume_to_set_claims_no_volume(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A client that takes no volume command mixes the clip in at the level it plays at."""
-    player = _real_player(monkeypatch, mixable=True, volume=False)
+    player = _real_player(monkeypatch, offers=True, volume=False)
 
     assert player.announcement_features == {AnnouncementFeature.COORDINATES_START}
 
 
-def test_idle_speaker_that_keeps_its_audio_does_not_relay(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Such a speaker is left to the controller, which plays the clip at the wanted volume."""
-    player = _real_player(monkeypatch, mixable=False)
-    player.hass_sw_version = "2026.12.0 (Dec 17 2026, 09:30:00)"
-    player.set_hass_announce_entity(ENTITY_ID)
-
-    assert PlayerFeature.PLAY_ANNOUNCEMENT not in player.supported_features
-    assert player.announcement_features == {AnnouncementFeature.SUPPORTS_VOLUME}
-
-
-def test_speaker_announced_on_alone_among_others_relays(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """While it plays along with others, a speaker ducks by itself through Home Assistant."""
-    player = _real_player(monkeypatch, mixable=False, playing=True, session_players=2)
-    player.hass_sw_version = "2026.12.0 (Dec 17 2026, 09:30:00)"
-    player.set_hass_announce_entity(ENTITY_ID)
-
-    assert PlayerFeature.PLAY_ANNOUNCEMENT in player.supported_features
-    assert player.announcement_features == set()
-    # not once the others stopped playing, or without a Home Assistant entity
-    player._player.playback_state = PlaybackState.IDLE
-    assert PlayerFeature.PLAY_ANNOUNCEMENT not in player.supported_features
-    player._player.playback_state = PlaybackState.PLAYING
-    player.set_hass_announce_entity(None)
-    assert PlayerFeature.PLAY_ANNOUNCEMENT not in player.supported_features
-
-
-async def test_speaker_that_drops_its_audio_relays_what_cannot_be_mixed_in(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Firmware that drops its audio at a timed clear announces through Home Assistant."""
-    player = _real_player(monkeypatch, mixable=False)
-    player.hass_sw_version = "26.11.0 (ESPHome 2026.11.0b4)"
-    hass = _hass_provider({})
-    player.mass = cast("MusicAssistant", SimpleNamespace(get_provider=lambda _domain: hass))
-    player.set_hass_announce_entity(ENTITY_ID)
+async def test_player_hands_the_announcement_to_the_mix(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The mix is the only way a Sendspin player plays an announcement itself."""
+    player = _real_player(monkeypatch, offers=True)
     mixed = AsyncMock()
     monkeypatch.setattr(announce, "play_announcement", mixed)
     announcement = _announcement()
 
-    assert PlayerFeature.PLAY_ANNOUNCEMENT in player.supported_features
-    assert player.announcement_features == set()
-    await player.play_announcement(announcement, 50)
-
-    hass.play_announcement_on_entity.assert_awaited_once_with(ENTITY_ID, announcement)
-    mixed.assert_not_awaited()
-
-
-async def test_mix_wins_over_the_relay(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A speaker with a Home Assistant entity mixes the clip in whenever it can."""
-    player = _real_player(monkeypatch, mixable=True)
-    hass = _hass_provider({})
-    player.mass = cast("MusicAssistant", SimpleNamespace(get_provider=lambda _domain: hass))
-    player.set_hass_announce_entity(ENTITY_ID)
-    mixed = AsyncMock()
-    monkeypatch.setattr(announce, "play_announcement", mixed)
-    announcement = _announcement()
-
-    assert AnnouncementFeature.APPLIES_VOLUME in player.announcement_features
     await player.play_announcement(announcement, 50)
 
     mixed.assert_awaited_once_with(player, announcement, 50)
-    hass.play_announcement_on_entity.assert_not_awaited()
+
+
+async def test_player_that_cannot_mix_leaves_the_announcement_to_the_controller(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An announcement that comes when nothing can be mixed in is handed back."""
+    player = _real_player(monkeypatch, offers=False)
+    player.mass = _mass(_render())
+    player._provider = _provider()
+
+    with pytest.raises(NativeAnnouncementUnavailable):
+        await player.play_announcement(_announcement(), 50)
 
 
 # -- the announcement itself -------------------------------------------------------
@@ -469,11 +451,11 @@ async def test_members_of_a_group_share_one_mix_and_keep_their_own_volume(
     ]
     raise_at = START_US + ANNOUNCEMENT_VOLUME_BUMP_DELAY_MS * 1000
     assert {raise_at, raise_at - 3_000_000} <= {instant for kind, _, instant in events}
-    # the member that changes least (40 -> 50) sets how far the music goes down
+    # the member that changes most (20 -> 50) sets how far the music goes down
     music = np.full(48000 * 2, 0.5, dtype=np.float32).tobytes()
     mixed = np.frombuffer(overlay.mix(music, 500_000, PCM_FORMAT), dtype="<f4")
     duck = 10 ** (ANNOUNCEMENT_DUCK_DB / 20)
-    assert mixed[0] == pytest.approx(0.5 * duck / (50 / 40) ** 1.5 + 0.25, abs=1e-6)
+    assert mixed[0] == pytest.approx(0.5 * duck / (50 / 20) ** 1.5 + 0.25, abs=1e-6)
 
 
 async def test_sessions_of_one_group_start_at_one_instant(
@@ -545,14 +527,104 @@ async def test_player_without_a_volume_to_set_mixes_without_volume_commands(
     assert events == []
 
 
-async def test_announcement_fails_when_the_playback_is_gone() -> None:
-    """A playback that ended before the clip could be mixed in fails the announcement."""
+async def test_mix_that_cannot_start_when_asked_is_handed_back() -> None:
+    """Audio that keeps the announcement waiting too long leaves it to the controller."""
     session = _FakeSession()
     session.mixable = False
+    mass = _mass(_render())
+    player = _make_player("solo", session, mass, _provider())
+
+    with pytest.raises(NativeAnnouncementUnavailable, match="cannot be mixed into"):
+        await announce.play_announcement(player, _announcement(), 50)
+
+    assert session.overlays == []
+    mass.players.cmd_volume_set.assert_not_awaited()
+
+
+async def test_playback_that_changes_while_the_clip_is_rendered_hands_it_back() -> None:
+    """A session that stopped, or changed its format, by the time the clip is there refuses it."""
+    session = _FakeSession()
+    render = _render()
+    get_stream = render.get_stream
+
+    async def slow_stream(pcm_format: AudioFormat) -> AsyncIterator[bytes]:
+        session.mixable = False
+        async for chunk in get_stream(pcm_format):
+            yield chunk
+
+    render.get_stream = slow_stream
+    mass = _mass(render)
+    player = _make_player("solo", session, mass, _provider())
+
+    with pytest.raises(NativeAnnouncementUnavailable, match="its playback ended"):
+        await asyncio.wait_for(announce.play_announcement(player, _announcement(), 50), 1)
+
+    assert session.overlays == []
+    mass.players.cmd_volume_set.assert_not_awaited()
+
+
+async def test_cut_the_players_refuse_hands_the_announcement_back() -> None:
+    """An announcement the session could not place is left to the controller."""
+    session = _FakeSession()
+    session.takes_cut = False
+    mass = _mass(_render())
+    player = _make_player("solo", session, mass, _provider())
+
+    with pytest.raises(NativeAnnouncementUnavailable, match="cannot be replaced"):
+        await announce.play_announcement(player, _announcement(), 50)
+
+    mass.players.cmd_volume_set.assert_not_awaited()
+
+
+async def test_playback_that_stops_before_the_clip_was_sent_hands_it_back() -> None:
+    """A stop before any audio of the announcement was sent leaves it to the controller."""
+    session = _FakeSession()
+    session.sends_audio = False
+    mass = _mass(_render())
+    player = _make_player("solo", session, mass, _provider())
+
+    call = asyncio.create_task(announce.play_announcement(player, _announcement(), 50))
+    for _ in range(20):
+        await asyncio.sleep(0)
+    # what the session does with an announcement when its playback ends
+    session.overlays[0].cancel()
+
+    with pytest.raises(NativeAnnouncementUnavailable, match="before the announcement started"):
+        await asyncio.wait_for(call, 1)
+    mass.players.cmd_volume_set.assert_not_awaited()
+
+
+async def test_member_whose_call_comes_after_the_mix_failed_is_handed_back_too() -> None:
+    """Every member of a group gets the same answer, so the group can play it instead."""
+    session = _FakeSession()
+    session.takes_cut = False
+    mass = _mass(_render())
+    one, late = _make_group(session, mass, _provider(), "one", "late")
+
+    with pytest.raises(NativeAnnouncementUnavailable):
+        await announce.play_announcement(one, _announcement(), 50)
+    with pytest.raises(NativeAnnouncementUnavailable):
+        await announce.play_announcement(late, _announcement(), 50)
+
+    assert len(session.overlays) == 1
+
+
+async def test_announcement_nobody_waits_for_any_more_is_taken_out_of_the_session() -> None:
+    """A call that is cancelled before the clip started leaves nothing in the session audio."""
+    session = _FakeSession()
+    session.sends_audio = False
     player = _make_player("solo", session, _mass(_render()), _provider())
 
-    with pytest.raises(PlayerCommandFailed, match="no playback of its own"):
-        await announce.play_announcement(player, _announcement(), 50)
+    call = asyncio.create_task(announce.play_announcement(player, _announcement(), 50))
+    for _ in range(20):
+        await asyncio.sleep(0)
+    (overlay,) = session.overlays
+    call.cancel()
+    await asyncio.gather(call, return_exceptions=True)
+    for _ in range(5):
+        await asyncio.sleep(0)
+
+    assert session.ended == [overlay]
 
 
 @pytest.mark.parametrize(
@@ -714,7 +786,8 @@ async def test_same_clip_asked_for_again_on_one_player_plays_again(
 
     assert len(first_session.overlays) == 2
     assert first_session.ended == first_session.overlays
-    second_session.overlays[0].cancel()
+    (overlay,) = second_session.overlays
+    overlay.on_committed(0, START_US, overlay.duration_us)
     await asyncio.wait_for(still_playing, 1)
 
 

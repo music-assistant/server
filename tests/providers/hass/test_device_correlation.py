@@ -70,15 +70,12 @@ def _provider(
     return provider
 
 
-def _device(
-    device_id: str = "dev1", name_by_user: str | None = None, sw_version: str | None = None
-) -> dict[str, Any]:
+def _device(device_id: str = "dev1", name_by_user: str | None = None) -> dict[str, Any]:
     return {
         "id": device_id,
         "name": "Kitchen Speaker",
         "name_by_user": name_by_user,
         "connections": [["mac", MAC.upper()]],
-        "sw_version": sw_version,
     }
 
 
@@ -103,18 +100,12 @@ def _state(entity_id: str, supported_features: int) -> dict[str, Any]:
 async def test_correlates_name_and_announce_entity() -> None:
     """A device is matched case-insensitively on MAC with its announce-capable entity."""
     provider = _provider(
-        [_device(name_by_user="Kitchen", sw_version="2026.11.1 (Nov 20 2026, 12:00:00)")],
+        [_device(name_by_user="Kitchen")],
         [_entity("media_player.kitchen")],
         [_state("media_player.kitchen", MEDIA_ANNOUNCE)],
     )
     result = await provider.get_media_player_device_infos([MAC.upper()], platform="esphome")
-    assert result == {
-        MAC: {
-            "name": "Kitchen",
-            "announce_entity_id": "media_player.kitchen",
-            "sw_version": "2026.11.1 (Nov 20 2026, 12:00:00)",
-        }
-    }
+    assert result == {MAC: {"name": "Kitchen", "announce_entity_id": "media_player.kitchen"}}
 
 
 async def test_entity_without_announce_support() -> None:
@@ -125,9 +116,7 @@ async def test_entity_without_announce_support() -> None:
         [_state("media_player.kitchen", 0)],
     )
     result = await provider.get_media_player_device_infos([MAC], platform="esphome")
-    assert result == {
-        MAC: {"name": "Kitchen Speaker", "announce_entity_id": None, "sw_version": None}
-    }
+    assert result == {MAC: {"name": "Kitchen Speaker", "announce_entity_id": None}}
 
 
 async def test_ignores_disabled_and_foreign_entities() -> None:
@@ -142,9 +131,7 @@ async def test_ignores_disabled_and_foreign_entities() -> None:
         [],
     )
     result = await provider.get_media_player_device_infos([MAC], platform="esphome")
-    assert result == {
-        MAC: {"name": "Kitchen Speaker", "announce_entity_id": None, "sw_version": None}
-    }
+    assert result == {MAC: {"name": "Kitchen Speaker", "announce_entity_id": None}}
 
 
 async def test_devices_of_other_integrations_are_absent() -> None:
@@ -164,11 +151,7 @@ async def test_prefers_the_device_of_the_requested_integration() -> None:
     )
     result = await provider.get_media_player_device_infos([MAC], platform="esphome")
     assert result == {
-        MAC: {
-            "name": "Kitchen Speaker",
-            "announce_entity_id": "media_player.kitchen",
-            "sw_version": None,
-        }
+        MAC: {"name": "Kitchen Speaker", "announce_entity_id": "media_player.kitchen"}
     }
 
 

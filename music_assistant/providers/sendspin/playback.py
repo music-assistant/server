@@ -16,7 +16,7 @@ from aiosendspin.server.audio import AudioFormat as SendspinAudioFormat
 from aiosendspin.server.push_stream import MAIN_CHANNEL, PushStream, StreamStoppedError
 from aiosendspin.server.roles.player.v1 import PlayerV1Role
 from music_assistant_models.enums import ContentType, MediaType, SpeakerChannel
-from music_assistant_models.errors import MusicAssistantError, PlayerCommandFailed
+from music_assistant_models.errors import MusicAssistantError
 from music_assistant_models.media_items.audio_format import AudioFormat
 
 from music_assistant.constants import PlaybackMethod
@@ -28,6 +28,7 @@ from music_assistant.helpers.util import import_module_in_thread
 from music_assistant.models.media_capabilities import AudioSourceRefusedError
 from music_assistant.models.music_provider import ProviderStreamLimitError
 from music_assistant.models.player import PlayerMedia
+from music_assistant.models.player_protocol import NativeAnnouncementUnavailable
 from music_assistant.providers.sendspin.bridge_role import (
     BRIDGE_BIT_DEPTH,
     BRIDGE_CHANNELS,
@@ -134,6 +135,8 @@ class _BufferedFfmpegProcessor:
         # ~25ms worth of audio per read syscall.
         self._read_quantum_bytes = max(1, int(self._bytes_per_second * 0.025))
         self._produced_output_us = 0
+        # output still to drop, see discard_output_us
+        self._discard_bytes = 0
 
     async def start(self) -> None:
         await self._ffmpeg.start()
@@ -147,6 +150,14 @@ class _BufferedFfmpegProcessor:
     async def write_eof(self) -> None:
         """Signal no more input, causing ffmpeg to flush its internal buffers."""
         await self._ffmpeg.write_eof()
+
+    def discard_output_us(self, duration_us: int) -> None:
+        """
+        Drop the next output of ffmpeg, for audio it is only pushed to settle its filters on.
+
+        :param duration_us: The length of the output to drop.
+        """
+        self._discard_bytes += self._target_bytes_for_duration_us(duration_us)
 
     @property
     def produced_output_us(self) -> int:
@@ -165,7 +176,7 @@ class _BufferedFfmpegProcessor:
             chunk = await self._ffmpeg.readexactly(read_size)
             if not chunk:
                 break
-            self._output_buffer.extend(chunk)
+            self._buffer_output(chunk)
 
         out = bytes(self._output_buffer[:target_bytes])
         del self._output_buffer[:target_bytes]
@@ -188,8 +199,7 @@ class _BufferedFfmpegProcessor:
                 break
             if not chunk:
                 break
-            self._produced_output_us += self._duration_us_for_bytes(len(chunk))
-            self._output_buffer.extend(chunk)
+            self._produced_output_us += self._duration_us_for_bytes(self._buffer_output(chunk))
             if len(chunk) < self._read_quantum_bytes:
                 break
         return self._produced_output_us
@@ -200,8 +210,7 @@ class _BufferedFfmpegProcessor:
             chunk = await self._ffmpeg.read(self._read_quantum_bytes)
             if not chunk:
                 break
-            self._produced_output_us += self._duration_us_for_bytes(len(chunk))
-            self._output_buffer.extend(chunk)
+            self._produced_output_us += self._duration_us_for_bytes(self._buffer_output(chunk))
 
     def pop_duration_us(self, duration_us: int) -> bytes | None:
         """Pop exactly `duration_us` from already buffered output, or None if insufficient."""
@@ -217,6 +226,20 @@ class _BufferedFfmpegProcessor:
     def buffered_duration_us(self) -> int:
         """Return buffered output duration currently available for immediate pop."""
         return self._duration_us_for_bytes(len(self._output_buffer))
+
+    def _buffer_output(self, chunk: bytes) -> int:
+        """
+        Buffer output read from ffmpeg, without what is to be dropped.
+
+        :param chunk: The output read.
+        :return: The number of bytes that were buffered.
+        """
+        if self._discard_bytes:
+            dropped = min(self._discard_bytes, len(chunk))
+            self._discard_bytes -= dropped
+            chunk = chunk[dropped:]
+        self._output_buffer.extend(chunk)
+        return len(chunk)
 
     def _duration_us_for_bytes(self, byte_count: int) -> int:
         if byte_count <= 0 or self._sample_rate <= 0 or self._frame_size <= 0:
@@ -536,6 +559,18 @@ class SendspinPlaybackSession:
         task.cancel()
         return await asyncio.shield(replacement.done)
 
+    @property
+    def plays_audio(self) -> bool:
+        """Return whether the session is sending audio that has not come to its end."""
+        push_stream = self._push_stream
+        return (
+            self._wake_commit_loop is not None
+            and push_stream is not None
+            and not push_stream.is_stopped
+            and self._timeline_start_us is not None
+            and not self._audio_ended
+        )
+
     def can_mix_announcement(self) -> bool:
         """Return whether an announcement can be mixed into the audio the session sends."""
         return self.earliest_announcement_us() is not None
@@ -548,13 +583,7 @@ class SendspinPlaybackSession:
         audio that was sent would keep the announcement waiting too long.
         """
         push_stream = self._push_stream
-        if (
-            self._wake_commit_loop is None
-            or push_stream is None
-            or push_stream.is_stopped
-            or self._timeline_start_us is None
-            or self._audio_ended
-        ):
+        if push_stream is None or not self.plays_audio:
             return None
         earliest_us, sent_until_us, resend = self._replaceable_audio(push_stream)
         # without audio to send again, it starts with the audio that is sent next
@@ -2461,9 +2490,8 @@ class SendspinPlaybackSession:
             if self._announcement is overlay:
                 self._announcement = None
             overlay.fail(
-                PlayerCommandFailed(
-                    f"Cannot mix the announcement into what {self.player.display_name} "
-                    "plays: the audio sent ahead cannot be replaced"
+                NativeAnnouncementUnavailable(
+                    "the audio it was sent cannot be replaced by audio with the announcement"
                 )
             )
             return
@@ -2566,6 +2594,16 @@ class SendspinPlaybackSession:
             await self._restart_member_pipelines()
             await self._refresh_member_mappings()
             if pipelines := await self._live_transform_pipelines():
+                # A filter that starts over without the audio before it clicks. So the
+                # processes first take the audio that was sent last, and what they make
+                # of it is dropped.
+                async with self._state_lock:
+                    warm_up = self._dsp_warm_up_chunks()
+                for pipeline in pipelines:
+                    if pipeline.processor is not None:
+                        for chunk in warm_up:
+                            pipeline.processor.discard_output_us(chunk.duration_us)
+                queued.extendleft(reversed(warm_up))
                 self._dsp_refeed_chunks = queued
                 self._dsp_refeed_task = asyncio.create_task(self._feed_queued_chunks(pipelines))
                 self._attach_task_exception_logger(self._dsp_refeed_task, "dsp_refeed")
@@ -2573,6 +2611,18 @@ class SendspinPlaybackSession:
         finally:
             if not feeding:
                 self._dsp_feed_lock.release()
+
+    def _dsp_warm_up_chunks(self) -> list[_PendingChunk]:
+        """Return the audio that was sent last, for member DSP processes that start over."""
+        warm_up: list[_PendingChunk] = []
+        duration_us = 0
+        for chunk in reversed(self._history):
+            if chunk.pcm_format != self._pcm_format or duration_us >= _HISTORY_KEEP_PAST_US:
+                break
+            warm_up.append(_PendingChunk(chunk.pcm, chunk.duration_us))
+            duration_us += chunk.duration_us
+        warm_up.reverse()
+        return warm_up
 
     async def _feed_queued_chunks(self, pipelines: list[_MemberPipeline]) -> None:
         """

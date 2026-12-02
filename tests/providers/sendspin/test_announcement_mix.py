@@ -9,15 +9,15 @@ each timestamp can be checked sample by sample.
 from __future__ import annotations
 
 import asyncio
-from typing import TYPE_CHECKING, cast
+from types import SimpleNamespace
+from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
 
 import numpy as np
 import pytest
 from aiosendspin.server.push_stream import MAIN_CHANNEL
-from music_assistant_models.enums import ContentType
-from music_assistant_models.errors import PlayerCommandFailed
+from music_assistant_models.enums import ContentType, PlayerFeature
 from music_assistant_models.media_items.audio_format import AudioFormat
 
 from music_assistant.helpers.announcements import (
@@ -25,11 +25,14 @@ from music_assistant.helpers.announcements import (
     ANNOUNCEMENT_DUCK_LEAD_S,
     ANNOUNCEMENT_DUCK_TAIL_S,
 )
+from music_assistant.helpers.ffmpeg import FFMpeg
+from music_assistant.models.player_protocol import NativeAnnouncementUnavailable
 from music_assistant.providers.sendspin.announce_overlay import (
     DUCK_RAMP_S,
     AnnouncementOverlay,
 )
 from music_assistant.providers.sendspin.playback import SendspinPlaybackSession
+from music_assistant.providers.sendspin.player import SendspinPlayer
 from tests.providers.sendspin import test_per_track_playback as per_track
 from tests.providers.sendspin.test_dsp_channel_alignment import (
     LEADER_ID,
@@ -231,9 +234,10 @@ async def test_overlay_mixes_the_same_whatever_the_chunks() -> None:
         ([1.0], DUCK),
         # a player that plays louder for the clip gets the music turned down by as much
         ([2.0], DUCK / 2),
-        # in a group, the player that changes least decides: no one hears less than the duck
-        ([2.0, 1.5, 4.0], DUCK / 1.5),
-        ([2.0, 1.0], DUCK),
+        # in a group, the player that changes most decides: the clip is clear on all of them
+        ([2.0, 1.5, 4.0], DUCK / 4.0),
+        ([2.0, 1.0], DUCK / 2),
+        ([0.5, 1.0], DUCK),
         # a quieter announcement makes the duck shallower, but never louder than the music was
         ([0.5], DUCK * 2),
         ([0.01], 1.0),
@@ -244,7 +248,7 @@ async def test_overlay_mixes_the_same_whatever_the_chunks() -> None:
 async def test_music_under_the_clip_makes_up_for_the_volume_change(
     volume_gains: list[float], music_gain: float
 ) -> None:
-    """The music keeps the duck level on the player whose volume changes least."""
+    """The music keeps the duck level on the player whose volume goes up most."""
     overlay = _overlay(volume_gains=tuple(volume_gains))
     overlay.start(0)
     music = np.full(OVERLAY_FRAMES, 0.5, dtype=np.float32)
@@ -460,7 +464,7 @@ async def test_refused_cut_with_much_audio_sent_ahead_fails_the_announcement(
         assert harness.session.mix_announcement(overlay)
         await harness.commit(10)
 
-        with pytest.raises(PlayerCommandFailed, match="cannot be replaced"):
+        with pytest.raises(NativeAnnouncementUnavailable, match="cannot be replaced"):
             await overlay.wait_started()
         assert harness.session._announcement is None
         # the music plays on as it was
@@ -494,6 +498,131 @@ async def test_member_dsp_gets_the_same_mix_as_the_main_channel(
             _expected_mix(_music(start, OVERLAY_FRAMES)),
             atol=1e-6,
         )
+    finally:
+        await harness.close()
+
+
+# a filter with a memory: what it makes of a sample depends on the audio before it
+EQ_FILTER = "equalizer=f=300:t=q:w=1:g=6"
+
+
+def _eq_ffmpeg() -> FFMpeg:
+    return FFMpeg(
+        audio_input="-",
+        input_format=PCM_FORMAT,
+        output_format=PCM_FORMAT,
+        filter_params=[EQ_FILTER],
+    )
+
+
+async def _filtered_in_one_go(mono: np.ndarray) -> np.ndarray:
+    """Return what the filter makes of the audio when it takes all of it without a stop."""
+    ffmpeg = _eq_ffmpeg()
+    await ffmpeg.start()
+    try:
+        filtered, _ = await ffmpeg.communicate(np.repeat(mono, 2).tobytes())
+    finally:
+        await ffmpeg.close()
+    return _left(filtered)
+
+
+async def test_member_dsp_that_starts_over_at_the_cut_does_not_click(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A filter that starts over for an announcement sounds as if it never stopped."""
+    harness = _MixHarness(monkeypatch, dsp_ids={LEADER_ID})
+    monkeypatch.setattr(harness.session, "_create_member_ffmpeg", lambda _params: _eq_ffmpeg())
+    try:
+        await harness.start()
+        await harness.commit(50)
+        assert harness.dsp_channel is not None
+
+        start_us = await harness.announce(_overlay(), commits=30)
+
+        main_first_us, main = harness.timeline()
+        dsp_first_us, dsp = harness.timeline(harness.dsp_channel)
+        assert dsp_first_us == main_first_us
+        start = (start_us - main_first_us) * SAMPLE_RATE // 1_000_000
+        # the announcement starts in audio that was sent before, so the filter started over
+        assert SLICE_FRAMES < start < len(main) - OVERLAY_FRAMES
+        expected = await _filtered_in_one_go(main)
+        around_the_cut = slice(start - 2 * SLICE_FRAMES, start + 2 * SLICE_FRAMES)
+        np.testing.assert_allclose(dsp[around_the_cut], expected[around_the_cut], atol=1e-5)
+    finally:
+        await harness.close()
+
+
+async def test_member_dsp_that_starts_over_first_takes_the_audio_before_the_cut(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The process that starts over settles on the audio sent last, which is not sent again."""
+    harness = _MixHarness(monkeypatch, dsp_ids={LEADER_ID})
+    try:
+        await harness.start()
+        await harness.commit(50)
+        assert harness.dsp_channel is not None
+        # the cut is made in audio the players still wait for: 2.5 s into what was sent
+        harness.clock.advance_us(2_500_000)
+        written: list[bytes] = []
+        create_ffmpeg = harness.session._create_member_ffmpeg
+
+        def recording_ffmpeg(params: tuple[str, ...]) -> _FifoFFMpeg:
+            ffmpeg = cast("_FifoFFMpeg", create_ffmpeg(params))
+            write = ffmpeg.write
+
+            async def record(data: bytes) -> None:
+                written.append(data)
+                await write(data)
+
+            monkeypatch.setattr(ffmpeg, "write", record)
+            return ffmpeg
+
+        monkeypatch.setattr(harness.session, "_create_member_ffmpeg", recording_ffmpeg)
+
+        start_us = await harness.announce(_overlay(), commits=30)
+
+        main_first_us, main = harness.timeline()
+        start = (start_us - main_first_us) * SAMPLE_RATE // 1_000_000
+        # the frame of the source the cut is made at: a sample of the source is its number
+        cut_frame = round(float(main[0]) * RAMP_SCALE) - 1 + start
+        fed = _left(b"".join(written))
+        # the second of audio before the cut, then the audio from the cut on
+        np.testing.assert_array_equal(
+            fed[:SAMPLE_RATE], _music(cut_frame - SAMPLE_RATE, SAMPLE_RATE)
+        )
+        np.testing.assert_array_equal(
+            fed[SAMPLE_RATE : SAMPLE_RATE + SLICE_FRAMES], main[start : start + SLICE_FRAMES]
+        )
+        # and the players get none of that second again
+        dsp_first_us, dsp = harness.timeline(harness.dsp_channel)
+        assert dsp_first_us == main_first_us
+        np.testing.assert_array_equal(dsp, main[: len(dsp)])
+    finally:
+        await harness.close()
+
+
+async def test_member_dsp_settles_on_a_second_of_audio_in_the_format_it_runs_in(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Audio the session sent in another format is nothing for the processes to settle on."""
+    harness = _MixHarness(monkeypatch, dsp_ids={LEADER_ID})
+    session = harness.session
+    try:
+        await harness.start()
+        await harness.commit(30)
+        history = list(session._history)
+
+        warm_up = session._dsp_warm_up_chunks()
+
+        assert sum(chunk.duration_us for chunk in warm_up) == 1_000_000
+        assert [chunk.pcm for chunk in warm_up] == [chunk.pcm for chunk in history[-10:]]
+
+        history[-4].pcm_format = AudioFormat(
+            content_type=ContentType.PCM_F32LE, sample_rate=44100, bit_depth=32, channels=2
+        )
+        assert [chunk.pcm for chunk in session._dsp_warm_up_chunks()] == [
+            chunk.pcm for chunk in history[-3:]
+        ]
     finally:
         await harness.close()
 
@@ -725,7 +854,7 @@ async def test_cut_refused_long_before_the_next_item_fails_the_announcement(
         assert harness.session.mix_announcement(overlay)
         await harness.commit(10)
 
-        with pytest.raises(PlayerCommandFailed, match="cannot be replaced"):
+        with pytest.raises(NativeAnnouncementUnavailable, match="cannot be replaced"):
             await overlay.wait_started()
         # only the earliest cut was asked for: the item starts too late to wait for
         assert len(asked) == 1
@@ -945,3 +1074,116 @@ async def test_stopped_playback_keeps_none_of_the_audio_its_dsp_still_had_to_tak
         assert session._dsp_refeed_task is None
     finally:
         await harness.close()
+
+
+class _ChannelResolvingRole:
+    """A player role, which asks the session for its channel when its audio needs are read."""
+
+    def __init__(self, session: SendspinPlaybackSession) -> None:
+        self._session = session
+
+    def get_audio_requirements(self) -> object:
+        return self._session._resolve_channel_for_player(LEADER_ID)
+
+    def supports_timestamped_clear(self) -> bool:
+        return True
+
+    def get_min_buffer_us(self) -> int:
+        return 500_000
+
+    def get_required_lead_time_us(self) -> int:
+        return 150_000
+
+    def get_output_delay_us(self) -> int:
+        return 0
+
+
+def _real_leader(
+    monkeypatch: pytest.MonkeyPatch, player: MagicMock, session: SendspinPlaybackSession
+) -> SendspinPlayer:
+    """Have a real Sendspin player answer for the features of the player a session plays for."""
+    leader = SendspinPlayer.__new__(SendspinPlayer)
+    leader._protocol_id = LEADER_ID
+    leader._cache = {}
+    leader._attr_supported_features = {PlayerFeature.ENQUEUE}
+    leader._player = cast(
+        "Any", SimpleNamespace(active_group=None, volume_control="native", volume_level=30)
+    )
+    leader.playback_session = session
+    # it plays alone in its session
+    monkeypatch.setattr(leader, "session_players", lambda: [leader], raising=False)
+    role = _ChannelResolvingRole(session)
+    client = SimpleNamespace(
+        client_id=LEADER_ID,
+        negotiated_role_ids=["player@v1"],
+        active_roles=[role],
+        roles_by_family=lambda family: [role] if family == "player" else [],
+    )
+    leader.api = cast("Any", SimpleNamespace(group=SimpleNamespace(clients=[client])))
+    player.api.group.clients = [client]
+    # the session reads the playback methods of its player, which follow from its features
+    type(player).playback_methods = property(lambda _self: leader.playback_methods)
+    return leader
+
+
+async def test_features_are_read_while_the_session_has_no_dsp_pipelines(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    The features of a playing player are read without asking its session for a channel.
+
+    The session reads them back to resolve a channel while it has no pipeline for the
+    player, as after its DSP pipelines started over.
+    """
+    media = per_track._media("item-1")
+    player = per_track._player()
+    player._attr_current_media = media
+    player.mass.player_queues.get_next_item.return_value = None
+    player.mass.streams.get_stream.side_effect = lambda *_args, **_kwargs: per_track._chunks(10)
+    session, push_stream = per_track._session(monkeypatch, player)
+    leader = _real_leader(monkeypatch, player, session)
+    push_stream.hold_commits_after = 3
+    playback = asyncio.create_task(session._run_playback(media))
+    try:
+        while push_stream._commits < 3 and not playback.done():
+            await per_track._real_sleep(0)
+        await session._restart_member_pipelines()
+        assert session.plays_audio
+
+        assert PlayerFeature.PLAY_ANNOUNCEMENT in leader.supported_features
+        assert leader.announcement_features
+        # the full check is what resolves the channel, once the announcement is there
+        assert session.can_mix_announcement()
+    finally:
+        push_stream.commits_released.set()
+        await asyncio.wait_for(playback, 5)
+
+
+async def test_track_plays_to_its_end_on_a_player_that_offers_announcements(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A track of 8 seconds plays all of its audio, with the features read along the way."""
+    media = per_track._media("item-1")
+    player = per_track._player()
+    player._attr_current_media = media
+    player.mass.player_queues.get_next_item.return_value = None
+    player.mass.streams.get_stream.side_effect = lambda *_args, **_kwargs: per_track._chunks(80)
+    session, push_stream = per_track._session(monkeypatch, player)
+    leader = _real_leader(monkeypatch, player, session)
+    offered: list[bool] = []
+    commit_audio = push_stream.commit_audio
+
+    async def commit_and_read_features() -> int:
+        # as every state update of the player does
+        offered.append(PlayerFeature.PLAY_ANNOUNCEMENT in leader.supported_features)
+        return await commit_audio()
+
+    monkeypatch.setattr(push_stream, "commit_audio", commit_and_read_features)
+
+    # a playback whose commits fail never ends
+    await asyncio.wait_for(session._run_playback(media), 10)
+
+    assert push_stream._commits == 80
+    assert any(offered)
+    # nothing is left to mix into once the audio came to its end
+    assert PlayerFeature.PLAY_ANNOUNCEMENT not in leader.supported_features

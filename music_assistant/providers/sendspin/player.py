@@ -158,7 +158,6 @@ from .playback import (
     SendspinPlaybackSession,
     later_item_sample_rate,
 )
-from .timed_clear import keeps_audio_at_timed_clear
 
 # Supported group commands for Sendspin players
 SUPPORTED_GROUP_COMMANDS = [
@@ -348,7 +347,6 @@ if TYPE_CHECKING:
         SendspinBridgeManager,
         SendspinChromecastBridge,
     )
-    from music_assistant.providers.hass import HomeAssistantProvider
 
     from .provider import PinPairingSession, SendspinProvider
 
@@ -1425,10 +1423,6 @@ class SendspinPlayer(SendspinBasePlayer):
     static_delay_default_ms: int = DEFAULT_SENDSPIN_STATIC_DELAY
     # output delay the device reported before its config was loaded, stored once it is
     _reported_static_delay: int | None = None
-    # HA media_player entity announcements are relayed to (ESPHome-backed devices)
-    _hass_announce_entity_id: str | None = None
-    # firmware version Home Assistant knows for the device (ESPHome-backed devices)
-    hass_sw_version: str | None = None
     # Volume/mute features fixed by a hello command list instead of following client/state
     control_features_pinned: bool = False
     # stops taking the volume reports of the client before the protocol follows it itself
@@ -1516,57 +1510,34 @@ class SendspinPlayer(SendspinBasePlayer):
             else:
                 self._attr_supported_features.discard(feature)
 
-    def set_hass_announce_entity(self, entity_id: str | None) -> None:
-        """
-        Set or clear the Home Assistant entity used to relay announcements.
-
-        ESPHome devices support announcements natively (ducking any running
-        playback), but that capability is only reachable through their Home
-        Assistant media_player entity.
-
-        :param entity_id: The HA media_player entity id, or None to clear.
-        """
-        self._hass_announce_entity_id = entity_id
-
     @property
     def supported_features(self) -> set[PlayerFeature]:
         """Return the supported features of the player."""
         features = super().supported_features
         # An announcement is mixed into the audio the player's session is sending, so
-        # that is only offered while there is such audio. Without it, or a relay, the
-        # players controller plays the announcement its own way.
-        if announce.announcement_session(self) is not None or self._relays_announcements:
+        # that is only offered while there is such audio. Without it, the players
+        # controller plays the announcement its own way.
+        if announce.offers_announcement(self):
             return {*features, PlayerFeature.PLAY_ANNOUNCEMENT}
         return features
 
     @property
     def announcement_features(self) -> set[AnnouncementFeature]:
         """
-        Return how the player announces now: mixed into its playback, or relayed.
+        Return how the player plays an announcement that is mixed into its playback.
 
-        A mixed in announcement starts together with the other players of its session
-        and of its group, and gets its volume when the player has a volume to set. The
-        HA announce pipeline of the relay ignores the level.
+        It starts together with the other players of its session and of its group, and
+        gets its volume when the player has a volume to set.
         """
-        if announce.announcement_session(self) is not None:
-            features = {AnnouncementFeature.COORDINATES_START}
-            if announce.volume_can_be_set(self):
-                features |= {
-                    AnnouncementFeature.SUPPORTS_VOLUME,
-                    AnnouncementFeature.APPLIES_VOLUME,
-                }
-            return features
-        if self._relays_announcements:
-            return set()
-        return {AnnouncementFeature.SUPPORTS_VOLUME}
-
-    @property
-    def keeps_audio_at_timed_clear(self) -> bool:
-        """Return whether the client keeps the audio it buffered before a timed stream/clear."""
-        info = self.api.info_or_none
-        return keeps_audio_at_timed_clear(
-            info.device_info if info is not None else None, self.hass_sw_version
-        )
+        if not announce.offers_announcement(self):
+            return super().announcement_features
+        features = {AnnouncementFeature.COORDINATES_START}
+        if announce.volume_can_be_set(self):
+            features |= {
+                AnnouncementFeature.SUPPORTS_VOLUME,
+                AnnouncementFeature.APPLIES_VOLUME,
+            }
+        return features
 
     @property
     def output_delay_us(self) -> int:
@@ -1599,26 +1570,7 @@ class SendspinPlayer(SendspinBasePlayer):
         self, announcement: PlayerMedia, volume_level: int | None = None
     ) -> None:
         """Handle (provider native) playback of an announcement on given player."""
-        if announce.announcement_session(self) is not None:
-            await announce.play_announcement(self, announcement, volume_level)
-            return
-        entity_id = self._hass_announce_entity_id
-        hass = cast("HomeAssistantProvider | None", self.mass.get_provider("hass"))
-        if entity_id is None or hass is None or not hass.available:
-            raise PlayerCommandFailed(
-                f"Announcement relay via Home Assistant is not available for {self.display_name}"
-            )
-        self.logger.info(
-            "Playing announcement %s on %s (via Home Assistant)",
-            announcement.uri,
-            self.display_name,
-        )
-        if volume_level is not None:
-            # the HA announce pipeline plays at its own volume; a requested level is
-            # applied through the builtin path instead, so it should not reach here
-            self.logger.debug("Ignoring announcement volume level for player %s", self.display_name)
-        await hass.play_announcement_on_entity(entity_id, announcement)
-        self.logger.debug("Playing announcement on %s completed", self.display_name)
+        await announce.play_announcement(self, announcement, volume_level)
 
     def restore_bridge_identity(self, previous_device_info: DeviceInfo) -> None:
         """
@@ -2635,21 +2587,6 @@ class SendspinPlayer(SendspinBasePlayer):
     def _player_playing(self) -> bool:
         """Return whether the player this protocol is attached to is playing."""
         return self.player is not None and self.player.playback_state == PlaybackState.PLAYING
-
-    @property
-    def _relays_announcements(self) -> bool:
-        """
-        Return whether an announcement on the player goes through its Home Assistant entity.
-
-        That is the route for firmware that drops its audio at a timed clear, and for a
-        player that is announced on alone while it plays along with others, as a mix into
-        their session would be heard on all of them.
-        """
-        if self._hass_announce_entity_id is None:
-            return False
-        if not self.keeps_audio_at_timed_clear:
-            return True
-        return self._player_playing and len(self.session_players()) > 1
 
     @property
     def _published_held(self) -> bool:
