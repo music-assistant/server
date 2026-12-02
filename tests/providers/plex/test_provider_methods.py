@@ -1191,3 +1191,35 @@ def test_accepts_stored_image_path_thumbnails(music_provider: Any, path: str) ->
 def test_accepts_stored_image_path_refuses_paths(music_provider: Any, path: str) -> None:
     """Anything but a library item thumbnail is refused."""
     assert not music_provider.accepts_stored_image_path(path)
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/library/metadata/42/thumb/1700000001",
+        "/library/collections/9/composite/1700000002",
+        "/playlists/42/composite/1700000000",
+    ],
+)
+async def test_resolve_image_signs_plex_artwork(music_provider: Any, path: str) -> None:
+    """Artwork paths the provider stores are resolved with the Plex token."""
+    music_provider._plex_server.url.return_value = f"http://plex.local{path}?X-Plex-Token=t"
+
+    assert await music_provider.resolve_image(path) == f"http://plex.local{path}?X-Plex-Token=t"
+    music_provider._plex_server.url.assert_called_once_with(path, True)
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "@evil.com/x.jpg",
+        "/library/sections/1/refresh",
+        "/library/metadata/42/thumb/1/../../../sections/1/refresh",
+        "/library/metadata/42",
+        "https://elsewhere.example/cover.jpg",
+    ],
+)
+async def test_resolve_image_refuses_other_paths(music_provider: Any, path: str) -> None:
+    """Any other path resolves to no image and is never signed."""
+    assert await music_provider.resolve_image(path) is None
+    music_provider._plex_server.url.assert_not_called()
