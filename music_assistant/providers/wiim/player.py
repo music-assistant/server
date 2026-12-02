@@ -411,6 +411,7 @@ class WiimPlayer(PlayerProtocol):
         self._attr_active_source = None
         self._attr_current_media = None
         self._ma_stream_uri = None
+        self._unchecked_file_metadata = None
         try:
             await self.device.async_stop()
         except WiimException as err:

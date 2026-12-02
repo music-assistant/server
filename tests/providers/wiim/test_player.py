@@ -1839,6 +1839,21 @@ class TestTrackFetchedAsFile:
         assert mock_wiim_device.async_play.await_count == 2
 
     @pytest.mark.asyncio
+    async def test_a_file_that_was_stopped_is_not_handed_over_again(
+        self, mock_provider: MagicMock, mock_wiim_device: MagicMock, clock: _FakeClock
+    ) -> None:
+        """A file Music Assistant stopped before the device played it stays stopped."""
+        player, device_media = await self._hand_over(mock_provider, mock_wiim_device)
+
+        await player.stop()
+        mock_wiim_device.playing_status = PlayingStatus.STOPPED
+        clock.advance(0.4)
+        device_media.position = 10
+        await player._sync_position()
+
+        assert mock_wiim_device.async_play.await_count == 1
+
+    @pytest.mark.asyncio
     async def test_a_seek_on_the_device_in_a_file_that_plays_is_not_undone(
         self, mock_provider: MagicMock, mock_wiim_device: MagicMock, clock: _FakeClock
     ) -> None:
