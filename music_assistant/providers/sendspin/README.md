@@ -545,6 +545,31 @@ their channels in order.
 - Taking a set apart is removing its player: its speakers register as clients of their own again,
   one that is away once it connects again. A speaker belongs to one set; a second request for it
   is refused.
+- The set is also stored on each of its speakers that lets a server store its multichannel group
+  (`set_multichannel_group` of the Sendspin spec), so another Sendspin server finds it too: the
+  group id, the name of the set (at most 64 bytes) and the channel of that speaker. A speaker
+  gets it when the set takes it, also when it connects again, after a change of the channels or
+  the name, and when it reports another group or none: the record of the set wins. A speaker
+  gets a group at most once per connection, so one that answers late gets no second copy, and
+  one that reports another group after it got the group of its set (another server stored its
+  own) gets it again only on its next connection; two servers never store theirs in turn. A
+  speaker that reports the group of its set gets nothing, and one that does not let a server
+  store its group plays in its set all the same.
+- A speaker that leaves its set, as the set is taken apart or it is removed from it, is let go
+  of its group for good. The provider keeps each group a speaker was let go of
+  (`multi_channel_released_speakers` in its stored values: by client id, each group id with its
+  state; at most 8 per speaker, the oldest dropped first; read leaving out what is damaged). A
+  group starts as to clear: the speaker gets it removed, whatever it reports at that moment, as
+  it may not have answered the group it got yet, and again once per connection while it reports
+  it, so one that is away
+  at that moment, also over a restart, has it removed once it is connected. The first report
+  after that of no group or another one moves the group to let go, and from then on the group
+  is left alone on that speaker: when another server stores it on the speaker again, nothing is
+  sent. A connected speaker that can not store a group and reports no group or another one is
+  let go of at once. Adding the speaker to that same set by hand forgets the group again. The
+  provider follows the groups every client reports from its first state on, also while it has
+  no protocol, and once more after each connection, as a client that reports the group it
+  reported before reports no change.
 
 ## Related Documentation
 
