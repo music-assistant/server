@@ -29,6 +29,7 @@ from music_assistant_models.enums import (
     MediaType,
     PlaybackState,
     PlayerType,
+    ProtocolRole,
     QueueOption,
     RepeatMode,
     SleepTimerMode,
@@ -605,11 +606,26 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
         allow_impersonation=True,
     )
     def set_crossfade(self, queue_id: str, crossfade_enabled: bool) -> None:
-        """Enable or disable crossfade on the queue."""
+        """
+        Enable or disable crossfade on the queue.
+
+        :param queue_id: queue_id of the queue to configure.
+        :param crossfade_enabled: Enable or disable crossfade.
+        :raises InvalidCommand: When enabling it while the playback method of the queue's player
+            can not crossfade.
+        """
         queue_id = self._resolve_queue_id(queue_id)
         self._check_player_permission(queue_id)
         queue_data = self._queue_data[queue_id]
         queue = queue_data.queue
+        if crossfade_enabled:
+            self.check_playback_method(
+                queue_id,
+                lambda protocol: protocol.mixes_item_boundaries,
+                "crossfade",
+                "crossfade_needs_playback_method",
+                "crossfade_needs_leader_playback_method",
+            )
         effective_before = queue.crossfade_enabled
         # the toggle always pins an explicit override, even when it matches the global default
         queue_data.crossfade_override = crossfade_enabled
@@ -646,10 +662,20 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
         :param source: URI of the sound effect item to mix in. Omit to leave unchanged.
         :param volume: Overlay loudness relative to the music in percent
             (0-200, 100 = equally loud). Omit to leave unchanged.
+        :raises InvalidCommand: When enabling it while the queue's player does not play a
+            continuous stream.
         """
         queue_id = self._resolve_queue_id(queue_id)
         self._check_player_permission(queue_id)
         queue = self._queue_data[queue_id].queue
+        if enabled:
+            self.check_playback_method(
+                queue_id,
+                lambda protocol: protocol.flow_mode,
+                "the audio overlay",
+                "overlay_needs_continuous_stream",
+                "overlay_needs_leader_continuous_stream",
+            )
         changed = audible_change = False
         if source is not None:
             item = await self.mass.music.get_item_by_uri(source)
@@ -2808,6 +2834,75 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
         # release any materialized finite-source state whose source is no longer present
         self._managed_pool.retain(
             queue.queue_id, {item.uri for item in items if item.uri is not None}
+        )
+
+    def get_playback_protocol(self, queue_id: str) -> PlayerProtocol | None:
+        """
+        Return the protocol that renders the audio of the queue's player, None while it is unknown.
+
+        For a group whose leader plays its stream that is the protocol of the leader. It is
+        unknown for a group that has no leader yet, and for a queue without a player.
+
+        :param queue_id: The queue.
+        """
+        if (player := self.mass.players.get_player(queue_id)) is None:
+            return None
+        if (protocol := self.mass.players.get_playback_protocol(player)) is None:
+            return None
+        # a group whose leader plays its stream plays with the protocol of that leader
+        protocol = protocol.resolve_output_protocol()
+        if protocol.role == ProtocolRole.VIRTUAL and not protocol.flow_mode:
+            # a group without a leader renders nothing itself: the member that leads it, and
+            # the protocol it plays over, are only picked when the group starts
+            return None
+        return protocol
+
+    def check_playback_method(
+        self,
+        queue_id: str,
+        can_play: Callable[[PlayerProtocol], bool],
+        feature: str,
+        own_key: str,
+        leader_key: str,
+        translation_owner: str | None = None,
+    ) -> None:
+        """
+        Refuse what the playback method of the queue's player can not play.
+
+        The error names the player whose playback method has to change: the queue's own player,
+        or the member that leads the group the queue belongs to. Nothing is refused while the
+        protocol is unknown (see `get_playback_protocol`).
+
+        :param queue_id: The queue the command was given for.
+        :param can_play: Whether a protocol plays what was asked for with its playback method.
+        :param feature: What was asked for, as named in the untranslated message.
+        :param own_key: The translation key of the text for a player that renders its own audio,
+            which gets the name of the queue.
+        :param leader_key: The translation key of the text for a group whose leader renders it,
+            which gets the names of the queue and of the leader.
+        :param translation_owner: The owner of both keys, this controller when omitted.
+        :raises InvalidCommand: When the playback method can not play it.
+        """
+        if (
+            (queue := self.get(queue_id)) is None
+            or (protocol := self.get_playback_protocol(queue_id)) is None
+            or can_play(protocol)
+        ):
+            return
+        translation_owner = translation_owner or self.translation_owner
+        if (leader := protocol.player) is None or leader.player_id == queue.queue_id:
+            raise InvalidCommand(
+                f"{queue.display_name} can not play {feature} with its playback method",
+                translation_key=own_key,
+                translation_owner=translation_owner,
+                translation_args=[queue.display_name],
+            )
+        raise InvalidCommand(
+            f"{queue.display_name} can not play {feature} with the playback method of "
+            f"{protocol.display_name}, which leads it",
+            translation_key=leader_key,
+            translation_owner=translation_owner,
+            translation_args=[queue.display_name, protocol.display_name],
         )
 
     async def _save_queue_to_cache(self, queue_id: str) -> None:

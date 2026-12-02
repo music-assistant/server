@@ -14,9 +14,10 @@ import pytest
 from aiohttp import ClientConnectionError, ClientResponseError, ClientSession
 from aiojellyfin import Connection
 from aiojellyfin.session import NotFound as SessionNotFound
-from aiojellyfin.session import SessionConfiguration
+from aiojellyfin.session import Session, SessionConfiguration
 from aiojellyfin.testing import FixtureBuilder
-from music_assistant_models.enums import MediaType
+from aiojellyfin.testing import Session as FixtureSession
+from music_assistant_models.enums import MediaType, ProviderFeature
 from music_assistant_models.errors import LoginFailed, ProviderUnavailableError
 
 from music_assistant.constants import CONF_PASSWORD, CONF_USERNAME
@@ -39,6 +40,7 @@ if TYPE_CHECKING:
 
 TRACK_FIXTURE = Path(__file__).parent / "fixtures" / "tracks" / "do_i_wanna_know.json"
 TRACK_ID = "da9c458e425584680765ddc3a89cbc0c"
+SERVER_INFO = {"ProductName": "Jellyfin Server", "Version": "10.11.11"}
 
 
 @pytest.fixture
@@ -130,7 +132,10 @@ async def test_saved_token_is_verified_on_start() -> None:
     provider = _token_provider()
     get_media_folders = mock.AsyncMock(return_value={"Items": []})
 
-    with mock.patch.object(Connection, "get_media_folders", get_media_folders):
+    with (
+        mock.patch.object(Connection, "get_media_folders", get_media_folders),
+        mock.patch.object(Session, "get_json", mock.AsyncMock(return_value=SERVER_INFO)),
+    ):
         await provider.handle_async_init()
 
     get_media_folders.assert_awaited_once()
@@ -166,6 +171,7 @@ async def test_password_sign_in_on_start() -> None:
     """Test a provider set up with a password signs in with it when it starts."""
     provider = _password_provider()
     client = mock.MagicMock()
+    client._session.get_json = mock.AsyncMock(return_value=SERVER_INFO)
     authenticate = mock.AsyncMock(return_value=client)
 
     with mock.patch("music_assistant.providers.jellyfin.authenticate_by_name", authenticate):
@@ -173,6 +179,22 @@ async def test_password_sign_in_on_start() -> None:
 
     authenticate.assert_awaited_once_with(mock.ANY, "username", "password")
     assert provider._client is client
+
+
+@pytest.mark.parametrize(("version", "supported"), [("10.10.7", False), ("10.11.0", True)])
+async def test_playlist_move_needs_jellyfin_10_11(version: str, supported: bool) -> None:
+    """Test reordering is only offered on servers that place moved tracks correctly."""
+    provider = _password_provider()
+    client = mock.MagicMock()
+    client._session.get_json = mock.AsyncMock(return_value={"Version": version})
+
+    with mock.patch(
+        "music_assistant.providers.jellyfin.authenticate_by_name",
+        mock.AsyncMock(return_value=client),
+    ):
+        await provider.handle_async_init()
+
+    assert (ProviderFeature.PLAYLIST_TRACKS_MOVE in provider.supported_features) is supported
 
 
 @pytest.mark.parametrize(
@@ -471,9 +493,19 @@ async def _setup_provider(
     mass: MusicAssistant, fixture: FixtureBuilder
 ) -> AsyncIterator[ProviderConfig]:
     """Add a Jellyfin provider backed by the given aiojellyfin fixture and sync it."""
-    with mock.patch(
-        "music_assistant.providers.jellyfin.authenticate_by_name",
-        fixture.to_authenticate_by_name(),
+    original_get_json = FixtureSession.get_json
+
+    async def get_json(session: FixtureSession, url: str, params: Mapping[str, str]) -> Any:
+        if url == "/System/Info/Public":
+            return SERVER_INFO
+        return await original_get_json(session, url, params)
+
+    with (
+        mock.patch(
+            "music_assistant.providers.jellyfin.authenticate_by_name",
+            fixture.to_authenticate_by_name(),
+        ),
+        mock.patch.object(FixtureSession, "get_json", get_json),
     ):
         async with wait_for_sync_completion(mass):
             config = await mass.config._create_provider_instance(

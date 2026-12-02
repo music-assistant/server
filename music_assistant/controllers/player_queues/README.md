@@ -599,6 +599,18 @@ playlist mode, the playlist) and *crossfade* (mode and duration), plus volume no
 help text of each group's first setting explains the feature. These are read back per queue when
 refilling or streaming.
 
+Crossfade (switched per queue through `player_queues/crossfade`, with the global default as the
+fallback) and the audio overlay (`player_queues/overlay`) follow the playback method of the protocol
+the queue's player plays through (`get_playback_protocol`): crossfade needs a protocol that mixes
+one item into the next with its method (`PlayerProtocol.mixes_item_boundaries`), the overlay a
+continuous stream. For a sync group that is the protocol of its leader; a sync group without a
+leader refuses nothing, as the member that leads it and the protocol it plays over are only picked
+when it starts. A universal group always plays a continuous stream. Switching either on where that
+does not hold is refused by `check_playback_method`, with an error that names the method to pick and
+the player whose settings hold it (the leader, for a group); switching off always works. A provider
+refuses its own features through it too, with texts of its own. A queue that has crossfade on where
+it cannot play keeps the setting and plays without crossfade.
+
 ## Future Direction
 
 The per-queue state that used to live in a pile of parallel `queue_id`-keyed dictionaries on the

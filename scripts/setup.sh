@@ -97,7 +97,7 @@ command -v ffmpeg &>/dev/null || warn_missing "ffmpeg not found in PATH (8.0 min
 check_native_lib chromaprint chromaprint libchromaprint1
 
 if [[ "$missing_prereqs" -eq 1 ]]; then
-  echo "⚠️  Some tests and providers may not work until the above is resolved (see DEVELOPMENT.md)."
+  echo "⚠️  Some tests and providers may not work until the above is resolved (see https://contributors.music-assistant.io/server/set-up/#optional-native-libraries)."
 fi
 
 echo "✅ Done. Interpreter: $(python -V). Package manager: $(uv --version)"

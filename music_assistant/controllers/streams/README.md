@@ -220,7 +220,9 @@ Music Provider -> get_media_stream() -> FFmpeg (decode to raw PCM)
 
 A stream is asked for under the id of a protocol (or a player), and `PlayersController.get_output_protocol` turns that id into the protocol that renders it: its output format, DSP and stream callbacks apply. That is the protocol of the id itself, unless that protocol has another one render its streams (`PlayerProtocol.resolve_output_protocol`): a sync group answers with the protocol of its current leader, and with itself while it has none.
 
-Whether a queue plays as one continuous stream (flow mode) or one stream per item is decided at every play start, in `resolve_stream_url` and `get_stream`. The playback method setting of the protocol decides: `PlayerProtocol.flow_mode` holds when it is "continuous", and `PlayerProtocol.playback_methods` and `default_playback_method` give what a protocol offers and what it plays without a choice. A plugin can require flow mode too (`set_flow_mode_required`), and so do an active audio overlay, and crossfade or a mix of the item boundaries (`set_boundary_mix_required`) on a protocol that cannot play gapless. A radio station or a live source never plays in flow mode.
+Whether a queue plays as one continuous stream (flow mode) or one stream per item is decided at every play start, in `resolve_stream_url` and `get_stream`. The playback method setting of the protocol decides: `PlayerProtocol.flow_mode` holds when it is "continuous", and `PlayerProtocol.playback_methods` and `default_playback_method` give what a protocol offers and what it plays without a choice. Only `get_stream`'s `force_flow_mode` overrides it. A radio station or a live source never plays in flow mode.
+
+Crossfade, the audio overlay and a declared tail overlap do not change that decision. A protocol mixes one item into the next in flow mode, and outside it only when it gets its next item ahead of time and plays gapless (`PlayerProtocol.mixes_item_boundaries`); any other protocol plays the tracks of a queue with crossfade on without it. The audio overlay plays on the flow stream, and on a radio station's own stream. The queue controller refuses to switch either on for a player whose playback method cannot play it, with an error that names the method to pick.
 
 ### The Length of a Stream
 
@@ -287,7 +289,7 @@ Smart fades mix the outgoing track's held-back tail (up to 45 seconds) with the 
 - `STANDARD_CROSSFADE`: `StandardCrossFade`, a fixed-length overlap after stripping trailing silence
 - `VOICE_OVER`: `VoiceOverFade`, a declared transition that plays as declared and is never planned
 
-An item that declares a tail overlap (`StreamDetails.tail_overlap`) plays it as `VOICE_OVER` into the item it was planned against, whatever the queue's crossfade setting: on the flow stream, and per item on a player that plays gapless, where the incoming item's request takes the smart fade stream to pick the mix up. A plugin about to queue such items asks for the queue's boundaries to be mixed with `set_boundary_mix_required`; at each play start the controller then puts only a player whose selected output protocol cannot play gapless in flow mode.
+An item that declares a tail overlap (`StreamDetails.tail_overlap`) plays it as `VOICE_OVER` into the item it was planned against, whatever the queue's crossfade setting: on the flow stream, and per item on a player that plays gapless, where the incoming item's request takes the smart fade stream to pick the mix up. A plugin about to queue such items asks for the queue's boundaries to be mixed with `set_boundary_mix_required`, so that a flow stream blends its items from its start. That leaves the playback method alone: a player that does not mix item boundaries plays such an item whole, without the overlap.
 
 A smart crossfade falls back to the standard crossfade when a track has no analysis row with BPM and beats, when the planner raises `SmartFadeNotApplicable` (the held-back tail falls silent within its first 8 seconds, or no candidate fits), or when the build fails.
 
@@ -347,9 +349,10 @@ audio stream:
 
 - Mixing happens once per queue stream (ffmpeg `amix`, overlay looped via `-stream_loop -1`),
   so all (synced) players consuming the stream hear the identical mix.
-- An active overlay forces flow mode: the overlay must play continuously across track
-  boundaries, which is impossible with per-item stream requests. Radio is the exception —
-  it always plays as a single long-lived stream and is wrapped per-request instead.
+- The overlay plays on the flow stream only: it must play continuously across track
+  boundaries, which is impossible with per-item stream requests. It can therefore only be
+  switched on for a player with the "Continuous stream" playback method. Radio is the
+  exception — it always plays as a single long-lived stream and is wrapped per-request instead.
 - The internal PCM format is upgraded to F32 (like crossfade/DSP) for clipping-free headroom.
 - Failures degrade gracefully: when the overlay source can not be resolved, playback simply
   continues without overlay; when the overlay input dies mid-stream, ffmpeg keeps passing

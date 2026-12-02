@@ -40,6 +40,7 @@ from music_assistant.controllers.config.troubleshoot import (
 )
 from music_assistant.controllers.config.troubleshoot import ai as troubleshoot_ai
 from music_assistant.controllers.config.troubleshoot.ai import (
+    AI_SKIPPED_NOTE,
     CONF_AI_ACTION,
     CONF_AI_ANSWER,
     CONF_AI_NOTE,
@@ -116,7 +117,11 @@ async def mass(mass_minimal: MusicAssistant) -> AsyncGenerator[MusicAssistant]:
     players.on_player_config_change = AsyncMock()
     players.on_protocol_config_change = AsyncMock()
     players.all_players = MagicMock(side_effect=lambda **_: list(players.iter_players()))
-    for name in ("_select_best_output_protocol", "_get_grouped_output_protocol"):
+    for name in (
+        "get_playback_protocol",
+        "_select_best_output_protocol",
+        "_get_grouped_output_protocol",
+    ):
         setattr(players, name, MethodType(getattr(PlayerController, name), players))
     mass_minimal.player_queues = MagicMock()
     mass_minimal.player_queues.get.return_value = None
@@ -795,6 +800,38 @@ async def test_describe_ends_when_the_answer_helps(
     assert step.type == FlowStepType.FINISH
     assert step.step_id == "ai_answered"
     assert step.result == {}
+
+
+@pytest.mark.parametrize(
+    ("reply", "actions", "noted"),
+    [
+        # the quality setting is not in the prompt
+        (AI_REPLY, ["apply", "report", "done"], True),
+        # the delay is 0 already
+        ('{"answer": "A", "settings": [{"key": "delay", "value": 0}]}', ["report", "done"], True),
+        (
+            '{"answer": "A", "settings": [{"key": "delay", "value": 5}]}',
+            ["apply", "report", "done"],
+            False,
+        ),
+        ("Restart the provider.", ["report", "done"], False),
+    ],
+)
+async def test_describe_notes_the_settings_left_out(
+    mass: MusicAssistant,
+    monkeypatch: pytest.MonkeyPatch,
+    reply: str,
+    actions: list[str],
+    noted: bool,
+) -> None:
+    """The answer notes it when the engine suggests settings that are not offered."""
+    use_ai_engine(mass, monkeypatch, reply)
+    _add_provider(mass)
+
+    step = await _describe_at_provider(mass)
+
+    assert _options(step, CONF_AI_ACTION) == actions
+    assert (AI_SKIPPED_NOTE.key in _labels(step)) is noted
 
 
 async def test_something_else_asks_the_ai_engine(

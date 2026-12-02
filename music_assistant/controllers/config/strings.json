@@ -102,6 +102,9 @@
     "troubleshoot_ai_answer": {
       "label": "**{0}** answers:\n\n{1}"
     },
+    "troubleshoot_ai_skipped_note": {
+      "label": "Some settings it suggests are set like that already, or can not be changed here."
+    },
     "troubleshoot_ai_failed": {
       "label": "Your AI engine gave no answer. Try again later, or report the problem."
     },

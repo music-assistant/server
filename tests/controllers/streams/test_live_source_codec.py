@@ -49,7 +49,6 @@ def _controller(values: dict[str, str]) -> StreamsController:
     """
     controller = StreamsController.__new__(StreamsController)
     controller._base_url = "http://mass:8097"
-    controller._flow_mode_owners = {}
     controller._boundary_mix_owners = {}
     controller.mass = mass = MagicMock()
     mass.player_queues.get.return_value = SimpleNamespace(

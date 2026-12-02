@@ -17,7 +17,6 @@ from typing import TYPE_CHECKING, Final
 
 from music_assistant_models.config_entries import ConfigEntry, ConfigValueOption
 from music_assistant_models.enums import ConfigEntryType, ProviderType
-from music_assistant_models.errors import PlayerCommandFailed
 
 from music_assistant.constants import (
     CONF_LIVE_SOURCE_PLAYBACK_QUALITY,
@@ -130,7 +129,7 @@ async def run_player_troubleshooter(session: SetupSession, player: Player) -> No
         instance_id=player.provider_id,
         player_id=player.player_id,
     )
-    protocol = _get_playback_protocol(mass, player)
+    protocol = mass.players.get_playback_protocol(player)
     declared = await protocol.get_troubleshoot_problems() if protocol is not None else []
     declared_keys = [key for problem in declared for key in problem.settings]
     settings = await _get_playback_settings(mass, player, protocol, declared_keys)
@@ -261,7 +260,7 @@ async def get_group_leader_values(
     if not player.synced_to or (leader := mass.players.get_player(player.synced_to)) is None:
         return None
     leader_settings = await _get_playback_settings(
-        mass, leader, _get_playback_protocol(mass, leader)
+        mass, leader, mass.players.get_playback_protocol(leader)
     )
     leader_values: dict[str, ConfigValueType] = {}
     for key, value in values.items():
@@ -371,27 +370,6 @@ async def _get_playback_settings(
             if f"{prefix}{key}" in config.values
         },
     )
-
-
-def _get_playback_protocol(mass: MusicAssistant, player: Player) -> PlayerProtocol | None:
-    """
-    Return the protocol a player plays through, as far as it is known.
-
-    That is the one it plays on, else the one it played on last, else the one it would pick.
-
-    :param mass: The MusicAssistant instance.
-    :param player: The player.
-    """
-    if player.active_output_protocol:
-        return player.resolve_output_protocol()
-    if (last_protocol := player.last_output_protocol) is not None:
-        return last_protocol
-    try:
-        protocol, _ = mass.players._select_best_output_protocol(player)
-    except PlayerCommandFailed:
-        # nothing can be played to right now, such as while the device is away
-        return player.resolve_output_protocol()
-    return protocol
 
 
 def _get_problems(settings: _PlaybackSettings, declared: list[str], describe: bool) -> list[str]:
