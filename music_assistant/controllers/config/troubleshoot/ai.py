@@ -6,7 +6,8 @@ description the prompt holds what the problem is about, those of its settings th
 from a fixed set and the recent errors of its provider. So it holds no setting with free text
 such as a name, an address or a password, and the names the user gave players and providers are
 taken out of the rest. The engine explains what is going on and can suggest settings, which are
-only offered when they are settings in the prompt, set to a value they take.
+only offered when they are settings in the prompt, set to a value they take and do not have yet.
+The answer notes it when the engine suggests settings that are not offered.
 """
 
 from __future__ import annotations
@@ -74,6 +75,8 @@ AI_ANSWERED_STEP_ID: Final[str] = "ai_answered"
 
 # the label that explains the settings the engine suggests
 AI_CHANGES_HINT: Final = ConfigEntry(key="troubleshoot_ai_changes_hint", type=ConfigEntryType.LABEL)
+# the note below an answer that suggests settings which are not offered
+AI_SKIPPED_NOTE: Final = ConfigEntry(key="troubleshoot_ai_skipped_note", type=ConfigEntryType.LABEL)
 
 # the format of a string entry that the client shows as a text area
 MULTILINE_FORMAT: Final[str] = "multiline"
@@ -104,8 +107,8 @@ Reply with a single JSON object and nothing else, in this form:
 language of the user's description, at most 120 words. Name any setting you suggest by its \
 label.
 - settings: at most 3 changes of the settings listed below that are likely to help, each with \
-a key from the list and a value from its options or range. Leave it empty when no change of a \
-setting helps.
+a key from the list and a value from its options or range that differs from its current value. \
+Leave it empty when no change of a setting helps.
 - analysis: the likely cause, for the developers of Music Assistant, in English, at most 120 \
 words."""
 
@@ -182,8 +185,10 @@ async def run_ai_troubleshooter(
         type=ConfigEntryType.LABEL,
         translation_params=[engine_display_name(engine), reply.answer[:MAX_ANSWER_CHARS]],
     )
+    # the answer can still name a suggested setting that is left out
+    labels = [answer, *([AI_SKIPPED_NOTE] if len(suggestions) < len(reply.settings) else [])]
     actions = [*([ACTION_APPLY] if suggestions else []), ACTION_REPORT, ACTION_DONE]
-    action = await _ask_action(session, AI_ANSWER_STEP_ID, answer, actions)
+    action = await _ask_action(session, AI_ANSWER_STEP_ID, labels, actions)
     outcome = AIOutcome(
         description=description,
         analysis=_get_report_analysis(mass, reply.analysis, suggestions),
@@ -344,7 +349,7 @@ async def _get_reply(session: SetupSession, engine: AIEngine, prompt: str) -> AI
         except Exception as err:  # noqa: BLE001 - the engine is a plugin, whose failure ends the same way
             LOGGER.warning("The AI engine %s gave no answer: %r", engine.uid, err)
         actions = [ACTION_RETRY, ACTION_REPORT]
-        if await _ask_action(session, AI_FAILED_STEP_ID, failed, actions) != ACTION_RETRY:
+        if await _ask_action(session, AI_FAILED_STEP_ID, [failed], actions) != ACTION_RETRY:
             return None
 
 
@@ -361,19 +366,19 @@ async def _ask_engine(engine: AIEngine, prompt: str) -> AIReply:
 
 
 async def _ask_action(
-    session: SetupSession, step_id: str, label: ConfigEntry, actions: list[str]
+    session: SetupSession, step_id: str, labels: list[ConfigEntry], actions: list[str]
 ) -> str:
     """
-    Show a label and ask the user what to do next.
+    Show labels and ask the user what to do next.
 
     :param session: The session of the flow.
     :param step_id: The id of the form step.
-    :param label: The label to show above the actions.
+    :param labels: The labels to show above the actions, in order.
     :param actions: The actions to offer, in order.
     """
     values = await session.form(
         [
-            label,
+            *labels,
             ConfigEntry(
                 key=CONF_AI_ACTION,
                 type=ConfigEntryType.STRING,
