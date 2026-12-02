@@ -1062,7 +1062,10 @@ class SyncGroupPlayer(PlayerProtocol):
                         leader.name,
                     )
                     self._attr_group_members.remove(member_id)
-            self._release_superseded_groups()
+            await self._take_over_from_other_groups()
+            if self.sync_leader is not leader:
+                # the group was dissolved or re-led while another group let go of its players
+                return None
             already_synced = set(leader.group_members)
             members_to_sync = [
                 x
@@ -1227,25 +1230,40 @@ class SyncGroupPlayer(PlayerProtocol):
         for member_id in self._attr_group_members:
             self.mass.players.trigger_player_update(member_id)
 
-    def _release_superseded_groups(self) -> None:
-        """Release the other sync groups whose leader now belongs to this group."""
-        for protocol in self.provider.protocols:
+    async def _take_over_from_other_groups(self) -> None:
+        """Take the players of this group out of other sync groups whose leader it takes."""
+        for group in self.provider.protocols:
             if (
-                protocol is self
-                or not isinstance(protocol, SyncGroupPlayer)
-                or (other_leader := protocol.sync_leader) is None
+                group is self
+                or not isinstance(group, SyncGroupPlayer)
+                or (other_leader := group.sync_leader) is None
                 or other_leader.player_id not in self._attr_group_members
             ):
+                continue
+            taken = [x for x in group.group_members if x in self._attr_group_members]
+            if (
+                group.is_dynamic
+                and len(taken) < len(group.group_members)
+                and not set(taken) & set(group._attr_static_group_members)
+            ):
+                # the players we leave it keep playing in that group, on a new leader
+                self.logger.info(
+                    "Taking %s from syncgroup %s into syncgroup %s, its other members play on",
+                    taken,
+                    group.display_name,
+                    self.display_name,
+                )
+                await group.set_members(player_ids_to_remove=taken)
                 continue
             # its leader plays our session now: stopping or dissolving that group
             # would stop and ungroup this one
             self.logger.info(
                 "Releasing syncgroup %s: its leader %s now plays in syncgroup %s",
-                protocol.display_name,
+                group.display_name,
                 other_leader.name,
                 self.display_name,
             )
-            protocol._release_session()
+            group._release_session()
 
     def _select_sync_leader(
         self,
