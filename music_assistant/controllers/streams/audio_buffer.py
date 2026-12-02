@@ -207,8 +207,8 @@ class AudioBuffer:
         self.may_release: Callable[[AudioBuffer], bool] | None = None
         # the queue this buffer was made for, if any
         self.queue_id: str | None = None
-        # seconds of audio the source reports for the whole item, once it has been opened
-        # and when it reports a length that can be trusted
+        # seconds of audio the whole item has, as an earlier stream measured or its source
+        # reports, once the source has been opened and when that length can be trusted
         self.source_duration: float | None = None
 
     # -- Properties --

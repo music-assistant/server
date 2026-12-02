@@ -2004,6 +2004,54 @@ async def test_duplicate_flow_producer_does_not_interleave_the_play_log() -> Non
     await second.aclose()
 
 
+@pytest.mark.parametrize(
+    ("second_finished_an_item", "first_still_runs", "hands_back"),
+    [(False, True, True), (True, True, False), (False, False, False)],
+    ids=["probe", "reconnect_that_played", "reconnect_after_first_ended"],
+)
+@pytest.mark.asyncio
+async def test_dropped_second_flow_producer_hands_back_the_play_log(
+    second_finished_an_item: bool, first_still_runs: bool, hands_back: bool
+) -> None:
+    """A second flow request that only probed the url hands the play log back when it drops."""
+    audio, mass, queue, _ = _consumer_flow_context()
+    items = {item_id: _flow_queue_item(item_id) for item_id in ("item-1", "item-2", "item-3")}
+
+    async def _load_next(_queue_id: str, current_id: str) -> Any:
+        if current_id == "item-1":
+            return items["item-2"]
+        if current_id == "item-2":
+            return items["item-3"]
+        raise QueueEmpty
+
+    mass.player_queues.load_next_queue_item = _load_next
+    queue_data = mass.player_queues.queue_data.return_value
+    pcm_format = _format(ContentType.PCM_F32LE, 48000, 32)
+
+    first = audio.get_queue_flow_stream(queue, items["item-1"], pcm_format, session_id="session-1")
+    await anext(first)
+    first_log = queue_data.flow_mode_stream_log
+
+    # a second connection opens the same url and drops again
+    second = audio.get_queue_flow_stream(queue, items["item-1"], pcm_format, session_id="session-1")
+    await anext(second)
+    if second_finished_an_item:
+        await anext(second)
+    second_log = queue_data.flow_mode_stream_log
+    if not first_still_runs:
+        await first.aclose()
+    await second.aclose()
+
+    if hands_back:
+        assert queue_data.flow_mode_stream_log is first_log
+        await anext(first)
+        assert [entry.queue_item_id for entry in first_log] == ["item-1", "item-2"]
+    else:
+        assert queue_data.flow_mode_stream_log is second_log
+
+    await first.aclose()
+
+
 @pytest.mark.parametrize("produces_audio", [True, False], ids=["audio", "no_audio"])
 @pytest.mark.asyncio
 async def test_flow_producer_ends_once_its_consumer_left(produces_audio: bool) -> None:
