@@ -13,6 +13,7 @@ from async_upnp_client.exceptions import UpnpActionError, UpnpError
 from music_assistant_models.config_entries import MULTI_VALUE_SPLITTER
 from music_assistant_models.enums import (
     ChannelLayout,
+    ContentType,
     IdentifierType,
     PlaybackState,
     PlayerFeature,
@@ -42,6 +43,8 @@ from music_assistant.providers.raumfeld.upnp import SERVICE_AV_TRANSPORT, SERVIC
 from tests.common import MockProvider
 
 BASE_URL = "http://mass.local:8097"
+# a track of the room's queue with flow mode off, in a codec that can be a file
+SINGLE_URL = f"{BASE_URL}/single/session1/pl_bar/q2/raumfeld_bar.wav"
 
 
 def _attach(player: RaumfeldPlayer, player_id: str = "pl_bar") -> MagicMock:
@@ -174,6 +177,16 @@ def test_flow_mode_is_on_by_default() -> None:
     entry = next(e for e in PLAYER_CONFIG_ENTRIES if e.key == CONF_FLOW_MODE)
     assert entry.default_value is True
     assert not entry.hidden
+
+
+def test_a_room_fetches_files() -> None:
+    """A room gets a track as a file where that is possible, so no setting has to tell."""
+    assert _flow_player().fetches_files is True
+
+
+def test_a_room_plays_flac_by_default() -> None:
+    """Only WAV and MP3 are files, so a room gets none until its user picks such a quality."""
+    assert _flow_player().output_codec is ContentType.FLAC
 
 
 def test_near_track_end() -> None:
@@ -1462,6 +1475,36 @@ def test_a_room_reported_changed_is_read_soon() -> None:
     assert (delay, target) == (EVENT_POLL_DELAY, player._start_event_poll)
 
 
+async def test_a_seek_on_the_zone_reads_the_new_position_back() -> None:
+    """A zone that asks for its file again after a seek of its own reports where it is."""
+    player, _ = _external_player()
+    player._attr_available = True
+    mass = cast("MagicMock", player.mass)
+    position = {"TrackURI": SINGLE_URL, "RelTime": "0:00:26", "TrackDuration": "0:03:18"}
+    with (
+        patch.object(RaumfeldPlayer, "synced_to", new_callable=PropertyMock, return_value=None),
+        patch.object(player, "update_state"),
+        patch.object(player, "_update_power"),
+        patch.object(player, "_update_volume", AsyncMock()),
+        patch.object(
+            player, "_read_transport", AsyncMock(return_value={"CurrentTransportState": "PLAYING"})
+        ),
+        patch.object(player, "_read_position", AsyncMock(return_value=position)),
+    ):
+        await player.poll()
+        assert player.elapsed_time == 26.0
+        mass.call_later.reset_mock()
+
+        position["RelTime"] = "0:01:00"
+        player.on_file_requested_again()
+        delay, read_soon = mass.call_later.call_args.args
+        assert delay < player.poll_interval
+        read_soon()
+        await mass.create_task.call_args.args[0]
+
+    assert player.elapsed_time == 60.0
+
+
 def _flow_mode_on() -> Any:
     """Patch the flow mode setting on, as play_media reads it from the player config."""
     return patch.object(RaumfeldPlayer, "flow_mode", new_callable=PropertyMock, return_value=True)
@@ -1506,6 +1549,30 @@ async def test_a_room_playing_its_queue_names_the_queue_of_its_player() -> None:
     resolve.assert_awaited_once_with("raumfeld_bar", media)
     assert player._attr_active_source == "pl_bar"
     assert player.plays_own_queue
+
+
+@pytest.mark.parametrize(("served_as_file", "flag"), [(True, "01"), (False, "00")])
+async def test_the_metadata_of_a_track_tells_whether_its_stream_answers_parts(
+    served_as_file: bool, flag: str
+) -> None:
+    """The zone gets the byte seek flag for a track it can fetch as a file, and only then."""
+    player, action = _zone_player()
+    streams = cast("MagicMock", player.mass.streams)
+    streams.resolve_stream_url = AsyncMock(return_value=SINGLE_URL)
+    streams.stream_url_serves_as_file.return_value = served_as_file
+    media = PlayerMedia(uri="library://track/1", title="Buena", duration=198, queue_item_id="q2")
+
+    with (
+        patch.object(player, "update_state"),
+        patch.object(RaumfeldPlayer, "flow_mode", new_callable=PropertyMock, return_value=False),
+    ):
+        await player.play_media(media)
+
+    set_uri = action.await_args_list[0]
+    assert set_uri.args == (_ZONE, "SetAVTransportURI")
+    assert set_uri.kwargs["CurrentURI"] == SINGLE_URL
+    assert f"DLNA.ORG_OP={flag};" in set_uri.kwargs["CurrentURIMetaData"]
+    streams.stream_url_serves_as_file.assert_called_once_with(SINGLE_URL)
 
 
 async def test_a_rejected_play_is_reported_instead_of_shown_as_playing() -> None:

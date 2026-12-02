@@ -144,9 +144,10 @@ PLAYER_CONFIG_ENTRIES = [
     # the Raumfeld app then shows each track's own elapsed time and duration.
     ConfigEntry.from_dict({**CONF_ENTRY_FLOW_MODE.to_dict(), "default_value": True}),
     # The player does not set `requires_content_length`. The host's stream relay reconnects
-    # and replays the stream from the start whenever the response carries a finite
-    # Content-Length (measured); a chunked response carries none, so the host relays the
-    # flow as one continuous connection.
+    # and replays a stream from the start when its response carries a finite Content-Length
+    # and answers no ranges (measured); a chunked response carries none, so the host relays
+    # the flow as one continuous connection. With flow mode off, a single track in WAV or
+    # MP3 is a file (`fetches_files`): it declares its length and answers ranges.
     # ICY on by default. The stream never changes - it is one flow for the whole queue - so
     # the ICY StreamTitle, which the host parses out of the relayed stream, is how the
     # Raumfeld app follows the title of each track. "basic" rather than "full": the cover
