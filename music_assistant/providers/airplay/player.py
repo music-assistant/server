@@ -1566,6 +1566,10 @@ class AirPlayPlayer(PlayerProtocol):
         :param session: The setup flow session used to interact with the user.
         :param collected: The values collected so far; updated in place.
         """
+        if self.device_password and not self.password_required:
+            # A leftover password the device does not ask for. One it enforces without
+            # announcing is rejected on the next connect and asked for again.
+            self.mass.config.set_protocol_value(self.protocol_id, CONF_PASSWORD, None)
         if (
             self.carries_home_theater
             and self.setup_reason == "pairing_required"

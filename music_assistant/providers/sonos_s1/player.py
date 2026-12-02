@@ -148,6 +148,11 @@ class SonosPlayer(PlayerProtocol):
         return SUBSCRIPTION_SERVICES - subscribed_services
 
     @property
+    def fetches_files(self) -> bool:
+        """Return True: a speaker pauses, resumes and seeks by asking for a part of a track."""
+        return True
+
+    @property
     def default_playback_quality(self) -> PlaybackQuality:
         """Return the playback quality level to use when the user picked none."""
         return PlaybackQuality.LOSSLESS_UNCOMPRESSED
@@ -339,6 +344,12 @@ class SonosPlayer(PlayerProtocol):
             )
 
         await asyncio.to_thread(add_to_queue)
+        self.schedule_poll()
+
+    def on_file_requested_again(self) -> None:
+        """Read the state back after the speaker resumed or seeked by itself."""
+        # a speaker need not send an event for a seek, which would leave the old position on
+        # display until the next regular poll
         self.schedule_poll()
 
     async def select_source(self, source: str) -> None:

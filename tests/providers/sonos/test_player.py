@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+from collections import deque
 from collections.abc import Coroutine
 from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -44,6 +45,7 @@ from music_assistant.providers.sonos.const import (
     UPNP_PORT,
 )
 from music_assistant.providers.sonos.player import SonosPlayer, _has_device_feature
+from tests.providers.sonos.test_cloud_queue import _error_report, _make_cloud_queue
 
 if TYPE_CHECKING:
     from aiosonos.api.models import DiscoveryInfo as SonosDiscoveryInfo
@@ -166,6 +168,23 @@ def _scheduled_tasks(mass: MagicMock) -> list[Coroutine[Any, Any, None]]:
     scheduled: list[Coroutine[Any, Any, None]] = []
     mass.create_task.side_effect = lambda coro, **_kwargs: scheduled.append(coro)
     return scheduled
+
+
+def _make_reporting_player() -> SonosPlayer:
+    """Create a speaker that plays the load of generation 3 of cloud queue queue1."""
+    player = _make_named_player("Slaapkamer")
+    player.cloud_queue_id = "queue1"
+    player.cloud_queue_item_generation = 3
+    player.reported_playback_errors = deque(maxlen=16)
+    cast("MagicMock", player.mass).player_queues.release_failed_item_source = AsyncMock()
+    return player
+
+
+async def _report_time_played(player: SonosPlayer, item: dict[str, object]) -> None:
+    """Let the speaker send a timePlayed report on one item of its cloud queue."""
+    request = MagicMock()
+    request.json = AsyncMock(return_value={"items": [item]})
+    await _make_cloud_queue()._handle_sonos_queue_time_played(player, request)
 
 
 async def _connect_player(player: SonosPlayer, client: MagicMock) -> None:
@@ -928,6 +947,43 @@ async def test_a_failed_track_releases_the_track_at_its_position() -> None:
     assert len(scheduled) == 1
     await scheduled[0]
     mass.player_queues.release_failed_item_source.assert_awaited_once_with("queue1", "guest")
+
+
+async def test_a_final_report_of_a_failed_track_hands_its_source_over() -> None:
+    """Test a failure in the final report on a track releases that track's source."""
+    player = _make_reporting_player()
+    mass = cast("MagicMock", player.mass)
+    scheduled = _scheduled_tasks(mass)
+
+    await _report_time_played(player, _error_report("final"))
+
+    assert len(scheduled) == 1
+    await scheduled[0]
+    mass.player_queues.release_failed_item_source.assert_awaited_once_with("queue1", "track0")
+
+
+async def test_a_track_keeps_its_source_while_the_speaker_plays_on_after_a_failure(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """
+    Test a failure the speaker reports in an update, and plays on after, releases nothing.
+
+    The final report of that failure comes under the same report id once the speaker is done
+    with the track: it releases the source then, without a second warning.
+    """
+    player = _make_reporting_player()
+    mass = cast("MagicMock", player.mass)
+    scheduled = _scheduled_tasks(mass)
+
+    with caplog.at_level(logging.WARNING):
+        await _report_time_played(player, _error_report("update"))
+        assert not scheduled
+        await _report_time_played(player, _error_report("final"))
+
+    assert caplog.text.count("ERROR_LSE") == 1
+    assert len(scheduled) == 1
+    await scheduled[0]
+    mass.player_queues.release_failed_item_source.assert_awaited_once_with("queue1", "track0")
 
 
 def _report_playing_our_queue(group: MagicMock, wire_item_id: str) -> None:

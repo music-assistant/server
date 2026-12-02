@@ -157,32 +157,6 @@ class PlexRemoteControlServer(QueueCommandsMixin, PlaybackMixin, QueueSyncMixin,
 
         self._setup_routes()
 
-    def _setup_routes(self) -> None:
-        """Set up all HTTP endpoints."""
-        self.app.router.add_get("/", self.handle_root)
-
-        self.app.router.add_get("/player/timeline/subscribe", self.handle_subscribe)
-        self.app.router.add_get("/player/timeline/unsubscribe", self.handle_unsubscribe)
-        self.app.router.add_get("/player/timeline/poll", self.handle_poll)
-
-        self.app.router.add_get("/player/playback/playMedia", self.handle_play_media)
-        self.app.router.add_get("/player/playback/refreshPlayQueue", self.handle_refresh_play_queue)
-        self.app.router.add_get("/player/playback/createPlayQueue", self.handle_create_play_queue)
-        self.app.router.add_get("/player/playback/pause", self.handle_pause)
-        self.app.router.add_get("/player/playback/play", self.handle_play)
-        self.app.router.add_get("/player/playback/stop", self.handle_stop)
-        self.app.router.add_get("/player/playback/skipNext", self.handle_skip_next)
-        self.app.router.add_get("/player/playback/skipPrevious", self.handle_skip_previous)
-        self.app.router.add_get("/player/playback/stepForward", self.handle_step_forward)
-        self.app.router.add_get("/player/playback/stepBack", self.handle_step_back)
-        self.app.router.add_get("/player/playback/seekTo", self.handle_seek_to)
-        self.app.router.add_get("/player/playback/setParameters", self.handle_set_parameters)
-        self.app.router.add_get("/player/playback/skipTo", self.handle_skip_to)
-
-        self.app.router.add_get("/resources", self.handle_resources)
-
-        self.app.router.add_route("OPTIONS", "/{tail:.*}", self.handle_options)
-
     async def start(self) -> None:
         """Start HTTP server and subscribe to MA events."""
         self.runner = web.AppRunner(self.app)
@@ -351,3 +325,29 @@ class PlexRemoteControlServer(QueueCommandsMixin, PlaybackMixin, QueueSyncMixin,
         return web.Response(
             text=xml, content_type="text/xml", headers={"Access-Control-Allow-Origin": "*"}
         )
+
+    def _setup_routes(self) -> None:
+        """Set up all HTTP endpoints."""
+        self.app.router.add_get("/", self.handle_root)
+
+        self.app.router.add_get("/player/timeline/subscribe", self.handle_subscribe)
+        self.app.router.add_get("/player/timeline/unsubscribe", self.handle_unsubscribe)
+        self.app.router.add_get("/player/timeline/poll", self.handle_poll)
+
+        self.app.router.add_get("/player/playback/playMedia", self.handle_play_media)
+        self.app.router.add_get("/player/playback/refreshPlayQueue", self.handle_refresh_play_queue)
+        self.app.router.add_get("/player/playback/createPlayQueue", self.handle_create_play_queue)
+        self.app.router.add_get("/player/playback/pause", self.handle_pause)
+        self.app.router.add_get("/player/playback/play", self.handle_play)
+        self.app.router.add_get("/player/playback/stop", self.handle_stop)
+        self.app.router.add_get("/player/playback/skipNext", self.handle_skip_next)
+        self.app.router.add_get("/player/playback/skipPrevious", self.handle_skip_previous)
+        self.app.router.add_get("/player/playback/stepForward", self.handle_step_forward)
+        self.app.router.add_get("/player/playback/stepBack", self.handle_step_back)
+        self.app.router.add_get("/player/playback/seekTo", self.handle_seek_to)
+        self.app.router.add_get("/player/playback/setParameters", self.handle_set_parameters)
+        self.app.router.add_get("/player/playback/skipTo", self.handle_skip_to)
+
+        self.app.router.add_get("/resources", self.handle_resources)
+
+        self.app.router.add_route("OPTIONS", "/{tail:.*}", self.handle_options)

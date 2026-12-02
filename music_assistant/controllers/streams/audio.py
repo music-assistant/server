@@ -311,6 +311,10 @@ DURATION_SHORTFALL_MAX_SECONDS = 10.0
 # A length ffmpeg estimated from the stream (a bitrate guess for a feed without a header)
 # is only that accurate.
 DURATION_ESTIMATE_RATIO = 0.2
+# A header rounds the length of its audio to whole seconds or is a little off, so one that
+# reports a length further than this from the measured one is the header of other audio
+# (a replaced file, another version of the track).
+MEASURED_LENGTH_TOLERANCE_SECONDS = 1.0
 
 
 @dataclass
@@ -568,6 +572,22 @@ def _lookup_result(lookup: asyncio.Task[float | None] | None) -> float | None:
     return lookup.result()
 
 
+def _measured_or_reported_length(measured: float | None, reported: float | None) -> float | None:
+    """
+    Return the measured length of a source, unless it reports the length of other audio.
+
+    :param measured: The length an earlier stream measured, if any.
+    :param reported: The length the source itself reports, when it does.
+    :return: The measured length, or the reported one when none was measured or the two
+        are too far apart to be of the same audio.
+    """
+    if measured and (
+        reported is None or abs(reported - measured) <= MEASURED_LENGTH_TOLERANCE_SECONDS
+    ):
+        return measured
+    return reported
+
+
 def _confirmed_source_length(ffmpeg_proc: FFMpeg, delivered_seconds: float) -> float | None:
     """
     Return the length ffmpeg read from the source, where a finished stream can be judged by it.
@@ -673,6 +693,12 @@ class _ItemClaim:
     # the playback session the stream is part of, the only one the claim holds the item for
     session_id: str | None
     queue_item: QueueItem | None = None
+
+
+class _FlowLog(list[PlayLogEntry]):
+    """The play log of one flow stream, which knows whether that stream still runs."""
+
+    running = True
 
 
 class _IncomingFadePrefetcher:
@@ -3105,7 +3131,8 @@ class StreamsAudio:
         # probe the audio. Append to the list published here rather than to whatever the
         # queue currently holds, so the entries of a producer that has since been replaced
         # end up in a list nobody reads instead of interleaving with the live one's.
-        flow_log: list[PlayLogEntry] = []
+        flow_log = _FlowLog()
+        replaced_log = pq_data.flow_mode_stream_log
         pq_data.flow_mode_stream_log = flow_log
         if not start_queue_item:
             # this can happen in some (edge case) race conditions
@@ -3792,6 +3819,17 @@ class StreamsAudio:
                     queue.display_name,
                 )
         finally:
+            flow_log.running = False
+            # a request that ends before it finished an item, while the stream it replaced
+            # still runs, only probed the url: hand the play log back to that stream
+            if (
+                pq_data.flow_mode_stream_log is flow_log
+                and not _superseded()
+                and all(entry.seconds_streamed is None for entry in flow_log)
+                and isinstance(replaced_log, _FlowLog)
+                and replaced_log.running
+            ):
+                pq_data.flow_mode_stream_log = replaced_log
             self._claim_item(flow_claim, None)
             await incoming_prefetcher.close()
         #### HANDLE END OF QUEUE FLOW STREAM
@@ -5545,7 +5583,7 @@ class StreamsAudio:
         :param filter_params: Optional ffmpeg filter expressions.
         :param chunk_seconds: Size of each yielded chunk in seconds of audio.
         :param audio_buffer: The audio buffer this stream fills, which is told the length
-            the source reports for the item, or the one an earlier stream of it measured.
+            an earlier stream of the item measured, or the one its source reports.
         """
         mass = self.mass
         logger = self.logger.getChild("media_stream")
@@ -5563,7 +5601,6 @@ class StreamsAudio:
             if audio_buffer is not None and streamdetails.media_type == MediaType.TRACK
             else None
         )
-        remembered_length: float | None = None
 
         # work out audio source for these streamdetails
         audio_source, seek_position, extra_input_args = await self._resolve_media_stream_source(
@@ -5686,10 +5723,9 @@ class StreamsAudio:
                         # what it delivers
                         and (ffmpeg_seek_position or not requested_seek_position)
                     ):
-                        audio_buffer.source_duration = _reported_source_length(ffmpeg_proc)
-                        if audio_buffer.source_duration is None:
-                            remembered_length = _lookup_result(length_lookup)
-                            audio_buffer.source_duration = remembered_length
+                        audio_buffer.source_duration = _measured_or_reported_length(
+                            _lookup_result(length_lookup), _reported_source_length(ffmpeg_proc)
+                        )
                     logger.debug(
                         "First chunk received after %.2f seconds (codec detected: %s)",
                         mass.loop.time() - stream_start,
@@ -5771,12 +5807,9 @@ class StreamsAudio:
                 )
                 if (
                     measured_length
-                    and audio_buffer is not None
                     and length_lookup is not None
                     # a decode from a position is only as exact as the seek to it
                     and not requested_seek_position
-                    # a source or provider that told the length does so on the next stream
-                    and audio_buffer.source_duration == remembered_length
                 ):
                     mass.create_task(
                         store_measured_duration(mass, streamdetails.uri, measured_length)

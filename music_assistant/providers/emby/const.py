@@ -30,6 +30,11 @@ ITEM_KEY_USER_DATA = "UserData"
 ITEM_KEY_PRIMARY_IMAGE_ITEM_ID = "PrimaryImageItemId"
 ITEM_KEY_PRIMARY_IMAGE_TAG = "PrimaryImageTag"
 ITEM_KEY_GENRES = "Genres"
+ITEM_KEY_PROVIDER_IDS = "ProviderIds"
+
+PROVIDER_ID_MUSICBRAINZ_ALBUM = "MusicBrainzAlbum"
+PROVIDER_ID_MUSICBRAINZ_RELEASE_GROUP = "MusicBrainzReleaseGroup"
+PROVIDER_ID_MUSICBRAINZ_ARTIST = "MusicBrainzArtist"
 
 USER_DATA_KEY_IS_FAVORITE = "IsFavorite"
 USER_DATA_KEY_LAST_PLAYED_DATE = "LastPlayedDate"
@@ -69,6 +74,7 @@ ALBUM_FIELDS = [
     "DateCreated",
     "ProductionYear",
     "Genres",
+    "ProviderIds",
 ]
 
 ARTIST_FIELDS = [
@@ -77,6 +83,7 @@ ARTIST_FIELDS = [
     "ImageTags",
     "DateCreated",
     "Genres",
+    "ProviderIds",
 ]
 
 AUDIOBOOK_FIELDS = [

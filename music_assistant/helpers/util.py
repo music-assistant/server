@@ -885,11 +885,20 @@ def infer_album_type(title: str, version: str) -> AlbumType:
 
 
 _DISC_DIR_RE = re.compile(r"^(?:disc|disk|cd|dvd|vol(?:ume)?)[\s._-]*\d+\b", re.IGNORECASE)
+# cd and dvd only count with a number, as on their own they label the release format
+_DISC_MARKER_RE = re.compile(
+    r"(?<![a-z])(?:(?:disc|disk|vol(?:ume)?)(?![a-z])|(?:cd|dvd)[\s._-]*\d)", re.IGNORECASE
+)
 
 
 def is_disc_dir(name: str) -> bool:
     """Return True when a folder name looks like a disc subfolder (e.g. ``Disc 1``, ``CD2``)."""
     return bool(_DISC_DIR_RE.match(name.strip()))
+
+
+def has_disc_marker(name: str) -> bool:
+    """Return True when a folder name mentions a disc anywhere (e.g. ``Album CD1``, ``Bonus Disc``)."""
+    return bool(_DISC_MARKER_RE.search(name))
 
 
 def strip_ads(line: str) -> str:

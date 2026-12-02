@@ -120,6 +120,4 @@ class TokenAutoPairer(ABC):
         if session is not None and session.attempt_running:
             # leave a pairing the user started by hand alone
             return False
-        return PairMethod.PAIRING_PSK in effective_pair_methods(
-            sendspin_client.info_or_none, self.provider.pairing_config_snapshot(client_id)
-        )
+        return PairMethod.PAIRING_PSK in effective_pair_methods(sendspin_client.info_or_none)

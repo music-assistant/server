@@ -718,9 +718,12 @@ and still waits for another one, holds that off.
   or leads others: played as media, it takes the player out of its group, or the members off the
   leader, for the clip and puts them back afterwards. An announcement to a group player plays on all
   its members: it goes to each member when they can start it together, else the group plays it as
-  media. An announcement holds the player (and its group) for as long as it plays. A player whose
-  music stops for an announcement played as media stays published as playing, with its queue at
-  the position the music stopped at, until the music plays again.
+  media. An announcement holds the player (and its group) for as long as it plays. One that plays
+  in place (natively and lined up with other players, see `AnnouncementFeature.COORDINATES_START`)
+  leaves the player in its group and holds that player alone, so announcements to several members
+  of one group play at the same time. A player whose music stops for an announcement played as
+  media stays published as playing, with its queue at the position the music stopped at, until the
+  music plays again.
 - **Audio sources** ([audio_sources.py](audio_sources.py)): a live source of a provider (an
   `AudioSource`, such as Spotify Connect) plays on a player independently of its queue. Any
   provider type can deliver them by mixing in `AudioSourceMixin`
@@ -841,9 +844,12 @@ A command holds the lock of the player it works on, and of no player it only pas
 - A command that works on the player under its group uses `get_group_and_player_lock`. It takes
   the lock of the group holding the player (following the same redirect as `cmd_set_members`),
   then the player's own, and holds both from the release of the group to the command on the
-  player. A power off, an announcement, a source selection, a member change on a player under a
-  static group, a play media that takes the player out of its group and the queue play actions
-  use it.
+  player. A power off, an announcement that does not play in place, a source selection, a member
+  change on a player under a static group, a play media that takes the player out of its group and
+  the queue play actions use it.
+- An announcement that plays in place leaves the player in its group and holds the player's lock
+  alone. When the player has lost that route by the time the audio is ready, the announcement lets
+  go of that lock first and then takes the group's and the player's as above.
 - A playback command that is redirected to the owner (stop, play, resume, and play media with the
   override off) works on the owner and holds the owner's lock alone. The owner's handler locks
   each member it works on itself; a universal group plays each member in a task of its own, which

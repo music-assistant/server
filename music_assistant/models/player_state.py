@@ -648,7 +648,7 @@ def queue_item_media(
             duration=media_item.duration,
             source_id=queue.queue_id,
             queue_item_id=queue_item.queue_item_id,
-            elapsed_time=int(queue.elapsed_time),
+            elapsed_time=queue.elapsed_time,
             elapsed_time_last_updated=queue.elapsed_time_last_updated,
         )
 
@@ -661,7 +661,7 @@ def queue_item_media(
         duration=queue_item.duration,
         source_id=queue.queue_id,
         queue_item_id=queue_item.queue_item_id,
-        elapsed_time=int(queue.elapsed_time),
+        elapsed_time=queue.elapsed_time,
         elapsed_time_last_updated=queue.elapsed_time_last_updated,
     )
 
@@ -1299,7 +1299,7 @@ def _session_media(
         # the published playback position already resolves the source's own position
         # against the clock this player reports (an audio protocol's, or its own) - taking it
         # from there is what keeps current_media and PlayerState.elapsed_time in agreement
-        elapsed_time=int(elapsed_time) if elapsed_time is not None else None,
+        elapsed_time=elapsed_time,
         elapsed_time_last_updated=elapsed_time_last_updated,
     )
 
@@ -1364,11 +1364,11 @@ def _resolved_palette(inputs: StateInputs, image_url: str | None) -> MediaItemPa
 
 
 def _resolve_position(
-    primary: int | None,
+    primary: float | None,
     primary_last_updated: float | None,
     fallback: float | None,
     fallback_last_updated: float | None,
-) -> tuple[int | None, float | None]:
+) -> tuple[float | None, float | None]:
     """
     Return the (elapsed_time, elapsed_time_last_updated) pair to report for a media item.
 
@@ -1382,7 +1382,7 @@ def _resolve_position(
     if primary is not None:
         return primary, primary_last_updated
     if fallback is not None:
-        return int(fallback), fallback_last_updated
+        return fallback, fallback_last_updated
     return None, None
 
 
@@ -1429,7 +1429,7 @@ def _reconcile_media_anchor(
         # steady playback resolves to the previous anchor, so nothing changed;
         # a jump, a playing-state change (or a previous anchor that was still
         # incomplete) adopts the new one
-        new_media.elapsed_time = int(position) if position is not None else None
+        new_media.elapsed_time = position
         new_media.elapsed_time_last_updated = timestamp
     return jumped
 

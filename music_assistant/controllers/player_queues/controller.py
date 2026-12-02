@@ -364,6 +364,16 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
             queue.smart_shuffle_active = self.is_smart_shuffle_active(queue)
             self.signal_update(queue.queue_id)
 
+    @property
+    def pause_timeout(self) -> int:
+        """Return the seconds a queue may stay paused before it is stopped."""
+        pause_timeout = self.mass.config.get_raw_core_config_value(
+            self.domain, CONF_PAUSE_TIMEOUT, DEFAULT_PAUSE_TIMEOUT
+        )
+        # the range is only enforced by the frontend, an API client can store any value
+        min_timeout, max_timeout = PAUSE_TIMEOUT_RANGE
+        return min(max(int(pause_timeout), min_timeout), max_timeout)
+
     def get_queue_config_entries(
         self, playlist_options: list[ConfigValueOption] | None = None
     ) -> list[ConfigEntry]:
@@ -1630,6 +1640,10 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
                 self._queue_data[source_queue_id].credited_albums
             )
             self._queue_data[target_queue_id].userid = self._queue_data[source_queue_id].userid
+            # the items move with their ids, so the play-next picks stay picks on the target
+            self._queue_data[target_queue_id].play_next_item_ids = set(
+                self._queue_data[source_queue_id].play_next_item_ids
+            )
             target_queue.resume_pos = source_resume_pos
             target_queue.elapsed_time = source_resume_pos
             target_queue.elapsed_time_last_updated = time.time()
@@ -3413,6 +3427,7 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
         queue.smart_shuffle_active = self.is_smart_shuffle_active(queue)
         queue.ended = False
         self._queue_data[queue_id].announcement_position = None
+        self._queue_data[queue_id].play_next_item_ids.clear()
         if queue.state != PlaybackState.IDLE:
             if not skip_stop:
                 self.mass.create_task(self.stop(queue_id))
@@ -3626,15 +3641,6 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
             )
         )
 
-    def _get_pause_timeout(self) -> int:
-        """Return the seconds a queue may stay paused before it is stopped."""
-        pause_timeout = self.mass.config.get_raw_core_config_value(
-            self.domain, CONF_PAUSE_TIMEOUT, DEFAULT_PAUSE_TIMEOUT
-        )
-        # the range is only enforced by the frontend, an API client can store any value
-        min_timeout, max_timeout = PAUSE_TIMEOUT_RANGE
-        return min(max(int(pause_timeout), min_timeout), max_timeout)
-
     def _start_pause_watch(self, queue_id: str, player: Player) -> None:
         """
         Stop the queue once its player stays paused for the pause timeout.
@@ -3682,7 +3688,7 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
         if not _is_paused():
             return
         count = 0
-        pause_timeout = self._get_pause_timeout()
+        pause_timeout = self.pause_timeout
         while _is_paused():
             if self.mass.players._has_waiting_start(player):
                 # a start that waits for players to start up is about to play: the

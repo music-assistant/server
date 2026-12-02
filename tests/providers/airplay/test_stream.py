@@ -4684,6 +4684,24 @@ async def test_refused_connection_never_marks_the_password_invalid(code: str) ->
 
 
 @pytest.mark.asyncio
+async def test_pairing_refusal_asks_to_retry_without_marking_the_password() -> None:
+    """A device that turns a pairing attempt away for now says nothing about a password."""
+    player = _make_player()
+    stream = AirPlayStream(player)
+    stream._handle_status_line('[STATUS] error code=pairing_refused http=0 detail="backoff"')
+    stream._process_ended.set()
+
+    with (
+        patch.object(stream, "_cli_proc", MagicMock()),
+        pytest.raises(PlayerCommandFailed) as err,
+    ):
+        await stream.wait_for_connection()
+
+    assert err.value.translation_key == "pairing_refused"
+    player.set_password_invalid.assert_not_called()
+
+
+@pytest.mark.asyncio
 async def test_generic_connect_failure_keeps_the_timeout_semantics() -> None:
     """A non-auth failure keeps raising the plain timeout its callers already handle."""
     stream = AirPlayStream(_make_player())

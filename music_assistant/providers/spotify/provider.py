@@ -500,6 +500,9 @@ class SpotifyProvider(MusicProvider):
         if subpath == "recently-played":
             return await self._get_recently_played()
 
+        if subpath == "recently-played-collections":
+            return await self._get_recently_played_collections()
+
         # For root path, add curated folders on top of standard library folders.
         # At the root the path always ends in "://", so curated paths can be appended directly.
         if not subpath:
@@ -528,6 +531,14 @@ class SpotifyProvider(MusicProvider):
                     translation_key="recently_played",
                     is_playable=True,
                 ),
+                BrowseFolder(
+                    item_id="recently-played-collections",
+                    provider=self.instance_id,
+                    path=f"{path}recently-played-collections",
+                    name="Recently Played Albums & Playlists",
+                    translation_key="recently_played_collections",
+                    is_playable=False,
+                ),
             ]
             standard = await super().browse(path)
             return [*curated, *standard]
@@ -543,7 +554,14 @@ class SpotifyProvider(MusicProvider):
                 name="Recently played on Spotify",
                 translation_key="recently_played",
                 icon="mdi-history",
-            )
+            ),
+            RecommendationFolder(
+                item_id="recently_played_collections",
+                provider=self.instance_id,
+                name="Recently played albums and playlists on Spotify",
+                translation_key="recently_played_collections",
+                icon="mdi-history",
+            ),
         ]
 
     async def get_recommendation_items(
@@ -556,6 +574,8 @@ class SpotifyProvider(MusicProvider):
         """
         if item_id == "recently_played":
             return UniqueList(await self._get_recently_played())
+        if item_id == "recently_played_collections":
+            return UniqueList(await self._get_recently_played_collections())
         return UniqueList()
 
     @use_cache(cache_checksum="global_session_v1")
@@ -1716,17 +1736,19 @@ class SpotifyProvider(MusicProvider):
         ]
 
     @use_cache(300)
-    async def _get_recently_played(self) -> list[Track]:
-        """Get the user's recently played tracks from Spotify without mutating the playlog."""
+    async def _get_recently_played_entries(self) -> list[dict[str, Any]]:
+        """Get the raw entries of the user's Spotify listening history, most recent first."""
         try:
             result = await self._get_data("me/player/recently-played", limit=50)
         except MediaNotFoundError:
             return []
+        return [entry for entry in result.get("items") or [] if isinstance(entry, dict)]
+
+    async def _get_recently_played(self) -> list[Track]:
+        """Get the user's recently played tracks from Spotify without mutating the playlog."""
         tracks: list[Track] = []
         seen_ids: set[str] = set()
-        for entry in result.get("items") or []:
-            if not isinstance(entry, dict):
-                continue
+        for entry in await self._get_recently_played_entries():
             track_obj = entry.get("track")
             if (
                 not isinstance(track_obj, dict)
@@ -1738,6 +1760,45 @@ class SpotifyProvider(MusicProvider):
             seen_ids.add(track_id)
             tracks.append(parse_track(track_obj, self))
         return tracks
+
+    async def _get_recently_played_collections(self) -> list[Album | Playlist]:
+        """
+        Get the albums and playlists the user recently played from on Spotify, most recent first.
+
+        Spotify only reports the album or playlist for tracks that were started from one, so
+        plays started from search, the queue or a radio are not represented.
+        """
+        collections: list[Album | Playlist] = []
+        seen_uris: set[str] = set()
+        for entry in await self._get_recently_played_entries():
+            context = entry.get("context")
+            if not isinstance(context, dict):
+                continue
+            context_type = context.get("type")
+            context_uri = context.get("uri")
+            if (
+                context_type not in ("album", "playlist")
+                or not isinstance(context_uri, str)
+                or context_uri in seen_uris
+            ):
+                continue
+            seen_uris.add(context_uri)
+            context_id = context_uri.rsplit(":", 1)[-1]
+            if context_type == "album":
+                # the history entry already carries the album of its track, which spares a request
+                track_obj = entry.get("track")
+                album_obj = track_obj.get("album") if isinstance(track_obj, dict) else None
+                if isinstance(album_obj, dict) and album_obj.get("id") == context_id:
+                    collections.append(parse_album(album_obj, self))
+                    continue
+            try:
+                if context_type == "album":
+                    collections.append(await self.get_album(context_id))
+                else:
+                    collections.append(await self.get_playlist(context_id))
+            except MediaNotFoundError:
+                continue
+        return collections
 
     async def _get_liked_songs_playlist(self) -> Playlist:
         if self._sp_user is None:

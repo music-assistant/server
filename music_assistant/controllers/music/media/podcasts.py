@@ -460,6 +460,25 @@ class PodcastsController(MediaControllerBase[Podcast]):
         )
         self._apply_resume_row(episode, rows[0] if rows else None)
 
+    @staticmethod
+    def episode_count_to_store(
+        stored: int, provided: int | None, provider_mappings: Iterable[ProviderMapping]
+    ) -> int:
+        """
+        Return the episode count to store for a library podcast.
+
+        :param stored: The episode count the library holds now, 0 when unknown.
+        :param provided: The episode count a music service gives, None or 0 when unknown.
+        :param provider_mappings: The podcast's provider mappings.
+        """
+        if not provided:
+            return stored
+        # services count a podcast's episodes their own way: the highest count wins, so the
+        # number does not flip between them; accounts on one service count as one
+        if len({mapping.provider_domain for mapping in provider_mappings}) <= 1:
+            return provided
+        return max(stored, provided)
+
     async def _assemble_versions(
         self, item_id: str, provider_instance_id_or_domain: str
     ) -> UniqueList[Podcast]:
@@ -519,6 +538,11 @@ class PodcastsController(MediaControllerBase[Podcast]):
         cur_item.external_ids.update(update.external_ids)
         name = update.name if overwrite else cur_item.name
         sort_name = update.sort_name if overwrite else cur_item.sort_name or update.sort_name
+        provider_mappings = (
+            update.provider_mappings
+            if overwrite
+            else {*update.provider_mappings, *cur_item.provider_mappings}
+        )
         await self.mass.music.database.update(
             self.db_table,
             {"item_id": db_id},
@@ -528,7 +552,11 @@ class PodcastsController(MediaControllerBase[Podcast]):
                 "version": update.version if overwrite else cur_item.version or update.version,
                 "metadata": serialize_to_json(metadata),
                 "publisher": cur_item.publisher or update.publisher,
-                "total_episodes": cur_item.total_episodes or update.total_episodes or 0,
+                "total_episodes": self.episode_count_to_store(
+                    cur_item.total_episodes or 0,
+                    update.total_episodes,
+                    provider_mappings,
+                ),
                 "search_name": create_safe_string(name, True, True),
                 "search_sort_name": create_safe_string(sort_name or "", True, True),
                 "timestamp_added": int(update.date_added.timestamp())
@@ -541,11 +569,6 @@ class PodcastsController(MediaControllerBase[Podcast]):
             db_id, update.external_ids if overwrite else cur_item.external_ids
         )
         # update/set provider_mappings table
-        provider_mappings = (
-            update.provider_mappings
-            if overwrite
-            else {*update.provider_mappings, *cur_item.provider_mappings}
-        )
         await self.set_provider_mappings(db_id, provider_mappings, overwrite)
         self.logger.debug("updated %s in database: (id %s)", update.name, db_id)
 
@@ -721,7 +744,12 @@ class PodcastsController(MediaControllerBase[Podcast]):
         self, provider_mappings: Iterable[ProviderMapping]
     ) -> tuple[str, str, dict[str, Any]]:
         """Return extra (columns, joins, params) for the podcasts sync-details query."""
-        return f", json_extract({DB_TABLE_PODCASTS}.metadata, '$.genres') AS genres", "", {}
+        return (
+            f", json_extract({DB_TABLE_PODCASTS}.metadata, '$.genres') AS genres"
+            f", {DB_TABLE_PODCASTS}.total_episodes",
+            "",
+            {},
+        )
 
     def _parse_sync_details_row(self, db_row: Mapping[str, Any]) -> PodcastSyncDetails:
         """Parse a raw sync-details db row into a PodcastSyncDetails object."""
@@ -730,4 +758,5 @@ class PodcastsController(MediaControllerBase[Podcast]):
             date_added=datetime.fromtimestamp(db_row["timestamp_added"], tz=UTC),
             provider_mappings=self._parse_sync_details_mappings(db_row),
             genres=set(json_loads(db_row["genres"])) if db_row["genres"] else set(),
+            total_episodes=db_row["total_episodes"] or 0,
         )

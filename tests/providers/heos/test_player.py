@@ -328,6 +328,17 @@ def test_media_and_player_position_agree() -> None:
     assert protocol._attr_current_media.elapsed_time == protocol._attr_elapsed_time == 113
 
 
+def test_media_position_keeps_its_fraction() -> None:
+    """The media position keeps the fraction of a second, like the player position."""
+    protocol = _make_player(_external_now_playing(113400))
+    protocol._attr_active_source = "9999"
+
+    protocol.set_dynamic_attributes(update_media=True)
+
+    assert protocol._attr_current_media is not None
+    assert protocol._attr_current_media.elapsed_time == protocol._attr_elapsed_time == 113.4
+
+
 def test_position_zero_is_reported_not_dropped() -> None:
     """Position 0 is a real position at the start of a track, not a missing one."""
     protocol = _make_player(_external_now_playing(0))

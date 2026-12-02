@@ -13,7 +13,7 @@ from aiosendspin.models.core import ClientHelloPayload
 from aiosendspin.models.core import DeviceInfo as SendspinDeviceInfo
 from aiosendspin.models.player import ClientHelloPlayerSupport, SupportedAudioFormat
 from aiosendspin.models.types import AudioCodec, PlaybackStateType, PlayerCommand
-from aiosendspin.noise.trust_store import TrustedUnpairedClient
+from aiosendspin.noise.trust_store import UnpairedApproval
 from aiosendspin.server import (
     ClientAddedEvent,
     ClientConnectedEvent,
@@ -476,7 +476,7 @@ async def test_combining_and_taking_apart_keep_the_pairing_of_each_speaker(
     await _add_speaker(sendspin, RIGHT, "Kitchen right")
     left_record = _record(LEFT)
     await store.store_record(left_record)
-    await store.add_trusted_unpaired(TrustedUnpairedClient(client_id=RIGHT))
+    await store.add_unpaired_approval(UnpairedApproval(client_id=RIGHT))
 
     player = await mass.players.create_multi_channel_player(
         "sendspin",
@@ -491,7 +491,7 @@ async def test_combining_and_taking_apart_keep_the_pairing_of_each_speaker(
     assert await store.record_by_client_id(LEFT) == left_record, (
         "combining dropped the pairing of the left speaker"
     )
-    assert await store.trusted_unpaired(RIGHT) is not None, (
+    assert await store.unpaired_approval(RIGHT) is not None, (
         "combining dropped the guest approval of the right speaker"
     )
 
@@ -507,7 +507,7 @@ async def test_combining_and_taking_apart_keep_the_pairing_of_each_speaker(
     assert await store.record_by_client_id(LEFT) == left_record, (
         "taking the set apart dropped the pairing of the left speaker"
     )
-    assert await store.trusted_unpaired(RIGHT) is not None, (
+    assert await store.unpaired_approval(RIGHT) is not None, (
         "taking the set apart dropped the guest approval of the right speaker"
     )
 

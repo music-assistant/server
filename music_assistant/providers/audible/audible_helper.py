@@ -222,85 +222,6 @@ class AudibleHelper:
         self._acr_cache: dict[tuple[str, MediaType], str] = {}
         self.throttler = ThrottlerManager(rate_limit=API_RATE_LIMIT, period=API_RATE_PERIOD)
 
-    async def _fetch_library_items(
-        self,
-        response_groups: str,
-        content_types: tuple[str, ...],
-    ) -> AsyncGenerator[dict[str, Any]]:
-        """Fetch items from the library with pagination."""
-        page = 1
-        page_size = 50
-        total_processed = 0
-        max_iterations = 100
-        iteration = 0
-
-        while iteration < max_iterations:
-            iteration += 1
-            self.logger.debug(
-                "Audible: Fetching library page %s (processed so far: %s)",
-                page,
-                total_processed,
-            )
-
-            library = await self._call_api(
-                "library",
-                use_cache=False,
-                response_groups=response_groups,
-                page=page,
-                num_results=page_size,
-            )
-
-            items = library.get("items", [])
-
-            if not items:
-                break
-
-            items_processed_this_page = 0
-            for item in items:
-                # Filter by content type if specified
-                if content_types and item.get("content_delivery_type") not in content_types:
-                    continue
-
-                yield item
-                items_processed_this_page += 1
-                total_processed += 1
-
-            self.logger.debug(
-                "Audible: Processed %s items on page %s", items_processed_this_page, page
-            )
-
-            page += 1
-            if len(items) < page_size:
-                break
-
-        if iteration >= max_iterations:
-            self.logger.warning(
-                "Audible: Reached maximum iteration limit (%s) with %s items processed",
-                max_iterations,
-                total_processed,
-            )
-
-    async def _process_audiobook_item(self, audiobook_data: dict[str, Any]) -> Audiobook | None:
-        """Process a single audiobook item from the library."""
-        # Ensure asin is a valid string
-        asin = str(audiobook_data.get("asin", ""))
-        cached_book = None
-        if asin:
-            cached_book = await self.mass.cache.get(
-                key=asin,
-                provider=self.provider_instance,
-                category=CACHE_CATEGORY_AUDIOBOOK,
-                default=None,
-            )
-
-        try:
-            if cached_book is not None:
-                return self._parse_audiobook(cached_book)
-            return self._parse_audiobook(audiobook_data)
-        except (MediaNotFoundError, AttributeError, KeyError, TypeError, ValueError) as exc:
-            self.provider.report_skipped_sync_item(MediaType.AUDIOBOOK, asin or None, exc)
-            return None
-
     async def get_library(self) -> AsyncGenerator[Audiobook]:
         """Fetch the user's library with pagination."""
         response_groups = [
@@ -362,33 +283,6 @@ class AudibleHelper:
         # Enrich with chapters and resume position
         await self._enrich_audiobook(book, asin)
         return book
-
-    async def _enrich_audiobook(self, book: Audiobook, asin: str) -> None:
-        """
-        Enrich audiobook with chapters and resume position.
-
-        This makes additional API calls and should only be used for full audiobook details,
-        not during library sync.
-        """
-        # Fetch chapters
-        chapters_data = await self._fetch_chapters(asin=asin)
-        if chapters_data:
-            chapters: list[MediaItemChapter] = [
-                self._parse_chapter_data(chapter, idx) for idx, chapter in enumerate(chapters_data)
-            ]
-            book.metadata.chapters = chapters
-            # Update duration from chapters if available (more accurate)
-            try:
-                duration = int(sum(chapter.get("length_ms", 0) for chapter in chapters_data) / 1000)
-                if duration > 0:
-                    book.duration = duration
-            except (AttributeError, TypeError) as exc:
-                self.logger.warning(
-                    "Error calculating duration from chapters for %s: %s", asin, exc
-                )
-
-        # Fetch resume position
-        book.resume_position_ms = await self.get_last_position(asin=asin)
 
     async def get_stream(
         self, asin: str, media_type: MediaType = MediaType.AUDIOBOOK
@@ -481,6 +375,487 @@ class AudibleHelper:
             duration=duration,
             data={"acr": acr},
         )
+
+    async def get_last_position(self, asin: str) -> int:
+        """
+        Fetch the last-heard position in milliseconds for the given ASIN.
+
+        :param asin: The audiobook ASIN to query.
+        """
+        if not asin or asin == "error":
+            return 0
+        try:
+            result = await self._fetch_last_position(asin)
+        except (ProviderUnavailableError, KeyError, TypeError, ValueError) as exc:
+            self.logger.error("Error getting last position for ASIN %s: %s", asin, exc)
+            return 0
+        return result[0] if result else 0
+
+    async def set_last_position(
+        self, asin: str, pos: int, media_type: MediaType = MediaType.AUDIOBOOK
+    ) -> None:
+        """
+        Report last position to Audible.
+
+        :param asin: The content ID (audiobook or podcast episode).
+        :param pos: Position in seconds.
+        :param media_type: The type of media (audiobook or podcast episode).
+        """
+        if not asin or asin == "error" or pos <= 0:
+            return
+
+        try:
+            position_ms = pos * 1000
+
+            # Try to get ACR from cache first
+            acr = self._acr_cache.get((asin, media_type))
+            if not acr:
+                stream_details = await self.get_stream(asin=asin, media_type=media_type)
+                acr = stream_details.data.get("acr")
+
+            if not acr:
+                self.logger.warning("No ACR available for ASIN %s, cannot report position", asin)
+                return
+
+            await self._request(
+                "put",
+                f"lastpositions/{asin}",
+                body={"acr": acr, "asin": asin, "position_ms": position_ms},
+            )
+
+            self.logger.debug("Successfully reported position %sms for ASIN %s", position_ms, asin)
+
+        except (KeyError, TypeError) as exc:
+            self.logger.error(
+                "Error accessing data while reporting position for ASIN %s: %s", asin, exc
+            )
+        except TimeoutError as exc:
+            self.logger.error("Timeout while reporting position for ASIN %s: %s", asin, exc)
+        except ConnectionError as exc:
+            self.logger.error(
+                "Connection error while reporting position for ASIN %s: %s", asin, exc
+            )
+        except (audible.exceptions.RequestError, RetriesExhausted, RateLimited, ValueError) as exc:
+            self.logger.error("Unexpected error reporting position for ASIN %s: %s", asin, exc)
+
+    async def get_audible_resume_position(self, asin: str) -> tuple[bool, int, datetime | None]:
+        """
+        Return resume state for the given ASIN from Audible.
+
+        :param asin: The audiobook ASIN to query.
+        """
+        if not asin or asin == "error":
+            raise NotImplementedError
+        try:
+            result = await self._fetch_last_position(asin)
+        except (ProviderUnavailableError, KeyError, TypeError, ValueError) as exc:
+            self.logger.debug("Audible lastpositions fetch failed for %s: %s", asin, exc)
+            raise NotImplementedError from exc
+        if not result or result[0] == 0:
+            raise NotImplementedError
+        position_ms, timestamp = result
+        return False, position_ms, timestamp
+
+    async def get_library_podcasts(self) -> AsyncGenerator[Podcast]:
+        """Fetch podcasts from the user's library with pagination."""
+        response_groups = [
+            "contributors",
+            "media",
+            "product_attrs",
+            "product_desc",
+            "product_details",
+            "product_extended_attrs",
+        ]
+
+        async for item in self._fetch_library_items(
+            ",".join(response_groups), PODCAST_CONTENT_TYPES
+        ):
+            if podcast := await self._process_podcast_item(item):
+                yield podcast
+
+    async def get_podcast(self, asin: str, use_cache: bool = True) -> Podcast:
+        """
+        Fetch full podcast details by ASIN.
+
+        :param asin: The ASIN of the podcast.
+        :param use_cache: Whether to use cached data if available.
+        """
+        if use_cache:
+            cached_podcast = await self.mass.cache.get(
+                key=asin,
+                provider=self.provider_instance,
+                category=CACHE_CATEGORY_PODCAST,
+                default=None,
+            )
+            if cached_podcast is not None:
+                return self._parse_podcast(cached_podcast)
+
+        response = await self._call_api(
+            f"library/{asin}",
+            response_groups="""
+                contributors, media, price, product_attrs, product_desc, product_details,
+                product_extended_attrs, relationships
+                """,
+        )
+
+        if response is None:
+            raise MediaNotFoundError(f"Podcast with ASIN {asin} not found")
+
+        item_data = response.get("item")
+        if item_data is None:
+            raise MediaNotFoundError(f"Podcast data for ASIN {asin} is empty")
+
+        await self.mass.cache.set(
+            key=asin,
+            provider=self.provider_instance,
+            category=CACHE_CATEGORY_PODCAST,
+            data=item_data,
+        )
+        return self._parse_podcast(item_data)
+
+    async def get_podcast_episodes(self, podcast_asin: str) -> AsyncGenerator[PodcastEpisode]:
+        """
+        Fetch all episodes for a podcast.
+
+        :param podcast_asin: The ASIN of the parent podcast.
+        """
+        podcast = await self.get_podcast(podcast_asin)
+
+        # Fetch episodes - they're typically in relationships or we need to query children
+        response_groups = [
+            "contributors",
+            "media",
+            "product_attrs",
+            "product_desc",
+            "product_details",
+            "relationships",
+        ]
+
+        page = 1
+        page_size = 50
+        all_items: list[dict[str, Any]] = []
+
+        while True:
+            # Query for children of the podcast parent
+            response = await self._call_api(
+                "library",
+                use_cache=False,
+                response_groups=",".join(response_groups),
+                parent_asin=podcast_asin,
+                page=page,
+                num_results=page_size,
+            )
+
+            items = response.get("items", [])
+            if not items:
+                break
+
+            all_items.extend(items)
+
+            page += 1
+            if len(items) < page_size:
+                break
+
+        if all(ep.get("content_type") == SHOW_CONTENT_TYPE for ep in all_items):
+            # a legacy series is released in one go, so its publication timestamps record the
+            # ingestion rather than the episode order; the newest-first listing is all we have
+            positions = [len(all_items) - idx for idx in range(len(all_items))]
+        else:
+            # the API lists most shows newest-first but serialised ones oldest-first, so rank on
+            # the publication timestamp; release_date is date only and cannot separate episodes
+            # that a serialised show published on the same day
+            positions = rank_episodes_by_date([ep.get("publication_datetime") for ep in all_items])
+        for position, episode_data in zip(positions, all_items, strict=True):
+            try:
+                yield self._parse_podcast_episode(episode_data, podcast, position)
+            except (AttributeError, KeyError, TypeError, ValueError) as exc:
+                asin = episode_data.get("asin", "unknown")
+                self.logger.warning("Error parsing podcast episode %s: %s", asin, exc)
+
+    async def get_podcast_episode(self, episode_asin: str) -> PodcastEpisode:
+        """
+        Fetch full podcast episode details by ASIN.
+
+        :param episode_asin: The ASIN of the podcast episode.
+        """
+        response = await self._call_api(
+            f"library/{episode_asin}",
+            response_groups="""
+                contributors, media, price, product_attrs, product_desc, product_details,
+                product_extended_attrs, relationships
+                """,
+        )
+
+        if response is None:
+            raise MediaNotFoundError(f"Podcast episode with ASIN {episode_asin} not found")
+
+        item_data = response.get("item")
+        if item_data is None:
+            raise MediaNotFoundError(f"Podcast episode data for ASIN {episode_asin} is empty")
+
+        # Try to get parent podcast info from relationships
+        podcast: Podcast | None = None
+        relationships = item_data.get("relationships", [])
+        for rel in relationships:
+            if rel.get("relationship_type") == "parent":
+                parent_asin = rel.get("asin")
+                if parent_asin:
+                    with suppress(MediaNotFoundError):
+                        podcast = await self.get_podcast(parent_asin)
+                break
+
+        return self._parse_podcast_episode(item_data, podcast, 0)
+
+    async def get_authors(self) -> dict[str, str]:
+        """
+        Get all unique authors from the library.
+
+        Returns dict mapping author ASIN to author name.
+        """
+        authors: dict[str, str] = {}
+        async for item in self._fetch_library_items(
+            "contributors,product_attrs", AUDIOBOOK_CONTENT_TYPES
+        ):
+            for author in item.get("authors") or []:
+                asin = author.get("asin")
+                name = author.get("name")
+                if asin and name:
+                    authors[asin] = name
+        return authors
+
+    async def get_series(self) -> dict[str, str]:
+        """
+        Get all unique series from the library.
+
+        Returns dict mapping series ASIN to series title.
+        """
+        series: dict[str, str] = {}
+        async for item in self._fetch_library_items(
+            "series,product_attrs", AUDIOBOOK_CONTENT_TYPES
+        ):
+            for s in item.get("series") or []:
+                asin = s.get("asin")
+                title = s.get("title")
+                if asin and title:
+                    series[asin] = title
+        return series
+
+    async def get_narrators(self) -> dict[str, str]:
+        """
+        Get all unique narrators from the library.
+
+        Returns dict mapping narrator ASIN to narrator name.
+        """
+        narrators: dict[str, str] = {}
+        async for item in self._fetch_library_items(
+            "contributors,product_attrs", AUDIOBOOK_CONTENT_TYPES
+        ):
+            for narrator in item.get("narrators") or []:
+                asin = narrator.get("asin")
+                name = narrator.get("name")
+                if asin and name:
+                    narrators[asin] = name
+        return narrators
+
+    async def get_genres(self) -> set[str]:
+        """Get all unique genres from the library."""
+        genres: set[str] = set()
+        async for item in self._fetch_library_items("product_attrs", AUDIOBOOK_CONTENT_TYPES):
+            for keyword in item.get("thesaurus_subject_keywords") or []:
+                genres.add(keyword.replace("_", " ").replace("-", " ").title())
+        return genres
+
+    async def get_publishers(self) -> set[str]:
+        """Get all unique publishers from the library."""
+        publishers: set[str] = set()
+        async for item in self._fetch_library_items("product_attrs", AUDIOBOOK_CONTENT_TYPES):
+            publisher = item.get("publisher_name")
+            if publisher:
+                publishers.add(publisher)
+        return publishers
+
+    async def get_audiobooks_by_author(self, author_asin: str) -> list[Audiobook]:
+        """Get all audiobooks by a specific author, sorted by release date."""
+        audiobooks: list[tuple[str, Audiobook]] = []
+        async for item in self._fetch_library_items(
+            "contributors,media,product_attrs,product_desc,series", AUDIOBOOK_CONTENT_TYPES
+        ):
+            for author in item.get("authors") or []:
+                if author.get("asin") == author_asin:
+                    release_date = item.get("release_date") or "0000-00-00"
+                    audiobooks.append((release_date, self._parse_audiobook(item)))
+                    break
+        audiobooks.sort(key=lambda x: x[0], reverse=True)
+        return [book for _, book in audiobooks]
+
+    async def get_audiobooks_by_narrator(self, narrator_asin: str) -> list[Audiobook]:
+        """Get all audiobooks by a specific narrator, sorted by release date."""
+        audiobooks: list[tuple[str, Audiobook]] = []
+        async for item in self._fetch_library_items(
+            "contributors,media,product_attrs,product_desc,series", AUDIOBOOK_CONTENT_TYPES
+        ):
+            for narrator in item.get("narrators") or []:
+                if narrator.get("asin") == narrator_asin:
+                    release_date = item.get("release_date") or "0000-00-00"
+                    audiobooks.append((release_date, self._parse_audiobook(item)))
+                    break
+        audiobooks.sort(key=lambda x: x[0], reverse=True)
+        return [book for _, book in audiobooks]
+
+    async def get_audiobooks_by_genre(self, genre: str) -> list[Audiobook]:
+        """Get all audiobooks matching a genre, sorted by release date."""
+        audiobooks: list[tuple[str, Audiobook]] = []
+        genre_key = genre.lower().replace(" ", "_")
+        genre_key_alt = genre.lower().replace(" ", "-")
+        async for item in self._fetch_library_items(
+            "contributors,media,product_attrs,product_desc,series", AUDIOBOOK_CONTENT_TYPES
+        ):
+            keywords = item.get("thesaurus_subject_keywords") or []
+            if genre_key in keywords or genre_key_alt in keywords:
+                release_date = item.get("release_date") or "0000-00-00"
+                audiobooks.append((release_date, self._parse_audiobook(item)))
+        audiobooks.sort(key=lambda x: x[0], reverse=True)
+        return [book for _, book in audiobooks]
+
+    async def get_audiobooks_by_publisher(self, publisher: str) -> list[Audiobook]:
+        """Get all audiobooks from a specific publisher, sorted by release date."""
+        audiobooks: list[tuple[str, Audiobook]] = []
+        async for item in self._fetch_library_items(
+            "contributors,media,product_attrs,product_desc,series", AUDIOBOOK_CONTENT_TYPES
+        ):
+            if item.get("publisher_name") == publisher:
+                release_date = item.get("release_date") or "0000-00-00"
+                audiobooks.append((release_date, self._parse_audiobook(item)))
+        audiobooks.sort(key=lambda x: x[0], reverse=True)
+        return [book for _, book in audiobooks]
+
+    async def get_audiobooks_by_series(self, series_asin: str) -> list[Audiobook]:
+        """Get all audiobooks in a specific series, ordered by sequence."""
+        audiobooks: list[tuple[float, Audiobook]] = []
+        async for item in self._fetch_library_items(
+            "contributors,media,product_attrs,product_desc,series", AUDIOBOOK_CONTENT_TYPES
+        ):
+            for s in item.get("series") or []:
+                if s.get("asin") == series_asin:
+                    sequence = s.get("sequence")
+                    try:
+                        seq_num = float(sequence) if sequence else 999
+                    except ValueError, TypeError:
+                        seq_num = 999
+                    audiobooks.append((seq_num, self._parse_audiobook(item)))
+                    break
+        audiobooks.sort(key=lambda x: x[0])
+        return [book for _, book in audiobooks]
+
+    async def deregister(self) -> None:
+        """Deregister this provider from Audible."""
+        await asyncio.to_thread(self.client.auth.deregister_device)
+
+    async def _fetch_library_items(
+        self,
+        response_groups: str,
+        content_types: tuple[str, ...],
+    ) -> AsyncGenerator[dict[str, Any]]:
+        """Fetch items from the library with pagination."""
+        page = 1
+        page_size = 50
+        total_processed = 0
+        max_iterations = 100
+        iteration = 0
+
+        while iteration < max_iterations:
+            iteration += 1
+            self.logger.debug(
+                "Audible: Fetching library page %s (processed so far: %s)",
+                page,
+                total_processed,
+            )
+
+            library = await self._call_api(
+                "library",
+                use_cache=False,
+                response_groups=response_groups,
+                page=page,
+                num_results=page_size,
+            )
+
+            items = library.get("items", [])
+
+            if not items:
+                break
+
+            items_processed_this_page = 0
+            for item in items:
+                # Filter by content type if specified
+                if content_types and item.get("content_delivery_type") not in content_types:
+                    continue
+
+                yield item
+                items_processed_this_page += 1
+                total_processed += 1
+
+            self.logger.debug(
+                "Audible: Processed %s items on page %s", items_processed_this_page, page
+            )
+
+            page += 1
+            if len(items) < page_size:
+                break
+
+        if iteration >= max_iterations:
+            self.logger.warning(
+                "Audible: Reached maximum iteration limit (%s) with %s items processed",
+                max_iterations,
+                total_processed,
+            )
+
+    async def _process_audiobook_item(self, audiobook_data: dict[str, Any]) -> Audiobook | None:
+        """Process a single audiobook item from the library."""
+        # Ensure asin is a valid string
+        asin = str(audiobook_data.get("asin", ""))
+        cached_book = None
+        if asin:
+            cached_book = await self.mass.cache.get(
+                key=asin,
+                provider=self.provider_instance,
+                category=CACHE_CATEGORY_AUDIOBOOK,
+                default=None,
+            )
+
+        try:
+            if cached_book is not None:
+                return self._parse_audiobook(cached_book)
+            return self._parse_audiobook(audiobook_data)
+        except (MediaNotFoundError, AttributeError, KeyError, TypeError, ValueError) as exc:
+            self.provider.report_skipped_sync_item(MediaType.AUDIOBOOK, asin or None, exc)
+            return None
+
+    async def _enrich_audiobook(self, book: Audiobook, asin: str) -> None:
+        """
+        Enrich audiobook with chapters and resume position.
+
+        This makes additional API calls and should only be used for full audiobook details,
+        not during library sync.
+        """
+        # Fetch chapters
+        chapters_data = await self._fetch_chapters(asin=asin)
+        if chapters_data:
+            chapters: list[MediaItemChapter] = [
+                self._parse_chapter_data(chapter, idx) for idx, chapter in enumerate(chapters_data)
+            ]
+            book.metadata.chapters = chapters
+            # Update duration from chapters if available (more accurate)
+            try:
+                duration = int(sum(chapter.get("length_ms", 0) for chapter in chapters_data) / 1000)
+                if duration > 0:
+                    book.duration = duration
+            except (AttributeError, TypeError) as exc:
+                self.logger.warning(
+                    "Error calculating duration from chapters for %s: %s", asin, exc
+                )
+
+        # Fetch resume position
+        book.resume_position_ms = await self.get_last_position(asin=asin)
 
     async def _fetch_chapters(self, asin: str) -> list[dict[str, Any]]:
         """Fetch chapter data for an audiobook."""
@@ -580,86 +955,6 @@ class AudibleHelper:
                 break
 
         return position_ms, timestamp
-
-    async def get_last_position(self, asin: str) -> int:
-        """
-        Fetch the last-heard position in milliseconds for the given ASIN.
-
-        :param asin: The audiobook ASIN to query.
-        """
-        if not asin or asin == "error":
-            return 0
-        try:
-            result = await self._fetch_last_position(asin)
-        except (ProviderUnavailableError, KeyError, TypeError, ValueError) as exc:
-            self.logger.error("Error getting last position for ASIN %s: %s", asin, exc)
-            return 0
-        return result[0] if result else 0
-
-    async def set_last_position(
-        self, asin: str, pos: int, media_type: MediaType = MediaType.AUDIOBOOK
-    ) -> None:
-        """
-        Report last position to Audible.
-
-        :param asin: The content ID (audiobook or podcast episode).
-        :param pos: Position in seconds.
-        :param media_type: The type of media (audiobook or podcast episode).
-        """
-        if not asin or asin == "error" or pos <= 0:
-            return
-
-        try:
-            position_ms = pos * 1000
-
-            # Try to get ACR from cache first
-            acr = self._acr_cache.get((asin, media_type))
-            if not acr:
-                stream_details = await self.get_stream(asin=asin, media_type=media_type)
-                acr = stream_details.data.get("acr")
-
-            if not acr:
-                self.logger.warning("No ACR available for ASIN %s, cannot report position", asin)
-                return
-
-            await self._request(
-                "put",
-                f"lastpositions/{asin}",
-                body={"acr": acr, "asin": asin, "position_ms": position_ms},
-            )
-
-            self.logger.debug("Successfully reported position %sms for ASIN %s", position_ms, asin)
-
-        except (KeyError, TypeError) as exc:
-            self.logger.error(
-                "Error accessing data while reporting position for ASIN %s: %s", asin, exc
-            )
-        except TimeoutError as exc:
-            self.logger.error("Timeout while reporting position for ASIN %s: %s", asin, exc)
-        except ConnectionError as exc:
-            self.logger.error(
-                "Connection error while reporting position for ASIN %s: %s", asin, exc
-            )
-        except (audible.exceptions.RequestError, RetriesExhausted, RateLimited, ValueError) as exc:
-            self.logger.error("Unexpected error reporting position for ASIN %s: %s", asin, exc)
-
-    async def get_audible_resume_position(self, asin: str) -> tuple[bool, int, datetime | None]:
-        """
-        Return resume state for the given ASIN from Audible.
-
-        :param asin: The audiobook ASIN to query.
-        """
-        if not asin or asin == "error":
-            raise NotImplementedError
-        try:
-            result = await self._fetch_last_position(asin)
-        except (ProviderUnavailableError, KeyError, TypeError, ValueError) as exc:
-            self.logger.debug("Audible lastpositions fetch failed for %s: %s", asin, exc)
-            raise NotImplementedError from exc
-        if not result or result[0] == 0:
-            raise NotImplementedError
-        position_ms, timestamp = result
-        return False, position_ms, timestamp
 
     async def _call_api(self, path: str, **kwargs: Any) -> Any:
         response = None
@@ -833,156 +1128,6 @@ class AudibleHelper:
             self.provider.report_skipped_sync_item(MediaType.PODCAST, asin or None, exc)
             return None
 
-    async def get_library_podcasts(self) -> AsyncGenerator[Podcast]:
-        """Fetch podcasts from the user's library with pagination."""
-        response_groups = [
-            "contributors",
-            "media",
-            "product_attrs",
-            "product_desc",
-            "product_details",
-            "product_extended_attrs",
-        ]
-
-        async for item in self._fetch_library_items(
-            ",".join(response_groups), PODCAST_CONTENT_TYPES
-        ):
-            if podcast := await self._process_podcast_item(item):
-                yield podcast
-
-    async def get_podcast(self, asin: str, use_cache: bool = True) -> Podcast:
-        """
-        Fetch full podcast details by ASIN.
-
-        :param asin: The ASIN of the podcast.
-        :param use_cache: Whether to use cached data if available.
-        """
-        if use_cache:
-            cached_podcast = await self.mass.cache.get(
-                key=asin,
-                provider=self.provider_instance,
-                category=CACHE_CATEGORY_PODCAST,
-                default=None,
-            )
-            if cached_podcast is not None:
-                return self._parse_podcast(cached_podcast)
-
-        response = await self._call_api(
-            f"library/{asin}",
-            response_groups="""
-                contributors, media, price, product_attrs, product_desc, product_details,
-                product_extended_attrs, relationships
-                """,
-        )
-
-        if response is None:
-            raise MediaNotFoundError(f"Podcast with ASIN {asin} not found")
-
-        item_data = response.get("item")
-        if item_data is None:
-            raise MediaNotFoundError(f"Podcast data for ASIN {asin} is empty")
-
-        await self.mass.cache.set(
-            key=asin,
-            provider=self.provider_instance,
-            category=CACHE_CATEGORY_PODCAST,
-            data=item_data,
-        )
-        return self._parse_podcast(item_data)
-
-    async def get_podcast_episodes(self, podcast_asin: str) -> AsyncGenerator[PodcastEpisode]:
-        """
-        Fetch all episodes for a podcast.
-
-        :param podcast_asin: The ASIN of the parent podcast.
-        """
-        podcast = await self.get_podcast(podcast_asin)
-
-        # Fetch episodes - they're typically in relationships or we need to query children
-        response_groups = [
-            "contributors",
-            "media",
-            "product_attrs",
-            "product_desc",
-            "product_details",
-            "relationships",
-        ]
-
-        page = 1
-        page_size = 50
-        all_items: list[dict[str, Any]] = []
-
-        while True:
-            # Query for children of the podcast parent
-            response = await self._call_api(
-                "library",
-                use_cache=False,
-                response_groups=",".join(response_groups),
-                parent_asin=podcast_asin,
-                page=page,
-                num_results=page_size,
-            )
-
-            items = response.get("items", [])
-            if not items:
-                break
-
-            all_items.extend(items)
-
-            page += 1
-            if len(items) < page_size:
-                break
-
-        if all(ep.get("content_type") == SHOW_CONTENT_TYPE for ep in all_items):
-            # a legacy series is released in one go, so its publication timestamps record the
-            # ingestion rather than the episode order; the newest-first listing is all we have
-            positions = [len(all_items) - idx for idx in range(len(all_items))]
-        else:
-            # the API lists most shows newest-first but serialised ones oldest-first, so rank on
-            # the publication timestamp; release_date is date only and cannot separate episodes
-            # that a serialised show published on the same day
-            positions = rank_episodes_by_date([ep.get("publication_datetime") for ep in all_items])
-        for position, episode_data in zip(positions, all_items, strict=True):
-            try:
-                yield self._parse_podcast_episode(episode_data, podcast, position)
-            except (AttributeError, KeyError, TypeError, ValueError) as exc:
-                asin = episode_data.get("asin", "unknown")
-                self.logger.warning("Error parsing podcast episode %s: %s", asin, exc)
-
-    async def get_podcast_episode(self, episode_asin: str) -> PodcastEpisode:
-        """
-        Fetch full podcast episode details by ASIN.
-
-        :param episode_asin: The ASIN of the podcast episode.
-        """
-        response = await self._call_api(
-            f"library/{episode_asin}",
-            response_groups="""
-                contributors, media, price, product_attrs, product_desc, product_details,
-                product_extended_attrs, relationships
-                """,
-        )
-
-        if response is None:
-            raise MediaNotFoundError(f"Podcast episode with ASIN {episode_asin} not found")
-
-        item_data = response.get("item")
-        if item_data is None:
-            raise MediaNotFoundError(f"Podcast episode data for ASIN {episode_asin} is empty")
-
-        # Try to get parent podcast info from relationships
-        podcast: Podcast | None = None
-        relationships = item_data.get("relationships", [])
-        for rel in relationships:
-            if rel.get("relationship_type") == "parent":
-                parent_asin = rel.get("asin")
-                if parent_asin:
-                    with suppress(MediaNotFoundError):
-                        podcast = await self.get_podcast(parent_asin)
-                break
-
-        return self._parse_podcast_episode(item_data, podcast, 0)
-
     def _parse_podcast(self, podcast_data: dict[str, Any] | None) -> Podcast:
         """
         Parse podcast data from API response.
@@ -1116,151 +1261,6 @@ class AudibleHelper:
         episode.metadata.images = UniqueList(self._create_images(image_path))
 
         return episode
-
-    async def get_authors(self) -> dict[str, str]:
-        """
-        Get all unique authors from the library.
-
-        Returns dict mapping author ASIN to author name.
-        """
-        authors: dict[str, str] = {}
-        async for item in self._fetch_library_items(
-            "contributors,product_attrs", AUDIOBOOK_CONTENT_TYPES
-        ):
-            for author in item.get("authors") or []:
-                asin = author.get("asin")
-                name = author.get("name")
-                if asin and name:
-                    authors[asin] = name
-        return authors
-
-    async def get_series(self) -> dict[str, str]:
-        """
-        Get all unique series from the library.
-
-        Returns dict mapping series ASIN to series title.
-        """
-        series: dict[str, str] = {}
-        async for item in self._fetch_library_items(
-            "series,product_attrs", AUDIOBOOK_CONTENT_TYPES
-        ):
-            for s in item.get("series") or []:
-                asin = s.get("asin")
-                title = s.get("title")
-                if asin and title:
-                    series[asin] = title
-        return series
-
-    async def get_narrators(self) -> dict[str, str]:
-        """
-        Get all unique narrators from the library.
-
-        Returns dict mapping narrator ASIN to narrator name.
-        """
-        narrators: dict[str, str] = {}
-        async for item in self._fetch_library_items(
-            "contributors,product_attrs", AUDIOBOOK_CONTENT_TYPES
-        ):
-            for narrator in item.get("narrators") or []:
-                asin = narrator.get("asin")
-                name = narrator.get("name")
-                if asin and name:
-                    narrators[asin] = name
-        return narrators
-
-    async def get_genres(self) -> set[str]:
-        """Get all unique genres from the library."""
-        genres: set[str] = set()
-        async for item in self._fetch_library_items("product_attrs", AUDIOBOOK_CONTENT_TYPES):
-            for keyword in item.get("thesaurus_subject_keywords") or []:
-                genres.add(keyword.replace("_", " ").replace("-", " ").title())
-        return genres
-
-    async def get_publishers(self) -> set[str]:
-        """Get all unique publishers from the library."""
-        publishers: set[str] = set()
-        async for item in self._fetch_library_items("product_attrs", AUDIOBOOK_CONTENT_TYPES):
-            publisher = item.get("publisher_name")
-            if publisher:
-                publishers.add(publisher)
-        return publishers
-
-    async def get_audiobooks_by_author(self, author_asin: str) -> list[Audiobook]:
-        """Get all audiobooks by a specific author, sorted by release date."""
-        audiobooks: list[tuple[str, Audiobook]] = []
-        async for item in self._fetch_library_items(
-            "contributors,media,product_attrs,product_desc,series", AUDIOBOOK_CONTENT_TYPES
-        ):
-            for author in item.get("authors") or []:
-                if author.get("asin") == author_asin:
-                    release_date = item.get("release_date") or "0000-00-00"
-                    audiobooks.append((release_date, self._parse_audiobook(item)))
-                    break
-        audiobooks.sort(key=lambda x: x[0], reverse=True)
-        return [book for _, book in audiobooks]
-
-    async def get_audiobooks_by_narrator(self, narrator_asin: str) -> list[Audiobook]:
-        """Get all audiobooks by a specific narrator, sorted by release date."""
-        audiobooks: list[tuple[str, Audiobook]] = []
-        async for item in self._fetch_library_items(
-            "contributors,media,product_attrs,product_desc,series", AUDIOBOOK_CONTENT_TYPES
-        ):
-            for narrator in item.get("narrators") or []:
-                if narrator.get("asin") == narrator_asin:
-                    release_date = item.get("release_date") or "0000-00-00"
-                    audiobooks.append((release_date, self._parse_audiobook(item)))
-                    break
-        audiobooks.sort(key=lambda x: x[0], reverse=True)
-        return [book for _, book in audiobooks]
-
-    async def get_audiobooks_by_genre(self, genre: str) -> list[Audiobook]:
-        """Get all audiobooks matching a genre, sorted by release date."""
-        audiobooks: list[tuple[str, Audiobook]] = []
-        genre_key = genre.lower().replace(" ", "_")
-        genre_key_alt = genre.lower().replace(" ", "-")
-        async for item in self._fetch_library_items(
-            "contributors,media,product_attrs,product_desc,series", AUDIOBOOK_CONTENT_TYPES
-        ):
-            keywords = item.get("thesaurus_subject_keywords") or []
-            if genre_key in keywords or genre_key_alt in keywords:
-                release_date = item.get("release_date") or "0000-00-00"
-                audiobooks.append((release_date, self._parse_audiobook(item)))
-        audiobooks.sort(key=lambda x: x[0], reverse=True)
-        return [book for _, book in audiobooks]
-
-    async def get_audiobooks_by_publisher(self, publisher: str) -> list[Audiobook]:
-        """Get all audiobooks from a specific publisher, sorted by release date."""
-        audiobooks: list[tuple[str, Audiobook]] = []
-        async for item in self._fetch_library_items(
-            "contributors,media,product_attrs,product_desc,series", AUDIOBOOK_CONTENT_TYPES
-        ):
-            if item.get("publisher_name") == publisher:
-                release_date = item.get("release_date") or "0000-00-00"
-                audiobooks.append((release_date, self._parse_audiobook(item)))
-        audiobooks.sort(key=lambda x: x[0], reverse=True)
-        return [book for _, book in audiobooks]
-
-    async def get_audiobooks_by_series(self, series_asin: str) -> list[Audiobook]:
-        """Get all audiobooks in a specific series, ordered by sequence."""
-        audiobooks: list[tuple[float, Audiobook]] = []
-        async for item in self._fetch_library_items(
-            "contributors,media,product_attrs,product_desc,series", AUDIOBOOK_CONTENT_TYPES
-        ):
-            for s in item.get("series") or []:
-                if s.get("asin") == series_asin:
-                    sequence = s.get("sequence")
-                    try:
-                        seq_num = float(sequence) if sequence else 999
-                    except ValueError, TypeError:
-                        seq_num = 999
-                    audiobooks.append((seq_num, self._parse_audiobook(item)))
-                    break
-        audiobooks.sort(key=lambda x: x[0])
-        return [book for _, book in audiobooks]
-
-    async def deregister(self) -> None:
-        """Deregister this provider from Audible."""
-        await asyncio.to_thread(self.client.auth.deregister_device)
 
     @throttle_with_retries
     async def _request(self, /, method: str, path: str, **kwargs: Any) -> Any:

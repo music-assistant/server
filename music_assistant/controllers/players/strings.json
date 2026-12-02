@@ -10,6 +10,28 @@
       "option_descriptions": {
         "global": "Follows the default engine in the AI settings."
       }
+    },
+    "troubleshoot_problem": {
+      "label": "What do you notice?",
+      "options": {
+        "dropouts": "Playback stutters, drops out or stops after a few seconds",
+        "pause_between_tracks": "A pause or stop between tracks",
+        "not_listed": "My problem is not listed, or nothing helped"
+      },
+      "option_descriptions": {
+        "dropouts": "The music skips, has gaps or stops by itself while a track plays.",
+        "pause_between_tracks": "There is silence between tracks, or the player stops after a track and does not continue right away.",
+        "not_listed": "Report the problem to the Music Assistant team, with the details of this player."
+      }
+    },
+    "troubleshoot_dropouts_hint": {
+      "label": "A lower playback quality needs far less of the network, and a network that cannot keep up is what usually makes playback stutter or stop. A wired connection is the most reliable fix. Saving reloads the player, so playback stops for a moment."
+    },
+    "troubleshoot_flow_mode_hint": {
+      "label": "Flow mode sends the whole queue to the player as one continuous stream, so there is no end of a track for the player to stop at. Some players then no longer show the name of the track that plays. Saving reloads the player, so playback stops for a moment."
+    },
+    "troubleshoot_group_leader_note": {
+      "label": "Also applied to {0}, which fetches the audio for the group."
     }
   },
   "manifest": {
@@ -48,5 +70,25 @@
     "group_leave_failed": "{0} could not leave its group because the player it follows is unavailable.",
     "tts_engine_unavailable": "The text-to-speech engine for this announcement is unavailable.",
     "players_still_being_found": "Players are still being found. Try again in {0} seconds."
+  },
+  "setup_flow": {
+    "problem": {
+      "title": "Troubleshoot playback",
+      "description": "Pick what you notice on this player. The troubleshooter then suggests the setting that helps, which you can check before it is saved."
+    },
+    "dropouts": {
+      "title": "Lower the playback quality"
+    },
+    "pause_between_tracks": {
+      "title": "Play the queue as one stream"
+    },
+    "saved": {
+      "title": "Saved",
+      "description": "Play a track or two to check. Still not right? Open the troubleshooter again and pick \"My problem is not listed, or nothing helped\"."
+    },
+    "report_issue": {
+      "title": "Report the problem",
+      "description": "The troubleshooter has no other setting to suggest for this. Playback problems often come from the network, so a wired connection or a stronger Wi-Fi signal is worth a try.\n\nWe handle problem reports on GitHub, which needs a free GitHub account. Download the diagnostics first, then drag the file into your report."
+    }
   }
 }

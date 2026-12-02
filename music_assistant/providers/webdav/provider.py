@@ -168,6 +168,11 @@ class WebDAVFileSystemProvider(LocalFileSystemProvider):
         """Resolve image path to actual image data or URL."""
         # drop the cache-busting suffix the parent appends to the image path
         path = path.split("?cs=", 1)[0]
+        # a remote cover (such as a podcast's metadata.json imageURL) is loaded like any other URL
+        if path.startswith(("http://", "https://")):
+            return path
+        if not self.accepts_stored_image_path(path):
+            raise MediaNotFoundError(f"Image not found: {path}")
         # Check if this is an audio file with embedded image
         ext = path.rsplit(".", 1)[-1].lower() if "." in path else ""
         if ext in SUPPORTED_EXTENSIONS:

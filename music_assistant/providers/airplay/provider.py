@@ -1704,9 +1704,9 @@ class AirPlayProvider(PlayerProvider):
 
         Those releases marked a player whenever the binary reported an auth-shaped
         rejection, without separating a password challenge from a device that
-        refused the handshake outright. The refusals put players that have no
-        password at all into a setup flow only a password could leave, so the
-        verdicts are dropped and left to be earned again on the next connect.
+        refused the handshake or the pairing attempt. The refusals put players that
+        have no password at all into a setup flow only a password could leave, so
+        the verdicts are dropped and left to be earned again on the next connect.
         """
         if self.mass.config.get_raw_provider_config_value(
             self.instance_id, CONF_PASSWORD_MARKERS_REVIEWED, False

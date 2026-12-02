@@ -178,6 +178,10 @@ CHAPTER_PREFIX = "Chapter"
 EPISODE_PREFIX = "Episode"
 PLEX_LOUDNESS_REFERENCE_LUFS = -18.0
 THUMB_PATH_PATTERN = re.compile(r"/library/metadata/[0-9]+/thumb/[0-9]+")
+# every artwork path the provider stores: item thumbnails and playlist or collection composites
+ARTWORK_PATH_PATTERN = re.compile(
+    r"/(?:library/metadata|library/collections|playlists)/[0-9]+/(?:thumb|composite)/[0-9]+"
+)
 
 
 async def setup(
@@ -476,8 +480,10 @@ class PlexProvider(RecommendationPayloadMixin, MusicProvider):
             return PODCAST_FEATURES.copy()
         return self._supported_features.copy()
 
-    async def resolve_image(self, path: str) -> str | bytes:
-        """Return the full image URL including the auth token."""
+    async def resolve_image(self, path: str) -> str | bytes | None:
+        """Return the full image URL including the auth token, or None for non-artwork paths."""
+        if ARTWORK_PATH_PATTERN.fullmatch(path) is None:
+            return None
         return str(self._plex_server.url(path, True))
 
     def accepts_stored_image_path(self, path: str) -> bool:

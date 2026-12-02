@@ -1670,6 +1670,15 @@ class TestCurrentMedia:
         assert media.elapsed_time == 42
         assert media.elapsed_time_last_updated == NOW - 3
 
+    def test_live_source_position_keeps_its_fraction(self) -> None:
+        """A live source position with a fraction of a second is published as reported."""
+        metadata = StreamMetadata(title="Song", elapsed_time=32.9, elapsed_time_last_updated=NOW)
+
+        state = _derive(session=_session(stream_metadata=metadata))
+
+        assert state.current_media is not None
+        assert state.current_media.elapsed_time == 32.9
+
     def test_silent_live_source_shows_as_itself(self) -> None:
         """A source that reports nothing shows its own name and artwork."""
         media = _derive(session=_session(), session_image_url="http://img/source.jpg").current_media
@@ -1742,7 +1751,7 @@ class TestCurrentMedia:
         assert media.duration == 200
         assert media.source_id == PLAYER_ID
         assert media.queue_item_id == "item_1"
-        assert media.elapsed_time == 12
+        assert media.elapsed_time == 12.7
         assert media.elapsed_time_last_updated == NOW - 4
 
     def test_media_item_without_an_image_shows_the_image_of_the_queue_item(self) -> None:
@@ -1891,7 +1900,7 @@ class TestCurrentMedia:
         assert media.title == "Some url"
         assert media.image_url == "http://img/item.jpg"
         assert media.duration == 200
-        assert media.elapsed_time == 3
+        assert media.elapsed_time == 3.9
 
     def test_active_queue_without_an_item_hides_the_media_of_the_device(self) -> None:
         """While an MA queue is the source, the device's own media is not what plays."""
@@ -1987,7 +1996,7 @@ class TestCurrentMedia:
 
         media = state.current_media
         assert media is not None
-        assert media.elapsed_time == 33
+        assert media.elapsed_time == 33.8
         assert media.elapsed_time_last_updated == NOW - 1
         # the media names no source of its own, so it plays on the active source
         assert media.source_id == PLAYER_ID
@@ -2073,7 +2082,7 @@ class TestMediaPositionAnchor:
 
     @staticmethod
     def _playing(
-        elapsed_time: int, elapsed_time_last_updated: float, previous: State | None = None
+        elapsed_time: float, elapsed_time_last_updated: float, previous: State | None = None
     ) -> tuple[State, StateEffects]:
         """Derive the state of a player playing its own media at the given position."""
         return derive_player_state(
@@ -2111,6 +2120,15 @@ class TestMediaPositionAnchor:
         assert state.current_media.elapsed_time == 90
         assert state.current_media.elapsed_time_last_updated == NOW
         assert effects.media_position_jumped is True
+
+    def test_adopted_anchor_keeps_its_fraction(self) -> None:
+        """A position adopted after a seek is published with its fraction of a second."""
+        previous, _ = self._playing(10, NOW - 5)
+
+        state, _ = self._playing(90.4, NOW, previous)
+
+        assert state.current_media is not None
+        assert state.current_media.elapsed_time == 90.4
 
     def test_another_item_adopts_its_anchor_without_a_jump(self) -> None:
         """A new item starts from its own position, which is no seek."""
