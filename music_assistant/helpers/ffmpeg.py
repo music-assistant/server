@@ -728,7 +728,6 @@ def get_ffmpeg_args(
         input_args += ["-i", input_path]
 
     # collect output args
-    # anything below that moves the encoded size needs OUTPUT_ENCODING_REVISION bumped too
     output_args = get_ffmpeg_channel_args(output_format)
     if output_path.upper() == "NULL":
         # devnull stream: nothing is encoded here, so there is no channel count to declare

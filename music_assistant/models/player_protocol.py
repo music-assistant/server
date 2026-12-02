@@ -306,11 +306,12 @@ class PlayerProtocol(ABC):
     @property
     def requires_content_length(self) -> bool:
         """
-        Return if the player needs a Content-Length on a stream that has no length.
+        Return if the player needs a Content-Length on a stream whose length is not known.
 
-        Set this only for a player that stops or loops the audio without one. A stream that
-        is not a file (see `fetches_files`) then declares a length for it: an estimate for a
-        single item, and one it never reaches for a stream that runs on.
+        Set this only for a player that stops or loops the audio without one. Every stream
+        that is not a file (see `fetches_files`) then declares a length it never reaches and
+        is closed when its audio ends. A file and an announcement are sent with their real
+        length.
         """
         return False
 

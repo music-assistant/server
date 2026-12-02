@@ -138,10 +138,8 @@ from music_assistant.helpers.audio import (
     audio_source_head_start,
     calculate_content_length,
     create_streaming_wave_header,
-    get_content_length,
     get_mime_type,
     pcm_container_bit_depth,
-    store_content_length_in_cache,
 )
 from music_assistant.helpers.ffmpeg import (
     CACHE_ATTR_FFMPEG_VERSION,
@@ -1306,18 +1304,9 @@ class StreamsController(CoreController):
 
             resp = web.StreamResponse(status=200, reason="OK", headers=headers)
             resp.content_type = get_mime_type(output_format.output_format_str)
-            if player.requires_content_length and not queue_item.duration:
+            if player.requires_content_length:
                 # just set an insane high content length to make sure the player keeps playing
                 resp.content_length = calculate_content_length(output_format, 12 * 3600)
-            elif player.requires_content_length and queue_item.duration:
-                # estimate content length based on effective duration
-                # account for seek position (e.g., crossfade from previous track)
-                seek_pos = queue_item.streamdetails.seek_position if queue_item.streamdetails else 0
-                effective_duration = max(queue_item.duration - seek_pos, 1)
-                # use cached actual bytes-per-second if available (from a previous stream)
-                resp.content_length = await get_content_length(
-                    self.mass, queue_item.uri, output_format, effective_duration
-                )
 
             await resp.prepare(request)
 
@@ -1507,27 +1496,10 @@ class StreamsController(CoreController):
                 # relays the 'Connection: close' we advertise without applying it -
                 # so the player waits out a stream that already ended (as the flow route)
                 resp.force_close()
-            elif (
-                stream_completed
-                and bytes_sent > 0
-                and queue_item.streamdetails
-                and queue_item.streamdetails.seconds_streamed
-                and queue_item.duration
-            ):
-                # cache the actual encoded bytes-per-second for this URI + output format
-                # so future content_length estimates are near-exact. Only a stream that ran
-                # to its end measures that: one the player left early counts the bytes it
-                # got against the audio already read ahead of them, which announces the
-                # next play too short and cuts it off.
-                self.mass.create_task(
-                    store_content_length_in_cache(
-                        self.mass,
-                        queue_item.uri,
-                        output_format,
-                        bytes_sent,
-                        queue_item.streamdetails.seconds_streamed,
-                    )
-                )
+            elif player.requires_content_length:
+                # the body ends short of the length declared above: without a close the
+                # player waits for the rest
+                resp.force_close()
             return resp
         finally:
             if end_item_claim is not None:
