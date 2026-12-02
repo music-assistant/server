@@ -309,6 +309,10 @@ DURATION_SHORTFALL_MAX_SECONDS = 10.0
 # A length ffmpeg estimated from the stream (a bitrate guess for a feed without a header)
 # is only that accurate.
 DURATION_ESTIMATE_RATIO = 0.2
+# A header rounds the length of its audio to whole seconds or is a little off, so one that
+# reports a length further than this from the measured one is the header of other audio
+# (a replaced file, another version of the track).
+MEASURED_LENGTH_TOLERANCE_SECONDS = 1.0
 
 
 @dataclass
@@ -564,6 +568,22 @@ def _lookup_result(lookup: asyncio.Task[float | None] | None) -> float | None:
     if lookup is None or not lookup.done() or lookup.cancelled() or lookup.exception():
         return None
     return lookup.result()
+
+
+def _measured_or_reported_length(measured: float | None, reported: float | None) -> float | None:
+    """
+    Return the measured length of a source, unless it reports the length of other audio.
+
+    :param measured: The length an earlier stream measured, if any.
+    :param reported: The length the source itself reports, when it does.
+    :return: The measured length, or the reported one when none was measured or the two
+        are too far apart to be of the same audio.
+    """
+    if measured and (
+        reported is None or abs(reported - measured) <= MEASURED_LENGTH_TOLERANCE_SECONDS
+    ):
+        return measured
+    return reported
 
 
 def _confirmed_source_length(ffmpeg_proc: FFMpeg, delivered_seconds: float) -> float | None:
@@ -5528,7 +5548,7 @@ class StreamsAudio:
         :param filter_params: Optional ffmpeg filter expressions.
         :param chunk_seconds: Size of each yielded chunk in seconds of audio.
         :param audio_buffer: The audio buffer this stream fills, which is told the length
-            the source reports for the item, or the one an earlier stream of it measured.
+            an earlier stream of the item measured, or the one its source reports.
         """
         mass = self.mass
         logger = self.logger.getChild("media_stream")
@@ -5546,7 +5566,6 @@ class StreamsAudio:
             if audio_buffer is not None and streamdetails.media_type == MediaType.TRACK
             else None
         )
-        remembered_length: float | None = None
 
         # work out audio source for these streamdetails
         audio_source, seek_position, extra_input_args = await self._resolve_media_stream_source(
@@ -5669,10 +5688,9 @@ class StreamsAudio:
                         # what it delivers
                         and (ffmpeg_seek_position or not requested_seek_position)
                     ):
-                        audio_buffer.source_duration = _reported_source_length(ffmpeg_proc)
-                        if audio_buffer.source_duration is None:
-                            remembered_length = _lookup_result(length_lookup)
-                            audio_buffer.source_duration = remembered_length
+                        audio_buffer.source_duration = _measured_or_reported_length(
+                            _lookup_result(length_lookup), _reported_source_length(ffmpeg_proc)
+                        )
                     logger.debug(
                         "First chunk received after %.2f seconds (codec detected: %s)",
                         mass.loop.time() - stream_start,
@@ -5754,12 +5772,9 @@ class StreamsAudio:
                 )
                 if (
                     measured_length
-                    and audio_buffer is not None
                     and length_lookup is not None
                     # a decode from a position is only as exact as the seek to it
                     and not requested_seek_position
-                    # a source or provider that told the length does so on the next stream
-                    and audio_buffer.source_duration == remembered_length
                 ):
                     mass.create_task(
                         store_measured_duration(mass, streamdetails.uri, measured_length)
