@@ -409,8 +409,7 @@ class StreamsController(CoreController):
         # Audio analysis reads this (via audio_analysis.playback_active) to yield CPU while a
         # queue stream is live. Announcements are a separate path that never runs analysis.
         self._active_output_streams = 0
-        # owners (e.g. a plugin) that require flow mode for a queue, by queue id
-        self._flow_mode_owners: dict[str, set[str]] = {}
+        # owners (e.g. a plugin) that require the item boundaries of a queue mixed, by queue id
         self._boundary_mix_owners: dict[str, set[str]] = {}
 
     @property
@@ -568,36 +567,14 @@ class StreamsController(CoreController):
         """Return whether the queue's effective crossfade mode is smart crossfade."""
         return self.get_crossfade_mode(queue) == CrossfadeMode.SMART_CROSSFADE
 
-    def set_flow_mode_required(self, queue_id: str, owner: str, required: bool) -> None:
-        """
-        Require (or release) flow mode for a queue on behalf of an owner.
-
-        A queue is streamed in flow mode while any owner requires it. Like the audio
-        overlay, this takes effect at the next play start: a running player is never
-        switched over.
-
-        :param queue_id: Queue to require flow mode for.
-        :param owner: Identifier of the requester, e.g. a provider instance id.
-        :param required: True to require flow mode, False to release this owner's claim.
-        """
-        self._set_required(self._flow_mode_owners, queue_id, owner, required)
-
-    def flow_mode_required(self, queue_id: str) -> bool:
-        """
-        Return whether any owner requires flow mode for the queue.
-
-        :param queue_id: Queue to check.
-        """
-        return queue_id in self._flow_mode_owners
-
     def set_boundary_mix_required(self, queue_id: str, owner: str, required: bool) -> None:
         """
         Require (or release) that the queue's item boundaries are mixed, on behalf of an owner.
 
         A queue with items that declare a tail overlap needs them mixed into the next
-        item. A player that plays gapless does that between its item streams; any other
-        player is streamed in flow mode while an owner requires it, decided at each play
-        start from the output protocol that start selects.
+        item. A flow stream that starts while an owner requires it blends its items. Between
+        item streams only a player whose playback method mixes item boundaries does so
+        (`PlayerProtocol.mixes_item_boundaries`); this does not change the playback method.
 
         :param queue_id: Queue whose boundaries must be mixed.
         :param owner: Identifier of the requester, e.g. a provider instance id.
@@ -625,29 +602,16 @@ class StreamsController(CoreController):
             if start_queue_item.media_type == MediaType.TRACK
             else CrossfadeMode.DISABLED
         )
-        # a declared tail overlap is mixed like a crossfade, and a queue a plugin holds
-        # in flow mode or has the boundaries mixed of is about to carry such items
+        # a declared tail overlap is mixed like a crossfade, and a queue a plugin has the
+        # boundaries mixed of is about to carry such items
         return (
             crossfade_mode != CrossfadeMode.DISABLED
-            or self.flow_mode_required(queue.queue_id)
             or self.boundary_mix_required(queue.queue_id)
             or (
                 start_queue_item.streamdetails is not None
                 and start_queue_item.streamdetails.tail_overlap is not None
             )
         )
-
-    def mixes_item_boundaries(self, queue_id: str) -> bool:
-        """
-        Return whether the server mixes the boundary between two items for the queue's player.
-
-        True when the player streams in flow mode or plays gapless; a declared tail
-        overlap only plays on such a player.
-
-        :param queue_id: Queue to check.
-        """
-        player = self.mass.players.get_player(queue_id)
-        return player is not None and (player.flow_mode or player.supports_gapless)
 
     async def get_config_entries(self) -> tuple[ConfigEntry, ...]:
         """Return all Config Entries for this core module (if any)."""
@@ -921,10 +885,7 @@ class StreamsController(CoreController):
         # This is done here (just-in-time) because the player's protocol determines this
         flow_mode = (
             protocol_player is not None
-            and (
-                protocol_player.flow_mode
-                or (queue_id is not None and self._needs_flow_mode(queue_id, protocol_player))
-            )
+            and protocol_player.flow_mode
             and media.media_type not in (MediaType.RADIO, MediaType.AUDIO_SOURCE)
         )
         if queue_index is not None and not flow_mode:
@@ -2093,10 +2054,8 @@ class StreamsController(CoreController):
             queue_id = media.source_id
             queue = self.mass.player_queues.get(queue_id)
             queue_session_id = media.queue_session_id
-            flow_mode = (
-                force_flow_mode
-                or (protocol_player is not None and protocol_player.flow_mode)
-                or self._needs_flow_mode(queue_id, protocol_player)
+            flow_mode = force_flow_mode or (
+                protocol_player is not None and protocol_player.flow_mode
             )
             if media.media_type in (MediaType.RADIO, MediaType.AUDIO_SOURCE):
                 # flow_mode for live/infinite streams is pointless
@@ -3602,22 +3561,6 @@ class StreamsController(CoreController):
     async def _handle_info_preflight(self, request: web.Request) -> web.Response:
         """Answer the CORS preflight a browser may send ahead of a probe."""
         return web.Response(status=204, headers=_INFO_CORS_HEADERS)
-
-    def _needs_flow_mode(self, queue_id: str, protocol_player: PlayerProtocol | None) -> bool:
-        """
-        Return whether a plugin's requirements put the queue in flow mode on this player.
-
-        :param queue_id: Queue about to be streamed.
-        :param protocol_player: The player (protocol) that will render the stream.
-        """
-        if self.flow_mode_required(queue_id):
-            return True
-        # mixed boundaries only need flow mode on a player that cannot play gapless
-        return (
-            self.boundary_mix_required(queue_id)
-            and protocol_player is not None
-            and not protocol_player.supports_feature(PlayerFeature.GAPLESS_PLAYBACK)
-        )
 
     def _station_is_lossy(self, media: PlayerMedia) -> bool:
         """

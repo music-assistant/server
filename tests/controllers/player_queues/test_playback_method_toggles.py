@@ -1,8 +1,8 @@
 """
 Tests that crossfade and the audio overlay can only be switched on where the playback method plays them.
 
-Crossfade needs a protocol that can crossfade with its playback method, the overlay a continuous
-stream. Switching either on elsewhere is refused with an error that names the method to pick;
+Crossfade needs a protocol that mixes one item into the next with its playback method, the overlay
+a continuous stream. Switching either on elsewhere is refused with an error that names the method to pick;
 switching off always works. The protocol that counts is the one the queue's player plays through,
 and for a group whose leader plays its stream, that leader's: the error then names the leader. A
 sync group without a leader is not refused, as the member that will lead it is not known yet.
@@ -32,14 +32,14 @@ QUEUE_ID = "q1"
 STRINGS_FILE = Path(__file__).parents[3] / "music_assistant/controllers/player_queues/strings.json"
 
 
-def _protocol(*, can_crossfade: bool, flow_mode: bool) -> MagicMock:
+def _protocol(*, mixes_item_boundaries: bool, flow_mode: bool) -> MagicMock:
     """
     Return a protocol that renders its own stream.
 
-    :param can_crossfade: Whether it can crossfade with its playback method.
+    :param mixes_item_boundaries: Whether it mixes one item into the next with its method.
     :param flow_mode: Whether it plays a continuous stream.
     """
-    protocol = MagicMock(can_crossfade=can_crossfade, flow_mode=flow_mode)
+    protocol = MagicMock(mixes_item_boundaries=mixes_item_boundaries, flow_mode=flow_mode)
     protocol.resolve_output_protocol.return_value = protocol
     protocol.player.player_id = QUEUE_ID
     return protocol
@@ -132,7 +132,7 @@ def _controller(protocol: Any, *, global_crossfade: bool = False, name: str = "P
 
 def test_crossfade_is_refused_where_the_playback_method_cannot_crossfade() -> None:
     """Switching crossfade on is refused, and nothing about the queue changes."""
-    ctrl = _controller(_protocol(can_crossfade=False, flow_mode=False))
+    ctrl = _controller(_protocol(mixes_item_boundaries=False, flow_mode=False))
 
     with pytest.raises(InvalidCommand) as err:
         ctrl.set_crossfade(QUEUE_ID, True)
@@ -147,7 +147,9 @@ def test_crossfade_is_refused_where_the_playback_method_cannot_crossfade() -> No
 
 def test_crossfade_is_refused_also_while_the_global_default_has_it_on() -> None:
     """A queue that has crossfade on from the global default can not have it switched on."""
-    ctrl = _controller(_protocol(can_crossfade=False, flow_mode=False), global_crossfade=True)
+    ctrl = _controller(
+        _protocol(mixes_item_boundaries=False, flow_mode=False), global_crossfade=True
+    )
 
     with pytest.raises(InvalidCommand):
         ctrl.set_crossfade(QUEUE_ID, True)
@@ -159,7 +161,7 @@ def test_crossfade_is_refused_also_while_the_global_default_has_it_on() -> None:
 def test_crossfade_can_always_be_switched_off(global_crossfade: bool) -> None:
     """Switching crossfade off works whatever the playback method."""
     ctrl = _controller(
-        _protocol(can_crossfade=False, flow_mode=False), global_crossfade=global_crossfade
+        _protocol(mixes_item_boundaries=False, flow_mode=False), global_crossfade=global_crossfade
     )
 
     ctrl.set_crossfade(QUEUE_ID, False)
@@ -170,7 +172,10 @@ def test_crossfade_can_always_be_switched_off(global_crossfade: bool) -> None:
 
 @pytest.mark.parametrize(
     "protocol",
-    [_protocol(can_crossfade=True, flow_mode=False), _protocol(can_crossfade=True, flow_mode=True)],
+    [
+        _protocol(mixes_item_boundaries=True, flow_mode=False),
+        _protocol(mixes_item_boundaries=True, flow_mode=True),
+    ],
     ids=["queued on a gapless player", "continuous stream"],
 )
 def test_crossfade_is_switched_on_where_the_playback_method_can_crossfade(
@@ -244,7 +249,7 @@ async def test_a_universal_group_plays_both() -> None:
     group._attr_group_members = []
     ctrl = _controller(group, name="Group A")
     # judged by its own continuous stream, not passed over as a group without a leader
-    assert ctrl._get_playback_protocol(QUEUE_ID) is group
+    assert ctrl.get_playback_protocol(QUEUE_ID) is group
 
     ctrl.set_crossfade(QUEUE_ID, True)
     await ctrl.set_overlay(QUEUE_ID, enabled=True, source="ambient://sound_effect/rain")
@@ -265,7 +270,7 @@ def test_an_unknown_protocol_refuses_nothing() -> None:
 
 async def test_the_overlay_is_refused_without_a_continuous_stream() -> None:
     """Switching the overlay on is refused, and neither its sound nor its volume changes."""
-    ctrl = _controller(_protocol(can_crossfade=True, flow_mode=False))
+    ctrl = _controller(_protocol(mixes_item_boundaries=True, flow_mode=False))
 
     with pytest.raises(InvalidCommand) as err:
         await ctrl.set_overlay(
@@ -283,7 +288,7 @@ async def test_the_overlay_is_refused_without_a_continuous_stream() -> None:
 
 async def test_the_overlay_can_always_be_switched_off_and_tuned() -> None:
     """Switching the overlay off, or picking its sound and volume, works on any playback method."""
-    ctrl = _controller(_protocol(can_crossfade=False, flow_mode=False))
+    ctrl = _controller(_protocol(mixes_item_boundaries=False, flow_mode=False))
     queue = ctrl._queue_data[QUEUE_ID].queue
     queue.overlay_enabled = True
 
@@ -297,7 +302,7 @@ async def test_the_overlay_can_always_be_switched_off_and_tuned() -> None:
 
 async def test_the_overlay_is_switched_on_with_a_continuous_stream() -> None:
     """A player with a continuous stream gets the overlay switched on."""
-    ctrl = _controller(_protocol(can_crossfade=True, flow_mode=True))
+    ctrl = _controller(_protocol(mixes_item_boundaries=True, flow_mode=True))
 
     await ctrl.set_overlay(QUEUE_ID, enabled=True, source="ambient://sound_effect/rain")
 

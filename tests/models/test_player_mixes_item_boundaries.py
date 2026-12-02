@@ -1,4 +1,4 @@
-"""Tests for whether a ``PlayerProtocol`` can crossfade the tracks of a queue with its playback method."""
+"""Tests for whether a ``PlayerProtocol`` mixes one queue item into the next with its playback method."""
 
 from __future__ import annotations
 
@@ -45,7 +45,7 @@ def _protocol(stored: str | None, features: set[PlayerFeature]) -> Any:
 
 
 @pytest.mark.parametrize(
-    ("stored", "features", "can_crossfade"),
+    ("stored", "features", "mixes"),
     [
         (PlaybackMethod.CONTINUOUS, QUEUE_FEATURES, True),
         (PlaybackMethod.CONTINUOUS, GAPLESS_QUEUE_FEATURES, True),
@@ -63,8 +63,8 @@ def _protocol(stored: str | None, features: set[PlayerFeature]) -> Any:
         "track by track",
     ],
 )
-def test_can_crossfade_follows_the_playback_method(
-    stored: PlaybackMethod, features: set[PlayerFeature], can_crossfade: bool
+def test_mixing_item_boundaries_follows_the_playback_method(
+    stored: PlaybackMethod, features: set[PlayerFeature], mixes: bool
 ) -> None:
-    """A protocol crossfades with a continuous stream, or queued on the player with gapless."""
-    assert _protocol(stored.value, features).can_crossfade is can_crossfade
+    """A protocol mixes items with a continuous stream, or queued on the player with gapless."""
+    assert _protocol(stored.value, features).mixes_item_boundaries is mixes

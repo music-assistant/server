@@ -1,8 +1,9 @@
 """
 Tests that the playback method alone decides whether a queue plays as one continuous stream.
 
-Crossfade and the audio overlay of a queue do not put its player in flow mode: a player that
-plays track by track keeps doing so, and plays without crossfade where it cannot blend tracks.
+Crossfade, the audio overlay and a plugin that asks for the item boundaries of a queue to be
+mixed do not put its player in flow mode: a player that plays track by track keeps doing so, and
+plays without crossfade where it cannot blend tracks.
 """
 
 from __future__ import annotations
@@ -22,17 +23,19 @@ PCM_FORMAT = AudioFormat(content_type=ContentType.PCM_S16LE, sample_rate=44100, 
 OVERLAY_SOURCE = ItemMapping(item_id="rain", provider="ambient", name="Rain")
 
 
-def _controller(*, flow_mode: bool, crossfade: bool, overlay: bool) -> Any:
+def _controller(
+    *, flow_mode: bool, crossfade: bool, overlay: bool, boundary_mix: bool = False
+) -> Any:
     """
     Return a streams controller with one player that does not play gapless.
 
     :param flow_mode: Whether the output protocol of the player plays a continuous stream.
     :param crossfade: Whether the queue has crossfade on.
     :param overlay: Whether the queue has the audio overlay on, with a sound picked.
+    :param boundary_mix: Whether a plugin requires the item boundaries of the queue mixed.
     """
     controller: Any = StreamsController.__new__(StreamsController)
     controller._base_url = "http://mass:8097"
-    controller._flow_mode_owners = {}
     controller._boundary_mix_owners = {}
     controller.mass = mass = MagicMock()
     controller.logger = MagicMock()
@@ -57,6 +60,7 @@ def _controller(*, flow_mode: bool, crossfade: bool, overlay: bool) -> Any:
     controller._update_audio_processing_context = MagicMock()
     controller._count_as_output_stream = lambda stream: stream
     controller._follow_single_item_stream = lambda stream, *_args, **_kwargs: stream
+    controller.set_boundary_mix_required("queue-1", "ai_radio", boundary_mix)
     return controller
 
 
@@ -72,9 +76,9 @@ def _media(media_type: MediaType = MediaType.TRACK) -> PlayerMedia:
 
 
 @pytest.mark.parametrize(
-    ("crossfade", "overlay"),
-    [(True, False), (False, True), (True, True)],
-    ids=["crossfade", "overlay", "both"],
+    ("crossfade", "overlay", "boundary_mix"),
+    [(True, False, False), (False, True, False), (True, True, False), (False, False, True)],
+    ids=["crossfade", "overlay", "both", "mixed boundaries"],
 )
 @pytest.mark.parametrize(
     ("flow_mode", "expected_route"),
@@ -82,10 +86,12 @@ def _media(media_type: MediaType = MediaType.TRACK) -> PlayerMedia:
     ids=["queued on the player", "continuous stream"],
 )
 async def test_the_playback_method_decides_the_route(
-    crossfade: bool, overlay: bool, flow_mode: bool, expected_route: str
+    crossfade: bool, overlay: bool, boundary_mix: bool, flow_mode: bool, expected_route: str
 ) -> None:
-    """A queue with crossfade or the overlay on plays the route of its player's playback method."""
-    controller = _controller(flow_mode=flow_mode, crossfade=crossfade, overlay=overlay)
+    """A queue with crossfade, the overlay or mixed boundaries plays its player's method's route."""
+    controller = _controller(
+        flow_mode=flow_mode, crossfade=crossfade, overlay=overlay, boundary_mix=boundary_mix
+    )
 
     url = await controller.resolve_stream_url("player-1", _media())
 
@@ -107,8 +113,8 @@ async def test_a_radio_station_stays_a_single_stream_with_the_overlay() -> None:
     ids=["queued on the player", "continuous stream"],
 )
 def test_the_raw_pcm_stream_follows_the_playback_method(flow_mode: bool, flow_stream: bool) -> None:
-    """The raw PCM helper streams a queue with crossfade and the overlay on as its method says."""
-    controller = _controller(flow_mode=flow_mode, crossfade=True, overlay=True)
+    """The raw PCM helper streams a queue with all of them on as its player's method says."""
+    controller = _controller(flow_mode=flow_mode, crossfade=True, overlay=True, boundary_mix=True)
     queue_item = controller.mass.player_queues.get_item.return_value
     queue_item.media_type = MediaType.TRACK
     queue_item.streamdetails.tail_overlap = None
