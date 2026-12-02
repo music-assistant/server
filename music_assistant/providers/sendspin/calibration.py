@@ -1,15 +1,8 @@
 """
 Speaker calibration of the Sendspin provider.
 
-Offers a single AudioSource - the calibration chirp track - which plays through
-the regular playback path so the latency measured from it matches the latency of
-real music on the same player.
-
-On top of that source it orchestrates calibration sessions: a set of Sendspin
-speakers is grouped onto a hidden anchor, the chirp train runs once for the whole
-session, and the API commands registered here walk the speakers one at a time
-while a phone-side probe measures each arrival. See calibration_session.py for
-the session itself.
+Holds the calibration track, which is an AudioSource of the provider, and the API
+commands that run a calibration session. See CALIBRATION.md for the design.
 """
 
 from __future__ import annotations
@@ -57,35 +50,26 @@ if TYPE_CHECKING:
     from .provider import SendspinProvider
 
 
-# Id of the calibration track among the AudioSources of the Sendspin provider. Every
-# other one is the line-in of a client and carries that client's id, which this can
-# not be mistaken for.
+# can not clash with a line-in, which carries the id of its client
 CALIBRATION_SOURCE_ID = "__calibration__"
 # what the track is called where a queue shows what it plays
 CALIBRATION_SOURCE_NAME = "Sendspin Sync calibration"
 
-# A session holds a user's speakers muted and regrouped, so it may never outlive
-# the phone that is driving it. A client says it is still there with keep_alive, a
-# few times within this window, so a phone that walked out of range for a moment
-# does not lose the run and one that has gone gives the speakers back soon.
+# A session holds speakers muted and regrouped, so it ends when nothing has driven
+# it for this long.
 SESSION_TIMEOUT_SECONDS = 180
 
 # Key of the static delays a session took off and has not put back yet, among the
-# stored values of the Sendspin provider. They are only held in memory otherwise, and
-# the zero in their place is stored with each speaker.
+# stored values of the Sendspin provider.
 CONF_OWED_STATIC_DELAYS = "calibration_owed_static_delays"
 
 
 class SendspinCalibration:
     """The calibration track and the calibration sessions of the Sendspin provider."""
 
-    # tracks which queue currently owns the exclusive AudioSource. Set in
-    # on_source_selected (NOT in get_stream_details - that path also runs from
-    # queue preload, where claiming would block a later cross-queue handoff).
+    # The queue that owns the exclusive track and the stream it plays on. Set in
+    # on_source_selected, not in get_stream_details, which also runs for a preload.
     _in_use_by_queue: str | None = None
-    # the active stream_session_id, paired with _in_use_by_queue: same-queue
-    # reconnects refresh this token without changing _in_use_by_queue, so the
-    # stream loop and its teardown guard on both still matching.
     _active_session_id: str | None = None
 
     _audio_format: AudioFormat
@@ -145,16 +129,12 @@ class SendspinCalibration:
             can_next_previous=False,
             exclusive=True,
             allow_external_trigger=False,
-            # Not offered to browse or to a source list: a session starts the track
-            # itself, and one started on another queue would take the stream every
-            # measurement is timed against away from the session.
+            # only a session starts the track: one started on another queue would
+            # take the stream away from the session
             can_initiate=False,
         )
-        # The track is one period generated once and then replayed verbatim:
-        # re-synthesising per chunk would let the chirp spacing drift. Synthesis
-        # is a tight per-frame math loop, so it runs off the event loop; slicing
-        # it up front into the chunk size the streams controller paces
-        # AudioSources at leaves the stream loop handing out ready-made chunks.
+        # One period, generated once and replayed verbatim so the chirp spacing can
+        # not drift. Off the event loop: synthesis is a tight per-frame loop.
         period = await asyncio.to_thread(build_chirp_period)
         chunk_size = int(SAMPLE_RATE * AUDIO_SOURCE_CHUNK_SECONDS) * CHANNELS * (BIT_DEPTH // 8)
         self._period_chunks = [
@@ -172,14 +152,8 @@ class SendspinCalibration:
                 Scope.PLAYERS_READ,
             ),
             ("sendspin/calibration/session", self.get_session, Scope.PLAYERS_READ),
-            # CONFIG_PLAYERS_WRITE, unlike the read-only commands above. Starting a
-            # session zeroes the static delays and stopping one puts them back, so both
-            # persist player config just as applying a result does - exactly what
-            # config/players/save is gated on. solo_player writes nothing itself, but is
-            # only reachable inside a session that has, so it is raised with them rather
-            # than left as a half-open door. PLAYERS_CONTROL is a guest scope, and an
-            # in-process call to the Sendspin provider is not re-checked against the
-            # caller's scopes.
+            # CONFIG_PLAYERS_WRITE for everything that drives a session: starting and
+            # stopping one write the static delays to the player config
             (
                 "sendspin/calibration/start_session",
                 self.start_session,
@@ -229,11 +203,7 @@ class SendspinCalibration:
         captured_session_id = self._active_session_id
         chunks = cycle(self._period_chunks)
         try:
-            # Unlike every other AudioSource, nothing upstream rate-limits this
-            # one - it is synthesised, not received. The streams controller paces
-            # it instead, through realtime_pcm_pacer on the format-match path and
-            # ffmpeg's -re on the resampling path, so the loop must not self-pace
-            # on top of that.
+            # the streams controller paces this source, so the loop does not
             while (
                 self._in_use_by_queue == consumer_queue
                 and self._active_session_id == captured_session_id
@@ -272,10 +242,8 @@ class SendspinCalibration:
         self._active_session_id = None
         if self._in_use_by_queue == owner_player_id:
             self._in_use_by_queue = None
-        # The stream carries the phase reference, so a calibration session can not
-        # outlive it. It may end without us asking - every client disconnecting tears
-        # the group's playback down - and the session must then restore the speakers
-        # instead of sitting there believing it is still live.
+        # a session can not outlive the stream it measures against, also when that
+        # ended without the session asking for it
         session = self._session
         if session is not None and owner_player_id == session.queue_id and not session.stopped:
             self.logger.debug("Calibration stream ended externally, stopping the session")
@@ -285,19 +253,12 @@ class SendspinCalibration:
         """
         Return the players a calibration session can be run against.
 
-        Only speakers that play over Sendspin qualify, and only those that can be taken
-        out of the mix - a player with neither a mute nor a volume control can never be
-        isolated. Every speaker is offered as the player the user knows it by, not as the
-        Sendspin protocol it plays through.
-
-        A speaker whose client does not accept a static delay is still offered, with
-        ``adjustable`` false: it can be measured like any other, and its result comes
-        back from ``apply_measurements`` for the user to apply on the device itself.
+        A speaker whose client does not accept a static delay is offered too, with
+        ``adjustable`` false.
         """
         offered: list[CalibrationPlayer] = []
-        # all_players (not iter_players) so a non-admin user is only offered the
-        # speakers they are allowed to see. Unfiltered by provider: a speaker that plays
-        # over Sendspin can be a player of any provider.
+        # all_players, so a user is only offered the speakers they are allowed to see.
+        # Of any provider: a speaker that plays over Sendspin can belong to another one.
         for player in self.mass.players.all_players(return_unavailable=False):
             protocol = resolve_sendspin_protocol(player)
             if (
@@ -311,8 +272,6 @@ class SendspinCalibration:
                     player_id=player.player_id,
                     name=player.state.name,
                     busy=is_busy(player),
-                    # asked of the speaker's Sendspin side, which is the only object
-                    # that carries a static delay
                     adjustable=self.provider.supports_player_static_delay(protocol.protocol_id),
                     silent=is_silent(player),
                 )
@@ -329,19 +288,11 @@ class SendspinCalibration:
         self, player_ids: list[str], force: bool = False
     ) -> CalibrationSessionState:
         """
-        Start a calibration session over the given Sendspin players.
+        Start a calibration session over the given players.
 
-        The calibration track starts once and runs for the whole session; use
-        ``solo_player`` to walk the speakers without restarting it. Every speaker is
-        silenced before the track starts, so nothing is heard until ``solo_player``
-        opens one up. The session is torn down automatically after a period of
-        inactivity, so a phone that goes away can not leave the speakers muted or
-        measuring from a delay of zero.
-
-        Every speaker MA can write a static delay to is measured from zero, so a delay
-        already in place can not push its arrival outside the window the probe counts in.
-        Stopping the session puts each of those back, unless ``apply_measurements`` has
-        meanwhile written a correction over it.
+        Every speaker is silenced and measured from a static delay of zero, and
+        ``solo_player`` makes one audible. The session ends by itself when no command
+        has driven it for a while.
 
         :param player_ids: The speakers to calibrate, in the order given, as
             ``eligible_players`` offers them.
@@ -368,9 +319,8 @@ class SendspinCalibration:
                 force=force,
                 on_owed_delays_changed=self._store_owed_static_delays,
             )
-            # Registered before the stream starts: starting it fires the source
-            # lifecycle hooks, and on_source_unselected can only tear the session
-            # down again if it can already see it.
+            # before the stream starts: on_source_unselected can only tear down a
+            # session it can see
             self._session = session
             self._arm_session_timeout()
             try:
@@ -386,15 +336,13 @@ class SendspinCalibration:
 
     async def solo_player(self, player_id: str) -> CalibrationSessionState:
         """
-        Isolate one speaker in the running session so only it is audible.
-
-        Brings the target out of the silence the session started it in, leaves every
-        other member silent, and never mutes the target itself. Leaves the calibration
-        stream running.
+        Make one speaker of the running session audible and keep the others silent.
 
         :param player_id: The session member to isolate.
-        :raises ActionUnavailable: If no calibration session is running.
+        :raises ActionUnavailable: If no calibration session is running, or another
+            speaker could not be silenced.
         :raises InvalidDataError: If the given player is not part of the session.
+        :raises PlayerUnavailableError: If the speaker is no longer available.
         :return: The state of the session.
         """
         async with self._session_lock:
@@ -412,10 +360,7 @@ class SendspinCalibration:
 
     async def keep_alive(self) -> CalibrationSessionState:
         """
-        Say that the client driving the running session is still there.
-
-        A session gives the speakers back when nothing has driven it for a while, and
-        this is the command a client sends in between: it changes nothing else.
+        Keep the running session from timing out, without changing anything else.
 
         :raises ActionUnavailable: If no calibration session is running.
         :return: The state of the session.
@@ -431,49 +376,21 @@ class SendspinCalibration:
 
     async def apply_measurements(self, offsets_ms: dict[str, float]) -> CalibrationResult:
         """
-        Turn the session's measured arrival offsets into static delays and apply them.
+        Turn the measured arrival offsets into static delays and apply the ones MA can write.
 
-        The offsets are *relative*: the probe measures every speaker against one
-        arbitrary shared baseline, so only the differences between them mean anything.
-        Each player's current static delay is folded in before normalising, which keeps
-        re-running a calibration convergent instead of drifting. Starting a session takes
-        off every static delay MA can write, so on a first apply those come in at 0 and
-        the correction falls out of the measurement alone - replacing whatever delay MA
-        held for that speaker, including one the user set by hand. What a speaker's own
-        firmware applies is neither readable nor removable and is already inside the
-        arrival that was measured.
+        Every member of the session must be measured. The session keeps running, so the
+        result can be measured again. A write that fails raises, and the delays written
+        before it stay in place.
 
-        A correction supersedes the session's restore for the speakers it was written to;
-        one left unmeasured, or whose write failed, still goes back to what it had.
-
-        Every speaker in the session is normalised the same way, including one whose
-        client does not accept a static delay - it belongs in the baseline the others
-        are measured against just as much, and may well be the earliest arrival that
-        defines it. Only the last step splits: the delays MA can write are written and
-        come back under ``applied``, and the rest come back under ``manual`` for the
-        user to set on the device itself. An ``applied`` value replaces the delay its
-        speaker carried; a ``manual`` value is added to whatever its firmware already
-        applies. See :class:`CalibrationResult`.
-
-        Every member of the session must be measured, and nothing is written until every
-        value has been computed and accepted, so no rejected measurement can leave the
-        group half corrected. A player that drops off mid-apply still can: the write that
-        fails raises and the players already written keep their new delay. The returned
-        result is therefore only meaningful on success.
-
-        Leaves the session running so the result can be verified in place: measure
-        again, and every speaker should now report the same arrival. The session's
-        inactivity timeout still applies, so a client has to apply within it.
-
-        :param offsets_ms: Measured arrival offset per player id, in milliseconds.
+        :param offsets_ms: Measured arrival offset per player id, in milliseconds. Only
+            the differences between them matter.
         :raises ActionUnavailable: If no calibration session is running.
         :raises InvalidDataError: If the measurements do not cover exactly the session's
             members, a value is not finite, or one implies a delay Sendspin can not carry.
         :raises PlayerUnavailableError: If a member of the session has meanwhile gone.
         :raises UnsupportedFeaturedException: If a member stopped accepting a static
-            delay between being checked and being used, which a reconnect can do.
-        :return: The resolved static delay per player, split into the ones MA applied and
-            the ones the user has to apply themselves.
+            delay between being checked and being used.
+        :return: The resolved static delay per player, see :class:`CalibrationResult`.
         """
         async with self._session_lock:
             if self._session is None:
@@ -484,12 +401,8 @@ class SendspinCalibration:
                 )
             sendspin = self.provider
             delay_targets = self._delay_targets(sendspin, self._session.player_ids)
-            # The Sendspin provider refuses to read a delay off a speaker it can not
-            # write one to: it holds no value for such a speaker, so a read would report
-            # its configured default, and a bridge client can set that to a non-zero
-            # value the device is not actually carrying. Substituting 0 is what that
-            # refusal leaves, and it is the honest number - whatever delay the firmware
-            # applies is already inside the arrival this run measured.
+            # 0 for a speaker MA can not write to: what its firmware applies is already
+            # inside the arrival that was measured
             current_delays_ms = {
                 player_id: sendspin.get_player_static_delay(target) if target else 0
                 for player_id, target in delay_targets.items()
@@ -498,18 +411,13 @@ class SendspinCalibration:
                 offsets_ms, current_delays_ms, self.provider.translation_owner
             )
             result = CalibrationResult(applied={}, previous={}, manual={})
-            # Saving these mid-session does not disturb the measurement: the static delay
-            # config entry is immediate_apply and carries no requires_reload, so the
-            # config controller pushes it straight to the client instead of restarting
-            # the queue - which would end the stream the measurements are phased against.
             for player_id, delay_ms in delays_ms.items():
                 target = delay_targets[player_id]
                 if target is None:
                     result.manual[player_id] = delay_ms
                     continue
                 await sendspin.set_player_static_delay(target, delay_ms)
-                # after the write, never before: only a correction that landed may
-                # supersede the session's restore. See keep_applied_static_delay.
+                # after the write: only a correction that landed replaces the restore
                 self._session.keep_applied_static_delay(player_id)
                 result.applied[player_id] = delay_ms
                 # a member that only started accepting a delay mid-session had nothing
@@ -535,24 +443,13 @@ class SendspinCalibration:
         """
         Return the Sendspin protocol each session member's static delay is written to.
 
-        A member is the speaker as the user sees it, so the Sendspin protocol it plays
-        through is resolved here. The value is None for a member MA can not write a
-        delay to, which is what splits the result of an apply.
-
-        Resolved in one pass up front, because a client is free to change its answer
-        across a reconnect and this one answer governs both halves of the calculation:
-        asking again later could fold a speaker's current delay in as 0 and then write
-        the result to it as an absolute, which are two different numbers.
-
         :param sendspin: The Sendspin provider to ask.
         :param player_ids: The session members to resolve.
-        :raises PlayerUnavailableError: If a member has meanwhile gone, or lost the
-            Sendspin side a delay would be written to. Sendspin answers the same False
-            for a speaker that has left as for one that refuses a delay, and reporting
-            the first as "set this one by hand" would be a lie.
-        :raises ActionUnavailable: If another protocol has taken over the output of a
-            bridged member since the session started. Its measurement was taken over the
-            carrier before, and each carrier has a latency and a static delay of its own.
+        :raises PlayerUnavailableError: If a member, or its Sendspin output, has
+            meanwhile gone.
+        :raises ActionUnavailable: If another protocol carries the output of a member
+            than the one it was measured over.
+        :return: The protocol id per member, None for a member MA can not write a delay to.
         """
         assert self._session is not None
         targets: dict[str, str | None] = {}
@@ -584,9 +481,7 @@ class SendspinCalibration:
                 )
             targets[player_id] = protocol.protocol_id
         if fixed := [player_id for player_id, target in targets.items() if target is None]:
-            # a speaker reported back for the user to adjust by hand leaves no other
-            # trace, so a client whose support flapped can be told apart from one that
-            # never advertised the command in the first place
+            # the only trace of a speaker that is reported back to adjust by hand
             self.logger.debug("Calibration can not write a static delay to: %s", ", ".join(fixed))
         return targets
 
@@ -629,10 +524,7 @@ class SendspinCalibration:
 
     def _store_owed_static_delays(self, owed: Mapping[str, StaticDelaySnapshot]) -> None:
         """
-        Keep the static delays the running session still has to put back.
-
-        Stored at once, not with the next save of the config: a server that goes down in
-        between would come back with speakers at zero and nothing that knows their delay.
+        Store the static delays the running session still has to put back.
 
         :param owed: The delay taken off each member, by member id.
         """
@@ -641,6 +533,7 @@ class SendspinCalibration:
             for snapshot in owed.values()
         ]
         try:
+            # at once: a server that goes down before the next save would lose them
             self.mass.config.set_raw_provider_config_value(
                 self.provider.instance_id,
                 CONF_OWED_STATIC_DELAYS,
@@ -652,14 +545,7 @@ class SendspinCalibration:
             self.logger.debug("No stored config left to keep the owed static delays in")
 
     async def _put_owed_static_delays_back(self) -> None:
-        """
-        Put back the static delays a session that never got to stop left at zero.
-
-        A session takes the delays off for as long as it measures, and a server that
-        went down mid-session - or a speaker whose provider was gone when it stopped -
-        leaves them off. Each is written to what is stored of its speaker, and to the
-        speaker itself when it is already there.
-        """
+        """Put back the static delays a session that never got to stop left at zero."""
         stored = self.mass.config.get_raw_provider_config_value(
             self.provider.instance_id, CONF_OWED_STATIC_DELAYS
         )

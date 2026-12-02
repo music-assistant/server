@@ -1577,16 +1577,12 @@ class SendspinPlayer(SendspinBasePlayer):
 
     async def load_static_delay_entry(self) -> bool:
         """
-        Load the config again once the player role accepts a static delay it has no entry for.
-
-        A config only holds the entries the player declares when it is loaded, and a
-        client that is paired, or reports its commands, after it registered declares the
-        static delay later than that. Without the entry a stored delay never reaches the
-        config copy the push reads, and a read only sees the default. Loading the config
-        also stores the delay the device reported in the meantime.
+        Load the config again when the player accepts a static delay it has no entry for.
 
         :return: Whether the config was loaded again.
         """
+        # a client that is paired, or reports its commands, after it registered declares
+        # the entry too late for the config that was loaded then
         if (
             self.player is None
             or not self.supports_static_delay

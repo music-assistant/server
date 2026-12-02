@@ -808,20 +808,10 @@ class SendspinProvider(AudioSourceMixin, PlayerProvider):
 
     def supports_player_static_delay(self, protocol_id: str) -> bool:
         """
-        Return whether a static delay can be read from and applied to the given output.
+        Return whether a static delay can be read from and written to the given output.
 
-        The permissive counterpart to the accessors below, published so that a caller can
-        decide whether a speaker is worth offering at all rather than discovering it
-        through an exception. Answers False - never raises - for a protocol that is
-        unknown, belongs to another provider, or whose player role does not carry the
-        command.
-
-        Not a complete pre-check for those accessors: this says nothing about whether the
-        output is *available*, which they additionally require. A True here does not
-        promise a later read or write will not raise.
-
-        Depends on what the live client advertises, so a real Sendspin speaker may answer
-        False and may change its answer across reconnects.
+        Never raises. Says nothing about whether the output is available, and the answer
+        of a client can change when it reconnects.
 
         :param protocol_id: Id of the Sendspin protocol to check.
         """
@@ -848,10 +838,6 @@ class SendspinProvider(AudioSourceMixin, PlayerProvider):
         """
         Return the id of the protocol that carries a Sendspin output now, None for a client.
 
-        A bridged speaker keeps one static delay per carrier, so a delay read or measured
-        while one protocol carries the output says nothing about another. Published so
-        that a caller holding a delay across a hand-over can name the carrier it belongs to.
-
         :param protocol_id: Id of the Sendspin protocol to inspect.
         :raises PlayerUnavailableError: No available protocol with this id exists.
         :raises UnsupportedFeaturedException: The protocol is not a Sendspin player, or its
@@ -861,19 +847,9 @@ class SendspinProvider(AudioSourceMixin, PlayerProvider):
 
     def get_player_static_delay(self, protocol_id: str) -> int:
         """
-        Return the static delay a Sendspin output currently carries, in milliseconds.
+        Return the static delay a Sendspin output carries now, in milliseconds.
 
-        The counterpart to :meth:`set_player_static_delay`, published so that a caller
-        computing a correction can fold in the delay an output already has - including
-        one the user set by hand for an amp - without reading this provider's protocol
-        config itself. Reads the value exactly as the push to the device reads it, so
-        what comes back is what the client was last told to apply. For a bridged speaker
-        that is the delay of the protocol that carries the output now.
-
-        Accepts and rejects exactly the outputs the setter does. In particular, one that
-        does not accept a static delay raises rather than reporting 0: a 0 there is
-        indistinguishable from a real one, and a correction computed against it could
-        never be applied.
+        For a bridged speaker that is the delay of the protocol that carries the output now.
 
         :param protocol_id: Id of the Sendspin protocol to inspect.
         :raises PlayerUnavailableError: No available protocol with this id exists.
@@ -892,20 +868,17 @@ class SendspinProvider(AudioSourceMixin, PlayerProvider):
         self, protocol_id: str, delay_ms: int, *, carrier_id: str | None = None
     ) -> bool:
         """
-        Store the static delay of a Sendspin output that is not there to take it.
+        Store the static delay of a Sendspin output without pushing it to a device.
 
-        For a caller that owes an output a delay while its client is away, or does not
-        accept one right now: the value is stored for the protocol it belongs to and is
-        what the client is given once it registers again. Nothing is pushed.
+        The client of the output is given it when it registers again.
 
         :param protocol_id: Id of the Sendspin protocol the delay belongs to.
         :param delay_ms: Delay to keep, in whole milliseconds, within 0-5000 inclusive.
         :param carrier_id: Id of the protocol that carried the output when the delay was
             read, None for a Sendspin client of its own.
         :raises InvalidDataError: delay_ms falls outside the supported range.
-        :return: Whether the delay is stored. Nothing is stored of an output that only
-            exists while its device is connected, and such an output keeps no delay once
-            it is gone, so there is nothing to put back for it either.
+        :return: Whether the delay is stored, which it is not for an output that only
+            exists while its device is connected.
         """
         self._check_static_delay_range(protocol_id, delay_ms)
         return store_static_delay(self.mass, protocol_id, carrier_id, delay_ms)
@@ -916,27 +889,13 @@ class SendspinProvider(AudioSourceMixin, PlayerProvider):
         """
         Set the static delay of a Sendspin output and push it to the device.
 
-        Published so that a measured audio output latency can be applied from outside
-        this provider, without another provider writing to this protocol's config itself.
-
-        Mind the sign: a static delay *advances* a player rather than holding it back,
-        because the client subtracts it from the server timestamp. A larger value makes
-        the sound leave that speaker earlier. To equalise a group, give the
-        earliest-arriving player 0 and pull each other player forward by the difference
-        between its own arrival time and that earliest one.
-
-        Applying the value an output already has is a no-op; this cannot be used to force
-        a re-push to the device.
+        A static delay advances a player: a larger value makes its sound leave earlier.
 
         :param protocol_id: Id of the Sendspin protocol to adjust.
-        :param delay_ms: Delay to apply, in whole milliseconds. Must fall within
-            0-5000 inclusive; the protocol carries no negative offset. Out-of-range
-            input is rejected rather than clamped, so a bad measurement reaches the
-            caller instead of being silently turned into a plausible-looking correction.
-        :param carrier_id: Id of the protocol the delay belongs to, for a bridged speaker
-            whose output may have been handed over since the delay was read. A delay of
-            a protocol that does not carry the output now is put aside for when it does
-            again, and nothing is pushed. None for the delay of whatever carries it now.
+        :param delay_ms: Delay to apply, in whole milliseconds, within 0-5000 inclusive.
+        :param carrier_id: Id of the protocol the delay belongs to, for a bridged speaker.
+            A delay of a protocol that does not carry the output now is stored for when
+            it does again, and nothing is pushed. None for whatever carries it now.
         :raises PlayerUnavailableError: No available protocol with this id exists, the
             output is being handed over to another protocol and no carrier was named, or
             nothing is stored of the output to keep the delay of another carrier in.
@@ -965,9 +924,8 @@ class SendspinProvider(AudioSourceMixin, PlayerProvider):
         if delay_ms == self.get_player_static_delay(protocol_id):
             return
         self.logger.info("Applying static delay of %s ms to %s", delay_ms, player.name)
-        # the same two steps a delay the device reports takes: the stored value, which
-        # also updates the config copy the push reads, then the push. Not a config save,
-        # which needs a stored config and so refuses a browser tab or an app.
+        # the stored value, which also updates the config copy the push reads, then the
+        # push. Not a config save, which refuses a browser tab or an app.
         self.mass.config.set_protocol_value(protocol_id, CONF_SENDSPIN_STATIC_DELAY, delay_ms)
         if delay_ms != self.get_player_static_delay(protocol_id):
             msg = f"Static delay of {delay_ms} ms did not reach the config of player {protocol_id}"
@@ -1681,12 +1639,7 @@ class SendspinProvider(AudioSourceMixin, PlayerProvider):
         self._bridge_waiters.clear()
 
     async def get_audio_sources(self) -> list[AudioSource]:
-        """
-        Return the line-ins of the connected Sendspin clients and approved held ones.
-
-        The calibration track is among them so a calibration session can play it. It
-        can not be started from a listing.
-        """
+        """Return the line-ins of the connected and approved held clients, and the calibration track."""
         return [*await self.sources.get_audio_sources(), self.calibration.audio_source]
 
     def get_player_input_sources(self, player_id: str) -> list[AudioSource]:
@@ -1760,13 +1713,12 @@ class SendspinProvider(AudioSourceMixin, PlayerProvider):
         """
         Return the id of the protocol the stored static delay of an output belongs to.
 
-        That is the carrier what is stored of the output names, which moves ahead of the
-        client during a hand-over. None for a Sendspin client of its own.
-
         :param player: The Sendspin player of the output.
+        :return: The id of the carrier, None for a Sendspin client of its own.
         """
         if (live_carrier_id := player.underlying_protocol_id) is None:
             return None
+        # what is stored names the next carrier ahead of the client during a hand-over
         return stored_carrier_of(self.mass, player.protocol_id) or live_carrier_id
 
     @staticmethod

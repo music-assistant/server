@@ -181,9 +181,6 @@ def stored_carrier_of(mass: MusicAssistant, client_id: str) -> str | None:
     """
     Return the id of the protocol a stored Sendspin output names as its carrier.
 
-    What is stored moves to another carrier in one step, ahead of the client that
-    registers for it, so this names the carrier the stored static delay belongs to.
-
     :param mass: The Music Assistant instance.
     :param client_id: The client id of the output.
     :return: The id of the carrier, None for an output that is not stored or names none.
@@ -199,9 +196,7 @@ def store_static_delay(
     """
     Store the static delay of a stored Sendspin output, for the protocol it belongs to.
 
-    Nothing is pushed to a device. The delay of the protocol that carries the output is
-    what a client is given once it registers; the delay of another protocol is put aside
-    and is back as the delay of the output once that protocol carries it again.
+    Nothing is pushed to a device.
 
     :param mass: The Music Assistant instance.
     :param client_id: The client id of the output.

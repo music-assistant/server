@@ -1,37 +1,9 @@
 """
 Calibration session orchestration of the Sendspin provider.
 
-A session commandeers a set of Sendspin players, groups them onto a hidden
-Sendspin virtual player and starts the calibration track on that anchor's queue
-exactly once. The phone-side probe then measures one speaker at a time, driven
-by :meth:`CalibrationSession.solo`.
-
-A member is the speaker as the user sees it, not the Sendspin protocol it plays
-through: grouping, volume and mute are all driven at that level and the controller
-translates them to the protocol itself. Only a static delay is written to the
-Sendspin side, resolved with :func:`resolve_sendspin_protocol`.
-
-A speaker that plays over Sendspin through a bridge (AirPlay, squeezelite, Chromecast)
-keeps one static delay per protocol that carries its output. A session measures a
-speaker over whatever carries it when the session starts, and everything it reads or
-writes is the delay of that carrier.
-
-Two properties of the orchestration are load-bearing for the measurement:
-
-- **The stream is started once and never restarted.** The chirp train is a
-  metronome running on the server clock and the probe recovers a speaker's
-  latency as a phase offset against it, so a restart resets the timeline and
-  invalidates every measurement taken against the old one. Isolation therefore
-  only ever touches per-player mute/volume, never the queue.
-- **At most one member is audible at a time**, so an arrival can be attributed to a
-  specific speaker. Every member is silenced as it is commandeered, so the chirp
-  train starts out inaudible and a solo is what opens up a single speaker.
-
-The anchor is a virtual player rather than one of the targets on purpose. It
-owns its own queue, so no user queue is ever replaced, and it never renders
-audio itself, so every target is a uniform group member reached through the same
-sync path - a real leader would render through the leader path instead and its
-latency would not be comparable to the members'.
+A session takes a set of speakers over, groups them onto a hidden Sendspin virtual
+player and plays the calibration track on it, so a probe can measure one speaker at
+a time. See CALIBRATION.md for the design.
 """
 
 from __future__ import annotations
@@ -74,14 +46,10 @@ if TYPE_CHECKING:
 
     from .provider import SendspinProvider
 
-# Name of the hidden anchor player. It is never shown in the UI, but it does end
-# up in logs and diagnostics, so it names what it is.
+# only seen in logs and diagnostics, the anchor is hidden from the UI
 ANCHOR_DISPLAY_NAME = "Sendspin Calibration"
 
-# Player types that render audio and can therefore be calibrated. A session drives
-# the player a user sees. Sendspin also registers display, visualizer and light
-# players, none of which is a speaker; an allowlist keeps a future player type out
-# until it is considered.
+# An allowlist: Sendspin also registers display, visualizer and light players.
 CALIBRATABLE_PLAYER_TYPES = (PlayerType.PLAYER, PlayerType.STEREO_PAIR)
 
 # States in which a player is considered busy with the user's own content.
@@ -98,46 +66,34 @@ class SilenceMethod(StrEnum):
 @dataclass
 class CalibrationPlayer(DataClassDictMixin):
     """
-    A speaker a calibration session can be run against.
+    A speaker a calibration session can be run against, as the user sees it.
 
-    Identified and named as the user sees it: the player, not the Sendspin protocol it
-    plays through.
+    :param player_id: Id of the player.
+    :param name: Name of the player.
+    :param busy: Whether it is playing or paused, which start_session refuses unless forced.
+    :param adjustable: Whether MA can write the measured static delay to it.
+    :param silent: Whether it is muted or at volume 0, which start_session refuses.
     """
 
     player_id: str
     name: str
-    # whether the speaker is busy with the user's own content, so a client can warn
-    # before a session takes it over. Mirrors the rule start_session enforces, so a
-    # client never offers a speaker that the server will then refuse.
     busy: bool
-    # whether the measured correction can be written to the speaker. A client shows
-    # this at pick time, so a user learns which speakers they will have to correct by
-    # hand before walking the house rather than when the result comes back.
     adjustable: bool
-    # whether the speaker is muted or turned all the way down, which start_session
-    # refuses: a client says so on the speaker instead of offering one that can not start
     silent: bool
 
 
 @dataclass
 class CalibrationResult(DataClassDictMixin):
     """
-    The static delays a session resolved, split by whether MA could write them.
+    The static delays a session resolved, in milliseconds per player id.
 
-    Mind that the two halves are not the same kind of number. An ``applied`` value is
-    the absolute delay the speaker now carries, and replaces whatever it had. A
-    ``manual`` value is how much further forward that speaker has to come, so it is
-    *added* to any delay its firmware already applies - that one is already inside the
-    arrival the probe measured, and MA can not read it.
+    :param applied: The delay now set on each speaker MA could write to, replacing what it had.
+    :param previous: The delay each of those speakers carried before the session.
+    :param manual: For each speaker MA can not write to, the delay to add on the device itself.
     """
 
     applied: dict[str, int]
-    # the delay each of those speakers carried before the session, which is what to set
-    # it back to by hand to undo the correction
     previous: dict[str, int]
-    # the delay resolved for each speaker MA can not write to, for the user to set on
-    # the device itself - by opting its client into an adjustable delay and re-running,
-    # or by adding the value to its firmware configuration
     manual: dict[str, int]
 
 
@@ -153,17 +109,17 @@ class CalibrationSessionState(DataClassDictMixin):
 
 @dataclass(frozen=True, slots=True)
 class StaticDelaySnapshot:
-    """The static delay a session took off a member, and where to write it back to."""
+    """
+    The static delay a session took off a member, and where to write it back to.
 
-    # the Sendspin protocol the delay came off, held rather than resolved again at
-    # teardown: a member whose Sendspin side has meanwhile gone resolves to nothing, and
-    # one that reconnected in between could resolve to a different client than the delay
-    # was taken from
+    :param sendspin_protocol_id: Id of the Sendspin protocol the delay came off.
+    :param delay_ms: The delay, in milliseconds.
+    :param carrier_id: Id of the protocol that carried the output then, None for a
+        Sendspin client of its own.
+    """
+
     sendspin_protocol_id: str
     delay_ms: int
-    # the protocol that carried the output when the delay came off, None for a Sendspin
-    # client of its own. The delay goes back to that carrier, also when another one has
-    # taken the output over since.
     carrier_id: str | None
 
 
@@ -208,21 +164,17 @@ class CalibrationSession:
         self._shared_session = shared_session
         self._snapshots = snapshots
         self._on_owed_delays_changed = on_owed_delays_changed
-        # members a stop has already released from the group, and those it has put back
-        # in full: a stop that was cancelled part-way is picked up where it was left
+        # how far a stop got, so one that was cancelled part-way is picked up from there
         self._released: set[str] = set()
         self._restored: set[str] = set()
         self._anchor_closed = False
         self._torn_down = False
         self._silenced: dict[str, SilenceMethod] = {}
-        # what this session zeroed and still owes back, by member id. Both records at
-        # once, like _silenced: an entry means the delay was taken off and not yet put
-        # back, and it is dropped by the restore or by an apply that superseded it.
+        # the delays this session zeroed and still owes back, by member id
         self._zeroed_delays: dict[str, StaticDelaySnapshot] = {}
-        # the protocol that carried the output of each member MA can write a delay to
-        # when the session took it, by member id: what the member is measured over
+        # the carrier each member MA can write a delay to is measured over, by member id
         self._measured_carriers: dict[str, str | None] = {}
-        # the delay each of those members carried when the session took it, zero or not
+        # the delay each of those members carried when the session took it
         self._delays_before: dict[str, int] = {}
         self._soloed_player_id: str | None = None
         self._stopped = False
@@ -236,29 +188,23 @@ class CalibrationSession:
         on_owed_delays_changed: Callable[[Mapping[str, StaticDelaySnapshot]], None] | None = None,
     ) -> CalibrationSession:
         """
-        Commandeer the given players and group them onto a fresh calibration anchor.
+        Take the given players over and group them onto a new calibration anchor.
 
-        Every member is silenced on the way in, so the track :meth:`begin` starts can not
-        be heard until a :meth:`solo` opens up a speaker. Every member MA can write a
-        static delay to is measured from zero, so what it takes off is put back by
-        :meth:`stop`.
+        Every member is silenced and has its static delay set to zero. :meth:`stop` puts
+        both back.
 
-        :param sendspin: The Sendspin provider that owns the session. The anchor player
-            is removed when it unloads, and its strings.json localizes the errors.
-        :param player_ids: The speakers to calibrate, in the order given, as the user
-            sees them - not the Sendspin protocols they play through.
+        :param sendspin: The Sendspin provider that owns the session.
+        :param player_ids: The players to calibrate, in the order given.
         :param force: Take over players that are busy playing the user's own content.
-        :param on_owed_delays_changed: Called with every static delay the session has
-            taken off and not put back yet, each time that set changes. The delays are
-            only held in memory otherwise, so an owner keeps them somewhere that survives
-            a server that goes down mid-session.
+        :param on_owed_delays_changed: Called with the static delays the session has
+            taken off and not put back yet, each time that set changes.
         :raises InvalidDataError: If no players were given, or the same player twice.
         :raises PlayerUnavailableError: If a given player is unknown or unavailable.
         :raises UnsupportedFeaturedException: If a given player does not render over
             Sendspin, or has neither a mute nor a volume control.
         :raises ActionUnavailable: If a player is busy playing and ``force`` was not set,
             or if one could not be silenced.
-        :return: The commandeered, not yet streaming session.
+        :return: The session, which is not streaming yet.
         """
         mass = sendspin.mass
         translation_owner = sendspin.translation_owner
@@ -296,10 +242,8 @@ class CalibrationSession:
                     session._snapshots[player.player_id] = snapshots[player.player_id]
                     raise
                 session._snapshots[player.player_id] = snapshots[player.player_id]
-                # taken out of the mix as it joins, so the track begin() starts is
-                # inaudible from its first chirp rather than from the first solo. After
-                # the grouping, not before: a mute only takes the lock that survives a
-                # group volume change once the player is already in the group.
+                # after the grouping: a mute only takes the lock that survives a group
+                # volume change once the player is in the group
                 await session._silence_member(player)
                 await session._zero_static_delay(sendspin, player)
         except BaseException:
@@ -357,40 +301,28 @@ class CalibrationSession:
 
     async def begin(self, audio_source: AudioSource) -> None:
         """
-        Start the calibration track on the anchor's queue.
+        Start the calibration track on the anchor's queue. Call it once per session.
 
-        Called once per session. Nothing afterwards may touch the anchor's queue:
-        the phase reference every measurement is taken against lives in this stream.
-
-        :param audio_source: The calibration AudioSource to stream for the session.
+        :param audio_source: The calibration AudioSource to stream.
         """
-        # REPLACE explicitly: the enqueue default for live sources is user
-        # configurable, and anything but REPLACE would not start the track.
+        # the enqueue default for live sources is user configurable, and anything but
+        # REPLACE would not start the track
         await self.mass.player_queues.play_media(
             self.queue_id, audio_source, option=MAQueueOption.REPLACE
         )
 
     async def solo(self, player_id: str) -> None:
         """
-        Isolate one member of the session so only it is audible.
+        Make one member of the session audible and silence every other one.
 
-        Mutes every other member and issues no mute command against the target, so
-        the speaker being measured is never put into mute as part of isolating it:
-        clients that stop feeding their DAC while muted shift their timing on
-        resume, which would corrupt the number being measured. The target is brought
-        out of the silence it is in - every member starts silenced, and a later solo
-        puts the previous one back - before the others go down, so it has the longest
-        settling window this call can give it.
-
-        That window is only as long as the mute commands that follow it, so the
-        probe consuming this session is expected to discard the first chirp periods
-        after a solo rather than treat the speaker as settled immediately.
-
-        Never touches the queue, so the calibration stream keeps running.
+        The stream keeps running. A probe should discard the first chirp periods after
+        this returns.
 
         :param player_id: The member to isolate.
-        :raises ActionUnavailable: If the session has been stopped.
+        :raises ActionUnavailable: If the session has been stopped, or another member
+            could not be silenced.
         :raises InvalidDataError: If the given player is not a member of the session.
+        :raises PlayerUnavailableError: If the member is no longer available.
         """
         if self._stopped:
             raise ActionUnavailable(
@@ -405,6 +337,8 @@ class CalibrationSession:
                 translation_args=[player_id],
                 translation_owner=self.translation_owner,
             )
+        # the target comes up before the others go down, and is never muted here, so
+        # it has as long as this call takes to settle
         await self._unsilence(player_id)
         self._soloed_player_id = player_id
         audible: list[str] = []
@@ -428,20 +362,13 @@ class CalibrationSession:
 
     def is_measured_over(self, player_id: str, carrier_id: str | None) -> bool:
         """
-        Return whether a member is still carried by what this session measured it over.
-
-        A bridged speaker has one latency, and one static delay, per protocol that
-        carries its Sendspin output. A measurement taken over one carrier is no
-        correction for another, so a member whose output was handed over mid-session
-        has to be measured again.
-
-        A member that did not accept a static delay when the session took it has no
-        carrier on record. Nothing was taken off it, so the delay it carries now is part
-        of what was measured and it is treated as still carried by the same protocol.
+        Return whether a member is still carried by the protocol it was measured over.
 
         :param player_id: The session member to check.
         :param carrier_id: Id of the protocol that carries the member's output now, None
             for a Sendspin client of its own.
+        :return: True also for a member that accepted no static delay when the session
+            took it.
         """
         if player_id not in self._measured_carriers:
             return True
@@ -459,35 +386,26 @@ class CalibrationSession:
 
     def keep_applied_static_delay(self, player_id: str) -> None:
         """
-        Take a member out of the static delay restore, once a correction was written to it.
+        Keep the static delay now set on a member, instead of restoring its old one at stop.
 
-        A correction is an absolute delay written over the zero this session put in
-        place, so putting the member's pre-session delay back at teardown would overwrite
-        it with the very value it was computed to replace. Call this for each member a
-        correction actually landed on; the rest are left to go back to what they had.
+        Call it for each member a correction was written to.
 
-        Idempotent, and a no-op for a member this session never zeroed.
-
-        :param player_id: The session member whose new delay must survive teardown.
+        :param player_id: The session member whose new delay must survive the stop.
         """
         if self._zeroed_delays.pop(player_id, None) is not None:
             self._report_owed_delays()
 
     async def stop(self) -> None:
         """
-        End the session and restore every player it commandeered.
+        End the session and restore every player it took over.
 
-        Each restore step is logged rather than raised on failure, so one player
-        that has meanwhile disconnected can not strand the rest muted or grouped,
-        and the restore runs even when stopping the stream fails. Safe to call on
-        an already stopped session, and a stop that was cancelled part-way - a server
-        going down cancels the task it runs in - is finished by the next call.
+        Failures are logged, not raised. Safe to call more than once, and a call that
+        was cancelled part-way is finished by the next one.
         """
         if self._torn_down:
             return
-        # Set before anything is torn down: stopping the stream fires
-        # on_source_unselected, whose session teardown guards on this flag to avoid
-        # re-entering the stop it was triggered by.
+        # before anything is torn down: stopping the stream fires on_source_unselected,
+        # which checks this flag to not start a second stop
         self._stopped = True
         self._soloed_player_id = None
         # nested so that neither the stream stop nor the restore can leave the
@@ -510,9 +428,8 @@ class CalibrationSession:
         try:
             await self.mass.player_queues.stop(self.queue_id)
         except Exception as err:  # noqa: BLE001
-            # deliberately broad: this may never mask the restore below, and the queue
-            # controller reaches into the player provider, which is free to surface
-            # anything its client library raises. CancelledError still propagates.
+            # deliberately broad: a player provider can raise anything here, and it may
+            # not keep the restore from running. CancelledError still propagates.
             self.logger.warning("Could not stop the calibration stream: %s", err)
 
     async def _restore_players(self) -> None:
@@ -530,14 +447,9 @@ class CalibrationSession:
         self._report_stranded_static_delays()
 
     async def _release_player(self, snapshot: PlayerSnapshot) -> None:
-        """
-        Give a commandeered player its static delay back and take it out of the group.
-
-        The delay goes first: releasing a player from the group can take its Sendspin
-        client offline. A player that has gone gets it back in what is stored of it, so
-        it does not come back measuring from zero.
-        """
+        """Give a member its static delay back and take it out of the calibration group."""
         name = self._name_of(snapshot.player_id)
+        # the delay goes first: leaving the group can take the Sendspin client offline
         await self._restore_step(
             name, "restore the static delay", self._restore_static_delay(snapshot.player_id)
         )
@@ -548,13 +460,7 @@ class CalibrationSession:
             )
 
     async def _restore_player(self, snapshot: PlayerSnapshot) -> None:
-        """
-        Put a single released player back the way it was found.
-
-        Every step is attempted independently: they all reach into the player
-        provider, and a speaker that fails to rejoin its group must still have its
-        volume and mute put back rather than be left silent.
-        """
+        """Put volume, mute, grouping, power and playback of a released player back."""
         player = self._reachable_member(snapshot.player_id)
         if player is None:
             self.logger.warning(
@@ -607,33 +513,18 @@ class CalibrationSession:
         try:
             await step
         except Exception as err:  # noqa: BLE001
-            # deliberately broad and per step: every step reaches into the player
-            # provider, which is free to surface anything its client library raises,
-            # and one failure may not strand the rest of the restore.
-            # CancelledError is a BaseException and still propagates.
+            # deliberately broad: a player provider can raise anything here, and one
+            # failed step may not strand the rest. CancelledError still propagates.
             self.logger.warning("Could not %s for player %s: %s", what, name, err)
 
     async def _zero_static_delay(self, sendspin: SendspinProvider, player: Player) -> None:
         """
-        Take MA's static delay off a member, so it is measured from zero.
+        Set the static delay of a member to zero for the session, recording what it had.
 
-        A static delay advances a client, so a large one - a 250 ms factory default, say -
-        moves the speaker's arrival outside the window a probe can place a chirp period
-        in, and the reading folds to a plausible number that passes every check. What is
-        left once the delay is gone is the speaker's own latency, which is small enough
-        to stay inside that window. Folding the delay back in afterwards can not recover
-        a folded reading, so this has to happen before anything is measured.
-
-        Runs before the stream starts, which also keeps the timing shift the client makes
-        on taking the new value out of the settling window a :meth:`solo` allows for.
-
-        Does nothing for a member MA can not write a delay to: there is nothing to take
-        off, and whatever its firmware applies is inside the arrival that gets measured.
-        Nor for one that is already at zero, which also keeps the session from pinning a
-        value into the config of a speaker that was still tracking its model default.
+        Does nothing for a member MA can not write a delay to, or one already at zero.
 
         :param sendspin: The Sendspin provider the delay is written through.
-        :param player: The member to zero, as the user sees it.
+        :param player: The member to zero.
         """
         protocol = resolve_sendspin_protocol(player)
         if protocol is None or not sendspin.supports_player_static_delay(protocol.protocol_id):
@@ -644,10 +535,8 @@ class CalibrationSession:
         self._delays_before[player.player_id] = delay_ms
         if delay_ms == 0:
             return
-        # Recorded, and reported to the owner, ahead of the write: a zero is stored with
-        # the player, and a server that goes down between the two would leave it with
-        # nothing that knows what to put back. Putting back a delay that was never
-        # taken off writes the value the player already has.
+        # recorded and reported ahead of the write: the zero is stored with the player,
+        # and a server that goes down in between would not know what to put back
         self._zeroed_delays[player.player_id] = StaticDelaySnapshot(
             protocol.protocol_id, delay_ms, carrier_id
         )
@@ -661,15 +550,7 @@ class CalibrationSession:
             raise
 
     async def _restore_static_delay(self, player_id: str) -> None:
-        """
-        Give a member back the static delay this session took off it.
-
-        The value goes back as an explicit one, so a member that was still tracking the
-        default its client advertises is left carrying that default pinned.
-
-        A no-op for a member that was never zeroed, or whose delay a correction has
-        already superseded - see :meth:`keep_applied_static_delay`.
-        """
+        """Give a member back the static delay this session took off it and still owes."""
         zeroed = self._zeroed_delays.get(player_id)
         if zeroed is None:
             return
@@ -685,14 +566,7 @@ class CalibrationSession:
             self._on_owed_delays_changed(self._zeroed_delays)
 
     def _report_stranded_static_delays(self) -> None:
-        """
-        Warn about every static delay this session zeroed and could not put back.
-
-        Zeroing is persisted in the player's config, so a speaker it could not be undone
-        for stays at zero until something sets it again - and a user has no reason to
-        suspect it. The owner of the session still holds what is owed and tries again
-        when it loads; until then, naming the value is all a finished session can do.
-        """
+        """Warn about every static delay this session zeroed and could not put back."""
         for player_id, zeroed in self._zeroed_delays.items():
             self.logger.warning(
                 "Player %s is left with a static delay of 0 after calibration; "
@@ -706,12 +580,7 @@ class CalibrationSession:
         await self._shared_session.remove_guest_listener(player.player_id)
 
     async def _restore_volume_and_mute(self, player: Player, snapshot: PlayerSnapshot) -> None:
-        """
-        Undo the silencing this session applied to a player, and nothing more.
-
-        Only the control the session actually drove is put back, so a volume the
-        user changed mid-session is not clobbered by a player that was merely muted.
-        """
+        """Undo the silencing this session applied to a player, and only that."""
         method = self._silenced.pop(player.player_id, None)
         if method is None:
             return
@@ -721,9 +590,7 @@ class CalibrationSession:
             elif method == SilenceMethod.MUTE:
                 await self.mass.players.cmd_volume_mute(player.player_id, snapshot.volume_muted)
         except BaseException:
-            # keep the record so the eventual stop still tries to undo this, even
-            # though the solo or restore that got here treats it as a failure. Also
-            # for a cancellation, which the stop after it has to pick up from.
+            # also on a cancellation: the record stays, so the stop still undoes this
             self._silenced[player.player_id] = method
             raise
 
@@ -760,17 +627,11 @@ class CalibrationSession:
         )
 
     async def _restore_power_and_playback(self, player: Player, snapshot: PlayerSnapshot) -> None:
-        """
-        Put a player's power state back, and resume what it was playing.
-
-        Grouping powers a player on, so a speaker that was off when the session
-        took it over is switched back off instead of resumed. A player that was a
-        member of a group is left to the group it was rejoined to, which restarts
-        it itself.
-        """
+        """Switch a player that was off back off, or resume what it was playing."""
         if not snapshot.powered:
             await self.mass.players.cmd_power(player.player_id, False)
             return
+        # a member of a group is restarted by the group it rejoined
         if not snapshot.was_playing or snapshot.synced_to or snapshot.active_group:
             return
         # the player may have been on a plugin's source rather than its own
@@ -787,19 +648,13 @@ class CalibrationSession:
         try:
             await self._shared_session.close()
         except Exception as err:  # noqa: BLE001
-            # deliberately broad: the anchor lives in the Sendspin provider, whose
-            # removal path can surface anything; a failure here may not propagate out
-            # of a teardown. CancelledError still propagates.
+            # deliberately broad: nothing may propagate out of a teardown.
+            # CancelledError still propagates.
             self.logger.warning("Could not remove the calibration anchor player: %s", err)
 
     async def _silence_member(self, player: Player) -> None:
         """
-        Take a member out of the mix as the session claims it, or refuse to start at all.
-
-        Unlike the silencing a :meth:`solo` does, a member that can not be silenced up
-        front is fatal rather than merely logged: the probe attributes each arrival to
-        the one speaker it believes is audible, so a member left in the mix corrupts the
-        measurement of every other one instead of only its own.
+        Silence a member as the session takes it, raising when that fails.
 
         :param player: The member to silence.
         :raises ActionUnavailable: If the member could not be made inaudible.
@@ -814,15 +669,9 @@ class CalibrationSession:
             )
 
     async def _silence(self, player_id: str) -> None:
-        """
-        Make a member inaudible, preferring its mute control over its volume.
-
-        Whether a player is already down is decided from this session's own record,
-        never from live player state: a volume command only lands once the client
-        acknowledges it, so a live read can still show the previous solo's zero and
-        would drop the player from the bookkeeping - after which it would rise back
-        to full volume mid-measurement.
-        """
+        """Make a member inaudible, by its mute control or else by its volume."""
+        # from the session's own record, not from live state: a volume command only
+        # shows there once the client acknowledged it
         if player_id in self._silenced:
             return
         snapshot = self._snapshots[player_id]
@@ -832,9 +681,8 @@ class CalibrationSession:
         if player.state.mute_control != PLAYER_CONTROL_NONE:
             method = SilenceMethod.MUTE
         elif snapshot.volume_level is not None:
-            # Ordinary Sendspin clients only advertise a mute control when they
-            # implement PlayerCommand.MUTE; volume zero silences the rest without
-            # interrupting the stream they are being fed.
+            # a Sendspin client only has a mute control when it implements
+            # PlayerCommand.MUTE; volume zero silences the rest
             method = SilenceMethod.VOLUME
         else:
             self.logger.warning(
@@ -848,19 +696,18 @@ class CalibrationSession:
             else:
                 await self.mass.players.cmd_volume_set(player_id, 0)
         except Exception as err:  # noqa: BLE001
-            # deliberately broad: a failure to silence one speaker may not abort the
-            # solo of the speaker being measured. CancelledError still propagates.
+            # deliberately broad: the caller decides what a member that is not
+            # silenced means. CancelledError still propagates.
             self.logger.warning("Could not silence player %s: %s", player.state.name, err)
             return
         self._silenced[player_id] = method
 
     async def _unsilence(self, player_id: str) -> None:
         """
-        Undo a :meth:`_silence` on the player that is about to be measured.
+        Undo the silencing of the member that is about to be measured.
 
-        Deliberately not guarded: a target that can not be made audible yields no
-        measurement at all, so the solo must fail rather than report a speaker as
-        isolated while it is still silent.
+        :param player_id: The member to make audible.
+        :raises PlayerUnavailableError: If the member is no longer available.
         """
         player = self._reachable_member(player_id)
         if player is None:
@@ -878,14 +725,7 @@ async def put_static_delay_back(sendspin: SendspinProvider, owed: StaticDelaySna
     """
     Give a Sendspin output back a static delay a calibration session took off it.
 
-    Named by its carrier: a bridged speaker whose output another protocol took over
-    since gets the delay back for the carrier it came off, not for the new one.
-
-    An output that is not there to take it - its speaker dropped off, or its server went
-    down mid-session - gets the delay back in what is stored of it, which is what it is
-    given once it registers again. Nothing is stored of an output that only exists while
-    its device is connected; that one lost the zero along with everything else, so there
-    is nothing left to put back.
+    An output that is not there to take it gets the delay in what is stored of it.
 
     :param sendspin: The Sendspin provider the delay is written through.
     :param owed: The delay to put back, and where.
@@ -928,17 +768,9 @@ def resolve_sendspin_protocol(player: Player) -> PlayerProtocol | None:
     """
     Return the Sendspin protocol the given player renders audio through.
 
-    A player is the speaker as the user sees it, made up of the protocols that reach
-    its device. Grouping, volume and mute are driven on the player, while a static
-    delay is written to its Sendspin protocol. A session therefore holds the player and
-    resolves it here when it needs the speaker's Sendspin side: the client of a
-    Sendspin speaker, web or app player, or the bridge of a speaker that plays over
-    Sendspin through AirPlay, squeezelite or Chromecast.
-
     :param player: The player to resolve.
-    :return: The Sendspin protocol, or None when this player has no Sendspin output to
-        render through - it plays over other protocols only, or its Sendspin client is
-        gone or not ready to take a stream.
+    :return: The protocol, None when the player has no Sendspin output that can take a
+        stream.
     """
     output = player.get_output_protocol_by_domain(SENDSPIN_DOMAIN)
     if output is None or not output.available:
@@ -963,14 +795,9 @@ def is_eligible(mass: MusicAssistant, player: Player) -> bool:
     if is_remote_session_host(mass, player.player_id):
         # the hidden anchor of a session (of a calibration or of a plugin) is not a speaker
         return False
-    # Deliberately no check on whether the speaker accepts a static delay. Offsets are
-    # relative, so dropping a speaker here would not merely deny it a correction - it
-    # would take it out of the picture the other speakers are normalised against, and
-    # the user could not even learn how far out it is. CalibrationPlayer.adjustable
-    # carries that up to the client instead, so the warning still lands at pick time.
-
-    # isolation drives mute where the client implements it and volume otherwise,
-    # so a player with neither can never be taken out of the mix
+    # A speaker that accepts no static delay is eligible all the same: it is measured,
+    # and the others are normalised against it. One with neither a mute nor a volume
+    # control can not be taken out of the mix.
     return (
         player.state.mute_control != PLAYER_CONTROL_NONE
         or player.state.volume_control != PLAYER_CONTROL_NONE
@@ -992,36 +819,19 @@ def resolve_static_delays(
     translation_owner: str,
 ) -> dict[str, int]:
     """
-    Normalise a session's measured arrival offsets into absolute static delays.
+    Turn a session's measured arrival offsets into absolute static delays.
 
-    A probe reports one offset per speaker, measured against a baseline it picked for
-    itself, so only the differences between them carry meaning. A Sendspin static
-    delay *advances* a player - the client subtracts it from the server timestamp, so
-    a larger value makes the sound leave that speaker earlier - and the protocol
-    carries no negative value. Equalising a group is therefore a matter of leaving the
-    earliest speaker where it is and pulling every later one forward to meet it, so the
-    whole group converges on the earliest arrival and that speaker is given zero.
-
-    The delay each player already carries is part of the sum, which makes this converge
-    rather than drift: handed a group's current delays, re-measuring it yields those same
-    delays again instead of stacking a second correction on the first. A calibration
-    session takes off every delay it can write before it measures, so those players come
-    in at 0 and their correction falls out of the measurement alone.
-
-    Refuses rather than clamps. A measurement implying a delay past the end of the
-    supported range is not a speaker latency, and the largest plausible-looking value
-    would bury the bad measurement instead of reporting it.
+    The earliest speaker gets 0, and every later one the delay that brings it forward
+    to meet it.
 
     :param offsets_ms: Measured arrival offset per player id, in milliseconds.
-    :param current_delays_ms: The static delay MA currently applies to each player of
-        the calibrated group - 0 for a player MA does not apply one to, whose own delay
-        is already inside its measured offset. Its keys define the group, and
-        ``offsets_ms`` must cover exactly the same players.
+    :param current_delays_ms: The static delay MA applies to each player of the group
+        now, 0 for a player it applies none to. Its keys define the group.
     :param translation_owner: Translation owner for the errors raised here.
     :raises InvalidDataError: If no measurements were given, if ``offsets_ms`` does not
         cover exactly the group, if a measurement is not a finite number, or if one
         implies a delay beyond the range Sendspin carries.
-    :return: The absolute static delay to apply per player, the earliest arrival at 0.
+    :return: The static delay to apply per player, in milliseconds.
     """
     if not offsets_ms:
         raise InvalidDataError(
@@ -1030,17 +840,14 @@ def resolve_static_delays(
             translation_owner=translation_owner,
         )
     _reject_uncovered_group(offsets_ms, current_delays_ms, translation_owner)
-    # ahead of the minimum below, which a NaN would poison in a way that depends on
-    # iteration order: min() returns NaN only when it comes first
+    # ahead of the minimum below: min() only returns a NaN that comes first
     _reject_unusable_offsets(offsets_ms, translation_owner)
     totals_ms = {
         player_id: offset_ms + current_delays_ms[player_id]
         for player_id, offset_ms in offsets_ms.items()
     }
     earliest_ms = min(totals_ms.values())
-    # subtracting the minimum puts the earliest speaker at exactly 0, which is
-    # MIN_SENDSPIN_STATIC_DELAY, and no value can fall below it - so only the top of
-    # the range can be exceeded
+    # the earliest speaker lands on 0, so only the top of the range can be exceeded
     delays_ms = {
         player_id: round(total_ms - earliest_ms) for player_id, total_ms in totals_ms.items()
     }
@@ -1081,12 +888,7 @@ def _validate_player(sendspin: SendspinProvider, player_id: str) -> Player:
 
 
 def _reject_silent_players(players: list[Player], translation_owner: str) -> None:
-    """
-    Raise when any of the given players is already inaudible.
-
-    A session refuses to claim a mute or a zero volume the user set themselves, so a
-    speaker that starts out silent could be soloed but never actually heard.
-    """
+    """Raise when any of the given players is muted or turned all the way down."""
     silent = [p for p in players if is_silent(p)]
     if not silent:
         return
@@ -1118,13 +920,7 @@ def _reject_uncovered_group(
     current_delays_ms: Mapping[str, int],
     translation_owner: str,
 ) -> None:
-    """
-    Raise unless the measurements line up exactly with the calibrated group.
-
-    Normalisation is only meaningful across the whole group: correcting a subset
-    leaves the rest sitting against a different baseline, so a partly measured group
-    would come out less aligned than it went in.
-    """
+    """Raise unless the measurements cover exactly the players of the calibrated group."""
     if unknown_ids := offsets_ms.keys() - current_delays_ms.keys():
         player_id = min(unknown_ids)
         raise InvalidDataError(

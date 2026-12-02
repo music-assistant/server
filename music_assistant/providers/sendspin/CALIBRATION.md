@@ -28,7 +28,10 @@ server's absolute time. Two properties therefore matter:
 
 `calibration_chirp.py` holds the signal and its specification: a 60 ms Hann-windowed
 logarithmic sweep from 500 Hz to 8000 Hz at -6 dBFS, then a -60 dBFS noise bed
-for the rest of the period, as 48 kHz 16-bit stereo PCM.
+for the rest of the period, as 48 kHz 16-bit stereo PCM. The bed is there because
+some hardware drops into standby on digital silence and then cuts off the start of
+the next chirp. It comes from a fixed seed, so the period is byte-identical on every
+run.
 
 ## Calibration sessions
 
@@ -72,6 +75,15 @@ Speakers that advertise no mute control are silenced by driving their volume to
 zero instead, and speakers with neither control are not eligible at all. The
 restore undoes only the control the session actually drove, so a volume the user
 changed on a merely-muted speaker mid-session is left alone.
+
+Every member is silenced as the session takes it, so the track is inaudible from its
+first chirp. A member that can not be silenced then fails the start: the probe
+attributes each arrival to the one speaker it believes is audible, so a member left
+in the mix would corrupt the measurement of every other one. Which members are
+silenced is taken from the session's own record, never from live player state: a
+volume command only shows in the state once the client acknowledged it, so a live
+read could still show the zero of the previous solo and drop the speaker from the
+bookkeeping.
 
 Because the session never claims a mute or a zero volume the user set themselves,
 a speaker that is already silent could be soloed but never heard — so
@@ -133,7 +145,14 @@ on taking the new value lands outside any measurement. A member MA cannot write 
 delay to is left alone: there is nothing to take off, and whatever its firmware
 applies is already inside the arrival that gets measured. So is one that is
 already at zero, which keeps a session from pinning a value into the config of a
-speaker that was still tracking the default its client advertises.
+speaker that was still tracking the default its client advertises. A delay that is
+put back goes back as an explicit value, so a speaker that was tracking a non-zero
+default is left with that default pinned.
+
+What a session took off is recorded with the id of the Sendspin protocol it came
+off, rather than resolved from the member again at the end: a member whose Sendspin
+side has gone resolves to nothing by then, and one that reconnected in between
+could resolve to another client than the delay was taken from.
 
 The restore is what makes this safe to run — a session that ended without it would
 leave a user's speakers at zero with their factory or hand-set delays gone, which
@@ -345,7 +364,10 @@ A member that has *left* is refused outright rather than reported under `manual`
 Sendspin answers the same "no static delay" for a speaker that has disconnected as
 for one that refuses one, so `apply_measurements` resolves each member before it
 splits anything — otherwise a speaker that dropped mid-session would come back as
-one for the user to go and adjust on a device that is not there.
+one for the user to go and adjust on a device that is not there. The members are
+resolved in one pass, and that one answer is used for both the delay that is folded
+in and the write: a client can change its answer when it reconnects, and asking twice
+could fold a delay in as 0 and then write the result as an absolute value.
 
 ## File Structure
 
