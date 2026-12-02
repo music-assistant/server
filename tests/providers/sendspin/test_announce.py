@@ -11,7 +11,7 @@ from unittest.mock import AsyncMock, MagicMock
 import numpy as np
 import pytest
 from music_assistant_models.constants import PLAYER_CONTROL_NONE
-from music_assistant_models.enums import ContentType, PlayerFeature
+from music_assistant_models.enums import ContentType, PlaybackState, PlayerFeature
 from music_assistant_models.errors import PlayerCommandFailed
 from music_assistant_models.media_items.audio_format import AudioFormat
 from music_assistant_models.player import PlayerMedia
@@ -24,6 +24,7 @@ from music_assistant.helpers.announcements import (
 from music_assistant.models.player_protocol import AnnouncementFeature
 from music_assistant.providers.sendspin import announce
 from music_assistant.providers.sendspin.announce_overlay import AnnouncementOverlay
+from music_assistant.providers.sendspin.player import SendspinPlayer
 from tests.providers.sendspin.test_hass_announce import ENTITY_ID, _hass_provider
 from tests.providers.sendspin.test_hass_announce import _player as _bare_player
 
@@ -53,6 +54,8 @@ class _FakeSession:
         self.pcm_format = PCM_FORMAT
         self.mixable = True
         self.earliest_us: int | None = START_US - 1_000_000
+        # whether the audio of an announcement is sent to the players at once
+        self.sends_audio = True
         self.overlays: list[AnnouncementOverlay] = []
         self.ended: list[AnnouncementOverlay] = []
 
@@ -67,17 +70,21 @@ class _FakeSession:
             return False
         self.overlays.append(overlay)
         overlay.start(0)
-        overlay.on_committed(0, START_US, 100_000)
+        if self.sends_audio:
+            overlay.on_committed(0, START_US, overlay.duration_us)
         return True
 
     def end_announcement(self, overlay: AnnouncementOverlay) -> None:
         self.ended.append(overlay)
+        overlay.cancel()
 
 
 def _render(key: str = "doorbell") -> MagicMock:
     """Build a finished announcement render of CLIP_SECONDS."""
     render = MagicMock()
     render.key = key
+    # held by the announcement of the controller for as long as it runs
+    render.ref_count = 1
     render.duration = CLIP_SECONDS
     render.wait_finished = AsyncMock(return_value=CLIP_SECONDS)
 
@@ -145,6 +152,9 @@ def _make_player(
     player.player.active_group = None
     player.player.volume_level = volume_level
     player.player.volume_control = "native"
+    # the volume of the player is that of its Sendspin client
+    player.player.volume_control_for_output = MagicMock(return_value="native")
+    player.player.own_protocol = player
     player.player.logger = player.logger
     player.session_players = MagicMock(return_value=[player])
     player.api.group.clients = [_client()]
@@ -260,7 +270,14 @@ def test_no_mix_for_legacy_clients_or_an_unattached_protocol() -> None:
 # -- what the player reports and where its announcement goes ---------------------
 
 
-def _real_player(monkeypatch: pytest.MonkeyPatch, *, mixable: bool, volume: bool = True) -> Any:
+def _real_player(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    mixable: bool,
+    volume: bool = True,
+    playing: bool = False,
+    session_players: int = 1,
+) -> Any:
     """Build a real Sendspin player whose session does or does not mix announcements in."""
     player = _bare_player()
     player._player = cast(
@@ -269,10 +286,14 @@ def _real_player(monkeypatch: pytest.MonkeyPatch, *, mixable: bool, volume: bool
             name="Kitchen",
             volume_control="native" if volume else PLAYER_CONTROL_NONE,
             volume_level=30 if volume else None,
+            playback_state=PlaybackState.PLAYING if playing else PlaybackState.IDLE,
         ),
     )
     monkeypatch.setattr(
         announce, "announcement_session", lambda _player: object() if mixable else None
+    )
+    monkeypatch.setattr(
+        SendspinPlayer, "session_players", lambda _self: [object()] * session_players
     )
     return player
 
@@ -304,11 +325,42 @@ def test_player_without_a_volume_to_set_claims_no_volume(
     assert player.announcement_features == {AnnouncementFeature.COORDINATES_START}
 
 
-async def test_relay_is_the_fallback_while_the_mix_is_not_possible(
+def test_idle_speaker_that_keeps_its_audio_does_not_relay(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A speaker with a Home Assistant entity relays what cannot be mixed in, without volume."""
+    """Such a speaker is left to the controller, which plays the clip at the wanted volume."""
     player = _real_player(monkeypatch, mixable=False)
+    player.hass_sw_version = "2026.12.0 (Dec 17 2026, 09:30:00)"
+    player.set_hass_announce_entity(ENTITY_ID)
+
+    assert PlayerFeature.PLAY_ANNOUNCEMENT not in player.supported_features
+    assert player.announcement_features == {AnnouncementFeature.SUPPORTS_VOLUME}
+
+
+def test_speaker_announced_on_alone_among_others_relays(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """While it plays along with others, a speaker ducks by itself through Home Assistant."""
+    player = _real_player(monkeypatch, mixable=False, playing=True, session_players=2)
+    player.hass_sw_version = "2026.12.0 (Dec 17 2026, 09:30:00)"
+    player.set_hass_announce_entity(ENTITY_ID)
+
+    assert PlayerFeature.PLAY_ANNOUNCEMENT in player.supported_features
+    assert player.announcement_features == set()
+    # not once the others stopped playing, or without a Home Assistant entity
+    player._player.playback_state = PlaybackState.IDLE
+    assert PlayerFeature.PLAY_ANNOUNCEMENT not in player.supported_features
+    player._player.playback_state = PlaybackState.PLAYING
+    player.set_hass_announce_entity(None)
+    assert PlayerFeature.PLAY_ANNOUNCEMENT not in player.supported_features
+
+
+async def test_speaker_that_drops_its_audio_relays_what_cannot_be_mixed_in(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Firmware that drops its audio at a timed clear announces through Home Assistant."""
+    player = _real_player(monkeypatch, mixable=False)
+    player.hass_sw_version = "26.11.0 (ESPHome 2026.11.0b4)"
     hass = _hass_provider({})
     player.mass = cast("MusicAssistant", SimpleNamespace(get_provider=lambda _domain: hass))
     player.set_hass_announce_entity(ENTITY_ID)
@@ -368,7 +420,6 @@ async def test_volume_goes_up_in_the_lead_in_and_back_in_the_tail(
     ]
     assert overlay.clip_end_us == 500_000 + int(CLIP_SECONDS * 1_000_000)
     assert session.ended == [overlay]
-    assert player.provider.session_announcements == {}
 
 
 async def test_volume_commands_are_sent_the_output_delay_early(
@@ -412,7 +463,6 @@ async def test_members_of_a_group_share_one_mix_and_keep_their_own_volume(
 
     (overlay,) = session.overlays
     assert session.ended == [overlay]
-    assert provider.session_announcements == {}
     assert sorted(event for event in events if event[0] == "volume") == [
         ("volume", "pl_far", 40),
         ("volume", "pl_far", 50),
@@ -479,7 +529,6 @@ async def test_playback_that_stops_ends_the_announcement_and_restores_the_volume
         await asyncio.sleep(0)
 
     assert mass.players.cmd_volume_set.await_args_list[-1].args == ("pl_solo", 20)
-    assert player.provider.session_announcements == {}
 
 
 async def test_player_without_a_volume_to_set_mixes_without_volume_commands(
@@ -532,3 +581,170 @@ def test_volume_gain_follows_the_sendspin_volume_curve(
 
     assert announce._volume_gain(player, announce_level) == pytest.approx(gain)
     assert announce._volume_gain(player, None) == 1.0
+
+
+async def test_volume_is_put_back_after_the_clip_as_it_was_sent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A source that stalls keeps the announcement, and its volume, until the clip was sent."""
+    session = _FakeSession()
+    session.sends_audio = False
+    mass = _mass(_render())
+    player = _make_player("solo", session, mass, _provider(), volume_level=20)
+    events = _record_timeline(monkeypatch, mass)
+
+    call = asyncio.create_task(announce.play_announcement(player, _announcement(), 50))
+    for _ in range(20):
+        await asyncio.sleep(0)
+    (overlay,) = session.overlays
+    # only the first audio of the lead-in was sent before the source stalled
+    overlay.on_committed(0, START_US, 100_000)
+    for _ in range(20):
+        await asyncio.sleep(0)
+
+    assert events == [
+        ("hold", "", START_US + ANNOUNCEMENT_VOLUME_BUMP_DELAY_MS * 1000),
+        ("volume", "pl_solo", 50),
+    ]
+    assert not call.done()
+
+    # the rest is sent 7 s later than back to back
+    overlay.on_committed(100_000, START_US + 7_100_000, overlay.duration_us - 100_000)
+    await asyncio.wait_for(call, 1)
+
+    assert events[2:] == [
+        (
+            "hold",
+            "",
+            START_US + 7_000_000 + overlay.clip_end_us + ANNOUNCEMENT_VOLUME_RESTORE_PAD_MS * 1000,
+        ),
+        ("volume", "pl_solo", 20),
+    ]
+
+
+async def test_cancelled_call_leaves_the_announcement_to_the_other_players(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A call that is cancelled does not end the announcement for the rest of its session."""
+    session = _FakeSession()
+    session.sends_audio = False
+    mass = _mass(_render())
+    one, two = _make_group(session, mass, _provider(), "one", "two")
+    events = _record_timeline(monkeypatch, mass)
+    cancelled = asyncio.create_task(announce.play_announcement(one, _announcement(), 50))
+    waiting = asyncio.create_task(announce.play_announcement(two, _announcement(), 50))
+    for _ in range(20):
+        await asyncio.sleep(0)
+    (overlay,) = session.overlays
+
+    cancelled.cancel()
+    await asyncio.gather(cancelled, return_exceptions=True)
+    overlay.on_committed(0, START_US, overlay.duration_us)
+    await asyncio.wait_for(waiting, 1)
+
+    assert [event for event in events if event[0] == "volume"] == [
+        ("volume", "pl_two", 50),
+        ("volume", "pl_two", 20),
+    ]
+    assert session.ended == [overlay]
+
+
+async def test_call_that_comes_after_the_announcement_played_does_not_play_it_again(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A member whose call comes late heard the clip with the call of another member."""
+    session = _FakeSession()
+    mass = _mass(_render())
+    one, late = _make_group(session, mass, _provider(), "one", "late")
+    events = _record_timeline(monkeypatch, mass)
+
+    await announce.play_announcement(one, _announcement(), 50)
+    await announce.play_announcement(late, _announcement(), 50)
+
+    assert len(session.overlays) == 1
+    assert {player_id for kind, player_id, _ in events if kind == "volume"} == {"pl_one"}
+
+
+async def test_call_that_comes_while_the_clip_plays_joins_it() -> None:
+    """A member whose call comes after the clip started plays along, in the mix as it is."""
+    session = _FakeSession()
+    mass = _mass(_render())
+    now_us = START_US
+    one, late = _make_group(session, mass, _provider(lambda: now_us), "one", "late")
+    one.player.volume_level = 20
+    late.player.volume_level = 45
+
+    first = asyncio.create_task(announce.play_announcement(one, _announcement(), 50))
+    for _ in range(20):
+        await asyncio.sleep(0)
+    now_us = START_US + 1_000_000
+    joined = asyncio.create_task(announce.play_announcement(late, _announcement(), 50))
+    await asyncio.sleep(0.25)
+
+    (overlay,) = session.overlays
+    assert sorted(call.args for call in mass.players.cmd_volume_set.await_args_list) == [
+        ("pl_late", 50),
+        ("pl_one", 50),
+    ]
+    # the music under the clip stays as the first call placed it (20 -> 50)
+    music = np.full(48000 * 2, 0.5, dtype=np.float32).tobytes()
+    mixed = np.frombuffer(overlay.mix(music, 500_000, PCM_FORMAT), dtype="<f4")
+    duck = 10 ** (ANNOUNCEMENT_DUCK_DB / 20)
+    assert mixed[0] == pytest.approx(0.5 * duck / (50 / 20) ** 1.5 + 0.25, abs=1e-6)
+
+    overlay.cancel()
+    await asyncio.wait_for(asyncio.gather(first, joined), 1)
+
+
+async def test_next_announcement_with_the_same_audio_plays_again(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Once the audio of an announcement was let go, the same clip is a new announcement."""
+    session = _FakeSession()
+    first_render = _render()
+    mass = _mass(first_render)
+    player = _make_player("solo", session, mass, _provider())
+    _record_timeline(monkeypatch, mass)
+
+    await announce.play_announcement(player, _announcement(), None)
+    first_render.ref_count = 0
+    mass.streams.announcement_renderer.acquire = MagicMock(return_value=_render())
+    await announce.play_announcement(player, _announcement(), None)
+
+    assert len(session.overlays) == 2
+    assert len(player.provider.session_announcements) == 1
+
+
+async def test_volume_through_another_control_is_not_made_up_for_or_sent_early(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The curve and the output delay are those of the client, not of an amplifier."""
+    session = _FakeSession()
+    mass = _mass(_render())
+    player = _make_player(
+        "solo", session, mass, _provider(), volume_level=20, output_delay_us=5_000_000
+    )
+    player.player.volume_control_for_output = MagicMock(return_value="media_player.amplifier")
+    events = _record_timeline(monkeypatch, mass)
+
+    await announce.play_announcement(player, _announcement(), 50)
+
+    (overlay,) = session.overlays
+    assert events == [
+        ("hold", "", START_US + ANNOUNCEMENT_VOLUME_BUMP_DELAY_MS * 1000),
+        ("volume", "pl_solo", 50),
+        (
+            "hold",
+            "",
+            START_US + overlay.clip_end_us + ANNOUNCEMENT_VOLUME_RESTORE_PAD_MS * 1000,
+        ),
+        ("volume", "pl_solo", 20),
+    ]
+    # the music under the clip gets the plain duck
+    music = np.full(48000 * 2, 0.5, dtype=np.float32).tobytes()
+    mixed = np.frombuffer(overlay.mix(music, 500_000, PCM_FORMAT), dtype="<f4")
+    assert mixed[0] == pytest.approx(0.5 * 10 ** (ANNOUNCEMENT_DUCK_DB / 20) + 0.25, abs=1e-6)
+    # neither does the native volume of a device this client is only an output of
+    player.player.volume_control_for_output = MagicMock(return_value="native")
+    player.player.own_protocol = MagicMock()
+    assert announce._volume_gain(player, 50) == 1.0

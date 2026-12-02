@@ -16,7 +16,9 @@ from uuid import uuid4
 import numpy as np
 import pytest
 from aiosendspin.server.push_stream import MAIN_CHANNEL
+from music_assistant_models.enums import ContentType
 from music_assistant_models.errors import PlayerCommandFailed
+from music_assistant_models.media_items.audio_format import AudioFormat
 
 from music_assistant.helpers.announcements import (
     ANNOUNCEMENT_DUCK_DB,
@@ -32,6 +34,7 @@ from tests.providers.sendspin.test_dsp_channel_alignment import (
     PCM_FORMAT,
     SAMPLE_RATE,
     SLICE_FRAMES,
+    _FifoFFMpeg,
     _SessionHarness,
 )
 
@@ -60,8 +63,10 @@ def _clip(frames: int = CLIP_FRAMES) -> bytes:
     return np.full(frames * 2, CLIP_LEVEL, dtype=np.float32).tobytes()
 
 
-def _overlay(key: str = "clip", frames: int = CLIP_FRAMES) -> AnnouncementOverlay:
-    return AnnouncementOverlay(key, _clip(frames), PCM_FORMAT)
+def _overlay(
+    frames: int = CLIP_FRAMES, volume_gains: tuple[float, ...] = ()
+) -> AnnouncementOverlay:
+    return AnnouncementOverlay(_clip(frames), PCM_FORMAT, volume_gains)
 
 
 def _left(pcm: bytes) -> np.ndarray:
@@ -69,12 +74,56 @@ def _left(pcm: bytes) -> np.ndarray:
     return np.frombuffer(pcm, dtype="<f4")[::2]
 
 
+class _BoundedFFMpeg(_FifoFFMpeg):
+    """Identity DSP that takes no more input while its output is not read, like a real ffmpeg."""
+
+    def __init__(self, capacity: int) -> None:
+        super().__init__(None, yielding_writes=False)
+        self._capacity = capacity
+        self._unread = 0
+        self._room = asyncio.Event()
+
+    async def write(self, data: bytes) -> None:
+        while self._unread >= self._capacity and not self._closed:
+            self._room.clear()
+            await self._room.wait()
+        self._unread += len(data)
+        await super().write(data)
+
+    async def read(self, n: int) -> bytes:
+        return self._taken(await super().read(n))
+
+    async def readexactly(self, n: int) -> bytes:
+        return self._taken(await super().readexactly(n))
+
+    async def close(self) -> None:
+        await super().close()
+        self._room.set()
+
+    def _taken(self, data: bytes) -> bytes:
+        self._unread -= len(data)
+        self._room.set()
+        return data
+
+
 class _MixHarness(_SessionHarness):
     """A session harness whose source stays within full scale."""
 
-    def __init__(self, monkeypatch: pytest.MonkeyPatch, dsp_ids: set[str] | None = None) -> None:
+    def __init__(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        dsp_ids: set[str] | None = None,
+        *,
+        dsp_capacity_slices: int | None = None,
+    ) -> None:
         super().__init__(monkeypatch, dsp_ids or set())
         cast("MagicMock", self.session.player).api.group.clients = []
+        if dsp_capacity_slices is not None:
+            monkeypatch.setattr(
+                self.session,
+                "_create_member_ffmpeg",
+                lambda _params: _BoundedFFMpeg(dsp_capacity_slices * SLICE_FRAMES * 8),
+            )
         self.dsp_channel: UUID | None = None
         if dsp_ids:
             # the cache of the DSP channel is what the tests read its audio from
@@ -107,7 +156,7 @@ class _MixHarness(_SessionHarness):
         """Mix an announcement in and return the server-clock time it starts at."""
         assert self.session.mix_announcement(overlay)
         await self.commit(commits)
-        start_us = await asyncio.wait_for(overlay.started, 1)
+        start_us = await asyncio.wait_for(overlay.wait_started(), 1)
         assert start_us is not None
         return start_us
 
@@ -194,9 +243,7 @@ async def test_music_under_the_clip_makes_up_for_the_volume_change(
     volume_gains: list[float], music_gain: float
 ) -> None:
     """The music keeps the duck level on the player whose volume changes least."""
-    overlay = _overlay()
-    for volume_gain in volume_gains:
-        overlay.add_volume_gain(volume_gain)
+    overlay = _overlay(volume_gains=tuple(volume_gains))
     overlay.start(0)
     music = np.full(OVERLAY_FRAMES, 0.5, dtype=np.float32)
 
@@ -210,18 +257,48 @@ async def test_overlay_knows_its_start_and_end_from_the_audio_sent() -> None:
     """The overlay starts and ends at the server-clock time of the audio that holds it."""
     overlay = _overlay()
     overlay.start(250_000)
+    started = asyncio.create_task(overlay.wait_started())
 
     overlay.on_committed(0, 5_000_000, 200_000)
-    assert not overlay.started.done()
+    await asyncio.sleep(0)
+    assert not started.done()
     # sent 30 ms later than back to back, so the start moves along
     overlay.on_committed(200_000, 5_230_000, 100_000)
 
-    assert await overlay.started == 5_280_000
+    assert await started == 5_280_000
     end_offset_us = overlay.end_offset_us
     assert end_offset_us == 250_000 + overlay.duration_us
-    overlay.on_committed(end_offset_us - 50_000, 9_000_000, 100_000)
-    now_us = 9_000_000
-    await asyncio.wait_for(overlay.wait_ended(lambda: now_us + 50_000), 1)
+    overlay.on_committed(300_000, 5_330_000, end_offset_us - 300_000)
+    assert await overlay.wait_clip_ended() == 5_280_000 + overlay.clip_end_us
+    now_us = 5_280_000 + overlay.duration_us
+    await asyncio.wait_for(overlay.wait_ended(lambda: now_us), 1)
+
+
+async def test_overlay_of_a_source_that_stalls_ends_with_the_audio_that_was_sent() -> None:
+    """A source that stalls after the lead-in does not end the overlay before its clip."""
+    overlay = _overlay()
+    overlay.start(0)
+    now_us = 1_000_000
+    overlay.on_committed(0, now_us, 100_000)
+    assert await overlay.wait_started() == 1_000_000
+    clip_ended = asyncio.create_task(overlay.wait_clip_ended())
+    ended = asyncio.create_task(overlay.wait_ended(lambda: now_us))
+
+    # the clock passes where the overlay would have ended, while no more audio was sent
+    now_us = 1_000_000 + overlay.duration_us + 5_000_000
+    await asyncio.sleep(0.05)
+    assert not clip_ended.done()
+    assert not ended.done()
+
+    # the source is back: the rest is sent, 7 s later than back to back
+    now_us = 8_000_000 + overlay.duration_us - 50_000
+    overlay.on_committed(100_000, 8_100_000, overlay.duration_us - 100_000)
+    assert await clip_ended == 8_000_000 + overlay.clip_end_us
+    await asyncio.sleep(0)
+    # it ends when the clock reaches the end of the audio as it was sent
+    assert not ended.done()
+    now_us = 8_000_000 + overlay.duration_us
+    await asyncio.wait_for(ended, 1)
 
 
 async def test_cancelled_overlay_ends_every_wait() -> None:
@@ -233,9 +310,40 @@ async def test_cancelled_overlay_ends_every_wait() -> None:
     overlay.cancel()
 
     assert await asyncio.wait_for(waiting, 1) is False
-    assert await overlay.started is None
+    assert await overlay.wait_started() is None
+    assert await overlay.wait_clip_ended() is None
     await asyncio.wait_for(overlay.wait_ended(lambda: 0), 1)
     await asyncio.wait_for(overlay.wait_placed(), 1)
+
+
+async def test_a_cancelled_wait_leaves_the_other_waits_alone() -> None:
+    """A caller that is cancelled while it waits does not end the wait of another caller."""
+    overlay = _overlay()
+    overlay.start(0)
+    cancelled = asyncio.create_task(overlay.wait_started())
+    waiting = asyncio.create_task(overlay.wait_started())
+    await asyncio.sleep(0)
+
+    cancelled.cancel()
+    await asyncio.gather(cancelled, return_exceptions=True)
+    overlay.on_committed(0, 2_000_000, 100_000)
+
+    assert await asyncio.wait_for(waiting, 1) == 2_000_000
+
+
+async def test_audio_around_the_overlay_keeps_its_headroom() -> None:
+    """Only the mixed range is limited to full scale, not the audio before and after it."""
+    overlay = _overlay()
+    overlay.start(100_000)
+    frames = 4 * SAMPLE_RATE
+    loud = np.full(frames, 1.5, dtype=np.float32)
+
+    mixed = _left(overlay.mix(np.repeat(loud, 2).tobytes(), 0, PCM_FORMAT))
+
+    start = SAMPLE_RATE // 10
+    assert mixed[start - 1] == 1.5
+    assert mixed[start + OVERLAY_FRAMES] == 1.5
+    assert mixed[start : start + OVERLAY_FRAMES].max() <= 1.0
 
 
 async def test_announcement_is_mixed_into_audio_that_was_sent_ahead(
@@ -296,7 +404,7 @@ async def test_live_source_starts_the_announcement_with_the_next_audio(
 
         cleared.assert_not_awaited()
         # the audio sent before the call plays out as it was
-        assert await overlay.started == first_us + 100_000
+        assert await overlay.wait_started() == first_us + 100_000
         _, mixed = harness.timeline()
         music = _music(0, len(mixed))
         np.testing.assert_array_equal(mixed[:SLICE_FRAMES], music[:SLICE_FRAMES])
@@ -351,8 +459,8 @@ async def test_refused_cut_with_much_audio_sent_ahead_fails_the_announcement(
         await harness.commit(10)
 
         with pytest.raises(PlayerCommandFailed, match="cannot be replaced"):
-            await overlay.started
-        assert harness.session.announcement is None
+            await overlay.wait_started()
+        assert harness.session._announcement is None
         # the music plays on as it was
         _, after = harness.timeline()
         np.testing.assert_array_equal(after[: len(before)], before)
@@ -403,7 +511,7 @@ async def test_announcement_plays_on_after_the_last_audio(
         await harness.finish()
 
         first_us, mixed = harness.timeline()
-        start_us = await overlay.started
+        start_us = await overlay.wait_started()
         assert start_us is not None
         start = (start_us - first_us) * SAMPLE_RATE // 1_000_000
         music_frames = 20 * SLICE_FRAMES
@@ -436,7 +544,7 @@ async def test_playback_that_stops_cancels_the_announcement(
 
         assert overlay.cancelled
         assert await asyncio.wait_for(waiting, 1) is False
-        assert harness.session.announcement is None
+        assert harness.session._announcement is None
         assert not harness.session.can_mix_announcement()
     finally:
         await harness.close()
@@ -448,12 +556,221 @@ async def test_one_announcement_at_a_time(monkeypatch: pytest.MonkeyPatch) -> No
     try:
         await harness.start()
         await harness.commit(50)
-        first = _overlay("first")
+        first = _overlay()
         await harness.announce(first, commits=5)
 
-        assert not harness.session.mix_announcement(_overlay("second"))
+        assert not harness.session.mix_announcement(_overlay())
         harness.session.end_announcement(first)
 
-        assert harness.session.mix_announcement(_overlay("second"))
+        assert harness.session.mix_announcement(_overlay())
+    finally:
+        await harness.close()
+
+
+async def test_chunk_queued_while_the_member_dsp_starts_over_is_not_lost(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A chunk the producer queues just before the member DSP starts over reaches it too."""
+    harness = _MixHarness(monkeypatch, dsp_ids={LEADER_ID})
+    try:
+        await harness.start(source_limit=40)
+        await harness.commit(30)
+        assert harness.dsp_channel is not None
+        take_lock = harness.session._take_dsp_feed_lock
+
+        async def take_lock_after_the_producer_queued_a_chunk() -> None:
+            harness.allow_source(41)
+            await harness.settle()
+            await take_lock()
+
+        monkeypatch.setattr(
+            harness.session, "_take_dsp_feed_lock", take_lock_after_the_producer_queued_a_chunk
+        )
+
+        assert harness.session.mix_announcement(_overlay())
+        await harness.commit(3)
+        harness.allow_source(None)
+        await harness.commit(60)
+
+        _, main = harness.timeline()
+        _, dsp = harness.timeline(harness.dsp_channel)
+        assert len(dsp) == len(main)
+        np.testing.assert_array_equal(dsp, main)
+    finally:
+        await harness.close()
+
+
+async def test_member_dsp_that_waits_for_its_output_to_be_read_starts_over(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A producer held up by a DSP process that takes no more input does not block the mix."""
+    harness = _MixHarness(monkeypatch, dsp_ids={LEADER_ID}, dsp_capacity_slices=10)
+    try:
+        await harness.start()
+        await harness.commit(50)
+        assert harness.dsp_channel is not None
+
+        await harness.announce(_overlay(), commits=80)
+
+        _, main = harness.timeline()
+        _, dsp = harness.timeline(harness.dsp_channel)
+        assert len(dsp) == len(main)
+        np.testing.assert_array_equal(dsp, main)
+    finally:
+        await harness.close()
+
+
+async def test_next_item_replaced_while_the_member_dsp_starts_over(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Dropping the item sent ahead does not wait for the DSP to take the dropped audio."""
+    harness = _MixHarness(monkeypatch, dsp_ids={LEADER_ID}, dsp_capacity_slices=10)
+    session = harness.session
+    try:
+        await harness.start()
+        await harness.commit(60)
+        assert harness.dsp_channel is not None
+        # a second item was sent ahead, which starts 4 s into the session audio
+        item_offset_us = 4_000_000
+        session._item_starts.append((item_offset_us, MagicMock()))
+        cast("MagicMock", session.player).mass.streams.audio.fade_pending.return_value = False
+        assert session.mix_announcement(_overlay())
+        # the audio is sent again, and the DSP takes it as fast as its output is read
+        await harness.commit(3)
+        assert session._dsp_refeed_task is not None
+        assert not session._dsp_refeed_task.done()
+
+        assert await session.replace_next_media(MagicMock())
+        for _ in range(200):
+            if session._replacement is None:
+                break
+            harness.commit_permits.release()
+            await harness.settle()
+
+        assert session._replacement is None, "the cut waits for audio that was dropped"
+        _, main = harness.timeline()
+        _, dsp = harness.timeline(harness.dsp_channel)
+        # the audio before the dropped item went out on both channels, the same on each
+        assert len(main) == item_offset_us * SAMPLE_RATE // 1_000_000
+        assert len(dsp) == len(main)
+        np.testing.assert_array_equal(dsp, main)
+    finally:
+        await harness.close()
+
+
+async def test_cut_refused_before_the_next_item_is_made_at_that_item(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A player that changes format with the next item takes the announcement from there."""
+    harness = _MixHarness(monkeypatch)
+    try:
+        await harness.start()
+        await harness.commit(50)
+        first_us, before = harness.timeline()
+        item_offset_us = 2_500_000
+        harness.session._item_starts.append((item_offset_us, MagicMock()))
+        item_start_us = first_us + item_offset_us
+        clear_from = harness.push_stream.clear_from
+        asked: list[int] = []
+
+        async def refuse_before_the_item(timestamp_us: int) -> bool:
+            asked.append(timestamp_us)
+            return timestamp_us >= item_start_us and await clear_from(timestamp_us)
+
+        monkeypatch.setattr(harness.push_stream, "clear_from", refuse_before_the_item)
+
+        start_us = await harness.announce(_overlay())
+
+        assert start_us == item_start_us
+        # the earliest cut first, then the start of the item: nothing in between
+        assert len(asked) == 2
+        assert asked[0] < item_start_us == asked[1]
+        _, mixed = harness.timeline()
+        start = item_offset_us * SAMPLE_RATE // 1_000_000
+        np.testing.assert_array_equal(mixed[:start], before[:start])
+        np.testing.assert_allclose(
+            mixed[start : start + OVERLAY_FRAMES],
+            _expected_mix(_music(start, OVERLAY_FRAMES)),
+            atol=1e-6,
+        )
+    finally:
+        await harness.close()
+
+
+async def test_audio_in_an_earlier_format_is_not_sent_again(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """After a format switch the announcement starts with the audio in the new format."""
+    harness = _MixHarness(monkeypatch)
+    session = harness.session
+    try:
+        await harness.start()
+        await harness.commit(50)
+        first_us, before = harness.timeline()
+        earlier_format = AudioFormat(
+            content_type=ContentType.PCM_F32LE, sample_rate=44100, bit_depth=32, channels=2
+        )
+        switch_offset_us = 2_500_000
+        for chunk in session._history:
+            if chunk.start_time_us - chunk.timeline_start_us < switch_offset_us:
+                chunk.pcm_format = earlier_format
+        cleared = AsyncMock(wraps=harness.push_stream.clear_from)
+        monkeypatch.setattr(harness.push_stream, "clear_from", cleared)
+
+        # audio kept from before the switch does not keep the announcement out
+        assert session.can_mix_announcement()
+        start_us = await harness.announce(_overlay())
+
+        assert start_us == first_us + switch_offset_us
+        cleared.assert_awaited_once_with(start_us)
+        _, mixed = harness.timeline()
+        start = switch_offset_us * SAMPLE_RATE // 1_000_000
+        np.testing.assert_array_equal(mixed[:start], before[:start])
+        # right after a switch, before any audio in the new format was sent, there is none
+        session._history[-1].pcm_format = earlier_format
+        assert not session.can_mix_announcement()
+    finally:
+        await harness.close()
+
+
+async def test_announcement_withdrawn_before_it_was_placed_lets_the_audio_end(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An announcement nobody plays any more does not keep the end of the audio waiting."""
+    harness = _MixHarness(monkeypatch)
+    try:
+        await harness.start(source_limit=20)
+        await harness.commit(10)
+        overlay = _overlay()
+        assert harness.session.mix_announcement(overlay)
+        # the source ends: the producer waits for the announcement to be placed
+        harness.end_source()
+        await harness.settle()
+
+        harness.session.end_announcement(overlay)
+        await harness.finish()
+
+        assert not overlay.pending
+        assert await overlay.wait_started() is None
+        _, audio = harness.timeline()
+        np.testing.assert_array_equal(audio, _music(0, 20 * SLICE_FRAMES))
+    finally:
+        await harness.close()
+
+
+async def test_session_without_member_dsp_restarts_nothing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Without a member DSP process there is nothing to start over for an announcement."""
+    harness = _MixHarness(monkeypatch)
+    try:
+        await harness.start()
+        await harness.commit(50)
+        restart = AsyncMock(wraps=harness.session._restart_member_pipelines)
+        monkeypatch.setattr(harness.session, "_restart_member_pipelines", restart)
+
+        await harness.announce(_overlay())
+
+        restart.assert_not_awaited()
     finally:
         await harness.close()

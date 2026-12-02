@@ -25,13 +25,21 @@ ENTITY_ID = "media_player.kitchen_speaker"
 
 
 def _player(*, player_id: str = MAC, hello_mac: str | None = None) -> SendspinPlayer:
+    """Build an ESPHome speaker on firmware that drops its audio at a timed clear."""
     player = SendspinPlayer.__new__(SendspinPlayer)
     player._protocol_id = player_id
     player._player = None
     player.api = cast(
         "SendspinClient",
         SimpleNamespace(
-            info_or_none=SimpleNamespace(device_info=SimpleNamespace(mac_address=hello_mac))
+            info_or_none=SimpleNamespace(
+                device_info=SimpleNamespace(
+                    mac_address=hello_mac,
+                    manufacturer="ESPHome",
+                    product_name="kitchen-speaker",
+                    software_version="2026.11.1",
+                )
+            )
         ),
     )
     player._cache = {}

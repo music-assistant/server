@@ -84,7 +84,7 @@ def keeps_audio_at_timed_clear(
             continue
         if entry.fixed_in is None:
             return False
-        # a version that does not read as a release (a development build) is taken to keep it
+        # a version that does not read as one is taken to keep it
         version = _parse_version(software_version)
         return version is None or version >= entry.fixed_in
     return True
@@ -103,7 +103,7 @@ def _esphome_version(hass_sw_version: str) -> tuple[int, int, int] | None:
 
 
 def _parse_version(version: str) -> tuple[int, int, int] | None:
-    """Return a release version as numbers, None for anything else (such as a development build)."""
-    if match := _VERSION.fullmatch(version):
+    """Return the release a version starts with as numbers: a beta counts as its release."""
+    if match := _VERSION.match(version):
         return int(match.group(1)), int(match.group(2)), int(match.group(3))
     return None

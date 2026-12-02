@@ -1285,12 +1285,11 @@ class SendspinProvider(AudioSourceMixin, PlayerProvider):
         """
         if self.is_silent_client(client.client_id):
             return True
-        protocol = self.get_protocol(client.client_id)
+        if isinstance(protocol := self.get_protocol(client.client_id), SendspinPlayer):
+            return protocol.keeps_audio_at_timed_clear
+        # a speaker of a multi-channel player, which is no protocol of its own
         info = client.info_or_none
-        return keeps_audio_at_timed_clear(
-            info.device_info if info is not None else None,
-            protocol.hass_sw_version if isinstance(protocol, SendspinPlayer) else None,
-        )
+        return keeps_audio_at_timed_clear(info.device_info if info is not None else None)
 
     def is_silent_client(self, client_id: str) -> bool:
         """

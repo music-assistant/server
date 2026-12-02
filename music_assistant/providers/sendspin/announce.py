@@ -13,9 +13,11 @@ player that announces. A group announcement arrives as one call per member; the 
 share the mix of their session, each sets the volume of its own player, and sessions
 that play for one group start the clip at one shared instant.
 
-A player plays audio its output delay before its timestamp and changes its volume when
-the command arrives, so each volume command is sent that much before the audio it is
-meant for.
+A client plays audio its output delay before its timestamp and changes its volume when
+the command arrives, so a volume command for a client is sent that much before the audio
+it is meant for. The music under the clip is turned down further by what the volume
+change adds. Both only hold for the volume of the client itself: a volume that goes
+through another control is set at the time of the audio, without making up for it.
 """
 
 from __future__ import annotations
@@ -24,14 +26,14 @@ import asyncio
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, cast
 
-from music_assistant_models.constants import PLAYER_CONTROL_NONE
+from music_assistant_models.constants import PLAYER_CONTROL_NATIVE, PLAYER_CONTROL_NONE
 from music_assistant_models.errors import PlayerCommandFailed
 
 from music_assistant.helpers.announcements import (
     ANNOUNCEMENT_VOLUME_BUMP_DELAY_MS,
     ANNOUNCEMENT_VOLUME_RESTORE_PAD_MS,
-    announcement_volume_around_clip,
     announcement_volume_levels,
+    apply_announcement_volume,
     restore_announcement_volume,
     shared_announcement_instant,
 )
@@ -56,15 +58,16 @@ _VOLUME_CURVE_EXPONENT = 1.5
 class SessionAnnouncement:
     """One announcement on a playback session, shared by the players it is played for."""
 
+    # the audio of the announcement, which lives as long as anything plays it
+    render: AnnouncementRender
     # how much louder each of those players plays for it, as amplitude
     volume_gains: list[float] = field(default_factory=list)
+    # the calls that play it now
     users: int = 0
     # places the clip in the session audio
-    overlay: asyncio.Task[AnnouncementOverlay] | None = None
-
-
-class _PlaybackStopped(Exception):
-    """The audio the announcement plays over stopped."""
+    placing: asyncio.Task[AnnouncementOverlay] | None = None
+    # it played, or was given up: a call that comes for it now has nothing left to play
+    over: bool = False
 
 
 async def play_announcement(
@@ -171,34 +174,30 @@ async def _announce_over_session(
             f"Cannot announce on {player.display_name}: "
             "there is no playback of its own to mix the announcement into"
         )
+    shared = _session_announcement(provider, session, render)
+    if shared.over:
+        # the call for another player of the session had every player play it
+        return
     if not volume_can_be_set(player):
         volume_level = None
-    key = (session.player.protocol_id, render.key)
-    shared = provider.session_announcements.setdefault(key, SessionAnnouncement())
     shared.users += 1
     shared.volume_gains.append(_volume_gain(player, volume_level))
-    if (placing := shared.overlay) is None:
-        placing = shared.overlay = asyncio.create_task(
+    if (placing := shared.placing) is None:
+        placing = shared.placing = asyncio.create_task(
             _place_overlay(player, session, render, shared)
         )
     bumped: dict[str, int] = {}
     try:
         # shielded: the mix serves every player the announcement is played for
         overlay = await asyncio.shield(placing)
-        if (start_us := await overlay.started) is None:
+        if (start_us := await overlay.wait_started()) is None:
             return
         player.logger.info(
             "Playing an announcement on %s, mixed into its playback", player.display_name
         )
-        now_us = provider.server_api.clock.now_us
-        try:
-            if volume_level is not None:
-                await _volume_around_clip(player, overlay, start_us, volume_level, bumped)
-            await overlay.wait_ended(now_us)
-        except _PlaybackStopped:
-            player.logger.debug(
-                "The playback of %s stopped during its announcement", player.display_name
-            )
+        if volume_level is not None:
+            await _volume_around_clip(player, overlay, start_us, volume_level, bumped)
+        await overlay.wait_ended(provider.server_api.clock.now_us)
     finally:
         if bumped:
             # A failed or cancelled announcement leaves the music playing, so whatever the
@@ -206,13 +205,38 @@ async def _announce_over_session(
             # task, since an await here is cancelled along with this one.
             player.mass.create_task(restore_announcement_volume(player.mass, bumped, player.logger))
         shared.users -= 1
-        if shared.users == 0:
-            if provider.session_announcements.get(key) is shared:
-                del provider.session_announcements[key]
+        if shared.users == 0 and (
+            placing.cancelled() or not placing.done() or not placing.exception()
+        ):
+            # A failed placing stays, so a call that comes later fails like this one.
+            shared.over = True
+            shared.placing = None
             if not placing.done():
                 placing.cancel()
-            elif not placing.cancelled() and placing.exception() is None:
+            elif not placing.cancelled():
                 session.end_announcement(placing.result())
+
+
+def _session_announcement(
+    provider: SendspinProvider, session: SendspinPlaybackSession, render: AnnouncementRender
+) -> SessionAnnouncement:
+    """
+    Return what the players of a session share for an announcement.
+
+    The calls for the members of a group come in one by one, also after the clip started
+    or ended, and all get the same one for as long as the audio of the announcement lives.
+
+    :param provider: The Sendspin provider.
+    :param session: The session the announcement is mixed into.
+    :param render: The render of the announcement.
+    """
+    announcements = provider.session_announcements
+    for key in [key for key, shared in announcements.items() if shared.render.ref_count <= 0]:
+        del announcements[key]
+    key = (session.player.protocol_id, render.key)
+    if (shared := announcements.get(key)) is None or shared.render is not render:
+        shared = announcements[key] = SessionAnnouncement(render)
+    return shared
 
 
 async def _place_overlay(
@@ -232,11 +256,10 @@ async def _place_overlay(
     """
     pcm_format = session.pcm_format
     clip = b"".join([chunk async for chunk in render.get_stream(pcm_format)])
-    overlay = AnnouncementOverlay(render.key, clip, pcm_format)
-    # read only now: every call for this announcement registered its player by then, and
-    # rendering the clip must not eat into the lead of the shared instant
-    for volume_gain in shared.volume_gains:
-        overlay.add_volume_gain(volume_gain)
+    # The volume gains are read only now, when every call that came with this one has
+    # registered its player. A call that comes later leaves the mix as it is.
+    overlay = AnnouncementOverlay(clip, pcm_format, shared.volume_gains)
+    # after the clip was rendered, which must not eat into the lead of the shared instant
     overlay.not_before_us = _shared_instant_us(player, render.key)
     if not session.mix_announcement(overlay):
         raise PlayerCommandFailed(
@@ -313,6 +336,9 @@ def _volume_gain(player: SendspinPlayer, volume_level: int | None) -> float:
     :param player: The player the announcement targets.
     :param volume_level: The announcement volume level, None when the volume stays.
     """
+    if not _volume_is_of_client(player):
+        # the curve of another control is not known, so nothing is made up for
+        return 1.0
     levels = announcement_volume_levels(player.mass, player.player, volume_level)
     if levels is None:
         return 1.0
@@ -321,6 +347,20 @@ def _volume_gain(player: SendspinPlayer, volume_level: int | None) -> float:
         # silent before, so the music stays silent under the clip
         return float("inf") if announce_level > 0 else 1.0
     return float((announce_level / prev_level) ** _VOLUME_CURVE_EXPONENT)
+
+
+def _volume_is_of_client(player: SendspinPlayer) -> bool:
+    """
+    Return whether the volume of the player is that of its Sendspin client.
+
+    :param player: The player the announcement targets.
+    """
+    if (target := player.player) is None:
+        return False
+    volume_control = target.volume_control_for_output(player.protocol_id)
+    if volume_control == PLAYER_CONTROL_NATIVE:
+        return target.own_protocol is player
+    return bool(volume_control == player.protocol_id)
 
 
 async def _volume_around_clip(
@@ -333,33 +373,27 @@ async def _volume_around_clip(
     """
     Move the volume of the player to the announcement level and back.
 
+    Returns early when the audio the announcement plays over stops.
+
     :param player: The player the announcement targets.
     :param overlay: The announcement in the session audio.
     :param start_us: The server-clock time the lead-in of the clip starts at.
     :param volume_level: The announcement volume level.
     :param bumped: Mapping that tracks which players still need restoring.
-    :raises _PlaybackStopped: If the audio the announcement plays over stopped.
     """
     assert player.player is not None  # guaranteed by volume_can_be_set
     provider = cast("SendspinProvider", player.provider)
     now_us = provider.server_api.clock.now_us
-
-    async def hold_until(instant_us: float) -> None:
-        if not await overlay.wait_until(int(instant_us), now_us):
-            raise _PlaybackStopped
-
-    # the player plays this much before its timestamps, and changes its volume on arrival
-    output_delay_us = player.output_delay_us
-    await announcement_volume_around_clip(
-        player.mass,
-        [player.player],
-        volume_level,
-        bumped,
-        hold_until,
-        start_us + ANNOUNCEMENT_VOLUME_BUMP_DELAY_MS * 1000 - output_delay_us,
-        start_us
-        + overlay.clip_end_us
-        + ANNOUNCEMENT_VOLUME_RESTORE_PAD_MS * 1000
-        - output_delay_us,
-        player.logger,
-    )
+    # a client plays this much before its timestamps, and changes its volume on arrival
+    early_us = player.output_delay_us if _volume_is_of_client(player) else 0
+    if not await overlay.wait_until(
+        start_us + ANNOUNCEMENT_VOLUME_BUMP_DELAY_MS * 1000 - early_us, now_us
+    ):
+        return
+    await apply_announcement_volume(player.mass, [player.player], volume_level, bumped)
+    # put back after the clip as it was sent: a source that stalls moves its end
+    if (clip_end_us := await overlay.wait_clip_ended()) is None or not await overlay.wait_until(
+        clip_end_us + ANNOUNCEMENT_VOLUME_RESTORE_PAD_MS * 1000 - early_us, now_us
+    ):
+        return
+    await restore_announcement_volume(player.mass, bumped, player.logger)

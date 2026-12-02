@@ -26,8 +26,13 @@ def _info(
         (_info("ESPHome", "kitchen-speaker", "2025.12.0"), False),
         (_info("ESPHome", "kitchen-speaker", "2026.12.0"), True),
         (_info("ESPHome", "kitchen-speaker", "2027.1.3"), True),
-        # a development build tells nothing about what it holds
+        # a beta or a development build counts as the release it leads up to
+        (_info("ESPHome", "kitchen-speaker", "2026.11.0b4"), False),
+        (_info("ESPHome", "kitchen-speaker", "2026.12.0b1"), True),
         (_info("ESPHome", "kitchen-speaker", "2026.12.0-dev"), True),
+        (_info("ESPHome", "kitchen-speaker", "2026.12.0-dev20261201"), True),
+        # a version that does not read as one tells nothing
+        (_info("ESPHome", "kitchen-speaker", "custom"), True),
         (_info("ESPHome", "kitchen-speaker", None), True),
         # sendspin-cli reports the version of its client library
         (_info(None, "Linux", "aiosendspin 10.2.2"), False),
@@ -59,9 +64,14 @@ def test_clients_known_to_drop_their_audio(
     [
         ("2026.11.1 (Nov 20 2026, 12:00:00)", False),
         ("2026.12.0 (Dec 17 2026, 09:30:00)", True),
+        ("2026.11.0b4 (Nov 20 2026, 12:00:00)", False),
         # a device with a project of its own
         ("25.11.0 (ESPHome 2026.11.2)", False),
         ("25.12.1 (ESPHome 2026.12.0)", True),
+        # a beta or a development build counts as the release it leads up to
+        ("26.11.0 (ESPHome 2026.11.0b4)", False),
+        ("26.12.0 (ESPHome 2026.12.0b1)", True),
+        ("26.12.0 (ESPHome 2026.12.0-dev20261201)", True),
     ],
 )
 def test_esphome_version_home_assistant_knows_decides(
@@ -78,4 +88,4 @@ def test_esphome_version_home_assistant_knows_decides(
 def test_unreadable_home_assistant_version_falls_back_to_the_hello() -> None:
     """A version Home Assistant reports in another form leaves the hello to decide."""
     assert not keeps_audio_at_timed_clear(_info("ESPHome", "speaker", "2026.11.1"), "unknown")
-    assert keeps_audio_at_timed_clear(_info("ESPHome", "speaker", "2026.12.0"), "2026.12.0b3")
+    assert keeps_audio_at_timed_clear(_info("ESPHome", "speaker", "2026.12.0"), "unknown")

@@ -23,7 +23,7 @@ from music_assistant.helpers.announcements import (
 from music_assistant.helpers.audio import resample_pcm_audio
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Iterable
 
     from music_assistant_models.media_items.audio_format import AudioFormat
 
@@ -36,31 +36,39 @@ class AnnouncementOverlay:
     One announcement clip, placed in the audio of a playback session.
 
     The session starts it at an offset in its audio and tells it which audio it sent, so
-    the overlay knows the server-clock time it starts and ends at.
+    the overlay knows the server-clock time its parts play at.
     """
 
-    def __init__(self, key: str, clip: bytes, pcm_format: AudioFormat) -> None:
+    def __init__(
+        self, clip: bytes, pcm_format: AudioFormat, volume_gains: Iterable[float] = ()
+    ) -> None:
         """
         Initialize the overlay. The session starts it.
 
-        :param key: Identity of the announcement audio.
+        The music under the clip is turned down further by the smallest volume gain, so it
+        keeps the duck level on that player and is never quieter than that on another.
+
         :param clip: The announcement audio, as 32-bit float PCM.
         :param pcm_format: The format of the clip, which is that of the session audio.
+        :param volume_gains: For each player that plays the announcement, the amplitude its
+            volume change multiplies its audio by: 1.0 for a volume that stays as it is.
         """
-        self.key = key
         self.pcm_format = pcm_format
         # server-clock time the session may not start the overlay before
         self.not_before_us: int | None = None
-        # the announcement calls that play this overlay
-        self.users = 0
         self.start_offset_us: int | None = None
-        # server-clock time the lead-in starts at, known once that audio was sent; None
-        # when the session audio stopped before that
-        self.started: asyncio.Future[int | None] = asyncio.get_running_loop().create_future()
         self._clip = _to_frames(clip, pcm_format)
-        self._music_gain = 10 ** (ANNOUNCEMENT_DUCK_DB / 20)
-        self._volume_gains: list[float] = []
-        self._end_us: int | None = None
+        duck = 10 ** (ANNOUNCEMENT_DUCK_DB / 20)
+        volume_gain = min(volume_gains, default=1.0)
+        # never louder than the music was
+        self._music_gain = min(1.0, duck / volume_gain) if volume_gain > 0 else 1.0
+        # Server-clock times of the start of the lead-in, the end of the clip and the end
+        # of the overlay, each known once the audio that holds it was sent. None when the
+        # session audio stopped before that.
+        loop = asyncio.get_running_loop()
+        self._started: asyncio.Future[int | None] = loop.create_future()
+        self._clip_ended: asyncio.Future[int | None] = loop.create_future()
+        self._ended: asyncio.Future[int | None] = loop.create_future()
         self._placed = asyncio.Event()
         self._cancelled = asyncio.Event()
 
@@ -91,18 +99,6 @@ class AnnouncementOverlay:
             return None
         return self.start_offset_us + self.duration_us
 
-    def add_volume_gain(self, gain: float) -> None:
-        """
-        Register how much louder a player plays for the announcement.
-
-        The music under the clip is turned down further by the smallest gain registered,
-        so it keeps the duck level on that player and is never quieter than that on another.
-
-        :param gain: Amplitude the player's volume change multiplies its audio by, 1.0
-            for a player whose volume stays as it is.
-        """
-        self._volume_gains.append(gain)
-
     def start(self, offset_us: int) -> None:
         """
         Place the overlay in the session audio.
@@ -111,10 +107,6 @@ class AnnouncementOverlay:
         """
         self.start_offset_us = offset_us
         self._placed.set()
-        duck = 10 ** (ANNOUNCEMENT_DUCK_DB / 20)
-        volume_gain = min(self._volume_gains, default=1.0)
-        # never louder than the music was
-        self._music_gain = min(1.0, duck / volume_gain) if volume_gain > 0 else 1.0
 
     def mix(self, pcm: bytes, offset_us: int, pcm_format: AudioFormat) -> bytes:
         """
@@ -141,7 +133,8 @@ class AnnouncementOverlay:
             mixed[clip_first - position : clip_last - position] += self._clip[
                 clip_first - self._lead_frames : clip_last - self._lead_frames
             ]
-        np.clip(mixed, -1.0, 1.0, out=mixed)
+        # only what was mixed: the audio around it keeps its headroom for the DSP
+        np.clip(part, -1.0, 1.0, out=part)
         return mixed.tobytes()
 
     def on_committed(self, offset_us: int, start_us: int, duration_us: int) -> None:
@@ -154,11 +147,15 @@ class AnnouncementOverlay:
         """
         if (start_offset_us := self.start_offset_us) is None:
             return
-        if not self.started.done() and offset_us <= start_offset_us < offset_us + duration_us:
-            self.started.set_result(start_us + start_offset_us - offset_us)
-        end_offset_us = start_offset_us + self.duration_us
-        if offset_us < end_offset_us <= offset_us + duration_us:
-            self._end_us = start_us + end_offset_us - offset_us
+        sent_until_us = offset_us + duration_us
+        if not self._started.done() and offset_us <= start_offset_us < sent_until_us:
+            self._started.set_result(start_us + start_offset_us - offset_us)
+        for sent, part_end_us in (
+            (self._clip_ended, start_offset_us + self.clip_end_us),
+            (self._ended, start_offset_us + self.duration_us),
+        ):
+            if not sent.done() and offset_us < part_end_us <= sent_until_us:
+                sent.set_result(start_us + part_end_us - offset_us)
 
     def fail(self, error: BaseException) -> None:
         """
@@ -167,21 +164,42 @@ class AnnouncementOverlay:
         :param error: Why the announcement cannot play.
         """
         self._placed.set()
-        if not self.started.done():
-            self.started.set_exception(error)
+        if not self._started.done():
+            self._started.set_exception(error)
             # read by whoever waits for the start, and by nobody when none does
-            self.started.exception()
+            self._started.exception()
 
     def cancel(self) -> None:
-        """End the overlay because the audio it plays over stopped."""
+        """End the overlay: the audio it plays over stopped, or nobody plays it any more."""
         self._placed.set()
         self._cancelled.set()
-        if not self.started.done():
-            self.started.set_result(None)
+        for sent in (self._started, self._clip_ended, self._ended):
+            if not sent.done():
+                sent.set_result(None)
 
     async def wait_placed(self) -> None:
         """Wait until the session placed the overlay in its audio, or could not."""
         await self._placed.wait()
+
+    async def wait_started(self) -> int | None:
+        """
+        Wait until the audio the lead-in starts in was sent to the players.
+
+        :return: The server-clock time the lead-in starts at, None when the overlay ended
+            before that audio was sent.
+        :raises PlayerCommandFailed: If the session could not mix the overlay in.
+        """
+        # shielded: a caller that is cancelled must not end the wait of the others
+        return await asyncio.shield(self._started)
+
+    async def wait_clip_ended(self) -> int | None:
+        """
+        Wait until the last audio of the announcement was sent to the players.
+
+        :return: The server-clock time the announcement audio ends at, None when the
+            overlay ended before that audio was sent.
+        """
+        return await asyncio.shield(self._clip_ended)
 
     async def wait_until(self, instant_us: int, now_us: Callable[[], int]) -> bool:
         """
@@ -200,15 +218,12 @@ class AnnouncementOverlay:
         """
         Wait until the overlay played to its end, or the audio it plays over stopped.
 
+        The end is that of the audio as it was sent: a source that stalls moves it.
+
         :param now_us: Returns the current server-clock time.
         """
-        if (start_us := await self.started) is None:
-            return
-        # the end moves along with audio that is sent later than planned
-        while await self.wait_until(
-            end_us := self._end_us or start_us + self.duration_us, now_us
-        ) and end_us != (self._end_us or start_us + self.duration_us):
-            pass
+        if (end_us := await asyncio.shield(self._ended)) is not None:
+            await self.wait_until(end_us, now_us)
 
     async def convert(self, pcm_format: AudioFormat) -> None:
         """

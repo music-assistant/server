@@ -418,6 +418,8 @@ class SendspinPlaybackSession:
         # bumped when the member DSP processes were fed all queued audio again
         self._dsp_generation = 0
         self._dsp_refeed_task: asyncio.Task[None] | None = None
+        # the queued chunks that task still has to feed, the one it feeds now first
+        self._dsp_refeed_chunks: deque[_PendingChunk] = deque()
 
     def flow_track_anchor_us(self, track_start_offset_us: int) -> int | None:
         """
@@ -530,11 +532,6 @@ class SendspinPlaybackSession:
         task.cancel()
         return await asyncio.shield(replacement.done)
 
-    @property
-    def announcement(self) -> AnnouncementOverlay | None:
-        """Return the announcement that is mixed into the session audio, if any."""
-        return self._announcement
-
     def can_mix_announcement(self) -> bool:
         """Return whether an announcement can be mixed into the audio the session sends."""
         push_stream = self._push_stream
@@ -544,9 +541,9 @@ class SendspinPlaybackSession:
             and not push_stream.is_stopped
             and self._timeline_start_us is not None
             and not self._audio_ended
-            # Audio sent ahead in another format than the session has now cannot be sent
-            # again, and the oldest audio kept is the first to be in an earlier format.
-            and (not self._history or self._history[0].pcm_format == self._pcm_format)
+            # Only audio in the format the session has now can be sent again, and right
+            # after a format switch none of that was sent yet.
+            and (not self._history or self._history[-1].pcm_format == self._pcm_format)
         )
 
     def earliest_announcement_us(self) -> int | None:
@@ -591,6 +588,8 @@ class SendspinPlaybackSession:
         """
         if self._announcement is overlay:
             self._announcement = None
+            # also one that was not placed yet, which nothing waits for any longer then
+            overlay.cancel()
 
     @property
     def pcm_format(self) -> AudioFormat:
@@ -1046,7 +1045,7 @@ class SendspinPlaybackSession:
 
     # -- Playback pipeline -----------------------------------------------------
 
-    async def _run_playback(self, media: PlayerMedia) -> None:  # noqa: C901, PLR0912, PLR0915
+    async def _run_playback(self, media: PlayerMedia) -> None:  # noqa: C901, PLR0915
         """
         Run the playback pipeline for a single media session.
 
@@ -1210,31 +1209,11 @@ class SendspinPlaybackSession:
             produced_us += pending.duration_us
             dsp_generation = self._dsp_generation
             async with self._dsp_feed_lock:
-                if dsp_generation != self._dsp_generation:
-                    # an announcement that started meanwhile had the member DSP processes
-                    # take all queued audio again, this chunk included
-                    return
-                join_pending_ids, pipelines = await self._snapshot_active_pipelines()
-                transform_pipelines: list[_MemberPipeline] = []
-                for member_id, pipeline in pipelines:
-                    if not pipeline.config.requires_transform:
-                        continue
-                    if member_id in join_pending_ids:
-                        continue
-                    transform_pipelines.append(pipeline)
-                results = await asyncio.gather(
-                    *(
-                        self._transform_member_chunk(pipeline, pending.pcm)
-                        for pipeline in transform_pipelines
-                    ),
-                    return_exceptions=True,
-                )
-            for pipeline, result in zip(transform_pipelines, results, strict=True):
-                if isinstance(result, BaseException):
-                    self.player.logger.warning(
-                        "Transform push failed for channel %s: %s",
-                        pipeline.channel_id,
-                        result,
+                # an announcement that started meanwhile had the member DSP processes take
+                # all queued audio again, this chunk included
+                if dsp_generation == self._dsp_generation:
+                    await self._transform_member_chunks(
+                        await self._live_transform_pipelines(), pending.pcm
                     )
 
         async def _next_item_media(item_media: PlayerMedia) -> PlayerMedia | None:
@@ -1389,8 +1368,10 @@ class SendspinPlaybackSession:
             queued = [pending_chunks.get_nowait() for _ in range(pending_chunks.qsize())]
             for _ in queued:
                 pending_chunks.task_done()
+            dropped: list[_PendingChunk] = []
             while pending_backlog and produced_us > offset_us:
-                produced_us -= pending_backlog.pop().duration_us
+                dropped.append(pending_backlog.pop())
+                produced_us -= dropped[-1].duration_us
             # audio an announcement has sent again can be more than the queue takes
             pending_chunks.requeue(
                 [pending for pending in queued[: len(pending_backlog)] if pending is not None]
@@ -1399,6 +1380,7 @@ class SendspinPlaybackSession:
             if pending_backlog:
                 # nothing from the cut on was committed, so the cut needs no stream/clear
                 replacement.done.set_result(True)
+            await self._drop_from_dsp_refeed(dropped)
             # the member DSP processes hold back their last chunk until their input ends
             self._producer_eof_sent = True
             await self._write_eof_to_member_pipelines()
@@ -1431,85 +1413,6 @@ class SendspinPlaybackSession:
             if (anchor_us := self._timeline_start_us) is not None:
                 await _report_timeline(anchor_us, push_stream.now_us())
             return True
-
-        async def _start_pending_announcement(pending: _PendingChunk) -> bool:
-            """
-            Start an announcement that waits for it.
-
-            :param pending: The chunk taken from the queue for commit.
-            :return: True when the chunk is not to commit now: it went back to the queue
-                behind the audio that is sent again, or it only woke the loop.
-            """
-            overlay = self._announcement
-            if overlay is not None and overlay.pending:
-                pending_chunks.requeue([pending])
-                pending_chunks.task_done()
-                await _start_announcement(overlay)
-                return True
-            if pending.pcm:
-                return False
-            pending_backlog.popleft()
-            pending_chunks.task_done()
-            return True
-
-        async def _start_announcement(overlay: AnnouncementOverlay) -> None:
-            nonlocal pending_duration_us
-            earliest_us = (
-                push_stream.now_us() + self._announcement_lead_us() + _ANNOUNCEMENT_MARGIN_US
-            )
-            async with self._state_lock:
-                resend = [chunk for chunk in self._history if chunk.start_time_us >= earliest_us]
-                sent_until_us = (
-                    self._history[-1].start_time_us + self._history[-1].duration_us
-                    if self._history
-                    else earliest_us
-                )
-            not_before_us = overlay.not_before_us or 0
-            # the last chunk that starts before the announcement does is the first sent again
-            resend = resend[
-                max(0, sum(chunk.start_time_us <= not_before_us for chunk in resend) - 1) :
-            ]
-            if (
-                resend
-                and overlay.pcm_format == self._pcm_format
-                and all(chunk.pcm_format == self._pcm_format for chunk in resend)
-                and await push_stream.clear_from(resend[0].start_time_us)
-            ):
-                cut_us = resend[0].start_time_us
-                cut_offset_us = cut_us - resend[0].timeline_start_us
-                async with self._state_lock:
-                    self._history = deque(
-                        chunk for chunk in self._history if chunk.start_time_us < cut_us
-                    )
-                    self._produced_audio_us = cut_offset_us
-                requeued = [_PendingChunk(chunk.pcm, chunk.duration_us) for chunk in resend]
-                pending_chunks.requeue(requeued)
-                pending_backlog.extendleft(reversed(requeued))
-                pending_duration_us += sum(chunk.duration_us for chunk in requeued)
-                start_offset_us = cut_offset_us + max(0, not_before_us - cut_us)
-            elif (
-                overlay.pcm_format != self._pcm_format
-                or sent_until_us - earliest_us > _ANNOUNCEMENT_MAX_WAIT_US
-            ):
-                self._announcement = None
-                overlay.fail(
-                    PlayerCommandFailed(
-                        f"Cannot mix the announcement into what {self.player.display_name} "
-                        "plays: the audio sent ahead cannot be replaced"
-                    )
-                )
-                return
-            else:
-                # a live source: what was sent plays out and the announcement starts with
-                # the audio that is sent next
-                start_offset_us = self._produced_audio_us + max(0, not_before_us - sent_until_us)
-            overlay.start(start_offset_us)
-            # all audio that is (again) waiting for commit was produced without the announcement
-            offset_us = self._produced_audio_us
-            for chunk in pending_backlog:
-                chunk.pcm = overlay.mix(chunk.pcm, offset_us, self._pcm_format)
-                offset_us += chunk.duration_us
-            await self._feed_member_pipelines_again([chunk.pcm for chunk in pending_backlog])
 
         anchor_move_task_id = f"sendspin_anchor_move_{uuid4().hex}"
         first_heard_task_id = f"sendspin_first_heard_{uuid4().hex}"
@@ -1679,7 +1582,9 @@ class SendspinPlaybackSession:
                 pending = await pending_chunks.get()
                 if pending is None:
                     break
-                if await _start_pending_announcement(pending):
+                if await self._start_pending_announcement(
+                    pending, push_stream, pending_chunks, pending_backlog
+                ):
                     continue
                 pending_backlog.popleft()
                 pending_duration_us = max(0, pending_duration_us - pending.duration_us)
@@ -1877,9 +1782,7 @@ class SendspinPlaybackSession:
                 self.player.mass.cancel_timer(task_id)
                 self.player.mass.cancel_task(task_id)
             self._wake_commit_loop = None
-            if (refeed_task := self._dsp_refeed_task) is not None:
-                refeed_task.cancel()
-                await asyncio.gather(refeed_task, return_exceptions=True)
+            await self._stop_dsp_refeed()
             with suppress(Exception):
                 # Same condition as the group.stop() below, so we snapshot on exactly the
                 # paths where a group STOP is already emitted. That stop resets the reported
@@ -2464,58 +2367,243 @@ class SendspinPlaybackSession:
                     "Restarting the DSP catch-up of %s failed: %s", player_id, err
                 )
 
-    async def _feed_member_pipelines_again(self, queued_pcm: list[bytes]) -> None:
+    async def _start_pending_announcement(
+        self,
+        pending: _PendingChunk,
+        push_stream: PushStream,
+        pending_chunks: _PendingQueue,
+        pending_backlog: deque[_PendingChunk],
+    ) -> bool:
+        """
+        Place an announcement that waits for it in the session audio, from the commit loop.
+
+        :param pending: The chunk taken from the queue for commit.
+        :param push_stream: The stream of the running playback.
+        :param pending_chunks: The chunks waiting for commit.
+        :param pending_backlog: The mirror of that queue.
+        :return: True when the chunk is not to commit now: it went back to the queue
+            behind the audio that is sent again, or it only woke the loop.
+        """
+        overlay = self._announcement
+        if overlay is not None and overlay.pending:
+            pending_chunks.requeue([pending])
+            pending_chunks.task_done()
+            await self._place_announcement(overlay, push_stream, pending_chunks, pending_backlog)
+            return True
+        if pending.pcm:
+            return False
+        pending_backlog.popleft()
+        pending_chunks.task_done()
+        return True
+
+    async def _place_announcement(
+        self,
+        overlay: AnnouncementOverlay,
+        push_stream: PushStream,
+        pending_chunks: _PendingQueue,
+        pending_backlog: deque[_PendingChunk],
+    ) -> None:
+        """
+        Place an announcement in the session audio, at the first audio the players can take.
+
+        Audio that was sent from there on is taken back and queued again, with the
+        announcement mixed in.
+
+        :param overlay: The announcement to place.
+        :param push_stream: The stream of the running playback.
+        :param pending_chunks: The chunks waiting for commit.
+        :param pending_backlog: The mirror of that queue.
+        """
+        earliest_us = push_stream.now_us() + self._announcement_lead_us() + _ANNOUNCEMENT_MARGIN_US
+        not_before_us = overlay.not_before_us or 0
+        async with self._state_lock:
+            history = list(self._history)
+        sent_until_us = (
+            history[-1].start_time_us + history[-1].duration_us if history else earliest_us
+        )
+        resend = [chunk for chunk in history if chunk.start_time_us >= earliest_us]
+        # audio in a format the session had before cannot be sent again
+        last_earlier_format = max(
+            (index for index, chunk in enumerate(resend) if chunk.pcm_format != self._pcm_format),
+            default=-1,
+        )
+        resend = resend[last_earlier_format + 1 :]
+        # the last chunk that starts before the announcement does is the first sent again
+        resend = resend[max(0, sum(chunk.start_time_us <= not_before_us for chunk in resend) - 1) :]
+        requeued: list[_PendingChunk] = []
+        if overlay.pcm_format == self._pcm_format and (
+            resend := await self._cut_sent_audio(push_stream, resend)
+        ):
+            cut_us = resend[0].start_time_us
+            cut_offset_us = cut_us - resend[0].timeline_start_us
+            async with self._state_lock:
+                self._history = deque(
+                    chunk for chunk in self._history if chunk.start_time_us < cut_us
+                )
+                self._produced_audio_us = cut_offset_us
+            requeued = [_PendingChunk(chunk.pcm, chunk.duration_us) for chunk in resend]
+            pending_chunks.requeue(requeued)
+            pending_backlog.extendleft(reversed(requeued))
+            start_offset_us = cut_offset_us + max(0, not_before_us - cut_us)
+        elif (
+            overlay.pcm_format != self._pcm_format
+            or sent_until_us - earliest_us > _ANNOUNCEMENT_MAX_WAIT_US
+        ):
+            if self._announcement is overlay:
+                self._announcement = None
+            overlay.fail(
+                PlayerCommandFailed(
+                    f"Cannot mix the announcement into what {self.player.display_name} "
+                    "plays: the audio sent ahead cannot be replaced"
+                )
+            )
+            return
+        else:
+            # a live source: what was sent plays out and the announcement starts with
+            # the audio that is sent next
+            start_offset_us = self._produced_audio_us + max(0, not_before_us - sent_until_us)
+        if self._announcement is overlay:
+            overlay.start(start_offset_us)
+            # all audio that is (again) waiting for commit was produced without the announcement
+            offset_us = self._produced_audio_us
+            for chunk in pending_backlog:
+                chunk.pcm = overlay.mix(chunk.pcm, offset_us, self._pcm_format)
+                offset_us += chunk.duration_us
+        elif not requeued:
+            # withdrawn while it waited, and nothing was taken back for it
+            return
+        await self._feed_member_pipelines_again(pending_backlog)
+
+    async def _cut_sent_audio(
+        self, push_stream: PushStream, resend: list[_HistoryChunk]
+    ) -> list[_HistoryChunk]:
+        """
+        Have the players drop audio that was sent to them, to send it again.
+
+        The cut is at the first chunk the stream takes it at: the first one given, else
+        the start of a later item. A player that changes format with an item only takes a
+        cut from that item on.
+
+        :param push_stream: The stream of the running playback.
+        :param resend: The sent chunks that may be sent again, in order.
+        :return: The chunks from the cut on, none when the stream takes no cut.
+        """
+        item_offsets_us = [offset_us for offset_us, _ in self._item_starts]
+        previous_offset_us = 0
+        for index, chunk in enumerate(resend):
+            offset_us = chunk.start_time_us - chunk.timeline_start_us
+            starts_item = any(
+                previous_offset_us < item_offset_us <= offset_us
+                for item_offset_us in item_offsets_us
+            )
+            previous_offset_us = offset_us
+            if (index == 0 or starts_item) and await push_stream.clear_from(chunk.start_time_us):
+                return resend[index:]
+        return []
+
+    async def _feed_member_pipelines_again(self, pending_backlog: deque[_PendingChunk]) -> None:
         """
         Start the member DSP processes over with the audio that is waiting for commit.
 
         Returns once the processes are started. They take the audio in the background,
         ahead of what the producer feeds them next.
 
-        :param queued_pcm: The audio that is waiting for commit, in order.
+        :param pending_backlog: The chunks waiting for commit, in order.
         """
+        if not any(
+            pipeline.config.requires_transform for pipeline in self._member_pipelines.values()
+        ):
+            return
         await self._take_dsp_feed_lock()
-        processors: list[_BufferedFfmpegProcessor] = []
+        feeding = False
         try:
+            # Both with the lock held and in one go: the producer feeds a chunk itself
+            # only when it queued that chunk after this.
             self._dsp_generation += 1
+            self._dsp_refeed_chunks = deque(pending_backlog)
             await self._restart_member_pipelines()
             await self._refresh_member_mappings()
-            join_pending_ids, pipelines = await self._snapshot_active_pipelines()
-            processors = [
-                pipeline.processor
-                for member_id, pipeline in pipelines
-                if pipeline.config.requires_transform
-                and pipeline.processor is not None
-                and member_id not in join_pending_ids
-            ]
+            if pipelines := await self._live_transform_pipelines():
+                self._dsp_refeed_task = asyncio.create_task(self._feed_queued_chunks(pipelines))
+                self._attach_task_exception_logger(self._dsp_refeed_task, "dsp_refeed")
+                feeding = True
         finally:
-            if not processors:
+            if not feeding:
                 self._dsp_feed_lock.release()
-        if processors:
-            self._dsp_refeed_task = asyncio.create_task(
-                self._feed_processors(processors, queued_pcm)
-            )
-            self._attach_task_exception_logger(self._dsp_refeed_task, "dsp_refeed")
 
-    async def _feed_processors(
-        self, processors: list[_BufferedFfmpegProcessor], queued_pcm: list[bytes]
-    ) -> None:
+    async def _feed_queued_chunks(self, pipelines: list[_MemberPipeline]) -> None:
         """
-        Feed audio to DSP processes and release the feed lock, which the caller holds.
+        Feed the queued chunks to DSP pipelines and release the feed lock the caller holds.
 
-        :param processors: The DSP processes to feed.
-        :param queued_pcm: The audio to feed them, in order.
+        :param pipelines: The DSP pipelines to feed.
         """
+        queued = self._dsp_refeed_chunks
         try:
-            for pcm in queued_pcm:
-                await asyncio.gather(*(processor.push(pcm) for processor in processors))
+            while queued:
+                chunk = queued[0]
+                await self._transform_member_chunks(pipelines, chunk.pcm)
+                if queued and queued[0] is chunk:
+                    queued.popleft()
             if self._producer_eof_sent:
                 # the processes they replace were flushed, and what waits for that flush
                 # waits for the audio these hold back
-                for processor in processors:
-                    with suppress(Exception):
-                        await processor.write_eof()
+                for pipeline in pipelines:
+                    if pipeline.processor is not None:
+                        with suppress(Exception):
+                            await pipeline.processor.write_eof()
         finally:
             self._dsp_feed_lock.release()
+
+    async def _drop_from_dsp_refeed(self, dropped: list[_PendingChunk]) -> None:
+        """
+        Keep chunks that are no longer queued out of the member DSP processes.
+
+        :param dropped: The chunks that were dropped from the end of the queue.
+        """
+        refeed_task, queued = self._dsp_refeed_task, self._dsp_refeed_chunks
+        if refeed_task is None or refeed_task.done() or not queued:
+            return
+        dropped_ids = {id(chunk) for chunk in dropped}
+        while queued and id(queued[-1]) in dropped_ids:
+            queued.pop()
+        if not queued:
+            # It was feeding a dropped chunk. Nothing reads what the processes make of
+            # that audio, so they may never take it.
+            await self._stop_dsp_refeed()
+
+    async def _stop_dsp_refeed(self) -> None:
+        """Stop feeding the queued chunks to the member DSP processes again."""
+        if (refeed_task := self._dsp_refeed_task) is not None:
+            refeed_task.cancel()
+            await asyncio.gather(refeed_task, return_exceptions=True)
+
+    async def _live_transform_pipelines(self) -> list[_MemberPipeline]:
+        """Return the member DSP pipelines that take the session audio as it is produced."""
+        join_pending_ids, pipelines = await self._snapshot_active_pipelines()
+        return [
+            pipeline
+            for member_id, pipeline in pipelines
+            if pipeline.config.requires_transform and member_id not in join_pending_ids
+        ]
+
+    async def _transform_member_chunks(
+        self, pipelines: list[_MemberPipeline], chunk: bytes
+    ) -> None:
+        """
+        Push one PCM chunk into member DSP pipelines, logging the ones that fail.
+
+        :param pipelines: The DSP pipelines to push the chunk into.
+        :param chunk: The PCM chunk.
+        """
+        results = await asyncio.gather(
+            *(self._transform_member_chunk(pipeline, chunk) for pipeline in pipelines),
+            return_exceptions=True,
+        )
+        for pipeline, result in zip(pipelines, results, strict=True):
+            if isinstance(result, BaseException):
+                self.player.logger.warning(
+                    "Transform push failed for channel %s: %s", pipeline.channel_id, result
+                )
 
     async def _take_dsp_feed_lock(self) -> None:
         """Take the lock on the input of the member DSP processes, for the commit loop."""

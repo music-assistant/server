@@ -312,32 +312,39 @@ clip as a stream.
   lead time plus a margin), with a timed `stream/clear`, takes the chunks from the cut on
   out of its history and commits them again with the overlay mixed in. The member DSP
   processes start over and take the queued audio again, in order with what the producer
-  feeds them. A live source (radio, line-in, Spotify Connect) has nothing sent ahead to
-  replace: the clip starts with the audio that is sent next. A clip that runs past the
-  last audio plays out over silence.
+  feeds them. A client that changes format with the next item only takes a cut from that
+  item on, and audio in a format the session had before is not sent again: the clip then
+  starts with that item, or with the first audio in the new format. A live source (radio,
+  line-in, Spotify Connect) has nothing sent ahead to replace: the clip starts with the
+  audio that is sent next. A clip that runs past the last audio plays out over silence.
 - **Which session.** One mix is heard on every player of a session. So an announcement is
   mixed in for a player that plays alone, and for the members of a group player that
-  announces: those calls share the overlay of their session, and sessions that play for
-  one group start at one planned instant. A player addressed alone while it plays with
-  others is not mixed in.
+  announces: those calls share the overlay of their session, also a call that comes after
+  the clip started or ended, and sessions that play for one group start at one planned
+  instant. A player addressed alone while it plays with others is not mixed in.
 - **Volume.** Each call sets the volume of its own player in the lead-in and puts it back
   in the tail. A client plays audio its output delay before its timestamp and changes its
   volume when the command arrives, so each command is sent that much earlier. The music
   under the clip is turned down further by what the volume change adds (the volume curve
   of the spec, amplitude = (volume / 100)^1.5), so it keeps the duck level; in a group the
-  player that changes least decides. A player without a volume to set gets the clip at
-  the level it plays at.
+  player that changes least decides. Both only hold for the volume of the client itself: a
+  volume that goes through another control (an amplifier, a Home Assistant entity) is set
+  at the time of the audio, and the music is not turned down further for it. A player
+  without a volume to set gets the clip at the level it plays at.
 - **Clients that drop their audio.** A client that does not know the timed clear drops
   all its audio at the cut. `timed_clear.py` lists the versions known to: a session with
   such a client, with a bridged player or with legacy clients allowed is not mixed into.
   For an ESPHome device the version Home Assistant knows decides, as a device with a
   project of its own does not report its ESPHome version.
 - **The Home Assistant relay.** An ESPHome speaker can also announce through its Home
-  Assistant entity. That is the route while the mix is not possible for it and such an
-  entity is known; it ducks but takes no volume. Without either, the player offers no
-  announcement and the players controller plays it.
-- **End.** The call returns when the server clock passes the end of the overlay. A stop,
-  a seek or new media ends the playback and the overlay with it; the volume is put back.
+  Assistant entity, which ducks but takes no volume. That is the route for firmware that
+  drops its audio at a timed clear, and for a speaker that is announced on alone while it
+  plays along with others. Any other speaker that cannot be mixed into, such as one that
+  plays nothing, offers no announcement and the players controller plays it.
+- **End.** The volume is put back and the call returns by the audio as it was sent: when
+  the server clock passes the end of the clip and of the overlay in that audio, so a
+  source that stalls moves both. A stop, a seek or new media ends the playback and the
+  overlay with it; the volume is put back.
 
 ## Files
 
