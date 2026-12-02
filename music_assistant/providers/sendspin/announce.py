@@ -58,8 +58,9 @@ _VOLUME_CURVE_EXPONENT = 1.5
 class SessionAnnouncement:
     """One announcement on a playback session, shared by the players it is played for."""
 
-    # the audio of the announcement, which lives as long as anything plays it
-    render: AnnouncementRender
+    # The announcement of the group player whose members play it, as that group
+    # registered it. None for an announcement on one player, which no other call shares.
+    group_announcement: AnnounceData | None = None
     # how much louder each of those players plays for it, as amplitude
     volume_gains: list[float] = field(default_factory=list)
     # the calls that play it now
@@ -174,7 +175,7 @@ async def _announce_over_session(
             f"Cannot announce on {player.display_name}: "
             "there is no playback of its own to mix the announcement into"
         )
-    shared = _session_announcement(provider, session, render)
+    shared = _session_announcement(player, session, render)
     if shared.over:
         # the call for another player of the session had every player play it
         return
@@ -218,24 +219,34 @@ async def _announce_over_session(
 
 
 def _session_announcement(
-    provider: SendspinProvider, session: SendspinPlaybackSession, render: AnnouncementRender
+    player: SendspinPlayer, session: SendspinPlaybackSession, render: AnnouncementRender
 ) -> SessionAnnouncement:
     """
     Return what the players of a session share for an announcement.
 
-    The calls for the members of a group come in one by one, also after the clip started
-    or ended, and all get the same one for as long as the audio of the announcement lives.
+    The calls for the members of an announcing group come in one by one, also after the
+    clip started or ended, and all get the same one for as long as the announcement of
+    the group runs. An announcement on one player shares nothing with any other call:
+    the same clip can be asked for again at any time.
 
-    :param provider: The Sendspin provider.
+    :param player: The player the announcement targets.
     :param session: The session the announcement is mixed into.
     :param render: The render of the announcement.
     """
-    announcements = provider.session_announcements
-    for key in [key for key, shared in announcements.items() if shared.render.ref_count <= 0]:
+    renderer = player.mass.streams.announcement_renderer
+    announcements = cast("SendspinProvider", player.provider).session_announcements
+    # the group ended, or started another, announcement
+    for key in [
+        key
+        for key, shared in announcements.items()
+        if renderer.get_for_player(key[1]) is not shared.group_announcement
+    ]:
         del announcements[key]
-    key = (session.player.protocol_id, render.key)
-    if (shared := announcements.get(key)) is None or shared.render is not render:
-        shared = announcements[key] = SessionAnnouncement(render)
+    if (group_id := _announcing_group_id(player, render)) is None:
+        return SessionAnnouncement()
+    key = (session.player.protocol_id, group_id)
+    if (shared := announcements.get(key)) is None:
+        shared = announcements[key] = SessionAnnouncement(renderer.get_for_player(group_id))
     return shared
 
 

@@ -83,8 +83,6 @@ def _render(key: str = "doorbell") -> MagicMock:
     """Build a finished announcement render of CLIP_SECONDS."""
     render = MagicMock()
     render.key = key
-    # held by the announcement of the controller for as long as it runs
-    render.ref_count = 1
     render.duration = CLIP_SECONDS
     render.wait_finished = AsyncMock(return_value=CLIP_SECONDS)
 
@@ -696,23 +694,53 @@ async def test_call_that_comes_while_the_clip_plays_joins_it() -> None:
     await asyncio.wait_for(asyncio.gather(first, joined), 1)
 
 
-async def test_next_announcement_with_the_same_audio_plays_again(
+async def test_same_clip_asked_for_again_on_one_player_plays_again(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Once the audio of an announcement was let go, the same clip is a new announcement."""
+    """An announcement on one player is no part of another one with the same audio."""
+    # every request for this clip gets the same render, for as long as one of them holds it
+    mass = _mass(_render())
+    provider = _provider()
+    first_session, second_session = _FakeSession("first"), _FakeSession("second")
+    second_session.sends_audio = False
+    first = _make_player("first", first_session, mass, provider)
+    second = _make_player("second", second_session, mass, provider)
+    _record_timeline(monkeypatch, mass)
+    still_playing = asyncio.create_task(announce.play_announcement(second, _announcement(), None))
+
+    await announce.play_announcement(first, _announcement(), None)
+    # asked for again while the second player still plays the clip
+    await announce.play_announcement(first, _announcement(), None)
+
+    assert len(first_session.overlays) == 2
+    assert first_session.ended == first_session.overlays
+    second_session.overlays[0].cancel()
+    await asyncio.wait_for(still_playing, 1)
+
+
+async def test_group_that_announces_the_same_clip_again_plays_it_again(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The calls of one group announcement share a mix, those of the next one get their own."""
     session = _FakeSession()
-    first_render = _render()
-    mass = _mass(first_render)
-    player = _make_player("solo", session, mass, _provider())
+    mass = _mass(_render())
+    one, two = _make_group(session, mass, _provider(), "one", "two")
     _record_timeline(monkeypatch, mass)
 
-    await announce.play_announcement(player, _announcement(), None)
-    first_render.ref_count = 0
-    mass.streams.announcement_renderer.acquire = MagicMock(return_value=_render())
-    await announce.play_announcement(player, _announcement(), None)
+    await announce.play_announcement(one, _announcement(), None)
+    await announce.play_announcement(two, _announcement(), None)
+    assert len(session.overlays) == 1
+
+    # the group announces again: the same audio, registered anew
+    again = dict(ANNOUNCE_DATA)
+    mass.streams.announcement_renderer.get_for_player = MagicMock(
+        side_effect=lambda player_id: again if player_id == "grp" else None
+    )
+    await announce.play_announcement(one, _announcement(), None)
+    await announce.play_announcement(two, _announcement(), None)
 
     assert len(session.overlays) == 2
-    assert len(player.provider.session_announcements) == 1
+    assert len(one.provider.session_announcements) == 1
 
 
 async def test_volume_through_another_control_is_not_made_up_for_or_sent_early(

@@ -29,6 +29,8 @@ from music_assistant.providers.sendspin.announce_overlay import (
     DUCK_RAMP_S,
     AnnouncementOverlay,
 )
+from music_assistant.providers.sendspin.playback import SendspinPlaybackSession
+from tests.providers.sendspin import test_per_track_playback as per_track
 from tests.providers.sendspin.test_dsp_channel_alignment import (
     LEADER_ID,
     PCM_FORMAT,
@@ -734,8 +736,9 @@ async def test_cut_refused_long_before_the_next_item_fails_the_announcement(
         await harness.close()
 
 
+@pytest.mark.parametrize("changes_format", ["session", "member"])
 async def test_announcement_is_not_offered_while_it_would_start_late(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, changes_format: str
 ) -> None:
     """Audio that cannot be sent again for seconds to come leaves the announcement to others."""
     harness = _MixHarness(monkeypatch)
@@ -744,14 +747,17 @@ async def test_announcement_is_not_offered_while_it_would_start_late(
         await harness.start()
         await harness.commit(60)
         first_us, _ = harness.timeline()
-        earlier_format = AudioFormat(
-            content_type=ContentType.PCM_F32LE, sample_rate=44100, bit_depth=32, channels=2
-        )
-        # the session switched format with an item that starts 4.5 s into its audio
+        # the session, or a member, changed format with an item 4.5 s into the session audio
         switch_offset_us = 4_500_000
-        for chunk in session._history:
-            if chunk.start_time_us - chunk.timeline_start_us < switch_offset_us:
-                chunk.pcm_format = earlier_format
+        if changes_format == "member":
+            session._member_format_offset_us = switch_offset_us
+        else:
+            earlier_format = AudioFormat(
+                content_type=ContentType.PCM_F32LE, sample_rate=44100, bit_depth=32, channels=2
+            )
+            for chunk in session._history:
+                if chunk.start_time_us - chunk.timeline_start_us < switch_offset_us:
+                    chunk.pcm_format = earlier_format
 
         assert not session.can_mix_announcement()
         assert session.earliest_announcement_us() is None
@@ -841,5 +847,101 @@ async def test_session_without_member_dsp_restarts_nothing(
         await harness.announce(_overlay())
 
         restart.assert_not_awaited()
+    finally:
+        await harness.close()
+
+
+async def test_audio_a_member_got_in_another_format_is_not_sent_again(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A member that changed format with an item takes the announcement from that item on."""
+    harness = _MixHarness(monkeypatch)
+    session = harness.session
+    try:
+        await harness.start()
+        await harness.commit(50)
+        first_us, before = harness.timeline()
+        # the item starts within the time an announcement may wait
+        item_offset_us = 2_500_000
+        session._member_format_offset_us = item_offset_us
+        cleared = AsyncMock(wraps=harness.push_stream.clear_from)
+        monkeypatch.setattr(harness.push_stream, "clear_from", cleared)
+
+        start_us = await harness.announce(_overlay())
+
+        assert start_us == first_us + item_offset_us
+        cleared.assert_awaited_once_with(start_us)
+        _, mixed = harness.timeline()
+        start = item_offset_us * SAMPLE_RATE // 1_000_000
+        np.testing.assert_array_equal(mixed[:start], before[:start])
+    finally:
+        await harness.close()
+
+
+@pytest.mark.parametrize("changes_format", [True, False])
+async def test_item_a_member_changes_format_with_is_where_its_new_audio_starts(
+    monkeypatch: pytest.MonkeyPatch, changes_format: bool
+) -> None:
+    """The session notes the item a member changes format with, and no other item."""
+    first, second = per_track._media("item-1"), per_track._media("item-2")
+    player = per_track._player()
+    player._attr_current_media = first
+    player.api.group.clients = [MagicMock(client_id="leader")]
+    player.mass.player_queues.get_next_item.side_effect = per_track._next_item_in(
+        ["item-1", "item-2"]
+    )
+    sources = {"item-1": 3, "item-2": 2}
+    player.mass.streams.get_stream.side_effect = lambda media, *_args, **_kwargs: per_track._chunks(
+        sources[media.queue_item_id]
+    )
+    session, _ = per_track._session(monkeypatch, player)
+    member_format = PCM_FORMAT
+    later_format = AudioFormat(
+        content_type=ContentType.PCM_S16LE, sample_rate=44100, bit_depth=16, channels=2
+    )
+
+    async def follow(_client_ids: list[str], *, later_item: bool = False) -> None:
+        nonlocal member_format
+        if later_item and changes_format:
+            member_format = later_format
+
+    monkeypatch.setattr(session, "_follow_session_sample_rate", follow)
+    monkeypatch.setattr(session, "_get_member_preferred_format", lambda _id: member_format)
+    # the session itself keeps its format: only the member changes
+    monkeypatch.setattr(
+        session, "_later_item_sample_rate", AsyncMock(return_value=per_track._SAMPLE_RATE)
+    )
+    noted: list[int] = []
+
+    async def note_at_the_end(_self: SendspinPlaybackSession) -> None:
+        noted.append(_self._member_format_offset_us)
+
+    monkeypatch.setattr(SendspinPlaybackSession, "_wait_for_buffer_drain", note_at_the_end)
+    assert session.set_next_media(second)
+
+    await session._run_playback(first)
+
+    # the second item starts after the three chunks of the first
+    assert noted == [3 * per_track._CHUNK_DURATION_US if changes_format else 0]
+
+
+async def test_stopped_playback_keeps_none_of_the_audio_its_dsp_still_had_to_take(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Audio the member DSP did not take yet when the playback stops is let go."""
+    harness = _MixHarness(monkeypatch, dsp_ids={LEADER_ID}, dsp_capacity_slices=10)
+    session = harness.session
+    try:
+        await harness.start()
+        await harness.commit(60)
+        assert session.mix_announcement(_overlay())
+        # the audio is sent again, and the DSP takes it as fast as its output is read
+        await harness.commit(3)
+        assert len(session._dsp_refeed_chunks) > 10
+
+        await session.cancel("stop command")
+
+        assert not session._dsp_refeed_chunks
+        assert session._dsp_refeed_task is None
     finally:
         await harness.close()

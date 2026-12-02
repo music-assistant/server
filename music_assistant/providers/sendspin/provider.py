@@ -441,8 +441,9 @@ class SendspinProvider(AudioSourceMixin, PlayerProvider):
         self._refused_here = {}
         self._unencrypted_clients = set()
         self._announced_clients = set()
-        # Announcements that are mixed into a playback session, by the id of the player
-        # that leads the session and the key of the announcement audio (see announce.py).
+        # The announcements of group players that are mixed into a playback session, by
+        # the id of the player that leads the session and that of the group player (see
+        # announce.py).
         self.session_announcements: dict[tuple[str, str], SessionAnnouncement] = {}
         # Shared instants (server clock, in microseconds) of the announcements of group
         # players, by group player id and the key of the announcement audio: the sessions

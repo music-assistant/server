@@ -421,6 +421,9 @@ class SendspinPlaybackSession:
         self._dsp_refeed_task: asyncio.Task[None] | None = None
         # the queued chunks that task still has to feed, the one it feeds now first
         self._dsp_refeed_chunks: deque[_PendingChunk] = deque()
+        # where in the session audio the audio starts that every member got in the format
+        # it has now: a member takes no cut in audio it was sent in another format
+        self._member_format_offset_us = 0
 
     def flow_track_anchor_us(self, track_start_offset_us: int) -> int | None:
         """
@@ -1098,6 +1101,7 @@ class SendspinPlaybackSession:
                 self._producer_eof_sent = False
                 self._history.clear()
                 self._produced_audio_us = 0
+                self._member_format_offset_us = 0
                 self._timeline_start_us = None
                 self._mapping_dirty = True
             setup_done = True
@@ -1598,9 +1602,7 @@ class SendspinPlaybackSession:
                 if pending.starts_item is not None:
                     client_ids = [client.client_id for client in self.player.api.group.clients]
                     if streamdetails := self._get_item_streamdetails(pending.starts_item):
-                        # each player's new format starts where the audio it was sent ends
-                        self._item_streamdetails = streamdetails
-                        await self._follow_session_sample_rate(client_ids, later_item=True)
+                        await self._follow_later_item(client_ids, streamdetails)
                     for client_id in client_ids:
                         self._get_output_plan(client_id, pending.starts_item.queue_item_id)
                 push_stream.prepare_audio(
@@ -2125,6 +2127,20 @@ class SendspinPlaybackSession:
         queue_item = self.player.mass.player_queues.get_item(media.source_id, media.queue_item_id)
         return queue_item.streamdetails if queue_item else None
 
+    async def _follow_later_item(self, client_ids: list[str], streamdetails: StreamDetails) -> None:
+        """
+        Let the players' formats follow a later item, whose first audio is committed next.
+
+        :param client_ids: The clients of the group.
+        :param streamdetails: Stream details of the item.
+        """
+        formats = [self._get_member_preferred_format(client_id) for client_id in client_ids]
+        # each player's new format starts where the audio it was sent ends
+        self._item_streamdetails = streamdetails
+        await self._follow_session_sample_rate(client_ids, later_item=True)
+        if formats != [self._get_member_preferred_format(client_id) for client_id in client_ids]:
+            self._member_format_offset_us = self._produced_audio_us
+
     def _get_start_mixes(self, media: PlayerMedia) -> tuple[bool, bool]:
         """
         Return whether a session blends the audio of its items, and whether it mixes an overlay in.
@@ -2474,8 +2490,8 @@ class SendspinPlaybackSession:
         :param push_stream: The stream of the running playback.
         :return: The server-clock time from which the players can take other audio than
             they were sent, the time the audio that was sent ends at, and the chunks sent
-            for in between that can be sent again, in order: those in the format the
-            session has now, none of which is followed by one in a format it had before.
+            for in between that can be sent again, in order: those the session and every
+            member got in the format they have now.
         """
         earliest_us = push_stream.now_us() + self._announcement_lead_us() + _ANNOUNCEMENT_MARGIN_US
         sent_until_us = (
@@ -2486,9 +2502,11 @@ class SendspinPlaybackSession:
         pcm_format = self._pcm_format
         resend: list[_HistoryChunk] = []
         for chunk in reversed(self._history):
-            # mostly the very same format object, which spares comparing all of its fields
-            if chunk.start_time_us < earliest_us or (
-                chunk.pcm_format is not pcm_format and chunk.pcm_format != pcm_format
+            if (
+                chunk.start_time_us < earliest_us
+                or chunk.start_time_us - chunk.timeline_start_us < self._member_format_offset_us
+                # mostly the very same format object, which spares comparing all of its fields
+                or (chunk.pcm_format is not pcm_format and chunk.pcm_format != pcm_format)
             ):
                 break
             resend.append(chunk)
@@ -2544,10 +2562,11 @@ class SendspinPlaybackSession:
             # Both with the lock held and in one go: the producer feeds a chunk itself
             # only when it queued that chunk after this.
             self._dsp_generation += 1
-            self._dsp_refeed_chunks = deque(pending_backlog)
+            queued = deque(pending_backlog)
             await self._restart_member_pipelines()
             await self._refresh_member_mappings()
             if pipelines := await self._live_transform_pipelines():
+                self._dsp_refeed_chunks = queued
                 self._dsp_refeed_task = asyncio.create_task(self._feed_queued_chunks(pipelines))
                 self._attach_task_exception_logger(self._dsp_refeed_task, "dsp_refeed")
                 feeding = True
@@ -2598,8 +2617,11 @@ class SendspinPlaybackSession:
     async def _stop_dsp_refeed(self) -> None:
         """Stop feeding the queued chunks to the member DSP processes again."""
         if (refeed_task := self._dsp_refeed_task) is not None:
+            self._dsp_refeed_task = None
             refeed_task.cancel()
             await asyncio.gather(refeed_task, return_exceptions=True)
+            # what it did not feed is not kept
+            self._dsp_refeed_chunks.clear()
 
     async def _live_transform_pipelines(self) -> list[_MemberPipeline]:
         """Return the member DSP pipelines that take the session audio as it is produced."""
