@@ -75,8 +75,8 @@ class BackendTrackMetadata:
     artist: str | None = None
     album: str | None = None
     image_url: str | None = None
-    duration: int | None = None
-    position: int = 0
+    duration: float | None = None
+    position: float = 0
 
 
 class QueueEntrySource(StrEnum):
@@ -148,7 +148,7 @@ class BackendEvent:
     context_uri: str | None = None
     track_uri: str | None = None
     metadata: BackendTrackMetadata | None = None
-    position: int | None = None
+    position: float | None = None
     volume: int | None = None
     error: str | None = None
     queue: BackendQueueState | None = None

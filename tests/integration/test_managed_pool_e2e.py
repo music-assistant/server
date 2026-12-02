@@ -94,7 +94,7 @@ async def test_refill_gates_recent_and_weights_by_multiplicity(e2e_mass: MusicAs
     sources = cast("list[MediaItemType]", [album_single, album_double, album_double])
     e2e_mass.player_queues.queue_data(queue_id).source_items = sources
 
-    # singleton album: 5 tracks played a day ago -> within the 1-week song window -> hard-gated
+    # singleton album: 5 tracks played a day ago -> within the 1-week song window -> offered last
     now = int(time.time())
     gated = [f"0_0_{i}" for i in range(5)]
     for item_id in gated:
@@ -107,7 +107,7 @@ async def test_refill_gates_recent_and_weights_by_multiplicity(e2e_mass: MusicAs
     ids = [track.item_id for track in pool]
 
     assert 0 < len(pool) <= MANAGED_POOL_TARGET
-    # recency hard gate: the within-window singleton tracks are excluded entirely
+    # the singleton's fresh tracks fill its share, so its within-window tracks wait
     assert not any(item_id in ids for item_id in gated)
     # per-base quota: the album added twice contributes more than the one added once
     single_count = sum(1 for tid in ids if tid.startswith("0_0_"))
@@ -194,11 +194,11 @@ async def test_recency_denied_track_rotates_to_back_not_dropped(e2e_mass: MusicA
     assert uri is not None
     e2e_mass.player_queues.queue_data(queue_id).source_items = cast("list[MediaItemType]", [album])
 
-    # 5 tracks played a day ago -> within the 1-week song window -> recency-denied this round
+    # 5 tracks played an hour ago -> within the 3h duplicate gap -> recency-denied this round
     now = int(time.time())
     denied = [f"0_0_{i}" for i in range(5)]
     for item_id in denied:
-        await _insert_play(e2e_mass, item_id, now - DAY, TEST_USER)
+        await _insert_play(e2e_mass, item_id, now - HOUR, TEST_USER)
 
     pool = await e2e_mass.player_queues._managed_pool.fill(queue_id, is_initial=True)
     ids = [track.item_id for track in pool]
@@ -222,6 +222,62 @@ async def test_recency_denied_track_rotates_to_back_not_dropped(e2e_mass: MusicA
 
     assert ids2 == sorted(denied)
     assert not e2e_mass.player_queues.queue_data(queue_id).source_items
+
+
+@pytest.mark.asyncio
+async def test_source_heard_this_week_keeps_share_until_played_through(
+    e2e_mass: MusicAssistant, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A finite source heard this week keeps its share and retires only once all of it played."""
+    monkeypatch.setattr(managed_pool, "MANAGED_POOL_TARGET", 6)
+    queue_id = demo_players(e2e_mass)[0].player_id
+    test_prov = cast("MusicProvider", e2e_mass.get_provider("test"))
+    assert test_prov is not None
+    e2e_mass.player_queues.queue_data(queue_id).userid = TEST_USER
+
+    # a dynamic radio playlist next to a finite album added once, as in a mixed queue
+    seed = await test_prov.get_track("2_0_0")
+    radio = await e2e_mass.music.get_item_by_uri(radio_playlist_uri(seed))
+    assert isinstance(radio, Playlist)
+    album = await test_prov.get_album("0_0")  # tracks 0_0_0 .. 0_0_19
+    uri = album.uri
+    assert uri is not None
+    e2e_mass.player_queues.queue_data(queue_id).source_items = cast(
+        "list[MediaItemType]", [radio, album]
+    )
+
+    # every album track was heard this week; 0_0_19 an hour ago, within the 3h duplicate gap
+    now = int(time.time())
+    for i in range(19):
+        await _insert_play(e2e_mass, f"0_0_{i}", now - DAY - i * 5 * HOUR, TEST_USER)
+    await _insert_play(e2e_mass, "0_0_19", now - HOUR, TEST_USER)
+    oldest_first = [f"0_0_{i}" for i in range(18, -1, -1)]
+
+    from_album: list[str] = []
+    fills = 0
+    while len(from_album) < len(oldest_first) and fills < 20:
+        pool = await e2e_mass.player_queues._managed_pool.fill(queue_id, is_initial=False)
+        batch = [track.item_id for track in pool if track.item_id.startswith("0_0_")]
+        # the album keeps its half of every refill, least recently played first
+        assert len(batch) == min(3, len(oldest_first) - len(from_album))
+        from_album += batch
+        assert set(from_album) == set(oldest_first[: len(from_album)])
+        fills += 1
+
+    # the track within the gap is held back, and the album stays until it has played
+    pool = await e2e_mass.player_queues._managed_pool.fill(queue_id, is_initial=False)
+    assert "0_0_19" not in [track.item_id for track in pool]
+    mat = e2e_mass.player_queues._managed_pool._materialized[queue_id][uri]
+    assert [track.item_id for track in mat.tracks] == ["0_0_19"]
+    assert album in e2e_mass.player_queues.queue_data(queue_id).source_items
+
+    # once it is out of the gap, the album plays it and retires
+    await e2e_mass.music.database.delete(
+        DB_TABLE_MEDIA_PROGRESS, {"provider": "test", "userid": TEST_USER, "item_id": "0_0_19"}
+    )
+    pool = await e2e_mass.player_queues._managed_pool.fill(queue_id, is_initial=False)
+    assert "0_0_19" in [track.item_id for track in pool]
+    assert e2e_mass.player_queues.queue_data(queue_id).source_items == [radio]
 
 
 @pytest.mark.asyncio

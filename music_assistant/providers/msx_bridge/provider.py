@@ -342,8 +342,8 @@ class MSXBridgeProvider(PlayerProvider):
         except MusicAssistantError as err:
             logger.warning("[MARedirect] Failed to resolve MA stream URL: %s", err, exc_info=True)
             return None
-        # MA returns a flow URL (continuous whole-queue stream) when e.g. crossfade
-        # is enabled and the player lacks gapless support. That breaks the MSX
+        # MA returns a flow URL (continuous whole-queue stream) when e.g. the playback
+        # method of the player is the continuous stream. That breaks the MSX
         # per-track model (progress display, auto-advance re-enqueue), so serve
         # such tracks through the local per-track proxy instead.
         if "/flow/" in stream_url and media.media_type != MediaType.FLOW_STREAM:

@@ -178,7 +178,13 @@ JSON_KEYS = (
 # must not be copied along.
 RELATION_TABLE_COLUMNS = {
     DB_TABLE_ALBUM_ARTISTS: ("album_id", "artist_id"),
-    DB_TABLE_ALBUM_TRACKS: ("track_id", "album_id", "disc_number", "track_number"),
+    DB_TABLE_ALBUM_TRACKS: (
+        "track_id",
+        "album_id",
+        "disc_number",
+        "track_number",
+        "disc_subtitle",
+    ),
     DB_TABLE_AUDIOBOOK_ARTISTS: ("audiobook_id", "artist_id"),
     DB_TABLE_TRACK_ARTISTS: ("track_id", "artist_id"),
 }
@@ -324,6 +330,7 @@ class PodcastSyncDetails(LibraryItemSyncDetails):
     """Lightweight sync snapshot of a library podcast."""
 
     genres: set[str]
+    total_episodes: int
 
 
 _RANDOM_ORDER_PRIME: Final[int] = (1 << 31) - 1
@@ -3402,6 +3409,7 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
         if track_album := db_row_dict.get("track_album"):
             db_row_dict["album"] = track_album
             db_row_dict["disc_number"] = track_album["disc_number"]
+            db_row_dict["disc_subtitle"] = track_album.get("disc_subtitle")
             db_row_dict["track_number"] = track_album["track_number"]
             # Track.image prefers this album thumb; it stays out of the track's own images,
             # which get stored with the track
@@ -4218,8 +4226,8 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
             # the transfer commits in steps (see `deferred_commit`), so it is ordered to
             # leave the source repairable wherever it is cut short: relations are copied
             # rather than moved, and only dropped once the target holds them and the
-            # provider mappings. A source that kept its relations stays a duplicate the
-            # reconciliation pass can finish; one that lost its mappings is cleaned up.
+            # provider mappings. A source that kept its relations stays a duplicate a
+            # later merge can finish; one that lost its mappings is cleaned up.
             await self._copy_library_item_relations(target_id, source_id)
             await self.mass.music.database.execute_write(
                 f"UPDATE {DB_TABLE_PROVIDER_MAPPINGS} SET item_id = :target_id "

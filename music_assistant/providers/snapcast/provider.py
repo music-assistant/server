@@ -105,6 +105,17 @@ class SnapCastProvider(PlayerProvider):
         return getattr(self, "_snapcast_stream_format", DEFAULT_SNAPCAST_FORMAT)
 
     @property
+    def transport_codec(self) -> str | None:
+        """
+        Return the codec the built-in Snapserver sends to its clients.
+
+        None when an external Snapserver is used: its codec is not set by Music Assistant.
+        """
+        if not self._use_builtin_server:
+            return None
+        return str(self._snapcast_server_transport_codec)
+
+    @property
     def queue_control_available(self) -> bool:
         """
         Return whether queue-based control scripts are available.
@@ -413,247 +424,11 @@ class SnapCastProvider(PlayerProvider):
         except Exception:
             self.logger.debug("Snapserver status refresh failed", exc_info=True)
 
-    async def _start_builtin_server(self) -> None:
-        """Start the built-in Snapserver."""
-        if self._use_builtin_server:
-            self._snapserver_started = asyncio.Event()
-            self._snapserver_runner = self.mass.create_task(self._builtin_server_runner())
-            try:
-                # during startup the executor and event loop can be contended
-                # by other providers loading, which delays the start signal
-                # by several seconds
-                await asyncio.wait_for(self._snapserver_started.wait(), 30)
-            except TimeoutError as err:
-                # cancel the runner so the spawned snapserver process
-                # does not linger and occupy the ports on the next attempt
-                await self._stop_builtin_server()
-                msg = "Builtin Snapserver did not start within 30 seconds"
-                raise SetupFailedError(msg) from err
-
-    async def _stop_builtin_server(self) -> None:
-        """Stop the built-in Snapserver."""
-        self.logger.info("Stopping, built-in Snapserver")
-        if self._snapserver_runner and not self._snapserver_runner.done():
-            self._snapserver_runner.cancel()
-
-    def _setup_controlscript(self) -> str | None:
-        """
-        Copy control script to plugin directory (blocking I/O).
-
-        :return: plugin dir if successful, None otherwise.
-        """
-        logger = self.logger.getChild("snapserver")
-        if not CONTROL_SCRIPT.exists():
-            logger.warning("Control script does not exist: %s", CONTROL_SCRIPT)
-            return None
-
-        candidates = (
-            Path(DEFAULT_SNAPSERVER_PLUGIN_DIR),
-            # fallback directory for dev environments
-            Path(self.mass.storage_path) / "snapcast" / "plugins",
-        )
-        for plugin_dir in candidates:
-            control_dest = plugin_dir / "control.py"
-            try:
-                plugin_dir.mkdir(parents=True, exist_ok=True)
-                # Clean up existing file
-                control_dest.unlink(missing_ok=True)
-
-                # Copy the control script to the plugin directory
-                shutil.copy2(CONTROL_SCRIPT, control_dest)
-                # Ensure it's executable
-                control_dest.chmod(0o755)
-                logger.debug("Copied controlscript to: %s", control_dest)
-                return str(plugin_dir)
-            except (OSError, PermissionError) as err:
-                logger.debug("Could not copy controlscript to %s : %s", plugin_dir, err)
-        logger.warning("Could not copy controlscript (metadata/control disabled)")
-        return None
-
-    async def _builtin_server_runner(self) -> None:
-        """Start running the builtin snapserver."""
-        assert self._snapserver_started is not None  # for type checking
-        if self._snapserver_started.is_set():
-            raise RuntimeError("Snapserver is already started!")
-        logger = self.logger.getChild("snapserver")
-        logger.info("Starting builtin Snapserver...")
-        addresses = [await get_ip_pton(self.mass.streams.publish_ip)]
-        # a DNS-SD instance name is a single DNS label, so bound the name to 63 utf-8 bytes
-        instance_name = self.mass.webserver.server_name.encode()[:63].decode("utf-8", "ignore")
-        # register the snapcast mdns services
-        for name, port in (
-            ("-http", 1780),
-            ("-jsonrpc", 1705),
-            ("-stream", 1704),
-            ("-tcp", 1705),
-            ("", 1704),
-        ):
-            zeroconf_type = f"_snapcast{name}._tcp.local."
-            try:
-                info = AsyncServiceInfo(
-                    zeroconf_type,
-                    name=f"{instance_name}.{zeroconf_type}",
-                    properties={"is_mass": "true"},
-                    addresses=addresses,
-                    port=port,
-                    server=f"{socket.gethostname()}.local",
-                )
-                if name in self._zc_services:
-                    await self.mass.discovery.aiozc.async_update_service(info)
-                else:
-                    await self.mass.discovery.aiozc.async_register_service(info, strict=False)
-                self._zc_services[name] = info
-            except NonUniqueNameException:
-                self.logger.debug(
-                    "Could not register mdns record for %s as its already in use",
-                    zeroconf_type,
-                )
-            except Exception:
-                self.logger.exception("Could not register mdns record for %s", zeroconf_type)
-
-        args = [
-            "snapserver",
-            # config settings taken from
-            # https://raw.githubusercontent.com/badaix/snapcast/86cd4b2b63e750a72e0dfe6a46d47caf01426c8d/server/etc/snapserver.conf
-            f"--config={self._snapcast_server_config_file}",
-            f"--server.datadir={self.mass.storage_path}",
-            "--http.enabled=true",
-            "--http.port=1780",
-            f"--http.doc_root={SNAPWEB_DIR}",
-            "--tcp-control.enabled=true",
-            f"--tcp-control.port={self._snapcast_server_control_port}",
-            (
-                f"--stream.sampleformat={self.stream_audio_format.sample_rate}"
-                f":{self.stream_audio_format.bit_depth}"
-                f":{self.stream_audio_format.channels}"
-            ),
-            f"--stream.buffer={self._snapcast_server_buffer_size}",
-            f"--stream.chunk_ms={self._snapcast_server_chunk_ms}",
-            f"--stream.codec={self._snapcast_server_transport_codec}",
-            f"--stream.send_to_muted={str(self._snapcast_server_send_to_muted).lower()}",
-            f"--streaming_client.initial_volume={self._snapcast_server_initial_volume}",
-        ]
-        loop = asyncio.get_running_loop()
-        plugin_dir = await loop.run_in_executor(None, self._setup_controlscript)
-        if plugin_dir is not None:
-            args.append(f"--stream.plugin_dir={plugin_dir}")
-            self._controlscript_available = True
-
-        started_handle: asyncio.Handle | None = None
-        async with AsyncProcess(args, stdout=True, name="snapserver") as snapserver_proc:
-            try:
-                # keep reading from stdout until exit
-                async for raw_data in snapserver_proc.iter_any():
-                    text = raw_data.decode().strip()
-                    for line in text.split("\n"):
-                        logger.debug(line)
-                        if "(Snapserver) Version 0." in line:
-                            # delay init a small bit to prevent race conditions
-                            # where we try to connect too soon
-                            if started_handle is None:
-                                started_handle = self.mass.loop.call_later(
-                                    2, self._snapserver_started.set
-                                )
-
-            except asyncio.CancelledError:
-                # Currently, MA doesn't guarantee a defined shutdown order;
-                # Make sure to close socket servers before
-                # shutting down the snapcast server.
-                #
-                # The snapserver doesn't always cleanup the control script processes
-                # properly. We do it explicitly when closing a socket server.
-                # Should be fixed on the server side, though.
-                for stream_name in list(self._snapcast_ma_streams):
-                    await self.delete_ma_stream(stream_name)
-                self._snapcast_ma_streams.clear()
-                raise
-
-            finally:
-                if started_handle is not None:
-                    started_handle.cancel()
-                if self._snapserver_started is not None:
-                    self._snapserver_started.clear()
-                self._controlscript_available = False
-
-    def _get_ma_id(self, snap_client_id: str) -> str | None:
-        """Return the MA protocol id for the given snapclient id, or None if not known."""
-        return self._ids_map.inverse.get(snap_client_id)
-
-    def _get_snapclient_id(self, player_id: str) -> str:
-        search_dict = self._ids_map
-        snap_id = search_dict.get(player_id)
-        assert snap_id is not None  # for type checking
-        return snap_id
-
-    def _generate_and_register_id(self, snap_client_id: str) -> str:
-        search_dict = self._ids_map.inverse
-        if snap_client_id not in search_dict:
-            new_id = "ma_" + str(re.sub(r"\W+", "", snap_client_id))
-            self._ids_map[new_id] = snap_client_id
-            return new_id
-        return search_dict[snap_client_id]
-
-    def _handle_player_init(self, snap_client: SnapclientProto) -> SnapCastPlayer | None:
-        """Register the protocol of a snapclient."""
-        protocol_id = self._generate_and_register_id(snap_client.identifier)
-        if not self.mass.players.wants_protocol(protocol_id):
-            self.logger.debug("Ignoring disabled snapcast player: %s", protocol_id)
-            return None
-        player = self.get_protocol(protocol_id)
-        if not player:
-            snap_client = self._snapserver.client(self._get_snapclient_id(protocol_id))
-            player = SnapCastPlayer(
-                provider=self,
-                protocol_id=protocol_id,
-                snap_client=snap_client,
-            )
-            player.setup()
-        else:
-            player = cast("SnapCastPlayer", player)  # for type checking
-        asyncio.run_coroutine_threadsafe(self.mass.players.register(player), loop=self.mass.loop)
-        return player
-
-    def _handle_update(self) -> None:
-        """Process Snapcast init Player/Group and set callback ."""
-        for snap_client in self._snapserver.clients:
-            if not snap_client.identifier:
-                self.logger.warning(
-                    "Detected Snapclient %s without identifier, skipping", snap_client.friendly_name
-                )
-                continue
-            if ma_player := self._handle_player_init(snap_client):
-                snap_client.set_callback(ma_player._handle_player_update)
-        for snap_client in self._snapserver.clients:
-            if player := self.get_snap_player(client_id=snap_client.identifier):
-                snap_client.set_callback(player._handle_player_update)
-        self._update_group_callbacks()
-
     def poke_group_members(self, snap_group: SnapgroupProto) -> None:
         """Process Snapcast group callback."""
         for snap_client_id in snap_group.clients:
             if ma_player := self.get_snap_player(client_id=snap_client_id):
                 ma_player.poke_player_update()
-
-    def _handle_disconnect(self, exc: Exception) -> None:
-        """Handle disconnect callback from snapserver."""
-        if self._stop_called or self.mass.closing:
-            # prevent auto-reconnecting of snapcast controller
-            self._snapserver.stop()
-            # we're instructed to stop/exit, so no need to restart the connection
-            return
-        self.logger.info(
-            "Connection to SnapServer lost, reason: %s. Reloading provider in 5 seconds.",
-            str(exc),
-        )
-        # schedule a reload of the provider, armed under the load path's task id so any
-        # (re)load starting before it fires cancels it
-        self.mass.call_later(
-            5,
-            self.mass.load_provider,
-            self.instance_id,
-            allow_retry=True,
-            task_id=f"load_provider_{self.instance_id}",
-        )
 
     async def remove_client(self, player_id: str) -> None:
         """
@@ -668,12 +443,6 @@ class SnapCastProvider(PlayerProvider):
             self.logger.debug("Snapclient removed %s", player_id)
         else:
             self.logger.warning("Unable to remove snapclient %s: %s", player_id, error_msg)
-
-    def _update_group_callbacks(self, poke: bool = False) -> None:
-        for grp in self._snapserver.groups:
-            grp.set_callback(self.poke_group_members)
-            if poke:
-                self.poke_group_members(grp)
 
     async def ensure_player_owned_group(
         self, ma_player_id: str, set_stream_id: str | None = None
@@ -972,6 +741,247 @@ class SnapCastProvider(PlayerProvider):
             return ma_player
 
         return None
+
+    async def _start_builtin_server(self) -> None:
+        """Start the built-in Snapserver."""
+        if self._use_builtin_server:
+            self._snapserver_started = asyncio.Event()
+            self._snapserver_runner = self.mass.create_task(self._builtin_server_runner())
+            try:
+                # during startup the executor and event loop can be contended
+                # by other providers loading, which delays the start signal
+                # by several seconds
+                await asyncio.wait_for(self._snapserver_started.wait(), 30)
+            except TimeoutError as err:
+                # cancel the runner so the spawned snapserver process
+                # does not linger and occupy the ports on the next attempt
+                await self._stop_builtin_server()
+                msg = "Builtin Snapserver did not start within 30 seconds"
+                raise SetupFailedError(msg) from err
+
+    async def _stop_builtin_server(self) -> None:
+        """Stop the built-in Snapserver."""
+        self.logger.info("Stopping, built-in Snapserver")
+        if self._snapserver_runner and not self._snapserver_runner.done():
+            self._snapserver_runner.cancel()
+
+    def _setup_controlscript(self) -> str | None:
+        """
+        Copy control script to plugin directory (blocking I/O).
+
+        :return: plugin dir if successful, None otherwise.
+        """
+        logger = self.logger.getChild("snapserver")
+        if not CONTROL_SCRIPT.exists():
+            logger.warning("Control script does not exist: %s", CONTROL_SCRIPT)
+            return None
+
+        candidates = (
+            Path(DEFAULT_SNAPSERVER_PLUGIN_DIR),
+            # fallback directory for dev environments
+            Path(self.mass.storage_path) / "snapcast" / "plugins",
+        )
+        for plugin_dir in candidates:
+            control_dest = plugin_dir / "control.py"
+            try:
+                plugin_dir.mkdir(parents=True, exist_ok=True)
+                # Clean up existing file
+                control_dest.unlink(missing_ok=True)
+
+                # Copy the control script to the plugin directory
+                shutil.copy2(CONTROL_SCRIPT, control_dest)
+                # Ensure it's executable
+                control_dest.chmod(0o755)
+                logger.debug("Copied controlscript to: %s", control_dest)
+                return str(plugin_dir)
+            except (OSError, PermissionError) as err:
+                logger.debug("Could not copy controlscript to %s : %s", plugin_dir, err)
+        logger.warning("Could not copy controlscript (metadata/control disabled)")
+        return None
+
+    async def _builtin_server_runner(self) -> None:
+        """Start running the builtin snapserver."""
+        assert self._snapserver_started is not None  # for type checking
+        if self._snapserver_started.is_set():
+            raise RuntimeError("Snapserver is already started!")
+        logger = self.logger.getChild("snapserver")
+        logger.info("Starting builtin Snapserver...")
+        addresses = [await get_ip_pton(self.mass.streams.publish_ip)]
+        # a DNS-SD instance name is a single DNS label, so bound the name to 63 utf-8 bytes
+        instance_name = self.mass.webserver.server_name.encode()[:63].decode("utf-8", "ignore")
+        # register the snapcast mdns services
+        for name, port in (
+            ("-http", 1780),
+            ("-jsonrpc", 1705),
+            ("-stream", 1704),
+            ("-tcp", 1705),
+            ("", 1704),
+        ):
+            zeroconf_type = f"_snapcast{name}._tcp.local."
+            try:
+                info = AsyncServiceInfo(
+                    zeroconf_type,
+                    name=f"{instance_name}.{zeroconf_type}",
+                    properties={"is_mass": "true"},
+                    addresses=addresses,
+                    port=port,
+                    server=f"{socket.gethostname()}.local",
+                )
+                if name in self._zc_services:
+                    await self.mass.discovery.aiozc.async_update_service(info)
+                else:
+                    await self.mass.discovery.aiozc.async_register_service(info, strict=False)
+                self._zc_services[name] = info
+            except NonUniqueNameException:
+                self.logger.debug(
+                    "Could not register mdns record for %s as its already in use",
+                    zeroconf_type,
+                )
+            except Exception:
+                self.logger.exception("Could not register mdns record for %s", zeroconf_type)
+
+        args = [
+            "snapserver",
+            # config settings taken from
+            # https://raw.githubusercontent.com/badaix/snapcast/86cd4b2b63e750a72e0dfe6a46d47caf01426c8d/server/etc/snapserver.conf
+            f"--config={self._snapcast_server_config_file}",
+            f"--server.datadir={self.mass.storage_path}",
+            "--http.enabled=true",
+            "--http.port=1780",
+            f"--http.doc_root={SNAPWEB_DIR}",
+            "--tcp-control.enabled=true",
+            f"--tcp-control.port={self._snapcast_server_control_port}",
+            (
+                f"--stream.sampleformat={self.stream_audio_format.sample_rate}"
+                f":{self.stream_audio_format.bit_depth}"
+                f":{self.stream_audio_format.channels}"
+            ),
+            f"--stream.buffer={self._snapcast_server_buffer_size}",
+            f"--stream.chunk_ms={self._snapcast_server_chunk_ms}",
+            f"--stream.codec={self._snapcast_server_transport_codec}",
+            f"--stream.send_to_muted={str(self._snapcast_server_send_to_muted).lower()}",
+            f"--streaming_client.initial_volume={self._snapcast_server_initial_volume}",
+        ]
+        loop = asyncio.get_running_loop()
+        plugin_dir = await loop.run_in_executor(None, self._setup_controlscript)
+        if plugin_dir is not None:
+            args.append(f"--stream.plugin_dir={plugin_dir}")
+            self._controlscript_available = True
+
+        started_handle: asyncio.Handle | None = None
+        async with AsyncProcess(args, stdout=True, name="snapserver") as snapserver_proc:
+            try:
+                # keep reading from stdout until exit
+                async for raw_data in snapserver_proc.iter_any():
+                    text = raw_data.decode().strip()
+                    for line in text.split("\n"):
+                        logger.debug(line)
+                        if "(Snapserver) Version 0." in line:
+                            # delay init a small bit to prevent race conditions
+                            # where we try to connect too soon
+                            if started_handle is None:
+                                started_handle = self.mass.loop.call_later(
+                                    2, self._snapserver_started.set
+                                )
+
+            except asyncio.CancelledError:
+                # Currently, MA doesn't guarantee a defined shutdown order;
+                # Make sure to close socket servers before
+                # shutting down the snapcast server.
+                #
+                # Snapserver versions older than 0.35 don't always cleanup the control
+                # script processes properly. We do it explicitly when closing a socket server.
+                for stream_name in list(self._snapcast_ma_streams):
+                    await self.delete_ma_stream(stream_name)
+                self._snapcast_ma_streams.clear()
+                raise
+
+            finally:
+                if started_handle is not None:
+                    started_handle.cancel()
+                if self._snapserver_started is not None:
+                    self._snapserver_started.clear()
+                self._controlscript_available = False
+
+    def _get_ma_id(self, snap_client_id: str) -> str | None:
+        """Return the MA protocol id for the given snapclient id, or None if not known."""
+        return self._ids_map.inverse.get(snap_client_id)
+
+    def _get_snapclient_id(self, player_id: str) -> str:
+        search_dict = self._ids_map
+        snap_id = search_dict.get(player_id)
+        assert snap_id is not None  # for type checking
+        return snap_id
+
+    def _generate_and_register_id(self, snap_client_id: str) -> str:
+        search_dict = self._ids_map.inverse
+        if snap_client_id not in search_dict:
+            new_id = "ma_" + str(re.sub(r"\W+", "", snap_client_id))
+            self._ids_map[new_id] = snap_client_id
+            return new_id
+        return search_dict[snap_client_id]
+
+    def _handle_player_init(self, snap_client: SnapclientProto) -> SnapCastPlayer | None:
+        """Register the protocol of a snapclient."""
+        protocol_id = self._generate_and_register_id(snap_client.identifier)
+        if not self.mass.players.wants_protocol(protocol_id):
+            self.logger.debug("Ignoring disabled snapcast player: %s", protocol_id)
+            return None
+        player = self.get_protocol(protocol_id)
+        if not player:
+            snap_client = self._snapserver.client(self._get_snapclient_id(protocol_id))
+            player = SnapCastPlayer(
+                provider=self,
+                protocol_id=protocol_id,
+                snap_client=snap_client,
+            )
+            player.setup()
+        else:
+            player = cast("SnapCastPlayer", player)  # for type checking
+        asyncio.run_coroutine_threadsafe(self.mass.players.register(player), loop=self.mass.loop)
+        return player
+
+    def _handle_update(self) -> None:
+        """Process Snapcast init Player/Group and set callback ."""
+        for snap_client in self._snapserver.clients:
+            if not snap_client.identifier:
+                self.logger.warning(
+                    "Detected Snapclient %s without identifier, skipping", snap_client.friendly_name
+                )
+                continue
+            if ma_player := self._handle_player_init(snap_client):
+                snap_client.set_callback(ma_player._handle_player_update)
+        for snap_client in self._snapserver.clients:
+            if player := self.get_snap_player(client_id=snap_client.identifier):
+                snap_client.set_callback(player._handle_player_update)
+        self._update_group_callbacks()
+
+    def _handle_disconnect(self, exc: Exception) -> None:
+        """Handle disconnect callback from snapserver."""
+        if self._stop_called or self.mass.closing:
+            # prevent auto-reconnecting of snapcast controller
+            self._snapserver.stop()
+            # we're instructed to stop/exit, so no need to restart the connection
+            return
+        self.logger.info(
+            "Connection to SnapServer lost, reason: %s. Reloading provider in 5 seconds.",
+            str(exc),
+        )
+        # schedule a reload of the provider, armed under the load path's task id so any
+        # (re)load starting before it fires cancels it
+        self.mass.call_later(
+            5,
+            self.mass.load_provider,
+            self.instance_id,
+            allow_retry=True,
+            task_id=f"load_provider_{self.instance_id}",
+        )
+
+    def _update_group_callbacks(self, poke: bool = False) -> None:
+        for grp in self._snapserver.groups:
+            grp.set_callback(self.poke_group_members)
+            if poke:
+                self.poke_group_members(grp)
 
     def _set_snapcast_log_level(self) -> None:
         """Align snapcast's log level with the provider's log level."""

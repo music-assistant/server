@@ -12,7 +12,7 @@ from aiosendspin.noise.trust_store import (
     InMemoryServerPairingStore,
     PskCategory,
     ServerPairingRecord,
-    TrustedUnpairedClient,
+    UnpairedApproval,
 )
 
 from music_assistant.providers.sendspin.provider import SendspinProvider
@@ -33,8 +33,8 @@ class _ApprovalServerApi:
         self.pairing_store = InMemoryServerPairingStore()
         self.trusted: list[str] = []
 
-    async def trust_unpaired(self, client_id: str) -> None:
-        await self.pairing_store.add_trusted_unpaired(TrustedUnpairedClient(client_id=client_id))
+    async def approve_unpaired(self, client_id: str) -> None:
+        await self.pairing_store.add_unpaired_approval(UnpairedApproval(client_id=client_id))
         self.trusted.append(client_id)
 
 
@@ -107,7 +107,7 @@ async def test_a_device_not_offering_guest_access_is_left_alone() -> None:
 async def test_an_existing_approval_is_not_rewritten() -> None:
     """A second connect must not churn the store for a device already approved."""
     api = _ApprovalServerApi()
-    await api.pairing_store.add_trusted_unpaired(TrustedUnpairedClient(client_id="c1"))
+    await api.pairing_store.add_unpaired_approval(UnpairedApproval(client_id="c1"))
     provider = _make_provider(api)
 
     await provider._auto_trust_guest_access("c1", _client(), 1)

@@ -4,19 +4,22 @@ import json
 import logging
 from collections import deque
 from collections.abc import Awaitable, Callable
+from types import MethodType
 from typing import cast
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, call
 
 import pytest
 from aiosonos.exceptions import FailedCommand
-from music_assistant_models.enums import MediaType, PlaybackState, RepeatMode
+from music_assistant_models.enums import CrossfadeMode, MediaType, PlaybackState, RepeatMode
 from music_assistant_models.errors import InvalidDataError
 from music_assistant_models.player import PlayerMedia
 from music_assistant_models.player_queue import PlayerQueue
 from music_assistant_models.queue_item import QueueItem
 
+from music_assistant.constants import CONF_PLAYBACK_QUALITY
 from music_assistant.controllers.player_queues import PlayerQueuesController
 from music_assistant.controllers.player_queues.state import PlayerQueueData
+from music_assistant.controllers.streams import StreamsController
 from music_assistant.models.player import Player
 from music_assistant.providers.sonos.cloud_queue import SonosCloudQueue, _requested_max
 from music_assistant.providers.sonos.const import PLAYBACK_STATE_MAP
@@ -53,9 +56,11 @@ class _FakeQueues:
         """Return the index of the item with the given id."""
         return next((i for i, x in enumerate(self.items) if x.queue_item_id == item_id), None)
 
-    def get_item(self, queue_id: str, index: int) -> QueueItem | None:
-        """Return the item at the given index."""
-        return self.items[index] if 0 <= index < len(self.items) else None
+    def get_item(self, queue_id: str, index_or_id: int | str) -> QueueItem | None:
+        """Return the item at the given index, or with the given id."""
+        if isinstance(index_or_id, str):
+            return next((x for x in self.items if x.queue_item_id == index_or_id), None)
+        return self.items[index_or_id] if 0 <= index_or_id < len(self.items) else None
 
     def get_next_item(self, queue_id: str, index_or_id: int | str) -> QueueItem | None:
         """Return the item that plays after the given index or item id."""
@@ -90,31 +95,73 @@ def _make_player(items: list[QueueItem], current_index: int = 0) -> tuple[SonosP
     mass.streams.resolve_stream_url = AsyncMock(
         side_effect=lambda _player_id, media, **_kwargs: media.uri
     )
+    # the streams controller's own decision on what a player gets as a file
+    mass.streams.mass = mass
+    mass.streams.get_crossfade_mode.return_value = CrossfadeMode.DISABLED
+    mass.streams.audio.fade_into_pending.return_value = False
+    mass.streams.serves_as_file = MethodType(StreamsController.serves_as_file, mass.streams)
     player = SonosPlayer.__new__(SonosPlayer)
+    # a speaker as it comes: every setting at its default
+    player._config = MagicMock()
+    player._config.get_value = MagicMock(side_effect=lambda _key, default=None: default)
     player.mass = mass
     player.logger = logging.getLogger("test.sonos.cloud_queue")
     player._protocol_id = "sonos_player"
     player._player = None
     player.connected = True
     player.cloud_queue_id = QUEUE_ID
+    player.group_queue_id = None
+    player._stepping_out = False
+    player._taken_over_item_id = None
+    player._loaded_session_id = "session"
     player.cloud_queue_version = 1.0
     player.cloud_queue_item_generation = 0
     player._window_item_ids = {}
+    player._window_open_end = None
     player._served_bindings = {}
+    player._ran_dry = (None, set())
     player._announcement_media = None
     player._woken_from_sleep = False
     player._flow_queue_id = None
+    player._flow_media = None
+    player._stream_media = None
+    player._stream_restart_times = []
+    player._stream_restarted_generation = None
     player._queue_session_id = None
     player._evicted_cloud_queue = None
     return player, queues
 
 
+def _set_playback_quality(player: SonosPlayer, playback_quality: str) -> None:
+    """Set the playback quality the speaker gets its streams in."""
+    cast("MagicMock", player.config).get_value = MagicMock(
+        side_effect=lambda key, default=None: (
+            playback_quality if key == CONF_PLAYBACK_QUALITY else default
+        )
+    )
+
+
+def _make_media_queue_item(item_id: str, media_type: MediaType) -> QueueItem:
+    """Build a queue item that carries media of the given type."""
+    item = _make_queue_item(item_id)
+    item.media_item = MagicMock(media_type=media_type, uri=f"library://{media_type}/{item_id}")
+    return item
+
+
 def _loads_into_a_session(
-    group: MagicMock, on_load: Callable[..., Awaitable[None]] | None = None
+    group: MagicMock,
+    on_load: Callable[..., Awaitable[None]] | None = None,
+    on_setup: Callable[[], Awaitable[None]] | None = None,
 ) -> None:
     """Let a mocked group load a cloud queue into a session of its own, as the speaker does."""
 
-    async def _play_cloud_queue(*args: object, **kwargs: object) -> None:
+    async def _play_cloud_queue(
+        *args: object, on_session: Callable[[str], None] | None = None, **kwargs: object
+    ) -> None:
+        if on_setup is not None:
+            await on_setup()
+        if on_session is not None:
+            on_session("loaded-session")
         if on_load is not None:
             await on_load(*args, **kwargs)
         group.active_session_id = "loaded-session"
@@ -461,6 +508,70 @@ async def test_a_window_asked_around_an_id_of_an_earlier_load_keeps_the_ids_of_t
     assert lost.wire_ids == ["track0@1", "track1@1", "track2@1"]
 
 
+@pytest.mark.parametrize("replaced", [True, False], ids=["replaced queue", "same queue"])
+async def test_a_window_asked_ahead_of_a_load_addresses_the_loaded_session(replaced: bool) -> None:
+    """
+    Test the items of a window belong to the session the speaker loaded, until its next load.
+
+    A started queue is in a new session before the speaker loads it. An item fetched from that
+    session ahead of the load can wait for audio, and the speaker acts on no load while it does.
+
+    :param replaced: Whether the started queue replaced the one the speaker plays.
+    """
+    player = _make_player_on_real_queues(3, RepeatMode.OFF)
+    cast("AsyncMock", player.mass.streams.resolve_stream_url).side_effect = (
+        lambda _player_id, media, queue_index=None: f"{media.queue_session_id}/{queue_index}"
+    )
+    player.cloud_queue_item_generation = 3
+    queue_data = player.mass.player_queues._queue_data[QUEUE_ID]
+    queue_data.queue.current_index = 1
+    if replaced:
+        queue_data.items = [_make_queue_item(f"new{i}") for i in range(3)]
+    queue_data.session_id = "next-session"
+
+    window = await player.build_cloud_queue_window("track1@3")
+
+    assert window.wire_ids[1] == "track1@3"
+    assert [x.uri for x in window.items] == ["session/0", "session/1", "session/2"]
+
+
+async def test_a_load_addresses_the_session_it_loads() -> None:
+    """Test a window holds the items of the new session from the load on, not while it is set up."""
+    player = _make_player_on_real_queues(3, RepeatMode.OFF)
+    cast("AsyncMock", player.mass.streams.resolve_stream_url).side_effect = (
+        lambda _player_id, media, queue_index=None: f"{media.queue_session_id}/{queue_index}"
+    )
+    player.mass.player_queues._queue_data[QUEUE_ID].session_id = "next-session"
+    client = MagicMock()
+    client.player.is_passive = False
+    served: list[SonosQueueWindow] = []
+
+    async def _read_window_for_load(*_args: object, item_id: str, **_kwargs: object) -> None:
+        served.append(await player.build_cloud_queue_window(item_id))
+
+    async def _read_window_during_setup() -> None:
+        served.append(await player.build_cloud_queue_window("track0@0"))
+
+    _loads_into_a_session(client.player.group, _read_window_for_load, _read_window_during_setup)
+    player.client = client
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(SonosPlayer, "flow_mode", property(lambda _self: False))
+        await player.play_media(
+            PlayerMedia(
+                uri="library://track/1",
+                media_type=MediaType.TRACK,
+                source_id=QUEUE_ID,
+                queue_item_id="track0",
+                queue_session_id="next-session",
+            )
+        )
+
+    during_setup, for_load = served
+    assert [x.uri for x in during_setup.items] == [f"session/{i}" for i in range(3)]
+    assert [x.uri for x in for_load.items] == [f"next-session/{i}" for i in range(3)]
+
+
 async def test_unavailable_items_are_left_out() -> None:
     """Test an item that cannot be played is not offered to the speaker."""
     items = [_make_queue_item(f"track{i}") for i in range(3)]
@@ -618,6 +729,66 @@ async def test_itemwindow_passes_the_speakers_request_through() -> None:
     assert body["queueVersion"] == "12.5"
     assert body["contextVersion"] == "3"
     assert body["includesBeginningOfQueue"] is True
+
+
+@pytest.mark.parametrize(
+    ("playback_quality", "policies"),
+    [
+        ("lossless_uncompressed", [{"canSeek": True}, None]),
+        ("compressed", [{"canSeek": True}, None]),
+        ("lossless_compressed", [None, None]),
+    ],
+)
+async def test_only_a_track_served_as_a_file_allows_a_seek(
+    playback_quality: str, policies: list[dict[str, bool] | None]
+) -> None:
+    """Test the speaker may seek in a track it gets as a file, and in nothing else it plays."""
+    items = [
+        _make_media_queue_item("track0", MediaType.TRACK),
+        _make_media_queue_item("radio0", MediaType.RADIO),
+    ]
+    player, _ = _make_player(items)
+    _set_playback_quality(player, playback_quality)
+    request = MagicMock()
+    request.query = {"itemId": "track0@0"}
+
+    response = await _make_cloud_queue()._handle_sonos_queue_itemwindow(player, request)
+
+    body = json.loads(response.text or "{}")
+    assert [item["id"] for item in body["items"]] == ["track0@0", "radio0@0"]
+    assert [item.get("policies") for item in body["items"]] == policies
+
+
+@pytest.mark.parametrize(
+    ("repeat_mode", "policies"),
+    [(RepeatMode.OFF, [{"canSeek": True}]), (RepeatMode.ONE, [None])],
+)
+async def test_a_track_in_a_queue_with_crossfade_allows_a_seek_unless_it_repeats(
+    repeat_mode: RepeatMode, policies: list[dict[str, bool] | None]
+) -> None:
+    """Test a track whose stream carries a mix is a file too, but not one that comes right back."""
+    player, queues = _make_player([_make_media_queue_item("track0", MediaType.TRACK)])
+    _set_playback_quality(player, "lossless_uncompressed")
+    queues.queue.repeat_mode = repeat_mode
+    streams = cast("MagicMock", player.mass.streams)
+    streams.get_crossfade_mode.return_value = CrossfadeMode.STANDARD_CROSSFADE
+    request = MagicMock()
+    request.query = {"itemId": "track0@0"}
+
+    response = await _make_cloud_queue()._handle_sonos_queue_itemwindow(player, request)
+
+    body = json.loads(response.text or "{}")
+    assert [item.get("policies") for item in body["items"]] == policies
+
+
+async def test_the_queue_itself_allows_no_seek() -> None:
+    """Test the queue keeps a seek off: only an item served as a file allows it for itself."""
+    player, _ = _make_player([_make_queue_item("track0")])
+
+    response = await _make_cloud_queue()._handle_sonos_queue_context(player, MagicMock())
+
+    body = json.loads(response.text or "{}")
+    assert body["playbackPolicies"]["canSeek"] is False
 
 
 async def test_itemwindow_reports_end_of_queue_when_it_cannot_be_described() -> None:
@@ -835,7 +1006,7 @@ async def test_a_successful_load_releases_the_replaced_sessions_streams() -> Non
 
 
 async def test_a_forced_flow_load_also_releases_the_replaced_sessions_streams() -> None:
-    """A flow-mode queue (overlay) streams via play_stream_url; the sweep still runs."""
+    """A compressed flow-mode queue streams via play_stream_url; the sweep still runs."""
     player, _ = _make_player([_make_queue_item("track0")])
     client = MagicMock()
     client.player.is_passive = False
@@ -848,7 +1019,7 @@ async def test_a_forced_flow_load_also_releases_the_replaced_sessions_streams() 
         patch.setattr(SonosPlayer, "flow_mode", property(lambda _self: True))
         await player.play_media(
             PlayerMedia(
-                uri="http://ma/flow/abc.flac",
+                uri="http://ma/flow/abc.mp3",
                 media_type=MediaType.TRACK,
                 source_id=QUEUE_ID,
                 queue_item_id="track0",
@@ -876,7 +1047,7 @@ async def test_a_failed_forced_flow_load_keeps_the_old_sessions_streams_alive() 
         with pytest.raises(FailedCommand):
             await player.play_media(
                 PlayerMedia(
-                    uri="http://ma/flow/abc.flac",
+                    uri="http://ma/flow/abc.mp3",
                     media_type=MediaType.TRACK,
                     source_id=QUEUE_ID,
                     queue_item_id="track0",
@@ -1092,18 +1263,27 @@ def test_queue_change_only_reaches_the_speakers_playing_it() -> None:
     provider.logger = logging.getLogger("test.sonos.cloud_queue")
     provider._pending_refresh_tasks = set()
     playing, other = MagicMock(spec=SonosPlayer), MagicMock(spec=SonosPlayer)
+    flowing = MagicMock(spec=SonosPlayer)
     playing.protocol_id = "playing"
     playing.cloud_queue_id = QUEUE_ID
+    playing.plays_flow_item = False
     other.protocol_id = "other"
     other.cloud_queue_id = "another_queue"
+    # its one item is the flow stream of the queue, which no edit of the queue changes
+    flowing.protocol_id = "flowing"
+    flowing.cloud_queue_id = QUEUE_ID
+    flowing.plays_flow_item = True
     with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(type(provider), "protocols", property(lambda _self: [playing, other]))
+        patch.setattr(
+            type(provider), "protocols", property(lambda _self: [playing, other, flowing])
+        )
         provider._handle_queue_items_updated(MagicMock(object_id=QUEUE_ID))
 
     # the version must be invalidated before the (debounced) command goes out, or a window
     # served in between carries a version the speaker reads as current
     playing.bump_cloud_queue_version.assert_called_once_with()
     other.bump_cloud_queue_version.assert_not_called()
+    flowing.bump_cloud_queue_version.assert_not_called()
     assert provider.mass.call_later.call_count == 1
     assert provider.mass.call_later.call_args.args[1] == playing.refresh_cloud_queue
     # the id must be per speaker, or one speaker's refresh cancels another's
@@ -1142,6 +1322,11 @@ def _player_for_error_reports() -> MagicMock:
     player.current_media.title = "A Strange Happening"
     player.display_name = "Huiskamer"
     player.reported_playback_errors = deque(maxlen=16)
+    player.served_item_id = lambda wire_item_id: SonosPlayer.bare_item_id(wire_item_id)
+    player.is_served_as_file.return_value = False
+    player.lost_connection_to_file = lambda reason, wire_item_id: (
+        SonosPlayer.lost_connection_to_file(player, reason, wire_item_id)
+    )
     return player
 
 
@@ -1165,25 +1350,60 @@ async def test_a_speaker_giving_up_on_an_item_is_reported(
 
     assert "ERROR_LSE" in caplog.text
     assert "A Strange Happening" in caplog.text
+    player.note_failure.assert_called_once_with("ERROR_LSE", "track0@3")
     player.update_elapsed_time.assert_not_called()
+
+
+@pytest.mark.parametrize("served_as_file", [True, False], ids=["file", "stream"])
+async def test_a_lost_connection_is_only_reported_as_a_warning_on_a_stream(
+    caplog: pytest.LogCaptureFixture, served_as_file: bool
+) -> None:
+    """
+    A speaker asks the rest of a file again by itself after a lost connection.
+
+    It reports one at the end of every MP3 file that ends short of its declared size, and
+    plays that file to its end, so only a lost stream is worth a warning.
+    """
+    player = _player_for_error_reports()
+    player.is_served_as_file.return_value = served_as_file
+    cloud_queue = _make_cloud_queue()
+    lost = {**_error_report(), "error": {"type": "transport", "status": "ERROR_LOST_CONNECTION"}}
+    request = MagicMock()
+    request.json = AsyncMock(return_value={"items": [lost]})
+
+    with caplog.at_level(logging.DEBUG, logger="test.sonos.cloud_queue"):
+        await cloud_queue._handle_sonos_queue_time_played(player, request)
+
+    player.is_served_as_file.assert_called_once_with("track0")
+    warnings = [record for record in caplog.records if record.levelno >= logging.WARNING]
+    assert len(warnings) == (0 if served_as_file else 1)
+    assert "Huiskamer reported ERROR_LOST_CONNECTION (transport) for A Strange Happening" in (
+        caplog.text
+    )
 
 
 async def test_the_speakers_retry_of_a_failure_is_not_reported_again(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """The speaker re-sends the same report until it gives up, which is one failure."""
+    """
+    The speaker resends its reports, and reports one failure in an update and a final report.
+
+    That is one failure, warned about once, of which the final report still releases the item.
+    """
     player = _player_for_error_reports()
     cloud_queue = _make_cloud_queue()
     request = MagicMock()
-    request.json = AsyncMock(return_value={"items": [_error_report()]})
 
     with caplog.at_level(logging.WARNING, logger="test.sonos.cloud_queue"):
-        await cloud_queue._handle_sonos_queue_time_played(player, request)
-        request.json = AsyncMock(return_value={"items": [_error_report("final")]})
-        await cloud_queue._handle_sonos_queue_time_played(player, request)
+        for report_type in ("update", "update", "final", "final"):
+            request.json = AsyncMock(return_value={"items": [_error_report(report_type)]})
+            await cloud_queue._handle_sonos_queue_time_played(player, request)
 
     assert caplog.text.count("ERROR_LSE") == 1
-    player.release_failed_item.assert_called_once_with("track0@3")
+    assert player.release_failed_item.call_args_list == [
+        call("track0@3", playing_on=True),
+        call("track0@3", playing_on=False),
+    ]
 
 
 async def test_a_failure_reported_only_through_the_cloud_queue_releases_the_item() -> None:
@@ -1195,7 +1415,7 @@ async def test_a_failure_reported_only_through_the_cloud_queue_releases_the_item
 
     await cloud_queue._handle_sonos_queue_time_played(player, request)
 
-    player.release_failed_item.assert_called_once_with("track0@3")
+    player.release_failed_item.assert_called_once_with("track0@3", playing_on=True)
 
 
 async def test_a_batch_of_failures_resent_together_is_not_reported_again(
@@ -1345,15 +1565,16 @@ async def test_an_item_added_after_the_speaker_read_its_window_is_not_received()
     assert player.has_received_next_item(queues.items[1])
 
 
-async def test_an_item_the_window_holds_at_another_position_is_not_received() -> None:
-    """The speaker holds its window by position, so an item that moved since is not held."""
+async def test_an_item_that_replaced_one_the_window_holds_is_received() -> None:
+    """The speaker holds its window by position, so a replaced item there is not fetched cold."""
     player, queues = _make_player([_make_queue_item(f"track{i}") for i in range(4)])
     await _read_window(player, "track0@0")
-    queues.items.insert(1, _make_queue_item("guest"))
+    queues.items[1:] = [_make_queue_item(f"new{i}") for i in range(1, 6)]
 
-    # the window named track1 where the guest is now, and track2 where track1 is now
-    assert not player.has_received_next_item(queues.items[1])
-    assert not player.has_received_next_item(queues.items[2])
+    assert player.has_received_next_item(queues.items[1])
+    assert player.has_received_next_item(queues.items[3])
+    # the new tracks are more than the ones they replace: the last position is not held
+    assert not player.has_received_next_item(queues.items[4])
 
 
 async def test_a_window_read_before_the_current_load_is_not_received() -> None:
@@ -1381,3 +1602,86 @@ async def test_a_window_read_before_the_current_load_is_not_received() -> None:
     assert not player.has_received_next_item(items[1])
     await _read_window(player, player.wire_item_id("track0") or "")
     assert player.has_received_next_item(items[1])
+
+
+async def test_the_item_right_after_a_window_that_goes_on_is_received() -> None:
+    """The speaker reads on at the end of its window as early as it fetches any next item."""
+    items = [_make_queue_item(f"track{i}") for i in range(13)]
+    player, _ = _make_player(items)
+    await _read_window(player, "track0@0")
+
+    assert player.has_received_next_item(items[11])
+    assert not player.has_received_next_item(items[12])
+
+
+async def test_an_item_after_a_window_that_reached_the_end_is_not_received() -> None:
+    """A window that said the queue ends leaves the speaker nothing to read on for."""
+    player, queues = _make_player([_make_queue_item(f"track{i}") for i in range(11)])
+    await _read_window(player, "track0@0")
+    queues.items.append(_make_queue_item("track11"))
+
+    assert not player.has_received_next_item(queues.items[11])
+
+
+async def test_an_item_after_a_window_that_ends_before_a_flow_stream_is_not_received() -> None:
+    """A flow stream is a load of its own: the window before it is the end of the cloud queue."""
+    items = [_make_queue_item(f"track{i}") for i in range(5)]
+    player, _ = _make_player(items)
+    cast("AsyncMock", player.mass.streams.resolve_stream_url).side_effect = (
+        lambda _player_id, media, **_kwargs: (
+            "http://ma/flow/abc.mp3" if media.queue_item_id == "track3" else media.uri
+        )
+    )
+    await _read_window(player, "track0@0")
+
+    assert not player.has_received_next_item(items[3])
+
+
+async def test_the_end_of_a_window_read_before_the_current_load_does_not_count() -> None:
+    """Only a window the speaker read since the current load tells where it reads on."""
+    items = [_make_queue_item(f"track{i}") for i in range(13)]
+    player, _ = _make_player(items)
+    await _read_window(player, "track0@0")
+    player.cloud_queue_item_generation += 1
+
+    assert not player.has_received_next_item(items[11])
+    await _read_window(player, player.wire_item_id("track0") or "")
+    assert player.has_received_next_item(items[11])
+
+
+async def test_the_first_item_after_a_window_that_ends_on_repeat_all_is_received() -> None:
+    """On repeat all, the speaker reads on from the last track of the queue to the first."""
+    player = _make_player_on_real_queues(13, RepeatMode.ALL)
+    items = player.mass.player_queues._queue_data[QUEUE_ID].items
+    await _read_window(player, "track2@0")
+
+    assert player.has_received_next_item(items[0])
+
+
+@pytest.mark.parametrize(
+    ("duration", "stream_duration", "millis"),
+    [
+        (180, None, 180000),
+        (180.0, None, 180000),
+        (256.013, None, 256013),
+        (256.013, 120.013, 120013),
+    ],
+    ids=["whole", "whole_as_float", "fraction", "fraction_after_a_seek"],
+)
+def test_a_track_duration_is_told_in_whole_milliseconds(
+    duration: float, stream_duration: float | None, millis: int
+) -> None:
+    """The speaker gets the length it is served in milliseconds, the fraction included."""
+    player = MagicMock(spec=SonosPlayer)
+    player.is_served_as_file.return_value = False
+    media = PlayerMedia(
+        uri="http://127.0.0.1:8097/single/s1/q1/track0/p1.flac",
+        duration=duration,
+        stream_duration=stream_duration,
+        queue_item_id="track0",
+    )
+
+    item = _make_cloud_queue()._parse_sonos_queue_item(player, media, "track0@0")
+
+    assert item["track"]["durationMillis"] == millis
+    assert type(item["track"]["durationMillis"]) is int

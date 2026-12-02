@@ -215,7 +215,7 @@ class ListenBrainzEventHandler(ScrobblerHelper):
         additional_info = {}
 
         if report.duration:
-            additional_info["duration"] = report.duration
+            additional_info["duration"] = round(report.duration)
 
         if report.seconds_played:
             additional_info["duration_played"] = report.seconds_played

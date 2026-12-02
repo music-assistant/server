@@ -564,11 +564,7 @@ class SendspinAirPlayBridge:
         aiosendspin handles role lifecycle (on_connect, push stream join).
         We clean up any previous stream state before starting a new one.
         """
-        self.logger.debug(
-            "Sendspin stream start request for %s (reason=%s)",
-            self.airplay_player.display_name,
-            request.connection_reason,
-        )
+        self.logger.debug("Sendspin stream start request for %s", self.airplay_player.display_name)
         # Each Sendspin stream gets its own recovery budget: a loss on the
         # previous one says nothing about the device's health on this one. This
         # is settled before anything can return early, so no stream ever
@@ -768,6 +764,13 @@ class SendspinAirPlayBridge:
                 leader = player
         if leader is None or player is None:
             await self._leave_sendspin_session(rejoin=False)
+            return
+        if player.active_group:
+            # the other sender takes it out of its group player, as a user does
+            async with players.get_group_and_player_lock(player.player_id):
+                # unless a command that came first restarted the stream
+                if not self._is_streaming:
+                    await players.cmd_ungroup(player.player_id)
             return
         # Leaving the Sendspin group directly ends a leader's session for every member.
         # The controller hands the queue to a remaining member instead.

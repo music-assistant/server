@@ -30,6 +30,7 @@ class AirPlayRemoteCommand(StrEnum):
     PLAY_PAUSE = "play_pause"
     NEXT = "next"
     PREVIOUS = "previous"
+    SKIP = "skip"
 
 
 class ClockReadiness(StrEnum):
@@ -57,11 +58,11 @@ class ClockReadiness(StrEnum):
 # password is entered.
 CONF_PASSWORD_INVALID: Final[str] = "password_invalid"  # noqa: S105 - config key
 # Provider marker that the stored password verdicts were reviewed once. Releases
-# that could not tell a password challenge apart from a flat refusal wrote the
-# key above for both, so what they left behind is no evidence about a password
-# and is dropped a single time; a device that really challenges marks itself
-# again on its next connect.
-CONF_PASSWORD_MARKERS_REVIEWED: Final[str] = "password_markers_reviewed"  # noqa: S105 - config key
+# that could not tell a password challenge apart from a refused handshake or
+# pairing attempt wrote the key above for both, so what they left behind is no
+# evidence about a password and is dropped a single time; a device that really
+# challenges marks itself again on its next connect.
+CONF_PASSWORD_MARKERS_REVIEWED: Final[str] = "password_markers_reviewed_v2"  # noqa: S105 - config key
 CONF_IGNORE_VOLUME: Final[str] = "ignore_volume"
 CONF_ENCRYPTION: Final[str] = "encryption"
 # Advanced per-device streaming mode: pins the protocol/timing lane for
@@ -149,6 +150,11 @@ AIRPLAY_CLOCK_READY_LEAD_MS: Final[int] = 500
 AIRPLAY_BUFFER_DEPTH_DEFAULTS: Final[tuple[tuple[str, str, str, int], ...]] = ()
 # Per-player override of the splice receiver-queue depth in ms (0 = automatic).
 CONF_BUFFER_DEPTH: Final[str] = "buffer_depth"
+# The receiver-queue depths in ms that CONF_BUFFER_DEPTH offers besides Automatic.
+AIRPLAY_BUFFER_DEPTHS_MS: Final[tuple[int, ...]] = (500, 750, 1000, 1500, 1750, 2000, 2500, 3000)
+# The depth the binary queues on Automatic for a device whose family has no default of its own
+# (cliairplay's AP2_SPLICE_PACING_MS).
+AIRPLAY_AUTOMATIC_BUFFER_DEPTH_MS: Final[int] = 600
 # How long a plain (non-join) START waits for the binary's [STATUS] started ack.
 # A strict buffered receiver can reject its anchor until its clock is seated;
 # cliairplay then makes up to 12 attempts, 500 ms apart. Cover that 5.5-second
@@ -163,6 +169,9 @@ AIRPLAY_STOP_ACK_TIMEOUT: Final[float] = 2.0
 # settles. Keep its independently named bound aligned with the buffered retry
 # span too; command failures still answer either wait immediately.
 AIRPLAY_JOIN_START_ACK_TIMEOUT_MS: Final[int] = 7000
+# Seconds the binary keeps a parked session beyond the pause timeout: its own end of a
+# park is only a safety net, the stop at the pause timeout comes first.
+AIRPLAY_STANDBY_TIMEOUT_MARGIN: Final[int] = 90
 # How far the content a corrected anchor actually cut may fall short of the cut
 # it asked for before the reported media position is re-based and the shortfall
 # reported. The binary derives the cut it took from the bytes it discarded, so a
@@ -284,7 +293,9 @@ AIRPLAY_LATE_JOIN_RING_MAX_BYTES: Final[int] = 6 * 1024 * 1024
 # recovering from a network dropout typically needs tens of seconds to come
 # back, so the ladder stretches to a few minutes; every attempt re-validates
 # that the group still plays and the player was not repurposed meanwhile, and
-# the whole schedule is abandoned as soon as either no longer holds.
+# the whole schedule is abandoned as soon as either no longer holds. A device that
+# is away for longer announces itself on the network once it is back, which is what
+# a member of a group player waits for after the last delay.
 AIRPLAY_REJOIN_ATTEMPT_DELAYS: Final[tuple[int, ...]] = (5, 15, 30, 60, 120)
 # Seconds before the one re-add of the Apple TV of a set that left the session of its
 # speakers: a session opened 5 s after the Apple TV reset one stayed up (measured).
@@ -395,6 +406,17 @@ AIRPLAY_VOLUME_MUTE: Final[float] = -144.0
 # an echo that arrives after the next level was already sent would otherwise be
 # read as the user turning the knob and written straight back to the device.
 AIRPLAY_VOLUME_ECHO_GRACE_S: Final[float] = 2.0
+# Providers of the native protocol of devices that can set a level of their own when an
+# AirPlay session starts without one (a WiiM Mini jumps to 60%, a Bose SoundTouch to
+# 100%). While that native protocol owns the volume, a session to such a device starts
+# at its native level. Only devices whose AirPlay scale is their native scale are
+# listed: one with another scale needs its level converted first. Any other device gets
+# no start volume and keeps the level it has. Only a protocol with the native role
+# counts: a device such a provider only controls (a generic LinkPlay device of the wiim
+# provider) is not known to set a level of its own.
+AIRPLAY_NATIVE_START_VOLUME_PROVIDERS: Final[frozenset[str]] = frozenset(
+    {"wiim", "bose_soundtouch"}
+)
 
 AIRPLAY_PCM_FORMAT = AudioFormat(
     content_type=ContentType.from_bit_depth(16), sample_rate=44100, bit_depth=16

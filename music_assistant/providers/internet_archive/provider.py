@@ -97,27 +97,6 @@ class InternetArchiveProvider(MusicProvider):
             MediaType.PODCAST,
         }
 
-    @throttle_with_retries
-    async def _get_json(self, url: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
-        """Make a GET request and return JSON response with throttling."""
-        return await self.client._get_json(url, params)
-
-    @throttle_with_retries
-    async def _search(self, /, **kwargs: Any) -> dict[str, Any]:
-        """Throttled search wrapper."""
-        return await self.client.search(**kwargs)
-
-    @throttle_with_retries
-    async def _get_metadata(self, identifier: str) -> dict[str, Any]:
-        """Throttled metadata wrapper."""
-        return await self.client.get_metadata(identifier)
-
-    @use_cache(expiration=86400 * 30)  # 30 days - file listings are static
-    @throttle_with_retries
-    async def _get_audio_files(self, identifier: str) -> list[dict[str, Any]]:
-        """Throttled audio files wrapper."""
-        return await self.client.get_audio_files(identifier)
-
     @use_cache(86400 * 7)  # 7 days
     async def search(
         self,
@@ -262,7 +241,7 @@ class InternetArchiveProvider(MusicProvider):
                 ):
                     break
 
-            except Exception as err:
+            except Exception as err:  # noqa: BLE001 - a failing strategy must not stop the others
                 self.logger.warning("Search strategy %d failed: %s", strategy_idx + 1, err)
                 continue
 
@@ -286,109 +265,6 @@ class InternetArchiveProvider(MusicProvider):
             audiobooks=audiobooks[:limit] if MediaType.AUDIOBOOK in media_types else [],
             podcasts=podcasts[:limit] if MediaType.PODCAST in media_types else [],
         )
-
-    def _has_sufficient_results(
-        self,
-        tracks: list[Track],
-        albums: list[Album],
-        artists: list[Artist],
-        audiobooks: list[Audiobook],
-        podcasts: list[Podcast],
-        media_types: list[MediaType],
-        limit: int,
-    ) -> bool:
-        """Check if we have sufficient results for all requested media types."""
-        return (
-            (MediaType.TRACK not in media_types or len(tracks) >= limit)
-            and (MediaType.ALBUM not in media_types or len(albums) >= limit)
-            and (MediaType.ARTIST not in media_types or len(artists) >= limit)
-            and (MediaType.AUDIOBOOK not in media_types or len(audiobooks) >= limit)
-            and (MediaType.PODCAST not in media_types or len(podcasts) >= limit)
-        )
-
-    async def _process_search_result(
-        self,
-        doc: dict[str, Any],
-        tracks: list[Track],
-        albums: list[Album],
-        artists: list[Artist],
-        audiobooks: list[Audiobook],
-        podcasts: list[Podcast],
-        media_types: list[MediaType],
-    ) -> None:
-        """
-        Process a single search result document from Internet Archive.
-
-        Determines the appropriate media type and creates corresponding objects.
-        Uses improved heuristics to classify items as tracks, albums, or audiobooks.
-        """
-        identifier = doc.get("identifier")
-        if not identifier:
-            raise InvalidDataError("Missing identifier in search result")
-
-        title = clean_text(doc.get("title"))
-        creator = clean_text(doc.get("creator"))
-
-        # Be lenient - allow items without title if they have identifier
-        if not title and not identifier:
-            raise InvalidDataError("Missing both title and identifier in search result")
-
-        # Use identifier as fallback title if needed
-        if not title:
-            title = create_title_from_identifier(identifier)
-
-        # Determine what type of item this is
-        mediatype = doc.get("mediatype", "")
-        collection = doc.get("collection", [])
-        if isinstance(collection, str):
-            collection = [collection]
-
-        # Check if this is audiobook content using improved detection
-        if is_audiobook_content(doc) and MediaType.AUDIOBOOK in media_types:
-            audiobook = doc_to_audiobook(
-                doc, self.domain, self.instance_id, self.client.get_item_url
-            )
-            if audiobook:
-                audiobooks.append(audiobook)
-            return  # Don't process as other media types
-
-        # Check if this is podcast content
-        if is_podcast_content(doc) and MediaType.PODCAST in media_types:
-            podcast = doc_to_podcast(doc, self.domain, self.instance_id, self.client.get_item_url)
-            if podcast:
-                podcasts.append(podcast)
-            return  # Don't process as other media types
-
-        # For etree items, usually each item is an album (concert)
-        if mediatype == "etree" or "etree" in collection:
-            if MediaType.ALBUM in media_types:
-                album = doc_to_album(doc, self.domain, self.instance_id, self.client.get_item_url)
-                if album:
-                    albums.append(album)
-
-            if MediaType.ARTIST in media_types and creator:
-                artist = create_artist(creator, self.domain, self.instance_id)
-                if artist and not artist_exists(artist, artists):
-                    artists.append(artist)
-
-        elif mediatype == "audio":
-            # Use heuristics to determine album vs track without expensive API calls
-            if is_likely_album(doc):
-                if MediaType.ALBUM in media_types:
-                    album = doc_to_album(
-                        doc, self.domain, self.instance_id, self.client.get_item_url
-                    )
-                    if album:
-                        albums.append(album)
-            elif MediaType.TRACK in media_types:
-                track = doc_to_track(doc, self.domain, self.instance_id, self.client.get_item_url)
-                if track:
-                    tracks.append(track)
-
-            if MediaType.ARTIST in media_types and creator:
-                artist = create_artist(creator, self.domain, self.instance_id)
-                if artist and not artist_exists(artist, artists):
-                    artists.append(artist)
 
     @use_cache(expiration=86400 * 60)  # Cache for 60 days - artist "tracks" change infrequently
     async def get_track(self, prov_track_id: str) -> Track:
@@ -554,7 +430,7 @@ class InternetArchiveProvider(MusicProvider):
             if len(chapters) > 1:
                 audiobook.metadata.chapters = chapters
 
-        except Exception as err:
+        except Exception as err:  # noqa: BLE001 - duration and chapters are optional
             self.logger.warning(
                 "Could not process audio files for audiobook %s: %s", prov_audiobook_id, err
             )
@@ -634,23 +510,6 @@ class InternetArchiveProvider(MusicProvider):
             tracks.append(track)
 
         return tracks
-
-    def _extract_track_number(
-        self, file_info: dict[str, Any], track_name: str, fallback: int
-    ) -> int:
-        """Extract track number from file metadata or filename."""
-        track_number = None
-
-        if "track" in file_info:
-            with contextlib.suppress(ValueError, AttributeError):
-                track_number = int(str(file_info["track"]).split("/")[0])
-
-        if track_number is None:
-            # Fallback to filename parsing
-            track_num_match = re.search(r"^(\d+)[\s\-_.]*(.+)", track_name)
-            track_number = int(track_num_match.group(1)) if track_num_match else fallback
-
-        return track_number
 
     @use_cache(
         expiration=86400 * 30, allow_expired_cache=True
@@ -785,31 +644,6 @@ class InternetArchiveProvider(MusicProvider):
         """
         return await self.streaming.get_stream_details(item_id, media_type)
 
-    async def _calculate_audiobook_duration_and_chapters(
-        self, item_id: str
-    ) -> tuple[int, list[MediaItemChapter]]:
-        """Calculate duration and chapters for audiobooks."""
-        audio_files = await self._get_audio_files(item_id)
-        total_duration = 0
-        chapters = []
-        current_position = 0.0
-
-        for i, file_info in enumerate(audio_files, 1):
-            chapter_duration = parse_duration(file_info.get("length", "0")) or 0
-            total_duration += chapter_duration
-
-            chapter_name = file_info.get("title") or file_info.get("name", f"Chapter {i}")
-            chapter = MediaItemChapter(
-                position=i,
-                name=clean_text(chapter_name),
-                start=current_position,
-                end=current_position + chapter_duration if chapter_duration > 0 else None,
-            )
-            chapters.append(chapter)
-            current_position += chapter_duration
-
-        return total_duration, chapters
-
     async def get_audio_stream(
         self, streamdetails: StreamDetails, seek_position: int = 0
     ) -> AsyncGenerator[bytes]:
@@ -849,7 +683,7 @@ class InternetArchiveProvider(MusicProvider):
                         async for chunk in response.content.iter_chunked(8192):
                             chapters_yielded = True
                             yield chunk
-                except Exception as e:
+                except Exception as e:  # noqa: BLE001 - a failing chapter must not stop the rest
                     self.logger.error("Chapter %s streaming failed: %s", i + 1, e)
                     continue
 
@@ -910,7 +744,7 @@ class InternetArchiveProvider(MusicProvider):
         try:
             audio_files = await self._get_audio_files(prov_podcast_id)
             podcast.total_episodes = len(audio_files)
-        except Exception as err:
+        except Exception as err:  # noqa: BLE001 - the episode count is optional
             self.logger.warning(
                 "Could not get episode count for podcast %s: %s", prov_podcast_id, err
             )
@@ -987,3 +821,169 @@ class InternetArchiveProvider(MusicProvider):
                 return episode
 
         raise MediaNotFoundError(f"Episode {prov_episode_id} not found")
+
+    @throttle_with_retries
+    async def _get_json(self, url: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Make a GET request and return JSON response with throttling."""
+        return await self.client._get_json(url, params)
+
+    @throttle_with_retries
+    async def _search(self, /, **kwargs: Any) -> dict[str, Any]:
+        """Throttled search wrapper."""
+        return await self.client.search(**kwargs)
+
+    @throttle_with_retries
+    async def _get_metadata(self, identifier: str) -> dict[str, Any]:
+        """Throttled metadata wrapper."""
+        return await self.client.get_metadata(identifier)
+
+    @use_cache(expiration=86400 * 30)  # 30 days - file listings are static
+    @throttle_with_retries
+    async def _get_audio_files(self, identifier: str) -> list[dict[str, Any]]:
+        """Throttled audio files wrapper."""
+        return await self.client.get_audio_files(identifier)
+
+    def _has_sufficient_results(
+        self,
+        tracks: list[Track],
+        albums: list[Album],
+        artists: list[Artist],
+        audiobooks: list[Audiobook],
+        podcasts: list[Podcast],
+        media_types: list[MediaType],
+        limit: int,
+    ) -> bool:
+        """Check if we have sufficient results for all requested media types."""
+        return (
+            (MediaType.TRACK not in media_types or len(tracks) >= limit)
+            and (MediaType.ALBUM not in media_types or len(albums) >= limit)
+            and (MediaType.ARTIST not in media_types or len(artists) >= limit)
+            and (MediaType.AUDIOBOOK not in media_types or len(audiobooks) >= limit)
+            and (MediaType.PODCAST not in media_types or len(podcasts) >= limit)
+        )
+
+    async def _process_search_result(
+        self,
+        doc: dict[str, Any],
+        tracks: list[Track],
+        albums: list[Album],
+        artists: list[Artist],
+        audiobooks: list[Audiobook],
+        podcasts: list[Podcast],
+        media_types: list[MediaType],
+    ) -> None:
+        """
+        Process a single search result document from Internet Archive.
+
+        Determines the appropriate media type and creates corresponding objects.
+        Uses improved heuristics to classify items as tracks, albums, or audiobooks.
+        """
+        identifier = doc.get("identifier")
+        if not identifier:
+            raise InvalidDataError("Missing identifier in search result")
+
+        title = clean_text(doc.get("title"))
+        creator = clean_text(doc.get("creator"))
+
+        # Be lenient - allow items without title if they have identifier
+        if not title and not identifier:
+            raise InvalidDataError("Missing both title and identifier in search result")
+
+        # Use identifier as fallback title if needed
+        if not title:
+            title = create_title_from_identifier(identifier)
+
+        # Determine what type of item this is
+        mediatype = doc.get("mediatype", "")
+        collection = doc.get("collection", [])
+        if isinstance(collection, str):
+            collection = [collection]
+
+        # Check if this is audiobook content using improved detection
+        if is_audiobook_content(doc) and MediaType.AUDIOBOOK in media_types:
+            audiobook = doc_to_audiobook(
+                doc, self.domain, self.instance_id, self.client.get_item_url
+            )
+            if audiobook:
+                audiobooks.append(audiobook)
+            return  # Don't process as other media types
+
+        # Check if this is podcast content
+        if is_podcast_content(doc) and MediaType.PODCAST in media_types:
+            podcast = doc_to_podcast(doc, self.domain, self.instance_id, self.client.get_item_url)
+            if podcast:
+                podcasts.append(podcast)
+            return  # Don't process as other media types
+
+        # For etree items, usually each item is an album (concert)
+        if mediatype == "etree" or "etree" in collection:
+            if MediaType.ALBUM in media_types:
+                album = doc_to_album(doc, self.domain, self.instance_id, self.client.get_item_url)
+                if album:
+                    albums.append(album)
+
+            if MediaType.ARTIST in media_types and creator:
+                artist = create_artist(creator, self.domain, self.instance_id)
+                if artist and not artist_exists(artist, artists):
+                    artists.append(artist)
+
+        elif mediatype == "audio":
+            # Use heuristics to determine album vs track without expensive API calls
+            if is_likely_album(doc):
+                if MediaType.ALBUM in media_types:
+                    album = doc_to_album(
+                        doc, self.domain, self.instance_id, self.client.get_item_url
+                    )
+                    if album:
+                        albums.append(album)
+            elif MediaType.TRACK in media_types:
+                track = doc_to_track(doc, self.domain, self.instance_id, self.client.get_item_url)
+                if track:
+                    tracks.append(track)
+
+            if MediaType.ARTIST in media_types and creator:
+                artist = create_artist(creator, self.domain, self.instance_id)
+                if artist and not artist_exists(artist, artists):
+                    artists.append(artist)
+
+    def _extract_track_number(
+        self, file_info: dict[str, Any], track_name: str, fallback: int
+    ) -> int:
+        """Extract track number from file metadata or filename."""
+        track_number = None
+
+        if "track" in file_info:
+            with contextlib.suppress(ValueError, AttributeError):
+                track_number = int(str(file_info["track"]).split("/")[0])
+
+        if track_number is None:
+            # Fallback to filename parsing
+            track_num_match = re.search(r"^(\d+)[\s\-_.]*(.+)", track_name)
+            track_number = int(track_num_match.group(1)) if track_num_match else fallback
+
+        return track_number
+
+    async def _calculate_audiobook_duration_and_chapters(
+        self, item_id: str
+    ) -> tuple[int, list[MediaItemChapter]]:
+        """Calculate duration and chapters for audiobooks."""
+        audio_files = await self._get_audio_files(item_id)
+        total_duration = 0
+        chapters = []
+        current_position = 0.0
+
+        for i, file_info in enumerate(audio_files, 1):
+            chapter_duration = parse_duration(file_info.get("length", "0")) or 0
+            total_duration += chapter_duration
+
+            chapter_name = file_info.get("title") or file_info.get("name", f"Chapter {i}")
+            chapter = MediaItemChapter(
+                position=i,
+                name=clean_text(chapter_name),
+                start=current_position,
+                end=current_position + chapter_duration if chapter_duration > 0 else None,
+            )
+            chapters.append(chapter)
+            current_position += chapter_duration
+
+        return total_duration, chapters

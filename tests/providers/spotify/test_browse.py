@@ -56,10 +56,18 @@ def _make_category_obj(category_id: str, name: str) -> dict[str, Any]:
 
 
 def _make_recently_played_entry(
-    track_id: str, name: str, *, is_local: bool = False
+    track_id: str,
+    name: str,
+    *,
+    is_local: bool = False,
+    context_uri: str | None = None,
 ) -> dict[str, Any]:
+    context = None
+    if context_uri:
+        context = {"type": context_uri.split(":")[1], "uri": context_uri}
     return {
         "played_at": "2026-11-21T06:00:00Z",
+        "context": context,
         "track": {
             "id": track_id,
             "name": name,
@@ -272,6 +280,7 @@ async def test_browse_root_prepends_curated_folders(
         "new-releases",
         "categories",
         "recently-played",
+        "recently-played-collections",
         "artists",
     ]
     new_releases = next(
@@ -292,6 +301,14 @@ async def test_browse_root_prepends_curated_folders(
     assert recently_played.translation_key == "recently_played"
     assert recently_played.path == "spotify--test://recently-played"
     assert recently_played.is_playable is True
+    collections = next(
+        f
+        for f in result
+        if isinstance(f, BrowseFolder) and f.item_id == "recently-played-collections"
+    )
+    assert collections.translation_key == "recently_played_collections"
+    assert collections.path == "spotify--test://recently-played-collections"
+    assert collections.is_playable is False
 
 
 @pytest.mark.asyncio
@@ -303,6 +320,7 @@ async def test_browse_dispatches_to_helpers(
     folders: list[BrowseFolder] = []
     playlists: list[Playlist] = []
     tracks: list[Track] = []
+    collections: list[Album | Playlist] = []
     get_new_releases = AsyncMock(return_value=new_releases)
     get_categories = AsyncMock(return_value=folders)
     get_category_playlists = AsyncMock(return_value=playlists)
@@ -311,6 +329,10 @@ async def test_browse_dispatches_to_helpers(
     monkeypatch.setattr(provider, "_get_categories", get_categories)
     monkeypatch.setattr(provider, "_get_category_playlists", get_category_playlists)
     monkeypatch.setattr(provider, "_get_recently_played", get_recently_played)
+    get_recently_played_collections = AsyncMock(return_value=collections)
+    monkeypatch.setattr(
+        provider, "_get_recently_played_collections", get_recently_played_collections
+    )
 
     assert await provider.browse("spotify--test://new-releases") is new_releases
     get_new_releases.assert_awaited_once_with()
@@ -323,6 +345,9 @@ async def test_browse_dispatches_to_helpers(
 
     assert await provider.browse("spotify--test://recently-played") is tracks
     get_recently_played.assert_awaited_once_with()
+
+    assert await provider.browse("spotify--test://recently-played-collections") is collections
+    get_recently_played_collections.assert_awaited_once_with()
 
 
 @pytest.mark.asyncio
@@ -361,14 +386,80 @@ async def test_get_recently_played_handles_not_found(
 
 
 @pytest.mark.asyncio
+async def test_get_recently_played_collections_returns_distinct_albums_and_playlists(
+    provider: SpotifyProvider, get_data: AsyncMock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Albums and playlists come back once each, in the order they were last played."""
+    get_data.return_value = {
+        "items": [
+            _make_recently_played_entry("t1", "Track 1", context_uri="spotify:playlist:p1"),
+            _make_recently_played_entry("t2", "Track 2", context_uri="spotify:playlist:p1"),
+            _make_recently_played_entry("t3", "Track 3", context_uri="spotify:album:album1"),
+            _make_recently_played_entry("t4", "Track 4"),
+            _make_recently_played_entry("t5", "Track 5", context_uri="spotify:artist:artist1"),
+            _make_recently_played_entry("t6", "Track 6", context_uri="spotify:playlist:gone"),
+            _make_recently_played_entry("t7", "Track 7", context_uri="spotify:album:other"),
+            _make_recently_played_entry("t8", "Track 8", context_uri="spotify:playlist:p2"),
+        ]
+    }
+
+    async def _get_playlist(prov_playlist_id: str) -> Playlist:
+        if prov_playlist_id == "gone":
+            raise MediaNotFoundError("nope")
+        return Playlist(
+            item_id=prov_playlist_id,
+            provider="spotify--test",
+            name=prov_playlist_id,
+            provider_mappings=set(),
+        )
+
+    get_playlist = AsyncMock(side_effect=_get_playlist)
+    get_album = AsyncMock(
+        return_value=Album(
+            item_id="other", provider="spotify--test", name="Other", provider_mappings=set()
+        )
+    )
+    monkeypatch.setattr(provider, "get_playlist", get_playlist)
+    monkeypatch.setattr(provider, "get_album", get_album)
+
+    result = await provider._get_recently_played_collections()
+
+    get_data.assert_awaited_once_with("me/player/recently-played", limit=50)
+    assert [(type(item), item.item_id) for item in result] == [
+        (Playlist, "p1"),
+        (Album, "album1"),
+        (Album, "other"),
+        (Playlist, "p2"),
+    ]
+    # each playlist is looked up once, and an album only when the entry does not carry it
+    assert [call.args for call in get_playlist.await_args_list] == [("p1",), ("gone",), ("p2",)]
+    get_album.assert_awaited_once_with("other")
+
+
+@pytest.mark.asyncio
+async def test_get_recently_played_collections_handles_not_found(
+    provider: SpotifyProvider, get_data: AsyncMock
+) -> None:
+    """_get_recently_played_collections returns an empty list when the endpoint is unavailable."""
+    get_data.side_effect = MediaNotFoundError("nope")
+
+    assert await provider._get_recently_played_collections() == []
+
+
+@pytest.mark.asyncio
 async def test_get_recommendations_and_items(
     provider: SpotifyProvider, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Spotify exposes a 'Recently played on Spotify' recommendation row via _get_recently_played."""
+    """Spotify exposes its recently played tracks, albums and playlists as recommendation rows."""
     assert ProviderFeature.RECOMMENDATIONS in SUPPORTED_FEATURES
 
     folders = await provider.get_recommendations()
-    assert len(folders) == 1
+    assert [folder.item_id for folder in folders] == [
+        "recently_played",
+        "recently_played_collections",
+    ]
+    assert folders[1].name == "Recently played albums and playlists on Spotify"
+    assert folders[1].translation_key == "recently_played_collections"
     folder = folders[0]
     assert isinstance(folder, RecommendationFolder)
     assert folder.item_id == "recently_played"
@@ -388,6 +479,20 @@ async def test_get_recommendations_and_items(
     assert isinstance(items, UniqueList)
     assert [item.item_id for item in items] == ["t1", "t2"]
     get_recently_played.assert_awaited_once_with()
+
+    sample_collections: list[Album | Playlist] = [
+        Album(item_id="a1", provider="spotify--test", name="Album 1", provider_mappings=set()),
+        Playlist(item_id="p1", provider="spotify--test", name="List 1", provider_mappings=set()),
+    ]
+    get_recently_played_collections = AsyncMock(return_value=sample_collections)
+    monkeypatch.setattr(
+        provider, "_get_recently_played_collections", get_recently_played_collections
+    )
+
+    collection_items = await provider.get_recommendation_items("recently_played_collections")
+    assert isinstance(collection_items, UniqueList)
+    assert [item.item_id for item in collection_items] == ["a1", "p1"]
+    get_recently_played_collections.assert_awaited_once_with()
 
     unknown_items = await provider.get_recommendation_items("unknown_row")
     assert isinstance(unknown_items, UniqueList)

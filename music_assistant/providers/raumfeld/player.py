@@ -30,6 +30,7 @@ from music_assistant.constants import (
     ATTR_ANNOUNCEMENT_IN_PROGRESS,
     CONF_SAMPLE_RATES,
     EXTERNAL_PAUSE_IDLE_TIMEOUT,
+    PlaybackMethod,
 )
 from music_assistant.helpers.upnp import create_didl_metadata
 from music_assistant.models.player_protocol import PlayerProtocol
@@ -342,9 +343,9 @@ class RaumfeldPlayer(PlayerProtocol):
             PlayerFeature.VOLUME_SET,
             PlayerFeature.VOLUME_MUTE,
             PlayerFeature.SET_MEMBERS,
-            # ENQUEUE lets the flow mode setting be switched off: MA then hands over each
-            # queue item on its own and the provider starts it when the current one ends.
-            # With flow mode on (the default) MA never enqueues, so this changes nothing there.
+            # ENQUEUE offers the playback method that hands over each queue item on its own:
+            # the provider then starts it when the current one ends. With the continuous
+            # stream (the default) MA never enqueues, so this changes nothing there.
             PlayerFeature.ENQUEUE,
             # NOTE: we deliberately do NOT advertise PlayerFeature.PAUSE. Raumfeld
             # renderers drop the HTTP connection on a UPnP Pause and re-fetch the stream
@@ -374,6 +375,21 @@ class RaumfeldPlayer(PlayerProtocol):
             # it on its own (its idle timeout)
             return self._attr_supported_features - EXTERNAL_SOURCE_FEATURES
         return self._attr_supported_features
+
+    @property
+    def fetches_files(self) -> bool:
+        """Return True: with flow mode off, a room gets a track in WAV or MP3 as a file."""
+        return True
+
+    @property
+    def default_playback_method(self) -> PlaybackMethod:
+        """Return the continuous stream, the playback method that plays gapless on Raumfeld."""
+        # The zone renderer has no SetNextAVTransportURI, so a stream per queue item tears the
+        # transport down at every track boundary: a short gap. One continuous stream, relayed
+        # by the host to every room in the zone, is gapless - in groups too. With each item as
+        # its own stream there is a gap between tracks, but the Raumfeld app then shows each
+        # track's own elapsed time and duration.
+        return PlaybackMethod.CONTINUOUS
 
     async def get_config_entries(self) -> list[ConfigEntry]:
         """Return the player-specific config entries (sample-rate / bit-depth options)."""
@@ -615,6 +631,11 @@ class RaumfeldPlayer(PlayerProtocol):
             # Spotify Connect plays on the room's own renderer, outside any zone
             await self._external_command("Stop")
         elif (zone := self._active_zone()) is not None:
+            if self.raumfeld.zone_location(zone) is None:
+                # the rooms of the zone changed a moment ago (a group dissolved, say): the
+                # host publishes the zone's renderer again a few seconds after that
+                await self._wait_for_zone([self.room], addressable=True)
+                zone = self._active_zone() or zone
             if self._presented_external() is not None:
                 # MA may replay this source later (after an announcement, say), when the
                 # zone has something else loaded
@@ -739,7 +760,9 @@ class RaumfeldPlayer(PlayerProtocol):
             else self.get_supported_sample_rates()
         )
         url = await self.mass.streams.resolve_stream_url(self.protocol_id, media)
-        didl_metadata = create_didl_metadata(media, url)
+        didl_metadata = create_didl_metadata(
+            media, url, self.mass.streams.stream_url_serves_as_file(url)
+        )
         self._flow_url = url if self._is_queue_flow(url) else None
         self._announced_item_id = None
         self._announced_index = None
@@ -816,6 +839,12 @@ class RaumfeldPlayer(PlayerProtocol):
         # poll() / the end watch when the current track finishes
         self._next_media = media
 
+    def on_file_requested_again(self) -> None:
+        """Read the room's state back after its zone resumed or seeked by itself."""
+        # the zone sends no event for its position, which would leave the old one on
+        # display until the next regular poll
+        self.state_event()
+
     async def volume_set(self, volume_level: int) -> None:
         """Send VOLUME_SET command (Raumfeld volume is 0-100, same as MA)."""
         if (location := self.raumfeld.room_renderer_location(self.room)) is None:
@@ -868,7 +897,7 @@ class RaumfeldPlayer(PlayerProtocol):
         self.state_event()
 
     def state_event(self) -> None:
-        """Read the room's state soon, after an event or the host reported a change."""
+        """Read the room's state soon, after a sign that it changed."""
         self.mass.call_later(
             EVENT_POLL_DELAY, self._start_event_poll, task_id=self._event_poll_timer_id
         )
@@ -927,12 +956,14 @@ class RaumfeldPlayer(PlayerProtocol):
                     # not one that is in standby
                     if self._attr_playback_state == PlaybackState.PLAYING:
                         await self._wake_rooms(add_rooms)
-                for pid in player_ids_to_remove or []:
-                    # only a room in this leader's zone is this leader's to take out
-                    if (room := self._protocol_id_to_room(pid)) is not None and room in (
-                        self._active_zone() or [self.room]
-                    ):
-                        await self.raumfeld.drop_room(room)
+                # only a room in this leader's zone is this leader's to take out
+                zone = self._active_zone() or [self.room]
+                if drop_rooms := [
+                    room
+                    for pid in player_ids_to_remove or []
+                    if (room := self._protocol_id_to_room(pid)) is not None and room in zone
+                ]:
+                    await self._drop_rooms_from_zone(drop_rooms)
             except HOST_ERRORS as err:
                 raise PlayerCommandFailed(
                     f"Failed to change Raumfeld group for {self.room}: {err!r}"
@@ -2154,7 +2185,9 @@ class RaumfeldPlayer(PlayerProtocol):
                 zone,
                 "BendAVTransportURI",
                 CurrentURI=url,
-                CurrentURIMetaData=create_didl_metadata(media, url),
+                CurrentURIMetaData=create_didl_metadata(
+                    media, url, self.mass.streams.stream_url_serves_as_file(url)
+                ),
             )
         except PlayerCommandFailed as err:
             self.logger.debug("Could not announce %s to %s: %s", media.title, self.room, err)
@@ -2593,6 +2626,23 @@ class RaumfeldPlayer(PlayerProtocol):
             raise PlayerCommandFailed(
                 f"The Raumfeld host did not add {', '.join(missing)} to the zone of {self.room}"
             )
+
+    async def _drop_rooms_from_zone(self, rooms: list[str]) -> None:
+        """Take the given rooms out of this leader's zone, waiting until the host lists them out."""
+        for room in rooms:
+            await self.raumfeld.drop_room(room)
+        # the host's drop call does not wait either: a command right after it (the queue handed
+        # to a room just taken out, say) would still find the old zone, and fail on it
+        started = time.time()
+        while (zone := self._active_zone()) is not None and (
+            remaining := [room for room in rooms if room in zone]
+        ):
+            if time.time() - started >= ZONE_WAIT_TIMEOUT:
+                raise PlayerCommandFailed(
+                    f"The Raumfeld host did not take {', '.join(remaining)} out of the zone of "
+                    f"{self.room}"
+                )
+            await asyncio.sleep(ZONE_WAIT_INTERVAL)
 
     async def _create_zone(self, rooms: list[str]) -> None:
         """

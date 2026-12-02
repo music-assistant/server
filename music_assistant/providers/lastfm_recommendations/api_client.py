@@ -68,111 +68,6 @@ class LastFMAPIClient:
         """Return the provider's active logger."""
         return self.provider.logger
 
-    async def _get_data(self, method: str, **params: Any) -> dict[str, Any]:
-        """
-        Make a request to the Last.fm API.
-
-        :param method: The Last.fm API method to call.
-        :param params: Additional query parameters.
-        :raises RateLimited: When Last.fm asked us to wait, also while that wait still holds.
-        """
-        # Last.fm only enriches a page or a background job, so a call does not sit out a
-        # rate limit but fails right away
-        if (remaining := self.throttler.cooldown_remaining) > 0:
-            msg = f"Last.fm rate limit holds for another {remaining:.0f} seconds (method: {method})"
-            raise RateLimited(msg, backoff_time=round(remaining))
-        async with self.throttler.acquire():
-            api_key = self.provider.config.get_value(CONF_API_KEY) or _DEFAULT_API_KEY
-            params.update(
-                {
-                    "method": method,
-                    "api_key": api_key,
-                    "format": "json",
-                }
-            )
-
-            async with self.http_session.get(self.BASE_URL, params=params) as response:
-                if response.status == HTTPStatus.TOO_MANY_REQUESTS:
-                    raise self._rate_limited(response, method)
-                try:
-                    data = await response.json(content_type=None)
-                except ValueError as err:
-                    response.raise_for_status()
-                    msg = f"Last.fm sent no valid JSON (method: {method})"
-                    raise InvalidDataError(msg) from err
-                if not isinstance(data, dict):
-                    # an empty body parses to None, and a list or a string is no answer either
-                    response.raise_for_status()
-                    msg = f"Last.fm sent no JSON object (method: {method})"
-                    raise InvalidDataError(msg)
-                # Last.fm sends its error in the response body, along with an HTTP error status
-                if "error" not in data:
-                    response.raise_for_status()
-
-        if "error" in data:
-            error_code = int(data.get("error", 0))
-            if error_code == self._ERROR_NOT_FOUND:
-                return {}
-            if error_code == self._ERROR_RATE_LIMIT:
-                raise self._rate_limited(response, method)
-            error_msg = data.get("message", "Unknown error")
-            msg = f"Last.fm API error {error_code}: {error_msg} (method: {method})"
-            exc_cls = self._ERROR_MAP.get(error_code, InvalidDataError)
-            raise exc_cls(msg)
-
-        return data
-
-    async def _get_list(
-        self,
-        method: str,
-        container: str,
-        item_key: str,
-        log_label: str,
-        primary_params: dict[str, Any],
-        fallback_params: dict[str, Any] | None = None,
-    ) -> list[dict[str, Any]]:
-        """
-        Fetch a list-type Last.fm response, retrying with the fallback params when empty.
-
-        Empty when Last.fm has nothing for any of the params; a request that fails without
-        another one answering raises ResourceTemporarilyUnavailable.
-
-        :param method: Last.fm API method to call.
-        :param container: Top-level response key wrapping the result list.
-        :param item_key: Key of the result list within the container.
-        :param log_label: Human-readable label used in debug logging.
-        :param primary_params: Preferred request params (MBID when available).
-        :param fallback_params: Name-based params to retry with, or None for no retry.
-        """
-        # Last.fm's MBID index is sparse (recording MBIDs especially), so a missing MBID
-        # is retried by name rather than treated as "no similar items exist".
-        attempts = [primary_params]
-        if fallback_params is not None:
-            attempts.append(fallback_params)
-
-        failure: Exception | None = None
-        for index, params in enumerate(attempts):
-            if index:
-                self.logger.debug("%s: MBID lookup empty, retrying by name", log_label)
-            try:
-                data = await self._get_data(method, **params)
-            except (TimeoutError, ClientError, InvalidDataError) as err:
-                self.logger.debug("%s request failed: %s", log_label, err)
-                failure = err
-                continue
-
-            items: list[dict[str, Any]] | dict[str, Any] = data.get(container, {}).get(item_key, [])
-            # Last.fm returns a single dict when only one result is present.
-            if isinstance(items, dict):
-                return [items]
-            if items:
-                return items
-
-        if failure is not None:
-            msg = f"{log_label} request failed: {failure!r}"
-            raise ResourceTemporarilyUnavailable(msg) from failure
-        return []
-
     async def get_similar_artists(
         self, artist_name: str, artist_mbid: str | None = None, limit: int = 10
     ) -> list[dict[str, Any]]:
@@ -533,6 +428,111 @@ class LastFMAPIClient:
             return [tracks]
 
         return tracks
+
+    async def _get_data(self, method: str, **params: Any) -> dict[str, Any]:
+        """
+        Make a request to the Last.fm API.
+
+        :param method: The Last.fm API method to call.
+        :param params: Additional query parameters.
+        :raises RateLimited: When Last.fm asked us to wait, also while that wait still holds.
+        """
+        # Last.fm only enriches a page or a background job, so a call does not sit out a
+        # rate limit but fails right away
+        if (remaining := self.throttler.cooldown_remaining) > 0:
+            msg = f"Last.fm rate limit holds for another {remaining:.0f} seconds (method: {method})"
+            raise RateLimited(msg, backoff_time=round(remaining))
+        async with self.throttler.acquire():
+            api_key = self.provider.config.get_value(CONF_API_KEY) or _DEFAULT_API_KEY
+            params.update(
+                {
+                    "method": method,
+                    "api_key": api_key,
+                    "format": "json",
+                }
+            )
+
+            async with self.http_session.get(self.BASE_URL, params=params) as response:
+                if response.status == HTTPStatus.TOO_MANY_REQUESTS:
+                    raise self._rate_limited(response, method)
+                try:
+                    data = await response.json(content_type=None)
+                except ValueError as err:
+                    response.raise_for_status()
+                    msg = f"Last.fm sent no valid JSON (method: {method})"
+                    raise InvalidDataError(msg) from err
+                if not isinstance(data, dict):
+                    # an empty body parses to None, and a list or a string is no answer either
+                    response.raise_for_status()
+                    msg = f"Last.fm sent no JSON object (method: {method})"
+                    raise InvalidDataError(msg)
+                # Last.fm sends its error in the response body, along with an HTTP error status
+                if "error" not in data:
+                    response.raise_for_status()
+
+        if "error" in data:
+            error_code = int(data.get("error", 0))
+            if error_code == self._ERROR_NOT_FOUND:
+                return {}
+            if error_code == self._ERROR_RATE_LIMIT:
+                raise self._rate_limited(response, method)
+            error_msg = data.get("message", "Unknown error")
+            msg = f"Last.fm API error {error_code}: {error_msg} (method: {method})"
+            exc_cls = self._ERROR_MAP.get(error_code, InvalidDataError)
+            raise exc_cls(msg)
+
+        return data
+
+    async def _get_list(
+        self,
+        method: str,
+        container: str,
+        item_key: str,
+        log_label: str,
+        primary_params: dict[str, Any],
+        fallback_params: dict[str, Any] | None = None,
+    ) -> list[dict[str, Any]]:
+        """
+        Fetch a list-type Last.fm response, retrying with the fallback params when empty.
+
+        Empty when Last.fm has nothing for any of the params; a request that fails without
+        another one answering raises ResourceTemporarilyUnavailable.
+
+        :param method: Last.fm API method to call.
+        :param container: Top-level response key wrapping the result list.
+        :param item_key: Key of the result list within the container.
+        :param log_label: Human-readable label used in debug logging.
+        :param primary_params: Preferred request params (MBID when available).
+        :param fallback_params: Name-based params to retry with, or None for no retry.
+        """
+        # Last.fm's MBID index is sparse (recording MBIDs especially), so a missing MBID
+        # is retried by name rather than treated as "no similar items exist".
+        attempts = [primary_params]
+        if fallback_params is not None:
+            attempts.append(fallback_params)
+
+        failure: Exception | None = None
+        for index, params in enumerate(attempts):
+            if index:
+                self.logger.debug("%s: MBID lookup empty, retrying by name", log_label)
+            try:
+                data = await self._get_data(method, **params)
+            except (TimeoutError, ClientError, InvalidDataError) as err:
+                self.logger.debug("%s request failed: %s", log_label, err)
+                failure = err
+                continue
+
+            items: list[dict[str, Any]] | dict[str, Any] = data.get(container, {}).get(item_key, [])
+            # Last.fm returns a single dict when only one result is present.
+            if isinstance(items, dict):
+                return [items]
+            if items:
+                return items
+
+        if failure is not None:
+            msg = f"{log_label} request failed: {failure!r}"
+            raise ResourceTemporarilyUnavailable(msg) from failure
+        return []
 
     def _rate_limited(self, response: ClientResponse, method: str) -> RateLimited:
         """

@@ -46,6 +46,7 @@ from music_assistant.controllers.music.helpers import (
     discogs_external_id,
     fill_track_from_recording,
     merge_metadata,
+    provider_mappings_from_urls,
 )
 from music_assistant.controllers.webserver.helpers.auth_middleware import get_current_user
 from music_assistant.helpers.compare import compare_strings
@@ -75,7 +76,7 @@ if TYPE_CHECKING:
     from music_assistant import MusicAssistant
     from music_assistant.models.media_capabilities import MusicDiscoveryMixin
     from music_assistant.models.metadata_provider import MetadataProvider
-    from music_assistant.providers.musicbrainz.models import MusicBrainzRelease
+    from music_assistant.providers.musicbrainz.models import MusicBrainzArtist, MusicBrainzRelease
     from music_assistant.providers.musicbrainz.provider import IdentifiedArtist
 
 # how many reference albums and tracks an artist is identified on MusicBrainz through
@@ -131,6 +132,48 @@ class MetadataEnrichmentMixin:
 
         @property
         def link_providers_via_musicbrainz(self) -> bool: ...  # noqa: D102
+
+    async def follow_musicbrainz_relink(self, artist: Artist) -> Artist:
+        """
+        Move a library artist to another MusicBrainz artist when its own pages now lead there.
+
+        After a move the artist has the new MusicBrainz id and is merged with a library artist
+        that already has it. The old artist's Discogs id, biography, links and online images
+        are dropped, and so are its pages that linking through MusicBrainz added. An artist
+        keeps its id when it comes from a local source, as the id may come from tags, or when a
+        page its stored MusicBrainz artist lists is in the library.
+
+        :param artist: The library artist.
+        :return: The library artist, as stored after a move.
+        """
+        if not artist.mbid or artist.mbid == VARIOUS_ARTISTS_MBID:
+            return artist
+        local_provs = cast("set[str]", get_global_cache_value("non_streaming_providers") or set())
+        if not artist.provider_mappings or any(
+            mapping.provider_instance in local_provs for mapping in artist.provider_mappings
+        ):
+            return artist
+        if not (musicbrainz := self._musicbrainz_provider()):
+            return artist
+        try:
+            async with self.mass.cache.handle_refresh(True):
+                details = await musicbrainz.get_artist_details(artist.mbid)
+            new_mbid = await self._follow_musicbrainz_relink(musicbrainz, artist, details)
+        except _TEMPORARY_ERRORS as err:
+            self.logger.debug(
+                "Artist %s could not be checked on MusicBrainz right now: %s", artist.name, err
+            )
+            return artist
+        except InvalidDataError:
+            # MusicBrainz no longer knows the stored id, so there is nothing to follow
+            return artist
+        if new_mbid is None:
+            return artist
+        await self._drop_online_metadata(artist)
+        artist_id = await self.mass.music.artists.merge_library_artists_by_mbid(
+            int(artist.item_id), new_mbid
+        )
+        return await self.mass.music.artists.get_library_item(artist_id)
 
     async def _update_artist_metadata(  # noqa: PLR0915
         self, artist: Artist, force_refresh: bool = False
@@ -834,6 +877,7 @@ class MetadataEnrichmentMixin:
         # prefer local providers over online providers
         unique_keys: set[str] = set()
         prov_images: UniqueList[MediaItemImage] | None = None
+        episode_count = 0
         for prov_mapping in sorted(
             podcast.provider_mappings, key=lambda x: x.priority, reverse=True
         ):
@@ -856,13 +900,15 @@ class MetadataEnrichmentMixin:
                 podcast.metadata.update(prov_item.metadata)
                 if podcast.publisher is None and prov_item.publisher:
                     podcast.publisher = prov_item.publisher
-                if not podcast.total_episodes and prov_item.total_episodes:
-                    podcast.total_episodes = prov_item.total_episodes
+                episode_count = max(episode_count, prov_item.total_episodes or 0)
 
         # no way to select a cover for podcasts, so replace rather than merge the
         # images to keep it in sync with the provider; revisit if a picker is added
         if prov_images is not None:
             podcast.metadata.images = prov_images
+        # the details a refresh reads may be cached, so only the sync lowers the count
+        if episode_count > (podcast.total_episodes or 0):
+            podcast.total_episodes = episode_count
 
         # update final item in library database
         # set timestamp, used to determine when this function was last called
@@ -1063,10 +1109,75 @@ class MetadataEnrichmentMixin:
         )
         await self._store_musicbrainz_id(item, mbid)
 
-    async def _store_musicbrainz_id(self, item: Album | Artist, mbid: str) -> None:
+    async def _follow_musicbrainz_relink(
+        self, musicbrainz: MusicbrainzProvider, artist: Artist, details: MusicBrainzArtist
+    ) -> str | None:
+        """Move an artist to the MusicBrainz artist its own links now lead to and return its id."""
+        # one link at a time, as a service with two links would otherwise be left out
+        explained = {
+            (mapping.provider_domain, mapping.item_id)
+            for url in relation_urls(details.relations)
+            for mapping in await provider_mappings_from_urls(
+                self.mass, [url], MediaType.ARTIST, set()
+            )
+        }
+        unexplained = {
+            mapping
+            for mapping in artist.provider_mappings
+            if (mapping.provider_domain, mapping.item_id) not in explained
+        }
+        # a page the stored artist lists that is in the library backs the stored artist, so one
+        # page MusicBrainz files elsewhere does not move an artist that is right
+        if not unexplained or any(
+            mapping.in_library for mapping in artist.provider_mappings - unexplained
+        ):
+            return None
+        lookup = replace(artist, provider_mappings=unexplained, external_ids=set())
+        identified = await self._identify_artist(musicbrainz, lookup, [], [], True)
+        if (
+            not identified
+            or identified.by_name
+            or identified.artist.id.casefold() == details.id.casefold()
+        ):
+            return None
+        if self.link_providers_via_musicbrainz:
+            # the old artist's pages on other services, which a library update would add back
+            for mapping in artist.provider_mappings - unexplained:
+                await self.mass.music.artists.remove_provider_mapping(
+                    artist.item_id, mapping.provider_instance, mapping.item_id
+                )
+                artist.provider_mappings.discard(mapping)
+        self.logger.info(
+            'Artist "%s" moved on MusicBrainz from %s to %s',
+            artist.name,
+            details.id,
+            identified.artist.id,
+        )
+        await self._store_musicbrainz_id(artist, identified.artist.id, drop_discogs=True)
+        return identified.artist.id
+
+    async def _drop_online_metadata(self, artist: Artist) -> None:
+        """Remove the biography, links and online metadata provider images of an artist."""
+        provider_images: dict[str, list[MediaItemImage]] = {}
+        for provider in self.providers:
+            if not provider.is_local:
+                # an image names its provider by domain or by instance, depending on the provider
+                provider_images[provider.domain] = []
+                provider_images[provider.instance_id] = []
+        await self.mass.music.artists.replace_metadata(
+            artist.item_id,
+            {"links": None, "description": None, "description_language": None},
+            provider_images,
+        )
+
+    async def _store_musicbrainz_id(
+        self, item: Album | Artist, mbid: str, drop_discogs: bool = False
+    ) -> None:
         """Store a library item with a MusicBrainz id in place of the one it has."""
         previous = set(item.external_ids)
         item.mbid = mbid
+        if drop_discogs:
+            item.external_ids -= {x for x in item.external_ids if x[0] == ExternalID.DISCOGS}
         # a library update would add the new id next to the old one, so the ids stored now are
         # written with only the MusicBrainz id swapped, keeping any added meanwhile
         controller = self.mass.music.get_controller(item.media_type)

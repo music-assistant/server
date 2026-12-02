@@ -22,6 +22,7 @@ from music_assistant.controllers.streams.smart_fades.bands import (
     build_band_profile,
     detect_low_groove_entry,
     detect_low_mix_out,
+    first_kick_bar,
     kick_runs,
     window_duty,
 )
@@ -69,8 +70,12 @@ if TYPE_CHECKING:
     from music_assistant.models.audio_analysis import AudioAnalysisData
 
 # Only apply time stretching if BPM difference is < this %
-# (research: the tier-1 dance-cluster population triples at ±8 vs ±5)
-TIME_STRETCH_BPM_PERCENTAGE_THRESHOLD: float = 8.0
+# (a larger tempo change on the outgoing track is clearly audible)
+TIME_STRETCH_BPM_PERCENTAGE_THRESHOLD: float = 6.0
+# Above this tempo gap (percent) the ramp is audible, so a blend needs the incoming beat to match
+_OPENING_BEAT_GAP_PERCENT: float = 3.0
+# The incoming track opens on its beat when its kick plays in one of its first this many bars
+_OPENING_BEAT_BARS: int = 2
 
 # A track qualifies for kick-following anchors when its median active-bar
 # low-band power fraction reaches this share of its total power
@@ -178,6 +183,8 @@ class TransitionContext:
     # the outgoing last / incoming first SEGUE_MAX_SECONDS carry (almost) no kick
     out_kickless: bool = False
     in_kickless: bool = False
+    # the incoming kick plays in one of its first bars; True without a band profile
+    incoming_opens_on_beat: bool = True
     # None without RMS energy on both decks
     segue: SegueFacts | None = None
 
@@ -310,11 +317,12 @@ def build_transition_context(
     if not vocal_collision_reliable:
         logger.debug("both decks read near-continuous vocal; the collision guard abstains")
 
+    incoming_opens_on_beat = _opens_on_beat(incoming_profile)
     # the tier reads the kick-folded anchor (the old planner's effective_end),
     # never the pure full-band mix_out_anchor: a kick-timed track's blendability
     # window ends where its kick dies, exactly as the old masked grid did
     cross_meter, tier, quick_fade_trigger = _choose_tier_with_trigger(
-        outgoing, incoming, tier_anchor
+        outgoing, incoming, tier_anchor, incoming_opens_on_beat
     )
     bpm_diff_percent = _bpm_diff_percent(outgoing.bpm, incoming.bpm)
 
@@ -415,6 +423,7 @@ def build_transition_context(
         kick_in=kick_in,
         out_kickless=out_kickless,
         in_kickless=in_kickless,
+        incoming_opens_on_beat=incoming_opens_on_beat,
         segue=segue,
     )
 
@@ -622,6 +631,14 @@ def _kick_facts(
     return kick_out, kick_in, out_kickless, in_kickless
 
 
+def _opens_on_beat(profile: BandProfile | None) -> bool:
+    """Whether a deck's kick plays in its opening bars; True for a deck without band data."""
+    if profile is None:
+        return True
+    first = first_kick_bar(profile, _LOW_ANCHOR_BAR_FRACTION)
+    return first is not None and first < _OPENING_BEAT_BARS
+
+
 def _segue_facts(
     outgoing: Deck, incoming: Deck, buffer_duration: float, audio_end: float
 ) -> SegueFacts | None:
@@ -801,9 +818,21 @@ def choose_tier(
     outgoing: Deck,
     incoming: Deck,
     tier_anchor: float,
+    incoming_opens_on_beat: bool,
 ) -> tuple[bool, TransitionTier]:
-    """Pick the transition tier; anything that casts doubt on a long blend picks a shorter one."""
-    cross_meter, tier, _ = _choose_tier_with_trigger(outgoing, incoming, tier_anchor)
+    """
+    Pick the transition tier; anything that casts doubt on a long blend picks a shorter one.
+
+    Returns whether the decks' meters differ, and the tier.
+
+    :param outgoing: The outgoing deck, with buffer-local grids.
+    :param incoming: The incoming deck, with head-local grids.
+    :param tier_anchor: Buffer-local point where the outgoing tail is cued to end.
+    :param incoming_opens_on_beat: The incoming kick plays in its opening bars.
+    """
+    cross_meter, tier, _ = _choose_tier_with_trigger(
+        outgoing, incoming, tier_anchor, incoming_opens_on_beat
+    )
     return cross_meter, tier
 
 
@@ -811,17 +840,21 @@ def _choose_tier_with_trigger(
     outgoing: Deck,
     incoming: Deck,
     tier_anchor: float,
+    incoming_opens_on_beat: bool,
 ) -> tuple[bool, TransitionTier, QuickFadeTrigger | None]:
     """Pick the transition tier, plus what made it a quick fade (None for a blend)."""
     cross_meter = outgoing.beats_per_bar != incoming.beats_per_bar
     if cross_meter:
         # no shared bar grid to beatmatch or blend across
         return cross_meter, TransitionTier.QUICK_FADE, QuickFadeTrigger.METER
-    if _bpm_diff_percent(outgoing.bpm, incoming.bpm) > TIME_STRETCH_BPM_PERCENTAGE_THRESHOLD:
+    bpm_diff_percent = _bpm_diff_percent(outgoing.bpm, incoming.bpm)
+    if bpm_diff_percent > TIME_STRETCH_BPM_PERCENTAGE_THRESHOLD:
         return cross_meter, TransitionTier.QUICK_FADE, QuickFadeTrigger.TEMPO
     anchored_downbeats = outgoing.downbeats[outgoing.downbeats <= tier_anchor]
     if not _tail_is_blendable(anchored_downbeats):
         return cross_meter, TransitionTier.QUICK_FADE, QuickFadeTrigger.BEAT_GRID
+    if bpm_diff_percent > _OPENING_BEAT_GAP_PERCENT and not incoming_opens_on_beat:
+        return cross_meter, TransitionTier.QUICK_FADE, QuickFadeTrigger.INTRO
     out_a, in_a = outgoing.analysis, incoming.analysis
     # the 16-bar tier is earned by a verifiable energy anchor: without RMS data
     # the blend could land on a mastered fade-out unnoticed

@@ -39,6 +39,12 @@
       "label": "Audio synchronization delay correction",
       "description": "Shifts when audio is heard on this device relative to the other players in a synced group. \nPositive values make this device play earlier; negative values make it play later. \nUse a positive value when this device is connected to a TV, AV receiver or amplifier that adds a processing delay, which makes it play slightly behind the rest of the group. \nExample: if this device lags the group by about 100 ms, set it to 100 to pull it back into sync."
     },
+    "playback_quality": {
+      "disabled_reasons": {
+        "lossless_uncompressed": "AirPlay always sends lossless compressed audio.",
+        "compressed": "AirPlay always sends lossless compressed audio."
+      }
+    },
     "pairing_pin": {
       "label": "Enter the 4-digit pairing code shown on the device"
     },
@@ -60,6 +66,20 @@
     },
     "homepods_only": {
       "label": "Play on HomePods only"
+    },
+    "troubleshoot_problem": {
+      "options": {
+        "silent_while_playing": "Silent or drops out while Music Assistant shows it playing"
+      },
+      "option_descriptions": {
+        "silent_while_playing": "The speaker plays nothing, or keeps dropping out, while the player shows that it plays."
+      }
+    },
+    "troubleshoot_out_of_sync": {
+      "label": "Shift when this speaker plays, in milliseconds. A positive value makes it play earlier, a negative value later. A speaker connected to a TV, AV receiver or amplifier usually plays behind the rest: set the delay of that device, such as 100, and adjust it until the speaker plays in sync."
+    },
+    "troubleshoot_silent_while_playing": {
+      "label": "A deeper buffer keeps more audio queued on the speaker, which helps a speaker that runs out of audio. Pausing, seeking and skipping take a little longer to be heard. Saving reloads the player, so playback stops for a moment."
     }
   },
   "setup_flow": {
@@ -102,6 +122,7 @@
     "connection_refused": "The device refused the connection. Run the setup for this player to pair it again.",
     "show_dashboard_failed": "Failed to show the dashboard on {0}.",
     "pairing_backoff": "The device is refusing new pairing attempts after too many tries. Restart the device, then start pairing once and wait for the pairing code.",
+    "pairing_refused": "The device refused the connection attempt for now. Try again in a moment.",
     "pairing_failed": "Pairing did not complete. Make sure the device is awake and reachable, then try again.",
     "pairing_wrong_pin": "The device rejected the pairing code. Start pairing again and enter the new code shown on its screen."
   },

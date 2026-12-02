@@ -17,6 +17,7 @@ from music_assistant.providers.filesystem_local import LocalFileSystemProvider
 from music_assistant.providers.filesystem_local.constants import (
     CONF_AUTHOR_NARRATOR_REPARSE_DONE,
     CONF_CHAPTER_FOLDER_REPARSE_DONE,
+    CONF_REREAD_ALL_FILES_DUE,
     CONF_STALE_REFS_PRUNE_DONE,
 )
 
@@ -312,6 +313,24 @@ async def test_a_forced_reparse_reads_every_book_again(
     _, added = await _sync(provider)
 
     assert added == ["Author/Book/part1.mp3", "Author/Single.m4b"]
+
+
+async def test_reading_all_files_again_reads_every_book_once(
+    mass: MusicAssistant, tmp_path: Path
+) -> None:
+    """A sync that has to read all files again reads every unchanged book, the next one none."""
+    _write_files(tmp_path / "Author" / "Book", "part1.mp3", "part2.mp3")
+    _write_files(tmp_path / "Author", "Single.m4b")
+    provider = await _load_provider(mass, tmp_path)
+    await _sync(provider)
+    mass.config.set_raw_provider_config_value(INSTANCE_ID, CONF_REREAD_ALL_FILES_DUE, True)
+
+    read, added = await _sync(provider)
+    assert read == ["Author/Book/part1.mp3", "Author/Book/part2.mp3", "Author/Single.m4b"]
+    assert added == ["Author/Book/part1.mp3", "Author/Single.m4b"]
+
+    _, added = await _sync(provider)
+    assert added == []
 
 
 async def test_the_stale_refs_prune_runs_once(mass: MusicAssistant, tmp_path: Path) -> None:
