@@ -419,16 +419,33 @@ class SendspinBasePlayer(PlayerProtocol):
             case GroupDeletedEvent():
                 pass
 
+    def refresh_group_name(self) -> None:
+        """Name the Sendspin group of this client after the group player that holds it."""
+        group = self.api.group
+        provider = cast("SendspinProvider", self.provider)
+        # a client can stay in the group without a player, such as one that was disabled
+        players = {
+            client.client_id: protocol.player
+            for client in _member_clients(provider, group.clients)
+            if (protocol := provider.get_protocol(client.client_id)) and protocol.player
+        }
+        leader_id = _group_leader_id(c for c in group.clients if c.client_id in players)
+        group_id = players[leader_id].active_group if leader_id else None
+        group_player = self.mass.players.get_player(group_id) if group_id else None
+        group.set_group_name(group_player.name if group_player else None)
+
     async def on_attach(self, player: Player) -> None:
         """Follow the client and its group while the protocol is attached."""
         # an object that attaches again (a role change) subscribes again
         self._unsubscribe_client_callbacks()
         self._subscribe_client_callbacks()
+        self.refresh_group_name()
 
     async def on_detach(self) -> None:
         """Stop following the client and its group."""
         await super().on_detach()
         self._unsubscribe_client_callbacks()
+        self.refresh_group_name()
 
     def ride_on(self, underlying_protocol_id: str) -> None:
         """
@@ -979,6 +996,8 @@ class SendspinBasePlayer(PlayerProtocol):
             task_id=f"sendspin_membership_sync_{self.protocol_id}",
             abort_existing=True,
         )
+        # a new group or leader needs the name also when no player state changes with it
+        self.refresh_group_name()
 
     async def _handle_group_member_removed(self, group: SendspinGroup, client_id: str) -> None:
         """Handle a group member being removed asynchronously."""
