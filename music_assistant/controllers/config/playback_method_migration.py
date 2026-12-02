@@ -3,9 +3,11 @@ One-shot step that keeps the continuous stream for the users of crossfade and th
 
 A player that takes its next track ahead of time but does not play gapless switched to one
 continuous stream by itself while its queue had crossfade on, and every player did while its
-queue had the audio overlay on. Both now follow the playback method of the player. This stores
-the continuous stream as the playback method of those players once, so they keep playing as
-they did. A player that is offline at the upgrade is covered as well: only stored data is read.
+queue had the audio overlay on. The same held for a sync group, whose leader plays the group's
+queue. Both now follow the playback method of the player. This stores the continuous stream as
+the playback method of those players once, so they keep playing as they did: for the queue of a
+player itself, and for the queue of every sync group that lists the player as a member. A player
+that is offline at the upgrade is covered as well: only stored data is read.
 
 Unlike the `settings.json` migrations in `migrations.py`, it needs the cached queues, so it runs
 from `MusicAssistant.start()` once the cache is set up - and before the providers load, so every
@@ -23,6 +25,7 @@ from music_assistant_models.enums import ProtocolRole
 
 from music_assistant.constants import (
     CONF_CROSSFADE_OVERLAY_PLAYBACK_METHOD_MIGRATED,
+    CONF_GROUP_MEMBERS,
     CONF_PLAYBACK_METHOD,
     CONF_PLAYER_PROTOCOLS,
     PlaybackMethod,
@@ -43,6 +46,8 @@ PLAYER_QUEUES_DOMAIN = "player_queues"
 
 # the kinds of player that take their next track ahead of time but do not play gapless
 NON_GAPLESS_PROVIDER_DOMAINS = frozenset({"chromecast", "roku_media_assistant", "raumfeld"})
+
+SYNC_GROUP_DOMAIN = "sync_group"
 
 
 async def migrate_crossfade_overlay_playback_method(mass: MusicAssistant) -> None:
@@ -67,13 +72,19 @@ async def migrate_crossfade_overlay_playback_method(mass: MusicAssistant) -> Non
             is True
         )
         protocols = mass.config.get(CONF_PLAYER_PROTOCOLS, {})
+        protocols = protocols if isinstance(protocols, dict) else {}
+        groups_by_member = _sync_groups_by_member(protocols)
         changed = 0
-        for protocol_id, record in list(protocols.items() if isinstance(protocols, dict) else []):
+        for protocol_id, record in list(protocols.items()):
             if not isinstance(record, dict) or not isinstance(
                 player_id := record.get("player_id"), str
             ):
                 continue
-            if not _plays_continuous_stream(record, queue_states.get(player_id), crossfade_default):
+            queue_ids = (player_id, *groups_by_member.get(player_id, ()))
+            if not any(
+                _plays_continuous_stream(record, queue_states.get(queue_id), crossfade_default)
+                for queue_id in queue_ids
+            ):
                 continue
             values = record.get("values")
             values = dict(values) if isinstance(values, dict) else {}
@@ -101,10 +112,11 @@ def _plays_continuous_stream(
     record: dict[str, Any], queue_state: Any, crossfade_default: bool
 ) -> bool:
     """
-    Return whether a stored protocol played the queue of its player as one continuous stream.
+    Return whether a stored protocol played a queue as one continuous stream.
 
     :param record: The stored record of the protocol.
-    :param queue_state: The cached state of the queue of its player, if there is one.
+    :param queue_state: The cached state of a queue its player plays, if there is one: that of
+        the player itself, or of a sync group the player is a member of.
     :param crossfade_default: Whether crossfade is on for a queue that does not pin it.
     """
     if record.get("role") in (ProtocolRole.CONTROL, ProtocolRole.VIRTUAL):
@@ -119,5 +131,31 @@ def _plays_continuous_stream(
         return True
     override = state.get("crossfade_override")
     crossfade = override if isinstance(override, bool) else crossfade_default
-    domain = str(record.get("provider")).split("--", maxsplit=1)[0]
-    return crossfade and domain in NON_GAPLESS_PROVIDER_DOMAINS
+    return crossfade and _provider_domain(record) in NON_GAPLESS_PROVIDER_DOMAINS
+
+
+def _sync_groups_by_member(protocols: dict[str, Any]) -> dict[str, list[str]]:
+    """
+    Return the player ids of the stored sync groups, by the player id of each configured member.
+
+    :param protocols: The stored protocol records, by protocol id.
+    """
+    groups: dict[str, list[str]] = {}
+    for record in protocols.values():
+        if not isinstance(record, dict) or _provider_domain(record) != SYNC_GROUP_DOMAIN:
+            continue
+        values = record.get("values")
+        members = values.get(CONF_GROUP_MEMBERS) if isinstance(values, dict) else None
+        if not isinstance(group_id := record.get("player_id"), str) or not isinstance(
+            members, list
+        ):
+            continue
+        for member_id in members:
+            if isinstance(member_id, str):
+                groups.setdefault(member_id, []).append(group_id)
+    return groups
+
+
+def _provider_domain(record: dict[str, Any]) -> str:
+    """Return the domain of the provider of a stored protocol, from its instance id."""
+    return str(record.get("provider")).split("--", maxsplit=1)[0]

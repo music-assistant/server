@@ -4,7 +4,8 @@ Tests that crossfade and the audio overlay can only be switched on where the pla
 Crossfade needs a protocol that can crossfade with its playback method, the overlay a continuous
 stream. Switching either on elsewhere is refused with an error that names the method to pick;
 switching off always works. The protocol that counts is the one the queue's player plays through,
-and for a group whose leader plays its stream, that leader's.
+and for a group whose leader plays its stream, that leader's: the error then names the leader. A
+sync group without a leader is not refused, as the member that will lead it is not known yet.
 """
 
 from __future__ import annotations
@@ -15,12 +16,17 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock, Mock
 
 import pytest
+from music_assistant_models.enums import PlayerFeature
 from music_assistant_models.errors import InvalidCommand
 from music_assistant_models.media_items import ProviderMapping, SoundEffect
 from music_assistant_models.player_queue import PlayerQueue
 
+from music_assistant.constants import CONF_PLAYBACK_METHOD, PlaybackMethod
 from music_assistant.controllers.player_queues import PlayerQueuesController
 from music_assistant.controllers.player_queues.state import PlayerQueueData
+from music_assistant.models.player_protocol import PlayerProtocol
+from music_assistant.providers.sync_group.player import SyncGroupPlayer
+from music_assistant.providers.universal_group.player import UniversalGroupPlayer
 
 QUEUE_ID = "q1"
 STRINGS_FILE = Path(__file__).parents[3] / "music_assistant/controllers/player_queues/strings.json"
@@ -35,15 +41,65 @@ def _protocol(*, can_crossfade: bool, flow_mode: bool) -> MagicMock:
     """
     protocol = MagicMock(can_crossfade=can_crossfade, flow_mode=flow_mode)
     protocol.resolve_output_protocol.return_value = protocol
+    protocol.player.player_id = QUEUE_ID
     return protocol
 
 
-def _controller(protocol: MagicMock | None, *, global_crossfade: bool = False) -> Any:
+def _real_protocol(
+    protocol_class: type[PlayerProtocol],
+    player_id: str | None = None,
+    name: str = "",
+    stored: str | None = None,
+    features: set[PlayerFeature] | None = None,
+) -> Any:
+    """
+    Return a protocol object of the given class, attached to a player with the given id and name.
+
+    :param protocol_class: The protocol class to create.
+    :param player_id: The id of its player, None for a protocol that is not attached.
+    :param name: The name of its player.
+    :param stored: The stored playback method.
+    :param features: The features the protocol reports.
+    """
+    # the protocol's __init__ depends on a full provider/mass wiring; what is tested here only
+    # reads the config, the features and the player
+    protocol: Any = object.__new__(protocol_class)
+    protocol._cache = {}
+    protocol._attr_supported_features = set(features or ())
+    values = {CONF_PLAYBACK_METHOD: stored}
+    protocol._config = MagicMock()
+    protocol._config.get_value = MagicMock(
+        side_effect=lambda key, default=None: values.get(key, default)
+    )
+    protocol._player = None
+    if player_id is not None:
+        protocol._player = MagicMock(player_id=player_id)
+        protocol._player.name = name
+    return protocol
+
+
+def _sync_group(leader_protocol: PlayerProtocol | None, *, playing: bool = True) -> Any:
+    """
+    Return a sync group of the queue's player, led by a member that plays the given protocol.
+
+    :param leader_protocol: The protocol its leader plays over, None when it is not known.
+    :param playing: Whether the group has a leader, i.e. a session runs.
+    """
+    group = _real_protocol(SyncGroupPlayer, QUEUE_ID, "Group A")
+    group.sync_leader = None
+    if playing:
+        group.sync_leader = MagicMock(flow_mode=False, device_protocol=None)
+        group.sync_leader.resolve_output_protocol.return_value = leader_protocol
+    return group
+
+
+def _controller(protocol: Any, *, global_crossfade: bool = False, name: str = "Player A") -> Any:
     """
     Build a bare controller with one queue whose player plays through the given protocol.
 
     :param protocol: The protocol the player plays through, None while that is unknown.
     :param global_crossfade: The global crossfade default.
+    :param name: The name of the queue's player.
     """
     ctrl: Any = PlayerQueuesController.__new__(PlayerQueuesController)
     ctrl.signal_update = Mock()
@@ -67,9 +123,7 @@ def _controller(protocol: MagicMock | None, *, global_crossfade: bool = False) -
             },
         )
     )
-    queue = PlayerQueue(
-        queue_id=QUEUE_ID, active=True, display_name="Player A", available=True, items=0
-    )
+    queue = PlayerQueue(queue_id=QUEUE_ID, active=True, display_name=name, available=True, items=0)
     queue_data = PlayerQueueData(queue=queue)
     ctrl._queue_data = {QUEUE_ID: queue_data}
     ctrl._resolve_default_toggles(queue_data)
@@ -131,17 +185,72 @@ def test_crossfade_is_switched_on_where_the_playback_method_can_crossfade(
     assert ctrl._queue_data[QUEUE_ID].queue.crossfade_enabled is True
 
 
-async def test_a_group_is_judged_by_the_protocol_of_its_leader() -> None:
-    """A group whose leader plays its stream follows the playback method of that leader."""
-    leader = _protocol(can_crossfade=False, flow_mode=False)
-    group = _protocol(can_crossfade=True, flow_mode=True)
-    group.resolve_output_protocol.return_value = leader
-    ctrl = _controller(group)
+async def test_a_playing_sync_group_is_judged_by_the_protocol_of_its_leader() -> None:
+    """A sync group led by a gapless player queue crossfades, and names the leader for the overlay."""
+    leader = _real_protocol(
+        PlayerProtocol,
+        "player_b",
+        "Player B",
+        stored=PlaybackMethod.PLAYER_QUEUE.value,
+        features={PlayerFeature.PLAY_MEDIA, PlayerFeature.ENQUEUE, PlayerFeature.GAPLESS_PLAYBACK},
+    )
+    ctrl = _controller(_sync_group(leader), name="Group A")
 
-    with pytest.raises(InvalidCommand):
-        ctrl.set_crossfade(QUEUE_ID, True)
-    with pytest.raises(InvalidCommand):
+    ctrl.set_crossfade(QUEUE_ID, True)
+    with pytest.raises(InvalidCommand) as err:
         await ctrl.set_overlay(QUEUE_ID, enabled=True, source="ambient://sound_effect/rain")
+
+    assert ctrl._queue_data[QUEUE_ID].crossfade_override is True
+    assert err.value.translation_key == "overlay_needs_leader_continuous_stream"
+    assert err.value.translation_args == ["Group A", "Player B"]
+
+
+def test_a_sync_group_led_by_a_player_that_can_not_crossfade_names_its_leader() -> None:
+    """A sync group led by a player without gapless is refused, and the error names the leader."""
+    leader = _real_protocol(
+        PlayerProtocol,
+        "player_b",
+        "Player B",
+        features={PlayerFeature.PLAY_MEDIA, PlayerFeature.ENQUEUE},
+    )
+    ctrl = _controller(_sync_group(leader), name="Group A")
+
+    with pytest.raises(InvalidCommand) as err:
+        ctrl.set_crossfade(QUEUE_ID, True)
+
+    assert err.value.translation_key == "crossfade_needs_leader_playback_method"
+    assert err.value.translation_args == ["Group A", "Player B"]
+
+
+@pytest.mark.parametrize(
+    "group",
+    [_sync_group(None, playing=False), _sync_group(None)],
+    ids=["no session", "leader over an unknown protocol"],
+)
+async def test_a_sync_group_without_a_known_leader_refuses_nothing(group: Any) -> None:
+    """The member that leads a group is only known once it plays, so nothing is refused before."""
+    ctrl = _controller(group, name="Group A")
+
+    ctrl.set_crossfade(QUEUE_ID, True)
+    await ctrl.set_overlay(QUEUE_ID, enabled=True, source="ambient://sound_effect/rain")
+
+    assert ctrl._queue_data[QUEUE_ID].crossfade_override is True
+    assert ctrl._queue_data[QUEUE_ID].queue.overlay_enabled is True
+
+
+async def test_a_universal_group_plays_both() -> None:
+    """A universal group always plays a continuous stream, so both are switched on."""
+    group = _real_protocol(UniversalGroupPlayer)
+    group._attr_group_members = []
+    ctrl = _controller(group, name="Group A")
+    # judged by its own continuous stream, not passed over as a group without a leader
+    assert ctrl._get_playback_protocol(QUEUE_ID) is group
+
+    ctrl.set_crossfade(QUEUE_ID, True)
+    await ctrl.set_overlay(QUEUE_ID, enabled=True, source="ambient://sound_effect/rain")
+
+    assert ctrl._queue_data[QUEUE_ID].crossfade_override is True
+    assert ctrl._queue_data[QUEUE_ID].queue.overlay_enabled is True
 
 
 def test_an_unknown_protocol_refuses_nothing() -> None:
@@ -164,6 +273,7 @@ async def test_the_overlay_is_refused_without_a_continuous_stream() -> None:
         )
 
     assert err.value.translation_key == "overlay_needs_continuous_stream"
+    assert err.value.translation_args == ["Player A"]
     queue = ctrl._queue_data[QUEUE_ID].queue
     assert queue.overlay_enabled is False
     assert queue.overlay_source is None
@@ -194,10 +304,20 @@ async def test_the_overlay_is_switched_on_with_a_continuous_stream() -> None:
     assert ctrl._queue_data[QUEUE_ID].queue.overlay_enabled is True
 
 
-def test_the_error_texts_name_the_playback_method_to_pick() -> None:
-    """Both errors have a text that tells the user which playback method to pick."""
-    errors = json.loads(STRINGS_FILE.read_text())["errors"]
+@pytest.mark.parametrize(
+    ("key", "settings_of"),
+    [
+        ("crossfade_needs_playback_method", "{0}"),
+        ("overlay_needs_continuous_stream", "{0}"),
+        ("crossfade_needs_leader_playback_method", "{1}"),
+        ("overlay_needs_leader_continuous_stream", "{1}"),
+    ],
+)
+def test_the_error_texts_name_the_method_and_the_player_to_change(
+    key: str, settings_of: str
+) -> None:
+    """Each error tells which playback method to pick, in the settings of which player."""
+    text = json.loads(STRINGS_FILE.read_text())["errors"][key]
 
-    assert '"Continuous stream"' in errors["crossfade_needs_playback_method"]
-    assert "{0}" in errors["crossfade_needs_playback_method"]
-    assert '"Continuous stream"' in errors["overlay_needs_continuous_stream"]
+    assert '"Continuous stream"' in text
+    assert f"in the settings of {settings_of}." in text

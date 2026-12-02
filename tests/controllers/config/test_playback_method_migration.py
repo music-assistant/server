@@ -2,9 +2,10 @@
 Tests for the one-shot step that keeps the continuous stream for crossfade and overlay users.
 
 A Google Cast, Roku or Raumfeld player switched to one continuous stream by itself while its
-queue had crossfade on, and every player did while its queue had the audio overlay on. The step
-stores the continuous stream as the playback method of exactly those players, from the stored
-settings and cached queues only, once per install.
+queue had crossfade on, and every player did while its queue had the audio overlay on, and so
+did the leader of a sync group for the queue of the group. The step stores the continuous stream
+as the playback method of exactly those players, from the stored settings and cached queues only,
+once per install.
 """
 
 from __future__ import annotations
@@ -96,6 +97,17 @@ def _queue_state(
         "queue": {"overlay_enabled": overlay_enabled, "overlay_source": overlay_source},
         "crossfade_override": crossfade_override,
     }
+
+
+def _group(group_id: Any, members: Any, provider: str = "sync_group") -> dict[str, Any]:
+    """
+    Return the stored record of a group with the given configured members.
+
+    :param group_id: The id of the group's player, which is the id of its queue.
+    :param members: The stored member list.
+    :param provider: The instance id of its provider.
+    """
+    return _record(group_id, provider, values={"group_members": members}, role="virtual")
 
 
 def _method(mass: MusicAssistant, protocol_id: str) -> Any:
@@ -239,6 +251,197 @@ async def test_a_group_of_its_own_kind_is_left_alone(mass: MusicAssistant) -> No
     assert _method(mass, "syncgroup_1") is None
     # a Cast group is a Cast player of its own
     assert _method(mass, "cast_group") == CONTINUOUS
+
+
+async def test_the_overlay_of_a_sync_group_keeps_the_continuous_stream_on_its_members(
+    mass: MusicAssistant,
+) -> None:
+    """With the overlay on a sync group's queue, every output of each member gets it."""
+    _prepare(
+        mass,
+        {
+            "syncgroup_1": _group("syncgroup_1", ["player_a", "player_b"]),
+            "sonos_a": _record("player_a", "sonos"),
+            "sonos_a_airplay": _record("player_a", "airplay", role="audio"),
+            "hass_a": _record("player_a", "hass_players", role="control"),
+            "squeezelite_b": _record("player_b", "squeezelite"),
+            "sonos_c": _record("player_c", "sonos"),
+        },
+        crossfade_default=False,
+    )
+    await _cache_queue(
+        mass, "syncgroup_1", _queue_state(overlay_enabled=True, overlay_source=OVERLAY_SOURCE)
+    )
+    for player_id in ("player_a", "player_b", "player_c"):
+        await _cache_queue(mass, player_id, _queue_state())
+
+    await migrate_crossfade_overlay_playback_method(mass)
+
+    assert _method(mass, "sonos_a") == CONTINUOUS
+    assert _method(mass, "sonos_a_airplay") == CONTINUOUS
+    assert _method(mass, "squeezelite_b") == CONTINUOUS
+    # a protocol that only controls a member, the group itself and a player outside it stay
+    assert _method(mass, "hass_a") is None
+    assert _method(mass, "syncgroup_1") is None
+    assert _method(mass, "sonos_c") is None
+
+
+async def test_crossfade_of_a_sync_group_keeps_the_continuous_stream_on_the_three_kinds(
+    mass: MusicAssistant,
+) -> None:
+    """With crossfade on a sync group's queue, its Cast, Roku and Raumfeld members get it."""
+    members = ["player_cast", "player_roku", "player_raumfeld", "player_sonos"]
+    _prepare(
+        mass,
+        {
+            "syncgroup_1": _group("syncgroup_1", members),
+            "cast_1": _record("player_cast", "chromecast"),
+            "roku_1": _record("player_roku", "roku_media_assistant--abc"),
+            "raumfeld_1": _record("player_raumfeld", "raumfeld"),
+            "sonos_1": _record("player_sonos", "sonos"),
+        },
+        crossfade_default=False,
+    )
+    await _cache_queue(mass, "syncgroup_1", _queue_state(crossfade_override=True))
+    # their own queues have crossfade off, so only the group's queue counts
+    for player_id in members:
+        await _cache_queue(mass, player_id, _queue_state(crossfade_override=False))
+
+    await migrate_crossfade_overlay_playback_method(mass)
+
+    assert _method(mass, "cast_1") == CONTINUOUS
+    assert _method(mass, "roku_1") == CONTINUOUS
+    assert _method(mass, "raumfeld_1") == CONTINUOUS
+    assert _method(mass, "sonos_1") is None
+
+
+@pytest.mark.parametrize(
+    ("crossfade_default", "group_crossfade", "expected"),
+    [(True, None, CONTINUOUS), (False, None, None), (True, False, None), (False, True, CONTINUOUS)],
+    ids=["global default on", "global default off", "pinned off", "pinned on"],
+)
+async def test_crossfade_of_a_sync_group_is_its_pin_else_the_global_default(
+    mass: MusicAssistant, crossfade_default: bool, group_crossfade: Any, expected: Any
+) -> None:
+    """A sync group's queue follows its own crossfade pin, else the global default."""
+    _prepare(
+        mass,
+        {
+            "syncgroup_1": _group("syncgroup_1", ["player_cast"]),
+            "cast_1": _record("player_cast", "chromecast"),
+        },
+        crossfade_default=crossfade_default,
+    )
+    await _cache_queue(mass, "syncgroup_1", _queue_state(crossfade_override=group_crossfade))
+    await _cache_queue(mass, "player_cast", _queue_state(crossfade_override=False))
+
+    await migrate_crossfade_overlay_playback_method(mass)
+
+    assert _method(mass, "cast_1") == expected
+
+
+async def test_a_sync_group_without_the_overlay_or_crossfade_changes_nothing(
+    mass: MusicAssistant,
+) -> None:
+    """A sync group whose queue has neither on leaves its members as they are."""
+    _prepare(
+        mass,
+        {
+            "syncgroup_1": _group("syncgroup_1", ["player_cast", "player_sonos"]),
+            "cast_1": _record("player_cast", "chromecast"),
+            "sonos_1": _record("player_sonos", "sonos"),
+        },
+        crossfade_default=False,
+    )
+    for queue_id in ("syncgroup_1", "player_cast", "player_sonos"):
+        await _cache_queue(mass, queue_id, _queue_state(overlay_source=OVERLAY_SOURCE))
+
+    await migrate_crossfade_overlay_playback_method(mass)
+
+    assert _method(mass, "cast_1") is None
+    assert _method(mass, "sonos_1") is None
+
+
+@pytest.mark.parametrize(
+    "group",
+    [
+        _record("syncgroup_1", "sync_group", role="virtual"),
+        _group("syncgroup_1", "player_a"),
+        _group("syncgroup_1", [None, 5, {"player_id": "player_a"}, "player_unknown"]),
+        _record("syncgroup_1", "sync_group", values=["player_a"], role="virtual"),
+        _group(None, ["player_a"]),
+        _group(["syncgroup_1"], ["player_a"]),
+    ],
+    ids=[
+        "no members",
+        "members not a list",
+        "no member that is an id of a stored player",
+        "values not a mapping",
+        "no player",
+        "player not a string",
+    ],
+)
+async def test_a_sync_group_whose_members_can_not_be_read_changes_nothing(
+    mass: MusicAssistant, group: dict[str, Any]
+) -> None:
+    """A sync group without readable members leaves every player alone, and the step finishes."""
+    _prepare(
+        mass,
+        {"syncgroup_1": group, "sonos_a": _record("player_a", "sonos")},
+        crossfade_default=False,
+    )
+    await _cache_queue(
+        mass, "syncgroup_1", _queue_state(overlay_enabled=True, overlay_source=OVERLAY_SOURCE)
+    )
+
+    await migrate_crossfade_overlay_playback_method(mass)
+
+    assert _method(mass, "sonos_a") is None
+    assert mass.config.get(CONF_CROSSFADE_OVERLAY_PLAYBACK_METHOD_MIGRATED) is True
+
+
+async def test_a_member_of_two_sync_groups_follows_either(mass: MusicAssistant) -> None:
+    """A player in two sync groups keeps the continuous stream when one of them played one."""
+    _prepare(
+        mass,
+        {
+            "syncgroup_1": _group("syncgroup_1", ["player_a", "player_b"]),
+            "syncgroup_2": _group("syncgroup_2", ["player_a"]),
+            "sonos_a": _record("player_a", "sonos"),
+            "sonos_b": _record("player_b", "sonos"),
+        },
+        crossfade_default=False,
+    )
+    await _cache_queue(mass, "syncgroup_1", _queue_state())
+    await _cache_queue(
+        mass, "syncgroup_2", _queue_state(overlay_enabled=True, overlay_source=OVERLAY_SOURCE)
+    )
+
+    await migrate_crossfade_overlay_playback_method(mass)
+
+    assert _method(mass, "sonos_a") == CONTINUOUS
+    assert _method(mass, "sonos_b") is None
+
+
+async def test_a_universal_group_leaves_its_members_alone(mass: MusicAssistant) -> None:
+    """A universal group always plays a continuous stream of its own, so its members keep theirs."""
+    _prepare(
+        mass,
+        {
+            "ugp_1": _group("ugp_1", ["player_a"], provider="universal_group"),
+            "sonos_a": _record("player_a", "sonos"),
+        },
+        crossfade_default=True,
+    )
+    await _cache_queue(
+        mass, "ugp_1", _queue_state(overlay_enabled=True, overlay_source=OVERLAY_SOURCE)
+    )
+    await _cache_queue(mass, "player_a", _queue_state(crossfade_override=False))
+
+    await migrate_crossfade_overlay_playback_method(mass)
+
+    assert _method(mass, "sonos_a") is None
+    assert _method(mass, "ugp_1") is None
 
 
 @pytest.mark.parametrize(

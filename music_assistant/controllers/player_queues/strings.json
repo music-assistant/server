@@ -303,7 +303,9 @@
     "length_unknown": "The length of {0} is unknown, so this is not possible.",
     "seek_past_end": "That position is past the end of {0}.",
     "live_input_plays_alone": "A live input can only be played on its own, not together with other items.",
-    "crossfade_needs_playback_method": "{0} can not crossfade with its current playback method. Pick \"Continuous stream\" as playback method in the settings of the player.",
-    "overlay_needs_continuous_stream": "The audio overlay needs the \"Continuous stream\" playback method. Change it in the settings of the player."
+    "crossfade_needs_playback_method": "{0} can not crossfade with its current playback method. Pick \"Continuous stream\" as playback method in the settings of {0}.",
+    "crossfade_needs_leader_playback_method": "{0} can not crossfade with the playback method of {1}, which leads it. Pick \"Continuous stream\" as playback method in the settings of {1}.",
+    "overlay_needs_continuous_stream": "The audio overlay needs the \"Continuous stream\" playback method. Change it in the settings of {0}.",
+    "overlay_needs_leader_continuous_stream": "The audio overlay of {0} needs the \"Continuous stream\" playback method on {1}, which leads it. Change it in the settings of {1}."
   }
 }
