@@ -321,8 +321,10 @@ class ProtocolLinkingMixin(_PlayerControllerBase):
 
         Some receivers (e.g. the AirPlay app of an Android TV) make up a new random id
         each time they start, so no id they report is the one they had. It is that device
-        when it has the name it had, and a MAC address or the IP address it had - only
-        where no other device can advertise that name (name_identifies_device).
+        when it has the name it had and a MAC address it had - only where no other device
+        can advertise that name (name_identifies_device). The IP address it had only
+        counts while one of the two has no hardware MAC from ARP: the network hands that
+        address to another device, and two MACs from ARP that differ are two devices.
 
         :param protocol: The protocol that attaches.
         :param identity: What the protocol reports about its device.
@@ -343,7 +345,18 @@ class ProtocolLinkingMixin(_PlayerControllerBase):
         for mac_address in (values.get(CONF_CACHED_ARP_MAC), values.get(CONF_REPORTED_MAC)):
             if mac_address:
                 stored.append((IdentifierType.MAC_ADDRESS, str(mac_address)))
-        return not _addresses(stored).isdisjoint(_addresses(identity.identifiers))
+        stored_addresses = _addresses(stored)
+        addresses = _addresses(identity.identifiers)
+        stored_macs = _mac_addresses(stored)
+        macs = _mac_addresses(identity.identifiers)
+        if not stored_macs.isdisjoint(macs):
+            return True
+        # a reported MAC is kept beside the MAC ARP resolved where the two differ
+        stored_resolved = bool(values.get(CONF_REPORTED_MAC))
+        resolved = len(macs) > 1
+        if stored_resolved and resolved:
+            return False
+        return not (stored_addresses - stored_macs).isdisjoint(addresses - macs)
 
     def _may_return_under_new_id(self, protocol: PlayerProtocol) -> bool:
         """
@@ -897,6 +910,15 @@ def _addresses(identifiers: Iterable[tuple[IdentifierType, str]]) -> set[str]:
         elif identifier_type == IdentifierType.MAC_ADDRESS and is_valid_mac_address(value):
             addresses.add(value.lower().replace(":", "").replace("-", ""))
     return addresses
+
+
+def _mac_addresses(identifiers: Iterable[tuple[IdentifierType, str]]) -> set[str]:
+    """Return the usable MAC addresses among identifiers, in the form _addresses gives them."""
+    return _addresses(
+        (identifier_type, value)
+        for identifier_type, value in identifiers
+        if identifier_type == IdentifierType.MAC_ADDRESS
+    )
 
 
 def _native_rank(provider_id: str) -> int:
