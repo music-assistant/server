@@ -677,7 +677,8 @@ def test_migrate_flow_mode_moves_the_switch_to_the_playback_method() -> None:
     """
     On becomes the continuous stream and off on Raumfeld the player queue, in every shape.
 
-    Off anywhere else and a value that is no switch state are only dropped.
+    Off anywhere else, a value that is no switch state and a value on a protocol that does not
+    offer the switch are only dropped.
     """
     data: dict[str, Any] = {
         "providers": {"raumfeld--abc": {"domain": "raumfeld"}},
@@ -690,6 +691,7 @@ def test_migrate_flow_mode_moves_the_switch_to_the_playback_method() -> None:
                     "dlna_1||protocol||flow_mode": False,
                     "room_1||protocol||flow_mode": False,
                     "odd_1||protocol||flow_mode": "true",
+                    "sendspin_1||protocol||flow_mode": True,
                     "hide_in_ui": True,
                 },
             },
@@ -705,6 +707,9 @@ def test_migrate_flow_mode_moves_the_switch_to_the_playback_method() -> None:
             "room_2": {"provider": "raumfeld", "values": {"flow_mode": True}},
             "odd_1": {"provider": "dlna", "values": {"flow_mode": 1}},
             "odd_2": {"provider": "raumfeld", "values": {"flow_mode": None}},
+            "sendspin_1": {"provider": "sendspin", "values": {"flow_mode": True}},
+            "airplay_1": {"provider": "airplay", "values": {"flow_mode": True}},
+            "snapcast_1": {"provider": "snapcast", "values": {"flow_mode": True}},
         },
     }
 
@@ -725,6 +730,9 @@ def test_migrate_flow_mode_moves_the_switch_to_the_playback_method() -> None:
     assert protocols["room_2"]["values"] == {"playback_method": "continuous"}
     assert protocols["odd_1"]["values"] == {}
     assert protocols["odd_2"]["values"] == {}
+    assert protocols["sendspin_1"]["values"] == {}
+    assert protocols["airplay_1"]["values"] == {}
+    assert protocols["snapcast_1"]["values"] == {}
     migrated = deepcopy(data)
     assert _migrate_flow_mode_to_playback_method(data) is False
     assert data == migrated

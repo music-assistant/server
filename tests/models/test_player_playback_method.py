@@ -272,8 +272,8 @@ def _stored_after_upgrade(domain: str, stored_switch: bool | None) -> str | None
     [
         pytest.param(factory, had_switch, switch_default, domain, stored, id=f"{kind}-{stored}")
         for kind, factory, had_switch, switch_default, domain in _KINDS
-        # a protocol without the switch never stored a value for it
-        for stored in ((None, True, False) if had_switch else (None,))
+        # a protocol without the switch did not read a value it still held
+        for stored in (None, True, False)
     ],
 )
 def test_nothing_plays_differently_after_the_upgrade(

@@ -1540,9 +1540,13 @@ def _migrate_flow_mode_to_playback_method(data: dict[str, Any]) -> bool:
                 if key != LEGACY_FLOW_MODE_KEY:
                     protocol_id = key.removesuffix(protocol_key_suffix)
                     owner = protocols.get(protocol_id) if isinstance(protocols, dict) else None
+                domain = _provider_domain(data, owner)
+                if domain in NON_HTTP_PROVIDERS:
+                    # these do not offer the switch, so a value they still hold is not in use
+                    continue
                 if flow_mode:
                     method = PlaybackMethod.CONTINUOUS
-                elif _provider_domain(data, owner) == "raumfeld":
+                elif domain == "raumfeld":
                     # flow mode was on by default on Raumfeld, so off was the user's choice
                     method = PlaybackMethod.PLAYER_QUEUE
                 else:
