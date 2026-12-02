@@ -276,7 +276,6 @@ async def test_the_state_a_client_renders() -> None:
 
     assert session.state == CalibrationSessionState(
         anchor_player_id=ANCHOR_ID,
-        queue_id=ANCHOR_ID,
         player_ids=["a", "b"],
         soloed_player_id="b",
         streaming=True,

@@ -146,7 +146,6 @@ class CalibrationSessionState(DataClassDictMixin):
     """The state of a calibration session, as rendered by a client."""
 
     anchor_player_id: str
-    queue_id: str
     player_ids: list[str]
     soloed_player_id: str | None
     streaming: bool
@@ -349,7 +348,6 @@ class CalibrationSession:
         """Return the session state a client renders its progress from."""
         return CalibrationSessionState(
             anchor_player_id=self.anchor_player_id,
-            queue_id=self.queue_id,
             player_ids=self.player_ids,
             soloed_player_id=self._soloed_player_id,
             streaming=self.streaming,
