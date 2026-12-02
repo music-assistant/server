@@ -832,6 +832,7 @@
   "core.config.config_entries.troubleshoot_ai_changes_hint.label": "These are the settings your AI engine suggests. An AI engine can be wrong, so check them before you save. Saving can restart what they belong to, so playback can stop for a moment.",
   "core.config.config_entries.troubleshoot_ai_failed.label": "Your AI engine gave no answer. Try again later, or report the problem.",
   "core.config.config_entries.troubleshoot_ai_note.label": "Your description goes to your AI engine **{0}**, together with the settings and recent errors of what the problem is about, but no passwords, addresses or names of your players. Whether that engine runs on your own hardware or in the cloud depends on how you set it up.",
+  "core.config.config_entries.troubleshoot_ai_skipped_note.label": "Some settings it suggests are set like that already, or can not be changed here.",
   "core.config.config_entries.troubleshoot_area.label": "What is the problem about?",
   "core.config.config_entries.troubleshoot_area.option_descriptions.other": "A problem that is not about one player, music source or plugin.",
   "core.config.config_entries.troubleshoot_area.option_descriptions.player": "A player that does not play properly, or that is not found.",
