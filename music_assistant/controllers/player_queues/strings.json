@@ -34,7 +34,7 @@
     },
     "crossfade_enabled": {
       "label": "Enable crossfade by default",
-      "description": "Each queue's player controls can still turn it on or off individually."
+      "description": "Each queue's player controls can still turn it on or off individually. A player whose playback method can not crossfade plays without it."
     },
     "crossfade_duration": {
       "label": "Standard crossfade duration (seconds)",
@@ -42,7 +42,7 @@
     },
     "crossfade_mode": {
       "label": "Crossfade mode",
-      "description": "Crossfade overlaps the end of each track with the start of the next, so playback flows without gaps or abrupt cuts. Choose the type of crossfade here; turn crossfade on or off from the player controls.\n\nSmart crossfade picks a transition that suits each pair of tracks, such as a beatmatched blend or a long fade over a quiet ending. It needs the smart fades analysis provider on a capable system and falls back to standard when unavailable.",
+      "description": "Crossfade overlaps the end of each track with the start of the next, so playback flows without gaps or abrupt cuts. Choose the type of crossfade here; turn crossfade on or off from the player controls. A player crossfades with the \"Continuous stream\" playback method, and with \"Track by track, queued on the player\" where the player supports it.\n\nSmart crossfade picks a transition that suits each pair of tracks, such as a beatmatched blend or a long fade over a quiet ending. It needs the smart fades analysis provider on a capable system and falls back to standard when unavailable.",
       "options": {
         "standard_crossfade": "Standard crossfade",
         "smart_crossfade": "Smart crossfade",
@@ -302,6 +302,10 @@
     "playback_speed_not_supported": "The playback speed can only be changed for audiobooks and podcasts.",
     "length_unknown": "The length of {0} is unknown, so this is not possible.",
     "seek_past_end": "That position is past the end of {0}.",
-    "live_input_plays_alone": "A live input can only be played on its own, not together with other items."
+    "live_input_plays_alone": "A live input can only be played on its own, not together with other items.",
+    "crossfade_needs_playback_method": "{0} can not crossfade with its current playback method. Pick \"Continuous stream\" as playback method in the settings of {0}.",
+    "crossfade_needs_leader_playback_method": "{0} can not crossfade with the playback method of {1}, which leads it. Pick \"Continuous stream\" as playback method in the settings of {1}.",
+    "overlay_needs_continuous_stream": "The audio overlay needs the \"Continuous stream\" playback method. Change it in the settings of {0}.",
+    "overlay_needs_leader_continuous_stream": "The audio overlay of {0} needs the \"Continuous stream\" playback method on {1}, which leads it. Change it in the settings of {1}."
   }
 }

@@ -77,6 +77,9 @@ from music_assistant.controllers.config import ConfigController
 from music_assistant.controllers.config.filesystem_consolidation import (
     consolidate_filesystem_sources,
 )
+from music_assistant.controllers.config.playback_method_migration import (
+    migrate_crossfade_overlay_playback_method,
+)
 from music_assistant.controllers.config.provider_access_migration import (
     migrate_provider_access,
 )
@@ -429,6 +432,11 @@ class MusicAssistant:
         # provider load so no provider is served a record that is still to be written.
         # TODO: remove after 2.11 release
         await migrate_provider_access(self)
+        # one-off: store the continuous stream as playback method of the players that played one
+        # for crossfade or the audio overlay. Needs the cached queues, so it cannot run with the
+        # settings migrations, and must precede the provider load so the players start with it.
+        # TODO: remove after 2.13 release
+        await migrate_crossfade_overlay_playback_method(self)
         # one-off: hand the favorites the library migration parked to their users. Needs the
         # owners of the music sources (migrated just above) and the users from the auth
         # database, neither of which is there while the library migrates.
