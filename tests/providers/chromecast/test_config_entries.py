@@ -9,7 +9,7 @@ from uuid import uuid4
 import pytest
 from pychromecast.const import CAST_TYPE_AUDIO, CAST_TYPE_CHROMECAST, CAST_TYPE_GROUP
 
-from music_assistant.constants import CONF_FLOW_MODE, PlaybackQuality
+from music_assistant.constants import CONF_PLAYBACK_METHOD, PlaybackQuality
 from music_assistant.providers.chromecast.helpers import ChromecastInfo
 from music_assistant.providers.chromecast.player import ChromecastPlayer
 
@@ -93,14 +93,19 @@ async def test_playback_quality_default(model_name: str, cast_type: str, manufac
     [("Google Nest Mini", CAST_TYPE_AUDIO), ("Google Cast Group", CAST_TYPE_GROUP)],
     ids=["device", "group"],
 )
-async def test_flow_mode_is_offered_and_off_by_default(
+async def test_playback_method_is_offered_and_queued_on_the_player_by_default(
     mass_minimal: MusicAssistant, model_name: str, cast_type: str
 ) -> None:
-    """Cast devices and groups get the one flow mode setting, off unless the user turns it on."""
+    """Cast devices and groups get the one playback method setting, queued on the player."""
     player = _player(model_name, cast_type)
 
     entries = await mass_minimal.config._get_protocol_config_entries(player)
-    flow_mode_entries = [entry for entry in entries if entry.key == CONF_FLOW_MODE]
+    playback_method_entries = [entry for entry in entries if entry.key == CONF_PLAYBACK_METHOD]
 
-    assert len(flow_mode_entries) == 1
-    assert flow_mode_entries[0].default_value is False
+    assert len(playback_method_entries) == 1
+    assert playback_method_entries[0].default_value == "player_queue"
+    assert [(option.value, option.disabled) for option in playback_method_entries[0].options] == [
+        ("track_by_track", True),
+        ("player_queue", False),
+        ("continuous", False),
+    ]

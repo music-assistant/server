@@ -78,21 +78,35 @@
     },
     "enable_icy_metadata": {
       "label": "Try to inject metadata into stream (ICY)",
-      "description": "Try to inject metadata into the stream (ICY) to show track info on the player, even when flow mode is enabled.\n\nThis is called ICY metadata and is what is used by online radio stations to show you what is playing. \n\nBe aware that not all players support this correctly. If you experience issues with playback, try disabling this setting.",
+      "description": "Try to inject metadata into the stream (ICY) to show track info on the player while it plays the queue as a continuous stream.\n\nThis is called ICY metadata and is what is used by online radio stations to show you what is playing. \n\nBe aware that not all players support this correctly. If you experience issues with playback, try disabling this setting.",
       "options": {
         "disabled": "Disabled - do not send ICY metadata",
         "basic": "Profile 1 - basic info",
         "full": "Profile 2 - full info (including image)"
       },
       "option_descriptions": {
-        "disabled": "Don't inject metadata; the player won't show track info during flow mode.",
+        "disabled": "Don't inject metadata; the player won't show track info during a continuous stream.",
         "basic": "Send title and artist only. Lightweight and widely compatible.",
         "full": "Also send album name and cover art. Richer, but some players mishandle it — use Basic if you see playback issues."
       }
     },
-    "flow_mode": {
-      "label": "Enable queue flow mode",
-      "description": "Enable \"flow\" mode where all queue tracks are sent as a continuous audio stream.\nUse for players that do not natively support gapless and/or crossfading or if the player has trouble transitioning between tracks.\nA player without gapless support always uses flow mode while crossfade is enabled, regardless of this setting."
+    "playback_method": {
+      "label": "Playback method",
+      "description": "How Music Assistant hands the tracks of a queue to this player. The default is what works best for this kind of player.",
+      "options": {
+        "track_by_track": "Track by track, started by Music Assistant",
+        "player_queue": "Track by track, queued on the player",
+        "continuous": "Continuous stream"
+      },
+      "option_descriptions": {
+        "track_by_track": "Music Assistant starts each track when the previous one has ended. There is a short silence between tracks and no crossfade. Each track plays in its own sample rate.",
+        "player_queue": "The player gets its next track ahead of time and moves on by itself. The player shows each track and its progress. Gapless and crossfade where the player supports them.",
+        "continuous": "The whole queue as one stream. Gapless and crossfade on every player, and needed for the audio overlay. The player itself may not show which track plays."
+      },
+      "disabled_reasons": {
+        "track_by_track": "Not available for this kind of player.",
+        "player_queue": "This player cannot be handed its next track."
+      }
     },
     "flow_mode_sample_rate": {
       "label": "Flow mode sample rate",

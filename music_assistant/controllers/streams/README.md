@@ -219,6 +219,8 @@ Music Provider -> get_media_stream() -> FFmpeg (decode to raw PCM)
 
 A stream is asked for under the id of a protocol (or a player), and `PlayersController.get_output_protocol` turns that id into the protocol that renders it: its output format, DSP and stream callbacks apply. That is the protocol of the id itself, unless that protocol has another one render its streams (`PlayerProtocol.resolve_output_protocol`): a sync group answers with the protocol of its current leader, and with itself while it has none.
 
+Whether a queue plays as one continuous stream (flow mode) or one stream per item is decided at every play start, in `resolve_stream_url` and `get_stream`. The playback method setting of the protocol decides: `PlayerProtocol.flow_mode` holds when it is "continuous", and `PlayerProtocol.playback_methods` and `default_playback_method` give what a protocol offers and what it plays without a choice. A plugin can require flow mode too (`set_flow_mode_required`), and so do an active audio overlay, and crossfade or a mix of the item boundaries (`set_boundary_mix_required`) on a protocol that cannot play gapless. A radio station or a live source never plays in flow mode.
+
 ### The Length of a Stream
 
 An HTTP stream declares no `Content-Length`: it ends when its audio does. Two traits of a player's protocol change that, and neither is a user setting:

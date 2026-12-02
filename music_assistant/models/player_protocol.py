@@ -48,12 +48,13 @@ from propcache import under_cached_property as cached_property
 
 from music_assistant.constants import (
     CONF_CACHED_ARP_MAC,
-    CONF_FLOW_MODE,
     CONF_LIVE_SOURCE_PLAYBACK_QUALITY,
+    CONF_PLAYBACK_METHOD,
     CONF_PLAYBACK_QUALITY,
     CONF_RADIO_PLAYBACK_QUALITY,
     CONF_SAMPLE_RATES,
     SAME_AS_PLAYBACK_QUALITY,
+    PlaybackMethod,
     PlaybackQuality,
 )
 
@@ -377,6 +378,34 @@ class PlayerProtocol(ABC):
         if media_type == MediaType.RADIO:
             return self._radio_codec(station_is_lossy)
         return self.output_codec
+
+    @property
+    def playback_methods(self) -> set[PlaybackMethod]:
+        """
+        Return the playback methods the player can play a queue with.
+
+        A method left out is listed as unavailable in the settings.
+        """
+        if self.requires_flow_mode:
+            return {PlaybackMethod.CONTINUOUS}
+        return {PlaybackMethod.PLAYER_QUEUE, PlaybackMethod.CONTINUOUS}
+
+    @property
+    def default_playback_method(self) -> PlaybackMethod:
+        """Return the playback method to use when the user picked none."""
+        if PlaybackMethod.PLAYER_QUEUE in self.playback_methods:
+            return PlaybackMethod.PLAYER_QUEUE
+        return PlaybackMethod.CONTINUOUS
+
+    @property
+    @final
+    def playback_method(self) -> PlaybackMethod:
+        """Return the playback method the player plays a queue with, from its setting."""
+        conf_method = self._config.get_value(CONF_PLAYBACK_METHOD)
+        # a stored method the protocol does not offer now falls back to the default
+        if isinstance(conf_method, str) and conf_method in self.playback_methods:
+            return PlaybackMethod(conf_method)
+        return self.default_playback_method
 
     def live_stream_head_start(self, codec: ContentType) -> float:
         """
@@ -1675,16 +1704,8 @@ class PlayerProtocol(ABC):
     @cached_property
     @final
     def flow_mode(self) -> bool:
-        """
-        Return if the player(protocol) needs flow mode.
-
-        Will use 'requires_flow_mode' unless overridden by flow_mode config.
-        """
-        # Check config override
-        if bool(self._config.get_value(CONF_FLOW_MODE)) is True:
-            # flow mode explicitly enabled in config
-            return True
-        return self.requires_flow_mode
+        """Return if the player(protocol) plays a queue as one continuous stream."""
+        return self.playback_method is PlaybackMethod.CONTINUOUS
 
     @property
     @final

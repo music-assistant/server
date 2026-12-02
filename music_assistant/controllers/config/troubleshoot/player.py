@@ -19,13 +19,14 @@ from music_assistant_models.enums import ConfigEntryType, ProviderType
 from music_assistant_models.errors import PlayerCommandFailed
 
 from music_assistant.constants import (
-    CONF_FLOW_MODE,
     CONF_LIVE_SOURCE_PLAYBACK_QUALITY,
+    CONF_PLAYBACK_METHOD,
     CONF_PLAYBACK_QUALITY,
     CONF_PROTOCOL_KEY_SPLITTER,
     CONF_RADIO_PLAYBACK_QUALITY,
     FOLLOW_THE_STATION,
     SAME_AS_PLAYBACK_QUALITY,
+    PlaybackMethod,
     PlaybackQuality,
 )
 from music_assistant.controllers.config.troubleshoot.helpers import (
@@ -67,7 +68,7 @@ PROBLEM_PLAYER_NOT_FOUND: Final[str] = "player_not_found"
 
 CONF_VIA: Final[str] = "troubleshoot_via"
 CONF_DROPOUTS_HINT: Final[str] = "troubleshoot_dropouts_hint"
-CONF_FLOW_MODE_HINT: Final[str] = "troubleshoot_flow_mode_hint"
+CONF_CONTINUOUS_STREAM_HINT: Final[str] = "troubleshoot_continuous_stream_hint"
 CONF_PLAYER_PROVIDER: Final[str] = "troubleshoot_player_provider"
 
 # the step that offers the player providers with an error, for a player that is not found
@@ -80,7 +81,7 @@ PLAYBACK_SETTING_KEYS: Final = (
     CONF_PLAYBACK_QUALITY,
     CONF_RADIO_PLAYBACK_QUALITY,
     CONF_LIVE_SOURCE_PLAYBACK_QUALITY,
-    CONF_FLOW_MODE,
+    CONF_PLAYBACK_METHOD,
 )
 LOSSLESS_LEVELS: Final = (
     PlaybackQuality.LOSSLESS_UNCOMPRESSED,
@@ -139,8 +140,10 @@ async def run_player_troubleshooter(session: SetupSession, player: Player) -> No
     if problem == PROBLEM_DROPOUTS and (changes := _get_dropout_changes(settings)):
         hint = ConfigEntry(key=CONF_DROPOUTS_HINT, type=ConfigEntryType.LABEL)
         await _offer_player_changes(session, player, changes, PROBLEM_DROPOUTS, hint)
-    elif problem == PROBLEM_PAUSE_BETWEEN_TRACKS and (changes := _get_flow_mode_changes(settings)):
-        hint = ConfigEntry(key=CONF_FLOW_MODE_HINT, type=ConfigEntryType.LABEL)
+    elif problem == PROBLEM_PAUSE_BETWEEN_TRACKS and (
+        changes := _get_continuous_stream_changes(settings)
+    ):
+        hint = ConfigEntry(key=CONF_CONTINUOUS_STREAM_HINT, type=ConfigEntryType.LABEL)
         await _offer_player_changes(session, player, changes, PROBLEM_PAUSE_BETWEEN_TRACKS, hint)
     elif (
         declared_problem is not None
@@ -339,8 +342,13 @@ def _get_problems(settings: _PlaybackSettings, declared: list[str]) -> list[str]
     :param declared: The ids of the problems the protocol it plays through declares.
     """
     problems = [PROBLEM_DROPOUTS]
-    # a protocol without the setting plays the queue as one stream already
-    if CONF_FLOW_MODE in settings.entries:
+    # a protocol that offers no other method than the continuous stream plays the queue as one
+    # stream already
+    playback_method = settings.entries.get(CONF_PLAYBACK_METHOD)
+    if playback_method is not None and any(
+        not option.disabled and option.value != PlaybackMethod.CONTINUOUS
+        for option in playback_method.options
+    ):
         problems.append(PROBLEM_PAUSE_BETWEEN_TRACKS)
     problems.extend(problem for problem in declared if problem not in problems)
     problems.append(PROBLEM_NOT_LISTED)
@@ -378,16 +386,23 @@ def _get_dropout_changes(settings: _PlaybackSettings) -> list[ConfigEntry]:
     return changes
 
 
-def _get_flow_mode_changes(settings: _PlaybackSettings) -> list[ConfigEntry]:
+def _get_continuous_stream_changes(settings: _PlaybackSettings) -> list[ConfigEntry]:
     """
-    Return the flow mode entry switched on; empty when it is on already or the player has none.
+    Return the playback method entry set to the continuous stream.
+
+    Empty when the player plays a continuous stream already, or cannot play one.
 
     :param settings: The playback settings of the player.
     """
-    flow_mode = settings.entries.get(CONF_FLOW_MODE)
-    if flow_mode is None or flow_mode.value:
+    playback_method = settings.entries.get(CONF_PLAYBACK_METHOD)
+    continuous = PlaybackMethod.CONTINUOUS.value
+    if (
+        playback_method is None
+        or not offers(playback_method, continuous)
+        or get_effective_value(playback_method) == continuous
+    ):
         return []
-    return [replace(flow_mode, value=True)]
+    return [replace(playback_method, value=continuous)]
 
 
 def _get_report_details(mass: MusicAssistant, player: Player, settings: _PlaybackSettings) -> str:

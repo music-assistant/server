@@ -290,8 +290,8 @@ class DemoPlayer(PlayerProtocol):
         # Examples of player providers that use flow mode for playback by default are AirPlay,
         # SnapCast and Fully Kiosk.
 
-        # Examples of player providers that optionally use 'flow mode' are Google Cast and
-        # Home Assistant. They provide a config entry to enable flow mode playback.
+        # On a player that can do both, such as Google Cast, the user picks 'flow mode' with
+        # the playback method setting ("Continuous stream").
 
         # Examples of player providers that natively support enqueuing of items are Sonos,
         # Slimproto and Google Cast.
