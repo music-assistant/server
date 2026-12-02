@@ -184,7 +184,8 @@ class MyDemoMusicprovider(MusicProvider):
         set to the proposed values (None leaves the value to the user), and saves what the user
         submits. Label the card in ``strings.json`` under
         ``config_entries.troubleshoot_problem.options.<id>`` and explain the change under
-        ``config_entries.troubleshoot_<id>.label``. See DEVELOPMENT.md for the details.
+        ``config_entries.troubleshoot_<id>.label``. For the details, see
+        https://contributors.music-assistant.io/providers/troubleshooter-problems/
 
         Remove this method entirely when your provider has no problems of its own to offer.
         """
