@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncGenerator
 from functools import partial
 from types import MethodType
@@ -30,6 +31,10 @@ from music_assistant.constants import (
     CONF_SYNC_ADJUST,
     PlaybackQuality,
 )
+from music_assistant.controllers.config.troubleshoot.ai import (
+    CONF_AI_ACTION,
+    CONF_DESCRIPTION,
+)
 from music_assistant.controllers.config.troubleshoot.helpers import (
     CONF_GROUP_LEADER_NOTE,
     CONF_PROBLEM,
@@ -46,7 +51,7 @@ from music_assistant.models.troubleshoot import PROBLEM_OUT_OF_SYNC, Troubleshoo
 from scripts.build_translations import build_translations_source
 from tests.common import MockProtocol, use_player_registry
 
-from .helpers import attach_on_config
+from .helpers import attach_on_config, use_ai_engine
 
 if TYPE_CHECKING:
     from music_assistant_models.config_entries import ConfigEntry, ConfigValueType
@@ -59,6 +64,10 @@ PLAYER_ID = "pl0123456789ab"
 LEADER_ID = "pl_leader"
 # a name that is personal, which a report must never hold
 PLAYER_NAME = "Alice's bedroom"
+QUALITY_REPLY = (
+    '{"answer": "Lower the quality.", "analysis": "Wi-Fi too slow.", "settings": '
+    f'[{{"key": "{CONF_PLAYBACK_QUALITY}", "value": "compressed"}}]}}'
+)
 # the protocols play media and take a queue, so they get every playback setting
 FEATURES = {PlayerFeature.VOLUME_SET, PlayerFeature.PLAY_MEDIA, PlayerFeature.ENQUEUE}
 
@@ -119,6 +128,7 @@ async def mass(mass_minimal: MusicAssistant) -> AsyncGenerator[MusicAssistant]:
     players.on_player_config_change = AsyncMock()
     players.on_protocol_config_change = AsyncMock()
     players.translation_owner = "core.players"
+    players.all_players = MagicMock(side_effect=lambda **_: list(players.iter_players()))
     for name in ("_select_best_output_protocol", "_get_grouped_output_protocol"):
         setattr(players, name, MethodType(getattr(PlayerController, name), players))
     mass_minimal.player_queues = MagicMock()
@@ -410,6 +420,8 @@ async def test_not_listed_reports_the_player_without_its_name(mass: MusicAssista
         "problem",
         "summary",
         "details",
+        "description",
+        "ai_analysis",
     }
     assert step.result["player_id"] == PLAYER_ID
     assert step.result["domain"] == "test_players"
@@ -502,3 +514,108 @@ async def test_last_used_protocol_is_troubleshot_once_idle(mass: MusicAssistant)
     assert _setting_entries(step) == {key: "compressed"}
     player.remove_protocol("dlna_1")
     assert player.last_output_protocol is None
+
+
+async def test_describe_offers_the_suggested_player_settings(
+    mass: MusicAssistant, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The prompt holds the device and settings without the name, and the suggestion is saved."""
+    ai_query = use_ai_engine(mass, monkeypatch, QUALITY_REPLY)
+    _, protocol = _attach_player(mass)
+    try:
+        raise ConnectionError("reset")  # noqa: TRY301 - an error the provider of the player logs
+    except ConnectionError:
+        protocol.provider.logger.exception("%s lost its connection", PLAYER_NAME)
+
+    step = await _describe(mass)
+
+    prompt = _sent_prompt(ai_query)
+    assert "Device: Test Manufacturer Test Model" in prompt
+    assert f'- key "{CONF_PLAYBACK_QUALITY}" (Playback quality): "lossless_compressed"' in prompt
+    assert "<player> lost its connection" in prompt
+    assert PLAYER_NAME not in prompt
+    assert step.step_id == "ai_answer"
+    step = await mass.config.submit_setup_flow(step.flow_id, {CONF_AI_ACTION: "apply"})
+
+    assert step.step_id == "ai_change_settings"
+    assert _setting_entries(step) == {CONF_PLAYBACK_QUALITY: "compressed"}
+    step = await mass.config.submit_setup_flow(step.flow_id, _setting_entries(step))
+
+    assert step.step_id == PLAYER_SAVED_STEP_ID
+    assert await _value(mass, PLAYER_ID, CONF_PLAYBACK_QUALITY) == "compressed"
+
+
+async def test_describe_reports_the_player_with_the_description(
+    mass: MusicAssistant, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A described problem is reported with the details of the player, never its name."""
+    use_ai_engine(mass, monkeypatch, "Restart the player.")
+    _attach_player(mass)
+    step = await _describe(mass)
+
+    step = await mass.config.submit_setup_flow(step.flow_id, {CONF_AI_ACTION: "report"})
+
+    assert step.step_id == REPORT_STEP_ID
+    assert step.result is not None
+    assert step.result["player_id"] == PLAYER_ID
+    assert step.result["details"].startswith("Device: Test Manufacturer Test Model")
+    assert step.result["description"] == "It stutters"
+    assert PLAYER_NAME not in step.result["details"]
+
+
+async def test_describe_names_the_settings_of_another_protocol_by_their_key(
+    mass: MusicAssistant, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The settings of the protocol the player plays through replace those of its own protocol."""
+    ai_query = use_ai_engine(mass, monkeypatch, QUALITY_REPLY)
+    player, _ = _attach_player(mass)
+    attach_on_config(
+        mass,
+        "dlna",
+        "dlna_1",
+        PLAYER_NAME,
+        role=ProtocolRole.AUDIO,
+        player=player,
+        features=set(FEATURES),
+    )
+    mass.config.create_protocol_record(
+        "dlna_1", provider="dlna", player_id=PLAYER_ID, role=ProtocolRole.AUDIO, default_name=None
+    )
+    player.refresh_state(signal_event=False)
+    player.set_active_output_protocol("dlna_1")
+    key = f"dlna_1{CONF_PROTOCOL_KEY_SPLITTER}{CONF_PLAYBACK_QUALITY}"
+
+    step = await _describe(mass)
+
+    prompt = _sent_prompt(ai_query)
+    assert prompt.count(f'- key "{CONF_PLAYBACK_QUALITY}"') == 1
+    assert CONF_PROTOCOL_KEY_SPLITTER not in prompt
+    assert "Plays through: Mock Dlna" in prompt
+    step = await mass.config.submit_setup_flow(step.flow_id, {CONF_AI_ACTION: "report"})
+
+    # the analysis names the setting by its label, never by the key with the id of the device
+    assert step.result is not None
+    assert step.result["ai_analysis"] == (
+        "Wi-Fi too slow.\n\nSuggested settings:\n- Playback quality: High quality, compressed"
+    )
+    assert key not in step.result["ai_analysis"]
+
+
+async def _describe(mass: MusicAssistant) -> SetupFlowStep:
+    """Start the troubleshooter of the player, describe the problem and await the answer."""
+    step = await _pick(mass, "describe")
+    assert step.step_id == "describe"
+    flow = mass.config._setup_flows[step.flow_id]
+    step = await mass.config.submit_setup_flow(step.flow_id, {CONF_DESCRIPTION: "It stutters"})
+    for _ in range(100):
+        if step.type != FlowStepType.PROGRESS:
+            break
+        await asyncio.sleep(0.01)
+        step = cast("SetupFlowStep", flow.session.current_step)
+    return step
+
+
+def _sent_prompt(ai_query: AsyncMock) -> str:
+    """Return the prompt the AI engine was asked last."""
+    assert ai_query.await_args is not None
+    return cast("str", ai_query.await_args.args[0])

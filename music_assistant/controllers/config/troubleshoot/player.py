@@ -22,6 +22,7 @@ from music_assistant.constants import (
     CONF_LIVE_SOURCE_PLAYBACK_QUALITY,
     CONF_PLAYBACK_METHOD,
     CONF_PLAYBACK_QUALITY,
+    CONF_PLUGIN_KEY_SPLITTER,
     CONF_PROTOCOL_KEY_SPLITTER,
     CONF_RADIO_PLAYBACK_QUALITY,
     FOLLOW_THE_STATION,
@@ -29,12 +30,20 @@ from music_assistant.constants import (
     PlaybackMethod,
     PlaybackQuality,
 )
+from music_assistant.controllers.config.troubleshoot.ai import (
+    AI_CHANGES_HINT,
+    AI_CHANGES_STEP_ID,
+    AITarget,
+    get_ai_engine,
+    run_ai_troubleshooter,
+)
 from music_assistant.controllers.config.troubleshoot.helpers import (
     CONF_GROUP_LEADER_NOTE,
     CONF_PROBLEM,
     DECLARED_PROBLEM_STEP_ID,
     NOT_LISTED,
     PLAYER_SAVED_STEP_ID,
+    PROBLEM_DESCRIBE,
     PROBLEM_NOT_LISTED,
     PROVIDER_ERROR_STATUSES,
     create_declared_hint,
@@ -59,6 +68,7 @@ if TYPE_CHECKING:
     from music_assistant.mass import MusicAssistant
     from music_assistant.models.player import Player
     from music_assistant.models.player_protocol import PlayerProtocol
+    from music_assistant.models.plugin import AIEngine
     from music_assistant.models.setup_flow import SetupSession
 
 PROBLEM_DROPOUTS: Final[str] = "dropouts"
@@ -120,6 +130,7 @@ async def run_player_troubleshooter(session: SetupSession, player: Player) -> No
     declared = await protocol.get_troubleshoot_problems() if protocol is not None else []
     declared_keys = [key for problem in declared for key in problem.settings]
     settings = await _get_playback_settings(mass, player, protocol, declared_keys)
+    engine = await get_ai_engine(mass)
     # the protocol labels the problems it declares; its strings fall back to the common ones
     problem_owner = protocol.translation_owner if protocol is not None else None
     entries: list[ConfigEntry] = []
@@ -132,7 +143,10 @@ async def run_player_troubleshooter(session: SetupSession, player: Player) -> No
             )
         )
     entries.append(
-        create_problem_entry(_get_problems(settings, [p.id for p in declared]), problem_owner)
+        create_problem_entry(
+            _get_problems(settings, [p.id for p in declared], describe=engine is not None),
+            problem_owner,
+        )
     )
     values = await session.form(entries, step_id="problem")
     problem = str(values[CONF_PROBLEM])
@@ -157,6 +171,8 @@ async def run_player_troubleshooter(session: SetupSession, player: Player) -> No
             DECLARED_PROBLEM_STEP_ID,
             create_declared_hint(declared_problem, protocol.translation_owner),
         )
+    elif problem == PROBLEM_DESCRIBE and engine is not None:
+        await _troubleshoot_described(session, player, settings, engine)
     else:
         reported_problem = "" if problem == PROBLEM_NOT_LISTED else problem
         await finish_with_report(
@@ -241,6 +257,38 @@ async def get_group_leader_values(
         if entry is not None and offers(entry, value):
             leader_values[entry.key] = value
     return (leader, leader_values) if leader_values else None
+
+
+async def _troubleshoot_described(
+    session: SetupSession, player: Player, settings: _PlaybackSettings, engine: AIEngine
+) -> None:
+    """
+    Ask the AI engine about a problem of a player in the user's own words.
+
+    :param session: The session of the flow.
+    :param player: The player.
+    :param settings: The playback settings of the player.
+    :param engine: The AI engine to ask.
+    """
+    mass = session.mass
+    target = await _get_ai_target(mass, player, settings.protocol)
+    if (outcome := await run_ai_troubleshooter(session, engine, target)) is None:
+        return
+    if outcome.changes:
+        await _offer_player_changes(
+            session, player, outcome.changes, AI_CHANGES_STEP_ID, AI_CHANGES_HINT
+        )
+        return
+    await finish_with_report(
+        session,
+        problem="",
+        summary="",
+        details=_get_report_details(mass, player, settings),
+        domain=_get_player_domain(player),
+        player_id=player.player_id,
+        description=outcome.description,
+        ai_analysis=outcome.analysis,
+    )
 
 
 async def _offer_player_changes(
@@ -334,12 +382,13 @@ def _get_playback_protocol(mass: MusicAssistant, player: Player) -> PlayerProtoc
     return protocol
 
 
-def _get_problems(settings: _PlaybackSettings, declared: list[str]) -> list[str]:
+def _get_problems(settings: _PlaybackSettings, declared: list[str], describe: bool) -> list[str]:
     """
     Return the problems that apply to a player, in the order to offer them.
 
     :param settings: The playback settings of the player.
     :param declared: The ids of the problems the protocol it plays through declares.
+    :param describe: Whether to offer to describe the problem to an AI engine.
     """
     problems = [PROBLEM_DROPOUTS]
     # a protocol that offers no other method than the continuous stream plays the queue as one
@@ -351,6 +400,8 @@ def _get_problems(settings: _PlaybackSettings, declared: list[str]) -> list[str]
     ):
         problems.append(PROBLEM_PAUSE_BETWEEN_TRACKS)
     problems.extend(problem for problem in declared if problem not in problems)
+    if describe:
+        problems.append(PROBLEM_DESCRIBE)
     problems.append(PROBLEM_NOT_LISTED)
     return problems
 
@@ -416,12 +467,73 @@ def _get_report_details(mass: MusicAssistant, player: Player, settings: _Playbac
     :param player: The player.
     :param settings: The playback settings of the player.
     """
-    device_info = player.device_info
-    lines = [f"Device: {device_info.manufacturer} {device_info.model}"]
-    if settings.protocol is not None:
-        lines.append(f"Plays through: {settings.protocol.provider.manifest.name}")
+    lines = _get_device_lines(player, settings.protocol)
     lines.extend(describe_settings(mass, list(settings.entries.values())))
     return "\n".join(lines)
+
+
+async def _get_ai_target(
+    mass: MusicAssistant, player: Player, protocol: PlayerProtocol | None
+) -> AITarget:
+    """
+    Return what an AI engine gets to see of a player: its device, state and settings.
+
+    The settings are its own and those of the protocol it plays through, by their bare key;
+    the errors are those of the provider of that protocol.
+
+    :param mass: The MusicAssistant instance.
+    :param player: The player.
+    :param protocol: The protocol the player plays through.
+    """
+    config = await mass.config.get_player_config(player.player_id)
+    # the settings of the player and its own protocol have no prefix in its config, and those
+    # of another protocol a prefix that holds the id of the device
+    settings = {
+        key: entry
+        for key, entry in config.values.items()
+        if CONF_PROTOCOL_KEY_SPLITTER not in key and CONF_PLUGIN_KEY_SPLITTER not in key
+    }
+    if protocol is not None and protocol is not player.own_protocol:
+        # they take the place of the settings of its own protocol with the same key
+        prefix = f"{protocol.protocol_id}{CONF_PROTOCOL_KEY_SPLITTER}"
+        settings |= {
+            key.removeprefix(prefix): entry
+            for key, entry in config.values.items()
+            if key.startswith(prefix)
+        }
+    details = [
+        "It is about a player.",
+        *_get_device_lines(player, protocol),
+        f"Available: {'yes' if player.available else 'no'}",
+        f"Playback state: {player.playback_state.value}",
+    ]
+    if player.synced_to:
+        details.append("It is synced to another player, which leads the group.")
+    elif len(player.group_members) > 1:
+        details.append(f"It leads a group of {len(player.group_members)} players.")
+    provider = protocol.provider if protocol is not None else mass.get_provider(player.provider_id)
+    return AITarget(
+        details=details,
+        settings=settings,
+        logger_names=(provider.logger.name,) if provider is not None else (),
+    )
+
+
+def _get_device_lines(player: Player, protocol: PlayerProtocol | None) -> list[str]:
+    """
+    Return the device of a player and the protocol it plays through, in plain English.
+
+    Names the device by its make and model, never by the name of the player, which can be
+    personal.
+
+    :param player: The player.
+    :param protocol: The protocol the player plays through.
+    """
+    device_info = player.device_info
+    lines = [f"Device: {device_info.manufacturer} {device_info.model}"]
+    if protocol is not None:
+        lines.append(f"Plays through: {protocol.provider.manifest.name}")
+    return lines
 
 
 async def _get_failing_player_providers(mass: MusicAssistant) -> list[ProviderConfig]:

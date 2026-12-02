@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncGenerator
 from types import MethodType
 from typing import TYPE_CHECKING, cast
@@ -32,6 +33,13 @@ from music_assistant_models.provider import ProviderManifest
 
 from music_assistant.constants import CONF_PROVIDERS, DEFAULT_PROVIDER_CONFIG_ENTRIES
 from music_assistant.controllers.config.troubleshoot import CONF_AREA, CONF_PLAYER, CONF_PROVIDER
+from music_assistant.controllers.config.troubleshoot import ai as troubleshoot_ai
+from music_assistant.controllers.config.troubleshoot.ai import (
+    CONF_AI_ACTION,
+    CONF_AI_ANSWER,
+    CONF_AI_NOTE,
+    CONF_DESCRIPTION,
+)
 from music_assistant.controllers.config.troubleshoot.helpers import (
     CONF_PROBLEM,
     PROVIDER_SAVED_STEP_ID,
@@ -50,7 +58,7 @@ from music_assistant.models.troubleshoot import TroubleshootProblem
 from scripts.build_translations import build_translations_source
 from tests.common import use_player_registry
 
-from .helpers import attach_on_config
+from .helpers import AI_ENGINE_NAME, attach_on_config, use_ai_engine
 
 if TYPE_CHECKING:
     from music_assistant_models.config_entries import ConfigValueType
@@ -67,6 +75,11 @@ PLAYER_ID = "pl0123456789ab"
 OWNER_ID = "owner"
 OTHER_ID = "other"
 ALL_AREAS = ["player", "provider", "other"]
+DESCRIPTION = "It stops after a minute"
+AI_REPLY = (
+    '{"answer": "Lower the delay.", "analysis": "The delay is too high.", "settings": '
+    '[{"key": "delay", "value": 5}, {"key": "quality", "value": "low"}]}'
+)
 
 
 class _TestMusicProvider(MusicProvider):
@@ -125,6 +138,7 @@ def _add_provider(
     problems: list[TroubleshootProblem] | None = None,
     owner: str | None = None,
     values: dict[str, ConfigValueType] | None = None,
+    default_name: str | None = None,
 ) -> _TestMusicProvider | None:
     """Add a provider with a stored config, loaded unless it says otherwise."""
     manifest = ProviderManifest(
@@ -143,6 +157,7 @@ def _add_provider(
         "instance_id": instance_id,
         "enabled": True,
         "name": INSTANCE_NAME,
+        "default_name": default_name,
         "values": values or {},
         "last_error": last_error.to_dict() if last_error else None,
         "access": (
@@ -379,6 +394,8 @@ async def test_player_not_listed_explains_discovery_then_reports(mass: MusicAssi
         "problem": "player_not_found",
         "summary": "My player is not found",
         "details": "Player providers: Test Music",
+        "description": "",
+        "ai_analysis": "",
     }
 
 
@@ -618,3 +635,307 @@ async def test_declared_problem_lets_the_user_set_a_value(mass: MusicAssistant) 
 
     assert step.step_id == PROVIDER_SAVED_STEP_ID
     assert mass.config.get_raw_provider_config_value(INSTANCE_ID, "delay") == 45
+
+
+async def test_describe_offered_with_an_ai_engine(
+    mass: MusicAssistant, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With a default AI engine the user can troubleshoot with its help, before reporting."""
+    use_ai_engine(mass, monkeypatch, AI_REPLY)
+    _add_provider(mass)
+
+    step = await mass.config.troubleshoot(instance_id=INSTANCE_ID)
+
+    assert _options(step, CONF_PROBLEM) == ["library_missing", "describe", "not_listed"]
+
+
+async def test_describe_names_the_engine_it_goes_to(
+    mass: MusicAssistant, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The step to describe the problem names the engine the description goes to."""
+    ai_query = use_ai_engine(mass, monkeypatch, AI_REPLY)
+    _add_provider(mass)
+
+    step = await _start_at_provider(mass, "describe")
+
+    assert step.step_id == "describe"
+    assert [entry.key for entry in step.entries] == [CONF_DESCRIPTION, CONF_AI_NOTE]
+    assert step.entries[0].format == "multiline"
+    assert _translation_params(step, CONF_AI_NOTE) == [AI_ENGINE_NAME]
+    ai_query.assert_not_called()
+
+
+async def test_describe_sends_no_personal_data(
+    mass: MusicAssistant, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The prompt holds the description and the provider, without personal names."""
+    ai_query = use_ai_engine(mass, monkeypatch, AI_REPLY)
+    provider = _add_provider(
+        mass,
+        last_error=ProviderError(error_code=999, message="Account alice@example.com is blocked"),
+    )
+    assert provider is not None
+    try:
+        raise RuntimeError("boom")  # noqa: TRY301 - an error the provider logs
+    except RuntimeError:
+        provider.logger.exception("Lost the session of %s", INSTANCE_NAME)
+
+    await _describe_at_provider(mass)
+
+    prompt = _sent_prompt(ai_query)
+    assert DESCRIPTION in prompt
+    assert "Provider: Test Music" in prompt
+    assert "- RuntimeError, 1 times, at " in prompt
+    assert "Lost the session of <provider>" in prompt
+    assert '- key "delay" (delay): 0, default 0, range 0 to 99' in prompt
+    # options without strings of their own can be built from personal data
+    assert '"quality"' not in prompt
+    assert INSTANCE_NAME not in prompt
+    assert "alice@example.com" not in prompt
+
+
+async def test_describe_offers_the_suggested_settings(
+    mass: MusicAssistant, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The answer offers the suggested settings that are valid, which are saved."""
+    ai_query = use_ai_engine(mass, monkeypatch, AI_REPLY)
+    _add_provider(mass)
+
+    step = await _describe_at_provider(mass)
+
+    ai_query.assert_awaited_once()
+    assert ai_query.await_args is not None
+    assert ai_query.await_args.kwargs == {"engine_id": "ai_task.test"}
+    assert step.step_id == "ai_answer"
+    assert _translation_params(step, CONF_AI_ANSWER) == [AI_ENGINE_NAME, "Lower the delay."]
+    assert _options(step, CONF_AI_ACTION) == ["apply", "report", "done"]
+    step = await mass.config.submit_setup_flow(step.flow_id, {CONF_AI_ACTION: "apply"})
+
+    assert step.step_id == "ai_change_settings"
+    assert {entry.key: entry.value for entry in step.entries[1:]} == {"delay": 5}
+    step = await mass.config.submit_setup_flow(step.flow_id, {"delay": 5})
+
+    assert step.step_id == PROVIDER_SAVED_STEP_ID
+    assert mass.config.get_raw_provider_config_value(INSTANCE_ID, "delay") == 5
+
+
+async def test_describe_reports_with_the_analysis(
+    mass: MusicAssistant, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A problem reported after the answer holds the description and the analysis."""
+    use_ai_engine(mass, monkeypatch, AI_REPLY)
+    _add_provider(mass)
+    step = await _describe_at_provider(mass)
+
+    step = await mass.config.submit_setup_flow(step.flow_id, {CONF_AI_ACTION: "report"})
+
+    assert step.step_id == REPORT_STEP_ID
+    assert step.result is not None
+    assert step.result["problem"] == ""
+    assert step.result["details"].startswith("Provider: Test Music")
+    assert step.result["description"] == DESCRIPTION
+    assert step.result["ai_analysis"] == (
+        "The delay is too high.\n\nSuggested settings:\n- delay: 5"
+    )
+
+
+async def test_describe_without_an_answer_reports(
+    mass: MusicAssistant, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An engine that gives no answer can be asked again, or leaves the report without analysis."""
+    ai_query = use_ai_engine(mass, monkeypatch, TimeoutError())
+    _add_provider(mass)
+    step = await _describe_at_provider(mass)
+
+    assert step.step_id == "ai_failed"
+    assert _options(step, CONF_AI_ACTION) == ["retry", "report"]
+    step = await _submit(mass, step, {CONF_AI_ACTION: "retry"})
+
+    assert step.step_id == "ai_failed"
+    assert ai_query.await_count == 2
+    step = await mass.config.submit_setup_flow(step.flow_id, {CONF_AI_ACTION: "report"})
+
+    assert step.step_id == REPORT_STEP_ID
+    assert step.result is not None
+    assert step.result["description"] == DESCRIPTION
+    assert step.result["ai_analysis"] == ""
+
+
+async def test_describe_answered_when_asked_again(
+    mass: MusicAssistant, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An engine that answers when it is asked again shows its answer."""
+    ai_query = use_ai_engine(mass, monkeypatch, AI_REPLY)
+    ai_query.side_effect = [TimeoutError(), AI_REPLY]
+    _add_provider(mass)
+    step = await _describe_at_provider(mass)
+
+    step = await _submit(mass, step, {CONF_AI_ACTION: "retry"})
+
+    assert step.step_id == "ai_answer"
+    assert _translation_params(step, CONF_AI_ANSWER)[1] == "Lower the delay."
+
+
+async def test_describe_ends_when_the_answer_helps(
+    mass: MusicAssistant, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An answer that helps ends the flow, with nothing saved."""
+    use_ai_engine(mass, monkeypatch, "Restart the provider.")
+    _add_provider(mass)
+    step = await _describe_at_provider(mass)
+
+    assert _options(step, CONF_AI_ACTION) == ["report", "done"]
+    step = await mass.config.submit_setup_flow(step.flow_id, {CONF_AI_ACTION: "done"})
+
+    assert step.type == FlowStepType.FINISH
+    assert step.step_id == "ai_answered"
+    assert step.result == {}
+
+
+async def test_something_else_asks_the_ai_engine(
+    mass: MusicAssistant, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With an AI engine, a problem about something else is described and asked about."""
+    ai_query = use_ai_engine(mass, monkeypatch, "Restart Music Assistant.")
+    _add_provider(mass)
+    step = await mass.config.troubleshoot()
+    step = await mass.config.submit_setup_flow(step.flow_id, {CONF_AREA: "other"})
+
+    assert step.step_id == "describe"
+    step = await _submit(mass, step, {CONF_DESCRIPTION: DESCRIPTION})
+
+    prompt = _sent_prompt(ai_query)
+    assert "Providers in use: Test Music" in prompt
+    assert "Settings:" not in prompt
+    step = await mass.config.submit_setup_flow(step.flow_id, {CONF_AI_ACTION: "report"})
+
+    assert step.step_id == REPORT_STEP_ID
+    assert step.result is not None
+    assert step.result["domain"] == ""
+    assert step.result["description"] == DESCRIPTION
+    assert step.result["ai_analysis"] == "Restart Music Assistant."
+
+
+@pytest.mark.parametrize(
+    ("power_control", "listed"),
+    [
+        ("fake", True),
+        # an entity of a plugin that is not loaded is no option, and can be personal
+        ("switch.alices_plug", False),
+    ],
+)
+async def test_describe_leaves_out_what_is_private(
+    mass: MusicAssistant, monkeypatch: pytest.MonkeyPatch, power_control: str, listed: bool
+) -> None:
+    """Settings with free text, secrets or a value that is no option never go into the prompt."""
+    ai_query = use_ai_engine(mass, monkeypatch, AI_REPLY)
+
+    async def _get_config_entries(_self: _TestMusicProvider) -> tuple[ConfigEntry, ...]:
+        return (
+            ConfigEntry(key="delay", type=ConfigEntryType.INTEGER, default_value=0, range=(0, 99)),
+            ConfigEntry(key="account", type=ConfigEntryType.STRING, default_value=""),
+            ConfigEntry(key="password", type=ConfigEntryType.SECURE_STRING, default_value=""),
+            ConfigEntry(
+                key="hidden", type=ConfigEntryType.BOOLEAN, default_value=False, hidden=True
+            ),
+            ConfigEntry(key="fixed", type=ConfigEntryType.INTEGER, default_value=7, read_only=True),
+            ConfigEntry(
+                key="power_control",
+                type=ConfigEntryType.STRING,
+                default_value="none",
+                options=[ConfigValueOption("none"), ConfigValueOption("fake")],
+            ),
+        )
+
+    monkeypatch.setattr(_TestMusicProvider, "get_config_entries", _get_config_entries)
+    _add_provider(
+        mass,
+        default_name="Test Music [alice]",
+        values={"account": "alice", "password": "hunter2", "power_control": power_control},
+    )
+    provider = mass.get_provider(INSTANCE_ID)
+    assert provider is not None
+    try:
+        raise RuntimeError("boom")  # noqa: TRY301 - an error the provider logs
+    except RuntimeError:
+        provider.logger.exception("No access for alice")
+
+    await _describe_at_provider(mass)
+
+    prompt = _sent_prompt(ai_query)
+    assert '- key "delay"' in prompt
+    assert "No access for <provider>" in prompt
+    assert ('- key "power_control"' in prompt) is listed
+    for private in ('"account"', "hunter2", '"hidden"', '"fixed"', "switch.alices_plug", "alice"):
+        assert private not in prompt
+
+
+async def test_describe_shortens_a_long_prompt(
+    mass: MusicAssistant, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A prompt that is too long goes without the descriptions of settings and recent errors."""
+    ai_query = use_ai_engine(mass, monkeypatch, AI_REPLY)
+    monkeypatch.setattr(troubleshoot_ai, "MAX_PROMPT_CHARS", 0)
+    provider = _add_provider(mass)
+    assert provider is not None
+    try:
+        raise RuntimeError("boom")  # noqa: TRY301 - an error the provider logs
+    except RuntimeError:
+        provider.logger.exception("It broke")
+
+    await _describe_at_provider(mass)
+
+    prompt = _sent_prompt(ai_query)
+    # the last setting goes without its description, and no errors follow
+    assert prompt.endswith('- key "delay" (delay): 0, default 0, range 0 to 99')
+    assert DESCRIPTION in prompt
+
+
+async def test_describe_asks_again_for_an_empty_description(
+    mass: MusicAssistant, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A description of only spaces is asked for again, and nothing is sent."""
+    ai_query = use_ai_engine(mass, monkeypatch, AI_REPLY)
+    _add_provider(mass)
+    step = await _start_at_provider(mass, "describe")
+
+    step = await mass.config.submit_setup_flow(step.flow_id, {CONF_DESCRIPTION: "   "})
+
+    assert step.step_id == "describe"
+    assert step.errors == {CONF_DESCRIPTION: "required"}
+    ai_query.assert_not_called()
+
+
+async def _describe_at_provider(
+    mass: MusicAssistant, description: str = DESCRIPTION
+) -> SetupFlowStep:
+    """Start the troubleshooter at the provider, describe the problem and await the answer."""
+    step = await _start_at_provider(mass, "describe")
+    assert step.step_id == "describe"
+    return await _submit(mass, step, {CONF_DESCRIPTION: description})
+
+
+async def _submit(
+    mass: MusicAssistant, step: SetupFlowStep, values: dict[str, ConfigValueType]
+) -> SetupFlowStep:
+    """Submit a step, and return the step that follows the progress step after it."""
+    flow = mass.config._setup_flows[step.flow_id]
+    step = await mass.config.submit_setup_flow(step.flow_id, values)
+    for _ in range(100):
+        if step.type != FlowStepType.PROGRESS:
+            break
+        await asyncio.sleep(0.01)
+        step = cast("SetupFlowStep", flow.session.current_step)
+    return step
+
+
+def _sent_prompt(ai_query: AsyncMock) -> str:
+    """Return the prompt the AI engine was asked last."""
+    assert ai_query.await_args is not None
+    return cast("str", ai_query.await_args.args[0])
+
+
+def _translation_params(step: SetupFlowStep, key: str) -> list[str]:
+    """Return the translation params of an entry of a step."""
+    entry = next(entry for entry in step.entries if entry.key == key)
+    return entry.translation_params or []

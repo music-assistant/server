@@ -4,9 +4,10 @@ Troubleshooter: a setup flow that helps the user with a problem.
 It asks what the problem is about, a player, a provider such as a music source, or something
 else, unless it starts at a player or provider already. It then asks what the user notices and
 offers what helps: a change of settings that the flow engine saves when the flow finishes, a
-reload, a retry, or a hand-over to the reconfigure flow. When nothing helps it ends in a report
-of the problem: the FINISH step ``REPORT_STEP_ID``, whose result holds what the client needs to
-file it.
+reload, a retry, or a hand-over to the reconfigure flow. With an AI engine set up, the user can
+also describe the problem in their own words and ask that engine about it. When nothing helps it
+ends in a report of the problem: the FINISH step ``REPORT_STEP_ID``, whose result holds what the
+client needs to file it.
 
 The caller only gets to pick what it may change: players with the scope to change their
 settings, providers it may manage.
@@ -21,6 +22,11 @@ from music_assistant_models.config_entries import ConfigEntry, ConfigValueOption
 from music_assistant_models.enums import ConfigEntryType, ProviderType
 from music_assistant_models.errors import InsufficientPermissions
 
+from music_assistant.controllers.config.troubleshoot.ai import (
+    AITarget,
+    get_ai_engine,
+    run_ai_troubleshooter,
+)
 from music_assistant.controllers.config.troubleshoot.helpers import (
     NOT_LISTED,
     finish_with_report,
@@ -106,7 +112,7 @@ async def run_troubleshooter(
     elif area == AREA_PROVIDER and AREA_PROVIDER in areas:
         await _run_provider_area(session, providers)
     else:
-        await finish_with_report(session, problem="", summary="", details="")
+        await _run_other_area(session)
 
 
 def may_troubleshoot_players() -> bool:
@@ -193,6 +199,34 @@ async def _run_provider_area(session: SetupSession, providers: list[ProviderConf
         return
     _check_provider_permission(mass, instance_id)
     await run_provider_troubleshooter(session, instance_id)
+
+
+async def _run_other_area(session: SetupSession) -> None:
+    """
+    Ask the AI engine about a problem with something else, when one is set up, else report it.
+
+    :param session: The session of the flow.
+    """
+    mass = session.mass
+    if (engine := await get_ai_engine(mass)) is None:
+        await finish_with_report(session, problem="", summary="", details="")
+        return
+    provider_names = sorted({provider.manifest.name for provider in mass.providers})
+    target = AITarget(
+        details=[
+            "It is not about one player or provider.",
+            f"Providers in use: {', '.join(provider_names)}",
+        ]
+    )
+    if (outcome := await run_ai_troubleshooter(session, engine, target)) is not None:
+        await finish_with_report(
+            session,
+            problem="",
+            summary="",
+            details="",
+            description=outcome.description,
+            ai_analysis=outcome.analysis,
+        )
 
 
 async def _get_troubleshoot_providers(mass: MusicAssistant) -> list[ProviderConfig]:
