@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import time
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Awaitable
 from contextlib import asynccontextmanager
 from typing import Any, Self, cast
 from unittest.mock import AsyncMock, Mock
@@ -185,17 +185,26 @@ async def test_a_rate_limit_holds_every_request_back(
     assert expected - 1 < throttler.cooldown_remaining <= expected
 
 
-async def test_only_starting_a_station_takes_the_stream_over() -> None:
+async def test_only_a_station_asked_for_takes_the_stream_over() -> None:
     """Listing stations and rating a track must not stop playback on another device."""
     provider = _real_provider([], _CountingThrottler())
     reasons: dict[str, Any] = {}
 
     async def _record(method: str, url: str, **kwargs: Any) -> dict[str, Any]:  # noqa: ARG001
-        reasons[url] = kwargs.get("exhausted_retry_reasons")
+        reasons[url] = kwargs.get("exhausted_retry_reasons", frozenset())
         return {
-            "stations": [],
+            "stations": [{"stationId": "station", "name": "Rock Radio"}],
             "tracks": [{"pandoraId": "TR:1", "audioURL": "u", "trackToken": "t"}],
         }
+
+    async def _stations_reasons(call: Awaitable[Any]) -> Any:
+        """Return the reasons the stations request of one caller was sent with."""
+        reasons.pop(STATIONS_ENDPOINT, None)
+        await call
+        return reasons.pop(STATIONS_ENDPOINT)
+
+    async def _sync_library() -> None:
+        assert [station.item_id async for station in provider.get_library_radios()] == ["station"]
 
     provider._api_request = _record  # type: ignore[method-assign, assignment]
     provider._remember_feedback = AsyncMock()  # type: ignore[method-assign]
@@ -204,12 +213,14 @@ async def test_only_starting_a_station_takes_the_stream_over() -> None:
     )
     provider.mass = Mock()
     provider.mass.cache.delete = AsyncMock()
-    assert [station async for station in provider.get_library_radios()] == []
+    assert await _stations_reasons(_sync_library()) == NO_STREAM_TAKEOVER
+    assert await _stations_reasons(provider.browse("pandora://")) == NO_STREAM_TAKEOVER
+    assert await _stations_reasons(provider.search("rock", [MediaType.RADIO])) == NO_STREAM_TAKEOVER
+    assert await _stations_reasons(provider.get_radio("station")) == frozenset()
     await provider.get_dynamic_radio_tracks("station")
     await provider.set_favorite("TR:1", MediaType.TRACK, True)
     await provider.set_favorite("TR:1", MediaType.TRACK, None)
     assert reasons == {
-        STATIONS_ENDPOINT: NO_STREAM_TAKEOVER,
         PLAYLIST_FRAGMENT_ENDPOINT: frozenset(),
         ADD_FEEDBACK_ENDPOINT: NO_STREAM_TAKEOVER,
         DELETE_FEEDBACK_ENDPOINT: NO_STREAM_TAKEOVER,

@@ -20,12 +20,16 @@ The requests for audio bytes go to Pandora's CDN and are not throttled.
 A 429 holds the requests of the instance back for as long as Pandora asks, or half a minute.
 Requests for playback go out during a cooldown of up to a minute, as the throttler lets them.
 
-Pandora allows one stream per account, so `max_concurrent_streams` is 1. In practice the
-stream goes to the device that asked for a track last: playing or preloading an on-demand track stops another
-device, which is how one account is meant to work. The provider itself forces a takeover
-(`playbackResumed`) only when a station starts or with the "Take over stream" button. Every other
-request, such as a later fragment, an on-demand track, metadata or a rating, is answered with an
-error instead when Pandora reports a stream violation.
+Pandora allows one stream per account, so `max_concurrent_streams` is 1. In practice the stream
+goes to the device that asked for a track last: playing or preloading an on-demand track stops
+another device, which is how one account is meant to work.
+
+When Pandora reports a stream violation, the provider forces a takeover (`playbackResumed`) and
+retries in two cases: starting a station (its first fragment), and looking a station up by id,
+which happens before it starts. Every other request ends in an error instead, so that nothing but
+a station the user asked for stops another device: listing the stations for library sync, browse
+and search, rating a track or clearing a rating, a later fragment, an on-demand track, a catalogue
+search and a catalogue lookup. The "Take over stream" button forces a takeover at any time.
 
 ## Stations
 
