@@ -33,6 +33,7 @@ from music_assistant.providers.filesystem_local.constants import (
     CONF_ENTRY_LIBRARY_SYNC_TRACKS,
     CONF_ENTRY_MISSING_ALBUM_ARTIST,
     CONF_ENTRY_PROPAGATE_GENRES,
+    CONF_ENTRY_REREAD_ALL_FILES,
     content_type_config_entry,
 )
 
@@ -104,6 +105,7 @@ class YandexDiskFileSystemProvider(CloudFileSystemProvider):
             CONF_ENTRY_LIBRARY_SYNC_PODCASTS,
             CONF_ENTRY_LIBRARY_SYNC_AUDIOBOOKS,
             CONF_ENTRY_PROPAGATE_GENRES,
+            CONF_ENTRY_REREAD_ALL_FILES,
         )
 
     async def handle_async_init(self) -> None:

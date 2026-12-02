@@ -13,6 +13,7 @@ from music_assistant.constants import CONF_PROVIDERS, DB_TABLE_PROVIDER_MAPPINGS
 from music_assistant.helpers.tags import AudioTags
 from music_assistant.mass import MusicAssistant
 from music_assistant.providers.filesystem_local import LocalFileSystemProvider
+from music_assistant.providers.filesystem_local.constants import CONF_REREAD_ALL_FILES_DUE
 
 INSTANCE_ID = "filesystem_local--podcasts"
 PARSE_TAGS_TARGET = "music_assistant.providers.filesystem_local.async_parse_tags"
@@ -186,6 +187,24 @@ async def test_a_podcast_without_a_stored_signature_resyncs_once(
 
     _, added = await _sync(provider)
     assert added == ["Show A"]
+
+    _, added = await _sync(provider)
+    assert added == []
+
+
+async def test_reading_all_files_again_resyncs_every_podcast_once(
+    mass: MusicAssistant, tmp_path: Path
+) -> None:
+    """A sync that has to read all files again refreshes every unchanged podcast, the next none."""
+    folder = tmp_path / "podcasts"
+    _write_episodes(folder / "Show A", "ep1.mp3")
+    _write_episodes(folder / "Show B", "ep1.mp3")
+    provider = await _load_provider(mass, folder)
+    await _sync(provider)
+    mass.config.set_raw_provider_config_value(INSTANCE_ID, CONF_REREAD_ALL_FILES_DUE, True)
+
+    _, added = await _sync(provider)
+    assert added == ["Show A", "Show B"]
 
     _, added = await _sync(provider)
     assert added == []

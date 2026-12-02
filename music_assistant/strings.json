@@ -122,7 +122,7 @@
     },
     "missing_album_artist_action": {
       "label": "Action when a track has no album artist tag",
-      "description": "How to fill in the album artist for tracks with no album artist tag. This affects how those albums are grouped in your library.",
+      "description": "How to fill in the album artist for tracks with no album artist tag. This affects how those albums are grouped in your library. Changing it reads all files of this source again.",
       "options": {
         "track_artist": "Use track artist(s)",
         "various_artists": "Use Various Artists",
@@ -137,6 +137,11 @@
     "propagate_track_genres": {
       "label": "Propagate track genres to albums and artists",
       "description": "Derive album and artist genres from their tracks when the album/artist has no genre metadata of its own. Useful when your files only have genres tagged at track level."
+    },
+    "reread_all_files": {
+      "label": "Read all files again",
+      "description": "Read every file in this folder again in the next sync, instead of only the new and changed ones. Use this when your library does not match your files. On a large library, this can take a long time.",
+      "action_label": "Read all files again"
     },
     "library_sync_album_tracks": {
       "label": "Import album tracks",
@@ -543,7 +548,12 @@
       }
     },
     "troubleshoot_album_split": {
-      "label": "This setting decides the album artist of a track that has no album artist tag, which is what keeps the tracks of an album together. It applies to the files Music Assistant reads from now on: an album that is in your library already keeps its artist until its files change. Tagging the files with their album artist is the most reliable fix."
+      "label": "This setting decides the album artist of a track that has no album artist tag, which is what keeps the tracks of an album together. Saving a new value reads all files of this source again, so the albums in your library follow it too. Tagging the files with their album artist is the most reliable fix."
+    }
+  },
+  "config_actions": {
+    "reread_all_files": {
+      "result": "All files of this source are read again in the background. On a large library, this can take a while."
     }
   },
   "config_categories": {

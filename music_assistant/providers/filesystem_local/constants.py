@@ -10,6 +10,7 @@ from music_assistant_models.enums import ConfigEntryType, ImageType
 
 CONF_MISSING_ALBUM_ARTIST_ACTION = "missing_album_artist_action"
 CONF_CONTENT_TYPE = "content_type"
+CONF_REREAD_ALL_FILES = "reread_all_files"
 
 # Hidden conf: Do we still need to promote authors/ narrators to full artists?
 CONF_AUTHOR_NARRATOR_REPARSE_DONE = "author_narrator_reparse_done"
@@ -19,6 +20,9 @@ CONF_CHAPTER_FOLDER_REPARSE_DONE = "chapter_folder_reparse_done"
 
 # Hidden conf: Do we still need to prune dead mappings/ images of albums and artists?
 CONF_STALE_REFS_PRUNE_DONE = "stale_refs_prune_done"
+
+# Hidden conf: Read every file again in the next sync, instead of only the new and changed ones?
+CONF_REREAD_ALL_FILES_DUE = "reread_all_files_due"
 
 # Use a prefix: Authors/ narrators cannot be distinguished by their file path, like music artists.
 AUTHOR_ID_PREFIX: Final[str] = "author:"
@@ -114,6 +118,16 @@ CONF_ENTRY_PROPAGATE_GENRES = ConfigEntry(
     category="sync_options",
     depends_on=CONF_CONTENT_TYPE,
     depends_on_value="music",
+)
+
+CONF_ENTRY_REREAD_ALL_FILES = ConfigEntry(
+    key=CONF_REREAD_ALL_FILES,
+    type=ConfigEntryType.ACTION,
+    action=CONF_REREAD_ALL_FILES,
+    category="sync_options",
+    required=False,
+    depends_on=CONF_CONTENT_TYPE,
+    depends_on_value_not="sound_effects",
 )
 
 CONF_ENTRY_IGNORE_ALBUM_PLAYLISTS = ConfigEntry(
