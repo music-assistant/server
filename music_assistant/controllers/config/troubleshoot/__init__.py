@@ -61,7 +61,10 @@ TROUBLESHOOT_PROVIDER_TYPES: Final = (
 
 
 async def run_troubleshooter(
-    session: SetupSession, player: Player | None = None, instance_id: str | None = None
+    session: SetupSession,
+    player: Player | None = None,
+    instance_id: str | None = None,
+    area: str | None = None,
 ) -> None:
     """
     Run the troubleshooter as the coroutine of a flow, from its start or at a given target.
@@ -69,6 +72,7 @@ async def run_troubleshooter(
     :param session: The session of the flow.
     :param player: The player to start at, which the caller may change the settings of.
     :param instance_id: The provider instance to start at, which the caller may manage.
+    :param area: The area to start at instead of asking it: ``AREA_PLAYER`` or ``AREA_PROVIDER``.
     """
     if player is not None:
         await run_player_troubleshooter(session, player)
@@ -83,19 +87,20 @@ async def run_troubleshooter(
         *([AREA_PROVIDER] if providers else []),
         AREA_OTHER,
     ]
-    values = await session.form(
-        [
-            ConfigEntry(
-                key=CONF_AREA,
-                type=ConfigEntryType.STRING,
-                required=True,
-                options=[ConfigValueOption(area) for area in areas],
-                expanded_options=True,
-            )
-        ],
-        step_id=AREA_STEP_ID,
-    )
-    area = str(values[CONF_AREA])
+    if area is None:
+        values = await session.form(
+            [
+                ConfigEntry(
+                    key=CONF_AREA,
+                    type=ConfigEntryType.STRING,
+                    required=True,
+                    options=[ConfigValueOption(option) for option in areas],
+                    expanded_options=True,
+                )
+            ],
+            step_id=AREA_STEP_ID,
+        )
+        area = str(values[CONF_AREA])
     if area == AREA_PLAYER and AREA_PLAYER in areas:
         await _run_player_area(session)
     elif area == AREA_PROVIDER and AREA_PROVIDER in areas:

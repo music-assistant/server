@@ -27,7 +27,7 @@ from music_assistant_models.enums import (
     ProviderType,
     TaskStatus,
 )
-from music_assistant_models.errors import InsufficientPermissions, LoginFailed
+from music_assistant_models.errors import InsufficientPermissions, InvalidDataError, LoginFailed
 from music_assistant_models.provider import ProviderManifest
 
 from music_assistant.constants import CONF_PROVIDERS, DEFAULT_PROVIDER_CONFIG_ENTRIES
@@ -289,6 +289,50 @@ async def test_pick_a_player_then_its_problem(mass: MusicAssistant) -> None:
     step = await mass.config.submit_setup_flow(step.flow_id, {CONF_PLAYER: PLAYER_ID})
 
     assert step.step_id == "problem"
+
+
+async def test_start_at_the_player_area(mass: MusicAssistant) -> None:
+    """The player area starts at picking the player, for the scope to change players."""
+    _attach_player(mass)
+
+    step = await mass.config.troubleshoot(area="player")
+
+    assert step.step_id == "pick_player"
+    assert _options(step, CONF_PLAYER) == [PLAYER_ID, "not_listed"]
+    access = mass.config.get_setup_flow_access(step.flow_id)
+    assert access is not None
+    assert access.required_scope == Scope.CONFIG_PLAYERS_WRITE
+
+
+async def test_member_may_not_start_at_the_player_area(mass: MusicAssistant) -> None:
+    """A member may not start at the players, which it may not change."""
+    _attach_player(mass)
+    set_current_user(User(user_id=OWNER_ID, username=OWNER_ID, role=UserRole.USER))
+
+    with pytest.raises(InsufficientPermissions):
+        await mass.config.troubleshoot(area="player")
+
+
+async def test_start_at_the_provider_area(mass: MusicAssistant) -> None:
+    """The provider area starts at picking the provider."""
+    _add_provider(mass)
+
+    step = await mass.config.troubleshoot(area="provider")
+
+    assert step.step_id == "pick_provider"
+    assert _options(step, CONF_PROVIDER) == [INSTANCE_ID, "not_listed"]
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [{"area": "other"}, {"area": "player", "player_id": PLAYER_ID}],
+)
+async def test_invalid_start_is_refused(mass: MusicAssistant, kwargs: dict[str, str]) -> None:
+    """An unknown area, or more than one place to start at, is refused."""
+    _attach_player(mass)
+
+    with pytest.raises(InvalidDataError):
+        await mass.config.troubleshoot(**kwargs)
 
 
 async def test_player_not_listed_offers_failing_player_providers(mass: MusicAssistant) -> None:

@@ -30,6 +30,8 @@ from music_assistant_models.setup_flow import SetupFlowStep
 from music_assistant.constants import CONF_PLAYER_PROTOCOLS, CONF_PROVIDERS
 from music_assistant.controllers.config.helpers import _AUTH_ERROR_CODES
 from music_assistant.controllers.config.troubleshoot import (
+    AREA_PLAYER,
+    AREA_PROVIDER,
     may_troubleshoot_players,
     run_troubleshooter,
 )
@@ -362,14 +364,17 @@ class SetupFlowMixin:
         required_scope=(Scope.CONFIG_PROVIDERS_OWN, Scope.CONFIG_PLAYERS_WRITE),
     )
     async def troubleshoot(
-        self, player_id: str | None = None, instance_id: str | None = None
+        self,
+        player_id: str | None = None,
+        instance_id: str | None = None,
+        area: str | None = None,
     ) -> SetupFlowStep:
         """
         Start the troubleshooter, which helps the user with a problem.
 
-        Without a target it first asks what the problem is about: a player, a provider the caller
-        may manage, or something else. It then asks what the user notices and offers what helps.
-        The flow finishes on one of these steps:
+        Without a target or area it first asks what the problem is about: a player, a provider
+        the caller may manage, or something else. It then asks what the user notices and offers
+        what helps. The flow finishes on one of these steps:
 
         - ``saved`` or ``provider_saved``: the chosen settings of the player or provider are
           saved; the result holds its ``player_id`` or ``instance_id``.
@@ -384,6 +389,8 @@ class SetupFlowMixin:
 
         :param player_id: The player to start at, which needs the scope to change its settings.
         :param instance_id: The provider instance to start at, which the caller must manage.
+        :param area: The area to start at, where the user picks the player (``player``, which
+            needs the scope to change the settings of players) or the provider (``provider``).
         """
         player: Player | None = None
         # a flow at a target asks the scope of that target, which a client may hold alone
@@ -391,14 +398,15 @@ class SetupFlowMixin:
             Scope.CONFIG_PROVIDERS_OWN,
             Scope.CONFIG_PLAYERS_WRITE,
         )
-        if player_id is not None and instance_id is not None:
-            raise InvalidDataError("Pass either a player_id or an instance_id, not both")
+        if sum(arg is not None for arg in (player_id, instance_id, area)) > 1:
+            raise InvalidDataError("Pass only one of player_id, instance_id and area")
+        if area not in (None, AREA_PLAYER, AREA_PROVIDER):
+            raise InvalidDataError(f"Unknown troubleshooter area: {area}")
+        if (player_id is not None or area == AREA_PLAYER) and not may_troubleshoot_players():
+            raise InsufficientPermissions(
+                f"The {Scope.CONFIG_PLAYERS_WRITE.value} scope is required to troubleshoot a player"
+            )
         if player_id is not None:
-            if not may_troubleshoot_players():
-                raise InsufficientPermissions(
-                    f"The {Scope.CONFIG_PLAYERS_WRITE.value} scope is required to "
-                    "troubleshoot a player"
-                )
             if (player := self.mass.players.get_player(player_id)) is None:
                 msg = f"Player {player_id} not found"
                 raise KeyError(msg)
@@ -415,8 +423,14 @@ class SetupFlowMixin:
             user, _ = self._access_caller()
             # one troubleshooter per user that is not at a target yet
             target_key = f"troubleshoot:{user.user_id if user else ''}"
+            if area == AREA_PLAYER:
+                required_scope = Scope.CONFIG_PLAYERS_WRITE
+            elif area == AREA_PROVIDER:
+                required_scope = Scope.CONFIG_PROVIDERS_OWN
         return await self._start_flow(
-            flow_coro=partial(run_troubleshooter, player=player, instance_id=instance_id),
+            flow_coro=partial(
+                run_troubleshooter, player=player, instance_id=instance_id, area=area
+            ),
             context=SetupFlowContext(kind="troubleshoot", reason="user", domain=""),
             target_key=target_key,
             required_scope=required_scope,
