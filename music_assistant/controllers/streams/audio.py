@@ -510,6 +510,8 @@ def _take_source_length(
     """
     Take the length ffmpeg read from the source where the item's own is missing or off.
 
+    A podcast episode takes it whenever it is longer than the listed one.
+
     :param streamdetails: The item's stream details.
     :param ffmpeg_proc: The process that has read the source's header.
     :param approximate_seek: Whether ffmpeg resumed the item by a seek by byte offset.
@@ -522,6 +524,13 @@ def _take_source_length(
         # an estimate is no precise length, so it is kept in whole seconds
         streamdetails.duration = int(probed) if ffmpeg_proc.duration_estimated else probed
         return ffmpeg_proc.duration_estimated
+    if streamdetails.media_type == MediaType.PODCAST_EPISODE:
+        # a feed lists an episode without the ads its host adds, so the audio that plays
+        # is longer than listed, and only the source tells by how much
+        length = int(probed) if ffmpeg_proc.duration_estimated else probed
+        if length > streamdetails.duration:
+            streamdetails.duration = length
+            return ffmpeg_proc.duration_estimated
     if (
         approximate_seek
         and probed

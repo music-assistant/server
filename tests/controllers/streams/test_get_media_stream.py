@@ -887,8 +887,9 @@ async def test_get_media_stream_tells_its_buffer_the_length_the_source_reports(
     """A buffer knows the length of its source from the first audio, unless ffmpeg guessed it."""
     monkeypatch.setattr(patch_two_minute_ffmpeg, "reported_duration", reported)
     monkeypatch.setattr(patch_two_minute_ffmpeg, "reported_duration_estimated", estimated)
-    # the item lists a shorter duration than its source has
+    # the track lists a shorter duration than its source has
     streamdetails = _seekable_streamdetails()
+    streamdetails.media_type = MediaType.TRACK
     streamdetails.duration = 266
 
     assert (
@@ -2147,6 +2148,36 @@ def test_a_source_length_that_ffmpeg_estimated_is_taken_in_whole_seconds(
     )
     assert streamdetails.duration == expected
     assert float(streamdetails.duration).is_integer() is estimated
+
+
+@pytest.mark.parametrize(
+    ("media_type", "probed", "estimated", "expected"),
+    [
+        # the ads a host adds make the audio longer than the feed lists
+        (MediaType.PODCAST_EPISODE, 834.5076, True, 834),
+        (MediaType.PODCAST_EPISODE, 4058.1747, False, 4058.1747),
+        # a source that reports less leaves the listed duration
+        (MediaType.PODCAST_EPISODE, 763.82, False, 765),
+        (MediaType.PODCAST_EPISODE, 765.4, True, 765),
+        (MediaType.AUDIOBOOK, 834.5076, True, 765),
+        (MediaType.TRACK, 834.5076, False, 765),
+    ],
+)
+def test_an_episode_takes_the_length_of_its_source_when_that_is_longer(
+    media_type: MediaType, probed: float, estimated: bool, expected: float
+) -> None:
+    """A podcast episode is as long as its audio, not as long as its feed lists."""
+    streamdetails = SimpleNamespace(duration=765, media_type=media_type)
+    ffmpeg_proc = SimpleNamespace(parsed_duration=probed, duration_estimated=estimated)
+
+    taken_is_estimate = audio_mod._take_source_length(
+        streamdetails,  # type: ignore[arg-type]
+        ffmpeg_proc,  # type: ignore[arg-type]
+        approximate_seek=False,
+    )
+
+    assert streamdetails.duration == expected
+    assert taken_is_estimate is (estimated and expected != 765)
 
 
 def test_a_measured_length_keeps_its_fraction() -> None:

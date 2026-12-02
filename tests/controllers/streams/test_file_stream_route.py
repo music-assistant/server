@@ -159,6 +159,7 @@ class _Rig:
         output_format: AudioFormat = WAV_16,
         filter_params: tuple[str, ...] = (),
         seek_position: int = 0,
+        media_type: MediaType = MediaType.TRACK,
     ) -> None:
         """
         Initialize the rig.
@@ -169,6 +170,7 @@ class _Rig:
         :param output_format: Format the player gets.
         :param filter_params: The filters of the player.
         :param seek_position: The position the queue item starts at.
+        :param media_type: The kind of media the queue item is.
         """
         self.pcm = pcm
         self.pcm_format = pcm_format
@@ -181,7 +183,7 @@ class _Rig:
             provider="local--1",
             item_id=ITEM_ID,
             audio_format=AudioFormat(content_type=ContentType.FLAC),
-            media_type=MediaType.TRACK,
+            media_type=media_type,
             stream_type=StreamType.LOCAL_FILE,
             path="/music/item1.flac",
             duration=duration,
@@ -213,10 +215,16 @@ class _Rig:
         ctrl._requested_item_ids.return_value = set()
         ctrl._release_abandoned_item_sources = AsyncMock()
         ctrl._file_streams = FileStreams()
+        ctrl._file_choices = {}
+        ctrl._lossy_sources = {}
         # bind the real methods: the mocked self would silently swallow them otherwise
         for name in (
+            "resolve_stream_url",
             "serves_as_file",
             "stream_url_serves_as_file",
+            "_can_be_file",
+            "_file_choice",
+            "_source_is_lossy",
             "_select_item_crossfade_mode",
             "_serve_file",
             "_send_file_part",

@@ -210,9 +210,12 @@ class _Rig:
         ctrl._requested_item_ids.return_value = set()
         ctrl._release_abandoned_item_sources = AsyncMock()
         ctrl._file_streams = FileStreams()
+        ctrl._file_choices = {}
         # bind the real methods: the mocked self would silently swallow them otherwise
         for name in (
             "serves_as_file",
+            "_can_be_file",
+            "_file_choice",
             "_select_item_crossfade_mode",
             "_serve_file",
             "_send_file_part",
