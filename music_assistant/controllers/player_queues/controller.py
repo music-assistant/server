@@ -116,6 +116,7 @@ from music_assistant.controllers.player_queues.state import (
 )
 from music_assistant.controllers.player_queues.stream_feeder import StreamFeederMixin
 from music_assistant.controllers.players.constants import SwitchedOffAction
+from music_assistant.controllers.streams.errors import RadioStreamRefusedError
 from music_assistant.controllers.webserver.helpers.auth_middleware import (
     get_current_user,
     has_player_access,
@@ -1639,6 +1640,10 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
                 self._queue_data[source_queue_id].credited_albums
             )
             self._queue_data[target_queue_id].userid = self._queue_data[source_queue_id].userid
+            # the items move with their ids, so the play-next picks stay picks on the target
+            self._queue_data[target_queue_id].play_next_item_ids = set(
+                self._queue_data[source_queue_id].play_next_item_ids
+            )
             target_queue.resume_pos = source_resume_pos
             target_queue.elapsed_time = source_resume_pos
             target_queue.elapsed_time_last_updated = time.time()
@@ -3422,6 +3427,7 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
         queue.smart_shuffle_active = self.is_smart_shuffle_active(queue)
         queue.ended = False
         self._queue_data[queue_id].announcement_position = None
+        self._queue_data[queue_id].play_next_item_ids.clear()
         if queue.state != PlaybackState.IDLE:
             if not skip_stop:
                 self.mass.create_task(self.stop(queue_id))
@@ -3912,13 +3918,14 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
                             load_err,
                             (
                                 ProviderStreamLimitError,
+                                RadioStreamRefusedError,
                                 ResourceTemporarilyUnavailable,
                                 RetriesExhausted,
                             ),
                         ):
-                            # the requested item is playable, its provider is just at capacity
-                            # or asked us to back off: report that instead of silently
-                            # advancing to another item
+                            # the requested item is playable, its provider is just at capacity,
+                            # asked us to back off or the radio station refused us: report that
+                            # instead of silently advancing to another item
                             self.logger.error("%s", load_err)
                             await self._end_failed_start(queue_data)
                             raise

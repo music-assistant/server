@@ -40,7 +40,7 @@ from music_assistant.models.core_controller import CoreController
 from music_assistant.models.provider import Provider
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable
+    from collections.abc import Awaitable, Callable, Iterable
 
     from music_assistant_models.config_entries import CoreConfig
 
@@ -136,6 +136,39 @@ class DiagnosticsController(CoreController):
         :param include_log_tail: Include the recent warning/error log excerpt.
         """
         return await self._build_report(include_log_tail=include_log_tail)
+
+    def get_recent_exceptions(
+        self, logger_names: Iterable[str], limit: int
+    ) -> list[dict[str, str | int]]:
+        """
+        Return the (sanitized) exceptions that the given loggers logged, most recent first.
+
+        Each holds its type, how often it was logged, where it was raised and its message,
+        without a traceback.
+
+        :param logger_names: The names of the loggers, whose children count as well.
+        :param limit: The most exceptions to return.
+        """
+        names = tuple(logger_names)
+        _, exceptions = self._log_handler.snapshot()
+        matching = [
+            entry
+            for entry in exceptions
+            if any(
+                entry.logger_name == name or entry.logger_name.startswith(f"{name}.")
+                for name in names
+            )
+        ]
+        matching.sort(key=lambda entry: entry.last_seen, reverse=True)
+        return [
+            {
+                "type": entry.exc_type,
+                "count": entry.count,
+                "origin": sanitize_text(entry.origin),
+                "message": sanitize_text(entry.message),
+            }
+            for entry in matching[:limit]
+        ]
 
     async def _build_report(self, include_log_tail: bool = False) -> dict[str, Any]:
         """Assemble the full report; every part is isolated so the report never fails."""

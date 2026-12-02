@@ -954,7 +954,7 @@ class SoloistBackend(SpotifyConnectBackend):
             return self._make_event(BackendEventType.METADATA, metadata=_entity_metadata(data.item))
         if isinstance(data, SoloistPositionSync):
             return self._make_event(
-                BackendEventType.POSITION, position=data.position.position_ms // 1000
+                BackendEventType.POSITION, position=data.position.position_ms / 1000
             )
         if isinstance(data, SoloistErrorMessage):
             return self._make_event(BackendEventType.ERROR, error=data.message)
@@ -1014,7 +1014,7 @@ def _entity_metadata(item: SoloistEntity) -> BackendTrackMetadata:
         artist=_creator_name(decorations.get("creators")),
         album=_nested_entity_name(decorations.get("parent")),
         image_url=_cover_url(decorations),
-        duration=int(duration_ms) // 1000 if isinstance(duration_ms, int | float) else None,
+        duration=duration_ms / 1000 if isinstance(duration_ms, int | float) else None,
     )
 
 

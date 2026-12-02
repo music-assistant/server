@@ -73,11 +73,6 @@ class HeosPlayer(PlayerProtocol):
     _device: PyHeosPlayer
 
     @property
-    def requires_flow_mode(self) -> bool:
-        """Return if the player requires flow mode."""
-        return True
-
-    @property
     def native_grouping_requires_own_stream(self) -> bool:
         """Return True: HEOS can not pass an AirPlay input on to its group members."""
         return True
@@ -465,7 +460,7 @@ class HeosPlayer(PlayerProtocol):
                 duration=int(now_playing.duration / 1000) if now_playing.duration else None,
                 source_id=str(now_playing.source_id),
                 elapsed_time=(
-                    int(now_playing.current_position / 1000)
+                    now_playing.current_position / 1000
                     if now_playing.current_position is not None
                     else None
                 ),

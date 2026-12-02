@@ -423,7 +423,7 @@ class MetadataReader:
                 current_rtp = int(parts[1])
                 elapsed_frames = current_rtp - start_rtp
                 elapsed_seconds = elapsed_frames / 44100
-                self._current_metadata["elapsed_time"] = int(elapsed_seconds)
+                self._current_metadata["elapsed_time"] = elapsed_seconds
         except (ValueError, IndexError) as err:
             self.logger.debug("Error parsing progress: %s", err)
 

@@ -564,11 +564,7 @@ class SendspinAirPlayBridge:
         aiosendspin handles role lifecycle (on_connect, push stream join).
         We clean up any previous stream state before starting a new one.
         """
-        self.logger.debug(
-            "Sendspin stream start request for %s (reason=%s)",
-            self.airplay_player.display_name,
-            request.connection_reason,
-        )
+        self.logger.debug("Sendspin stream start request for %s", self.airplay_player.display_name)
         # Each Sendspin stream gets its own recovery budget: a loss on the
         # previous one says nothing about the device's health on this one. This
         # is settled before anything can return early, so no stream ever

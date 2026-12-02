@@ -13,11 +13,13 @@ from music_assistant_models.enums import (
 )
 from music_assistant_models.player import PlayerOptionValueType, PlayerSource
 
+from music_assistant.constants import PlaybackMethod
 from music_assistant.models.player import PlayerMedia
 from music_assistant.models.player_protocol import PlayerProtocol
 
 if TYPE_CHECKING:
     from music_assistant.models.player import Player
+    from music_assistant.models.troubleshoot import TroubleshootProblem
 
     from .provider import DemoPlayerprovider
 
@@ -80,6 +82,20 @@ class DemoPlayer(PlayerProtocol):
         return 5 if self._attr_playback_state == PlaybackState.PLAYING else 30
 
     @property
+    def playback_methods(self) -> set[PlaybackMethod]:
+        """Return the playback methods the player can play a queue with."""
+        # OPTIONAL
+        # The default is the player queue (the next track is handed over ahead of time with
+        # enqueue_next_media) and the continuous stream for a player with
+        # PlayerFeature.ENQUEUE, else the continuous stream only. Override this when that
+        # does not fit your player, for example one that asks for each next track itself
+        # (PlaybackMethod.TRACK_BY_TRACK). The user picks one of these in the playback method
+        # setting; without a choice the player queue plays when offered, else the continuous
+        # stream: override default_playback_method for another default.
+        # This demo player takes no next track, so it plays a queue as one continuous stream.
+        return {PlaybackMethod.CONTINUOUS}
+
+    @property
     def source_list(self) -> list[PlayerSource]:
         """Return list of available (native) sources for this player."""
         # OPTIONAL - required only if you specified PlayerFeature.SELECT_SOURCE
@@ -131,6 +147,15 @@ class DemoPlayer(PlayerProtocol):
                 description="This is a demo player setting.",
             ),
         ]
+
+    async def get_troubleshoot_problems(self) -> list[TroubleshootProblem]:
+        """Return the problems the troubleshooter offers for a player playing through this protocol."""
+        # OPTIONAL
+        # the troubleshooter of a player shows each as a card next to its own playback problems,
+        # and offers the settings of this protocol that it names (see DEVELOPMENT.md). A protocol
+        # with a delay setting offers it for a player that is out of sync, for the user to set:
+        # return [TroubleshootProblem(PROBLEM_OUT_OF_SYNC, settings={CONF_SYNC_ADJUST: None})]
+        return []
 
     async def power(self, powered: bool) -> None:
         """Handle POWER command on the player."""
@@ -268,9 +293,9 @@ class DemoPlayer(PlayerProtocol):
         # a single item from the queue on the player and the uri within the media
         # object will then contain the URL to play that single queue item.
 
-        # If your player provider does not support enqueuing of items,
-        # the queue controller will simply call this play_media method for
-        # each item in the queue to play them one by one.
+        # If your player provider does not support enqueuing of items, it can declare
+        # PlaybackMethod.TRACK_BY_TRACK in playback_methods: the queue controller will then
+        # simply call this play_media method for each item in the queue to play them one by one.
 
         # In order to support true gapless and/or enqueuing, we offer the option of
         # 'flow_mode' playback. In that case the queue controller will stitch together
@@ -280,8 +305,8 @@ class DemoPlayer(PlayerProtocol):
         # Examples of player providers that use flow mode for playback by default are AirPlay,
         # SnapCast and Fully Kiosk.
 
-        # Examples of player providers that optionally use 'flow mode' are Google Cast and
-        # Home Assistant. They provide a config entry to enable flow mode playback.
+        # On a player that can do both, such as Google Cast, the user picks 'flow mode' with
+        # the playback method setting ("Continuous stream").
 
         # Examples of player providers that natively support enqueuing of items are Sonos,
         # Slimproto and Google Cast.

@@ -36,6 +36,7 @@ from music_assistant.controllers.config.migrations import (
     _migrate_drop_http_profile,
     _migrate_drop_ugp_output_format,
     _migrate_emby_album_artists_heal,
+    _migrate_flow_mode_to_playback_method,
     _migrate_milkdrop_drop_color_tint,
     _migrate_nicovideo_drop_mail_login,
     _migrate_output_codec_to_playback_quality,
@@ -195,7 +196,8 @@ async def test_migrate_drops_the_http_profile_of_a_config_from_before_the_split(
     records = [*data["players"].values(), *data["player_protocols"].values()]
     assert not [key for record in records for key in record["values"] if "http_profile" in key]
     assert data["player_protocols"]["sonos_1"]["values"] == {"playback_quality": "compressed"}
-    assert data["player_protocols"]["dlna_1"]["values"] == {"flow_mode": True}
+    # the flow mode switch moved to the playback method
+    assert data["player_protocols"]["dlna_1"]["values"] == {"playback_method": "continuous"}
     assert data["player_protocols"]["cast_1"]["values"] == {}
     assert data["players"]["up_cast"]["values"] == {
         "cast_1||protocol||playback_quality": "lossless_compressed"
@@ -225,7 +227,8 @@ async def test_migrate_drops_the_http_profile_of_a_split_config() -> None:
 
     assert await migrate(data) is True
 
-    assert data["player_protocols"]["dlna_a"]["values"] == {"flow_mode": True}
+    # the flow mode switch moved to the playback method
+    assert data["player_protocols"]["dlna_a"]["values"] == {"playback_method": "continuous"}
     assert data["players"]["pl_a"]["values"] == {"hide_in_ui": True}
     assert await migrate(data) is False
 
@@ -345,7 +348,8 @@ async def test_migrate_drops_the_fixed_content_length_of_a_config_from_before_th
         if "requires_fixed_content_length" in key
     ]
     assert data["player_protocols"]["sonos_1"]["values"] == {"playback_quality": "compressed"}
-    assert data["player_protocols"]["dlna_1"]["values"] == {"flow_mode": False}
+    # the flow mode switch was off, which the playback method keeps without a stored value
+    assert data["player_protocols"]["dlna_1"]["values"] == {}
     assert data["player_protocols"]["wam_1"]["values"] == {}
     assert await migrate(data) is False
 
@@ -372,7 +376,8 @@ async def test_migrate_drops_the_fixed_content_length_of_a_split_config() -> Non
 
     assert await migrate(data) is True
 
-    assert data["player_protocols"]["dlna_a"]["values"] == {"flow_mode": False}
+    # the flow mode switch was off, which the playback method keeps without a stored value
+    assert data["player_protocols"]["dlna_a"]["values"] == {}
     assert data["players"]["pl_a"]["values"] == {"hide_in_ui": True}
     assert await migrate(data) is False
 
@@ -666,6 +671,164 @@ def test_migrate_prefer_wav_tolerates_malformed_data() -> None:
     assert data["players"]["p4"]["values"] == {
         "live_source_playback_quality": "same_as_playback_quality"
     }
+
+
+def test_migrate_flow_mode_moves_the_switch_to_the_playback_method() -> None:
+    """
+    On becomes the continuous stream and off on Raumfeld the player queue, in every shape.
+
+    Off anywhere else, a value that is no switch state and a value on a protocol that does not
+    offer the switch are only dropped.
+    """
+    data: dict[str, Any] = {
+        "providers": {"raumfeld--abc": {"domain": "raumfeld"}},
+        "players": {
+            # a player record holds a copy of a protocol's value under a prefixed key
+            "up_1": {
+                "provider": "universal_player",
+                "values": {
+                    "cast_1||protocol||flow_mode": True,
+                    "dlna_1||protocol||flow_mode": False,
+                    "room_1||protocol||flow_mode": False,
+                    "odd_1||protocol||flow_mode": "true",
+                    "sendspin_1||protocol||flow_mode": True,
+                    "hide_in_ui": True,
+                },
+            },
+            # a bare value on a player record
+            "heos_player": {"provider": "heos", "values": {"flow_mode": True}},
+            "room_player": {"provider": "raumfeld--abc", "values": {"flow_mode": False}},
+            "dlna_player": {"provider": "dlna", "values": {"flow_mode": False}},
+        },
+        "player_protocols": {
+            "cast_1": {"provider": "chromecast", "values": {"flow_mode": True}},
+            "dlna_1": {"provider": "dlna", "values": {"flow_mode": False}},
+            "room_1": {"provider": "raumfeld--abc", "values": {"flow_mode": False}},
+            "room_2": {"provider": "raumfeld", "values": {"flow_mode": True}},
+            "odd_1": {"provider": "dlna", "values": {"flow_mode": 1}},
+            "odd_2": {"provider": "raumfeld", "values": {"flow_mode": None}},
+            "sendspin_1": {"provider": "sendspin", "values": {"flow_mode": True}},
+            "airplay_1": {"provider": "airplay", "values": {"flow_mode": True}},
+            "snapcast_1": {"provider": "snapcast", "values": {"flow_mode": True}},
+        },
+    }
+
+    assert _migrate_flow_mode_to_playback_method(data) is True
+
+    assert data["players"]["up_1"]["values"] == {
+        "cast_1||protocol||playback_method": "continuous",
+        "room_1||protocol||playback_method": "player_queue",
+        "hide_in_ui": True,
+    }
+    assert data["players"]["heos_player"]["values"] == {"playback_method": "continuous"}
+    assert data["players"]["room_player"]["values"] == {"playback_method": "player_queue"}
+    assert data["players"]["dlna_player"]["values"] == {}
+    protocols = data["player_protocols"]
+    assert protocols["cast_1"]["values"] == {"playback_method": "continuous"}
+    assert protocols["dlna_1"]["values"] == {}
+    assert protocols["room_1"]["values"] == {"playback_method": "player_queue"}
+    assert protocols["room_2"]["values"] == {"playback_method": "continuous"}
+    assert protocols["odd_1"]["values"] == {}
+    assert protocols["odd_2"]["values"] == {}
+    assert protocols["sendspin_1"]["values"] == {}
+    assert protocols["airplay_1"]["values"] == {}
+    assert protocols["snapcast_1"]["values"] == {}
+    migrated = deepcopy(data)
+    assert _migrate_flow_mode_to_playback_method(data) is False
+    assert data == migrated
+
+
+def test_migrate_flow_mode_keeps_a_playback_method_that_is_set() -> None:
+    """A playback method stored already is kept, and the switch is dropped all the same."""
+    data: dict[str, Any] = {
+        "players": {
+            "up_1": {
+                "provider": "universal_player",
+                "values": {
+                    "cast_1||protocol||flow_mode": True,
+                    "cast_1||protocol||playback_method": "player_queue",
+                },
+            },
+        },
+        "player_protocols": {
+            "cast_1": {
+                "provider": "chromecast",
+                "values": {"flow_mode": True, "playback_method": "player_queue"},
+            },
+            "room_1": {
+                "provider": "raumfeld",
+                "values": {"flow_mode": False, "playback_method": "continuous"},
+            },
+        },
+    }
+
+    assert _migrate_flow_mode_to_playback_method(data) is True
+
+    assert data["players"]["up_1"]["values"] == {
+        "cast_1||protocol||playback_method": "player_queue"
+    }
+    assert data["player_protocols"]["cast_1"]["values"] == {"playback_method": "player_queue"}
+    assert data["player_protocols"]["room_1"]["values"] == {"playback_method": "continuous"}
+
+
+def test_migrate_flow_mode_tolerates_malformed_data() -> None:
+    """Missing or non-dict trees, records and values, and a missing protocol, never raise."""
+    assert _migrate_flow_mode_to_playback_method({}) is False
+    assert _migrate_flow_mode_to_playback_method({"player_protocols": "broken"}) is False
+    data: dict[str, Any] = {
+        "providers": "broken",
+        "players": {
+            "p1": "broken",
+            "p2": {"provider": "dlna"},
+            "p3": {"provider": "dlna", "values": None},
+            "p4": {"values": {"flow_mode": False}},
+            # a prefixed copy of a protocol that has no record
+            "p5": {
+                "provider": "universal_player",
+                "values": {
+                    "gone_1||protocol||flow_mode": True,
+                    "gone_2||protocol||flow_mode": False,
+                },
+            },
+            "p6": {"provider": 42, "values": {"flow_mode": False}},
+        },
+        "player_protocols": {"x1": ["broken"], "x2": {"provider": "dlna", "values": "broken"}},
+    }
+
+    assert _migrate_flow_mode_to_playback_method(data) is True
+
+    assert data["players"]["p1"] == "broken"
+    assert "values" not in data["players"]["p2"]
+    assert data["players"]["p3"]["values"] is None
+    assert data["players"]["p4"]["values"] == {}
+    assert data["players"]["p5"]["values"] == {"gone_1||protocol||playback_method": "continuous"}
+    assert data["players"]["p6"]["values"] == {}
+    assert data["player_protocols"]["x1"] == ["broken"]
+    assert data["player_protocols"]["x2"]["values"] == "broken"
+
+
+async def test_migrate_moves_the_flow_mode_of_a_split_config() -> None:
+    """The settings migration moves the switch of a split config once and then reports no change."""
+    data: dict[str, Any] = {
+        CONF_PLAYER_SPLIT_SESSION_ONLY: True,
+        CONF_PLAYER_SPLIT_TREE: True,
+        "players": {"pl_a": {"player_id": "pl_a", "provider": "chromecast", "values": {}}},
+        "player_protocols": {
+            "cast_a": {
+                "protocol_id": "cast_a",
+                "provider": "chromecast",
+                "player_id": "pl_a",
+                "role": "native",
+                "enabled": True,
+                "values": {"flow_mode": True},
+            }
+        },
+    }
+
+    assert await migrate(data) is True
+
+    assert data["player_protocols"]["cast_a"]["values"] == {"playback_method": "continuous"}
+    assert await migrate(data) is False
 
 
 def test_migrate_airplay_apple_power_control_flips_stale_default() -> None:

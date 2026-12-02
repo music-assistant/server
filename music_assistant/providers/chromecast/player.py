@@ -97,6 +97,8 @@ class ChromecastPlayer(PlayerProtocol):
     # whether the playback the receiver last reported was a Music Assistant session,
     # taken while it plays: once it ends the receiver may no longer say what it played
     _playing_own_session: bool = False
+    # the stream of a universal group the device was handed last, left once another app has it
+    _group_stream: PlayerMedia | None = None
     # Cast reports the running app accurately, and only a foreign app is listed as source
     _attr_trusts_reported_source = True
     _unsub_queue_time: Callable[[], None] | None = None
@@ -287,6 +289,8 @@ class ChromecastPlayer(PlayerProtocol):
         media: PlayerMedia,
     ) -> None:
         """Handle PLAY MEDIA on given player."""
+        # an app the device is taken back from can still report itself until our app runs
+        self._group_stream = None
         stream_url = await self.provider.mass.streams.resolve_stream_url(self.protocol_id, media)
         queuedata = {
             "type": "LOAD",
@@ -297,6 +301,13 @@ class ChromecastPlayer(PlayerProtocol):
         # send queue info to the CC
         media_controller = self.cc.media_controller
         await asyncio.to_thread(media_controller.send_message, data=queuedata, inc_session_id=True)
+        # a queue that plays as one stream carries a queue item, and is no stream of a group
+        if (
+            media.media_type == MediaType.FLOW_STREAM
+            and media.source_id
+            and not media.queue_item_id
+        ):
+            self._group_stream = media
         if (volume_level := self._pending_volume) is not None:
             # the media is loaded but no audio is out yet, so a volume kept back while
             # idle lands before the first sample instead of after it. sent as a task, so
@@ -999,6 +1010,21 @@ class ChromecastPlayer(PlayerProtocol):
                 self._attr_source_list.append(source)
             elif reports_commands and current != source:
                 self._attr_source_list[self._attr_source_list.index(current)] = source
+            self._leave_group_stream()
+
+    def _leave_group_stream(self) -> None:
+        """Let the universal group whose stream the device was handed last play on without it."""
+        if (media := self._group_stream) is None:
+            return
+        self._group_stream = None
+        group_protocol = self._universal_group_protocol(media)
+        if group_protocol is None or not group_protocol.plays_shared_stream(media):
+            return
+        # the device plays what took it over, so nothing is sent to it
+        self.logger.info(
+            "Another app took over %s, leaving the stream of its group", self.display_name
+        )
+        group_protocol.leave_shared_stream(media)
 
     def _update_current_media(self, status: MediaStatus, is_idle: bool) -> None:
         """

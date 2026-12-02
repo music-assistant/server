@@ -111,6 +111,7 @@ from music_assistant.controllers.streams.constants import (
     output_pacing_args,
     pacing_profile,
 )
+from music_assistant.controllers.streams.errors import RadioStreamRefusedError
 from music_assistant.controllers.streams.file_stream import (
     FILE_CODECS,
     MAX_FILL_SECONDS,
@@ -1254,8 +1255,8 @@ class StreamsController(CoreController):
                     self.logger.error(
                         "Failed to get streamdetails for QueueItem %s: %s", queue_item_id, e
                     )
-                    # a source capacity miss or a provider asking us to back off is
-                    # transient, the item itself is fine.
+                    # a source capacity miss, a radio station refusing us or a provider
+                    # asking us to back off is transient, the item itself is fine.
                     # neither is a HEAD probe a playback attempt: renderers probe
                     # speculatively (Sonos at every track boundary), so one transient
                     # error there must not condemn an item the following GET can play
@@ -1263,6 +1264,7 @@ class StreamsController(CoreController):
                         e,
                         (
                             ProviderStreamLimitError,
+                            RadioStreamRefusedError,
                             ResourceTemporarilyUnavailable,
                             RetriesExhausted,
                         ),

@@ -590,6 +590,8 @@ class Player:
         # the ids of all protocols that belong to the player, attached or not
         self._protocol_ids: set[str] = set()
         self._active_output_protocol: str | None = None
+        # the active output protocol last set, which stays after the player went idle
+        self._last_output_protocol: str | None = None
         self._extra_data: dict[str, Any] = {}
         self._active_mass_source: str | None = None
         # when a player that went idle forgets its active mass source (monotonic)
@@ -1171,6 +1173,8 @@ class Player:
         self.mass.cancel_task(f"clear_active_protocol_{self.player_id}")
         if self._own_protocol is not None and protocol_id == self._own_protocol.protocol_id:
             protocol_id = "native"  # Normalize to "native" for the native protocol
+        if protocol_id:
+            self._last_output_protocol = protocol_id
         if self._active_output_protocol == protocol_id:
             return  # No change
         if protocol_id:
@@ -1271,6 +1275,17 @@ class Player:
         ):
             return protocol
         return self._own_protocol
+
+    @property
+    def last_output_protocol(self) -> PlayerProtocol | None:
+        """
+        Return the protocol that rendered the audio of the player the last time it played.
+
+        Kept until the server restarts or the protocol is detached; None while unknown.
+        """
+        if self._last_output_protocol is None:
+            return None
+        return self.get_output_protocol(self._last_output_protocol)
 
     @overload
     def get_config_value(
@@ -1556,13 +1571,14 @@ class Player:
         self._probe_synced_to.pop(protocol_id, None)
         if forget:
             self._protocol_ids.discard(protocol_id)
-        if self._active_output_protocol == protocol_id or (
-            self._active_output_protocol == "native"
-            and self._own_protocol is not None
-            and self._own_protocol.protocol_id == protocol_id
-        ):
-            self._active_output_protocol = None
         own = self._own_protocol
+        removed_ids = {protocol_id}
+        if own is not None and own.protocol_id == protocol_id:
+            removed_ids.add("native")
+        if self._active_output_protocol in removed_ids:
+            self._active_output_protocol = None
+        if self._last_output_protocol in removed_ids:
+            self._last_output_protocol = None
         if own is not None and own.protocol_id == protocol_id:
             if own.external_pause_idle_timeout is not None:
                 self.mass.cancel_timer(f"external_pause_{self.player_id}")

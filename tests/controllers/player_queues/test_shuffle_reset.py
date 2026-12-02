@@ -180,6 +180,7 @@ def _controller(**queue_kwargs: Any) -> Any:
     ctrl._managed_pool.fill = AsyncMock(
         side_effect=lambda *_args, **_kwargs: [_track(item_id) for item_id in ALBUM_TRACKS]
     )
+    ctrl._managed_pool.blend = AsyncMock(return_value=[])
     ctrl._smart_shuffle = Mock()
     ctrl._smart_shuffle.is_enabled = Mock(return_value=True)
     ctrl._smart_shuffle.arrange = AsyncMock(

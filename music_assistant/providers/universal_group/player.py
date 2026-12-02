@@ -138,11 +138,6 @@ class UniversalGroupPlayer(PlayerProtocol):
         return features
 
     @property
-    def requires_flow_mode(self) -> bool:
-        """Return if the player requires flow mode."""
-        return True
-
-    @property
     def synced_to(self) -> str | None:
         """Return the id of the player this player is synced to (sync leader)."""
         # groups can't be synced

@@ -30,6 +30,7 @@ from music_assistant.constants import (
     ATTR_ANNOUNCEMENT_IN_PROGRESS,
     CONF_SAMPLE_RATES,
     EXTERNAL_PAUSE_IDLE_TIMEOUT,
+    PlaybackMethod,
 )
 from music_assistant.helpers.upnp import create_didl_metadata
 from music_assistant.models.player_protocol import PlayerProtocol
@@ -342,9 +343,9 @@ class RaumfeldPlayer(PlayerProtocol):
             PlayerFeature.VOLUME_SET,
             PlayerFeature.VOLUME_MUTE,
             PlayerFeature.SET_MEMBERS,
-            # ENQUEUE lets the flow mode setting be switched off: MA then hands over each
-            # queue item on its own and the provider starts it when the current one ends.
-            # With flow mode on (the default) MA never enqueues, so this changes nothing there.
+            # ENQUEUE offers the playback method that hands over each queue item on its own:
+            # the provider then starts it when the current one ends. With the continuous
+            # stream (the default) MA never enqueues, so this changes nothing there.
             PlayerFeature.ENQUEUE,
             # NOTE: we deliberately do NOT advertise PlayerFeature.PAUSE. Raumfeld
             # renderers drop the HTTP connection on a UPnP Pause and re-fetch the stream
@@ -374,6 +375,21 @@ class RaumfeldPlayer(PlayerProtocol):
             # it on its own (its idle timeout)
             return self._attr_supported_features - EXTERNAL_SOURCE_FEATURES
         return self._attr_supported_features
+
+    @property
+    def fetches_files(self) -> bool:
+        """Return True: with flow mode off, a room gets a track in WAV or MP3 as a file."""
+        return True
+
+    @property
+    def default_playback_method(self) -> PlaybackMethod:
+        """Return the continuous stream, the playback method that plays gapless on Raumfeld."""
+        # The zone renderer has no SetNextAVTransportURI, so a stream per queue item tears the
+        # transport down at every track boundary: a short gap. One continuous stream, relayed
+        # by the host to every room in the zone, is gapless - in groups too. With each item as
+        # its own stream there is a gap between tracks, but the Raumfeld app then shows each
+        # track's own elapsed time and duration.
+        return PlaybackMethod.CONTINUOUS
 
     async def get_config_entries(self) -> list[ConfigEntry]:
         """Return the player-specific config entries (sample-rate / bit-depth options)."""
@@ -823,6 +839,12 @@ class RaumfeldPlayer(PlayerProtocol):
         # poll() / the end watch when the current track finishes
         self._next_media = media
 
+    def on_file_requested_again(self) -> None:
+        """Read the room's state back after its zone resumed or seeked by itself."""
+        # the zone sends no event for its position, which would leave the old one on
+        # display until the next regular poll
+        self.state_event()
+
     async def volume_set(self, volume_level: int) -> None:
         """Send VOLUME_SET command (Raumfeld volume is 0-100, same as MA)."""
         if (location := self.raumfeld.room_renderer_location(self.room)) is None:
@@ -875,7 +897,7 @@ class RaumfeldPlayer(PlayerProtocol):
         self.state_event()
 
     def state_event(self) -> None:
-        """Read the room's state soon, after an event or the host reported a change."""
+        """Read the room's state soon, after a sign that it changed."""
         self.mass.call_later(
             EVENT_POLL_DELAY, self._start_event_poll, task_id=self._event_poll_timer_id
         )

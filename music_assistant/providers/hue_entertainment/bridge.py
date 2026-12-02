@@ -19,8 +19,8 @@ from aiosendspin.models.core import ClientHelloPayload
 from aiosendspin.models.core import DeviceInfo as SendspinDeviceInfo
 from aiosendspin.models.types import UndefinedField
 from aiosendspin.models.visualizer import (
-    ClientHelloVisualizerSpectrum,
     ClientHelloVisualizerSupport,
+    VisualizerSpectrum,
     VisualizerStatePayload,
 )
 from hue_entertainment import LightColorCommand
@@ -130,7 +130,7 @@ class HueEntertainmentBridge:
             rate_max=_VISUALIZER_RATE_HZ,
             # Peaks requested as a fallback for when beats aren't computed yet.
             types=["beat", "peak", "spectrum"],
-            spectrum=ClientHelloVisualizerSpectrum(
+            spectrum=VisualizerSpectrum(
                 n_disp_bins=SPECTRUM_BINS,
                 scale=SPECTRUM_SCALE,
                 f_min=SPECTRUM_F_MIN,
@@ -277,11 +277,7 @@ class HueEntertainmentBridge:
 
     def _on_external_stream_start(self, request: ExternalStreamStartRequest) -> None:
         """Handle playback dialing this client."""
-        self.logger.debug(
-            "Sendspin stream start request for '%s' (reason=%s)",
-            self.target.name,
-            request.connection_reason,
-        )
+        self.logger.debug("Sendspin stream start request for '%s'", self.target.name)
 
     def _on_stream_start(self) -> None:
         """Handle stream start — start entertainment mode + DTLS proactively."""

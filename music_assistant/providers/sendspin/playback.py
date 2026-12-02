@@ -23,6 +23,7 @@ from music_assistant.constants import (
     CONF_FLOW_MODE_SAMPLE_RATE,
     FLOW_MODE_SAMPLE_RATE_BIT_PERFECT,
     FLOW_MODE_SAMPLE_RATE_SMART,
+    PlaybackMethod,
 )
 from music_assistant.controllers.streams.audio import overlay_mixed_in
 from music_assistant.controllers.streams.audio_processing import get_media_session_id
@@ -1864,7 +1865,10 @@ class SendspinPlaybackSession:
             if config.requires_transform:
                 ffmpeg_obj = self._create_member_ffmpeg(config.filter_params)
                 processor = _BufferedFfmpegProcessor(ffmpeg_obj, self._pcm_format)
-                if self._push_stream is not None and not self.player.requires_flow_mode:
+                if (
+                    self._push_stream is not None
+                    and PlaybackMethod.PLAYER_QUEUE in self.player.playback_methods
+                ):
                     # a player switching format resumes from this cache where its sent audio ends
                     self._push_stream.enable_pcm_cache_for_channel(channel_id)
                 start_processor = processor
@@ -2372,7 +2376,11 @@ class SendspinPlaybackSession:
 
         :param media: An item of this session.
         """
-        if not media.source_id or not media.queue_item_id or self.player.requires_flow_mode:
+        if (
+            not media.source_id
+            or not media.queue_item_id
+            or PlaybackMethod.PLAYER_QUEUE not in self.player.playback_methods
+        ):
             return False
         queue_data = self.player.mass.player_queues.queue_data_or_none(media.source_id)
         if queue_data is None or queue_data.session_id != self._queue_session_id:

@@ -319,6 +319,8 @@ async def test_an_added_source_must_be_playable_for_the_queue_owner(
     ctrl._enter_dynamic_mode = AsyncMock(
         side_effect=lambda *_args: rebuilt_as.append(get_current_user())
     )
+    # a queue that already is dynamic mixes the added source in instead of rebuilding
+    ctrl._blend_into_tail = ctrl._enter_dynamic_mode
     mock_get_user.return_value = listener
     await ctrl.play_media("q1", _track("t1", OWN_INSTANCE, OWN_INSTANCE), QueueOption.REPLACE)
     queue_data = cast("PlayerQueueData", ctrl._queue_data["q1"])
@@ -341,7 +343,7 @@ async def test_an_added_source_must_be_playable_for_the_queue_owner(
 
     assert (added in queue_data.source_items) is not refused
     assert queue_data.userid == USER_ID
-    # the pool is rebuilt for the owner, not for the one adding
+    # the pool is built for the owner, not for the one adding
     assert rebuilt_as == ([] if refused else [listener])
 
 

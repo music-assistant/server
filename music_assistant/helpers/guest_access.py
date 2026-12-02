@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from music_assistant_models.auth import UserRole
+from music_assistant_models.auth import AuthProviderType, UserRole
 from music_assistant_models.errors import InvalidDataError
 
 if TYPE_CHECKING:
@@ -151,7 +151,7 @@ def is_session_scoped_owner(owner: str) -> bool:
 
 async def revoke_guest_access(mass: MusicAssistant, username: str) -> tuple[int, int]:
     """
-    Revoke all join codes and auth tokens for the guest user with the given username.
+    Revoke all join codes, auth tokens and any password for the guest user with the given username.
 
     Active WebSocket connections of the guest user are disconnected so guests
     are immediately logged out and can not reconnect. This includes a disabled
@@ -165,5 +165,8 @@ async def revoke_guest_access(mass: MusicAssistant, username: str) -> tuple[int,
     if not (user := await auth.get_user_by_username(username, include_disabled=True)):
         return (0, 0)
     codes_revoked = await auth.revoke_join_codes(user)
+    if user.role == UserRole.GUEST:
+        # the builtin login link holds the password hash, unlinking it removes the password
+        await auth.unlink_provider(user.user_id, AuthProviderType.BUILTIN)
     tokens_revoked = await auth.revoke_tokens_for_user(user)
     return (codes_revoked, tokens_revoked)

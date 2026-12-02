@@ -14,6 +14,7 @@ state of its own: the state of its player is derived from what all its protocols
 from __future__ import annotations
 
 import builtins
+import logging
 import time
 from abc import ABC
 from collections.abc import AsyncIterator, Callable
@@ -48,12 +49,13 @@ from propcache import under_cached_property as cached_property
 
 from music_assistant.constants import (
     CONF_CACHED_ARP_MAC,
-    CONF_FLOW_MODE,
     CONF_LIVE_SOURCE_PLAYBACK_QUALITY,
+    CONF_PLAYBACK_METHOD,
     CONF_PLAYBACK_QUALITY,
     CONF_RADIO_PLAYBACK_QUALITY,
     CONF_SAMPLE_RATES,
     SAME_AS_PLAYBACK_QUALITY,
+    PlaybackMethod,
     PlaybackQuality,
 )
 
@@ -72,6 +74,9 @@ if TYPE_CHECKING:
     from .player import Player
     from .player_provider import PlayerProvider
     from .setup_flow import SetupSession
+    from .troubleshoot import TroubleshootProblem
+
+LOGGER = logging.getLogger(__name__)
 
 # TypeVar for config value type inference
 _ConfigValueT = TypeVar("_ConfigValueT", bound=ConfigValueType)
@@ -176,6 +181,17 @@ class PlayerProtocol(ABC):
     # Set this on players that may stop at the end of an item instead of playing the next one.
     _attr_end_of_item_advance_delay: float | None = None
 
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        """Warn once about a protocol class that overrides the deprecated `requires_flow_mode`."""
+        super().__init_subclass__(**kwargs)
+        if "requires_flow_mode" in cls.__dict__:
+            LOGGER.warning(
+                "%s.%s overrides requires_flow_mode, which is deprecated and stops being read "
+                "in a later release: declare playback_methods instead",
+                cls.__module__,
+                cls.__qualname__,
+            )
+
     def __init__(self, provider: PlayerProvider, protocol_id: str) -> None:
         """Initialize the protocol object."""
         # set mass as public variable
@@ -246,7 +262,11 @@ class PlayerProtocol(ABC):
 
     @property
     def requires_flow_mode(self) -> bool:
-        """Return if the player needs flow mode for (queue) playback."""
+        """
+        Return if the player needs flow mode for (queue) playback.
+
+        Deprecated: a provider declares `playback_methods` instead.
+        """
         # Default implementation: True if the player does not support PlayerFeature.ENQUEUE
         return PlayerFeature.ENQUEUE not in self.supported_features
 
@@ -376,6 +396,37 @@ class PlayerProtocol(ABC):
         if media_type == MediaType.RADIO:
             return self._radio_codec(station_is_lossy)
         return self.output_codec
+
+    @property
+    def playback_methods(self) -> set[PlaybackMethod]:
+        """
+        Return the playback methods the player can play a queue with.
+
+        A method left out is listed as unavailable in the settings. The default is the player
+        queue and the continuous stream for a player with `PlayerFeature.ENQUEUE`, else the
+        continuous stream only.
+        """
+        # read for a provider that still overrides the deprecated requires_flow_mode
+        if self.requires_flow_mode:
+            return {PlaybackMethod.CONTINUOUS}
+        return {PlaybackMethod.PLAYER_QUEUE, PlaybackMethod.CONTINUOUS}
+
+    @property
+    def default_playback_method(self) -> PlaybackMethod:
+        """Return the playback method to use when the user picked none."""
+        if PlaybackMethod.PLAYER_QUEUE in self.playback_methods:
+            return PlaybackMethod.PLAYER_QUEUE
+        return PlaybackMethod.CONTINUOUS
+
+    @property
+    @final
+    def playback_method(self) -> PlaybackMethod:
+        """Return the playback method the player plays a queue with, from its setting."""
+        conf_method = self._config.get_value(CONF_PLAYBACK_METHOD)
+        # a stored method the protocol does not offer now falls back to the default
+        if isinstance(conf_method, str) and conf_method in self.playback_methods:
+            return PlaybackMethod(conf_method)
+        return self.default_playback_method
 
     def live_stream_head_start(self, codec: ContentType) -> float:
         """
@@ -1240,6 +1291,17 @@ class PlayerProtocol(ABC):
         """
         raise ActionUnavailable(f"Unknown action: {action}")
 
+    async def get_troubleshoot_problems(self) -> list[TroubleshootProblem]:
+        """
+        Return the problems the troubleshooter offers for a player playing through this protocol.
+
+        Each problem shows as a card next to the playback problems the troubleshooter offers
+        itself, with the settings of this protocol in the config of its player. Leave a problem
+        out while its settings can not help, such as with a setting that has no effect on how this
+        protocol plays right now.
+        """
+        return []
+
     async def run_setup_flow(self, session: SetupSession) -> None:
         """
         Run the interactive setup flow for this player (e.g. pairing).
@@ -1663,16 +1725,8 @@ class PlayerProtocol(ABC):
     @cached_property
     @final
     def flow_mode(self) -> bool:
-        """
-        Return if the player(protocol) needs flow mode.
-
-        Will use 'requires_flow_mode' unless overridden by flow_mode config.
-        """
-        # Check config override
-        if bool(self._config.get_value(CONF_FLOW_MODE)) is True:
-            # flow mode explicitly enabled in config
-            return True
-        return self.requires_flow_mode
+        """Return if the player(protocol) plays a queue as one continuous stream."""
+        return self.playback_method is PlaybackMethod.CONTINUOUS
 
     @property
     @final
@@ -1887,6 +1941,12 @@ class PlayerProtocol(ABC):
         ):
             return codecs[PlaybackQuality.COMPRESSED]
         return self.output_codec
+
+    @final
+    def _universal_group_protocol(self, media: PlayerMedia) -> PlayerProtocol | None:
+        """Return the protocol of the group that handed over the stream of a universal group."""
+        group = self.mass.players.get_player(media.source_id) if media.source_id else None
+        return group.own_protocol if group is not None else None
 
 
 __all__ = [

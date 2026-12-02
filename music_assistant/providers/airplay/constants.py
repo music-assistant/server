@@ -150,6 +150,11 @@ AIRPLAY_CLOCK_READY_LEAD_MS: Final[int] = 500
 AIRPLAY_BUFFER_DEPTH_DEFAULTS: Final[tuple[tuple[str, str, str, int], ...]] = ()
 # Per-player override of the splice receiver-queue depth in ms (0 = automatic).
 CONF_BUFFER_DEPTH: Final[str] = "buffer_depth"
+# The receiver-queue depths in ms that CONF_BUFFER_DEPTH offers besides Automatic.
+AIRPLAY_BUFFER_DEPTHS_MS: Final[tuple[int, ...]] = (500, 750, 1000, 1500, 1750, 2000, 2500, 3000)
+# The depth the binary queues on Automatic for a device whose family has no default of its own
+# (cliairplay's AP2_SPLICE_PACING_MS).
+AIRPLAY_AUTOMATIC_BUFFER_DEPTH_MS: Final[int] = 600
 # How long a plain (non-join) START waits for the binary's [STATUS] started ack.
 # A strict buffered receiver can reject its anchor until its clock is seated;
 # cliairplay then makes up to 12 attempts, 500 ms apart. Cover that 5.5-second

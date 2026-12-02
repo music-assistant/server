@@ -101,11 +101,6 @@ class FullyKioskPlayer(PlayerProtocol):
         return not self._attr_needs_setup
 
     @property
-    def requires_flow_mode(self) -> bool:
-        """Return if the player requires flow mode."""
-        return True
-
-    @property
     def playback_quality_codecs(self) -> dict[PlaybackQuality, ContentType]:
         """Return the codec for each playback quality level the player can play."""
         # Fully Kiosk aborts a long lived MP3 stream after roughly 8m45s and re-requests

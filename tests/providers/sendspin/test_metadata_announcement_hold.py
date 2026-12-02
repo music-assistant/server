@@ -64,7 +64,7 @@ def _player(queue: Any, *, playing: bool = True) -> Any:
     player._announcement_held_position_ms = SendspinPlayer._announcement_held_position_ms
     player._held_or_anchored = SendspinPlayer._held_or_anchored.__get__(player, SendspinPlayer)
     type(player)._published_held = SendspinPlayer._published_held
-    player._queue_repeat_shuffle.return_value = (MagicMock(), False)
+    player._repeat_shuffle.return_value = (MagicMock(), False)
     player._send_album_artwork = AsyncMock()
     player._album_artist = AsyncMock(return_value=None)
     player._send_beat_schedule = AsyncMock()
@@ -126,7 +126,7 @@ def _queue_update(queue: Any, *, published_held: bool) -> Any:
     player._player_media = _media(2)
     player._published_held_queue_id = QUEUE_ID if published_held else None
     player._announcement_held_position_ms = SendspinPlayer._announcement_held_position_ms
-    player._queue_repeat_shuffle.return_value = (MagicMock(), False)
+    player._repeat_shuffle.return_value = (MagicMock(), False)
     player.mass.player_queues.get = MagicMock(return_value=queue)
     return player
 

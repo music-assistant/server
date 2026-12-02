@@ -93,6 +93,7 @@ class HomeAssistantPlayer(PlayerProtocol):
             self._attr_device_info.add_identifier(IdentifierType.UUID, entity_registry_id)
         self._attr_playback_state = StateMap.get(hass_state["state"], PlaybackState.IDLE)
         # Work out supported features
+        # no ENQUEUE: hass media players are a hot mess so play it safe and always use flow mode
         self._attr_supported_features = {PlayerFeature.PLAY_MEDIA}
         hass_supported_features = parse_supported_features(
             hass_state["attributes"].get("supported_features"), protocol_id, self.logger
@@ -146,12 +147,6 @@ class HomeAssistantPlayer(PlayerProtocol):
             self._attr_supported_sample_rates = rates or [(48000, 16)]
 
         self._update_attributes(hass_state["attributes"])
-
-    @property
-    def requires_flow_mode(self) -> bool:
-        """Return if the player requires flow mode."""
-        # hass media players are a hot mess so play it safe and always use flow mode
-        return True
 
     @property
     def announcement_features(self) -> set[AnnouncementFeature]:

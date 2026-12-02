@@ -2784,6 +2784,96 @@ class TestFormationTakesTheLeaderFirst:
         cancel_reform.assert_not_called()
 
 
+class TestAnotherGroupTakesTheLeader:
+    """A group that forms with the leader of another group's session takes it from that group."""
+
+    @pytest.mark.parametrize("new_leader_id", ["front", "back"])
+    async def test_the_other_group_goes_idle_and_its_stop_leaves_the_new_group_be(
+        self, new_leader_id: str
+    ) -> None:
+        """
+        The first group goes idle, and stopping it neither stops nor ungroups the new group.
+
+        :param new_leader_id: The leader the new group picks: the same one, or a player
+            that leads the new group with the old leader as its member.
+        """
+        mass = _make_mock_mass()
+        front = _make_member(mass, "front", playback_state=PlaybackState.PLAYING)
+        front.state.group_members = UniqueList(["front", "middle"])
+        _make_member(mass, "middle")
+        _make_member(mass, "back")
+        dog = _make_sync_group(mass, "syncgroup_dog", members=["front", "middle"])
+        everywhere = _make_sync_group(
+            mass, "syncgroup_everywhere", dynamic=False, members=["front", "middle", "back"]
+        )
+        dog._attr_group_members = ["front", "middle"]
+        everywhere._attr_group_members = ["front", "middle", "back"]
+        dog.sync_leader = front
+        dog._update_attributes()
+        new_leader = mass.players.get_player(new_leader_id)
+
+        with (
+            patch.object(SyncGroupPlayer, "update_state"),
+            patch.object(everywhere, "_select_sync_leader", return_value=new_leader),
+        ):
+            await everywhere._form_syncgroup()
+            assert not dog.is_active_session
+            assert dog.playback_state == PlaybackState.IDLE
+
+            mass.players._handle_cmd_stop.reset_mock()
+            mass.players._handle_set_members.reset_mock()
+            await dog.stop()
+
+        mass.players._handle_cmd_stop.assert_not_awaited()
+        mass.players._handle_set_members.assert_not_awaited()
+        assert everywhere.sync_leader is new_leader
+
+    @pytest.mark.parametrize(
+        ("dynamic", "live_members"),
+        [
+            (True, ["front", "middle", "rear"]),
+            # the new group's form already took middle out of the session of the first
+            (True, ["front", "rear"]),
+            (False, ["front", "middle", "rear"]),
+        ],
+    )
+    async def test_a_dynamic_group_with_players_left_plays_on_without_the_taken_ones(
+        self, dynamic: bool, live_members: list[str]
+    ) -> None:
+        """
+        A dynamic group removes the taken players and plays on, a fixed group is released.
+
+        :param dynamic: Whether the first group allows changing its members.
+        :param live_members: The players its leader holds when the new group forms.
+        """
+        mass = _make_mock_mass()
+        front = _make_member(mass, "front", playback_state=PlaybackState.PLAYING)
+        front.state.group_members = UniqueList(live_members)
+        for player_id in ("middle", "rear", "back"):
+            _make_member(mass, player_id)
+        dog = _make_sync_group(
+            mass, "syncgroup_dog", dynamic=dynamic, members=["front", "middle", "rear"]
+        )
+        everywhere = _make_sync_group(
+            mass, "syncgroup_everywhere", dynamic=False, members=["front", "middle", "back"]
+        )
+        dog._attr_group_members = ["front", "middle", "rear"]
+        everywhere._attr_group_members = ["front", "middle", "back"]
+        dog.sync_leader = front
+        dog._update_attributes()
+
+        with (
+            patch.object(SyncGroupPlayer, "update_state"),
+            patch.object(everywhere, "_select_sync_leader", return_value=front),
+        ):
+            await everywhere._form_syncgroup()
+
+        assert dog.is_active_session is dynamic
+        assert dog.sync_leader is not front
+        assert dog._attr_group_members == (["rear"] if dynamic else ["front", "middle", "rear"])
+        assert everywhere.sync_leader is front
+
+
 class TestSetMembersWithABusyLeader:
     """A member change that cannot get the leader's lock leaves the recorded members as they were."""
 

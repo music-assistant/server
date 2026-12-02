@@ -78,21 +78,35 @@
     },
     "enable_icy_metadata": {
       "label": "Try to inject metadata into stream (ICY)",
-      "description": "Try to inject metadata into the stream (ICY) to show track info on the player, even when flow mode is enabled.\n\nThis is called ICY metadata and is what is used by online radio stations to show you what is playing. \n\nBe aware that not all players support this correctly. If you experience issues with playback, try disabling this setting.",
+      "description": "Try to inject metadata into the stream (ICY) to show track info on the player while it plays the queue as a continuous stream.\n\nThis is called ICY metadata and is what is used by online radio stations to show you what is playing. \n\nBe aware that not all players support this correctly. If you experience issues with playback, try disabling this setting.",
       "options": {
         "disabled": "Disabled - do not send ICY metadata",
         "basic": "Profile 1 - basic info",
         "full": "Profile 2 - full info (including image)"
       },
       "option_descriptions": {
-        "disabled": "Don't inject metadata; the player won't show track info during flow mode.",
+        "disabled": "Don't inject metadata; the player won't show track info during a continuous stream.",
         "basic": "Send title and artist only. Lightweight and widely compatible.",
         "full": "Also send album name and cover art. Richer, but some players mishandle it — use Basic if you see playback issues."
       }
     },
-    "flow_mode": {
-      "label": "Enable queue flow mode",
-      "description": "Enable \"flow\" mode where all queue tracks are sent as a continuous audio stream.\nUse for players that do not natively support gapless and/or crossfading or if the player has trouble transitioning between tracks.\nA player without gapless support always uses flow mode while crossfade is enabled, regardless of this setting."
+    "playback_method": {
+      "label": "Playback method",
+      "description": "How Music Assistant hands the tracks of a queue to this player. The default is what works best for this kind of player.",
+      "options": {
+        "track_by_track": "Track by track, started by Music Assistant",
+        "player_queue": "Track by track, queued on the player",
+        "continuous": "Continuous stream"
+      },
+      "option_descriptions": {
+        "track_by_track": "Music Assistant starts each track when the previous one has ended. There is a short silence between tracks and no crossfade. Each track plays in its own sample rate.",
+        "player_queue": "The player gets its next track ahead of time and moves on by itself. The player shows each track and its progress. Gapless and crossfade where the player supports them.",
+        "continuous": "The whole queue as one stream. Gapless and crossfade on every player, and needed for the audio overlay. The player itself may not show which track plays."
+      },
+      "disabled_reasons": {
+        "track_by_track": "Not available for this kind of player.",
+        "player_queue": "This player cannot be handed its next track."
+      }
     },
     "flow_mode_sample_rate": {
       "label": "Flow mode sample rate",
@@ -122,7 +136,7 @@
     },
     "missing_album_artist_action": {
       "label": "Action when a track has no album artist tag",
-      "description": "How to fill in the album artist for tracks with no album artist tag. This affects how those albums are grouped in your library.",
+      "description": "How to fill in the album artist for tracks with no album artist tag. This affects how those albums are grouped in your library. Changing it reads all files of this source again.",
       "options": {
         "track_artist": "Use track artist(s)",
         "various_artists": "Use Various Artists",
@@ -137,6 +151,11 @@
     "propagate_track_genres": {
       "label": "Propagate track genres to albums and artists",
       "description": "Derive album and artist genres from their tracks when the album/artist has no genre metadata of its own. Useful when your files only have genres tagged at track level."
+    },
+    "reread_all_files": {
+      "label": "Read all files again",
+      "description": "Read every file in this folder again in the next sync, instead of only the new and changed ones. Use this when your library does not match your files. On a large library, this can take a long time.",
+      "action_label": "Read all files again"
     },
     "library_sync_album_tracks": {
       "label": "Import album tracks",
@@ -519,6 +538,38 @@
     },
     "default_engine_unavailable": {
       "label": "The default engine is not available. Choose another default engine in the AI settings, or pick an engine here."
+    },
+    "troubleshoot_problem": {
+      "label": "What do you notice?",
+      "options": {
+        "dropouts": "Playback stutters, drops out or stops after a few seconds",
+        "pause_between_tracks": "A pause or stop between tracks",
+        "out_of_sync": "Out of sync with other players or the TV",
+        "provider_error": "It shows an error or does not work",
+        "library_missing": "Something is missing from my library",
+        "album_split": "An album is split up, or shows under the wrong artist",
+        "player_not_found": "My player is not found",
+        "describe": "Troubleshoot with the help of AI",
+        "not_listed": "My problem is not listed, or nothing helped"
+      },
+      "option_descriptions": {
+        "dropouts": "The music skips, has gaps or stops by itself while a track plays.",
+        "pause_between_tracks": "There is silence between tracks, or the player stops after a track and does not continue right away.",
+        "out_of_sync": "It plays a bit ahead of or behind the other players in its group, or the picture on the TV.",
+        "provider_error": "It reports a problem, or it does not start.",
+        "library_missing": "Artists, albums, tracks or other items you expect do not show up in your library.",
+        "album_split": "The tracks of one album show as more than one album, or the album shows under another artist than you expect.",
+        "describe": "Describe the problem in your own words, and your AI engine looks into it.",
+        "not_listed": "Report the problem to the Music Assistant team."
+      }
+    },
+    "troubleshoot_album_split": {
+      "label": "This setting decides the album artist of a track that has no album artist tag, which is what keeps the tracks of an album together. Saving a new value reads all files of this source again, so the albums in your library follow it too. Tagging the files with their album artist is the most reliable fix."
+    }
+  },
+  "config_actions": {
+    "reread_all_files": {
+      "result": "All files of this source are read again in the background. On a large library, this can take a while."
     }
   },
   "config_categories": {
@@ -1422,6 +1473,7 @@
     "invalid_provider_id": "The provider media item identifier is invalid.",
     "retries_exhausted": "Retries exhausted. The operation could not be completed.",
     "resource_temporarily_unavailable": "This resource is temporarily unavailable. Please try again later.",
+    "radio_stream_refused": "The radio station refused the connection ({0}).",
     "provider_permission_denied": "The provider denied this action due to insufficient permissions.",
     "action_unavailable": "This action is currently unavailable.",
     "authentication_required": "Authentication is required.",

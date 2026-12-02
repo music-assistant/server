@@ -60,6 +60,8 @@ SDK_TO_MA_STATE: dict[PlayingStatus, PlaybackState] = {
 POSITION_SLACK = 2
 # seconds after the handover the time check ends, so an early app seek can't keep it armed
 POSITION_CHECK_TIMEOUT = 10
+# seconds after the device asked for its file again that its position is read back
+FILE_REQUEST_SYNC_DELAY = 1
 
 # seconds to wait after a first follower join for the firmware to restart the leader's stream
 JOIN_RESTART_TIMEOUT = 2
@@ -151,6 +153,8 @@ class WiimPlayer(PlayerProtocol):
         self._ma_stream_uri: str | None = None
         # the stream URL MA last handed the device and the monotonic time it did so
         self._ma_stream_sent: tuple[str, float] | None = None
+        # the metadata of the file MA last handed the device, while its start is to be checked
+        self._unchecked_file_metadata: str | None = None
         self._join_restart_watch: _JoinRestartWatch | None = None
         self._pending_join_resume: _JoinRestartWatch | None = None
         self._native_groups: NativeGroupCoordinator = provider.native_groups
@@ -160,6 +164,7 @@ class WiimPlayer(PlayerProtocol):
         # the firmware lifts the mute on any volume command, so a level set while muted
         # is held here and only sent at the unmute
         self._volume_while_muted: int | None = None
+        self._position_sync_task_id = f"wiim_sync_position_{protocol_id}"
 
     @property
     def device(self) -> WiimDevice:
@@ -176,6 +181,11 @@ class WiimPlayer(PlayerProtocol):
     def supported_features(self) -> set[PlayerFeature]:
         """Return the supported features of the player."""
         return self._attr_supported_features
+
+    @property
+    def fetches_files(self) -> bool:
+        """Return True: the device pauses, resumes and seeks by asking for a part of a track."""
+        return True
 
     @property
     def default_playback_quality(self) -> PlaybackQuality:
@@ -286,6 +296,7 @@ class WiimPlayer(PlayerProtocol):
     async def on_detach(self) -> None:
         """Handle logic when the protocol is detached from its player."""
         await super().on_detach()
+        self.mass.cancel_timer(self._position_sync_task_id)
         if (connect_task := self._connect_task) is not None:
             self._connect_task = None
             connect_task.cancel()
@@ -326,9 +337,8 @@ class WiimPlayer(PlayerProtocol):
         """Play media command."""
         self._drop_join_restart_resume()
         stream_url = await self.mass.streams.resolve_stream_url(self.protocol_id, media)
-        didl_metadata = create_didl_metadata(
-            media, stream_url, self.mass.streams.stream_url_serves_as_file(stream_url)
-        )
+        serves_as_file = self.mass.streams.stream_url_serves_as_file(stream_url)
+        didl_metadata = create_didl_metadata(media, stream_url, serves_as_file)
         self.set_current_media(
             uri=stream_url,
             title=media.title,
@@ -343,6 +353,7 @@ class WiimPlayer(PlayerProtocol):
         self._attr_elapsed_time_last_updated = time.time()
         self._ma_stream_uri = stream_url
         self._ma_stream_sent = (stream_url, time.monotonic())
+        self._unchecked_file_metadata = didl_metadata if serves_as_file else None
         try:
             await self.device.async_play(uri=stream_url, metadata=didl_metadata)
         except WiimException as err:
@@ -400,6 +411,7 @@ class WiimPlayer(PlayerProtocol):
         self._attr_active_source = None
         self._attr_current_media = None
         self._ma_stream_uri = None
+        self._unchecked_file_metadata = None
         try:
             await self.device.async_stop()
         except WiimException as err:
@@ -415,6 +427,14 @@ class WiimPlayer(PlayerProtocol):
             await self.device.async_seek(position)
         except WiimException as err:
             self._handle_command_error("seek", err)
+
+    def on_file_requested_again(self) -> None:
+        """Read the position back after the device resumed or seeked by itself."""
+        # the device sends no event for a seek of its own, which would leave the old position
+        # on display until the next poll
+        self.mass.call_later(
+            FILE_REQUEST_SYNC_DELAY, self._sync_position, task_id=self._position_sync_task_id
+        )
 
     async def volume_set(self, volume_level: int) -> None:
         """Handle VOLUME_SET command on the player."""
@@ -801,9 +821,16 @@ class WiimPlayer(PlayerProtocol):
             and self._ma_stream_sent is not None
             and media.uri == self._ma_stream_sent[0]
         ):
+            stream_url, sent_at = self._ma_stream_sent
+            since_sent = time.monotonic() - sent_at
+            # a file the device has yet to load is reported as being at its end
+            if media.position != media.duration and await self._hand_over_file_again(
+                stream_url, media.position, since_sent
+            ):
+                self._update_ma_state_from_sdk_cache()
+                return
             # While loading our stream the device can report it at the position it last played,
             # further than the stream can have played since we handed it over.
-            since_sent = time.monotonic() - self._ma_stream_sent[1]
             if since_sent < POSITION_CHECK_TIMEOUT and media.position > since_sent + POSITION_SLACK:
                 self._update_ma_state_from_sdk_cache()
                 return
@@ -824,6 +851,39 @@ class WiimPlayer(PlayerProtocol):
             self._attr_elapsed_time = media.position
             self._attr_elapsed_time_last_updated = time.time()
         self._update_ma_state_from_sdk_cache()
+
+    async def _hand_over_file_again(
+        self, stream_url: str, position: int, since_sent: float
+    ) -> bool:
+        """
+        Hand the device its file again when it does not load it at its first byte.
+
+        The start of a file is checked until the device plays it or got it a second time.
+
+        :param stream_url: The URL of the stream MA handed the device, which it reports.
+        :param position: The position in seconds the device reports for that stream.
+        :param since_sent: Seconds since MA handed the device the stream.
+        :return: Whether the file was handed over again.
+        """
+        metadata = self._unchecked_file_metadata
+        if metadata is None:
+            return False
+        if position <= since_sent:
+            if self.device.playing_status == PlayingStatus.PLAYING:
+                self._unchecked_file_metadata = None
+            return False
+        # The firmware loads a new stream where an earlier seek on the device went, and drops
+        # it when that is past its end. It does so once, so a second handover starts right.
+        self.logger.debug(
+            "%s loads its new stream at %s s, handing it over again", self._attr_name, position
+        )
+        self._unchecked_file_metadata = None
+        self._ma_stream_sent = (stream_url, time.monotonic())
+        try:
+            await self.device.async_play(uri=stream_url, metadata=metadata)
+        except WiimException as err:
+            self._handle_command_error("play_media", err)
+        return True
 
     def _handle_command_error(self, action: str, err: WiimException) -> None:
         """Handle a command error by logging and refreshing state."""

@@ -96,11 +96,6 @@ class BluesoundPlayer(PlayerProtocol):
         self._attr_can_group_with = {provider.instance_id}
 
     @property
-    def requires_flow_mode(self) -> bool:
-        """Return if the player requires flow mode."""
-        return True
-
-    @property
     def requires_content_length(self) -> bool:
         """Return if the player needs a Content-Length on a stream that has no length."""
         # BluOS keeps looping the audio without one
