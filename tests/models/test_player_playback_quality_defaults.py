@@ -59,8 +59,8 @@ DEFAULTS: list[Any] = [
     pytest.param(AirPlayControlPlayer, {}, LOSSLESS, *[ContentType.ALAC] * 4, id="airplay_control"),
     pytest.param(GenericAirPlayPlayer, {}, LOSSLESS, *[ContentType.ALAC] * 4, id="airplay_generic"),
     pytest.param(AirPlaySpeaker, {}, LOSSLESS, *[ContentType.ALAC] * 4, id="airplay_speaker"),
-    pytest.param(AlexaPlayer, {}, COMPRESSED, MP3, MP3, MP3, MP3, id="alexa"),
-    pytest.param(AmpliPiZonePlayer, {}, COMPRESSED, MP3, MP3, MP3, MP3, id="amplipi"),
+    pytest.param(AlexaPlayer, {}, UNCOMPRESSED, WAV, WAV, MP3, WAV, id="alexa"),
+    pytest.param(AmpliPiZonePlayer, {}, UNCOMPRESSED, WAV, WAV, MP3, WAV, id="amplipi"),
     pytest.param(BluesoundPlayer, {}, UNCOMPRESSED, WAV, WAV, MP3, WAV, id="bluesound"),
     pytest.param(BoseSoundTouchPlayer, {}, COMPRESSED, MP3, MP3, MP3, MP3, id="bose_soundtouch"),
     pytest.param(ChromecastPlayer, {}, COMPRESSED, MP3, MP3, MP3, WAV, id="chromecast"),
@@ -90,7 +90,7 @@ DEFAULTS: list[Any] = [
     pytest.param(MPDPlayer, {}, COMPRESSED, MP3, MP3, MP3, WAV, id="mpd"),
     pytest.param(MSXPlayer, {}, COMPRESSED, MP3, MP3, MP3, MP3, id="msx_bridge"),
     pytest.param(MusicCastPlayer, {}, UNCOMPRESSED, WAV, WAV, MP3, WAV, id="musiccast"),
-    pytest.param(RaumfeldPlayer, {}, COMPRESSED, MP3, MP3, MP3, MP3, id="raumfeld"),
+    pytest.param(RaumfeldPlayer, {}, UNCOMPRESSED, WAV, WAV, MP3, WAV, id="raumfeld"),
     pytest.param(MediaAssistantPlayer, {}, UNCOMPRESSED, WAV, WAV, MP3, WAV, id="roku"),
     pytest.param(WamPlayer, {}, UNCOMPRESSED, WAV, WAV, MP3, WAV, id="samsung_wam"),
     # a Sendspin client declares its own formats; without a connected client there are none
@@ -174,9 +174,9 @@ def test_default_playback_quality(
 @pytest.mark.parametrize(
     ("protocol_class", "stored", "codec"),
     [
-        (AlexaPlayer, "lossless_uncompressed", WAV),
+        (AlexaPlayer, "compressed", MP3),
         (AmpliPiZonePlayer, "lossless_compressed", FLAC),
-        (RaumfeldPlayer, "lossless_uncompressed", WAV),
+        (RaumfeldPlayer, "lossless_compressed", FLAC),
         (BluesoundPlayer, "lossless_compressed", FLAC),
         (MediaAssistantPlayer, "compressed", MP3),
         (WamPlayer, "lossless_compressed", FLAC),

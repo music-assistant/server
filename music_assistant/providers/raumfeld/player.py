@@ -31,7 +31,6 @@ from music_assistant.constants import (
     CONF_SAMPLE_RATES,
     EXTERNAL_PAUSE_IDLE_TIMEOUT,
     PlaybackMethod,
-    PlaybackQuality,
 )
 from music_assistant.helpers.upnp import create_didl_metadata
 from music_assistant.models.player_protocol import PlayerProtocol
@@ -391,13 +390,6 @@ class RaumfeldPlayer(PlayerProtocol):
         # its own stream there is a gap between tracks, but the Raumfeld app then shows each
         # track's own elapsed time and duration.
         return PlaybackMethod.CONTINUOUS
-
-    @property
-    def default_playback_quality(self) -> PlaybackQuality:
-        """Return the playback quality level to use when the user picked none."""
-        # the continuous stream has no length: WAV in it would run into the 4 GB limit of
-        # the format after some hours
-        return PlaybackQuality.COMPRESSED
 
     async def get_config_entries(self) -> list[ConfigEntry]:
         """Return the player-specific config entries (sample-rate / bit-depth options)."""

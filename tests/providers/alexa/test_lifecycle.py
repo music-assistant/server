@@ -132,7 +132,7 @@ async def test_a_new_echo_streams_in_the_codec_of_its_own_record(scenario: Scena
     assert protocol.player is not None
     player_id = protocol.player.player_id
     await scenario.mass.config.save_protocol_config(
-        PROTOCOL_ID, {CONF_PLAYBACK_QUALITY: "lossless_compressed"}
+        PROTOCOL_ID, {CONF_PLAYBACK_QUALITY: "compressed"}
     )
     await scenario.mass.players.unregister(PROTOCOL_ID)
     await scenario.mass.players.register(protocol)
@@ -146,5 +146,5 @@ async def test_a_new_echo_streams_in_the_codec_of_its_own_record(scenario: Scena
 
     stream_url = await scenario.mass.streams.resolve_stream_url(PROTOCOL_ID, media)
 
-    assert stream_url.endswith(".flac")
+    assert stream_url.endswith(".mp3")
     assert scenario.mass.config.get_player_value(player_id, CONF_PLAYBACK_QUALITY) is None

@@ -28,7 +28,7 @@ from music_assistant_models.enums import (
 from music_assistant_models.errors import ActionUnavailable
 from music_assistant_models.player import DeviceInfo, PlayerMedia
 
-from music_assistant.constants import CONF_PASSWORD, CONF_USERNAME, PlaybackQuality
+from music_assistant.constants import CONF_PASSWORD, CONF_USERNAME
 from music_assistant.helpers.util import lock
 from music_assistant.models.player_protocol import PlayerProtocol
 from music_assistant.models.player_provider import PlayerProvider
@@ -335,13 +335,6 @@ class AlexaPlayer(PlayerProtocol):
         """Get the AlexaAPI instance for this player."""
         provider = cast("AlexaProvider", self.provider)
         return AlexaAPI(self.device, provider.login)
-
-    @property
-    def default_playback_quality(self) -> PlaybackQuality:
-        """Return the playback quality level to use when the user picked none."""
-        # one continuous stream without a length: WAV in it would run into the 4 GB limit
-        # of the format after some hours
-        return PlaybackQuality.COMPRESSED
 
     async def stop(self) -> None:
         """Handle STOP command on the player."""
