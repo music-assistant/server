@@ -624,6 +624,11 @@ the player whose settings hold it (the leader, for a group); switching off alway
 refuses its own features through it too, with texts of its own. A queue that has crossfade on where
 it cannot play keeps the setting and plays without crossfade.
 
+The queue's `crossfade_available` tells clients whether switching crossfade on would be accepted,
+by the same rule. It is derived at runtime, not cached, and refreshed (with a queue update when it
+changes) on every update of the queue's player and whenever a player config is saved, which covers
+a changed playback method of a group's leader.
+
 ## Future Direction
 
 The per-queue state that used to live in a pile of parallel `queue_id`-keyed dictionaries on the
