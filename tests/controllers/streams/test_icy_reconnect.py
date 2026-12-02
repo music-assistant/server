@@ -13,7 +13,6 @@ from music_assistant_models.enums import ContentType, MediaType, StreamType
 from music_assistant_models.errors import (
     InvalidDataError,
     MediaNotFoundError,
-    ProviderPermissionDenied,
     RetriesExhausted,
 )
 from music_assistant_models.media_items import AudioFormat
@@ -21,7 +20,7 @@ from music_assistant_models.streamdetails import MultiPartPath, StreamDetails
 
 from music_assistant.constants import RADIO_STREAM_READ_TIMEOUT, STREAM_STALL_TIMEOUT
 from music_assistant.controllers.streams.audio import StreamsAudio
-from music_assistant.controllers.streams.errors import RadioStationFullError
+from music_assistant.controllers.streams.errors import RadioStreamRefusedError
 
 _META_INT = 4
 
@@ -322,7 +321,7 @@ async def test_icy_failover_raises_when_all_mirrors_fail(monkeypatch: pytest.Mon
         MultiPartPath(path="http://a.test/stream"),
         MultiPartPath(path="http://b.test/stream"),
     ]
-    with pytest.raises(ProviderPermissionDenied):
+    with pytest.raises(RadioStreamRefusedError):
         async for _chunk in audio.get_reconnecting_icy_radio_stream(
             mirrors, _radio_streamdetails()
         ):
@@ -366,39 +365,28 @@ def _refused_connection(reason: str) -> _FakeConnCtx:
 
 
 @pytest.mark.asyncio
-async def test_icy_stream_reports_a_full_station(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A station that has no room for another listener asks the user to try again later."""
-    audio = StreamsAudio(MagicMock())
-    monkeypatch.setattr(
-        audio,
-        "_connect_radio_stream",
-        lambda *_a, **_k: _refused_connection("Too many clients connected"),
-    )
-
-    with pytest.raises(RadioStationFullError) as exc_info:
-        async for _chunk in audio.get_icy_radio_stream(
-            "http://example.test/radio.mp3", _radio_streamdetails()
-        ):
-            pass
-
-    assert exc_info.value.translation_key == "radio_station_full"
-
-
-@pytest.mark.asyncio
-async def test_icy_stream_other_refusal_is_still_access_denied(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize(
+    ("reason", "shown"),
+    [("Too many clients connected", "403 Too many clients connected"), ("", "403")],
+    ids=["full_station", "no_reason_given"],
+)
+async def test_icy_stream_passes_the_refusal_on(
+    monkeypatch: pytest.MonkeyPatch, reason: str, shown: str
 ) -> None:
-    """A 403 for any other reason is still reported as access denied."""
+    """A station refusing the connection passes its answer on to the user."""
     audio = StreamsAudio(MagicMock())
     monkeypatch.setattr(
-        audio, "_connect_radio_stream", lambda *_a, **_k: _refused_connection("Forbidden")
+        audio, "_connect_radio_stream", lambda *_a, **_k: _refused_connection(reason)
     )
 
-    with pytest.raises(ProviderPermissionDenied):
+    with pytest.raises(RadioStreamRefusedError) as exc_info:
         async for _chunk in audio.get_icy_radio_stream(
             "http://example.test/radio.mp3", _radio_streamdetails()
         ):
             pass
+
+    assert exc_info.value.translation_key == "radio_stream_refused"
+    assert exc_info.value.translation_args == [shown]
 
 
 @pytest.mark.asyncio
@@ -427,30 +415,25 @@ async def test_icy_failover_when_a_mirror_is_full(monkeypatch: pytest.MonkeyPatc
 
 
 @pytest.mark.asyncio
-async def test_radio_stream_reports_a_full_station(monkeypatch: pytest.MonkeyPatch) -> None:
-    """An Ogg station that has no room for another listener asks the user to try again later."""
-    audio = StreamsAudio(MagicMock())
-    monkeypatch.setattr(
-        audio,
-        "_connect_radio_stream",
-        lambda *_a, **_k: _refused_connection("Too many clients connected"),
-    )
-
-    with pytest.raises(RadioStationFullError):
-        async for _chunk in audio.get_reconnecting_radio_stream("http://example.test/radio.ogg"):
-            pass
-
-
-@pytest.mark.asyncio
-async def test_radio_stream_other_refusal_is_access_denied(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize(
+    ("reason", "shown"),
+    [
+        ("Too many clients connected", "403 Too many clients connected"),
+        ("Forbidden", "403 Forbidden"),
+    ],
+    ids=["full_station", "forbidden"],
+)
+async def test_radio_stream_passes_the_refusal_on(
+    monkeypatch: pytest.MonkeyPatch, reason: str, shown: str
 ) -> None:
-    """An Ogg station refusing for any other reason is reported as access denied."""
+    """An Ogg station refusing the connection passes its answer on to the user."""
     audio = StreamsAudio(MagicMock())
     monkeypatch.setattr(
-        audio, "_connect_radio_stream", lambda *_a, **_k: _refused_connection("Forbidden")
+        audio, "_connect_radio_stream", lambda *_a, **_k: _refused_connection(reason)
     )
 
-    with pytest.raises(ProviderPermissionDenied):
+    with pytest.raises(RadioStreamRefusedError) as exc_info:
         async for _chunk in audio.get_reconnecting_radio_stream("http://example.test/radio.ogg"):
             pass
+
+    assert exc_info.value.translation_args == [shown]
