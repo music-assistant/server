@@ -13,7 +13,6 @@ from music_assistant_models.translations import TRANSLATION_RESOLVER
 from music_assistant.constants import (
     CONF_ENABLE_ICY_METADATA,
     CONF_ENTRY_CROSSFADE_DIFFERENT_SAMPLE_RATES,
-    CONF_FLOW_MODE_SAMPLE_RATE,
     CONF_PLAYBACK_METHOD,
     CONF_PLAYBACK_QUALITY,
     PlaybackMethod,
@@ -188,10 +187,12 @@ async def test_continuous_stream_entries_depend_on_the_playback_method(
     )
     continuous = PlaybackMethod.CONTINUOUS.value
 
-    for key in (CONF_FLOW_MODE_SAMPLE_RATE, CONF_ENABLE_ICY_METADATA):
-        entry = _entry(entries, key)
-        assert entry is not None
-        assert (entry.depends_on, entry.depends_on_value) == (CONF_PLAYBACK_METHOD, continuous)
+    icy_metadata = _entry(entries, CONF_ENABLE_ICY_METADATA)
+    assert icy_metadata is not None
+    assert (icy_metadata.depends_on, icy_metadata.depends_on_value) == (
+        CONF_PLAYBACK_METHOD,
+        continuous,
+    )
     crossfade = _entry(entries, CONF_ENTRY_CROSSFADE_DIFFERENT_SAMPLE_RATES.key)
     assert crossfade is not None
     assert (crossfade.depends_on, crossfade.depends_on_value_not) == (
@@ -199,6 +200,8 @@ async def test_continuous_stream_entries_depend_on_the_playback_method(
         continuous,
     )
     assert _entry(entries, "flow_mode") is None
+    # a continuous stream keeps the sample rate of its first track, without a setting
+    assert _entry(entries, "flow_mode_sample_rate") is None
 
 
 @pytest.mark.parametrize(

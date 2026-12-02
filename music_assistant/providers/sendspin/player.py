@@ -6,7 +6,6 @@ import asyncio
 import time
 from collections.abc import Callable, Iterable
 from contextlib import suppress
-from copy import deepcopy
 from dataclasses import replace
 from io import BytesIO
 from typing import TYPE_CHECKING, Any, ClassVar, cast
@@ -95,7 +94,6 @@ from music_assistant.constants import (
     ATTR_ANNOUNCEMENT_IN_PROGRESS,
     CONF_ALLOW_AUDIO_ANALYSIS,
     CONF_ENTRY_CROSSFADE_DIFFERENT_SAMPLE_RATES,
-    CONF_ENTRY_FLOW_MODE_SAMPLE_RATE,
     CONF_PLAYBACK_QUALITY,
     PlaybackMethod,
     PlaybackQuality,
@@ -1853,9 +1851,9 @@ class SendspinPlayer(SendspinBasePlayer):
         """
         Match the Sendspin format to the sample rate of the item the session sends.
 
-        The rate follows the player's sample rate setting for that item, in the codec of its
-        playback quality setting. Without an item, the client plays its own first format in
-        that codec.
+        The rate is that of the item, snapped to a rate the player plays, in the codec of its
+        playback quality setting; a later item switches it only up, to a higher rate. Without
+        an item, the client plays its own first format in that codec.
 
         :param item_streamdetails: Stream details of the item the session sends, if any.
         :param crossfade_enabled: Whether the session blends the audio of its items.
@@ -1879,9 +1877,7 @@ class SendspinPlayer(SendspinBasePlayer):
             )
             sample_rate = pcm_format.sample_rate
             if later_item and self._session_sample_rate is not None:
-                sample_rate = later_item_sample_rate(
-                    self.config, sample_rate, self._session_sample_rate
-                )
+                sample_rate = later_item_sample_rate(sample_rate, self._session_sample_rate)
             self._session_sample_rate = sample_rate
             # the codec only stands for a lossless one here
             output_format = await self.mass.streams.audio.get_output_format(
@@ -2263,11 +2259,6 @@ class SendspinPlayer(SendspinBasePlayer):
             quality_entry = create_playback_quality_config_entry(self)
             quality_entry.requires_reload = False
             entries.append(quality_entry)
-            # the format follows the session sample rate picked by this setting
-            sample_rate_entry = deepcopy(CONF_ENTRY_FLOW_MODE_SAMPLE_RATE)
-            sample_rate_entry.depends_on = None
-            sample_rate_entry.depends_on_value = None
-            entries.append(sample_rate_entry)
         entries.append(_CROSSFADE_DIFFERENT_SAMPLE_RATES_HIDDEN)
 
         if self.supports_static_delay:

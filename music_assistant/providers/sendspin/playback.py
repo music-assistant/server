@@ -19,12 +19,7 @@ from music_assistant_models.enums import ContentType, MediaType, SpeakerChannel
 from music_assistant_models.errors import MusicAssistantError
 from music_assistant_models.media_items.audio_format import AudioFormat
 
-from music_assistant.constants import (
-    CONF_FLOW_MODE_SAMPLE_RATE,
-    FLOW_MODE_SAMPLE_RATE_BIT_PERFECT,
-    FLOW_MODE_SAMPLE_RATE_SMART,
-    PlaybackMethod,
-)
+from music_assistant.constants import PlaybackMethod
 from music_assistant.controllers.streams.audio import overlay_mixed_in
 from music_assistant.controllers.streams.audio_processing import get_media_session_id
 from music_assistant.helpers.audio import arriving_audio_format, iter_pcm_slices, resample_pcm_audio
@@ -41,9 +36,8 @@ from music_assistant.providers.sendspin.bridge_role import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, Awaitable, Callable, Coroutine, Iterable
+    from collections.abc import AsyncGenerator, Coroutine, Iterable
 
-    from music_assistant_models.config_entries import PlayerConfig
     from music_assistant_models.streamdetails import StreamDetails
 
     from music_assistant.controllers.streams.audio_processing import AudioOutputPlan
@@ -974,7 +968,6 @@ class SendspinPlaybackSession:
                 [client.client_id for client in self.player.api.group.clients]
             )
             self._pcm_format, self._sendspin_pcm_format = self._select_session_pcm_formats()
-            flow_restart = self._flow_restart_of_this_playback()
             self._queue_id = media.source_id
             self._queue_session_id = get_media_session_id(media)
             self._pipeline_config_cache.clear()
@@ -1129,7 +1122,6 @@ class SendspinPlaybackSession:
                         item_media,
                         self._pcm_format,
                         self.player.protocol_id,
-                        flow_restart=flow_restart,
                     )
                 )
                 async for chunk in audio_source:
@@ -2067,40 +2059,9 @@ class SendspinPlaybackSession:
         :param streamdetails: Stream details of the item.
         """
         return later_item_sample_rate(
-            self.player.config,
             await self.get_session_sample_rate(streamdetails),
             self._pcm_format.sample_rate,
         )
-
-    def _flow_restart_of_this_playback(self) -> Callable[[StreamDetails], Awaitable[bool]]:
-        """
-        Return what tells the flow stream of the running playback whether it restarts for an item.
-
-        It restarts when a session starting with the item would run at a higher rate, or at
-        another rate while the leader of the group as it is then plays bit-perfect. Call from
-        the playback task. Once that playback has ended the answer is no, so a flow that is
-        being torn down plays out.
-        """
-        playback_task = asyncio.current_task()
-        stream_rate = self._pcm_format.sample_rate
-
-        async def _flow_restart(streamdetails: StreamDetails) -> bool:
-            if (
-                playback_task is None
-                or playback_task.done()
-                or self.playback_task is not playback_task
-            ):
-                return False
-            sample_rate = await self.get_session_sample_rate(streamdetails)
-            # a fixed sample rate setting fixes only the leader's own output
-            leader_mode = self.player.config.get_value(
-                CONF_FLOW_MODE_SAMPLE_RATE, FLOW_MODE_SAMPLE_RATE_SMART
-            )
-            if leader_mode == FLOW_MODE_SAMPLE_RATE_BIT_PERFECT:
-                return sample_rate != stream_rate
-            return sample_rate > stream_rate
-
-        return _flow_restart
 
     def _pick_session_sample_rate(self, source_rate: int, member_rates: list[int]) -> int:
         """
@@ -2490,20 +2451,13 @@ class SendspinPlaybackSession:
         return group_media is not None and self._is_live_source(group_media)
 
 
-def later_item_sample_rate(config: PlayerConfig, sample_rate: int, session_sample_rate: int) -> int:
+def later_item_sample_rate(sample_rate: int, session_sample_rate: int) -> int:
     """
-    Return the sample rate a session plays a later item at, per a player's sample rate setting.
+    Return the sample rate a session plays a later item at: it switches only up, to a higher rate.
 
-    :param config: The config of the player whose setting applies.
     :param sample_rate: The rate a session starting with the item would play at.
     :param session_sample_rate: The rate the session plays at now.
     """
-    if (
-        config.get_value(CONF_FLOW_MODE_SAMPLE_RATE, FLOW_MODE_SAMPLE_RATE_SMART)
-        != FLOW_MODE_SAMPLE_RATE_SMART
-    ):
-        return sample_rate
-    # smart switches a session only up, to a higher-rate item
     return max(sample_rate, session_sample_rate)
 
 

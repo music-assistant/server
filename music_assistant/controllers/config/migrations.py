@@ -128,6 +128,9 @@ LEGACY_PREFER_WAV_FOR_LIVE_SOURCES_KEY = "prefer_wav_for_live_sources"
 # removed player flow mode switch, only referenced by its migration
 LEGACY_FLOW_MODE_KEY = "flow_mode"
 
+# removed player flow mode sample rate config key, only referenced by its migration
+LEGACY_FLOW_MODE_SAMPLE_RATE_KEY = "flow_mode_sample_rate"
+
 # domains of the removed builtin providers, whose stored configs nothing can load anymore
 RETIRED_BUILTIN_PROVIDER_DOMAINS = ("builtin_player", "universal_player", "sendspin_source")
 
@@ -809,6 +812,12 @@ async def migrate(data: dict[str, Any]) -> bool:  # noqa: C901, PLR0912, PLR0915
     if _migrate_smart_fades_below_recommended(data):
         changed = True
 
+    # Drop the stored value of the removed flow mode sample rate setting from every player and
+    # protocol: a continuous stream keeps the sample rate of its first track.
+    # TODO: remove after 2.13 release
+    if _migrate_drop_flow_mode_sample_rate(data):
+        changed = True
+
     return changed
 
 
@@ -1384,6 +1393,14 @@ def _migrate_drop_ugp_output_format(data: dict[str, Any]) -> bool:
     changed = _drop_player_setting(data, LEGACY_UGP_OUTPUT_FORMAT_KEY)
     if changed:
         LOGGER.info("Dropped the removed output format from the universal group configuration(s)")
+    return changed
+
+
+def _migrate_drop_flow_mode_sample_rate(data: dict[str, Any]) -> bool:
+    """Drop the stored value of the removed flow mode sample rate setting from every player."""
+    changed = _drop_player_setting(data, LEGACY_FLOW_MODE_SAMPLE_RATE_KEY)
+    if changed:
+        LOGGER.info("Dropped the removed flow mode sample rate from the player configuration(s)")
     return changed
 
 
