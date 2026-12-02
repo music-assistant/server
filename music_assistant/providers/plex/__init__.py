@@ -80,7 +80,7 @@ from music_assistant.constants import (
 from music_assistant.controllers.cache import use_cache
 from music_assistant.controllers.tasks.context import report_current_task_failure
 from music_assistant.helpers.compare import compare_strings
-from music_assistant.helpers.playlists import validate_playlist_block_move
+from music_assistant.helpers.playlists import playlist_block_move_steps
 from music_assistant.helpers.tags import async_parse_tags, clean_mbid
 from music_assistant.helpers.util import parse_title_and_version
 from music_assistant.models.music_provider import MusicProvider
@@ -1293,28 +1293,19 @@ class PlexProvider(RecommendationPayloadMixin, MusicProvider):
         plex_playlist, entries = await self._get_editable_playlist_entries(prov_playlist_id)
         if to_position is None:
             to_position = len(entries) - len(positions) + 1
-        selected = validate_playlist_block_move(len(entries), positions, to_position)
-        chosen = set(selected)
-        # Entries are tracked by their original position. Each selected entry goes right
-        # after the one that precedes it in the result: the entry before the block, then
-        # the entry moved before it. That is one request per entry that is out of place.
-        current = list(range(1, len(entries) + 1))
-        rest = [position for position in current if position not in chosen]
-        previous = rest[to_position - 2] if to_position > 1 else None
-        for position in selected:
-            source = current.index(position)
-            current.pop(source)
-            target = 0 if previous is None else current.index(previous) + 1
-            current.insert(target, position)
-            if target != source:
-                # Plex puts an entry at the top when it is not told what to put it after
-                move_key = f"{plex_playlist.key}/items/{entries[position - 1].playlistItemID}/move"
-                if previous is not None:
-                    move_key += f"?after={entries[previous - 1].playlistItemID}"
-                await self._run_async(
-                    self._plex_server.query, move_key, method=self._plex_server._session.put
-                )
-            previous = position
+        order = list(entries)
+        for from_position, step_to_position in playlist_block_move_steps(
+            len(entries), positions, to_position
+        ):
+            entry = order.pop(from_position - 1)
+            order.insert(step_to_position - 1, entry)
+            # Plex puts an entry at the top when it is not told what to put it after
+            move_key = f"{plex_playlist.key}/items/{entry.playlistItemID}/move"
+            if step_to_position > 1:
+                move_key += f"?after={order[step_to_position - 2].playlistItemID}"
+            await self._run_async(
+                self._plex_server.query, move_key, method=self._plex_server._session.put
+            )
 
     def _get_library_type(self) -> str:
         """Return the configured library type, defaulting to music."""
