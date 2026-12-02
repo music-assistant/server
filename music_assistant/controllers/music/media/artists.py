@@ -6,7 +6,7 @@ import asyncio
 import contextlib
 import logging
 import weakref
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from itertools import zip_longest
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple, cast, overload
 from urllib.parse import urlencode
@@ -62,6 +62,7 @@ from music_assistant.controllers.music.constants import (
     MATCH_SEARCH_LIMIT,
     SIMILAR_ITEMS_LIMIT,
 )
+from music_assistant.controllers.music.favorites import with_user_favorites
 from music_assistant.controllers.music.helpers import (
     metadata_for_update,
     provider_mappings_for_update,
@@ -471,7 +472,22 @@ class ArtistsController(MediaControllerBase[Artist]):
             or not provider.supports_feature(ProviderFeature.ARTIST_PLAYLISTS)
         ):
             return []
-        return (await provider.get_artist_playlists(item_id))[:100]
+        playlists = (await provider.get_artist_playlists(item_id))[:100]
+        library = self.mass.music.playlists
+        library_items = await library.get_library_items_by_prov_id(
+            provider_instance=provider.instance_id,
+            provider_item_ids=[playlist.item_id for playlist in playlists],
+        )
+        by_source_id = {
+            mapping.item_id: item
+            for item in library_items
+            if library.visible_to_caller(item)
+            for mapping in item.provider_mappings
+            if mapping.provider_instance == provider.instance_id and mapping.in_library
+        }
+        # The provider results can be cached and reused for other users.
+        items = [by_source_id.get(playlist.item_id) or replace(playlist) for playlist in playlists]
+        return await with_user_favorites(self.mass, get_current_user(), items)
 
     async def albums(  # noqa: PLR0913
         self,
