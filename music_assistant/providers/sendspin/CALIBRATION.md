@@ -273,6 +273,12 @@ measurement, and if it was not, it is gone. What only a device's own firmware kn
 about is neither readable nor removable, and stays inside the arrival that was
 measured.
 
+**All speakers that play together belong in one run.** The delays of a run are
+normalised to the earliest speaker of that run, and nothing ties that reference to
+the one of an earlier run. Calibrating a new speaker together with only one of an
+already calibrated group gives that one a delay against the new speaker, and so
+moves it away from the rest of its group.
+
 Every member of the session must be measured. Correcting a subset would leave the
 rest normalised against a different baseline, which is worse than not correcting at
 all, so a partial result is refused. A measurement that is not a finite number, or
