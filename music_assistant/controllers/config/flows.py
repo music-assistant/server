@@ -22,6 +22,7 @@ from music_assistant_models.enums import (
 from music_assistant_models.errors import (
     ActionUnavailable,
     InsufficientPermissions,
+    InvalidDataError,
     SetupFailedError,
 )
 from music_assistant_models.setup_flow import SetupFlowStep
@@ -29,10 +30,15 @@ from music_assistant_models.setup_flow import SetupFlowStep
 from music_assistant.constants import CONF_PLAYER_PROTOCOLS, CONF_PROVIDERS
 from music_assistant.controllers.config.helpers import _AUTH_ERROR_CODES
 from music_assistant.controllers.config.troubleshoot import (
-    REPORT_STEP_ID,
-    get_group_leader_values,
-    run_player_troubleshooter,
+    may_troubleshoot_players,
+    run_troubleshooter,
 )
+from music_assistant.controllers.config.troubleshoot.helpers import (
+    PLAYER_SAVED_STEP_ID,
+    PROVIDER_SAVED_STEP_ID,
+    TRANSLATION_OWNER,
+)
+from music_assistant.controllers.config.troubleshoot.player import get_group_leader_values
 from music_assistant.helpers.api import api_command
 from music_assistant.helpers.util import import_module_in_thread, load_provider_module
 from music_assistant.models.setup_flow import (
@@ -71,8 +77,9 @@ FLOW_ABORT_CLEANUP_TIMEOUT = 10
 class SetupFlowAccess:
     """Who may receive the steps of a setup flow and interact with it."""
 
-    # required_scope: the scope the starting command required
-    required_scope: Scope
+    # required_scope: the scope the starting command required, or the scopes of which it
+    # required one
+    required_scope: Scope | tuple[Scope, ...]
     # owner_user_id: the user who started the flow; None when the server started it
     owner_user_id: str | None = None
 
@@ -155,6 +162,13 @@ class SetupFlowMixin:
         async def save_player_config(  # noqa: D102
             self, player_id: str, values: dict[str, ConfigValueType]
         ) -> Any: ...
+
+        async def save_provider_config(  # noqa: D102
+            self,
+            provider_domain: str,
+            values: dict[str, ConfigValueType],
+            instance_id: str | None = None,
+        ) -> ProviderConfig: ...
 
         async def _create_provider_instance(
             self,
@@ -343,37 +357,83 @@ class SetupFlowMixin:
             FlowStepType.ABORT, player.translation_owner, reason="nothing_to_configure"
         )
 
-    @api_command("config/players/troubleshoot", required_scope=Scope.CONFIG_PLAYERS_WRITE)
+    @api_command(
+        "config/troubleshoot",
+        required_scope=(Scope.CONFIG_PROVIDERS_OWN, Scope.CONFIG_PLAYERS_WRITE),
+    )
+    async def troubleshoot(
+        self, player_id: str | None = None, instance_id: str | None = None
+    ) -> SetupFlowStep:
+        """
+        Start the troubleshooter, which helps the user with a problem.
+
+        Without a target it first asks what the problem is about: a player, a provider the caller
+        may manage, or something else. It then asks what the user notices and offers what helps.
+        The flow finishes on one of these steps:
+
+        - ``saved`` or ``provider_saved``: the chosen settings of the player or provider are
+          saved; the result holds its ``player_id`` or ``instance_id``.
+        - ``reconfigure``: the provider needs the user to sign in again; the result holds the
+          ``instance_id`` to start ``config/providers/reconfigure`` for.
+        - ``fixed``, ``rate_limited``, ``sync_retried`` or ``sync_running``: how things stand
+          for the provider, with nothing saved; the result holds its ``instance_id``.
+        - ``report_issue``: nothing helped, with nothing saved; the result holds the
+          ``player_id``, the ``domain`` and ``instance_id`` of the provider the report is about
+          (each empty when it does not apply), the ``problem``, its English ``summary`` and the
+          English ``details`` to report.
+
+        :param player_id: The player to start at, which needs the scope to change its settings.
+        :param instance_id: The provider instance to start at, which the caller must manage.
+        """
+        player: Player | None = None
+        # a flow at a target asks the scope of that target, which a client may hold alone
+        required_scope: Scope | tuple[Scope, ...] = (
+            Scope.CONFIG_PROVIDERS_OWN,
+            Scope.CONFIG_PLAYERS_WRITE,
+        )
+        if player_id is not None and instance_id is not None:
+            raise InvalidDataError("Pass either a player_id or an instance_id, not both")
+        if player_id is not None:
+            if not may_troubleshoot_players():
+                raise InsufficientPermissions(
+                    f"The {Scope.CONFIG_PLAYERS_WRITE.value} scope is required to "
+                    "troubleshoot a player"
+                )
+            if (player := self.mass.players.get_player(player_id)) is None:
+                msg = f"Player {player_id} not found"
+                raise KeyError(msg)
+            target_key = f"player_troubleshoot:{player_id}"
+            required_scope = Scope.CONFIG_PLAYERS_WRITE
+        elif instance_id is not None:
+            if not self.get(f"{CONF_PROVIDERS}/{instance_id}"):
+                msg = f"No config found for provider id {instance_id}"
+                raise KeyError(msg)
+            self._check_provider_manage_permission(instance_id)
+            target_key = f"provider_troubleshoot:{instance_id}"
+            required_scope = Scope.CONFIG_PROVIDERS_OWN
+        else:
+            user, _ = self._access_caller()
+            # one troubleshooter per user that is not at a target yet
+            target_key = f"troubleshoot:{user.user_id if user else ''}"
+        return await self._start_flow(
+            flow_coro=partial(run_troubleshooter, player=player, instance_id=instance_id),
+            context=SetupFlowContext(kind="troubleshoot", reason="user", domain=""),
+            target_key=target_key,
+            required_scope=required_scope,
+            finish_handler=self._finish_troubleshoot,
+            translation_owner=TRANSLATION_OWNER,
+        )
+
+    @api_command(
+        "config/players/troubleshoot", required_scope=Scope.CONFIG_PLAYERS_WRITE, alias=True
+    )
     async def troubleshoot_player(self, player_id: str) -> SetupFlowStep:
         """
-        Start the troubleshooter for the playback problems of a player.
-
-        The flow asks what the user notices and offers the change of the player's settings that
-        helps, which it saves. When there is nothing left to change it finishes on the
-        ``report_issue`` step instead, with nothing saved and a result that holds the
-        ``player_id``, the ``problem``, its English ``summary`` and the English ``details`` of
-        the player to report.
+        Start the troubleshooter at a player, as ``config/troubleshoot`` with a ``player_id``.
 
         :param player_id: The player to troubleshoot.
         """
-        player = self.mass.players.get_player(player_id)
-        if player is None:
-            msg = f"Player {player_id} not found"
-            raise KeyError(msg)
-        return await self._start_flow(
-            flow_coro=partial(run_player_troubleshooter, player),
-            context=SetupFlowContext(
-                kind="troubleshoot",
-                reason="user",
-                domain=player.provider_id.split("--", maxsplit=1)[0],
-                instance_id=player.provider_id,
-                player_id=player_id,
-            ),
-            target_key=f"player_troubleshoot:{player_id}",
-            required_scope=Scope.CONFIG_PLAYERS_WRITE,
-            finish_handler=self._finish_player_troubleshoot,
-            translation_owner=self.mass.players.translation_owner,
-        )
+        return await self.troubleshoot(player_id=player_id)
 
     @api_command("config/flows/submit")
     async def submit_setup_flow(
@@ -463,7 +523,7 @@ class SetupFlowMixin:
         flow_coro: Callable[[SetupSession], Awaitable[Any]],
         context: SetupFlowContext,
         target_key: str,
-        required_scope: Scope,
+        required_scope: Scope | tuple[Scope, ...],
         finish_handler: Callable[
             [SetupSession, dict[str, ConfigValueType]], Awaitable[dict[str, str]]
         ],
@@ -576,12 +636,7 @@ class SetupFlowMixin:
                 setup_data=self._encrypt_values(values),
             )
         except Exception as err:
-            raise SetupFlowError(
-                str(err) or err.__class__.__name__,
-                translation_key=getattr(err, "translation_key", None),
-                translation_args=getattr(err, "translation_args", None),
-                translation_owner=getattr(err, "translation_owner", None),
-            ) from err
+            raise _setup_flow_error(err) from err
         session.finish_step_id = self._provider_finish_step_id(config.instance_id)
         return {"instance_id": config.instance_id}
 
@@ -612,12 +667,7 @@ class SetupFlowMixin:
             self.set(f"{conf_key}/setup_data", snapshot)
             self.set(f"{conf_key}/values", values_snapshot)
             await self.mass.load_provider(instance_id)
-            raise SetupFlowError(
-                str(err) or err.__class__.__name__,
-                translation_key=getattr(err, "translation_key", None),
-                translation_args=getattr(err, "translation_args", None),
-                translation_owner=getattr(err, "translation_owner", None),
-            ) from err
+            raise _setup_flow_error(err) from err
         self.update_provider_last_error(instance_id, None)
         return {"instance_id": instance_id}
 
@@ -645,12 +695,7 @@ class SetupFlowMixin:
         except Exception as err:
             # applying the updated config failed: restore the previous setup_data
             self.set_protocol_setup_data(protocol_id, snapshot)
-            raise SetupFlowError(
-                str(err) or err.__class__.__name__,
-                translation_key=getattr(err, "translation_key", None),
-                translation_args=getattr(err, "translation_args", None),
-                translation_owner=getattr(err, "translation_owner", None),
-            ) from err
+            raise _setup_flow_error(err) from err
         player_id = protocol.player.player_id if protocol.player else protocol_id
         if protocol.player is not None:
             self.mass.signal_event(
@@ -660,21 +705,37 @@ class SetupFlowMixin:
             )
         return {"player_id": player_id}
 
-    async def _finish_player_troubleshoot(
+    async def _finish_troubleshoot(
         self, session: SetupSession, values: dict[str, ConfigValueType]
     ) -> dict[str, str]:
         """
-        Finish handler for player troubleshoot flows: save the chosen settings of the player.
+        Finish handler for troubleshoot flows: save the chosen settings, or hand over the result.
 
-        The values are keyed like the config of the player. A player synced to a group leader
-        gets them saved on the leader as well, which fetches the audio for the group. A flow
-        that ends on the report step saves nothing: its values are the report, handed to the
-        client as the result.
+        On the saved step of a player the values are keyed like the config of the player, and a
+        player synced to a group leader gets them saved on the leader as well, which fetches the
+        audio for the group. On the saved step of a provider they are keyed like the config of
+        the provider. Any other step saves nothing: its values are the result for the client.
         """
+        if session.finish_step_id == PLAYER_SAVED_STEP_ID:
+            return await self._save_troubleshoot_player_values(session, values)
+        if session.finish_step_id == PROVIDER_SAVED_STEP_ID:
+            instance_id = session.context.instance_id
+            assert instance_id is not None  # set once the flow is at a provider
+            try:
+                await self.save_provider_config(
+                    session.context.domain, values, instance_id=instance_id
+                )
+            except Exception as err:
+                raise _setup_flow_error(err) from err
+            return {"instance_id": instance_id}
+        return {key: str(value) for key, value in values.items()}
+
+    async def _save_troubleshoot_player_values(
+        self, session: SetupSession, values: dict[str, ConfigValueType]
+    ) -> dict[str, str]:
+        """Save the settings a troubleshoot flow chose for a player, and for its group leader."""
         player_id = session.context.player_id
-        assert player_id is not None  # always set for player flows
-        if session.finish_step_id == REPORT_STEP_ID:
-            return {"player_id": player_id, **{key: str(value) for key, value in values.items()}}
+        assert player_id is not None  # set once the flow is at a player
         player = self.mass.players.get_player(player_id)
         if player is None:
             raise SetupFlowError(f"Player {player_id} is not available")
@@ -686,12 +747,7 @@ class SetupFlowMixin:
             try:
                 await self.save_player_config(target_id, target_values)
             except Exception as err:
-                raise SetupFlowError(
-                    str(err) or err.__class__.__name__,
-                    translation_key=getattr(err, "translation_key", None),
-                    translation_args=getattr(err, "translation_args", None),
-                    translation_owner=getattr(err, "translation_owner", None),
-                ) from err
+                raise _setup_flow_error(err) from err
         return {"player_id": player_id}
 
     def _protocol_flow_context(self, protocol: PlayerProtocol) -> SetupFlowContext:
@@ -816,9 +872,11 @@ class SetupFlowMixin:
         if user is None:
             return
         if not has_scope(user, flow.access.required_scope):
-            raise InsufficientPermissions(
-                f"This action requires the {flow.access.required_scope.value} scope"
+            scopes = flow.access.required_scope
+            names = " or ".join(
+                scope.value for scope in (scopes if isinstance(scopes, tuple) else (scopes,))
             )
+            raise InsufficientPermissions(f"This action requires the {names} scope")
         if not flow.access.allows(user):
             raise InsufficientPermissions(
                 "Only the user who started this setup flow may interact with it"
@@ -921,3 +979,17 @@ class SetupFlowMixin:
                 self.mass.create_task(self._abort_flow(flow, "timed_out"))
         if self._setup_flows:
             self._schedule_flow_sweep()
+
+
+def _setup_flow_error(err: Exception) -> SetupFlowError:
+    """
+    Return the setup error for a failure to apply the values of a flow, keeping its translation.
+
+    :param err: The failure.
+    """
+    return SetupFlowError(
+        str(err) or err.__class__.__name__,
+        translation_key=getattr(err, "translation_key", None),
+        translation_args=getattr(err, "translation_args", None),
+        translation_owner=getattr(err, "translation_owner", None),
+    )

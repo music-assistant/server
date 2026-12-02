@@ -519,6 +519,26 @@
     },
     "default_engine_unavailable": {
       "label": "The default engine is not available. Choose another default engine in the AI settings, or pick an engine here."
+    },
+    "troubleshoot_problem": {
+      "label": "What do you notice?",
+      "options": {
+        "dropouts": "Playback stutters, drops out or stops after a few seconds",
+        "pause_between_tracks": "A pause or stop between tracks",
+        "out_of_sync": "Out of sync with other players or the TV",
+        "provider_error": "It shows an error or does not work",
+        "library_missing": "Something is missing from my library",
+        "player_not_found": "My player is not found",
+        "not_listed": "My problem is not listed, or nothing helped"
+      },
+      "option_descriptions": {
+        "dropouts": "The music skips, has gaps or stops by itself while a track plays.",
+        "pause_between_tracks": "There is silence between tracks, or the player stops after a track and does not continue right away.",
+        "out_of_sync": "It plays a bit ahead of or behind the other players in its group, or the picture on the TV.",
+        "provider_error": "It reports a problem, or it does not start.",
+        "library_missing": "Artists, albums, tracks or other items you expect do not show up in your library.",
+        "not_listed": "Report the problem to the Music Assistant team."
+      }
     }
   },
   "config_categories": {

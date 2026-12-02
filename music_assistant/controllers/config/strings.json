@@ -1,0 +1,167 @@
+{
+  "config_entries": {
+    "troubleshoot_area": {
+      "label": "What is the problem about?",
+      "options": {
+        "player": "A player",
+        "provider": "A music source or plugin",
+        "other": "Something else"
+      },
+      "option_descriptions": {
+        "player": "A player that does not play properly, or that is not found.",
+        "provider": "A music service, a plugin or another provider that shows an error or does not do what you expect.",
+        "other": "Report a problem about something else to the Music Assistant team."
+      }
+    },
+    "troubleshoot_player": {
+      "label": "Which player?",
+      "options": {
+        "not_listed": "My player is not listed"
+      },
+      "option_descriptions": {
+        "not_listed": "Music Assistant does not find the player, or it is gone."
+      }
+    },
+    "troubleshoot_provider": {
+      "label": "Which one?",
+      "options": {
+        "not_listed": "It is not listed"
+      },
+      "option_descriptions": {
+        "not_listed": "Report the problem to the Music Assistant team."
+      }
+    },
+    "troubleshoot_player_provider": {
+      "label": "Which one?",
+      "options": {
+        "not_listed": "None of these"
+      },
+      "option_descriptions": {
+        "not_listed": "See how Music Assistant finds players instead."
+      }
+    },
+    "troubleshoot_via": {
+      "label": "Via {0}"
+    },
+    "troubleshoot_dropouts_hint": {
+      "label": "A lower playback quality needs far less of the network, and a network that cannot keep up is what usually makes playback stutter or stop. A wired connection is the most reliable fix. Saving reloads the player, so playback stops for a moment."
+    },
+    "troubleshoot_flow_mode_hint": {
+      "label": "Flow mode sends the whole queue to the player as one continuous stream, so there is no end of a track for the player to stop at. Some players then no longer show the name of the track that plays. Saving reloads the player, so playback stops for a moment."
+    },
+    "troubleshoot_group_leader_note": {
+      "label": "Also applied to {0}, which fetches the audio for the group."
+    },
+    "troubleshoot_media_type": {
+      "label": "What is missing?",
+      "options": {
+        "artist": "Artists",
+        "album": "Albums",
+        "track": "Tracks",
+        "playlist": "Playlists",
+        "radio": "Radio stations",
+        "audiobook": "Audiobooks",
+        "podcast": "Podcasts"
+      }
+    },
+    "troubleshoot_library_sync_hint": {
+      "label": "Music Assistant only imports these into your library while this is on. Saving restarts the provider, and its next library sync imports them."
+    },
+    "troubleshoot_sync_failures": {
+      "label": "The last library sync ran into these problems:\n\n{0}"
+    },
+    "troubleshoot_sync_action": {
+      "label": "What do you want to do?",
+      "options": {
+        "retry": "Sync again now",
+        "not_listed": "Report the problem"
+      },
+      "option_descriptions": {
+        "retry": "Run the library sync again, for a problem that may have gone away.",
+        "not_listed": "Report the problem to the Music Assistant team."
+      }
+    }
+  },
+  "setup_flow": {
+    "area": {
+      "title": "Troubleshoot",
+      "description": "Pick what the problem is about. The troubleshooter then suggests what helps, or helps you report the problem."
+    },
+    "pick_player": {
+      "title": "Which player has the problem?"
+    },
+    "pick_provider": {
+      "title": "Which one has the problem?"
+    },
+    "player_providers": {
+      "title": "Your player is not found",
+      "description": "These player providers could not start, which can keep a player from being found. Pick one to look into it."
+    },
+    "player_not_found": {
+      "title": "Your player is not found",
+      "description": "Music Assistant finds players on your network by itself. When a player does not show up, something in the network usually keeps it from being found. Go through the [checklist for players that are not found](https://www.music-assistant.io/faq/networking/#checklist-my-players-are-not-being-discovered).\n\nStill not found? Go on to report the problem."
+    },
+    "problem": {
+      "title": "Troubleshoot playback",
+      "description": "Pick what you notice on this player. The troubleshooter then suggests the setting that helps, which you can check before it is saved."
+    },
+    "dropouts": {
+      "title": "Lower the playback quality"
+    },
+    "pause_between_tracks": {
+      "title": "Play the queue as one stream"
+    },
+    "change_settings": {
+      "title": "Change the setting"
+    },
+    "saved": {
+      "title": "Saved",
+      "description": "Play a track or two to check. Still not right? Open the troubleshooter again and pick \"My problem is not listed, or nothing helped\"."
+    },
+    "provider_problem": {
+      "title": "Troubleshoot {0}",
+      "description": "Pick what you notice. The troubleshooter then suggests what helps, which you can check before anything changes."
+    },
+    "library_media_type": {
+      "title": "Something is missing from your library"
+    },
+    "library_sync": {
+      "title": "Import them into your library"
+    },
+    "library_sync_failed": {
+      "title": "The library sync ran into problems"
+    },
+    "reloading": {
+      "title": "Starting it again",
+      "description": "This takes a moment."
+    },
+    "provider_saved": {
+      "title": "Saved",
+      "description": "Music Assistant restarts it with the new setting. Still not right? Open the troubleshooter again and pick \"My problem is not listed, or nothing helped\"."
+    },
+    "reconfigure": {
+      "title": "Sign in again",
+      "description": "It can not sign in with what it has, so it needs you to sign in again. Reconfigure it to do so."
+    },
+    "rate_limited": {
+      "title": "Too many requests for now",
+      "description": "The service asked Music Assistant to wait before it sends more requests. This clears by itself, as Music Assistant tries again later, so there is nothing for you to change."
+    },
+    "fixed": {
+      "title": "It works again",
+      "description": "It started again without a problem. Does the problem come back? Open the troubleshooter again to report it."
+    },
+    "sync_retried": {
+      "title": "Syncing again",
+      "description": "The library sync runs again now. It can take a while, and what was missing shows up as it goes."
+    },
+    "sync_running": {
+      "title": "Your library is syncing",
+      "description": "A library sync runs right now, and what is missing can show up as it goes. Look again once it is done."
+    },
+    "report_issue": {
+      "title": "Report the problem",
+      "description": "The troubleshooter has no fix to suggest for this. For a player, a wired connection or a stronger Wi-Fi signal is worth a try, as playback problems often come from the network.\n\nWe handle problem reports on GitHub, which needs a free GitHub account. Download the diagnostics first, then drag the file into your report."
+    }
+  }
+}

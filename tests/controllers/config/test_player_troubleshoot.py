@@ -1,4 +1,4 @@
-"""Tests for the troubleshooter of a player (config/players/troubleshoot)."""
+"""Tests for the part of the troubleshooter for a player (config/players/troubleshoot)."""
 
 from __future__ import annotations
 
@@ -20,30 +20,36 @@ from music_assistant_models.enums import (
 from music_assistant_models.translations import TRANSLATION_RESOLVER
 
 from music_assistant.constants import (
+    CONF_ENTRY_SYNC_ADJUST,
     CONF_FLOW_MODE,
     CONF_LIVE_SOURCE_PLAYBACK_QUALITY,
     CONF_PLAYBACK_QUALITY,
     CONF_PREFERRED_OUTPUT_PROTOCOL,
     CONF_PROTOCOL_KEY_SPLITTER,
     CONF_RADIO_PLAYBACK_QUALITY,
+    CONF_SYNC_ADJUST,
     PlaybackQuality,
 )
-from music_assistant.controllers.config.troubleshoot import (
-    CONF_DROPOUTS_HINT,
-    CONF_FLOW_MODE_HINT,
+from music_assistant.controllers.config.troubleshoot.helpers import (
     CONF_GROUP_LEADER_NOTE,
     CONF_PROBLEM,
+    PLAYER_SAVED_STEP_ID,
     REPORT_STEP_ID,
-    SAVED_STEP_ID,
+)
+from music_assistant.controllers.config.troubleshoot.player import (
+    CONF_DROPOUTS_HINT,
+    CONF_FLOW_MODE_HINT,
+    CONF_VIA,
 )
 from music_assistant.controllers.players.controller import PlayerController
+from music_assistant.models.troubleshoot import PROBLEM_OUT_OF_SYNC, TroubleshootProblem
 from scripts.build_translations import build_translations_source
 from tests.common import MockProtocol, use_player_registry
 
 from .helpers import attach_on_config
 
 if TYPE_CHECKING:
-    from music_assistant_models.config_entries import ConfigValueType
+    from music_assistant_models.config_entries import ConfigEntry, ConfigValueType
     from music_assistant_models.setup_flow import SetupFlowStep
 
     from music_assistant.mass import MusicAssistant
@@ -73,6 +79,25 @@ class _UncompressedLiveProtocol(MockProtocol):
     def default_live_source_quality(self) -> PlaybackQuality:
         """Return the uncompressed level."""
         return PlaybackQuality.LOSSLESS_UNCOMPRESSED
+
+
+class _OutOfSyncProtocol(MockProtocol):
+    """A protocol with a delay setting, which it offers for a player that is out of sync."""
+
+    # the delay the problem it declares proposes, None to leave it to the user
+    proposed_delay: ConfigValueType = None
+
+    async def get_config_entries(self) -> list[ConfigEntry]:
+        """Return the delay setting."""
+        return [CONF_ENTRY_SYNC_ADJUST]
+
+    async def get_troubleshoot_problems(self) -> list[TroubleshootProblem]:
+        """Return the out of sync problem, with its delay setting."""
+        return [
+            TroubleshootProblem(
+                PROBLEM_OUT_OF_SYNC, settings={CONF_SYNC_ADJUST: self.proposed_delay}
+            )
+        ]
 
 
 class _SonosLikeProtocol(_UncompressedLiveProtocol):
@@ -174,20 +199,25 @@ async def test_problems_offered_per_player(
     mass: MusicAssistant, features: set[PlayerFeature], problems: list[str]
 ) -> None:
     """The first step asks for the problem, offering the ones that apply to the player."""
-    _attach_player(mass, features=features)
+    _, protocol = _attach_player(mass, features=features)
 
     step = await mass.config.troubleshoot_player(PLAYER_ID)
 
     assert step.type == FlowStepType.FORM
     assert step.step_id == "problem"
-    # the strings of the troubleshooter are those of the players controller
-    assert step.translation_owner == "core.players"
-    (entry,) = step.entries
+    assert step.translation_owner == "core.config"
+    via, entry = step.entries
+    # which protocol it is about, without making the user pick one
+    assert via.key == CONF_VIA
+    assert via.type == ConfigEntryType.LABEL
+    assert via.translation_params == [protocol.provider.manifest.name]
     assert entry.key == CONF_PROBLEM
     assert entry.required
-    # the only entry, with its options shown: picking one submits the step
+    # the only field, with its options shown: picking one submits the step
     assert entry.expanded_options
     assert [option.value for option in entry.options] == problems
+    # the protocol labels the problems, its strings falling back to the common ones
+    assert entry.translation_owner == protocol.translation_owner
 
 
 async def test_dropouts_proposes_compressed_and_saves_it(mass: MusicAssistant) -> None:
@@ -204,7 +234,7 @@ async def test_dropouts_proposes_compressed_and_saves_it(mass: MusicAssistant) -
     finish = await mass.config.submit_setup_flow(step.flow_id, _setting_entries(step))
 
     assert finish.type == FlowStepType.FINISH
-    assert finish.step_id == SAVED_STEP_ID
+    assert finish.step_id == PLAYER_SAVED_STEP_ID
     assert finish.result == {"player_id": PLAYER_ID}
     assert await _value(mass, PLAYER_ID, CONF_PLAYBACK_QUALITY) == "compressed"
     cast("AsyncMock", mass.players.on_player_config_change).assert_awaited_once()
@@ -345,7 +375,7 @@ async def test_pause_between_tracks_switches_flow_mode_on(mass: MusicAssistant) 
     assert _setting_entries(step) == {CONF_FLOW_MODE: True}
     finish = await mass.config.submit_setup_flow(step.flow_id, _setting_entries(step))
 
-    assert finish.step_id == SAVED_STEP_ID
+    assert finish.step_id == PLAYER_SAVED_STEP_ID
     assert await _value(mass, PLAYER_ID, CONF_FLOW_MODE) is True
 
 
@@ -373,7 +403,17 @@ async def test_not_listed_reports_the_player_without_its_name(mass: MusicAssista
     assert step.type == FlowStepType.FINISH
     assert step.step_id == REPORT_STEP_ID
     assert step.result is not None
-    assert set(step.result) == {"player_id", "problem", "summary", "details"}
+    assert set(step.result) == {
+        "player_id",
+        "domain",
+        "instance_id",
+        "problem",
+        "summary",
+        "details",
+    }
+    assert step.result["player_id"] == PLAYER_ID
+    assert step.result["domain"] == "test_players"
+    assert step.result["instance_id"] == ""
     assert step.result["problem"] == ""
     assert step.result["summary"] == ""
     details = step.result["details"]
@@ -387,9 +427,78 @@ async def test_not_listed_reports_the_player_without_its_name(mass: MusicAssista
     ]
     assert PLAYER_NAME not in details
     cast("AsyncMock", mass.players.on_player_config_change).assert_not_awaited()
-    # the texts of the step resolve under the players controller
+    # the texts of the step resolve under the config controller
     token = TRANSLATION_RESOLVER.set(partial(mass.translations.get_translation, locale="en"))
     try:
         assert step.to_dict()["title"] == "Report the problem"
     finally:
         TRANSLATION_RESOLVER.reset(token)
+
+
+async def test_protocol_problem_lets_the_user_set_its_delay(mass: MusicAssistant) -> None:
+    """A problem the protocol declares offers its setting at the current value, which is saved."""
+    _, protocol = _attach_player(mass, _OutOfSyncProtocol)
+
+    step = await mass.config.troubleshoot_player(PLAYER_ID)
+
+    problems = next(entry for entry in step.entries if entry.key == CONF_PROBLEM)
+    assert [option.value for option in problems.options] == [
+        "dropouts",
+        "pause_between_tracks",
+        PROBLEM_OUT_OF_SYNC,
+        "not_listed",
+    ]
+    step = await mass.config.submit_setup_flow(step.flow_id, {CONF_PROBLEM: PROBLEM_OUT_OF_SYNC})
+
+    assert step.step_id == "change_settings"
+    # the protocol explains its own setting
+    assert step.entries[0].key == f"troubleshoot_{PROBLEM_OUT_OF_SYNC}"
+    assert step.entries[0].translation_owner == protocol.translation_owner
+    assert _setting_entries(step) == {CONF_SYNC_ADJUST: 0}
+    finish = await mass.config.submit_setup_flow(step.flow_id, {CONF_SYNC_ADJUST: 40})
+
+    assert finish.step_id == PLAYER_SAVED_STEP_ID
+    assert await _value(mass, PLAYER_ID, CONF_SYNC_ADJUST) == 40
+
+
+async def test_protocol_problem_with_its_value_in_effect_reports(mass: MusicAssistant) -> None:
+    """A declared problem whose proposed value is in effect already goes to the report."""
+    _, protocol = _attach_player(mass, _OutOfSyncProtocol)
+    cast("_OutOfSyncProtocol", protocol).proposed_delay = 0
+
+    step = await _pick(mass, PROBLEM_OUT_OF_SYNC)
+
+    assert step.step_id == REPORT_STEP_ID
+    assert step.result is not None
+    assert step.result["problem"] == PROBLEM_OUT_OF_SYNC
+    # a problem the troubleshooter shares between protocols has its label in the common strings
+    assert step.result["summary"] == "Out of sync with other players or the TV"
+    assert "Audio synchronization delay correction: 0" in step.result["details"]
+
+
+async def test_last_used_protocol_is_troubleshot_once_idle(mass: MusicAssistant) -> None:
+    """An idle player is troubleshot for the protocol it played through last, until it is gone."""
+    player, _ = _attach_player(mass)
+    attach_on_config(
+        mass,
+        "dlna",
+        "dlna_1",
+        PLAYER_NAME,
+        role=ProtocolRole.AUDIO,
+        player=player,
+        features=set(FEATURES),
+    )
+    mass.config.create_protocol_record(
+        "dlna_1", provider="dlna", player_id=PLAYER_ID, role=ProtocolRole.AUDIO, default_name=None
+    )
+    player.refresh_state(signal_event=False)
+    player.set_active_output_protocol("dlna_1")
+    player.set_active_output_protocol(None)
+    key = f"dlna_1{CONF_PROTOCOL_KEY_SPLITTER}{CONF_PLAYBACK_QUALITY}"
+
+    step = await _pick(mass, "dropouts")
+
+    assert player.active_output_protocol is None
+    assert _setting_entries(step) == {key: "compressed"}
+    player.remove_protocol("dlna_1")
+    assert player.last_output_protocol is None
