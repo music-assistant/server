@@ -103,6 +103,7 @@ from music_assistant.controllers.music.constants import (
     SEARCH_CACHE_EXPIRATION_STREAMING_PROVIDER,
     SEARCH_PROVIDER_HARD_TIMEOUT,
     SEARCH_PROVIDER_SOFT_TIMEOUT,
+    SEARCH_SINGLE_PROVIDER_TIMEOUT,
     TRACK_RECONCILIATION_BATCH_SIZE,
     TRACK_RECONCILIATION_MAX_DURATION_DELTA,
     TRACK_RECONCILIATION_MAX_TITLE_ROWS,
@@ -703,7 +704,9 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
             (by instance id or domain), where the special value "library" selects
             the library. Omit to search the library and all available providers.
             Provider items that are in the library are only left out of the results
-            when the library is included.
+            when the library is included. A search on exactly one provider raises when
+            that provider is rate limited, fails or does not answer in time, instead of
+            returning empty results.
         """
         if not search_query.strip():
             # several providers reject an empty query with a hard error
@@ -777,6 +780,9 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
             library_results = await self.search_library(search_query, media_types, limit=limit)
             results_per_provider.append(library_results)
         all_results_complete = True
+        # a search on one provider raises why it has no results,
+        # so it is not mistaken for a search without matches
+        single_provider_search = not include_library and len(search_providers) == 1
         if search_providers:
             # create a set of all provider item ids already in library
             # this way we can avoid returning duplicates in the search results
@@ -816,20 +822,30 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
                 ]
                 if not prov_media_types:
                     continue
-                provider_searches.append(
-                    self._search_provider(
-                        search_query,
-                        provider_instance,
-                        prov_media_types,
-                        limit=limit,
-                        skip_item_ids=all_prov_item_ids,
-                        soft_timeout=SEARCH_PROVIDER_SOFT_TIMEOUT,
-                    )
+                provider_search = self._search_provider(
+                    search_query,
+                    provider_instance,
+                    prov_media_types,
+                    limit=limit,
+                    skip_item_ids=all_prov_item_ids,
+                    soft_timeout=(
+                        SEARCH_SINGLE_PROVIDER_TIMEOUT
+                        if single_provider_search
+                        else SEARCH_PROVIDER_SOFT_TIMEOUT
+                    ),
+                    raise_rate_limited=single_provider_search,
                 )
-            # include results from all (unique) music providers
+                provider_searches.append(
+                    self._raise_when_unanswered(provider_search, prov.name)
+                    if single_provider_search
+                    else provider_search
+                )
+            # include results from all (unique) music providers; in a combined search
             # one failing provider must not break the entire search,
             # so exceptions are logged and excluded from the results
-            gather_results = await asyncio.gather(*provider_searches, return_exceptions=True)
+            gather_results = await asyncio.gather(
+                *provider_searches, return_exceptions=not single_provider_search
+            )
             for res in gather_results:
                 if isinstance(res, SearchResults):
                     results_per_provider.append(res)
@@ -3593,6 +3609,17 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         return self._visible_search_results(
             filter_search_results(prov_search_results, prov.domain, skip_item_ids)
         )
+
+    async def _raise_when_unanswered(
+        self, provider_search: Awaitable[SearchResults | None], provider_name: str
+    ) -> SearchResults:
+        """Return the results of a provider search, raising when the provider did not answer."""
+        if (results := await provider_search) is None:
+            raise ResourceTemporarilyUnavailable(
+                f"Search on {provider_name} is temporarily unavailable",
+                translation_key="search_provider_unavailable",
+            )
+        return results
 
     async def _execute_provider_search(
         self,

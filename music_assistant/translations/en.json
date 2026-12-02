@@ -398,6 +398,7 @@
   "common.errors.role_name_taken": "A role with this name already exists.",
   "common.errors.role_not_found": "This role does not exist.",
   "common.errors.role_scope_not_allowed": "A custom role can not be granted this permission.",
+  "common.errors.search_provider_unavailable": "Search is temporarily unavailable. Please try again later.",
   "common.errors.self_registration_disabled": "Self-registration is disabled. Please contact an administrator.",
   "common.errors.setup_failed": "Setup failed. Please check the configuration and try again.",
   "common.errors.setup_required": "Music Assistant is not set up yet.",

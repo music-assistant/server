@@ -381,6 +381,47 @@ async def test_global_search_returns_partial_results_when_provider_fails(
     assert not [record for record in caplog.records if record.levelno >= logging.ERROR]
 
 
+@pytest.mark.parametrize("error", _RATE_LIMIT_ERRORS)
+async def test_single_provider_search_raises_rate_limit(error: Exception) -> None:
+    """A search on one rate limited provider raises instead of returning empty results."""
+    prov = _make_search_provider("prov_a")
+    prov.search.side_effect = error
+    controller = _make_controller([prov])
+
+    with pytest.raises(type(error)) as raised:
+        await controller.search(
+            "My Song", media_types=[MediaType.TRACK], limit=5, providers=["prov_a"]
+        )
+    assert raised.value is error
+    assert not _cache_writes(controller, "music")
+
+
+async def test_single_provider_search_raises_when_provider_does_not_answer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A search on one provider that does not answer in time raises a retryable error."""
+    monkeypatch.setattr(
+        "music_assistant.controllers.music.controller.SEARCH_SINGLE_PROVIDER_TIMEOUT", 0.05
+    )
+    prov = _make_search_provider("prov_slow")
+
+    async def _slow_search(*_args: Any, **_kwargs: Any) -> SearchResults:
+        await asyncio.sleep(0.2)
+        return SearchResults()
+
+    prov.search.side_effect = _slow_search
+    controller = _make_controller([prov])
+
+    with pytest.raises(ResourceTemporarilyUnavailable) as raised:
+        await controller.search(
+            "My Song", media_types=[MediaType.TRACK], limit=5, providers=["prov_slow"]
+        )
+    assert raised.value.translation_key == "search_provider_unavailable"
+    assert not _cache_writes(controller, "music")
+    # the provider search still completes in the background
+    await _wait_for(lambda: bool(_cache_writes(controller, "prov_slow")))
+
+
 async def test_global_search_soft_timeout_returns_partial_and_caches_late(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

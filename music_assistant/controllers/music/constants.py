@@ -66,6 +66,9 @@ MATCH_REFERENCE_LIMIT: Final[int] = 10
 # the whole search; the provider search itself continues in the background
 # so its result is cached and available for a next search request
 SEARCH_PROVIDER_SOFT_TIMEOUT: Final[int] = 8
+# max time to wait for a search on one provider (a per-provider client search),
+# long enough to sit out one rate limit wait
+SEARCH_SINGLE_PROVIDER_TIMEOUT: Final[int] = 45
 # absolute max time a (background) provider search may run,
 # rate limited providers can be very slow to respond
 SEARCH_PROVIDER_HARD_TIMEOUT: Final[int] = 120
