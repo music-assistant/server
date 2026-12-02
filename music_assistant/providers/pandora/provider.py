@@ -272,7 +272,7 @@ class PandoraProvider(MusicProvider):
 
     async def get_radio(self, prov_radio_id: str) -> Radio:
         """Get full station details by id."""
-        async for station in self._get_stations():
+        async for station in self._get_stations(take_stream_over=True):
             if station.item_id == prov_radio_id:
                 return station
         raise MediaNotFoundError(f"Station {prov_radio_id} not found")
@@ -800,13 +800,18 @@ class PandoraProvider(MusicProvider):
         if not self._on_demand_available:
             raise ProviderPermissionDenied(NO_ON_DEMAND_MESSAGE)
 
-    async def _get_stations(self) -> AsyncGenerator[Radio]:
-        """Retrieve the user's stations from the provider."""
+    async def _get_stations(self, *, take_stream_over: bool = False) -> AsyncGenerator[Radio]:
+        """
+        Retrieve the user's stations from the provider.
+
+        :param take_stream_over: Take the stream over from another device when Pandora refuses
+            the listing with a stream violation, instead of raising.
+        """
         response = await self._api_request(
             "POST",
             STATIONS_ENDPOINT,
             data={"pageSize": 250},
-            exhausted_retry_reasons=NO_STREAM_TAKEOVER,
+            exhausted_retry_reasons=frozenset() if take_stream_over else NO_STREAM_TAKEOVER,
         )
         for station in response.get("stations", []):
             yield parse_station(self, station)

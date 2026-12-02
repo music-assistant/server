@@ -519,6 +519,7 @@ class SendspinProvider(AudioSourceMixin, PlayerProvider):
             self.mass.subscribe(self._on_player_config_updated, EventType.PLAYER_CONFIG_UPDATED),
             self.mass.subscribe(self._on_player_removed, EventType.PLAYER_REMOVED),
             self.mass.subscribe(self._on_core_state_updated, EventType.CORE_STATE_UPDATED),
+            self.mass.players.subscribe_player_state_update(self._on_player_state_updated),
         ]
         # seed the hass availability snapshot so the first (un)load is seen as a change
         hass = self.mass.get_provider("hass")
@@ -2393,6 +2394,16 @@ class SendspinProvider(AudioSourceMixin, PlayerProvider):
         for player in self.protocols:
             if isinstance(player, SendspinPlayer):
                 player.on_queue_updated(queue_id)
+
+    def _on_player_state_updated(
+        self, updated_player: Player, changed_values: dict[str, tuple[Any, Any]]
+    ) -> None:
+        """Rename the Sendspin groups after a change of a group player or of who it holds."""
+        if changed_values.keys().isdisjoint(("active_group", "name")):
+            return
+        for protocol in self.protocols:
+            if isinstance(protocol, SendspinBasePlayer):
+                protocol.refresh_group_name()
 
     async def _on_player_config_updated(self, event: MassEvent) -> None:
         """
