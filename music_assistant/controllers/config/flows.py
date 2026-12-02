@@ -374,7 +374,8 @@ class SetupFlowMixin:
 
         Without a target or area it first asks what the problem is about: a player, a provider
         the caller may manage, or something else. It then asks what the user notices and offers
-        what helps. The flow finishes on one of these steps:
+        what helps, which with an AI engine set up includes asking that engine about the problem
+        in the user's own words. The flow finishes on one of these steps:
 
         - ``saved`` or ``provider_saved``: the chosen settings of the player or provider are
           saved; the result holds its ``player_id`` or ``instance_id``.
@@ -382,10 +383,14 @@ class SetupFlowMixin:
           ``instance_id`` to start ``config/providers/reconfigure`` for.
         - ``fixed``, ``rate_limited``, ``sync_retried`` or ``sync_running``: how things stand
           for the provider, with nothing saved; the result holds its ``instance_id``.
+        - ``ai_answered``: the answer of the AI engine helped, with nothing saved and an empty
+          result.
         - ``report_issue``: nothing helped, with nothing saved; the result holds the
           ``player_id``, the ``domain`` and ``instance_id`` of the provider the report is about
-          (each empty when it does not apply), the ``problem``, its English ``summary`` and the
-          English ``details`` to report.
+          (each empty when it does not apply), the ``problem``, its English ``summary``, the
+          English ``details`` to report, the ``description`` of the problem in the user's own
+          words and the ``ai_analysis`` of the AI engine, in English where the engine wrote one
+          (both empty without one).
 
         :param player_id: The player to start at, which needs the scope to change its settings.
         :param instance_id: The provider instance to start at, which the caller must manage.

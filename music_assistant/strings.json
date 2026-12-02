@@ -549,6 +549,7 @@
         "library_missing": "Something is missing from my library",
         "album_split": "An album is split up, or shows under the wrong artist",
         "player_not_found": "My player is not found",
+        "describe": "Troubleshoot with the help of AI",
         "not_listed": "My problem is not listed, or nothing helped"
       },
       "option_descriptions": {
@@ -558,6 +559,7 @@
         "provider_error": "It reports a problem, or it does not start.",
         "library_missing": "Artists, albums, tracks or other items you expect do not show up in your library.",
         "album_split": "The tracks of one album show as more than one album, or the album shows under another artist than you expect.",
+        "describe": "Describe the problem in your own words, and your AI engine looks into it.",
         "not_listed": "Report the problem to the Music Assistant team."
       }
     },

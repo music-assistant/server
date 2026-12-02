@@ -20,7 +20,8 @@ TRANSLATION_OWNER: Final[str] = "core.config"
 
 # FINISH step that hands the client a report of the problem, with nothing saved; its result
 # holds the player_id, the domain and instance_id of the provider, the problem (empty when not
-# listed), its summary and the details, the last two in English
+# listed), its summary and the details, the last two in English, the description of the
+# problem in the user's own words and the analysis of an AI engine
 REPORT_STEP_ID: Final[str] = "report_issue"
 # FINISH step once the chosen settings of a player are saved; its result holds the player_id
 PLAYER_SAVED_STEP_ID: Final[str] = "saved"
@@ -28,6 +29,8 @@ PLAYER_SAVED_STEP_ID: Final[str] = "saved"
 PROVIDER_SAVED_STEP_ID: Final[str] = "provider_saved"
 
 PROBLEM_NOT_LISTED: Final[str] = "not_listed"
+# the problem the user describes in their own words, to ask an AI engine about
+PROBLEM_DESCRIBE: Final[str] = "describe"
 # the option of a pick step for a target that is not among the options
 NOT_LISTED: Final[str] = "not_listed"
 
@@ -170,6 +173,8 @@ async def finish_with_report(
     domain: str = "",
     instance_id: str = "",
     player_id: str = "",
+    description: str = "",
+    ai_analysis: str = "",
 ) -> None:
     """
     Finish the flow on the report step, with nothing saved.
@@ -181,6 +186,8 @@ async def finish_with_report(
     :param domain: The domain of the provider that the report is about, empty for none.
     :param instance_id: The provider instance that the report is about, empty for none.
     :param player_id: The player that the report is about, empty for none.
+    :param description: The problem in the user's own words, empty without one.
+    :param ai_analysis: The analysis of an AI engine, empty without one.
     """
     session.finish_step_id = REPORT_STEP_ID
     await session.finish(
@@ -191,6 +198,8 @@ async def finish_with_report(
             "problem": problem,
             "summary": summary,
             "details": details,
+            "description": description,
+            "ai_analysis": ai_analysis,
         }
     )
 

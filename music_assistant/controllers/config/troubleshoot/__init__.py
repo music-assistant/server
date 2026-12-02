@@ -4,9 +4,10 @@ Troubleshooter: a setup flow that helps the user with a problem.
 It asks what the problem is about, a player, a provider such as a music source, or something
 else, unless it starts at a player or provider already. It then asks what the user notices and
 offers what helps: a change of settings that the flow engine saves when the flow finishes, a
-reload, a retry, or a hand-over to the reconfigure flow. When nothing helps it ends in a report
-of the problem: the FINISH step ``REPORT_STEP_ID``, whose result holds what the client needs to
-file it.
+reload, a retry, or a hand-over to the reconfigure flow. With an AI engine set up, the user can
+also describe the problem in their own words and ask that engine about it. When nothing helps it
+ends in a report of the problem: the FINISH step ``REPORT_STEP_ID``, whose result holds what the
+client needs to file it.
 
 The caller only gets to pick what it may change: players with the scope to change their
 settings, providers it may manage.
@@ -21,6 +22,11 @@ from music_assistant_models.config_entries import ConfigEntry, ConfigValueOption
 from music_assistant_models.enums import ConfigEntryType, ProviderType
 from music_assistant_models.errors import InsufficientPermissions
 
+from music_assistant.controllers.config.troubleshoot.ai import (
+    AITarget,
+    get_ai_engine,
+    run_ai_troubleshooter,
+)
 from music_assistant.controllers.config.troubleshoot.helpers import (
     NOT_LISTED,
     finish_with_report,
@@ -46,10 +52,15 @@ AREA_OTHER: Final[str] = "other"
 CONF_AREA: Final[str] = "troubleshoot_area"
 CONF_PLAYER: Final[str] = "troubleshoot_player"
 CONF_PROVIDER: Final[str] = "troubleshoot_provider"
+CONF_OTHER: Final[str] = "troubleshoot_other"
 
 AREA_STEP_ID: Final[str] = "area"
 PICK_PLAYER_STEP_ID: Final[str] = "pick_player"
 PICK_PROVIDER_STEP_ID: Final[str] = "pick_provider"
+OTHER_STEP_ID: Final[str] = "other"
+
+OTHER_DESCRIBE: Final[str] = "describe"
+OTHER_REPORT: Final[str] = "report"
 
 # the types of provider the user picks from, besides the player providers that come up for a
 # player that is not found
@@ -106,7 +117,7 @@ async def run_troubleshooter(
     elif area == AREA_PROVIDER and AREA_PROVIDER in areas:
         await _run_provider_area(session, providers)
     else:
-        await finish_with_report(session, problem="", summary="", details="")
+        await _run_other_area(session)
 
 
 def may_troubleshoot_players() -> bool:
@@ -193,6 +204,55 @@ async def _run_provider_area(session: SetupSession, providers: list[ProviderConf
         return
     _check_provider_permission(mass, instance_id)
     await run_provider_troubleshooter(session, instance_id)
+
+
+async def _run_other_area(session: SetupSession) -> None:
+    """
+    Report a problem with something else, or ask the AI engine about it when the user wants.
+
+    :param session: The session of the flow.
+    """
+    mass = session.mass
+    if (engine := await get_ai_engine(mass)) is None or not await _wants_ai_help(session):
+        await finish_with_report(session, problem="", summary="", details="")
+        return
+    provider_names = sorted({provider.manifest.name for provider in mass.providers})
+    target = AITarget(
+        details=[
+            "It is not about one player or provider.",
+            f"Providers in use: {', '.join(provider_names)}",
+        ]
+    )
+    if (outcome := await run_ai_troubleshooter(session, engine, target)) is not None:
+        await finish_with_report(
+            session,
+            problem="",
+            summary="",
+            details="",
+            description=outcome.description,
+            ai_analysis=outcome.analysis,
+        )
+
+
+async def _wants_ai_help(session: SetupSession) -> bool:
+    """
+    Ask whether the user wants the help of the AI engine, or report the problem right away.
+
+    :param session: The session of the flow.
+    """
+    values = await session.form(
+        [
+            ConfigEntry(
+                key=CONF_OTHER,
+                type=ConfigEntryType.STRING,
+                required=True,
+                options=[ConfigValueOption(OTHER_DESCRIBE), ConfigValueOption(OTHER_REPORT)],
+                expanded_options=True,
+            )
+        ],
+        step_id=OTHER_STEP_ID,
+    )
+    return values[CONF_OTHER] == OTHER_DESCRIBE
 
 
 async def _get_troubleshoot_providers(mass: MusicAssistant) -> list[ProviderConfig]:
