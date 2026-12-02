@@ -21,8 +21,8 @@ from music_assistant_models.translations import TRANSLATION_RESOLVER
 
 from music_assistant.constants import (
     CONF_ENTRY_SYNC_ADJUST,
-    CONF_FLOW_MODE,
     CONF_LIVE_SOURCE_PLAYBACK_QUALITY,
+    CONF_PLAYBACK_METHOD,
     CONF_PLAYBACK_QUALITY,
     CONF_PREFERRED_OUTPUT_PROTOCOL,
     CONF_PROTOCOL_KEY_SPLITTER,
@@ -37,8 +37,8 @@ from music_assistant.controllers.config.troubleshoot.helpers import (
     REPORT_STEP_ID,
 )
 from music_assistant.controllers.config.troubleshoot.player import (
+    CONF_CONTINUOUS_STREAM_HINT,
     CONF_DROPOUTS_HINT,
-    CONF_FLOW_MODE_HINT,
     CONF_VIA,
 )
 from music_assistant.controllers.players.controller import PlayerController
@@ -188,7 +188,7 @@ def _setting_entries(step: SetupFlowStep) -> dict[str, ConfigValueType]:
     ("features", "problems"),
     [
         (FEATURES, ["dropouts", "pause_between_tracks", "not_listed"]),
-        # a player that takes no queue always plays in flow mode: it has no flow mode setting
+        # a player that takes no queue offers the continuous stream only
         (
             {PlayerFeature.VOLUME_SET, PlayerFeature.PLAY_MEDIA},
             ["dropouts", "not_listed"],
@@ -363,26 +363,26 @@ async def test_grouped_player_also_updates_its_leader(mass: MusicAssistant) -> N
     assert await _value(mass, LEADER_ID, CONF_PLAYBACK_QUALITY) == "compressed"
 
 
-async def test_pause_between_tracks_switches_flow_mode_on(mass: MusicAssistant) -> None:
-    """A pause between tracks is offered flow mode, which is saved on submit."""
+async def test_pause_between_tracks_proposes_the_continuous_stream(mass: MusicAssistant) -> None:
+    """A pause between tracks is offered the continuous stream, which is saved on submit."""
     _attach_player(mass)
 
     step = await _pick(mass, "pause_between_tracks")
 
     assert step.type == FlowStepType.FORM
     assert step.step_id == "pause_between_tracks"
-    assert step.entries[0].key == CONF_FLOW_MODE_HINT
-    assert _setting_entries(step) == {CONF_FLOW_MODE: True}
+    assert step.entries[0].key == CONF_CONTINUOUS_STREAM_HINT
+    assert _setting_entries(step) == {CONF_PLAYBACK_METHOD: "continuous"}
     finish = await mass.config.submit_setup_flow(step.flow_id, _setting_entries(step))
 
     assert finish.step_id == PLAYER_SAVED_STEP_ID
-    assert await _value(mass, PLAYER_ID, CONF_FLOW_MODE) is True
+    assert await _value(mass, PLAYER_ID, CONF_PLAYBACK_METHOD) == "continuous"
 
 
-async def test_pause_between_tracks_with_flow_mode_on_reports(mass: MusicAssistant) -> None:
-    """A player that plays in flow mode already goes to the report."""
+async def test_pause_between_tracks_on_a_continuous_stream_reports(mass: MusicAssistant) -> None:
+    """A player that plays a continuous stream already goes to the report."""
     _attach_player(mass)
-    await mass.config.save_player_config(PLAYER_ID, {CONF_FLOW_MODE: True})
+    await mass.config.save_player_config(PLAYER_ID, {CONF_PLAYBACK_METHOD: "continuous"})
 
     step = await _pick(mass, "pause_between_tracks")
 
@@ -391,7 +391,7 @@ async def test_pause_between_tracks_with_flow_mode_on_reports(mass: MusicAssista
     assert step.result is not None
     assert step.result["problem"] == "pause_between_tracks"
     assert step.result["summary"] == "A pause or stop between tracks"
-    assert "Enable queue flow mode: on" in step.result["details"]
+    assert "Playback method: Continuous stream" in step.result["details"]
 
 
 async def test_not_listed_reports_the_player_without_its_name(mass: MusicAssistant) -> None:
@@ -423,7 +423,7 @@ async def test_not_listed_reports_the_player_without_its_name(mass: MusicAssista
         "Playback quality: Lossless, compressed",
         "Playback quality for radio: Follow the station",
         "Playback quality for live sources: Same as playback quality",
-        "Enable queue flow mode: off",
+        "Playback method: Track by track, queued on the player",
     ]
     assert PLAYER_NAME not in details
     cast("AsyncMock", mass.players.on_player_config_change).assert_not_awaited()

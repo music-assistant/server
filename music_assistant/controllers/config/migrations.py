@@ -33,6 +33,7 @@ from music_assistant.constants import (
     CONF_LIVE_SOURCE_PLAYBACK_QUALITY,
     CONF_MUTE_CONTROL,
     CONF_OUTPUT_CHANNELS,
+    CONF_PLAYBACK_METHOD,
     CONF_PLAYBACK_QUALITY,
     CONF_PLAYER_DSP,
     CONF_PLAYER_PROTOCOLS,
@@ -55,6 +56,7 @@ from music_assistant.constants import (
     CONF_VOLUME_NORMALIZATION,
     NON_HTTP_PROVIDERS,
     SAME_AS_PLAYBACK_QUALITY,
+    PlaybackMethod,
     PlaybackQuality,
 )
 from music_assistant.controllers.config.player_split import (
@@ -122,6 +124,9 @@ LEGACY_OUTPUT_CODEC_PLAYBACK_QUALITY = {
 
 # removed player switch to send live sources uncompressed, only referenced by its migration
 LEGACY_PREFER_WAV_FOR_LIVE_SOURCES_KEY = "prefer_wav_for_live_sources"
+
+# removed player flow mode switch, only referenced by its migration
+LEGACY_FLOW_MODE_KEY = "flow_mode"
 
 # domains of the removed builtin providers, whose stored configs nothing can load anymore
 RETIRED_BUILTIN_PROVIDER_DOMAINS = ("builtin_player", "universal_player", "sendspin_source")
@@ -739,6 +744,12 @@ async def migrate(data: dict[str, Any]) -> bool:  # noqa: C901, PLR0912, PLR0915
     # that was split before.
     # TODO: remove after 2.13 release
     if _migrate_prefer_wav_to_live_source_quality(data):
+        changed = True
+
+    # Move the stored value of the removed flow mode switch to the playback method. It reads
+    # both trees, so it also reaches a config that was split before.
+    # TODO: remove after 2.13 release
+    if _migrate_flow_mode_to_playback_method(data):
         changed = True
 
     # Negate the stored sync adjust of every AirPlay player, whose positive value now plays
@@ -1495,6 +1506,54 @@ def _migrate_prefer_wav_to_live_source_quality(data: dict[str, Any]) -> bool:
         LOGGER.info(
             "Moved the live sources switch to the playback quality for live sources in the "
             "player configuration(s)"
+        )
+    return changed
+
+
+def _migrate_flow_mode_to_playback_method(data: dict[str, Any]) -> bool:
+    """Move the stored flow mode switch of every player and protocol to its playback method."""
+    # a player record can hold a copy of a protocol's value under a prefixed key, like the
+    # removed output codec above
+    protocol_key_suffix = f"{CONF_PROTOCOL_KEY_SPLITTER}{LEGACY_FLOW_MODE_KEY}"
+    protocols = data.get(CONF_PLAYER_PROTOCOLS)
+    changed = False
+    for tree in (CONF_PLAYERS, CONF_PLAYER_PROTOCOLS):
+        records = data.get(tree)
+        if not isinstance(records, dict):
+            continue
+        for record in records.values():
+            if not isinstance(record, dict):
+                continue
+            values = record.get("values")
+            if not isinstance(values, dict):
+                continue
+            for key in [
+                key
+                for key in values
+                if key == LEGACY_FLOW_MODE_KEY or key.endswith(protocol_key_suffix)
+            ]:
+                flow_mode = values.pop(key)
+                changed = True
+                if not isinstance(flow_mode, bool):
+                    continue
+                owner: Any = record
+                if key != LEGACY_FLOW_MODE_KEY:
+                    protocol_id = key.removesuffix(protocol_key_suffix)
+                    owner = protocols.get(protocol_id) if isinstance(protocols, dict) else None
+                if flow_mode:
+                    method = PlaybackMethod.CONTINUOUS
+                elif _provider_domain(data, owner) == "raumfeld":
+                    # flow mode was on by default on Raumfeld, so off was the user's choice
+                    method = PlaybackMethod.PLAYER_QUEUE
+                else:
+                    # off was the default everywhere else, which the playback method keeps
+                    continue
+                method_key = key.removesuffix(LEGACY_FLOW_MODE_KEY) + CONF_PLAYBACK_METHOD
+                if values.get(method_key) is None:
+                    values[method_key] = method.value
+    if changed:
+        LOGGER.info(
+            "Moved the flow mode switch to the playback method in the player configuration(s)"
         )
     return changed
 

@@ -8,7 +8,6 @@ from music_assistant_models.enums import ConfigEntryType
 
 from music_assistant.constants import (
     CONF_ENTRY_ENABLE_ICY_METADATA,
-    CONF_ENTRY_FLOW_MODE,
     create_sample_rates_config_entry,
 )
 
@@ -137,12 +136,6 @@ CONF_ENTRY_RESTART_ON_JOIN = ConfigEntry(
 
 # Per-player config entries (MA adds the flow sample-rate entry itself).
 PLAYER_CONFIG_ENTRIES = [
-    # Flow mode on by default. The zone renderer has no SetNextAVTransportURI, so a stream
-    # per queue item tears the transport down at every track boundary: a short gap. One
-    # continuous flow stream, relayed by the host to every room in the zone, is gapless - in
-    # groups too. Switched off, each item plays as its own stream: a gap between tracks, but
-    # the Raumfeld app then shows each track's own elapsed time and duration.
-    ConfigEntry.from_dict({**CONF_ENTRY_FLOW_MODE.to_dict(), "default_value": True}),
     # The player does not set `requires_content_length`. The host's stream relay reconnects
     # and replays the stream from the start whenever the response carries a finite
     # Content-Length (measured, on a stream that answers no ranges); a chunked response

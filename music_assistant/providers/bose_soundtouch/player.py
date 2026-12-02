@@ -27,7 +27,6 @@ from music_assistant_models.player import (
 )
 
 from music_assistant.constants import (
-    CONF_ENTRY_FLOW_MODE,
     MASS_USER_AGENT,
     PlaybackQuality,
     create_sample_rates_config_entry,
@@ -356,7 +355,6 @@ class BoseSoundTouchPlayer(PlayerProtocol):
         base_entries = await super().get_config_entries()
 
         default_entries = [
-            CONF_ENTRY_FLOW_MODE,
             create_sample_rates_config_entry(max_sample_rate=192000, max_bit_depth=24),
         ]
 

@@ -8,7 +8,7 @@ import pytest
 from async_upnp_client.exceptions import UpnpResponseError
 from music_assistant_models.enums import PlayerFeature
 
-from music_assistant.constants import CONF_FLOW_MODE
+from music_assistant.constants import CONF_PLAYBACK_METHOD, PlaybackMethod
 from music_assistant.models.player import PlayerMedia
 from music_assistant.providers.dlna.player import DLNAPlayer
 from tests.common import MockProvider
@@ -60,11 +60,12 @@ def test_a_renderer_plays_track_by_track_only_when_it_lists_the_next_track_actio
     assert player.requires_flow_mode is not has_next_transport_uri
 
 
-async def test_flow_mode_follows_the_default_of_every_player() -> None:
-    """DLNA declares no flow mode setting of its own, so it is off unless it is forced."""
+async def test_playback_method_follows_the_default_of_every_player() -> None:
+    """DLNA declares no playback method setting of its own, so it is queued on the player."""
     player, _device = _player()
 
-    assert CONF_FLOW_MODE not in {entry.key for entry in await player.get_config_entries()}
+    assert CONF_PLAYBACK_METHOD not in {entry.key for entry in await player.get_config_entries()}
+    assert player.default_playback_method is PlaybackMethod.PLAYER_QUEUE
 
 
 def test_the_queue_starts_the_next_track_on_a_renderer_that_stopped_at_the_end() -> None:

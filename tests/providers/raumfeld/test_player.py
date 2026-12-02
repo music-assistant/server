@@ -23,7 +23,7 @@ from music_assistant_models.enums import (
 from music_assistant_models.errors import PlayerCommandFailed
 from music_assistant_models.player import PlayerMedia
 
-from music_assistant.constants import CONF_FLOW_MODE, CONF_SAMPLE_RATES
+from music_assistant.constants import CONF_PLAYBACK_METHOD, CONF_SAMPLE_RATES, PlaybackMethod
 from music_assistant.providers.raumfeld.constants import PLAYER_CONFIG_ENTRIES
 from music_assistant.providers.raumfeld.helpers import library_uri, play_mode_for
 from music_assistant.providers.raumfeld.player import (
@@ -172,11 +172,14 @@ def test_a_room_plays_the_rates_chosen_for_it() -> None:
     assert _host_room_player().supported_sample_rates is None
 
 
-def test_flow_mode_is_on_by_default() -> None:
-    """Flow mode is a setting now, and it defaults to on."""
-    entry = next(e for e in PLAYER_CONFIG_ENTRIES if e.key == CONF_FLOW_MODE)
-    assert entry.default_value is True
-    assert not entry.hidden
+def test_continuous_stream_is_the_default_playback_method() -> None:
+    """A room plays a queue as one continuous stream unless the user picks otherwise."""
+    player = _host_room_player()
+
+    assert player.default_playback_method is PlaybackMethod.CONTINUOUS
+    assert player.playback_methods == {PlaybackMethod.PLAYER_QUEUE, PlaybackMethod.CONTINUOUS}
+    # the core adds the setting, with this default
+    assert CONF_PLAYBACK_METHOD not in {entry.key for entry in PLAYER_CONFIG_ENTRIES}
 
 
 def test_a_room_fetches_files() -> None:

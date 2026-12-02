@@ -17,6 +17,11 @@
         "compressed": "This player does not accept the format of this level (Opus)."
       }
     },
+    "playback_method": {
+      "disabled_reasons": {
+        "player_queue": "Only available with \"Allow legacy clients\" switched off in the Sendspin settings."
+      }
+    },
     "flow_mode_sample_rate": {
       "label": "Sample rate selection",
       "description": "Select the sample rate of the audio sent to this player. By default, it follows the sample rate of the first track that is played."

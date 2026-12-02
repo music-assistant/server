@@ -46,8 +46,8 @@
     "troubleshoot_dropouts_hint": {
       "label": "A lower playback quality needs far less of the network, and a network that cannot keep up is what usually makes playback stutter or stop. A wired connection is the most reliable fix. Saving reloads the player, so playback stops for a moment."
     },
-    "troubleshoot_flow_mode_hint": {
-      "label": "Flow mode sends the whole queue to the player as one continuous stream, so there is no end of a track for the player to stop at. Some players then no longer show the name of the track that plays. Saving reloads the player, so playback stops for a moment."
+    "troubleshoot_continuous_stream_hint": {
+      "label": "A continuous stream sends the whole queue to the player as one stream, so there is no end of a track for the player to stop at. Some players then no longer show the name of the track that plays. Saving reloads the player, so playback stops for a moment."
     },
     "troubleshoot_group_leader_note": {
       "label": "Also applied to {0}, which fetches the audio for the group."

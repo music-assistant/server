@@ -2234,6 +2234,7 @@ class SendspinPlayer(SendspinBasePlayer):
             # the format follows the session sample rate picked by this setting
             sample_rate_entry = deepcopy(CONF_ENTRY_FLOW_MODE_SAMPLE_RATE)
             sample_rate_entry.depends_on = None
+            sample_rate_entry.depends_on_value = None
             entries.append(sample_rate_entry)
         entries.append(_CROSSFADE_DIFFERENT_SAMPLE_RATES_HIDDEN)
 
