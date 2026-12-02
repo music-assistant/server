@@ -27,7 +27,7 @@ from music_assistant.providers.jellyfin.const import (
 async def jellyfin_provider(mass: MusicAssistant) -> JellyfinProvider:
     """Load a Jellyfin provider with a mocked aiojellyfin client."""
     client = mock.Mock()
-    client._session.get_json = mock.AsyncMock()
+    client._session.get_json = mock.AsyncMock(return_value={"Version": "10.11.11"})
     client.audio_url = mock.Mock()
     client._access_token = "CURRENT_TOKEN"
     client.base_url = "https://jellyfin.example.com"

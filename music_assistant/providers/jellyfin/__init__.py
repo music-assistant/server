@@ -26,7 +26,6 @@ from music_assistant_models.errors import (
     LoginFailed,
     MediaNotFoundError,
     ProviderUnavailableError,
-    UnsupportedFeaturedException,
 )
 from music_assistant_models.media_items import (
     Album,
@@ -97,7 +96,6 @@ SUPPORTED_FEATURES = {
     ProviderFeature.LIBRARY_TRACKS,
     ProviderFeature.LIBRARY_PLAYLISTS,
     ProviderFeature.PLAYLIST_TRACKS_EDIT,
-    ProviderFeature.PLAYLIST_TRACKS_MOVE,
     ProviderFeature.BROWSE,
     ProviderFeature.SEARCH,
     ProviderFeature.ARTIST_ALBUMS,
@@ -164,6 +162,7 @@ class JellyfinProvider(MusicProvider):
     """Provider for a jellyfin music library."""
 
     _verify_ssl: bool = True
+    _supports_move: bool = False
     _playlist_permission_semaphore: asyncio.Semaphore
 
     async def set_favorite(
@@ -251,6 +250,17 @@ class JellyfinProvider(MusicProvider):
                 if isinstance(err, ClientResponseError) and err.status in (401, 403):
                     raise LoginFailed(f"Authentication failed: {err}") from err
                 raise ProviderUnavailableError(f"Jellyfin server is unreachable: {err}") from err
+        info = await self._client._session.get_json("/System/Info/Public", params={})
+        version = tuple(int(part) for part in re.findall(r"\d+", info.get("Version", ""))[:2])
+        # Jellyfin before 10.11 places a track moved down one position too far
+        self._supports_move = version >= (10, 11)
+
+    @property
+    def supported_features(self) -> set[ProviderFeature]:
+        """Return the features supported by this provider and its Jellyfin server."""
+        if self._supports_move:
+            return {*self._supported_features, ProviderFeature.PLAYLIST_TRACKS_MOVE}
+        return self._supported_features
 
     @property
     def is_streaming_provider(self) -> bool:
@@ -502,7 +512,6 @@ class JellyfinProvider(MusicProvider):
         self, prov_playlist_id: str, positions: Sequence[int], to_position: int | None = None
     ) -> None:
         """Move tracks of a playlist as one block to another position (all 1-based)."""
-        await self._check_move_support()
         entry_ids = await self._get_playlist_entry_ids(prov_playlist_id)
         if to_position is None:
             to_position = len(entry_ids) - len(positions) + 1
@@ -736,14 +745,6 @@ class JellyfinProvider(MusicProvider):
                 )
         finally:
             await self.forget_playlist_tracks(playlist_id)
-
-    async def _check_move_support(self) -> None:
-        """Raise when the server cannot place moved playlist tracks reliably."""
-        info = await self._client._session.get_json("/System/Info/Public", params={})
-        version = tuple(int(part) for part in re.findall(r"\d+", info.get("Version", ""))[:2])
-        # Jellyfin before 10.11 places a track moved down one position too far
-        if version < (10, 11):
-            raise UnsupportedFeaturedException("Reordering playlists needs Jellyfin 10.11 or newer")
 
     async def _get_playlist_entry_ids(self, playlist_id: str) -> list[str | None]:
         """Return the entry id of every playlist position, in playlist order."""

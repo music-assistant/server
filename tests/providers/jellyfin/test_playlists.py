@@ -15,7 +15,7 @@ from aiohttp import web
 from aiojellyfin import Connection
 from aiojellyfin.session import SessionConfiguration
 from music_assistant_models.enums import MediaType, ProviderFeature
-from music_assistant_models.errors import InvalidDataError, UnsupportedFeaturedException
+from music_assistant_models.errors import InvalidDataError
 from music_assistant_models.media_items import ItemMapping, Playlist
 
 from music_assistant.helpers.playlists import move_playlist_block
@@ -35,12 +35,6 @@ async def playlist_server(
     app, state = _playlist_app()
     move_route = "/jellyfin/Playlists/playlist/Items/{entry_id}/Move/{new_index}"
     app.router.add_post(move_route, _move_handler(state))
-    state["server_version"] = "10.11.11"
-
-    async def server_info(_request: web.Request) -> web.Response:
-        return web.json_response({"Version": state["server_version"]})
-
-    app.router.add_get("/jellyfin/System/Info/Public", server_info)
     server = await aiohttp_server(app)
     async with aiohttp.ClientSession() as session:
         config = SessionConfiguration(
@@ -309,7 +303,6 @@ async def test_move_tracks(
 ) -> None:
     """Reorder single tracks and blocks through Jellyfin's native Move call."""
     provider, state = playlist_server
-    assert ProviderFeature.PLAYLIST_TRACKS_MOVE in SUPPORTED_FEATURES
     for index, item in enumerate(state["items"]):
         item["PlaylistItemId"] = f"entry-{index}"
     before = [x["PlaylistItemId"] for x in state["items"]]
@@ -366,17 +359,6 @@ async def test_remove_repeated_copies(
     await provider.remove_playlist_tracks("playlist", positions)
     removed = {"ABCA"[position - 1] for position in positions}
     assert state["writes"] == [("DELETE", {"entryIds": ",".join(sorted(removed))})]
-
-
-async def test_move_needs_jellyfin_10_11(
-    playlist_server: tuple[JellyfinProvider, dict[str, Any]],
-) -> None:
-    """Refuse moves on servers whose Move call places tracks differently."""
-    provider, state = playlist_server
-    state["server_version"] = "10.10.7"
-    with pytest.raises(UnsupportedFeaturedException):
-        await provider.move_playlist_track("playlist", 2, 5)
-    assert not state["writes"]
 
 
 def _entries(*entry_ids: str) -> list[dict[str, Any]]:
