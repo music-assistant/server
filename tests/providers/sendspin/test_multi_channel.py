@@ -2143,6 +2143,39 @@ async def test_a_main_speaker_that_comes_back_by_itself_brings_the_subwoofer_bac
     assert {CENTER, SUB} <= _group_client_ids(set_protocol)
 
 
+async def test_a_speaker_comes_back_by_itself_to_a_set_whose_group_holds_no_other_player(
+    mass: MusicAssistant,
+) -> None:
+    """
+    A speaker's switch moves it back into the group of its set while no other speaker is there.
+
+    Both speakers of a stereo pair left to play their own input, so the group of the set holds
+    only the set itself.
+    """
+    sendspin = _sendspin(mass)
+    player, _, _ = await _compose(mass, sendspin)
+    set_protocol = _set_of(sendspin, player)
+    left_client = sendspin.server_api.get_client(LEFT)
+    right_client = sendspin.server_api.get_client(RIGHT)
+    assert left_client is not None
+    assert right_client is not None
+    for client in (left_client, right_client):
+        # it plays its line-in
+        await client.handle_availability_change(False)
+    await _wait_for(lambda: {LEFT, RIGHT} <= set_protocol._left)
+    assert _group_client_ids(set_protocol) == {set_protocol.protocol_id}
+    await left_client.handle_availability_change(True)
+
+    await left_client.handle_switch_command()
+
+    await _wait_for(lambda: LEFT not in set_protocol._left)
+    # it plays every channel while the other speaker is away
+    assert sendspin.speaker_output(LEFT) == (set_protocol.protocol_id, None, False)
+    # as when the set joins or leaves a group
+    await set_protocol.take_speakers()
+    assert _group_client_ids(set_protocol) == {set_protocol.protocol_id, LEFT}
+
+
 async def test_a_subwoofer_that_was_set_aside_does_not_come_back_alone(
     mass: MusicAssistant,
 ) -> None:
