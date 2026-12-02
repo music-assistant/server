@@ -321,14 +321,19 @@ class ProtocolLinkingMixin(_PlayerControllerBase):
 
         Some receivers (e.g. the AirPlay app of an Android TV) make up a new random id
         each time they start, so no id they report is the one they had. It is that device
-        when it has the name it had, and a MAC address or the IP address it had.
+        when it has the name it had, and a MAC address or the IP address it had - only
+        where no other device can advertise that name (name_identifies_device).
 
         :param protocol: The protocol that attaches.
         :param identity: What the protocol reports about its device.
         :param replaced_id: Id of the protocol that is away.
         """
         record = self.mass.config.get_protocol_record(replaced_id) or {}
-        if not protocol.name or record.get("default_name") != protocol.name:
+        if (
+            not protocol.name_identifies_device
+            or not protocol.name
+            or record.get("default_name") != protocol.name
+        ):
             return False
         values = record.get("values") or {}
         stored = [
@@ -349,7 +354,11 @@ class ProtocolLinkingMixin(_PlayerControllerBase):
         :param protocol: The protocol that attaches.
         """
         config = self.mass.config
-        if not protocol.name or config.get_protocol_record(protocol.protocol_id) is not None:
+        if (
+            not protocol.name_identifies_device
+            or not protocol.name
+            or config.get_protocol_record(protocol.protocol_id) is not None
+        ):
             return False
         return any(
             other_id not in self._protocols
