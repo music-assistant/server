@@ -11,7 +11,7 @@ from music_assistant_models.constants import (
     PLAYER_CONTROL_NATIVE,
     PLAYER_CONTROL_NONE,
 )
-from music_assistant_models.enums import MediaType, PlaybackState, PlayerFeature, PlayerType
+from music_assistant_models.enums import PlaybackState, PlayerFeature, PlayerType
 from music_assistant_models.errors import (
     ActionUnavailable,
     InvalidDataError,
@@ -25,6 +25,10 @@ from music_assistant.providers.sendspin.calibration_session import (
     CalibrationSessionState,
     is_eligible,
     resolve_sendspin_protocol,
+)
+from tests.providers.sendspin.calibration_harness import (
+    make_calibration_track,
+    stub_live_sources,
 )
 
 if TYPE_CHECKING:
@@ -42,8 +46,8 @@ async def test_start_groups_every_target_and_starts_the_track_once() -> None:
 
     shared = _shared_session(session)
     assert [call.args[0] for call in shared.add_guest_listener.await_args_list] == ["a", "b", "c"]
-    mass.player_queues.play_media.assert_awaited_once()
-    assert mass.player_queues.play_media.await_args.args[0] == ANCHOR_ID
+    mass.players.select_source.assert_awaited_once()
+    assert mass.players.select_source.await_args.args[0] == ANCHOR_ID
 
 
 async def test_the_track_does_not_start_until_begin_is_called() -> None:
@@ -56,9 +60,9 @@ async def test_the_track_does_not_start_until_begin_is_called() -> None:
         shared_cls.create_remote = AsyncMock(return_value=_make_shared_session())
         session = await CalibrationSession.create(_sendspin(mass), ["a"])
 
-    mass.player_queues.play_media.assert_not_awaited()
-    await session.begin(MagicMock())
-    mass.player_queues.play_media.assert_awaited_once()
+    mass.players.select_source.assert_not_awaited()
+    await session.begin(make_calibration_track())
+    mass.players.select_source.assert_awaited_once()
 
 
 async def test_soloing_never_restarts_the_stream() -> None:
@@ -70,13 +74,13 @@ async def test_soloing_never_restarts_the_stream() -> None:
     """
     mass = _make_mass(_make_player("a"), _make_player("b"), _make_player("c"))
     session = await _start(mass, ["a", "b", "c"])
-    mass.player_queues.play_media.reset_mock()
+    mass.players.select_source.reset_mock()
 
     for player_id in ("a", "b", "c", "a"):
         await session.solo(player_id)
 
-    mass.player_queues.play_media.assert_not_awaited()
-    mass.player_queues.stop.assert_not_awaited()
+    mass.players.select_source.assert_not_awaited()
+    mass.players.deselect_source.assert_not_awaited()
 
 
 async def test_start_silences_every_member() -> None:
@@ -110,7 +114,7 @@ async def test_every_member_is_silenced_before_the_stream_starts() -> None:
         await CalibrationSession.create(_sendspin(mass), ["a", "b"])
 
     assert _silenced(mass) == {"a", "b"}
-    mass.player_queues.play_media.assert_not_awaited()
+    mass.players.select_source.assert_not_awaited()
 
 
 async def test_the_first_solo_makes_exactly_one_member_audible() -> None:
@@ -145,7 +149,7 @@ async def test_start_refuses_a_member_it_cannot_silence() -> None:
     # 'a' and 'b' were grouped and are released again, both audible; 'c' was never reached
     assert _silenced(mass) == set()
     assert {call.args[0] for call in shared.remove_guest_listener.await_args_list} == {"a", "b"}
-    mass.player_queues.play_media.assert_not_awaited()
+    mass.players.select_source.assert_not_awaited()
 
 
 async def test_silencing_at_start_never_touches_the_stream() -> None:
@@ -154,8 +158,8 @@ async def test_silencing_at_start_never_touches_the_stream() -> None:
 
     await _start(mass, ["a", "b", "c"])
 
-    mass.player_queues.play_media.assert_awaited_once()
-    mass.player_queues.stop.assert_not_awaited()
+    mass.players.select_source.assert_awaited_once()
+    mass.players.deselect_source.assert_not_awaited()
 
 
 async def test_solo_hands_the_next_target_over_unmuted() -> None:
@@ -282,13 +286,54 @@ async def test_the_state_a_client_renders() -> None:
     )
 
 
-async def test_a_stream_that_is_no_longer_the_calibration_track_is_not_streaming() -> None:
-    """The reported stream state follows the anchor's queue, not the session's intent."""
+async def test_a_session_does_not_stream_before_begin() -> None:
+    """Taking the speakers over plays nothing yet."""
+    mass = _make_mass(_make_player("a"))
+    with patch(
+        "music_assistant.providers.sendspin.calibration_session.SharedPlaybackSession"
+    ) as shared_cls:
+        shared_cls.create_remote = AsyncMock(return_value=_make_shared_session())
+        session = await CalibrationSession.create(_sendspin(mass), ["a"])
+
+    assert not session.streaming
+
+
+async def test_a_begun_session_streams() -> None:
+    """The track selected on the anchor is what makes a session report it streams."""
     mass = _make_mass(_make_player("a"))
     session = await _start(mass, ["a"])
+
     assert session.streaming
 
-    mass.player_queues.get.return_value.state = PlaybackState.IDLE
+
+async def test_an_anchor_that_let_go_of_the_track_is_not_streaming() -> None:
+    """The reported stream state follows the source the anchor holds, not the session's intent."""
+    mass = _make_mass(_make_player("a"))
+    session = await _start(mass, ["a"])
+
+    del _sendspin(mass).live_sources[ANCHOR_ID]
+
+    assert not session.streaming
+
+
+async def test_an_anchor_that_holds_another_source_is_not_streaming() -> None:
+    """A source of the provider that is not the calibration track does not count."""
+    mass = _make_mass(_make_player("a"))
+    session = await _start(mass, ["a"])
+
+    _sendspin(mass).live_sources[ANCHOR_ID].source.item_id = "a_line_in"
+
+    assert not session.streaming
+
+
+async def test_stop_lets_go_of_the_track_on_the_anchor() -> None:
+    """Stopping releases the source the anchor held, so nothing keeps publishing it."""
+    mass = _make_mass(_make_player("a"))
+    session = await _start(mass, ["a"])
+
+    await session.stop()
+
+    assert ANCHOR_ID not in _sendspin(mass).live_sources
     assert not session.streaming
 
 
@@ -312,7 +357,7 @@ async def test_stop_restores_volume_mute_grouping_and_playback() -> None:
     await session.stop()
 
     shared = _shared_session(session)
-    mass.player_queues.stop.assert_awaited_once_with(ANCHOR_ID)
+    mass.players.deselect_source.assert_awaited_once_with(ANCHOR_ID)
     assert {call.args[0] for call in shared.remove_guest_listener.await_args_list} == {
         "a",
         "b",
@@ -421,29 +466,28 @@ async def test_stop_is_idempotent() -> None:
     mass = _make_mass(_make_player("a"))
     session = await _start(mass, ["a"])
     await session.stop()
-    mass.player_queues.stop.reset_mock()
+    mass.players.deselect_source.reset_mock()
 
     await session.stop()
 
     assert session.stopped
-    mass.player_queues.stop.assert_not_awaited()
+    mass.players.deselect_source.assert_not_awaited()
 
 
 async def test_stop_restores_the_players_when_the_anchor_is_already_gone() -> None:
     """
-    A vanished anchor queue does not skip the restore.
+    A vanished anchor does not skip the restore.
 
     The anchor lives in the Sendspin provider's memory, so a Sendspin reload takes
-    it (and its queue) with it while the session still holds the speakers.
+    it, and the source it held, with it while the session still holds the speakers.
     """
     mass = _make_mass(_make_player("a", volume_level=30))
     session = await _start(mass, ["a"])
     await session.solo("a")
-    mass.player_queues.get.return_value = None
+    del _sendspin(mass).live_sources[ANCHOR_ID]
 
     await session.stop()
 
-    mass.player_queues.stop.assert_not_awaited()
     _shared_session(session).remove_guest_listener.assert_awaited_once_with("a")
 
 
@@ -452,7 +496,7 @@ async def test_stop_restores_the_players_when_stopping_the_stream_fails() -> Non
     mass = _make_mass(_make_player("a", volume_level=30), _make_player("b", volume_level=70))
     session = await _start(mass, ["a", "b"])
     await session.solo("a")
-    mass.player_queues.stop.side_effect = RuntimeError("queue is gone")
+    mass.players.deselect_source.side_effect = RuntimeError("queue is gone")
 
     await session.stop()
 
@@ -582,7 +626,7 @@ async def test_the_delays_are_zeroed_before_the_stream_starts() -> None:
         await CalibrationSession.create(_sendspin(mass), ["a"])
 
     assert _static_delays(mass) == {"a": 0}
-    mass.player_queues.play_media.assert_not_awaited()
+    mass.players.select_source.assert_not_awaited()
 
 
 async def test_stop_puts_every_zeroed_delay_back() -> None:
@@ -609,7 +653,7 @@ async def test_stop_puts_the_delays_back_when_stopping_the_stream_fails() -> Non
     """A stream that refuses to stop may not cost the user their static delays."""
     mass = _make_mass(_make_player("a"), static_delays_ms={"a": 250})
     session = await _start(mass, ["a"])
-    mass.player_queues.stop.side_effect = RuntimeError("queue is gone")
+    mass.players.deselect_source.side_effect = RuntimeError("queue is gone")
 
     await session.stop()
 
@@ -1074,7 +1118,7 @@ async def test_a_failure_while_grouping_releases_only_what_was_taken() -> None:
     assert {call.args[0] for call in shared.remove_guest_listener.await_args_list} == {"a"}
     mass.players.cmd_resume.assert_not_awaited()
     shared.close.assert_awaited_once()
-    mass.player_queues.play_media.assert_not_awaited()
+    mass.players.select_source.assert_not_awaited()
 
 
 async def test_start_refuses_a_playing_player() -> None:
@@ -1084,7 +1128,7 @@ async def test_start_refuses_a_playing_player() -> None:
     with pytest.raises(ActionUnavailable, match="currently playing"):
         await _start(mass, ["a", "b"])
 
-    mass.player_queues.play_media.assert_not_awaited()
+    mass.players.select_source.assert_not_awaited()
 
 
 async def test_start_refuses_a_paused_player() -> None:
@@ -1102,7 +1146,7 @@ async def test_start_takes_a_playing_player_over_when_forced() -> None:
     session = await _start(mass, ["a"], force=True)
 
     assert session.player_ids == ["a"]
-    mass.player_queues.play_media.assert_awaited_once()
+    mass.players.select_source.assert_awaited_once()
 
 
 async def test_start_rejects_a_non_sendspin_player() -> None:
@@ -1231,7 +1275,7 @@ async def test_soloing_a_physical_speaker_silences_only_the_others() -> None:
         "kitchen",
         "study",
     ]
-    mass.player_queues.play_media.reset_mock()
+    mass.players.select_source.reset_mock()
     # the start muted all three, so the solo's own commands are what this asserts on
     mass.players.cmd_volume_mute.reset_mock()
 
@@ -1239,8 +1283,8 @@ async def test_soloing_a_physical_speaker_silences_only_the_others() -> None:
 
     assert _silenced(mass) == {"living_room", "study"}
     assert ("kitchen", True) not in _mute_calls(mass)
-    mass.player_queues.play_media.assert_not_awaited()
-    mass.player_queues.stop.assert_not_awaited()
+    mass.players.select_source.assert_not_awaited()
+    mass.players.deselect_source.assert_not_awaited()
 
 
 async def test_a_session_mixes_wrapped_speakers_and_web_players() -> None:
@@ -1317,7 +1361,7 @@ async def _start(
             force=force,
             on_owed_delays_changed=on_owed_delays_changed,
         )
-    await session.begin(MagicMock())
+    await session.begin(make_calibration_track())
     return session
 
 
@@ -1511,9 +1555,7 @@ def _make_mass(
     mass.players.cmd_power = AsyncMock()
     mass.players.cmd_play = AsyncMock()
     mass.players.cmd_resume = AsyncMock()
-    mass.player_queues.play_media = AsyncMock()
-    mass.player_queues.stop = AsyncMock()
-    mass.player_queues.get = MagicMock(return_value=_make_anchor_queue())
+    live_sources = stub_live_sources(mass)
     refused = non_adjustable or set()
     delays_ms = dict(static_delays_ms or {})
 
@@ -1556,17 +1598,11 @@ def _make_mass(
     sendspin.get_player_static_delay_carrier = MagicMock(return_value=None)
     sendspin.set_player_static_delay = AsyncMock(side_effect=_set_delay)
     sendspin.static_delays_ms = delays_ms
+    sendspin.instance_id = "sendspin"
+    sendspin.live_sources = live_sources
     sendspin.mass = mass
     mass.get_provider = MagicMock(return_value=sendspin)
     return mass
-
-
-def _make_anchor_queue() -> MagicMock:
-    """Return a stub anchor queue that is playing the calibration track."""
-    queue = MagicMock()
-    queue.state = PlaybackState.PLAYING
-    queue.current_item.media_type = MediaType.AUDIO_SOURCE
-    return queue
 
 
 def _shared_session(session: CalibrationSession) -> MagicMock:

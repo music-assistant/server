@@ -16,8 +16,7 @@ from typing import TYPE_CHECKING, Any
 
 from mashumaro import DataClassDictMixin
 from music_assistant_models.constants import PLAYER_CONTROL_NONE
-from music_assistant_models.enums import MediaType, PlaybackState, PlayerFeature, PlayerType
-from music_assistant_models.enums import QueueOption as MAQueueOption
+from music_assistant_models.enums import PlaybackState, PlayerFeature, PlayerType
 from music_assistant_models.errors import (
     ActionUnavailable,
     InvalidDataError,
@@ -178,6 +177,7 @@ class CalibrationSession:
         self._delays_before: dict[str, int] = {}
         self._soloed_player_id: str | None = None
         self._stopped = False
+        self._track: AudioSource | None = None
 
     @classmethod
     async def create(
@@ -259,11 +259,6 @@ class CalibrationSession:
         return self._shared_session.player_id
 
     @property
-    def queue_id(self) -> str:
-        """Return the queue_id the calibration track streams on."""
-        return self._shared_session.queue_id
-
-    @property
     def player_ids(self) -> list[str]:
         """Return the players this session commandeered, in the order given."""
         return list(self._snapshots)
@@ -280,13 +275,14 @@ class CalibrationSession:
 
     @property
     def streaming(self) -> bool:
-        """Return whether the anchor's queue is still playing the calibration track."""
-        queue = self.mass.player_queues.get(self.queue_id)
+        """Return whether the anchor still plays the calibration track."""
+        playing = self.mass.players.get_audio_source_session(self.anchor_player_id)
         return (
-            queue is not None
-            and queue.state == PlaybackState.PLAYING
-            and queue.current_item is not None
-            and queue.current_item.media_type == MediaType.AUDIO_SOURCE
+            self._track is not None
+            and playing is not None
+            and not playing.paused
+            and playing.source_id == self._track.item_id
+            and playing.provider_instance_id == self.sendspin.instance_id
         )
 
     @property
@@ -301,15 +297,13 @@ class CalibrationSession:
 
     async def begin(self, audio_source: AudioSource) -> None:
         """
-        Start the calibration track on the anchor's queue. Call it once per session.
+        Start the calibration track on the anchor. Call it once per session.
 
         :param audio_source: The calibration AudioSource to stream.
         """
-        # the enqueue default for live sources is user configurable, and anything but
-        # REPLACE would not start the track
-        await self.mass.player_queues.play_media(
-            self.queue_id, audio_source, option=MAQueueOption.REPLACE
-        )
+        self._track = audio_source
+        # a live source is not queue content: it is selected on the player
+        await self.mass.players.select_source(self.anchor_player_id, audio_source.uri)
 
     async def solo(self, player_id: str) -> None:
         """
@@ -409,7 +403,7 @@ class CalibrationSession:
         self._stopped = True
         self._soloed_player_id = None
         # nested so that neither the stream stop nor the restore can leave the
-        # hidden anchor player (and its queue) registered behind them
+        # hidden anchor player registered behind them
         try:
             await self._stop_calibration_stream()
         finally:
@@ -420,13 +414,9 @@ class CalibrationSession:
         self._torn_down = True
 
     async def _stop_calibration_stream(self) -> None:
-        """Stop the calibration track on the anchor's queue."""
-        if self.mass.player_queues.get(self.queue_id) is None:
-            # the anchor (and its queue) is already gone, e.g. because the Sendspin
-            # provider that hosts it reloaded underneath the session
-            return
+        """Stop the calibration track on the anchor and let go of it as its source."""
         try:
-            await self.mass.player_queues.stop(self.queue_id)
+            await self.mass.players.deselect_source(self.anchor_player_id)
         except Exception as err:  # noqa: BLE001
             # deliberately broad: a player provider can raise anything here, and it may
             # not keep the restore from running. CancelledError still propagates.

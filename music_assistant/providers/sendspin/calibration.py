@@ -52,7 +52,7 @@ if TYPE_CHECKING:
 
 # can not clash with a line-in, which carries the id of its client
 CALIBRATION_SOURCE_ID = "__calibration__"
-# what the track is called where a queue shows what it plays
+# what the track is called where a player shows what it plays
 CALIBRATION_SOURCE_NAME = "Sendspin Sync calibration"
 
 # A session holds speakers muted and regrouped, so it ends when nothing has driven
@@ -67,7 +67,7 @@ CONF_OWED_STATIC_DELAYS = "calibration_owed_static_delays"
 class SendspinCalibration:
     """The calibration track and the calibration sessions of the Sendspin provider."""
 
-    # The queue that owns the exclusive track and the stream it plays on. Set in
+    # The player the exclusive track is selected on, and the stream it plays on. Set in
     # on_source_selected, not in get_stream_details, which also runs for a preload.
     _in_use_by_queue: str | None = None
     _active_session_id: str | None = None
@@ -129,7 +129,7 @@ class SendspinCalibration:
             can_next_previous=False,
             exclusive=True,
             allow_external_trigger=False,
-            # only a session starts the track: one started on another queue would
+            # only a session starts the track: one started on another player would
             # take the stream away from the session
             can_initiate=False,
         )
@@ -222,9 +222,9 @@ class SendspinCalibration:
 
     def on_source_selected(self, owner_player_id: str, stream_session_id: str) -> None:
         """
-        Take note of the queue the calibration track was selected on.
+        Take note of the player the calibration track was selected on.
 
-        :param owner_player_id: The player whose queue plays the track.
+        :param owner_player_id: The player the track is selected on.
         :param stream_session_id: The stream the selection belongs to.
         """
         self._in_use_by_queue = owner_player_id
@@ -232,9 +232,9 @@ class SendspinCalibration:
 
     def on_source_unselected(self, owner_player_id: str, stream_session_id: str) -> None:
         """
-        Release the calibration track once its stream is torn down from a queue.
+        Release the calibration track once its stream is torn down.
 
-        :param owner_player_id: The player whose queue played the track.
+        :param owner_player_id: The player the track was selected on.
         :param stream_session_id: The stream that was torn down.
         """
         if self._active_session_id != stream_session_id:
@@ -245,7 +245,11 @@ class SendspinCalibration:
         # a session can not outlive the stream it measures against, also when that
         # ended without the session asking for it
         session = self._session
-        if session is not None and owner_player_id == session.queue_id and not session.stopped:
+        if (
+            session is not None
+            and owner_player_id == session.anchor_player_id
+            and not session.stopped
+        ):
             self.logger.debug("Calibration stream ended externally, stopping the session")
             self.mass.create_task(self._stop_session(session), task_id=self._session_teardown_id)
 

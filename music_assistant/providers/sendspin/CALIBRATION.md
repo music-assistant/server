@@ -48,14 +48,16 @@ each of them in turn. It is driven through the API:
 | `sendspin/calibration/apply_measurements` | `config.players.write` | Turn the measured offsets into static delays and apply the ones MA can write |
 | `sendspin/calibration/stop_session` | `config.players.write` | End the session and restore every speaker |
 
-The speakers are grouped onto a **hidden Sendspin virtual player** that owns the
-queue the track plays on. That anchor never renders audio itself, which buys two
-things: no user's queue is ever replaced, and every speaker is reached through
+The speakers are grouped onto a **hidden Sendspin virtual player**, and the track
+is selected on it as a live source. A live source is not queue content, so whether
+the track still plays is read from the audio source session of the anchor, and the
+session lets go of that source when it stops. The anchor never renders audio
+itself, which buys two things: no user's queue is ever replaced, and every speaker is reached through
 the same sync path — a real sync leader would render through the leader path
 instead, and its latency would not be comparable to the members'.
 
 `start_session` starts the track **once**. `solo_player` only ever touches
-per-player mute and volume, never the queue, because the stream is the phase
+per-player mute and volume, never the track, because the stream is the phase
 reference every measurement is taken against; restarting it would invalidate the
 measurements already banked. Isolation mutes the other members and issues no mute
 command against the speaker being measured — clients that stop feeding their DAC
@@ -292,7 +294,7 @@ a success it did not achieve.
 
 Applying does **not** end the session. The static delay config entry is
 `immediate_apply` and carries no `requires_reload`, so saving it pushes the value
-straight to the client rather than restarting the queue — which would end the very
+straight to the client rather than restarting playback — which would end the very
 stream the measurements are phased against. That makes *measure → apply → measure
 again* possible inside one session, and verification has to happen there: ending
 the session ungroups every speaker, changing the sync path the numbers describe.

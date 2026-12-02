@@ -41,6 +41,7 @@ from music_assistant.providers.sendspin.calibration_chirp import (
 )
 from music_assistant.providers.sendspin.calibration_session import CalibrationSession
 from music_assistant.providers.sendspin.provider import SendspinProvider
+from tests.providers.sendspin.calibration_harness import stub_live_sources
 
 
 async def test_the_calibration_source_is_only_started_by_a_session() -> None:
@@ -375,11 +376,27 @@ async def test_stopping_without_a_session_is_a_no_op() -> None:
     assert provider._session is None
 
 
+async def test_a_started_session_streams_until_it_is_stopped() -> None:
+    """A session started through the provider plays the track as a source on its anchor."""
+    provider = await _setup_provider()
+    _stub_sendspin(provider, {"a": 0, "b": 0})
+    await _run_real_session(provider, ["a", "b"])
+    session = provider._session
+    assert session is not None
+
+    assert session.streaming
+    assert session.state.streaming
+
+    await provider.stop_session()
+
+    assert not session.streaming
+
+
 async def test_the_stream_ending_externally_stops_the_session() -> None:
     """A session can not outlive the stream that carries its phase reference."""
     provider = await _setup_provider()
     session = MagicMock()
-    session.queue_id = "anchor"
+    session.anchor_player_id = "anchor"
     session.stopped = False
     provider._session = session
     provider.on_source_selected("anchor", "session")
@@ -396,7 +413,7 @@ async def test_another_queues_teardown_leaves_the_session_alone() -> None:
     """An unselect from a queue that is not the session's anchor changes nothing."""
     provider = await _setup_provider()
     session = MagicMock()
-    session.queue_id = "anchor"
+    session.anchor_player_id = "anchor"
     session.stopped = False
     provider._session = session
     provider.on_source_selected("elsewhere", "session")
@@ -410,7 +427,7 @@ async def test_a_stopped_session_is_not_torn_down_again() -> None:
     """The unselect fired by the session's own stop does not re-enter that stop."""
     provider = await _setup_provider()
     session = MagicMock()
-    session.queue_id = "anchor"
+    session.anchor_player_id = "anchor"
     session.stopped = True
     provider._session = session
     provider.on_source_selected("anchor", "session")
@@ -1125,7 +1142,7 @@ async def test_unloading_the_provider_gives_the_delays_back() -> None:
 def _stub_session(player_ids: list[str] | None = None) -> MagicMock:
     """Return a stub calibration session that reports itself live."""
     session = MagicMock()
-    session.queue_id = "anchor"
+    session.anchor_player_id = "anchor"
     session.stopped = False
     session.player_ids = player_ids if player_ids is not None else ["player"]
     session.begin = AsyncMock()
@@ -1159,9 +1176,7 @@ async def _run_real_session(provider: SendspinCalibration, player_ids: list[str]
         setattr(mass.players, command, AsyncMock())
     mass.players.cmd_play = AsyncMock()
     mass.players.cmd_resume = AsyncMock()
-    mass.player_queues.play_media = AsyncMock()
-    mass.player_queues.stop = AsyncMock()
-    mass.player_queues.get = MagicMock(return_value=None)
+    stub_live_sources(mass)
     with patch(
         "music_assistant.providers.sendspin.calibration_session.SharedPlaybackSession"
     ) as shared_cls:
