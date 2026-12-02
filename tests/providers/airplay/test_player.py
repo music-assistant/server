@@ -28,9 +28,11 @@ from music_assistant.controllers.streams.audio import StreamsAudio
 from music_assistant.models.media_capabilities import AudioSourceRefusedError
 from music_assistant.models.player import Player
 from music_assistant.models.player_protocol import AnnouncementFeature
+from music_assistant.models.troubleshoot import PROBLEM_OUT_OF_SYNC, TroubleshootProblem
 from music_assistant.providers.airplay.constants import (
     AIRPLAY_PCM_FORMAT,
     CONF_AIRPLAY_CREDENTIALS,
+    CONF_BUFFER_DEPTH,
     CONF_ENABLE_HIRES,
     CONF_ENCRYPTION,
     CONF_IGNORE_VOLUME,
@@ -2951,3 +2953,48 @@ def test_pin_pairing_keeps_its_own_setup_reason(airplay_player: AirPlayPlayer) -
 
     assert airplay_player.needs_setup is True
     assert airplay_player.setup_reason == "pairing_required"
+
+
+@pytest.mark.parametrize(
+    ("buffer_depth", "proposed_depth"),
+    [
+        # Automatic queues the 600 ms of the binary
+        (0, 750),
+        (1000, 1500),
+        # nothing is deeper than the deepest depth
+        (3000, None),
+    ],
+)
+async def test_troubleshoot_problems_propose_a_deeper_buffer(
+    airplay_player: AirPlayPlayer, buffer_depth: int, proposed_depth: int | None
+) -> None:
+    """A speaker offers its delay for the user to set, and the next deeper buffer when there is one."""
+    _set_discovery_info(airplay_player, raop=True, airplay=True, airplay_features=AP2_FEATURES)
+    _configure_player(
+        airplay_player,
+        {CONF_STREAMING_MODE: STREAMING_MODE_AUTO, CONF_BUFFER_DEPTH: buffer_depth},
+    )
+
+    problems = await airplay_player.get_troubleshoot_problems()
+
+    deeper = (
+        [TroubleshootProblem("silent_while_playing", settings={CONF_BUFFER_DEPTH: proposed_depth})]
+        if proposed_depth is not None
+        else []
+    )
+    assert problems == [
+        TroubleshootProblem(PROBLEM_OUT_OF_SYNC, settings={CONF_SYNC_ADJUST: None}),
+        *deeper,
+    ]
+
+
+async def test_troubleshoot_problems_leave_out_the_buffer_on_raop(
+    airplay_player: AirPlayPlayer,
+) -> None:
+    """The buffer depth does not apply to a speaker that streams RAOP, so it is not offered."""
+    _set_discovery_info(airplay_player, raop=True, airplay=True, airplay_features=AP2_FEATURES)
+    _configure_player(airplay_player, {CONF_STREAMING_MODE: STREAMING_MODE_RAOP})
+
+    problems = await airplay_player.get_troubleshoot_problems()
+
+    assert [problem.id for problem in problems] == [PROBLEM_OUT_OF_SYNC]

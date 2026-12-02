@@ -528,6 +528,7 @@
         "out_of_sync": "Out of sync with other players or the TV",
         "provider_error": "It shows an error or does not work",
         "library_missing": "Something is missing from my library",
+        "album_split": "An album is split up, or shows under the wrong artist",
         "player_not_found": "My player is not found",
         "not_listed": "My problem is not listed, or nothing helped"
       },
@@ -537,8 +538,12 @@
         "out_of_sync": "It plays a bit ahead of or behind the other players in its group, or the picture on the TV.",
         "provider_error": "It reports a problem, or it does not start.",
         "library_missing": "Artists, albums, tracks or other items you expect do not show up in your library.",
+        "album_split": "The tracks of one album show as more than one album, or the album shows under another artist than you expect.",
         "not_listed": "Report the problem to the Music Assistant team."
       }
+    },
+    "troubleshoot_album_split": {
+      "label": "This setting decides the album artist of a track that has no album artist tag, which is what keeps the tracks of an album together. It applies to the files Music Assistant reads from now on: an album that is in your library already keeps its artist until its files change. Tagging the files with their album artist is the most reliable fix."
     }
   },
   "config_categories": {

@@ -110,6 +110,7 @@ from music_assistant.models.player import (
 )
 from music_assistant.models.player_protocol import AnnouncementFeature, PlayerProtocol
 from music_assistant.models.setup_flow import FINISH_STEP_SILENT, AbortFlow, StepExpiredError
+from music_assistant.models.troubleshoot import PROBLEM_OUT_OF_SYNC, TroubleshootProblem
 
 from .bridge_manager import evaluate_bridge_of, hand_static_delay_over
 from .bridge_role import BridgePlayerRole
@@ -2276,6 +2277,18 @@ class SendspinPlayer(SendspinBasePlayer):
             )
 
         return entries
+
+    async def get_troubleshoot_problems(self) -> list[TroubleshootProblem]:
+        """Return the problems the troubleshooter offers for a player playing through Sendspin."""
+        # the delay is only offered for a device that takes it
+        player_role = self._player_role
+        if player_role is None or _OUTPUT_DELAY_COMMANDS.isdisjoint(
+            player_role.state_supported_commands
+        ):
+            return []
+        return [
+            TroubleshootProblem(PROBLEM_OUT_OF_SYNC, settings={CONF_SENDSPIN_STATIC_DELAY: None})
+        ]
 
     def take_volume_reports(self) -> None:
         """

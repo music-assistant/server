@@ -116,6 +116,7 @@ from music_assistant.helpers.util import (
     try_parse_int,
 )
 from music_assistant.models.music_provider import MusicProvider
+from music_assistant.models.troubleshoot import TroubleshootProblem
 
 from .constants import (
     AUDIOBOOK_EXTENSIONS,
@@ -140,6 +141,7 @@ from .constants import (
     CONF_ENTRY_LIBRARY_SYNC_TRACKS,
     CONF_ENTRY_MISSING_ALBUM_ARTIST,
     CONF_ENTRY_PROPAGATE_GENRES,
+    CONF_MISSING_ALBUM_ARTIST_ACTION,
     CONF_STALE_REFS_PRUNE_DONE,
     CUE_EXTENSIONS,
     IMAGE_EXTENSIONS,
@@ -323,6 +325,18 @@ class LocalFileSystemProvider(MusicProvider):
             CONF_ENTRY_LIBRARY_SYNC_AUDIOBOOKS,
             CONF_ENTRY_PROPAGATE_GENRES,
         )
+
+    async def get_troubleshoot_problems(self) -> list[TroubleshootProblem]:
+        """Return the problems the troubleshooter of this provider offers right now."""
+        # the album artist of a track without that tag only matters for a music folder
+        if (
+            self.media_content_type != "music"
+            or CONF_MISSING_ALBUM_ARTIST_ACTION not in self.config.values
+        ):
+            return []
+        return [
+            TroubleshootProblem("album_split", settings={CONF_MISSING_ALBUM_ARTIST_ACTION: None})
+        ]
 
     @property
     def supported_features(self) -> set[ProviderFeature]:
