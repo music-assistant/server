@@ -121,6 +121,77 @@ async def test_the_position_the_device_loaded_the_file_at_first_is_not_shown() -
     assert player._attr_elapsed_time == 0
 
 
+def _take_position(player: DLNAPlayer) -> float | None:
+    """
+    Take the position the device reports over, as its state event does.
+
+    :param player: The renderer whose elapsed time is updated.
+    :return: The elapsed time after it.
+    """
+    playback_state = player._get_playback_state()
+    assert playback_state is not None
+    player._update_elapsed_time(playback_state, PlaybackState.PLAYING)
+    return player._attr_elapsed_time
+
+
+def _publish_each_read(player: DLNAPlayer, device: MagicMock) -> list[float | None]:
+    """
+    Take the position over after each read of the device.
+
+    :param player: The renderer whose elapsed time is updated.
+    :param device: Its mocked device.
+    :return: The elapsed time after each read, in order.
+    """
+    shown: list[float | None] = []
+    read = device._async_poll_state_variables.side_effect
+
+    async def _read_and_publish(*args: object, **kwargs: object) -> None:
+        await read(*args, **kwargs)
+        shown.append(_take_position(player))
+
+    device._async_poll_state_variables.side_effect = _read_and_publish
+    return shown
+
+
+async def test_the_old_seek_target_is_never_the_elapsed_time() -> None:
+    """The position of a file the device loads at an old seek target is not taken over."""
+    player, device = _player([(10, 198, LOADING)])
+    shown = _publish_each_read(player, device)
+
+    await _play(player)
+    shown.append(_take_position(player))
+
+    assert device.async_set_transport_uri.await_count == 2
+    assert shown == [0, 0]
+
+
+async def test_a_stop_right_after_a_start_at_an_old_seek_target_leaves_no_position() -> None:
+    """A file stopped while its start is checked keeps MA's own position, not the old target."""
+    player, device = _player([(10, 198, LOADING)])
+    shown = _publish_each_read(player, device)
+    stopped = asyncio.Event()
+
+    async def _hand_over(*_args: object) -> None:
+        if device.async_set_transport_uri.await_count > 1:
+            await stopped.wait()
+
+    device.async_set_transport_uri.side_effect = _hand_over
+    await player.play_media(MEDIA)
+    check = player._file_start_check
+    assert check is not None
+    await asyncio.sleep(0)
+
+    await player.stop()
+    stopped.set()
+    await asyncio.wait([check])
+    device.transport_state = TransportState.STOPPED
+    _take_position(player)
+
+    assert shown == [0]
+    assert player._attr_elapsed_time == 0
+    assert device.async_play.await_count == 1
+
+
 async def test_a_file_the_device_starts_at_its_beginning_is_not_handed_over_again() -> None:
     """The check ends once the device plays the file from its start."""
     player, device = _player([(0, 198, LOADING), (0, 198, PLAYING), (10, 198, PLAYING)])

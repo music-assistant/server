@@ -775,6 +775,9 @@ class DLNAPlayer(PlayerProtocol):
             and position_updated_at.timestamp() < self._position_valid_from
         ):
             media_position = None
+        if (check := self._file_start_check) is not None and not check.done():
+            # a device can report a new file at an old seek target until its start is checked
+            media_position = None
         if media_position is not None and not self._position_moved:
             # some renderers (e.g. LinkPlay) keep reporting 00:00:00 while they play, which
             # would restart the elapsed time at every resume: until the position has moved
