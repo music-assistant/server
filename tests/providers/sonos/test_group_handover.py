@@ -5,8 +5,8 @@ import copy
 import json
 import logging
 import time
-from collections.abc import AsyncGenerator, AsyncIterator, Callable, Coroutine
-from contextlib import asynccontextmanager
+from collections.abc import AsyncGenerator, AsyncIterator, Callable, Coroutine, Iterator
+from contextlib import asynccontextmanager, contextmanager
 from functools import partial
 from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch
@@ -514,6 +514,17 @@ CLEAN: dict[str, object] = {
 async def _step_out(home: _Household, leader: str = KITCHEN) -> None:
     """Let the sync group take its leader out, as its change of leader does."""
     await home.speakers[leader].set_members(player_ids_to_remove=[leader])
+
+
+@contextmanager
+def _on_loop_clock() -> Iterator[None]:
+    """Run the hand-over waits on loop time that moves only when the loop has nothing to do."""
+    loop = asyncio.get_running_loop()
+    with (
+        virtual_loop_clock(),
+        patch("music_assistant.providers.sonos.player.time.monotonic", lambda: loop.time()),
+    ):
+        yield
 
 
 async def _until(condition: Callable[[], bool]) -> None:
@@ -1255,13 +1266,9 @@ async def test_a_speaker_that_was_asked_too_early_is_asked_again(
     home.tells_of_move = False
     for player_id in asked:
         home.asked_too_early[player_id] = 2
-    loop = asyncio.get_running_loop()
 
     # the polls and their deadline run on loop time, which a busy CI worker does not move
-    with (
-        virtual_loop_clock(),
-        patch("music_assistant.providers.sonos.player.time.monotonic", lambda: loop.time()),
-    ):
+    with _on_loop_clock():
         await _step_out(home)
         await asyncio.gather(*home.tasks)
 
@@ -1567,12 +1574,14 @@ async def test_a_queue_stays_where_it_is_when_no_member_is_known_to_lead_the_gro
     else:
         del home.speakers[BATHROOM]
     kept = _kept(home.kitchen)
-    started = asyncio.get_running_loop().time()
+    loop = asyncio.get_running_loop()
 
-    with caplog.at_level(logging.WARNING):
+    with caplog.at_level(logging.WARNING), _on_loop_clock():
+        started = loop.time()
         await _step_out(home)
+        elapsed = loop.time() - started
 
-    assert asyncio.get_running_loop().time() - started < 1
+    assert elapsed < 1
     assert "could not be handed" in caplog.text
     assert _kept(home.kitchen) == kept
     assert home.kitchen._stepping_out is False

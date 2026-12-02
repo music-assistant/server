@@ -66,6 +66,20 @@
     },
     "homepods_only": {
       "label": "Play on HomePods only"
+    },
+    "troubleshoot_problem": {
+      "options": {
+        "silent_while_playing": "Silent or drops out while Music Assistant shows it playing"
+      },
+      "option_descriptions": {
+        "silent_while_playing": "The speaker plays nothing, or keeps dropping out, while the player shows that it plays."
+      }
+    },
+    "troubleshoot_out_of_sync": {
+      "label": "Shift when this speaker plays, in milliseconds. A positive value makes it play earlier, a negative value later. A speaker connected to a TV, AV receiver or amplifier usually plays behind the rest: set the delay of that device, such as 100, and adjust it until the speaker plays in sync."
+    },
+    "troubleshoot_silent_while_playing": {
+      "label": "A deeper buffer keeps more audio queued on the speaker, which helps a speaker that runs out of audio. Pausing, seeking and skipping take a little longer to be heard. Saving reloads the player, so playback stops for a moment."
     }
   },
   "setup_flow": {

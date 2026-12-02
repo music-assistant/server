@@ -24,6 +24,7 @@ from music_assistant_models.errors import MusicAssistantError
 
 from music_assistant.constants import (
     CONF_ENTRY_SYNC_ADJUST,
+    CONF_SYNC_ADJUST,
     VERBOSE_LOG_LEVEL,
     PlaybackQuality,
 )
@@ -31,6 +32,7 @@ from music_assistant.helpers.audio import get_mime_type
 from music_assistant.models.player import DeviceInfo, PlayerMedia
 from music_assistant.models.player_protocol import PlayerProtocol
 from music_assistant.models.player_state import POSITION_JUMP_THRESHOLD
+from music_assistant.models.troubleshoot import PROBLEM_OUT_OF_SYNC, TroubleshootProblem
 from music_assistant.providers.sendspin.bridge_manager import evaluate_bridge_of
 
 from .constants import (
@@ -207,6 +209,10 @@ class SqueezelitePlayer(PlayerProtocol):
             CONF_ENTRY_DISPLAY,
             CONF_ENTRY_VISUALIZATION,
         ]
+
+    async def get_troubleshoot_problems(self) -> list[TroubleshootProblem]:
+        """Return the problems the troubleshooter offers for a player playing through Squeezelite."""
+        return [TroubleshootProblem(PROBLEM_OUT_OF_SYNC, settings={CONF_SYNC_ADJUST: None})]
 
     async def volume_set(self, volume_level: int) -> None:
         """Handle VOLUME_SET command on the player."""

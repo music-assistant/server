@@ -60,6 +60,7 @@ from music_assistant.providers.jellyfin.parsers import (
 from .const import (
     ALBUM_FIELDS,
     ARTIST_FIELDS,
+    ARTWORK_PATH_PATTERN,
     COLLECTION_TYPE_MUSIC,
     COLLECTION_TYPE_PLAYLISTS,
     ITEM_KEY_COLLECTION_TYPE,
@@ -241,23 +242,28 @@ class JellyfinProvider(MusicProvider):
                     username,
                     str(self.get_setup_value(CONF_PASSWORD) or ""),
                 )
-            except Exception as err:
-                raise LoginFailed(f"Authentication failed: {err}") from err
+            except (ClientError, TimeoutError) as err:
+                if isinstance(err, ClientResponseError) and err.status in (401, 403):
+                    raise LoginFailed(f"Authentication failed: {err}") from err
+                raise ProviderUnavailableError(f"Jellyfin server is unreachable: {err}") from err
 
     @property
     def is_streaming_provider(self) -> bool:
         """Return True if the provider is a streaming provider."""
         return False
 
-    async def resolve_image(self, path: str) -> str | bytes:
+    async def resolve_image(self, path: str) -> str | bytes | None:
         """
-        Return an accessible Jellyfin artwork URL.
+        Return an accessible Jellyfin artwork URL, or None for a server path that is no artwork.
 
         :param path: Artwork URL or provider path to resolve.
         """
         if not path.startswith(f"{self._client.base_url}/"):
             # never hand the token to a host other than the configured Jellyfin server
             return set_api_key(path, None)
+        server_path = urlsplit(path[len(self._client.base_url) :]).path
+        if not ARTWORK_PATH_PATTERN.fullmatch(server_path):
+            return None
         # aiojellyfin has no public accessor for the access token
         return set_api_key(path, self._client._access_token)
 

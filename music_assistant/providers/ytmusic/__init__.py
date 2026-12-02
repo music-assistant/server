@@ -85,6 +85,7 @@ from music_assistant.helpers.util import (
 )
 from music_assistant.models.music_provider import MusicProvider
 from music_assistant.models.recommendation_payload import RecommendationPayloadMixin
+from music_assistant.models.troubleshoot import TroubleshootProblem
 
 from .constants import UPLOAD_ALBUM_ID_PREFIX, UPLOAD_ARTIST_ID_PREFIX
 from .helpers import (
@@ -273,6 +274,17 @@ class YoutubeMusicProvider(RecommendationPayloadMixin, MusicProvider):
                 advanced=True,
             ),
         )
+
+    async def get_troubleshoot_problems(self) -> list[TroubleshootProblem]:
+        """Return the problems the troubleshooter of this provider offers right now."""
+        # the fast profile is experimental; a brand account always resolves streams the stable way
+        if self.config.get_value(CONF_STREAM_PROFILE) != STREAM_PROFILE_FAST or self._yt_user:
+            return []
+        return [
+            TroubleshootProblem(
+                "tracks_do_not_start", settings={CONF_STREAM_PROFILE: STREAM_PROFILE_STABLE}
+            )
+        ]
 
     async def handle_async_init(self) -> None:
         """Set up the YTMusic provider."""

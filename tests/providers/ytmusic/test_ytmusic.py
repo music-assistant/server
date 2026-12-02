@@ -17,6 +17,7 @@ from ytmusicapi.exceptions import YTMusicServerError
 
 from music_assistant.constants import CONF_USERNAME
 from music_assistant.models.music_provider import MusicProvider
+from music_assistant.models.troubleshoot import TroubleshootProblem
 from music_assistant.providers.ytmusic import (
     CONF_COOKIE,
     CONF_PO_TOKEN_SERVER_URL,
@@ -1150,6 +1151,34 @@ async def test_stream_profile_sets_youtube_extractor_args(
     assert received == [
         {"skip": ["translated_subs", "dash"], "player_client": ["web_music"], **extra_args}
     ]
+
+
+@pytest.mark.parametrize(
+    ("profile", "yt_user", "problems"),
+    [
+        ("stable", None, []),
+        (
+            "fast",
+            None,
+            [TroubleshootProblem("tracks_do_not_start", settings={CONF_STREAM_PROFILE: "stable"})],
+        ),
+        # a brand account resolves streams the stable way whatever the profile says
+        ("fast", "test-brand-user", []),
+    ],
+)
+async def test_troubleshoot_problems_offer_the_stable_profile(
+    provider: YoutubeMusicProvider,
+    profile: str,
+    yt_user: str | None,
+    problems: list[TroubleshootProblem],
+) -> None:
+    """Tracks that do not start are offered the stable profile while the fast one applies."""
+    provider._yt_user = yt_user
+    cast("MagicMock", provider.config.get_value).side_effect = lambda key: (
+        profile if key == CONF_STREAM_PROFILE else "GLOBAL"
+    )
+
+    assert await provider.get_troubleshoot_problems() == problems
 
 
 def _tracking() -> dict[str, Any]:

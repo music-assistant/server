@@ -212,6 +212,9 @@
     "subwoofer_level": {
       "label": "Subwoofer level (dB)",
       "description": "The level of the subwoofer next to the main speakers."
+    },
+    "troubleshoot_out_of_sync": {
+      "label": "Set the delay of this player, in milliseconds. Increase it when this player plays behind the others, such as through an amplifier, active speakers or a TV that adds a delay of its own, and adjust it until the player plays in sync."
     }
   },
   "setup_flow": {

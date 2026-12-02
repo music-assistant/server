@@ -375,6 +375,11 @@ class RaumfeldPlayer(PlayerProtocol):
             return self._attr_supported_features - EXTERNAL_SOURCE_FEATURES
         return self._attr_supported_features
 
+    @property
+    def fetches_files(self) -> bool:
+        """Return True: with flow mode off, a room gets a track in WAV or MP3 as a file."""
+        return True
+
     async def get_config_entries(self) -> list[ConfigEntry]:
         """Return the player-specific config entries (sample-rate / bit-depth options)."""
         return [*PLAYER_CONFIG_ENTRIES]
@@ -823,6 +828,12 @@ class RaumfeldPlayer(PlayerProtocol):
         # poll() / the end watch when the current track finishes
         self._next_media = media
 
+    def on_file_requested_again(self) -> None:
+        """Read the room's state back after its zone resumed or seeked by itself."""
+        # the zone sends no event for its position, which would leave the old one on
+        # display until the next regular poll
+        self.state_event()
+
     async def volume_set(self, volume_level: int) -> None:
         """Send VOLUME_SET command (Raumfeld volume is 0-100, same as MA)."""
         if (location := self.raumfeld.room_renderer_location(self.room)) is None:
@@ -875,7 +886,7 @@ class RaumfeldPlayer(PlayerProtocol):
         self.state_event()
 
     def state_event(self) -> None:
-        """Read the room's state soon, after an event or the host reported a change."""
+        """Read the room's state soon, after a sign that it changed."""
         self.mass.call_later(
             EVENT_POLL_DELAY, self._start_event_poll, task_id=self._event_poll_timer_id
         )

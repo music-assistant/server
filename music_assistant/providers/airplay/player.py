@@ -28,7 +28,12 @@ from music_assistant_models.media_items import AudioFormat
 from music_assistant_models.player import PlayerOption, PlayerOptionType, PlayerOptionValueType
 from music_assistant_models.unique_list import UniqueList
 
-from music_assistant.constants import ATTR_VOLUME_TARGET, CONF_PASSWORD, PlaybackQuality
+from music_assistant.constants import (
+    ATTR_VOLUME_TARGET,
+    CONF_PASSWORD,
+    CONF_SYNC_ADJUST,
+    PlaybackQuality,
+)
 from music_assistant.controllers.streams.audio import overlay_active
 from music_assistant.helpers.util import get_primary_ip_address_from_zeroconf, is_valid_mac_address
 from music_assistant.models.media_capabilities import AudioSourceRefusedError
@@ -38,9 +43,12 @@ from music_assistant.models.player import (
 )
 from music_assistant.models.player_protocol import AnnouncementFeature, PlayerProtocol
 from music_assistant.models.setup_flow import AbortFlow
+from music_assistant.models.troubleshoot import PROBLEM_OUT_OF_SYNC, TroubleshootProblem
 
 from . import announce
 from .constants import (
+    AIRPLAY_AUTOMATIC_BUFFER_DEPTH_MS,
+    AIRPLAY_BUFFER_DEPTHS_MS,
     AIRPLAY_DEFAULT_PORT,
     AIRPLAY_DISCOVERY_TYPE,
     AIRPLAY_HIRES_AUDIO_FORMATS,
@@ -684,24 +692,8 @@ class AirPlayPlayer(PlayerProtocol):
             ConfigEntry(
                 key=CONF_BUFFER_DEPTH,
                 type=ConfigEntryType.INTEGER,
-                options=[
-                    ConfigValueOption(0),
-                    ConfigValueOption(500),
-                    ConfigValueOption(750),
-                    ConfigValueOption(1000),
-                    ConfigValueOption(1500),
-                    ConfigValueOption(1750),
-                    ConfigValueOption(2000),
-                    ConfigValueOption(2500),
-                    ConfigValueOption(3000),
-                ],
-                default_value=default_buffer_depth(
-                    self.device_info.manufacturer or "",
-                    self.device_info.model or "",
-                    get_decoded_property(self.airplay_discovery_info, "fv")
-                    if self.airplay_discovery_info
-                    else None,
-                ),
+                options=[ConfigValueOption(depth) for depth in (0, *AIRPLAY_BUFFER_DEPTHS_MS)],
+                default_value=self._family_buffer_depth,
                 category="protocol_generic",
                 advanced=True,
                 requires_reload=True,
@@ -709,6 +701,21 @@ class AirPlayPlayer(PlayerProtocol):
         ]
 
         return base_entries
+
+    async def get_troubleshoot_problems(self) -> list[TroubleshootProblem]:
+        """Return the problems the troubleshooter offers for a player playing through AirPlay."""
+        problems = [TroubleshootProblem(PROBLEM_OUT_OF_SYNC, settings={CONF_SYNC_ADJUST: None})]
+        # the buffer depth applies to the AirPlay 2 route only
+        if (
+            self.protocol == StreamingProtocol.AIRPLAY2
+            and (deeper_depth := self._deeper_buffer_depth) is not None
+        ):
+            problems.append(
+                TroubleshootProblem(
+                    "silent_while_playing", settings={CONF_BUFFER_DEPTH: deeper_depth}
+                )
+            )
+        return problems
 
     async def run_setup_flow(self, session: SetupSession) -> None:
         """
@@ -2130,6 +2137,27 @@ class AirPlayPlayer(PlayerProtocol):
         return bool(self.advertised_audio_formats & AIRPLAY_HIRES_AUDIO_FORMATS) and (
             default_hires_enabled(self.device_info.manufacturer or "", self.device_info.model or "")
         )
+
+    @property
+    def _family_buffer_depth(self) -> int:
+        """Return the buffer depth in ms the family of this device needs, 0 for automatic."""
+        return default_buffer_depth(
+            self.device_info.manufacturer or "",
+            self.device_info.model or "",
+            get_decoded_property(self.airplay_discovery_info, "fv")
+            if self.airplay_discovery_info
+            else None,
+        )
+
+    @property
+    def _deeper_buffer_depth(self) -> int | None:
+        """Return the next buffer depth in ms past the one in effect, None at the deepest."""
+        depth = (
+            cast("int", self.settings.get_value(CONF_BUFFER_DEPTH) or 0)
+            or self._family_buffer_depth
+            or AIRPLAY_AUTOMATIC_BUFFER_DEPTH_MS
+        )
+        return next((option for option in AIRPLAY_BUFFER_DEPTHS_MS if option > depth), None)
 
 
 class GenericAirPlayPlayer(AirPlayPlayer):

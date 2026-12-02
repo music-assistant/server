@@ -73,6 +73,7 @@ def _player(ready: asyncio.Future[None]) -> tuple[SendspinPlayer, Mock, Mock, li
     )
     player._attr_current_media = None
     player.update_state = Mock()  # type: ignore[method-assign,misc]
+    player.refresh_group_name = Mock()  # type: ignore[method-assign]
     player.mass = Mock(create_task=Mock(side_effect=lambda coro, **_kwargs: coro.close()))
     return player, session, bridge, calls
 

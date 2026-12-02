@@ -342,6 +342,24 @@ When a user chooses an entry, the app calls the API command `providers/invoke_me
 
 The server checks the declared actions when it reads the manifest. An action that breaks one of the rules above, has the same `id` as an earlier one, or comes after the first ten valid ones is left out with a warning in the log, and the provider loads without it. For a provider in this repository the same rules fail the `check_manifests` check. A provider in its own repository declares menu actions in the same way, with its texts in the `strings.json` and `translations/` of its own folder.
 
+## 🩺 Troubleshooter problems
+The troubleshooter asks the user what is wrong with a player or a provider and offers what helps. A provider can add problems of its own, each with the settings that help with it: return them from `get_troubleshoot_problems()` on the provider, or on the `PlayerProtocol` for a player that plays through it, as they apply right now.
+
+```python
+from music_assistant.models.troubleshoot import TroubleshootProblem
+
+async def get_troubleshoot_problems(self) -> list[TroubleshootProblem]:
+    # the fast mode is experimental, so a provider that uses it is offered the stable one
+    if self.get_config_value("stream_mode") != "fast":
+        return []
+    return [TroubleshootProblem("tracks_do_not_start", settings={"stream_mode": "stable"})]
+```
+
+* `id`: the problem, shown as a card. Its label goes in the provider's `strings.json` under `config_entries.troubleshoot_problem.options.<id>` (with an optional `option_descriptions.<id>`), and the text above the settings that explains the change under `config_entries.troubleshoot_<id>.label`. The problem a player protocol shares with others, `out_of_sync` (`PROBLEM_OUT_OF_SYNC`), has its label in the common strings already, so it only needs the explanation.
+* `settings`: the bare keys of config entries of the provider (or the protocol), each with the value to propose, or `None` to leave the value to the user, starting from the current one.
+
+Picking the card offers those settings and saves what the user submits. A setting whose proposed value is in effect already is left out; when nothing is left to offer, the troubleshooter goes on to report the problem. Leave a problem out while its settings can not help, such as a setting that has no effect in the mode the provider runs in.
+
 ## 🤖 Tools for AI assistants (MCP)
 A provider can offer its own tools to AI assistants, such as Home Assistant Assist, that use the MCP server of Music Assistant. It declares them in `mcp_tools` in its manifest and implements them in `handle_mcp_tool`; the MCP server offers them next to its own tools. The demo plugin (`_demo_plugin_provider`) has a complete example.
 

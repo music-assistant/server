@@ -27,6 +27,9 @@
     "preset": {
       "label": "Preset {0}",
       "description": "Assign a playable item to the player's preset. Only supported on real squeezebox hardware or jive(lite) based emulators."
+    },
+    "troubleshoot_out_of_sync": {
+      "label": "Shift when this player plays, in milliseconds. A positive value makes it play earlier, a negative value later. A player connected to a TV, AV receiver or amplifier usually plays behind the rest: set the delay of that device, such as 100, and adjust it until the player plays in sync."
     }
   },
   "manifest": {

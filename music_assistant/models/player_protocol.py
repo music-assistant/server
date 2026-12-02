@@ -72,6 +72,7 @@ if TYPE_CHECKING:
     from .player import Player
     from .player_provider import PlayerProvider
     from .setup_flow import SetupSession
+    from .troubleshoot import TroubleshootProblem
 
 # TypeVar for config value type inference
 _ConfigValueT = TypeVar("_ConfigValueT", bound=ConfigValueType)
@@ -1240,6 +1241,17 @@ class PlayerProtocol(ABC):
         """
         raise ActionUnavailable(f"Unknown action: {action}")
 
+    async def get_troubleshoot_problems(self) -> list[TroubleshootProblem]:
+        """
+        Return the problems the troubleshooter offers for a player playing through this protocol.
+
+        Each problem shows as a card next to the playback problems the troubleshooter offers
+        itself, with the settings of this protocol in the config of its player. Leave a problem
+        out while its settings can not help, such as with a setting that has no effect on how this
+        protocol plays right now.
+        """
+        return []
+
     async def run_setup_flow(self, session: SetupSession) -> None:
         """
         Run the interactive setup flow for this player (e.g. pairing).
@@ -1887,6 +1899,12 @@ class PlayerProtocol(ABC):
         ):
             return codecs[PlaybackQuality.COMPRESSED]
         return self.output_codec
+
+    @final
+    def _universal_group_protocol(self, media: PlayerMedia) -> PlayerProtocol | None:
+        """Return the protocol of the group that handed over the stream of a universal group."""
+        group = self.mass.players.get_player(media.source_id) if media.source_id else None
+        return group.own_protocol if group is not None else None
 
 
 __all__ = [

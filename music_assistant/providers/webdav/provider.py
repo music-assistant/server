@@ -28,6 +28,7 @@ from music_assistant.providers.filesystem_local.constants import (
     CONF_ENTRY_LIBRARY_SYNC_TRACKS,
     CONF_ENTRY_MISSING_ALBUM_ARTIST,
     CONF_ENTRY_PROPAGATE_GENRES,
+    CONF_ENTRY_REREAD_ALL_FILES,
     SUPPORTED_EXTENSIONS,
     WALK_EXTENSIONS,
     content_type_config_entry,
@@ -87,6 +88,7 @@ class WebDAVFileSystemProvider(LocalFileSystemProvider):
             CONF_ENTRY_LIBRARY_SYNC_PODCASTS,
             CONF_ENTRY_LIBRARY_SYNC_AUDIOBOOKS,
             CONF_ENTRY_PROPAGATE_GENRES,
+            CONF_ENTRY_REREAD_ALL_FILES,
         )
 
     @property
@@ -168,6 +170,11 @@ class WebDAVFileSystemProvider(LocalFileSystemProvider):
         """Resolve image path to actual image data or URL."""
         # drop the cache-busting suffix the parent appends to the image path
         path = path.split("?cs=", 1)[0]
+        # a remote cover (such as a podcast's metadata.json imageURL) is loaded like any other URL
+        if path.startswith(("http://", "https://")):
+            return path
+        if not self.accepts_stored_image_path(path):
+            raise MediaNotFoundError(f"Image not found: {path}")
         # Check if this is an audio file with embedded image
         ext = path.rsplit(".", 1)[-1].lower() if "." in path else ""
         if ext in SUPPORTED_EXTENSIONS:

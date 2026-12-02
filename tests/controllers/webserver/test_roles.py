@@ -7,10 +7,10 @@ from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from music_assistant_models.auth import Role, Scope, User, UserRole
+from music_assistant_models.auth import AuthProviderType, Role, Scope, User, UserRole
 from music_assistant_models.config_entries import ProviderAccess
 from music_assistant_models.enums import ProviderSharing
-from music_assistant_models.errors import InvalidDataError
+from music_assistant_models.errors import InsufficientPermissions, InvalidDataError
 
 from music_assistant.controllers.webserver.auth import (
     DB_SCHEMA_VERSION,
@@ -472,6 +472,56 @@ async def test_the_last_admin_can_not_give_up_the_admin_role(
 
     await auth_manager.create_user(username="admin_2", role=UserRole.ADMIN)
     assert (await auth_manager.update_user_profile(role=UserRole.USER)).role == UserRole.USER
+
+
+async def test_a_guest_can_not_change_its_own_username_or_password(
+    auth_manager: AuthenticationManager,
+) -> None:
+    """A guest keeps its other profile fields, a user manager can still set its credentials."""
+    guest = await auth_manager.create_user(username="party_guest", role=UserRole.GUEST)
+    set_current_user(guest)
+
+    with pytest.raises(InsufficientPermissions):
+        await auth_manager.update_user_profile(password="password123")
+    with pytest.raises(InsufficientPermissions):
+        await auth_manager.update_user_profile(username="renamed_guest")
+    updated_guest = await auth_manager.update_user_profile(
+        display_name="Lounge", preferences={"theme": "dark"}
+    )
+    assert updated_guest.username == "party_guest"
+    assert updated_guest.display_name == "Lounge"
+    assert updated_guest.preferences == {"theme": "dark"}
+    assert await auth_manager.database.get_count("user_auth_providers") == 0
+
+    await _sign_in_admin(auth_manager)
+    renamed_guest = await auth_manager.update_user_profile(
+        user_id=guest.user_id, username="lounge_guest", password="password123"
+    )
+    assert renamed_guest.username == "lounge_guest"
+    assert await auth_manager.database.get_count("user_auth_providers") == 1
+
+
+async def test_the_migration_drops_the_password_of_the_shared_guest_accounts(
+    auth_manager: AuthenticationManager,
+) -> None:
+    """Only the shared guest accounts of the guest access features lose their password."""
+    shared_guests = [
+        await auth_manager.create_user(username=name, role=UserRole.GUEST)
+        for name in ("party_guest", "dashboard_viewer")
+    ]
+    own_guest = await auth_manager.create_user(username="lounge", role=UserRole.GUEST)
+    quiz_user = await auth_manager.create_user(username="music_quiz_guest", role=UserRole.USER)
+    for user in (*shared_guests, own_guest, quiz_user):
+        await auth_manager.link_user_to_provider(user, AuthProviderType.BUILTIN, user.user_id)
+    await auth_manager.database.insert_or_replace(
+        "settings", {"key": "schema_version", "value": "5", "type": "int"}
+    )
+    await auth_manager.database.commit()
+
+    await _restart(auth_manager)
+
+    rows = await auth_manager.database.get_rows("user_auth_providers")
+    assert {row["user_id"] for row in rows} == {own_guest.user_id, quiz_user.user_id}
 
 
 async def test_a_disabled_admin_does_not_count_as_another_admin(
