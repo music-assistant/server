@@ -111,8 +111,9 @@ ANCHOR_REBASE_SIGNIFICANT_US = 500_000
 # into audio that was sent already. It covers what a player's encoder holds back and the
 # time the cut itself takes.
 _ANNOUNCEMENT_MARGIN_US = 300_000
-# Audio that cannot be sent again plays out before an announcement starts. This is the
-# longest such wait: a live source is sent this little ahead, a buffered one far more.
+# Audio that cannot be sent again plays out before an announcement starts: what a live
+# source was sent ahead, or the rest of an item before one in another format. This is the
+# longest such wait. An announcement that would start later than that is not mixed in.
 _ANNOUNCEMENT_MAX_WAIT_US = 3_000_000
 # Retain committed history this far behind real-time for late-join backfill.
 # This pre-history also warms up ffmpeg's internal filter buffers so the DSP
@@ -534,30 +535,31 @@ class SendspinPlaybackSession:
 
     def can_mix_announcement(self) -> bool:
         """Return whether an announcement can be mixed into the audio the session sends."""
-        push_stream = self._push_stream
-        return (
-            self._wake_commit_loop is not None
-            and push_stream is not None
-            and not push_stream.is_stopped
-            and self._timeline_start_us is not None
-            and not self._audio_ended
-            # Only audio in the format the session has now can be sent again, and right
-            # after a format switch none of that was sent yet.
-            and (not self._history or self._history[-1].pcm_format == self._pcm_format)
-        )
+        return self.earliest_announcement_us() is not None
 
     def earliest_announcement_us(self) -> int | None:
-        """Return the server-clock time an announcement can start at, None when it cannot."""
+        """
+        Return the server-clock time an announcement can start at.
+
+        None when it cannot be mixed in: nothing plays, the audio is about to end, or the
+        audio that was sent would keep the announcement waiting too long.
+        """
         push_stream = self._push_stream
-        if push_stream is None or not self.can_mix_announcement():
+        if (
+            self._wake_commit_loop is None
+            or push_stream is None
+            or push_stream.is_stopped
+            or self._timeline_start_us is None
+            or self._audio_ended
+        ):
+            return None
+        earliest_us, sent_until_us, resend = self._replaceable_audio(push_stream)
+        # without audio to send again, it starts with the audio that is sent next
+        start_us = resend[0].start_time_us if resend else sent_until_us
+        if start_us - earliest_us > _ANNOUNCEMENT_MAX_WAIT_US:
             return None
         # a start between two chunks waits for the next one
-        return (
-            push_stream.now_us()
-            + self._announcement_lead_us()
-            + _ANNOUNCEMENT_MARGIN_US
-            + _PRODUCER_SLICE_US
-        )
+        return max(earliest_us + _PRODUCER_SLICE_US, start_us)
 
     def mix_announcement(self, overlay: AnnouncementOverlay) -> bool:
         """
@@ -2414,25 +2416,16 @@ class SendspinPlaybackSession:
         :param pending_chunks: The chunks waiting for commit.
         :param pending_backlog: The mirror of that queue.
         """
-        earliest_us = push_stream.now_us() + self._announcement_lead_us() + _ANNOUNCEMENT_MARGIN_US
-        not_before_us = overlay.not_before_us or 0
         async with self._state_lock:
-            history = list(self._history)
-        sent_until_us = (
-            history[-1].start_time_us + history[-1].duration_us if history else earliest_us
-        )
-        resend = [chunk for chunk in history if chunk.start_time_us >= earliest_us]
-        # audio in a format the session had before cannot be sent again
-        last_earlier_format = max(
-            (index for index, chunk in enumerate(resend) if chunk.pcm_format != self._pcm_format),
-            default=-1,
-        )
-        resend = resend[last_earlier_format + 1 :]
+            earliest_us, sent_until_us, resend = self._replaceable_audio(push_stream)
+        not_before_us = overlay.not_before_us or 0
         # the last chunk that starts before the announcement does is the first sent again
         resend = resend[max(0, sum(chunk.start_time_us <= not_before_us for chunk in resend) - 1) :]
         requeued: list[_PendingChunk] = []
         if overlay.pcm_format == self._pcm_format and (
-            resend := await self._cut_sent_audio(push_stream, resend)
+            resend := await self._cut_sent_audio(
+                push_stream, resend, max(earliest_us, not_before_us) + _ANNOUNCEMENT_MAX_WAIT_US
+            )
         ):
             cut_us = resend[0].start_time_us
             cut_offset_us = cut_us - resend[0].timeline_start_us
@@ -2474,8 +2467,36 @@ class SendspinPlaybackSession:
             return
         await self._feed_member_pipelines_again(pending_backlog)
 
+    def _replaceable_audio(self, push_stream: PushStream) -> tuple[int, int, list[_HistoryChunk]]:
+        """
+        Return which of the audio that was sent to the players can still be replaced.
+
+        :param push_stream: The stream of the running playback.
+        :return: The server-clock time from which the players can take other audio than
+            they were sent, the time the audio that was sent ends at, and the chunks sent
+            for in between that can be sent again, in order: those in the format the
+            session has now, none of which is followed by one in a format it had before.
+        """
+        earliest_us = push_stream.now_us() + self._announcement_lead_us() + _ANNOUNCEMENT_MARGIN_US
+        sent_until_us = (
+            self._history[-1].start_time_us + self._history[-1].duration_us
+            if self._history
+            else earliest_us
+        )
+        pcm_format = self._pcm_format
+        resend: list[_HistoryChunk] = []
+        for chunk in reversed(self._history):
+            # mostly the very same format object, which spares comparing all of its fields
+            if chunk.start_time_us < earliest_us or (
+                chunk.pcm_format is not pcm_format and chunk.pcm_format != pcm_format
+            ):
+                break
+            resend.append(chunk)
+        resend.reverse()
+        return earliest_us, sent_until_us, resend
+
     async def _cut_sent_audio(
-        self, push_stream: PushStream, resend: list[_HistoryChunk]
+        self, push_stream: PushStream, resend: list[_HistoryChunk], latest_us: int
     ) -> list[_HistoryChunk]:
         """
         Have the players drop audio that was sent to them, to send it again.
@@ -2486,11 +2507,14 @@ class SendspinPlaybackSession:
 
         :param push_stream: The stream of the running playback.
         :param resend: The sent chunks that may be sent again, in order.
-        :return: The chunks from the cut on, none when the stream takes no cut.
+        :param latest_us: The latest server-clock time to cut at.
+        :return: The chunks from the cut on, none when the stream takes no cut in time.
         """
         item_offsets_us = [offset_us for offset_us, _ in self._item_starts]
         previous_offset_us = 0
         for index, chunk in enumerate(resend):
+            if chunk.start_time_us > latest_us:
+                break
             offset_us = chunk.start_time_us - chunk.timeline_start_us
             starts_item = any(
                 previous_offset_us < item_offset_us <= offset_us

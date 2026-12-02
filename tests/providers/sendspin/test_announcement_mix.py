@@ -661,12 +661,13 @@ async def test_next_item_replaced_while_the_member_dsp_starts_over(
 async def test_cut_refused_before_the_next_item_is_made_at_that_item(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A player that changes format with the next item takes the announcement from there."""
+    """A player that changes format with an item that starts soon is cut at that item."""
     harness = _MixHarness(monkeypatch)
     try:
         await harness.start()
         await harness.commit(50)
         first_us, before = harness.timeline()
+        # the next item starts within the time an announcement may wait
         item_offset_us = 2_500_000
         harness.session._item_starts.append((item_offset_us, MagicMock()))
         item_start_us = first_us + item_offset_us
@@ -697,6 +698,73 @@ async def test_cut_refused_before_the_next_item_is_made_at_that_item(
         await harness.close()
 
 
+async def test_cut_refused_long_before_the_next_item_fails_the_announcement(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An announcement does not wait for an item that starts seconds from now."""
+    harness = _MixHarness(monkeypatch)
+    try:
+        await harness.start()
+        await harness.commit(60)
+        first_us, before = harness.timeline()
+        item_offset_us = 4_500_000
+        harness.session._item_starts.append((item_offset_us, MagicMock()))
+        item_start_us = first_us + item_offset_us
+        clear_from = harness.push_stream.clear_from
+        asked: list[int] = []
+
+        async def refuse_before_the_item(timestamp_us: int) -> bool:
+            asked.append(timestamp_us)
+            return timestamp_us >= item_start_us and await clear_from(timestamp_us)
+
+        monkeypatch.setattr(harness.push_stream, "clear_from", refuse_before_the_item)
+        overlay = _overlay()
+
+        assert harness.session.mix_announcement(overlay)
+        await harness.commit(10)
+
+        with pytest.raises(PlayerCommandFailed, match="cannot be replaced"):
+            await overlay.wait_started()
+        # only the earliest cut was asked for: the item starts too late to wait for
+        assert len(asked) == 1
+        assert asked[0] < item_start_us
+        _, after = harness.timeline()
+        np.testing.assert_array_equal(after[: len(before)], before)
+    finally:
+        await harness.close()
+
+
+async def test_announcement_is_not_offered_while_it_would_start_late(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Audio that cannot be sent again for seconds to come leaves the announcement to others."""
+    harness = _MixHarness(monkeypatch)
+    session = harness.session
+    try:
+        await harness.start()
+        await harness.commit(60)
+        first_us, _ = harness.timeline()
+        earlier_format = AudioFormat(
+            content_type=ContentType.PCM_F32LE, sample_rate=44100, bit_depth=32, channels=2
+        )
+        # the session switched format with an item that starts 4.5 s into its audio
+        switch_offset_us = 4_500_000
+        for chunk in session._history:
+            if chunk.start_time_us - chunk.timeline_start_us < switch_offset_us:
+                chunk.pcm_format = earlier_format
+
+        assert not session.can_mix_announcement()
+        assert session.earliest_announcement_us() is None
+        assert not session.mix_announcement(_overlay())
+
+        # 1.5 s later the item is close enough to start the announcement with
+        harness.clock.advance_us(1_500_000)
+        assert session.can_mix_announcement()
+        assert session.earliest_announcement_us() == first_us + switch_offset_us
+    finally:
+        await harness.close()
+
+
 async def test_audio_in_an_earlier_format_is_not_sent_again(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -710,6 +778,7 @@ async def test_audio_in_an_earlier_format_is_not_sent_again(
         earlier_format = AudioFormat(
             content_type=ContentType.PCM_F32LE, sample_rate=44100, bit_depth=32, channels=2
         )
+        # the audio in the new format starts within the time an announcement may wait
         switch_offset_us = 2_500_000
         for chunk in session._history:
             if chunk.start_time_us - chunk.timeline_start_us < switch_offset_us:
@@ -717,7 +786,6 @@ async def test_audio_in_an_earlier_format_is_not_sent_again(
         cleared = AsyncMock(wraps=harness.push_stream.clear_from)
         monkeypatch.setattr(harness.push_stream, "clear_from", cleared)
 
-        # audio kept from before the switch does not keep the announcement out
         assert session.can_mix_announcement()
         start_us = await harness.announce(_overlay())
 
@@ -726,7 +794,8 @@ async def test_audio_in_an_earlier_format_is_not_sent_again(
         _, mixed = harness.timeline()
         start = switch_offset_us * SAMPLE_RATE // 1_000_000
         np.testing.assert_array_equal(mixed[:start], before[:start])
-        # right after a switch, before any audio in the new format was sent, there is none
+        # right after a switch, when no audio in the new format was sent yet, nothing of
+        # the audio sent far ahead can be sent again
         session._history[-1].pcm_format = earlier_format
         assert not session.can_mix_announcement()
     finally:

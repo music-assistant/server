@@ -312,11 +312,14 @@ clip as a stream.
   lead time plus a margin), with a timed `stream/clear`, takes the chunks from the cut on
   out of its history and commits them again with the overlay mixed in. The member DSP
   processes start over and take the queued audio again, in order with what the producer
-  feeds them. A client that changes format with the next item only takes a cut from that
-  item on, and audio in a format the session had before is not sent again: the clip then
-  starts with that item, or with the first audio in the new format. A live source (radio,
-  line-in, Spotify Connect) has nothing sent ahead to replace: the clip starts with the
-  audio that is sent next. A clip that runs past the last audio plays out over silence.
+  feeds them. A live source (radio, line-in, Spotify Connect) has nothing sent ahead to
+  replace: the clip starts with the audio that is sent next. A clip that runs past the
+  last audio plays out over silence.
+- **Audio that cannot be replaced.** A client that changes format with the next item only
+  takes a cut from that item on, and audio in a format the session had before is not sent
+  again, so the clip can only start with that item then. An announcement has to be heard
+  soon: when the audio that was sent keeps it waiting for more than a few seconds, the
+  session does not offer the mix and the players controller plays the announcement.
 - **Which session.** One mix is heard on every player of a session. So an announcement is
   mixed in for a player that plays alone, and for the members of a group player that
   announces: those calls share the overlay of their session, also a call that comes after
