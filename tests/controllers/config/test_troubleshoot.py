@@ -32,7 +32,12 @@ from music_assistant_models.errors import InsufficientPermissions, InvalidDataEr
 from music_assistant_models.provider import ProviderManifest
 
 from music_assistant.constants import CONF_PROVIDERS, DEFAULT_PROVIDER_CONFIG_ENTRIES
-from music_assistant.controllers.config.troubleshoot import CONF_AREA, CONF_PLAYER, CONF_PROVIDER
+from music_assistant.controllers.config.troubleshoot import (
+    CONF_AREA,
+    CONF_OTHER,
+    CONF_PLAYER,
+    CONF_PROVIDER,
+)
 from music_assistant.controllers.config.troubleshoot import ai as troubleshoot_ai
 from music_assistant.controllers.config.troubleshoot.ai import (
     CONF_AI_ACTION,
@@ -801,6 +806,10 @@ async def test_something_else_asks_the_ai_engine(
     step = await mass.config.troubleshoot()
     step = await mass.config.submit_setup_flow(step.flow_id, {CONF_AREA: "other"})
 
+    assert step.step_id == "other"
+    assert _options(step, CONF_OTHER) == ["describe", "report"]
+    step = await mass.config.submit_setup_flow(step.flow_id, {CONF_OTHER: "describe"})
+
     assert step.step_id == "describe"
     step = await _submit(mass, step, {CONF_DESCRIPTION: DESCRIPTION})
 
@@ -814,6 +823,22 @@ async def test_something_else_asks_the_ai_engine(
     assert step.result["domain"] == ""
     assert step.result["description"] == DESCRIPTION
     assert step.result["ai_analysis"] == "Restart Music Assistant."
+
+
+async def test_something_else_reports_without_the_ai_engine(
+    mass: MusicAssistant, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With an AI engine, a problem about something else can still be reported without it."""
+    ai_query = use_ai_engine(mass, monkeypatch, AI_REPLY)
+    step = await mass.config.troubleshoot()
+    step = await mass.config.submit_setup_flow(step.flow_id, {CONF_AREA: "other"})
+
+    step = await mass.config.submit_setup_flow(step.flow_id, {CONF_OTHER: "report"})
+
+    assert step.step_id == REPORT_STEP_ID
+    assert step.result is not None
+    assert set(step.result.values()) == {""}
+    ai_query.assert_not_called()
 
 
 @pytest.mark.parametrize(
@@ -834,6 +859,7 @@ async def test_describe_leaves_out_what_is_private(
         return (
             ConfigEntry(key="delay", type=ConfigEntryType.INTEGER, default_value=0, range=(0, 99)),
             ConfigEntry(key="account", type=ConfigEntryType.STRING, default_value=""),
+            ConfigEntry(key="server_url", type=ConfigEntryType.STRING, default_value=""),
             ConfigEntry(key="password", type=ConfigEntryType.SECURE_STRING, default_value=""),
             ConfigEntry(
                 key="hidden", type=ConfigEntryType.BOOLEAN, default_value=False, hidden=True
@@ -851,22 +877,30 @@ async def test_describe_leaves_out_what_is_private(
     _add_provider(
         mass,
         default_name="Test Music [alice]",
-        values={"account": "alice", "password": "hunter2", "power_control": power_control},
+        values={
+            "account": "alice",
+            "password": "hunter2",
+            "server_url": "https://music.alice.example:8096/",
+            "power_control": power_control,
+        },
     )
     provider = mass.get_provider(INSTANCE_ID)
     assert provider is not None
     try:
         raise RuntimeError("boom")  # noqa: TRY301 - an error the provider logs
     except RuntimeError:
-        provider.logger.exception("No access for alice")
+        provider.logger.exception("No access for alice at music.alice.example:8096")
 
     await _describe_at_provider(mass)
 
     prompt = _sent_prompt(ai_query)
     assert '- key "delay"' in prompt
-    assert "No access for <provider>" in prompt
+    # the server the provider connects to is masked like a name
+    assert "No access for <provider> at <host>:8096" in prompt
     assert ('- key "power_control"' in prompt) is listed
     for private in ('"account"', "hunter2", '"hidden"', '"fixed"', "switch.alices_plug", "alice"):
+        assert private not in prompt
+    for private in ('"server_url"', "music.alice.example"):
         assert private not in prompt
 
 

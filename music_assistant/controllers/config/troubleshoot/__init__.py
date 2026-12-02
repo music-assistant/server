@@ -52,10 +52,15 @@ AREA_OTHER: Final[str] = "other"
 CONF_AREA: Final[str] = "troubleshoot_area"
 CONF_PLAYER: Final[str] = "troubleshoot_player"
 CONF_PROVIDER: Final[str] = "troubleshoot_provider"
+CONF_OTHER: Final[str] = "troubleshoot_other"
 
 AREA_STEP_ID: Final[str] = "area"
 PICK_PLAYER_STEP_ID: Final[str] = "pick_player"
 PICK_PROVIDER_STEP_ID: Final[str] = "pick_provider"
+OTHER_STEP_ID: Final[str] = "other"
+
+OTHER_DESCRIBE: Final[str] = "describe"
+OTHER_REPORT: Final[str] = "report"
 
 # the types of provider the user picks from, besides the player providers that come up for a
 # player that is not found
@@ -203,12 +208,12 @@ async def _run_provider_area(session: SetupSession, providers: list[ProviderConf
 
 async def _run_other_area(session: SetupSession) -> None:
     """
-    Ask the AI engine about a problem with something else, when one is set up, else report it.
+    Report a problem with something else, or ask the AI engine about it when the user wants.
 
     :param session: The session of the flow.
     """
     mass = session.mass
-    if (engine := await get_ai_engine(mass)) is None:
+    if (engine := await get_ai_engine(mass)) is None or not await _wants_ai_help(session):
         await finish_with_report(session, problem="", summary="", details="")
         return
     provider_names = sorted({provider.manifest.name for provider in mass.providers})
@@ -227,6 +232,27 @@ async def _run_other_area(session: SetupSession) -> None:
             description=outcome.description,
             ai_analysis=outcome.analysis,
         )
+
+
+async def _wants_ai_help(session: SetupSession) -> bool:
+    """
+    Ask whether the user wants the help of the AI engine, or report the problem right away.
+
+    :param session: The session of the flow.
+    """
+    values = await session.form(
+        [
+            ConfigEntry(
+                key=CONF_OTHER,
+                type=ConfigEntryType.STRING,
+                required=True,
+                options=[ConfigValueOption(OTHER_DESCRIBE), ConfigValueOption(OTHER_REPORT)],
+                expanded_options=True,
+            )
+        ],
+        step_id=OTHER_STEP_ID,
+    )
+    return values[CONF_OTHER] == OTHER_DESCRIBE
 
 
 async def _get_troubleshoot_providers(mass: MusicAssistant) -> list[ProviderConfig]:

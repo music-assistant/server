@@ -31,6 +31,17 @@
         "not_listed": "Report the problem to the Music Assistant team."
       }
     },
+    "troubleshoot_other": {
+      "label": "How do you want to go on?",
+      "options": {
+        "describe": "Troubleshoot with the help of AI",
+        "report": "Report the problem"
+      },
+      "option_descriptions": {
+        "describe": "Describe the problem in your own words, and your AI engine looks into it.",
+        "report": "Report the problem to the Music Assistant team."
+      }
+    },
     "troubleshoot_player_provider": {
       "label": "Which one?",
       "options": {
@@ -123,6 +134,9 @@
     },
     "pick_provider": {
       "title": "Which one has the problem?"
+    },
+    "other": {
+      "title": "Something else"
     },
     "player_providers": {
       "title": "Your player is not found",

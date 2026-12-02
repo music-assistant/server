@@ -16,6 +16,7 @@ import logging
 import re
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Final
+from urllib.parse import urlparse
 
 from music_assistant_models.config_entries import ConfigEntry, ConfigValueOption
 from music_assistant_models.enums import ConfigEntryType
@@ -38,6 +39,7 @@ from music_assistant.helpers.plugin_engines import (
     engine_display_name,
     get_default_engine,
 )
+from music_assistant.helpers.security import contains_encrypted_value
 from music_assistant.models.plugin import AIEngine
 
 if TYPE_CHECKING:
@@ -85,6 +87,10 @@ MAX_ANSWER_CHARS: Final[int] = 2000
 # the analysis goes into the link that opens the problem report, whose length is limited
 MAX_ANALYSIS_CHARS: Final[int] = 2000
 AI_QUERY_TIMEOUT: Final[int] = 150
+# a host name with a dot and a letter in its last part, such as "music.example.net"
+HOST_NAME_PATTERN: Final = re.compile(
+    r"[a-z0-9-]+(?:\.[a-z0-9-]+)*\.[a-z0-9-]*[a-z][a-z0-9-]*", re.IGNORECASE
+)
 
 PROMPT_INSTRUCTIONS: Final[str] = """\
 You help a user of Music Assistant, a server that plays music from streaming services and \
@@ -514,7 +520,28 @@ def _get_personal_names(mass: MusicAssistant) -> dict[str, str]:
             names[name] = "<provider>"
             if account := re.fullmatch(r".*\[(.+)\]", name):
                 names[account.group(1)] = "<provider>"
+        # the server a provider connects to, which an error about reaching it names
+        for value in (raw_conf.get("values") or {}).values():
+            if host := _get_host(value):
+                names[host] = "<host>"
     return names
+
+
+def _get_host(value: object) -> str | None:
+    """
+    Return the host name a setting holds, as in a server address; None for any other value.
+
+    :param value: The stored value of the setting.
+    """
+    if not isinstance(value, str) or contains_encrypted_value(value):
+        return None
+    text = value.strip()
+    if "://" in text:
+        return urlparse(text).hostname
+    # without a scheme only a name with a dot is taken for a host, as "example.com:8096";
+    # an IP address is masked by the sanitizer already
+    host = text.rsplit(":", 1)[0] if text.count(":") == 1 else text
+    return host if HOST_NAME_PATTERN.fullmatch(host) else None
 
 
 def _redact(text: str, personal_names: dict[str, str]) -> str:
