@@ -1171,11 +1171,15 @@ def test_release_workflow_docs_dispatch_never_fails_the_release() -> None:
     assert "::warning" in warning["run"]
 
 
-def test_release_workflow_template_dispatch_never_fails_the_release() -> None:
-    """The provider template hears about each nightly and beta without risking the release."""
+def test_release_workflow_provider_repositories_dispatch_never_fails_the_release() -> None:
+    """
+    The provider template and the unmaintained providers hear about each nightly and beta.
+
+    Neither dispatch can fail the release.
+    """
     workflow = (ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
     jobs = yaml.safe_load(workflow)["jobs"]
-    job = jobs["notify_template"]
+    job = jobs["notify_provider_repositories"]
 
     assert job["needs"] == ["resolve", "publish_release"]
     assert job["if"] == (
@@ -1183,14 +1187,17 @@ def test_release_workflow_template_dispatch_never_fails_the_release() -> None:
         "(inputs.channel == 'nightly' || inputs.channel == 'beta')"
     )
     assert job["permissions"] == {}
-    assert not any("notify_template" in str(other.get("needs", "")) for other in jobs.values())
+    assert not any(
+        "notify_provider_repositories" in str(other.get("needs", "")) for other in jobs.values()
+    )
     *guarded_steps, warning = job["steps"]
     assert all(step["continue-on-error"] is True for step in guarded_steps)
-    assert guarded_steps[0]["with"]["repositories"] == "community-provider-template"
-    assert "server-release" in guarded_steps[-1]["run"]
-    assert (
-        "repos/music-assistant/community-provider-template/dispatches" in guarded_steps[-1]["run"]
-    )
+    repositories = ["community-provider-template", "unmaintained-providers"]
+    assert guarded_steps[0]["with"]["repositories"].split() == repositories
+    dispatch = guarded_steps[-1]["run"]
+    assert "server-release" in dispatch
+    assert f"for repo in {' '.join(repositories)}; do" in dispatch
+    assert '"repos/music-assistant/$repo/dispatches"' in dispatch
     assert warning["if"] == "steps.dispatch.outcome != 'success'"
     assert "::warning" in warning["run"]
 
