@@ -272,6 +272,22 @@ async def test_unsupported_players_report_no_static_delay_support(
     assert sendspin.supports_player_static_delay(protocol_id) is False
 
 
+@pytest.mark.parametrize(
+    ("connected", "in_process", "disconnected"),
+    [(True, False, False), (False, False, True), (False, True, False)],
+)
+async def test_only_a_device_that_dropped_its_connection_is_disconnected(
+    mass: MusicAssistant, connected: bool, in_process: bool, disconnected: bool
+) -> None:
+    """A client that is driven in-process, such as a bridge, never counts as dropped off."""
+    sendspin, _role = _register_player(mass)
+    cast("SendspinPlayer", mass.players._protocols[PROTOCOL_ID]).api = Mock(is_connected=connected)
+
+    with patch.object(sendspin.server_api, "is_external_player", return_value=in_process):
+        assert sendspin.is_player_client_disconnected(PROTOCOL_ID) is disconnected
+        assert sendspin.is_player_client_disconnected("no_such_protocol") is False
+
+
 async def test_the_delay_reads_back_as_it_was_applied(mass: MusicAssistant) -> None:
     """The getter reports what the setter stored, so a correction can build on it."""
     sendspin, _role = _register_player(mass)

@@ -259,6 +259,17 @@ async def test_eligible_players_reports_which_speakers_can_be_written_to() -> No
     assert [(p.player_id, p.adjustable) for p in offered] == [("writable", True), ("fixed", False)]
 
 
+async def test_eligible_players_leaves_out_a_speaker_whose_client_disconnected() -> None:
+    """A speaker that is still available but whose client dropped off is not offered."""
+    provider = await _setup_provider()
+    sendspin = _stub_sendspin(provider, {"a": 0, "b": 0})
+    sendspin.is_player_client_disconnected = MagicMock(side_effect=lambda p: p == "b")
+
+    offered = await provider.get_eligible_players()
+
+    assert [p.player_id for p in offered] == ["a"]
+
+
 async def test_a_physical_speaker_is_offered_as_the_player_the_user_knows() -> None:
     """
     A wrapped Sendspin speaker is offered by its visible player, not its hidden client.
@@ -780,6 +791,19 @@ async def test_a_member_that_vanished_is_an_error_rather_than_one_to_correct_by_
     _mock_mass(provider).players.get_player = MagicMock(
         side_effect=lambda player_id, *_: None if player_id == "b" else MagicMock()
     )
+
+    with pytest.raises(PlayerUnavailableError):
+        await provider.apply_measurements({"a": 0.0, "b": 10.0})
+
+    sendspin.set_player_static_delay.assert_not_awaited()
+
+
+async def test_a_member_whose_client_disconnected_is_an_error_too() -> None:
+    """A speaker that is still available but whose client dropped off is not written to."""
+    provider = await _setup_provider()
+    sendspin = _stub_sendspin(provider, {"a": 0, "b": 0})
+    await _run_session(provider, ["a", "b"])
+    sendspin.is_player_client_disconnected = MagicMock(side_effect=lambda p: p == "b")
 
     with pytest.raises(PlayerUnavailableError):
         await provider.apply_measurements({"a": 0.0, "b": 10.0})
