@@ -4,13 +4,18 @@ import json
 from collections.abc import AsyncGenerator
 from datetime import datetime
 from typing import Any
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import AsyncMock, Mock, call, patch
 
 import pytest
 from music_assistant_models.enums import ExternalID, MediaType, ProviderFeature
 from music_assistant_models.errors import LoginFailed, MediaNotFoundError
 from music_assistant_models.media_items import Album, Artist, Playlist, Track
 
+from music_assistant.providers.tidal.constants import (
+    CACHE_CATEGORY_COLLECTION_ORIGINAL_ID,
+    CACHE_CATEGORY_ISRC_MAP,
+    TRACK_REDIRECT_EXPIRATION,
+)
 from music_assistant.providers.tidal.provider import SUPPORTED_FEATURES, TidalProvider
 from tests.common import use_real_create_task
 
@@ -496,7 +501,7 @@ async def test_redirect_cached_id_hit(provider: TidalProvider, mass_mock: Mock) 
     mass_mock.cache.get.assert_called_with(
         "stale_123",
         provider=provider.instance_id,
-        category=2,  # CACHE_CATEGORY_ISRC_MAP
+        category=CACHE_CATEGORY_ISRC_MAP,
     )
 
 
@@ -507,6 +512,19 @@ async def test_redirect_cached_id_miss(provider: TidalProvider, mass_mock: Mock)
     result = await provider.redirect_cached_id("stale_123")
 
     assert result == "stale_123"
+
+
+async def test_get_collection_original_id(provider: TidalProvider, mass_mock: Mock) -> None:
+    """Test the original collection id of a replaced track is read from its own cache category."""
+    mass_mock.cache.get = AsyncMock(return_value="stale_123")
+
+    assert await provider.get_collection_original_id("live_456") == "stale_123"
+    mass_mock.cache.get.assert_called_with(
+        "live_456", provider=provider.instance_id, category=CACHE_CATEGORY_COLLECTION_ORIGINAL_ID
+    )
+
+    mass_mock.cache.get = AsyncMock(return_value=None)
+    assert await provider.get_collection_original_id("live_456") is None
 
 
 async def test_note_replaced_track_schedules_healing(
@@ -539,14 +557,24 @@ async def test_apply_replacement_caches_and_heals(provider: TidalProvider, mass_
     with patch.object(provider, "_heal_track_mapping", new_callable=AsyncMock) as heal_mock:
         await provider._apply_replacement("stale_123", "live_456")
 
-    mass_mock.cache.set.assert_called_once_with(
-        key="stale_123",
-        data="live_456",
-        provider=provider.instance_id,
-        category=2,  # CACHE_CATEGORY_ISRC_MAP
-        persistent=True,
-        expiration=86400 * 90,
-    )
+    assert mass_mock.cache.set.call_args_list == [
+        call(
+            key="stale_123",
+            data="live_456",
+            provider=provider.instance_id,
+            category=CACHE_CATEGORY_ISRC_MAP,
+            persistent=True,
+            expiration=TRACK_REDIRECT_EXPIRATION,
+        ),
+        call(
+            key="live_456",
+            data="stale_123",
+            provider=provider.instance_id,
+            category=CACHE_CATEGORY_COLLECTION_ORIGINAL_ID,
+            persistent=True,
+            expiration=TRACK_REDIRECT_EXPIRATION,
+        ),
+    ]
     heal_mock.assert_called_once_with(42, "stale_123", "live_456")
 
 
@@ -559,7 +587,7 @@ async def test_apply_replacement_without_library_track(
     with patch.object(provider, "_heal_track_mapping", new_callable=AsyncMock) as heal_mock:
         await provider._apply_replacement("stale_123", "live_456")
 
-    mass_mock.cache.set.assert_called_once()
+    assert mass_mock.cache.set.call_count == 2
     heal_mock.assert_not_called()
 
 
@@ -731,9 +759,9 @@ async def test_resolve_live_track_id_stale_caches_and_schedules_heal(
         key="123",
         data="NEW",
         provider=provider.instance_id,
-        category=2,  # CACHE_CATEGORY_ISRC_MAP
+        category=CACHE_CATEGORY_ISRC_MAP,
         persistent=True,
-        expiration=86400 * 90,
+        expiration=TRACK_REDIRECT_EXPIRATION,
     )
     mass_mock.create_task.assert_called_once()
     mock_heal.assert_called_once_with(1, "123", "NEW")
