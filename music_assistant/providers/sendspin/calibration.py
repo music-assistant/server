@@ -39,6 +39,7 @@ from .calibration_session import (
     CalibrationSession,
     CalibrationSessionState,
     StaticDelaySnapshot,
+    can_take_commands,
     is_busy,
     is_eligible,
     is_silent,
@@ -299,7 +300,11 @@ class SendspinCalibration:
         # over Sendspin can be a player of any provider.
         for player in self.mass.players.all_players(return_unavailable=False):
             protocol = resolve_sendspin_protocol(player)
-            if protocol is None or not is_eligible(self.mass, player):
+            if (
+                protocol is None
+                or not is_eligible(self.mass, player)
+                or not can_take_commands(self.provider, player)
+            ):
                 continue
             offered.append(
                 CalibrationPlayer(
@@ -555,7 +560,7 @@ class SendspinCalibration:
             player = self.mass.players.get_player(player_id)
             protocol = (
                 resolve_sendspin_protocol(player)
-                if player is not None and player.state.available
+                if player is not None and can_take_commands(sendspin, player)
                 else None
             )
             if protocol is None:

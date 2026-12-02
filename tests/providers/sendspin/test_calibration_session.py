@@ -858,6 +858,74 @@ async def test_a_solo_goes_ahead_when_another_member_has_gone() -> None:
     assert session.soloed_player_id == "b"
 
 
+async def test_stop_sends_nothing_to_a_member_whose_client_disconnected() -> None:
+    """A member that is still available but whose client dropped off is not sent a restore."""
+    logger = MagicMock()
+    mass = _make_mass(_make_player("a", synced_to="leader"), _make_player("b"))
+    session = await _start(mass, ["a", "b"], logger=logger)
+    _sendspin(mass).disconnected.add("a")
+    mass.players.cmd_volume_mute.reset_mock()
+
+    await session.stop()
+
+    assert _mute_calls(mass) == [("b", False)]
+    mass.players.cmd_set_members.assert_not_awaited()
+    warnings = [call.args[0] % call.args[1:] for call in logger.warning.call_args_list]
+    assert "Player a is left muted after calibration; unmute it by hand" in warnings
+
+
+async def test_a_volume_silenced_member_whose_client_disconnected_is_named() -> None:
+    """A member left at volume 0 because its client dropped off is reported with its volume."""
+    logger = MagicMock()
+    mass = _make_mass(
+        _make_player("a", mute_control=PLAYER_CONTROL_NONE, volume_level=35), _make_player("b")
+    )
+    session = await _start(mass, ["a", "b"], logger=logger)
+    _sendspin(mass).disconnected.add("a")
+    mass.players.cmd_volume_set.reset_mock()
+
+    await session.stop()
+
+    assert _volume_calls(mass) == []
+    warnings = [call.args[0] % call.args[1:] for call in logger.warning.call_args_list]
+    assert "Player a is left at volume 0 after calibration; set it back to 35 by hand" in warnings
+
+
+async def test_a_solo_goes_ahead_when_the_client_of_another_member_disconnected() -> None:
+    """A member whose client dropped off is not sent a mute, and does not fail the solo."""
+    mass = _make_mass(_make_player("a"), _make_player("b"))
+    session = await _start(mass, ["a", "b"])
+    await session.solo("a")
+    _sendspin(mass).disconnected.add("a")
+    mass.players.cmd_volume_mute.reset_mock()
+
+    await session.solo("b")
+
+    assert _mute_calls(mass) == [("b", False)]
+    assert session.soloed_player_id == "b"
+
+
+async def test_a_solo_of_a_member_whose_client_disconnected_fails() -> None:
+    """A speaker whose client dropped off can not be measured, also while still available."""
+    mass = _make_mass(_make_player("a"), _make_player("b"))
+    session = await _start(mass, ["a", "b"])
+    _sendspin(mass).disconnected.add("b")
+
+    with pytest.raises(PlayerUnavailableError):
+        await session.solo("b")
+
+
+async def test_start_rejects_a_player_whose_client_disconnected() -> None:
+    """A speaker whose client dropped off is refused as unavailable, with nothing taken."""
+    mass = _make_mass(_make_player("a"), _make_player("b"))
+    _sendspin(mass).disconnected.add("b")
+
+    with pytest.raises(PlayerUnavailableError):
+        await _start(mass, ["a", "b"])
+
+    mass.players.cmd_volume_mute.assert_not_awaited()
+
+
 async def test_a_solo_of_a_member_that_has_gone_fails() -> None:
     """A speaker that is not there yields no measurement, so its solo may not succeed."""
     mass = _make_mass(_make_player("a"), _make_player("b"))
@@ -1455,6 +1523,12 @@ def _make_mass(
     # of them, and those nothing is stored of
     sendspin.away = away
     sendspin.unstored = unstored
+    # Sendspin outputs whose client dropped its connection while their player is still
+    # reported available
+    sendspin.disconnected = set()
+    sendspin.is_player_client_disconnected = MagicMock(
+        side_effect=lambda protocol_id: protocol_id in sendspin.disconnected
+    )
     sendspin.store_player_static_delay = MagicMock(side_effect=_store_delay)
     sendspin.is_virtual_player = MagicMock(return_value=False)
     sendspin.supports_player_static_delay = MagicMock(side_effect=lambda p: p not in refused)

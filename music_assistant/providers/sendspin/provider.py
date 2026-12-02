@@ -828,6 +828,22 @@ class SendspinProvider(AudioSourceMixin, PlayerProvider):
         protocol = self.mass.players.get_protocol(protocol_id)
         return isinstance(protocol, SendspinPlayer) and protocol.supports_static_delay
 
+    def is_player_client_disconnected(self, protocol_id: str) -> bool:
+        """
+        Return whether the device behind a Sendspin output has dropped its connection.
+
+        Its player stays available for a while after that. Never true for an output
+        that is driven in-process, such as a bridge.
+
+        :param protocol_id: Id of the Sendspin protocol to check.
+        """
+        protocol = self.get_protocol(protocol_id)
+        return (
+            isinstance(protocol, SendspinBasePlayer)
+            and not protocol.api.is_connected
+            and not self.server_api.is_external_player(protocol_id)
+        )
+
     def get_player_static_delay_carrier(self, protocol_id: str) -> str | None:
         """
         Return the id of the protocol that carries a Sendspin output now, None for a client.

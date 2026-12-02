@@ -53,7 +53,6 @@ from music_assistant_models.errors import (
     UnsupportedFeaturedException,
 )
 
-from music_assistant.constants import ATTR_MUTE_LOCK
 from music_assistant.helpers.shared_playback import (
     SENDSPIN_DOMAIN,
     SharedPlaybackSession,
@@ -274,7 +273,7 @@ class CalibrationSession:
                 translation_key="calibration_duplicate_players",
                 translation_owner=translation_owner,
             )
-        players = [_validate_player(mass, player_id, translation_owner) for player_id in player_ids]
+        players = [_validate_player(sendspin, player_id) for player_id in player_ids]
         _reject_silent_players(players, translation_owner)
         if not force:
             _reject_busy_players(players, translation_owner)
@@ -413,9 +412,9 @@ class CalibrationSession:
             if other_id == player_id:
                 continue
             await self._silence(other_id)
-            other = self.mass.players.get_player(other_id)
             # one that has gone can not be silenced, and is not heard either
-            if other_id not in self._silenced and other is not None and other.state.available:
+            other = self._reachable_member(other_id)
+            if other_id not in self._silenced and other is not None:
                 audible.append(other.state.name)
         if audible:
             # a reading taken now would be of more than one speaker, with nothing to show it
@@ -556,21 +555,25 @@ class CalibrationSession:
         provider, and a speaker that fails to rejoin its group must still have its
         volume and mute put back rather than be left silent.
         """
-        player = self.mass.players.get_player(snapshot.player_id)
-        if player is None or not player.state.available:
+        player = self._reachable_member(snapshot.player_id)
+        if player is None:
             self.logger.warning(
                 "Can not restore player %s after calibration: it is no longer available",
                 snapshot.player_id,
             )
-            if self._silenced.get(snapshot.player_id) == SilenceMethod.VOLUME:
-                # a volume can not be set on a player that is away, and nothing else
-                # will: say what it was, as for a static delay that could not go back
+            # neither can be put back on a player that is away, and nothing else will
+            method = self._silenced.get(snapshot.player_id)
+            if method == SilenceMethod.VOLUME:
                 self.logger.warning(
                     "Player %s is left at volume 0 after calibration; set it back to %s by hand",
                     snapshot.player_id,
                     snapshot.volume_level,
                 )
-            self._release_stale_mute_lock(player)
+            elif method == SilenceMethod.MUTE:
+                self.logger.warning(
+                    "Player %s is left muted after calibration; unmute it by hand",
+                    snapshot.player_id,
+                )
             return
         name = player.state.name
         await self._restore_step(
@@ -587,6 +590,11 @@ class CalibrationSession:
         """Return the name of a member for a log message, its id once it has gone."""
         player = self.mass.players.get_player(player_id)
         return player.state.name if player is not None else player_id
+
+    def _reachable_member(self, player_id: str) -> Player | None:
+        """Return a member that can take a command, None for one that has gone."""
+        player = self.mass.players.get_player(player_id)
+        return player if can_take_commands(self.sendspin, player) else None
 
     async def _restore_step(self, name: str, what: str, step: Coroutine[Any, Any, None]) -> None:
         """
@@ -771,18 +779,6 @@ class CalibrationSession:
             # of a teardown. CancelledError still propagates.
             self.logger.warning("Could not remove the calibration anchor player: %s", err)
 
-    def _release_stale_mute_lock(self, player: Player | None) -> None:
-        """
-        Drop the mute lock a session-applied mute left on an unreachable player.
-
-        Muting a grouped player sets a lock that suppresses the auto-unmute when its
-        volume changes later. The normal unmute clears it; a player that vanished
-        mid-session never gets that far, and would stay silent in the next group the
-        user puts it in for no visible reason.
-        """
-        if player is not None and self._silenced.pop(player.player_id, None) == SilenceMethod.MUTE:
-            player.extra_data.pop(ATTR_MUTE_LOCK, None)
-
     async def _silence_member(self, player: Player) -> None:
         """
         Take a member out of the mix as the session claims it, or refuse to start at all.
@@ -817,8 +813,8 @@ class CalibrationSession:
         if player_id in self._silenced:
             return
         snapshot = self._snapshots[player_id]
-        player = self.mass.players.get_player(player_id)
-        if player is None or not player.state.available:
+        player = self._reachable_member(player_id)
+        if player is None:
             return
         if player.state.mute_control != PLAYER_CONTROL_NONE:
             method = SilenceMethod.MUTE
@@ -853,8 +849,8 @@ class CalibrationSession:
         measurement at all, so the solo must fail rather than report a speaker as
         isolated while it is still silent.
         """
-        player = self.mass.players.get_player(player_id)
-        if player is None or not player.state.available:
+        player = self._reachable_member(player_id)
+        if player is None:
             name = self._name_of(player_id)
             raise PlayerUnavailableError(
                 f"Player {name} is not available",
@@ -889,6 +885,21 @@ async def put_static_delay_back(sendspin: SendspinProvider, owed: StaticDelaySna
         sendspin.store_player_static_delay(
             owed.sendspin_protocol_id, owed.delay_ms, carrier_id=owed.carrier_id
         )
+
+
+def can_take_commands(sendspin: SendspinProvider, player: Player | None) -> bool:
+    """
+    Return whether a command sent to the given player reaches its speaker.
+
+    :param sendspin: The Sendspin provider the speaker plays through.
+    :param player: The player to check, None for one that is gone.
+    """
+    if player is None or not player.state.available:
+        return False
+    output = player.get_output_protocol_by_domain(SENDSPIN_DOMAIN)
+    protocol = player.get_output_protocol(output.output_protocol_id) if output else None
+    # a player stays available for a while after its Sendspin client dropped off
+    return protocol is None or not sendspin.is_player_client_disconnected(protocol.protocol_id)
 
 
 def is_silent(player: Player) -> bool:
@@ -1032,10 +1043,12 @@ def resolve_static_delays(
     return delays_ms
 
 
-def _validate_player(mass: MusicAssistant, player_id: str, translation_owner: str) -> Player:
+def _validate_player(sendspin: SendspinProvider, player_id: str) -> Player:
     """Return the player with the given id, if it can take part in a calibration session."""
+    mass = sendspin.mass
+    translation_owner = sendspin.translation_owner
     player = mass.players.get_player(player_id)
-    if player is None or not player.state.available:
+    if player is None or not can_take_commands(sendspin, player):
         # named as the user knows it, which only a player that is gone altogether is not
         name = player.state.name if player is not None else player_id
         raise PlayerUnavailableError(

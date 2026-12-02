@@ -1267,6 +1267,7 @@ async def _setup_provider() -> SendspinCalibration:
     sendspin.instance_id = "sendspin"
     sendspin.domain = "sendspin"
     sendspin.translation_owner = "provider.sendspin"
+    sendspin.is_player_client_disconnected = MagicMock(return_value=False)
     provider = SendspinCalibration(sendspin)
     await provider.setup()
     return provider
