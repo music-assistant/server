@@ -707,18 +707,16 @@ class AIRadioRenderMixin:
         if next_item is None or not isinstance(next_item.media_item, Track):
             self._post_skipped(queue_item.name, "no next track in the queue")
             return None
-        # the overlap is only mixed at a flow stream's boundary or between the item streams
-        # of a player that plays gapless; a show requires its boundaries mixed before its
-        # first play start, so its first clip already passes here
+        # the overlap is only mixed at a flow stream's boundary or by a player whose playback
+        # method mixes one track into the next. a group that picks its leader at the play
+        # start is not known yet: a leader that does not mix plays the break whole
         queue = self.mass.player_queues.get(queue_item.queue_id)
+        protocol = self.mass.player_queues.get_playback_protocol(queue_item.queue_id)
         if queue is None or not (
-            queue.flow_mode
-            or self.mass.streams.flow_mode_required(queue.queue_id)
-            or self.mass.streams.boundary_mix_required(queue.queue_id)
-            or self.mass.streams.mixes_item_boundaries(queue.queue_id)
+            queue.flow_mode or protocol is None or protocol.mixes_item_boundaries
         ):
             self._post_skipped(
-                next_item.name, "the player neither plays gapless nor streams in flow mode"
+                next_item.name, "the playback method of the player does not mix tracks"
             )
             return None
         # which copy of the track streams is only known once its stream details are

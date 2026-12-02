@@ -1730,12 +1730,12 @@ class PlayerProtocol(ABC):
 
     @property
     @final
-    def can_crossfade(self) -> bool:
+    def mixes_item_boundaries(self) -> bool:
         """
-        Return if the player(protocol) can crossfade the tracks of a queue with its playback method.
+        Return if the player(protocol) mixes one queue item into the next with its playback method.
 
-        That is with a continuous stream, or with the next track handed over ahead of time to a
-        player that plays gapless.
+        That is what a crossfade and a declared tail overlap need: a continuous stream, or the
+        next item handed over ahead of time to a player that plays gapless.
         """
         return self.flow_mode or (
             self.playback_method is PlaybackMethod.PLAYER_QUEUE

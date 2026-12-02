@@ -73,7 +73,6 @@ def _make_speaker(
     mass = cast("MagicMock", player.mass)
     mass.players.get_output_protocol.return_value = player
     mass.streams.base_url = BASE_URL
-    mass.streams._needs_flow_mode.return_value = False
     queue = mass.player_queues.queue
     queue.crossfade_enabled = False
     queue.overlay_enabled = False

@@ -41,9 +41,11 @@ from music_assistant.constants import (
     CONF_VOLUME_NORMALIZATION,
     CONF_VOLUME_NORMALIZATION_TARGET,
     CONF_VOLUME_NORMALIZATION_TRACKS,
+    PlaybackMethod,
 )
 from music_assistant.helpers.tags import AudioTags
 from music_assistant.helpers.tts import TTSLanguageNotSupportedError
+from music_assistant.models.player_protocol import PlayerProtocol
 from music_assistant.models.plugin import PluginProvider, TTSEngine
 from music_assistant.providers.ai_radio.constants import (
     ATTR_ALLOW_POST,
@@ -71,6 +73,7 @@ from music_assistant.providers.ai_radio.models import DJQueueState, RenderHealth
 from music_assistant.providers.ai_radio.rendering import AIRadioRenderMixin
 
 from .events import ProviderEventRecorder
+from .playback import playback_protocol, queue_controller, sync_group
 
 AMSTERDAM = ZoneInfo("Europe/Amsterdam")
 
@@ -1553,16 +1556,15 @@ def _attach_post(
     analysis_onset: float | None = None,
     lyrics: tuple[str | None, str | None] = (None, None),
     flow_mode: bool = True,
-    flow_mode_required: bool = False,
-    boundary_mix_required: bool = False,
-    mixes_item_boundaries: bool = False,
+    protocol: PlayerProtocol | None = None,
     load_next: QueueItem | Exception | None = None,
 ) -> tuple[AsyncMock, AsyncMock]:
     """
     Wire the next queue item, how the queue mixes it, its stored analysis and its lyrics.
 
-    The queue's load of the next item yields ``load_next``, or raises it; by default it
-    is the next item itself, resolved to its own provider mapping.
+    The queue streams a flow stream when ``flow_mode`` is set, and its player plays through
+    ``protocol``, unknown when None. The queue's load of the next item yields ``load_next``, or
+    raises it; by default it is the next item itself, resolved to its own provider mapping.
     """
     mass = cast("Any", renderer).mass
     mass.player_queues.get_next_item = lambda _queue_id, _item_id: next_item
@@ -1581,9 +1583,7 @@ def _attach_post(
     mass.player_queues.get = lambda queue_id: SimpleNamespace(
         queue_id=queue_id, flow_mode=flow_mode, current_index=None, state=PlaybackState.PLAYING
     )
-    mass.streams.flow_mode_required = MagicMock(return_value=flow_mode_required)
-    mass.streams.boundary_mix_required = MagicMock(return_value=boundary_mix_required)
-    mass.streams.mixes_item_boundaries = MagicMock(return_value=mixes_item_boundaries)
+    mass.player_queues.get_playback_protocol = queue_controller(protocol).get_playback_protocol
     get_vocal_onset = AsyncMock(return_value=analysis_onset)
     mass.streams.audio_analysis = SimpleNamespace(get_vocal_onset=get_vocal_onset)
     get_track_lyrics = AsyncMock(return_value=lyrics)
@@ -1828,7 +1828,7 @@ async def test_a_repeated_resolve_does_not_look_the_lyrics_up_again() -> None:
     get_track_lyrics.assert_awaited_once()
 
 
-async def test_a_post_is_skipped_when_the_player_neither_plays_gapless_nor_streams_in_flow_mode(
+async def test_a_post_is_skipped_when_the_playback_method_does_not_mix_tracks(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """Nothing would mix the overlap on such a player, so the onset is never looked up."""
@@ -1836,7 +1836,11 @@ async def test_a_post_is_skipped_when_the_player_neither_plays_gapless_nor_strea
     clip = _posting_clip_item()
     _attach_queue(renderer, [clip])
     get_vocal_onset, get_track_lyrics = _attach_post(
-        renderer, _track_item(), analysis_onset=6.0, flow_mode=False
+        renderer,
+        _track_item(),
+        analysis_onset=6.0,
+        flow_mode=False,
+        protocol=playback_protocol(PlaybackMethod.PLAYER_QUEUE, gapless=False),
     )
 
     with caplog.at_level(logging.INFO, logger="tests.ai_radio.rendering"):
@@ -1851,7 +1855,7 @@ async def test_a_post_is_skipped_when_the_player_neither_plays_gapless_nor_strea
     skips = [
         r
         for r in caplog.records
-        if "neither plays gapless nor streams in flow mode" in r.getMessage()
+        if "the playback method of the player does not mix tracks" in r.getMessage()
     ]
     assert len(skips) == 1
 
@@ -1873,49 +1877,49 @@ async def test_a_missing_next_track_is_logged_once_until_the_queue_changes(
     assert len(skips) == 1
 
 
-async def test_a_show_that_holds_the_queue_in_flow_mode_posts_before_it_streams() -> None:
-    """A queue not yet streaming in flow mode posts when a show requires flow mode for it."""
+def _leader(*, gapless: bool) -> PlayerProtocol:
+    """Return the protocol of a player queue that leads a group."""
+    return playback_protocol(
+        PlaybackMethod.PLAYER_QUEUE, gapless=gapless, player_id="player_b", name="Player B"
+    )
+
+
+@pytest.mark.parametrize(
+    ("protocol", "posts"),
+    [
+        (playback_protocol(PlaybackMethod.CONTINUOUS, gapless=False), True),
+        (playback_protocol(PlaybackMethod.PLAYER_QUEUE, gapless=True), True),
+        (playback_protocol(PlaybackMethod.PLAYER_QUEUE, gapless=False), False),
+        (playback_protocol(PlaybackMethod.TRACK_BY_TRACK, gapless=True), False),
+        (playback_protocol(PlaybackMethod.TRACK_BY_TRACK, gapless=False), False),
+        (sync_group(_leader(gapless=True)), True),
+        (sync_group(_leader(gapless=False)), False),
+        (sync_group(None), True),
+    ],
+    ids=[
+        "continuous stream before its flow stream started",
+        "queued on a gapless player",
+        "queued on a player without gapless",
+        "track by track on a gapless player",
+        "track by track",
+        "group led by a gapless player queue",
+        "group led by a player queue without gapless",
+        "group without a leader yet",
+    ],
+)
+async def test_a_post_follows_the_playback_method_of_the_player(
+    protocol: PlayerProtocol, posts: bool
+) -> None:
+    """A break carries over the next track where the playback method mixes one into the next."""
     renderer = DummyRenderer()
     clip = _posting_clip_item()
     _attach_queue(renderer, [clip])
-    _attach_post(
-        renderer, _track_item(), analysis_onset=6.0, flow_mode=False, flow_mode_required=True
-    )
+    _attach_post(renderer, _track_item(), analysis_onset=6.0, flow_mode=False, protocol=protocol)
 
     streamdetails = await renderer.get_stream_details("sess_001", MediaType.SOUND_EFFECT)
 
-    assert streamdetails.tail_overlap == TailOverlap(duration=5.6, next_queue_item_id="qi_track")
-    cast("Any", renderer).mass.streams.flow_mode_required.assert_called_once_with("player_a")
-
-
-async def test_a_post_is_armed_on_a_gapless_player_outside_flow_mode() -> None:
-    """A player that plays gapless gets the overlap mixed between its item streams."""
-    renderer = DummyRenderer()
-    clip = _posting_clip_item()
-    _attach_queue(renderer, [clip])
-    _attach_post(
-        renderer, _track_item(), analysis_onset=6.0, flow_mode=False, mixes_item_boundaries=True
-    )
-
-    streamdetails = await renderer.get_stream_details("sess_001", MediaType.SOUND_EFFECT)
-
-    assert streamdetails.tail_overlap == TailOverlap(duration=5.6, next_queue_item_id="qi_track")
-    cast("Any", renderer).mass.streams.mixes_item_boundaries.assert_called_once_with("player_a")
-
-
-async def test_a_post_is_armed_when_the_show_requires_mixed_boundaries() -> None:
-    """A show's requirement settles the player's side, whatever its protocol looks like now."""
-    renderer = DummyRenderer()
-    clip = _posting_clip_item()
-    _attach_queue(renderer, [clip])
-    _attach_post(
-        renderer, _track_item(), analysis_onset=6.0, flow_mode=False, boundary_mix_required=True
-    )
-
-    streamdetails = await renderer.get_stream_details("sess_001", MediaType.SOUND_EFFECT)
-
-    assert streamdetails.tail_overlap == TailOverlap(duration=5.6, next_queue_item_id="qi_track")
-    cast("Any", renderer).mass.streams.mixes_item_boundaries.assert_not_called()
+    expected = TailOverlap(duration=5.6, next_queue_item_id="qi_track") if posts else None
+    assert streamdetails.tail_overlap == expected
 
 
 @pytest.mark.parametrize(
