@@ -236,6 +236,45 @@ async def test_select_pcm_format_keeps_mono_source_mono() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("crossfade", [False, True], ids=["plain", "crossfade"])
+@pytest.mark.parametrize(
+    ("supported", "source_rate", "source_depth"),
+    [
+        ([(44100, 16), (48000, 24)], 44100, 16),
+        ([(44100, 16), (48000, 24)], 48000, 24),
+        ([(44100, 16), (48000, 24)], 96000, 24),
+        ([(44100, 16), (48000, 24)], 22050, 16),
+        ([(44100, 16), (48000, 16), (96000, 24), (192000, 24)], 96000, 24),
+        ([(44100, 16), (48000, 16), (96000, 24), (192000, 24)], 48000, 24),
+        ([(48000, 16)], 44100, 24),
+    ],
+)
+async def test_the_format_of_an_item_is_known_before_its_stream_is_asked_for(
+    supported: list[tuple[int, int]], source_rate: int, source_depth: int, crossfade: bool
+) -> None:
+    """The format worked out beforehand is the one the stream of the item is encoded in."""
+    audio = _make_streams_audio()
+    audio.mass.config.get_protocol_value = MagicMock(  # type: ignore[method-assign]
+        side_effect=lambda _id, _key, default=None: default
+    )
+    player = _make_player(supported=supported)
+    streamdetails = _make_streamdetails(sample_rate=source_rate, bit_depth=source_depth)
+    streamdetails.audio_format.content_type = ContentType.FLAC
+
+    pcm_format = await audio.select_pcm_format(player, streamdetails, crossfade_enabled=crossfade)
+    sent_in = await audio.get_output_format(
+        "wav",
+        player,
+        pcm_format.sample_rate,
+        pcm_format.bit_depth,
+        streamdetails.media_type,
+        source_depth,
+    )
+
+    assert audio.item_output_format(ContentType.WAV, player, streamdetails) == sent_in
+
+
+@pytest.mark.asyncio
 async def test_select_flow_pcm_format_uses_f32_when_volume_normalization_active() -> None:
     """Active volume normalization on the start track triggers F32 headroom."""
     audio = _make_streams_audio()

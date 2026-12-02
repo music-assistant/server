@@ -52,6 +52,10 @@ class _FakeQueues:
         """Return the queue for the given id."""
         return self.queue if queue_id == QUEUE_ID else None
 
+    def queue_data_or_none(self, queue_id: str) -> None:
+        """Return no record of the queue: it plays in no session."""
+        return
+
     def index_by_id(self, queue_id: str, item_id: str) -> int | None:
         """Return the index of the item with the given id."""
         return next((i for i, x in enumerate(self.items) if x.queue_item_id == item_id), None)
@@ -100,7 +104,14 @@ def _make_player(items: list[QueueItem], current_index: int = 0) -> tuple[SonosP
     mass.streams.get_crossfade_mode.return_value = CrossfadeMode.DISABLED
     mass.streams.audio.fade_into_pending.return_value = False
     mass.streams._file_choices = {}
-    for name in ("serves_as_file", "_can_be_file", "_file_choice"):
+    for name in (
+        "serves_as_file",
+        "_can_be_file",
+        "_fades_into_next_item",
+        "_plays_again_with_its_mixes",
+        "_fits_in_file",
+        "_file_choice",
+    ):
         setattr(mass.streams, name, MethodType(getattr(StreamsController, name), mass.streams))
     player = SonosPlayer.__new__(SonosPlayer)
     # a speaker as it comes: every setting at its default
@@ -771,6 +782,20 @@ async def test_an_audiobook_served_as_a_file_allows_a_seek() -> None:
 
     body = json.loads(response.text or "{}")
     assert [item.get("policies") for item in body["items"]] == [{"canSeek": True}]
+
+
+async def test_an_audiobook_too_long_for_a_wav_file_allows_no_seek() -> None:
+    """Test the speaker may not seek in an audiobook whose WAV file would pass 4 GiB."""
+    book = _make_media_queue_item("book0", MediaType.AUDIOBOOK)
+    book.duration = 7 * 3600
+    player, _ = _make_player([book])
+    request = MagicMock()
+    request.query = {"itemId": "book0@0"}
+
+    response = await _make_cloud_queue()._handle_sonos_queue_itemwindow(player, request)
+
+    body = json.loads(response.text or "{}")
+    assert [item.get("policies") for item in body["items"]] == [None]
 
 
 @pytest.mark.parametrize(

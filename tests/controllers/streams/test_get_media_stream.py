@@ -851,6 +851,34 @@ async def test_get_media_stream_keeps_duration_when_a_seeked_source_serves_the_w
     assert streamdetails.duration == declared_duration
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("reported", "estimated", "length_read"),
+    [(387.67, False, True), (387.67, True, True), (None, False, False), (None, True, False)],
+    ids=["reported", "estimated", "not-reported", "no-size-to-estimate-from"],
+)
+async def test_get_media_stream_tells_its_buffer_whether_the_source_told_a_length(
+    monkeypatch: pytest.MonkeyPatch,
+    patch_two_minute_ffmpeg: type[_TwoMinuteFFMpeg],
+    reported: float | None,
+    estimated: bool,
+    length_read: bool,
+) -> None:
+    """A buffer knows whether ffmpeg read a length from its source, an estimate included."""
+    monkeypatch.setattr(patch_two_minute_ffmpeg, "reported_duration", reported)
+    monkeypatch.setattr(patch_two_minute_ffmpeg, "reported_duration_estimated", estimated)
+    audio_buffer = AudioBuffer(_make_pcm_format())
+    stream = _make_audio_controller().get_media_stream(
+        _seekable_streamdetails(), _make_pcm_format(), slot_holder=audio_buffer
+    )
+
+    assert audio_buffer.source_length_read is False
+    await anext(stream)
+    await stream.aclose()
+
+    assert audio_buffer.source_length_read is length_read
+
+
 async def _source_duration_at_first_audio(
     audio: StreamsAudio, streamdetails: StreamDetails, seek_position: int = 0
 ) -> float | None:

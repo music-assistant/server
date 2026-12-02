@@ -58,6 +58,7 @@ def _controller(values: dict[str, str]) -> StreamsController:
         overlay_source=None,
     )
     mass.player_queues.get_item.return_value = None
+    mass.player_queues.queue_data_or_none.return_value = SimpleNamespace(session_id="session-1")
     protocol = MockProtocol(MockProvider("test", mass=mass), "player-1", "Player 1")
     protocol._attr_supported_features.add(PlayerFeature.ENQUEUE)
     raw = {"player_id": "player-1", "provider": "test", "values": values}
@@ -323,10 +324,34 @@ async def test_an_item_keeps_the_codec_of_its_first_url_in_a_playback_session(
     after = await controller.resolve_stream_url("player-1", _media(media_type))
     next_session = _media(media_type)
     next_session.queue_session_id = "session-2"
+    cast(
+        "MagicMock", controller.mass
+    ).player_queues.queue_data_or_none.return_value = SimpleNamespace(session_id="session-2")
     later = await controller.resolve_stream_url("player-1", next_session)
 
     assert before == after == "http://mass:8097/single/session-1/queue-1/item-1/player-1.flac"
     assert later == "http://mass:8097/single/session-2/queue-1/item-1/player-1.mp3"
+
+
+@FOLLOWS_ITS_SOURCE
+async def test_a_url_of_an_older_session_leaves_what_the_current_session_found(
+    media_type: MediaType,
+) -> None:
+    """A speaker that still asks under the session before does not unsettle the current one."""
+    controller = _controller({CONF_PLAYBACK_QUALITY: "lossless_compressed"})
+    cast(
+        "MagicMock", controller.mass
+    ).player_queues.queue_data_or_none.return_value = SimpleNamespace(session_id="session-2")
+    current, older = _media(media_type), _media(media_type)
+    current.queue_session_id = "session-2"
+    _loaded(controller, ContentType.M4B, ContentType.UNKNOWN)
+
+    before = await controller.resolve_stream_url("player-1", current)
+    await controller.resolve_stream_url("player-1", older)
+    _loaded(controller, ContentType.M4B, ContentType.AAC)
+    after = await controller.resolve_stream_url("player-1", current)
+
+    assert before == after == "http://mass:8097/single/session-2/queue-1/item-1/player-1.flac"
 
 
 @FOLLOWS_ITS_SOURCE
