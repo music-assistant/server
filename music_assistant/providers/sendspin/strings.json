@@ -220,9 +220,24 @@
     },
     "troubleshoot_out_of_sync": {
       "label": "Set the delay of this player, in milliseconds. Increase it when this player plays behind the others, such as through an amplifier, active speakers or a TV that adds a delay of its own, and adjust it until the player plays in sync."
+    },
+    "troubleshoot_out_of_sync_fix": {
+      "label": "How do you want to bring this player in sync?",
+      "options": {
+        "sendspin_sync": "Measure it with Sendspin Sync",
+        "change_settings": "Set the delay by hand"
+      },
+      "option_descriptions": {
+        "sendspin_sync": "Your phone listens to this player and your other Sendspin speakers and sets their delays for you. This brings speakers in sync with each other, not with the picture on a TV.",
+        "change_settings": "Enter the delay yourself and adjust it by ear, also to match the picture on a TV."
+      }
     }
   },
   "setup_flow": {
+    "sendspin_sync": {
+      "title": "Measure it with Sendspin Sync",
+      "description": "Sendspin Sync measures your speakers with the microphone of your phone and sets their delays for you. Open it from the settings of the Sendspin provider, under Settings."
+    },
     "approve_device": {
       "title": "How do you want to connect?",
       "description": "You can connect to this device straight away, or set up a secure pairing first. Without pairing the connection can be intercepted."

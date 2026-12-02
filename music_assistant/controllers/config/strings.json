@@ -156,6 +156,9 @@
     "pause_between_tracks": {
       "title": "Play the queue as one stream"
     },
+    "choose_fix": {
+      "title": "Choose how to fix it"
+    },
     "change_settings": {
       "title": "Change the setting"
     },

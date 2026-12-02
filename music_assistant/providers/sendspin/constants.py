@@ -23,6 +23,8 @@ CONF_SENDSPIN_BRIDGE_STATIC_DELAYS = "sendspin_bridge_static_delays"
 # the user switched the output on while a Cast protocol carried it
 CONF_SENDSPIN_CAST_OPT_IN = "sendspin_cast_opt_in"
 CONF_VIRTUAL_PLAYER_OWNER = "virtual_player_owner"
+# the troubleshooter step a client hands over to Sendspin Sync on, for the player in its result
+TROUBLESHOOT_SENDSPIN_SYNC_STEP_ID = "sendspin_sync"
 DEFAULT_SENDSPIN_STATIC_DELAY = 0
 # The protocol carries a static delay as an unsigned millisecond offset, so it can only
 # advance a player, never hold it back.
