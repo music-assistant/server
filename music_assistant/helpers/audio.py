@@ -868,7 +868,8 @@ async def get_measured_duration(mass: MusicAssistant, uri: str) -> float | None:
     """
     Get the exact length an earlier stream measured for the audio of a provider's item, if any.
 
-    Use for an item whose source reports no length of its own.
+    Use for the length of the audio that plays: the one a source reports of itself can be
+    rounded, a little off or missing.
 
     :param mass: The MusicAssistant instance (for cache access).
     :param uri: The uri of the provider's own item (e.g. "spotify--1://track/abc").
