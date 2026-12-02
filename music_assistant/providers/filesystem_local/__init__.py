@@ -771,6 +771,13 @@ class LocalFileSystemProvider(MusicProvider):
                 )
             ]
             if self.media_content_type == "podcasts":
+                if self._reread_all_files:
+                    # an unchanged folder would otherwise serve its episodes from the cached listing
+                    await self.cache.delete(
+                        key=None,
+                        category=CACHE_CATEGORY_PODCAST_EPISODES,
+                        provider=self.instance_id,
+                    )
                 items_to_process = self._changed_podcast_folders(
                     [item for item, _ in items_to_process],
                     metadata_files,
