@@ -11,6 +11,7 @@ from music_assistant_models.errors import PlayerCommandFailed
 from music_assistant_models.player import DeviceInfo, PlayerMedia, PlayerSource
 from pyamplipi.models import MultiZoneUpdate, SourceUpdate, ZoneUpdate
 
+from music_assistant.constants import PlaybackQuality
 from music_assistant.models.player_protocol import PlayerProtocol
 
 from .constants import (
@@ -82,6 +83,13 @@ class AmpliPiZonePlayer(PlayerProtocol):
     def zone_id(self) -> int:
         """Return the AmpliPi zone id of this player."""
         return self._zone_id
+
+    @property
+    def default_playback_quality(self) -> PlaybackQuality:
+        """Return the playback quality level to use when the user picked none."""
+        # one continuous stream without a length: WAV in it would run into the 4 GB limit
+        # of the format after some hours
+        return PlaybackQuality.COMPRESSED
 
     async def volume_set(self, volume_level: int) -> None:
         """Handle VOLUME_SET command on the player."""

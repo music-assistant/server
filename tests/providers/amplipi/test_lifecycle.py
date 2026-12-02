@@ -177,12 +177,12 @@ async def test_a_new_zone_keeps_its_settings_on_its_own_record(scenario: Scenari
     player_id = _player_id(provider, 0)
 
     await scenario.mass.config.save_protocol_config(
-        protocol.protocol_id, {CONF_PLAYBACK_QUALITY: "compressed"}
+        protocol.protocol_id, {CONF_PLAYBACK_QUALITY: "lossless_compressed"}
     )
     await scenario.mass.players.unregister(protocol.protocol_id)
     await provider.discover_players()
     await scenario.settle()
 
     assert _zone(provider, 0) is protocol
-    assert protocol.get_config_value(CONF_PLAYBACK_QUALITY) == "compressed"
+    assert protocol.get_config_value(CONF_PLAYBACK_QUALITY) == "lossless_compressed"
     assert scenario.mass.config.get_player_value(player_id, CONF_PLAYBACK_QUALITY) is None

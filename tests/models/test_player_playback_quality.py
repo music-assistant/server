@@ -54,6 +54,18 @@ class _LosslessOnlyProtocol(PlayerProtocol):
         }
 
 
+class _NoUncompressedProtocol(PlayerProtocol):
+    """A protocol without an uncompressed level."""
+
+    @property
+    def playback_quality_codecs(self) -> dict[PlaybackQuality, ContentType]:
+        """Return the codecs of the levels it plays."""
+        return {
+            PlaybackQuality.LOSSLESS_COMPRESSED: ContentType.FLAC,
+            PlaybackQuality.COMPRESSED: ContentType.MP3,
+        }
+
+
 class _UncompressedLiveProtocol(PlayerProtocol):
     """A protocol that plays a live source uncompressed unless the user picks otherwise."""
 
@@ -112,8 +124,8 @@ def test_output_codec_is_the_codec_of_the_configured_level(
 @pytest.mark.parametrize(
     ("protocol_class", "stored", "codec"),
     [
-        (PlayerProtocol, None, ContentType.FLAC),
-        (PlayerProtocol, "best", ContentType.FLAC),
+        (PlayerProtocol, None, ContentType.WAV),
+        (PlayerProtocol, "best", ContentType.WAV),
         (_LossyOnlyProtocol, None, ContentType.AAC),
         # a level the protocol does not offer, stored before it stopped offering it
         (_LossyOnlyProtocol, "lossless_compressed", ContentType.AAC),
@@ -125,6 +137,22 @@ def test_output_codec_falls_back_to_the_codec_of_the_default_level(
 ) -> None:
     """Without a level the protocol offers, it is streamed in the codec of its default level."""
     assert _protocol(protocol_class, stored).output_codec == codec
+
+
+@pytest.mark.parametrize(
+    ("protocol_class", "level"),
+    [
+        (PlayerProtocol, PlaybackQuality.LOSSLESS_UNCOMPRESSED),
+        (_NoUncompressedProtocol, PlaybackQuality.LOSSLESS_COMPRESSED),
+        (_NoLevelsProtocol, PlaybackQuality.LOSSLESS_COMPRESSED),
+        (_LossyOnlyProtocol, PlaybackQuality.COMPRESSED),
+    ],
+)
+def test_default_level_is_the_highest_level_offered(
+    protocol_class: type[PlayerProtocol], level: PlaybackQuality
+) -> None:
+    """Unless the protocol sets its own default, it defaults to the highest level it offers."""
+    assert _protocol(protocol_class, None).default_playback_quality is level
 
 
 @pytest.mark.parametrize(
@@ -173,11 +201,11 @@ def test_live_sources_follow_the_playback_quality_where_every_level_fits(
         # following the station, the default
         (PlayerProtocol, None, True, ContentType.MP3),
         (PlayerProtocol, "follow_station", True, ContentType.MP3),
-        (PlayerProtocol, "follow_station", False, ContentType.FLAC),
+        (PlayerProtocol, "follow_station", False, ContentType.WAV),
         (_LossyOnlyProtocol, "follow_station", True, ContentType.AAC),
         # a protocol without a compressed level plays every station in its playback quality
-        (_LosslessOnlyProtocol, "follow_station", True, ContentType.FLAC),
-        (PlayerProtocol, "same_as_playback_quality", True, ContentType.FLAC),
+        (_LosslessOnlyProtocol, "follow_station", True, ContentType.WAV),
+        (PlayerProtocol, "same_as_playback_quality", True, ContentType.WAV),
         (PlayerProtocol, "lossless_uncompressed", True, ContentType.WAV),
         (PlayerProtocol, "compressed", False, ContentType.MP3),
         # a level the protocol does not offer falls back to following the station

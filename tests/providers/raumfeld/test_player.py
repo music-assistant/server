@@ -187,9 +187,9 @@ def test_a_room_fetches_files() -> None:
     assert _flow_player().fetches_files is True
 
 
-def test_a_room_plays_flac_by_default() -> None:
-    """Only WAV and MP3 are files, so a room gets none until its user picks such a quality."""
-    assert _flow_player().output_codec is ContentType.FLAC
+def test_a_room_plays_mp3_by_default() -> None:
+    """The continuous stream has no length, so a room plays MP3 rather than WAV by default."""
+    assert _flow_player().output_codec is ContentType.MP3
 
 
 def test_near_track_end() -> None:

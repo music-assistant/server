@@ -332,8 +332,19 @@ class PlayerProtocol(ABC):
 
     @property
     def default_playback_quality(self) -> PlaybackQuality:
-        """Return the playback quality level to use when the user picked none."""
-        return PlaybackQuality.LOSSLESS_COMPRESSED
+        """
+        Return the playback quality level to use when the user picked none.
+
+        The default is the highest level of `playback_quality_codecs`: uncompressed audio
+        where the player offers it.
+        """
+        codecs = self.playback_quality_codecs
+        # PlaybackQuality lists the levels from high to low; a protocol without levels is
+        # streamed in FLAC (see `output_codec`)
+        return next(
+            (level for level in PlaybackQuality if level in codecs),
+            PlaybackQuality.LOSSLESS_COMPRESSED,
+        )
 
     @property
     @final

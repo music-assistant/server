@@ -129,7 +129,7 @@ async def _playback_quality_entry(
 async def test_entry_lists_every_level_with_the_protocol_default(
     mass_minimal: MusicAssistant,
 ) -> None:
-    """A protocol with the default codecs can pick every level, lossless compressed by default."""
+    """A protocol with the default codecs can pick every level, lossless uncompressed by default."""
     entry = await _playback_quality_entry(mass_minimal, MockProtocol)
 
     assert entry is not None
@@ -138,7 +138,7 @@ async def test_entry_lists_every_level_with_the_protocol_default(
         ("lossless_compressed", False),
         ("compressed", False),
     ]
-    assert entry.default_value == "lossless_compressed"
+    assert entry.default_value == "lossless_uncompressed"
     assert entry.advanced is False
     assert entry.hidden is False
     assert entry.requires_reload is True
