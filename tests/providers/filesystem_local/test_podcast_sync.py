@@ -210,6 +210,22 @@ async def test_reading_all_files_again_resyncs_every_podcast_once(
     assert added == []
 
 
+async def test_reading_all_files_again_parses_every_episode_again(
+    mass: MusicAssistant, tmp_path: Path
+) -> None:
+    """A sync that has to read all files again parses the episodes of an unchanged podcast."""
+    folder = tmp_path / "podcasts"
+    _write_episodes(folder / "Show A", "ep1.mp3", "ep2.mp3")
+    provider = await _load_provider(mass, folder)
+    await _sync(provider)
+    mass.config.set_raw_provider_config_value(INSTANCE_ID, CONF_REREAD_ALL_FILES_DUE, True)
+
+    parse_tags, _ = await _sync(provider)
+
+    parsed = sorted(Path(call.args[0]).relative_to(folder) for call in parse_tags.await_args_list)
+    assert parsed == [Path("Show A/ep1.mp3"), Path("Show A/ep2.mp3")]
+
+
 async def test_a_deleted_podcast_folder_leaves_the_library(
     mass: MusicAssistant, tmp_path: Path
 ) -> None:
