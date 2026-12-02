@@ -324,16 +324,21 @@ clip as a stream.
   session does not mix it in and the players controller plays the announcement.
 - **Which session.** One mix is heard on every player of a session. So an announcement is
   mixed in for a player that plays alone, and for the members of a group player that
-  announces: those calls share the overlay of their session, also a call that comes after
-  the clip started or ended, and sessions that play for one group start at one planned
-  instant. A player addressed alone while it plays with others is not mixed in.
+  announces: those calls share the overlay of their session, and sessions that play for
+  one group start at one planned instant. A group gets the mix on all its members or on
+  none: the first call finds out whether every session that plays for the group can take
+  it, and when one cannot, every call hands the announcement back, so the group plays it
+  itself and in step. A call that comes later, also after the clip started or ended, only
+  takes part in what its session has for the announcement. A player addressed alone while
+  it plays with others is not mixed in.
 - **Volume.** Each call sets the volume of its own player in the lead-in and puts it back
   in the tail. A client plays audio its output delay before its timestamp and changes its
   volume when the command arrives, so each command is sent that much earlier. The music
   under the clip is turned down further by what the volume change adds (the volume curve
   of the spec, amplitude = (volume / 100)^1.5), so it keeps the duck level; in a group the
   player that changes most decides, so the clip is clear on every player and the music is
-  quieter than the duck level on the others. Both only hold for the volume of the client
+  quieter than the duck level on the others. A player that was at volume 0 does not
+  count there, unless they all were. Both only hold for the volume of the client
   itself: a volume that goes through another control (an amplifier, a Home Assistant
   entity) is set at the time of the audio, and the music is not turned down further for
   it. A player without a volume to set gets the clip at the level it plays at.

@@ -177,7 +177,7 @@ if TYPE_CHECKING:
     from music_assistant.controllers.webserver.auth import AuthenticationManager
     from music_assistant.models.player import Player
     from music_assistant.providers.hass import HomeAssistantProvider
-    from music_assistant.providers.sendspin.announce import SessionAnnouncement
+    from music_assistant.providers.sendspin.announce import GroupAnnouncement
 
 
 SUPPORTED_FEATURES = {
@@ -440,10 +440,9 @@ class SendspinProvider(AudioSourceMixin, PlayerProvider):
         self._refused_here = {}
         self._unencrypted_clients = set()
         self._announced_clients = set()
-        # The announcements of group players that are mixed into a playback session, by
-        # the id of the player that leads the session and that of the group player (see
-        # announce.py).
-        self.session_announcements: dict[tuple[str, str], SessionAnnouncement] = {}
+        # The announcements of group players that are mixed into playback sessions, by the
+        # id of the group player (see announce.py).
+        self.group_announcements: dict[str, GroupAnnouncement] = {}
         # Shared instants (server clock, in microseconds) of the announcements of group
         # players, by group player id and the key of the announcement audio: the sessions
         # that play for one group start the clip together (see shared_announcement_instant).

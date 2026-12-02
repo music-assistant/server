@@ -12,7 +12,10 @@ One mix serves every player of a session, so an announcement is only mixed in wh
 is meant for all of them: for a player that plays alone, and for the members of a group
 player that announces. A group announcement arrives as one call per member; the calls
 share the mix of their session, each sets the volume of its own player, and sessions
-that play for one group start the clip at one shared instant.
+that play for one group start the clip at one shared instant. It is mixed in for all
+members of the group or for none: the first call finds out whether every session that
+plays for the group can take the mix, and when one cannot, every call hands the
+announcement back and the group plays it itself.
 
 A client plays audio its output delay before its timestamp and changes its volume when
 the command arrives, so a volume command for a client is sent that much before the audio
@@ -60,9 +63,6 @@ _VOLUME_CURVE_EXPONENT = 1.5
 class SessionAnnouncement:
     """One announcement on a playback session, shared by the players it is played for."""
 
-    # The announcement of the group player whose members play it, as that group
-    # registered it. None for an announcement on one player, which no other call shares.
-    group_announcement: AnnounceData | None = None
     # how much louder each of those players plays for it, as amplitude
     volume_gains: list[float] = field(default_factory=list)
     # the calls that play it now
@@ -72,6 +72,17 @@ class SessionAnnouncement:
     placing: asyncio.Task[tuple[AnnouncementOverlay, int]] | None = None
     # it played, or was given up: a call that comes for it now has nothing left to play
     over: bool = False
+
+
+@dataclass
+class GroupAnnouncement:
+    """The announcement of a group player, shared by the sessions that play for the group."""
+
+    # the announcement as the group registered it
+    announce_data: AnnounceData
+    # What the players of each of those sessions share, by the id of the player that
+    # leads the session. Empty when not every member of the group can have it mixed in.
+    sessions: dict[str, SessionAnnouncement]
 
 
 async def play_announcement(
@@ -187,14 +198,7 @@ async def _announce_over_session(
     :raises NativeAnnouncementUnavailable: If the announcement cannot be mixed in (any more).
     """
     provider = cast("SendspinProvider", player.provider)
-    session = announcement_session(player)
-    if session is None or (
-        len(player.session_players()) > 1 and _announcing_group_id(player, render) is None
-    ):
-        raise NativeAnnouncementUnavailable(
-            "the announcement cannot be mixed into what it plays now"
-        )
-    shared = _session_announcement(player, session, render)
+    session, shared = _session_announcement(player, render)
     if shared.over:
         # the call for another player of the session had every player play it
         return
@@ -236,35 +240,95 @@ async def _announce_over_session(
 
 
 def _session_announcement(
-    player: SendspinPlayer, session: SendspinPlaybackSession, render: AnnouncementRender
-) -> SessionAnnouncement:
+    player: SendspinPlayer, render: AnnouncementRender
+) -> tuple[SendspinPlaybackSession, SessionAnnouncement]:
     """
-    Return what the players of a session share for an announcement.
+    Return the session an announcement is mixed into, and what its players share for it.
 
     The calls for the members of an announcing group come in one by one, also after the
-    clip started or ended, and all get the same one for as long as the announcement of
-    the group runs. An announcement on one player shares nothing with any other call:
-    the same clip can be asked for again at any time.
+    clip started or ended, and those of one session all get the same one for as long as
+    the announcement of the group runs. An announcement on one player shares nothing
+    with any other call: the same clip can be asked for again at any time.
 
     :param player: The player the announcement targets.
-    :param session: The session the announcement is mixed into.
     :param render: The render of the announcement.
+    :raises NativeAnnouncementUnavailable: If the announcement cannot be mixed in.
+    """
+    if (group_id := _announcing_group_id(player, render)) is None:
+        session = announcement_session(player)
+        if session is None or len(player.session_players()) > 1:
+            raise NativeAnnouncementUnavailable(
+                "the announcement cannot be mixed into what it plays now"
+            )
+        return session, SessionAnnouncement()
+    # Whether the mix can start was found out for the whole group, by its first call. A
+    # call that comes later, also while the clip plays, takes part in what its session
+    # has for the announcement.
+    sessions = _group_announcement(player, group_id).sessions
+    session_players = player.session_players()
+    session = session_players[0].playback_session if session_players else None
+    if session is None or (shared := sessions.get(session.player.protocol_id)) is None:
+        raise NativeAnnouncementUnavailable(
+            "not every player of its group can have the announcement mixed into what it plays"
+        )
+    return session, shared
+
+
+def _group_announcement(player: SendspinPlayer, group_id: str) -> GroupAnnouncement:
+    """
+    Return what the sessions that play for an announcing group share for its announcement.
+
+    The first call for the announcement finds out whether every member of the group
+    can have it mixed in now. The calls that follow, for any member, go by that.
+
+    :param player: The player the announcement targets.
+    :param group_id: The id of the group player that announces.
     """
     renderer = player.mass.streams.announcement_renderer
-    announcements = cast("SendspinProvider", player.provider).session_announcements
-    # the group ended, or started another, announcement
+    announcements = cast("SendspinProvider", player.provider).group_announcements
+    # a group that ended, or started another, announcement
     for key in [
         key
-        for key, shared in announcements.items()
-        if renderer.get_for_player(key[1]) is not shared.group_announcement
+        for key, announcement in announcements.items()
+        if renderer.get_for_player(key) is not announcement.announce_data
     ]:
         del announcements[key]
-    if (group_id := _announcing_group_id(player, render)) is None:
-        return SessionAnnouncement()
-    key = (session.player.protocol_id, group_id)
-    if (shared := announcements.get(key)) is None:
-        shared = announcements[key] = SessionAnnouncement(renderer.get_for_player(group_id))
-    return shared
+    if (group := announcements.get(group_id)) is None:
+        member_sessions = _member_sessions(player, group_id)
+        group = announcements[group_id] = GroupAnnouncement(
+            cast("AnnounceData", renderer.get_for_player(group_id)),
+            # for all members or for none: a group that plays it itself plays it in step
+            {
+                session.player.protocol_id: SessionAnnouncement()
+                for sessions in member_sessions
+                for session in sessions
+            }
+            if all(member_sessions)
+            else {},
+        )
+    return group
+
+
+def _member_sessions(player: SendspinPlayer, group_id: str) -> list[list[SendspinPlaybackSession]]:
+    """
+    Return, for each member of a group player, the sessions an announcement can be mixed into.
+
+    :param player: A Sendspin player of one of the members.
+    :param group_id: The id of the group player.
+    """
+    from .player import SendspinPlayer  # noqa: PLC0415 - player.py imports this module
+
+    group_player = player.mass.players.get_player(group_id)
+    members = player.mass.players.iter_group_members(group_player) if group_player else ()
+    return [
+        [
+            session
+            for protocol in member.attached_protocols.values()
+            if isinstance(protocol, SendspinPlayer)
+            and (session := announcement_session(protocol)) is not None
+        ]
+        for member in members
+    ]
 
 
 async def _place_overlay(
@@ -314,24 +378,18 @@ def _shared_instant_us(player: SendspinPlayer, render_key: str) -> int | None:
     :param player: The player the announcement targets.
     :param render_key: Identity of the announcement audio.
     """
-    from .player import SendspinPlayer  # noqa: PLC0415 - player.py imports this module
-
     if (group_id := _announcing_group_id(player)) is None:
         return None
     provider = cast("SendspinProvider", player.provider)
 
     def plan_instant() -> int:
         # the instant has to suit every session that plays for the group
-        group_player = player.mass.players.get_player(group_id)
-        members = player.mass.players.iter_group_members(group_player) if group_player else ()
         return max(
             (
                 earliest_us
-                for member in members
-                for protocol in member.attached_protocols.values()
-                if isinstance(protocol, SendspinPlayer)
-                and (session := announcement_session(protocol)) is not None
-                and (earliest_us := session.earliest_announcement_us()) is not None
+                for sessions in _member_sessions(player, group_id)
+                for session in sessions
+                if (earliest_us := session.earliest_announcement_us()) is not None
             ),
             default=0,
         )

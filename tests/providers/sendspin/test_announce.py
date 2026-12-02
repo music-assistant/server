@@ -126,7 +126,7 @@ def _client(*, timed_clear: bool = True, family: str = "player") -> MagicMock:
 def _provider(now_us: Callable[[], int] = lambda: START_US - 2_000_000) -> MagicMock:
     provider = MagicMock()
     provider.server_api.clock.now_us = now_us
-    provider.session_announcements = {}
+    provider.group_announcements = {}
     provider.announce_plans = {}
     return provider
 
@@ -142,6 +142,8 @@ def _make_player(
 ) -> MagicMock:
     """Build a Sendspin player that plays alone in the given session."""
     player = MagicMock()
+    # found among the protocols of the member of a group by its class
+    player.__class__ = SendspinPlayer  # type: ignore[assignment]
     player.protocol_id = name
     player.display_name = name
     player.mass = mass
@@ -157,6 +159,7 @@ def _make_player(
     # the volume of the player is that of its Sendspin client
     player.player.volume_control_for_output = MagicMock(return_value="native")
     player.player.own_protocol = player
+    player.player.attached_protocols = {name: player}
     player.player.logger = player.logger
     player.session_players = MagicMock(return_value=[player])
     player.api.group.clients = [_client()]
@@ -170,12 +173,19 @@ def _make_group(
     players = [_make_player(name, session, mass, provider) for name in names]
     for player in players:
         player.session_players = MagicMock(return_value=players)
-        player.player.active_group = group_id
         player.api.group.clients = [_client() for _ in players]
+    _announce_on_group(mass, *players, group_id=group_id)
+    return players
+
+
+def _announce_on_group(mass: MagicMock, *players: MagicMock, group_id: str = "grp") -> None:
+    """Have a group player that holds the players announce."""
+    for player in players:
+        player.player.active_group = group_id
+    mass.players.iter_group_members = MagicMock(return_value=[p.player for p in players])
     mass.streams.announcement_renderer.get_for_player = MagicMock(
         side_effect=lambda player_id: ANNOUNCE_DATA if player_id == group_id else None
     )
-    return players
 
 
 def _announcement() -> PlayerMedia:
@@ -314,6 +324,7 @@ def _real_player(monkeypatch: pytest.MonkeyPatch, *, offers: bool, volume: bool 
         "Any",
         SimpleNamespace(
             name="Kitchen",
+            active_group=None,
             volume_control="native" if volume else PLAYER_CONTROL_NONE,
             volume_level=30 if volume else None,
         ),
@@ -468,14 +479,7 @@ async def test_sessions_of_one_group_start_at_one_instant(
     slow.earliest_us = START_US + 700_000
     one = _make_player("one", quick, mass, provider)
     two = _make_player("two", slow, mass, provider)
-    for player in (one, two):
-        player.player.active_group = "grp"
-        player.player.attached_protocols = {player.protocol_id: player}
-    mass.streams.announcement_renderer.get_for_player = MagicMock(
-        side_effect=lambda player_id: ANNOUNCE_DATA if player_id == "grp" else None
-    )
-    mass.players.iter_group_members = MagicMock(return_value=[one.player, two.player])
-    monkeypatch.setattr("music_assistant.providers.sendspin.player.SendspinPlayer", MagicMock)
+    _announce_on_group(mass, one, two)
     _record_timeline(monkeypatch, mass)
 
     await asyncio.gather(
@@ -486,6 +490,65 @@ async def test_sessions_of_one_group_start_at_one_instant(
     # the session that needs the most lead decides for both
     assert quick.overlays[0].not_before_us == slow.earliest_us
     assert slow.overlays[0].not_before_us == slow.earliest_us
+
+
+async def test_group_is_mixed_into_all_of_its_sessions_or_none() -> None:
+    """A session that cannot take the mix has every member hand the announcement back."""
+    mass = _mass(_render())
+    provider = _provider()
+    quick, slow = _FakeSession("quick"), _FakeSession("slow")
+    slow.mixable = False
+    one = _make_player("one", quick, mass, provider)
+    two = _make_player("two", slow, mass, provider)
+    _announce_on_group(mass, one, two)
+
+    for member in (one, two):
+        with pytest.raises(NativeAnnouncementUnavailable, match="not every player of its group"):
+            await asyncio.wait_for(announce.play_announcement(member, _announcement(), 50), 1)
+
+    assert quick.overlays == []
+    assert slow.overlays == []
+    mass.players.cmd_volume_set.assert_not_awaited()
+
+
+async def test_group_is_asked_once_whether_its_sessions_take_the_mix() -> None:
+    """Every member gets the answer the first call found, also when a session changed since."""
+    mass = _mass(_render())
+    provider = _provider()
+    quick, slow = _FakeSession("quick"), _FakeSession("slow")
+    slow.mixable = False
+    one = _make_player("one", quick, mass, provider)
+    two = _make_player("two", slow, mass, provider)
+    _announce_on_group(mass, one, two)
+
+    with pytest.raises(NativeAnnouncementUnavailable):
+        await asyncio.wait_for(announce.play_announcement(one, _announcement(), 50), 1)
+    slow.mixable = True
+    with pytest.raises(NativeAnnouncementUnavailable):
+        await asyncio.wait_for(announce.play_announcement(two, _announcement(), 50), 1)
+
+    assert slow.overlays == []
+
+
+async def test_member_whose_session_plays_nothing_for_the_group_hands_back(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A call that comes later only takes part in what its session has for the announcement."""
+    session = _FakeSession()
+    mass = _mass(_render())
+    provider = _provider()
+    one, two = _make_group(session, mass, provider, "one", "two")
+    _record_timeline(monkeypatch, mass)
+    await announce.play_announcement(one, _announcement(), 50)
+
+    # it moved to a session of its own since the first call came
+    elsewhere = _FakeSession("elsewhere")
+    two.playback_session = elsewhere
+    two.session_players = MagicMock(return_value=[two])
+
+    with pytest.raises(NativeAnnouncementUnavailable, match="not every player of its group"):
+        await announce.play_announcement(two, _announcement(), 50)
+    assert elsewhere.overlays == []
 
 
 async def test_playback_that_stops_ends_the_announcement_and_restores_the_volume() -> None:
@@ -748,6 +811,8 @@ async def test_call_that_comes_while_the_clip_plays_joins_it() -> None:
     for _ in range(20):
         await asyncio.sleep(0)
     now_us = START_US + 1_000_000
+    # no other announcement could start now, which is nothing to the one that plays
+    session.mixable = False
     joined = asyncio.create_task(announce.play_announcement(late, _announcement(), 50))
     await asyncio.sleep(0.25)
 
@@ -813,7 +878,7 @@ async def test_group_that_announces_the_same_clip_again_plays_it_again(
     await announce.play_announcement(two, _announcement(), None)
 
     assert len(session.overlays) == 2
-    assert len(one.provider.session_announcements) == 1
+    assert len(one.provider.group_announcements) == 1
 
 
 async def test_volume_through_another_control_is_not_made_up_for_or_sent_early(

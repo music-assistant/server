@@ -243,6 +243,10 @@ async def test_overlay_mixes_the_same_whatever_the_chunks() -> None:
         ([0.01], 1.0),
         # a player that was silent keeps its music silent
         ([float("inf")], 0.0),
+        ([float("inf"), float("inf")], 0.0),
+        # but not that of the players next to it, which the largest change among them decides
+        ([float("inf"), 2.0, 1.5], DUCK / 2),
+        ([float("inf"), 1.0], DUCK),
     ],
 )
 async def test_music_under_the_clip_makes_up_for_the_volume_change(

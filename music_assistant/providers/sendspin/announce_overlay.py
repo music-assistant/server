@@ -10,6 +10,7 @@ music_assistant.helpers.announcements.
 from __future__ import annotations
 
 import asyncio
+import math
 from contextlib import suppress
 from typing import TYPE_CHECKING
 
@@ -47,7 +48,8 @@ class AnnouncementOverlay:
 
         The music under the clip is turned down further by the largest volume gain, so it
         keeps the duck level on that player and is quieter than that on the others: the
-        announcement is clear on every player.
+        announcement is clear on every player. A player that was silent has an infinite
+        gain, which only counts when all of them were.
 
         :param clip: The announcement audio, as 32-bit float PCM.
         :param pcm_format: The format of the clip, which is that of the session audio.
@@ -60,7 +62,9 @@ class AnnouncementOverlay:
         self.start_offset_us: int | None = None
         self._clip = _to_frames(clip, pcm_format)
         duck = 10 ** (ANNOUNCEMENT_DUCK_DB / 20)
-        volume_gain = max(volume_gains, default=1.0)
+        gains = list(volume_gains)
+        # a player that was silent does not have the others lose their music
+        volume_gain = max([gain for gain in gains if math.isfinite(gain)] or gains, default=1.0)
         # never louder than the music was
         self._music_gain = min(1.0, duck / volume_gain) if volume_gain > 0 else 1.0
         # Server-clock times of the start of the lead-in, the end of the clip and the end
