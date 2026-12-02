@@ -251,9 +251,9 @@ signalled events + cache write.
 
 To make playback gapless and to support crossfades, the controller anticipates the upcoming item:
 it computes the next index, pre-resolves that item's stream details via the Streams Controller, and
-hands the next item ahead of time to a player that plays from its own queue
-(`PlaybackMethod.PLAYER_QUEUE`, read from the protocol the queue plays through; while that is
-unknown, everything but a flow stream gets it). Warming the *next track's* audio buffer is not part
+hands the next item to the player ahead of time. A flow stream has none to hand over, and a
+player that plays track by track (`PlaybackMethod.TRACK_BY_TRACK`, read from the protocol the queue
+plays through) gets its next item once the current one ended. Warming the *next track's* audio buffer is not part
 of this enqueue path — it is triggered by the Streams Controller near the end of the streamed track,
 via a callback into the queue controller, and always targets the item after the streamed one.
 Buffers and crossfade data are released when the queue stops or is cleared, or its player refuses

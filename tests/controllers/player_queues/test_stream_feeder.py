@@ -341,16 +341,17 @@ async def test_a_player_that_plays_track_by_track_is_handed_no_next_track(
     mass.players.enqueue_next_media.assert_not_awaited()
 
 
-async def test_a_radio_station_on_a_continuous_stream_player_is_handed_no_next_track() -> None:
-    """A station plays as a stream of its own there, but the player still takes no next track."""
-    controller, mass, _players, _items = _handover_controller()
-    mass.players.get_playback_protocol.return_value = player_kinds.continuous_only()
+async def test_a_radio_station_on_a_continuous_stream_player_is_handed_its_next_track() -> None:
+    """A station plays as a stream of its own there, and what follows it is handed over."""
+    controller, mass, _players, items = _handover_controller()
+    mass.players.get_playback_protocol.return_value = player_kinds.player_queue_set_to_continuous()
     # a radio station or a live source is no flow stream, on any player
     controller._queue_data["q1"].queue.flow_mode = False
 
-    controller.update_next_item_on_player("q1", force=True)
+    controller._enqueue_next_item("q1", items[1])
 
-    mass.call_later.assert_not_called()
+    await _start_scheduled_handover(mass)
+    mass.players.enqueue_next_media.assert_awaited_once()
 
 
 async def test_a_handover_for_a_leader_that_now_plays_track_by_track_is_dropped() -> None:

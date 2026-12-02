@@ -747,13 +747,12 @@ class StreamFeederMixin(_PlayerQueuesBase):
         """
         Return whether the queue hands its next item to its player ahead of time.
 
-        Only a player that plays from its own queue takes it: a continuous stream and a player
-        that plays track by track do not. While the protocol is unknown (see
-        `get_playback_protocol`), anything but a flow stream is handed it.
+        A flow stream has none to hand over, and a player that plays track by track gets its
+        next item from the queue once the current one ended.
 
         :param queue: The queue.
         """
         if queue.flow_mode:
             return False
         protocol = self.get_playback_protocol(queue.queue_id)
-        return protocol is None or protocol.playback_method is PlaybackMethod.PLAYER_QUEUE
+        return protocol is None or protocol.playback_method is not PlaybackMethod.TRACK_BY_TRACK
