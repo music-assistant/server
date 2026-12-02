@@ -137,6 +137,7 @@ if TYPE_CHECKING:
         ConfigValueOption,
         CoreConfig,
     )
+    from music_assistant_models.event import MassEvent
     from music_assistant_models.queue_item import QueueItem
 
     from music_assistant import MusicAssistant
@@ -174,6 +175,11 @@ _PLAYBACK_LISTINGS: Final[dict[MediaType, ListingType]] = {
 _START_POSITION_MEDIA_TYPES: Final[frozenset[MediaType]] = frozenset(
     {MediaType.AUDIOBOOK, MediaType.PODCAST, MediaType.PODCAST_EPISODE}
 )
+
+
+def _can_crossfade(protocol: PlayerProtocol) -> bool:
+    """Return whether a protocol plays a queue with crossfade with its playback method."""
+    return protocol.mixes_item_boundaries
 
 
 async def _media_type(item: MediaItemType | ItemMapping | str) -> MediaType:
@@ -288,6 +294,9 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
     this class owns the public API surface, the per-queue records and the stateful helper services.
     """
 
+    # removes the listener for saved player configs, set while the controller runs
+    _unsub_player_config_updated: Callable[[], None] | None = None
+
     def __init__(self, mass: MusicAssistant) -> None:
         """Initialize core controller."""
         super().__init__(mass)
@@ -305,8 +314,18 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
         )
         self.manifest.icon = "playlist-music"
 
+    async def setup(self, config: CoreConfig) -> None:
+        """Async initialize of module."""
+        await super().setup(config)
+        self._unsub_player_config_updated = self.mass.subscribe(
+            self._on_player_config_updated, EventType.PLAYER_CONFIG_UPDATED
+        )
+
     async def close(self) -> None:
         """Cleanup on exit."""
+        if self._unsub_player_config_updated is not None:
+            self._unsub_player_config_updated()
+            self._unsub_player_config_updated = None
         # stop all playback we started: a queue without a stream session of ours can read as
         # playing while its player plays what another app or server started
         for queue_data in list(self._queue_data.values()):
@@ -621,7 +640,7 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
         if crossfade_enabled:
             self.check_playback_method(
                 queue_id,
-                lambda protocol: protocol.mixes_item_boundaries,
+                _can_crossfade,
                 "crossfade",
                 "crossfade_needs_playback_method",
                 "crossfade_needs_leader_playback_method",
@@ -1773,6 +1792,7 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
         if player.extra_data.get(ATTR_ANNOUNCEMENT_IN_PROGRESS):
             # do nothing while the announcement is in progress
             return
+        self._refresh_crossfade_available(queue_id)
         # determine if this queue is currently active for this player
         queue.active = player.active_source in (queue.queue_id, None)
         if not queue.active and self._queue_data[queue_id].prev_state is None:
@@ -2883,11 +2903,9 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
         :param translation_owner: The owner of both keys, this controller when omitted.
         :raises InvalidCommand: When the playback method can not play it.
         """
-        if (
-            (queue := self.get(queue_id)) is None
-            or (protocol := self.get_playback_protocol(queue_id)) is None
-            or can_play(protocol)
-        ):
+        if (queue := self.get(queue_id)) is None or (
+            protocol := self._refused_playback_protocol(queue_id, can_play)
+        ) is None:
             return
         translation_owner = translation_owner or self.translation_owner
         if (leader := protocol.player) is None or leader.player_id == queue.queue_id:
@@ -4217,3 +4235,37 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
         if queue_data.next_item_replaceable:
             queue_data.next_item_replaceable = False
             self.signal_update(queue_id)
+
+    def _refused_playback_protocol(
+        self, queue_id: str, can_play: Callable[[PlayerProtocol], bool]
+    ) -> PlayerProtocol | None:
+        """
+        Return the protocol of the queue's player when its playback method can not play something.
+
+        None when it can, and while the protocol is unknown (see `get_playback_protocol`).
+
+        :param queue_id: The queue.
+        :param can_play: Whether a protocol plays it with its playback method.
+        """
+        if (protocol := self.get_playback_protocol(queue_id)) is None or can_play(protocol):
+            return None
+        return protocol
+
+    def _refresh_crossfade_available(self, queue_id: str) -> None:
+        """
+        Update whether crossfade can be switched on for the queue, and publish a change.
+
+        :param queue_id: The queue.
+        """
+        if (queue_data := self._queue_data.get(queue_id)) is None:
+            return
+        available = self._refused_playback_protocol(queue_id, _can_crossfade) is None
+        if queue_data.queue.crossfade_available != available:
+            queue_data.queue.crossfade_available = available
+            self.signal_update(queue_id)
+
+    def _on_player_config_updated(self, _event: MassEvent) -> None:
+        """Refresh the queues whose crossfade a saved player config may have changed."""
+        # a group queue follows the playback method of the member that leads it
+        for queue_id in list(self._queue_data):
+            self._refresh_crossfade_available(queue_id)

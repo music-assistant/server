@@ -175,6 +175,7 @@ class PlayerQueueData:
             "last_locked_index",
             "smart_fades_active",
             "smart_shuffle_active",
+            "crossfade_available",
         ):
             queue.pop(key, None)
         # the hold of an announcement ends with the restart, so it is not worth a cache write
