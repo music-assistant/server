@@ -222,6 +222,8 @@ A stream is asked for under the id of a protocol (or a player), and `PlayersCont
 
 Whether a queue plays as one continuous stream (flow mode) or one stream per item is decided at every play start, in `resolve_stream_url` and `get_stream`. The playback method setting of the protocol decides: `PlayerProtocol.flow_mode` holds when it is "continuous", and `PlayerProtocol.playback_methods` and `default_playback_method` give what a protocol offers and what it plays without a choice. Only `get_stream`'s `force_flow_mode` overrides it. A radio station or a live source never plays in flow mode.
 
+A flow stream plays in one format from its first track to its end: the sample rate of that track, snapped to a rate the player takes, and its bit depth (`select_flow_pcm_format`). Later tracks are converted to it, whatever their rate or bit depth. The stream ends early only before a radio station or a live source in the queue, which the queue controller then plays as a stream of its own. Outside flow mode, every item stream gets a format of its own (`select_pcm_format`).
+
 Crossfade, the audio overlay and a declared tail overlap do not change that decision. A protocol mixes one item into the next in flow mode, and outside it only when it gets its next item ahead of time and plays gapless (`PlayerProtocol.mixes_item_boundaries`); any other protocol plays the tracks of a queue with crossfade on without it. The audio overlay plays on the flow stream, and on a radio station's own stream. The queue controller refuses to switch either on for a player whose playback method cannot play it, with an error that names the method to pick.
 
 ### The Length of a Stream

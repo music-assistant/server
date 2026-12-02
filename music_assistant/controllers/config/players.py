@@ -40,7 +40,6 @@ from music_assistant.constants import (
     CONF_ENTRY_AUTO_PLAY,
     CONF_ENTRY_CROSSFADE_DIFFERENT_SAMPLE_RATES,
     CONF_ENTRY_ENABLE_ICY_METADATA,
-    CONF_ENTRY_FLOW_MODE_SAMPLE_RATE,
     CONF_ENTRY_IDLE_POWER_OFF,
     CONF_ENTRY_MAX_VOLUME,
     CONF_ENTRY_MIN_VOLUME,
@@ -1326,7 +1325,6 @@ class PlayerConfigMixin:
                 # only inject the sample-rates config when the player can't declare its rates itself
                 if not player.declares_supported_sample_rates:
                     default_entries.append(CONF_ENTRY_SAMPLE_RATES)
-                default_entries.append(CONF_ENTRY_FLOW_MODE_SAMPLE_RATE)
         if PlayerFeature.GAPLESS_PLAYBACK in player.supported_features:
             default_entries.append(CONF_ENTRY_CROSSFADE_DIFFERENT_SAMPLE_RATES)
         # request player specific entries

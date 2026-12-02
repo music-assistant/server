@@ -165,7 +165,7 @@ from music_assistant.models.media_capabilities import AudioSourceMixin, AudioSou
 from music_assistant.models.music_provider import MusicProvider, ProviderStreamLimitError
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Coroutine, Iterator
+    from collections.abc import Callable, Coroutine, Iterator
 
     from music_assistant_models.config_entries import CoreConfig
     from music_assistant_models.player import PlayerMedia
@@ -1747,20 +1747,6 @@ class StreamsController(CoreController):
                 else 16
             ),
         )
-        # the most bits the player takes in this format, which an item with more bits than
-        # the flow has gets by a restart of the flow
-        max_output_format = await self.audio.get_output_format(
-            output_format_str=request.match_info["fmt"],
-            player=player,
-            content_sample_rate=flow_pcm_format.sample_rate,
-            content_bit_depth=32,
-            media_type=MediaType.FLOW_STREAM,
-        )
-        restart_bit_depth = (
-            output_format.bit_depth
-            if max_output_format.bit_depth > output_format.bit_depth
-            else None
-        )
         # work out ICY metadata support
         icy_preference = self.mass.config.get_protocol_value(
             player_id,
@@ -1828,9 +1814,7 @@ class StreamsController(CoreController):
             start_queue_item=start_queue_item,
             pcm_format=flow_pcm_format,
             session_id=session_id,
-            protocol_player=player,
             consumer_connected=lambda: request.transport is not None,
-            restart_bit_depth=restart_bit_depth,
         )
         if mix_overlay:
             flow_stream = self.audio.get_overlay_mixed_stream(queue, flow_stream, flow_pcm_format)
@@ -2009,7 +1993,6 @@ class StreamsController(CoreController):
         pcm_format: AudioFormat,
         player_id: str | None = None,
         force_flow_mode: bool = False,
-        flow_restart: Callable[[StreamDetails], Awaitable[bool]] | None = None,
     ) -> AsyncGenerator[bytes]:
         """
         Get a stream of the given media as raw PCM audio.
@@ -2023,8 +2006,6 @@ class StreamsController(CoreController):
             if flow mode should be used based on the player's capabilities.
         :param force_flow_mode: Force flow mode regardless of player capabilities.
             Used for multi-client streaming scenarios that require continuous streams.
-        :param flow_restart: For a consumer that picks the rate of its flow stream itself,
-            see ``get_queue_flow_stream``.
         """
         # select audio source
         if media.media_type == MediaType.ANNOUNCEMENT:
@@ -2078,8 +2059,6 @@ class StreamsController(CoreController):
                     start_queue_item=start_queue_item,
                     pcm_format=pcm_format,
                     session_id=queue_session_id,
-                    protocol_player=protocol_player,
-                    flow_restart=flow_restart,
                 )
                 if mix_overlay:
                     flow_stream = self.audio.get_overlay_mixed_stream(

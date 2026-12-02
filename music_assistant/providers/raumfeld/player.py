@@ -725,7 +725,7 @@ class RaumfeldPlayer(PlayerProtocol):
 
         In flow mode (the default) this is the whole queue as one continuous stream and MA
         advances the queue inside it, so this runs on the first play and again whenever MA
-        restarts the flow (a seek, or a sample-rate change). With flow mode off it is one
+        restarts the flow (a seek, for example). With flow mode off it is one
         queue item, and the provider starts the next one itself when this one finishes.
         """
         self._drop_ended_external()

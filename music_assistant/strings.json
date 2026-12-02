@@ -101,29 +101,11 @@
       "option_descriptions": {
         "track_by_track": "Music Assistant starts each track when the previous one has ended. There is a short silence between tracks and no crossfade. Each track plays in its own sample rate.",
         "player_queue": "The player gets its next track ahead of time and moves on by itself. The player shows each track and its progress. Gapless and crossfade where the player supports them.",
-        "continuous": "The whole queue as one stream. Gapless and crossfade on every player, and needed for the audio overlay. The player itself may not show which track plays."
+        "continuous": "The whole queue as one stream, in the sample rate of its first track. Gapless and crossfade on every player, and needed for the audio overlay. The player itself may not show which track plays."
       },
       "disabled_reasons": {
         "track_by_track": "Not available for this kind of player.",
         "player_queue": "This player cannot be handed its next track."
-      }
-    },
-    "flow_mode_sample_rate": {
-      "label": "Flow mode sample rate",
-      "description": "When streaming in flow mode, the entire queue is sent as one gapless stream and must use a single sample rate for the whole stream.",
-      "options": {
-        "smart": "Smart",
-        "bit_perfect": "Bit-perfect",
-        "48000": "48 kHz",
-        "96000": "96 kHz",
-        "highest": "Highest supported by player"
-      },
-      "option_descriptions": {
-        "smart": "Starts at the first track's rate; upsamples lower-rate tracks to match, and restarts the stream only when a track has a higher rate. Best balance of quality and seamless playback.",
-        "bit_perfect": "Never resamples. Playback restarts between tracks of differing sample rates, which disables gapless and crossfade across those transitions.",
-        "48000": "Resamples everything to a fixed 48 kHz (or the closest rate the player supports). A good compromise of quality and bandwidth.",
-        "96000": "Resamples everything to a fixed 96 kHz (or the closest rate the player supports).",
-        "highest": "Resamples everything to the highest rate the player supports. Best quality, but can waste a lot of bandwidth."
       }
     },
     "icon": {

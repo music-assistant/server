@@ -1615,23 +1615,14 @@ class _FlowStreamRequested(Exception):
     """Signal that a flow stream handler asked for the audio of its flow."""
 
 
-@pytest.mark.parametrize(
-    ("start_bit_depth", "output_bit_depth", "restart_bit_depth"),
-    [
-        # a flow that starts at a 16 bit item restarts for an item with more bits
-        (16, 16, 16),
-        # and comes back with 24 bit when it starts at that item
-        (24, 24, None),
-    ],
-)
+@pytest.mark.parametrize(("start_bit_depth", "output_bit_depth"), [(16, 16), (24, 24)])
 @pytest.mark.asyncio
-async def test_processed_flow_stream_restarts_for_more_bits_than_it_has(
+async def test_processed_flow_stream_carries_the_bits_of_its_first_item(
     monkeypatch: pytest.MonkeyPatch,
     start_bit_depth: int,
     output_bit_depth: int,
-    restart_bit_depth: int | None,
 ) -> None:
-    """A processed flow carries the bits of its first item and restarts for more."""
+    """A processed flow carries the bits of its first item."""
     controller, request, _ = _native_stream_handler_context(monkeypatch)
     streamdetails = controller.mass.player_queues.get_item.return_value.streamdetails
     streamdetails.audio_format = _format(ContentType.FLAC, 48000, start_bit_depth)
@@ -1650,9 +1641,7 @@ async def test_processed_flow_stream_restarts_for_more_bits_than_it_has(
     with pytest.raises(_FlowStreamRequested):
         await controller.serve_queue_flow_stream(request)
 
-    assert picked[0].bit_depth == output_bit_depth
-    kwargs = controller.audio.get_queue_flow_stream.call_args.kwargs
-    assert kwargs.get("restart_bit_depth") == restart_bit_depth
+    assert [output_format.bit_depth for output_format in picked] == [output_bit_depth]
 
 
 @pytest.mark.asyncio

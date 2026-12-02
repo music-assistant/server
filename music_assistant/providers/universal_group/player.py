@@ -99,8 +99,7 @@ class UniversalGroupPlayer(PlayerProtocol):
         self._attr_device_info = DeviceInfo(model="Universal Group", manufacturer=provider.name)
         self._attr_needs_poll = True
         self._attr_poll_interval = 30
-        # a single rate keeps the upstream MA flow stream pinned, so smart/bit-perfect modes
-        # trigger no needless restarts
+        # the group plays the one rate it shares with its members (see UGP_SAMPLE_RATE)
         self._attr_supported_sample_rates = [(UGP_SAMPLE_RATE, 16)]
         # task that releases members after the idle grace window expires
         self._idle_grace_task: asyncio.Task[None] | None = None
