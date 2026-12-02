@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import time
-from typing import Any, cast
+from typing import cast
 
 from music_assistant_models.auth import Scope
 from music_assistant_models.constants import (
@@ -24,7 +24,6 @@ from music_assistant_models.enums import PlayerFeature, PlayerType
 from music_assistant_models.errors import UnsupportedFeaturedException
 
 from music_assistant.constants import (
-    ATTR_AVAILABLE,
     ATTR_FAKE_MUTE,
     ATTR_FAKE_VOLUME,
     ATTR_GROUP_VOLUME_SNAPSHOT,
@@ -584,20 +583,6 @@ class VolumeMixin(_PlayerControllerBase):
         :param player: The player to check.
         """
         return bool(player.extra_data.get(ATTR_MUTE_LOCK)) and self._is_in_group(player.state)
-
-    def _drop_mute_lock_of_lost_player(
-        self, player: Player, changed_values: dict[str, tuple[Any, Any]]
-    ) -> None:
-        """
-        Drop the mute lock of a player that became unavailable.
-
-        :param player: The player whose state changed.
-        :param changed_values: The changed state values.
-        """
-        # its group goes on without it, and no unmute reaches it to clear the lock, so
-        # the lock would hold it silent in whatever group it joins once it is back
-        if changed_values.get(ATTR_AVAILABLE, (None, None))[1] is False:
-            player.extra_data.pop(ATTR_MUTE_LOCK, None)
 
     def _stays_silent_on_volume_change(self, player: Player) -> bool:
         """Check if a volume command for the given player lands at 0 to keep it silent."""

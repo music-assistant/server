@@ -1798,33 +1798,6 @@ class TestMuteLockAfterUngroup:
         assert players["member"].volume_level == 70
         assert players["member"].volume_muted is True
 
-    async def test_player_that_went_away_is_not_held_silent_in_its_next_group(
-        self, mock_mass: MagicMock
-    ) -> None:
-        """A player that dropped off while muted in a group follows the volume of its next one."""
-        controller, players = self._make_synced_pair(mock_mass, PLAYER_CONTROL_FAKE)
-        await controller.cmd_volume_mute("member", True)
-        assert ATTR_MUTE_LOCK in players["member"].extra_data
-
-        # it drops off, its group goes on without it, and it comes back and is grouped again
-        _own(players["member"])._attr_available = False
-        _own(players["member"])._cache.clear()
-        players["member"]._cache.clear()
-        players["member"].update_state()
-        assert players["member"].available is False
-        assert ATTR_MUTE_LOCK not in players["member"].extra_data
-        self._dissolve_group(players)
-        _own(players["member"])._attr_available = True
-        _own(players["leader"])._attr_group_members = [_proto("member")]
-        _refresh(*players.values(), force=False)
-        assert players["member"].synced_to == "leader"
-
-        await controller.cmd_volume_set("member", 70)
-
-        players["member"].update_state()
-        assert players["member"].volume_level == 70
-        assert players["member"].volume_muted is False
-
     async def test_still_grouped_player_keeps_its_lock(self, mock_mass: MagicMock) -> None:
         """A muted player that is still grouped stays silent on a volume change."""
         controller, players = self._make_synced_pair(mock_mass, PLAYER_CONTROL_FAKE)

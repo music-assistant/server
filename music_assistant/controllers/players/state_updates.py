@@ -218,7 +218,6 @@ class StateUpdatesMixin(_PlayerControllerBase):
         # only steer into the (relatively expensive) membership cleanup when a field
         # that can require an unsync actually changed - this runs on every state tick
         if changed_values.keys() & {ATTR_AVAILABLE, ATTR_ENABLED, ATTR_POWERED, ATTR_REACHABLE}:
-            self._drop_mute_lock_of_lost_player(player, changed_values)
             self._handle_membership_cleanup_on_state_change(player, changed_values)
             self._handle_external_power_off(player, changed_values)
 
