@@ -13,7 +13,12 @@ from aiosendspin.server.roles.player.v1 import PlayerPersistentState
 from music_assistant_models.config_entries import ConfigEntry, PlayerConfig
 from music_assistant_models.enums import ConfigEntryType, ProtocolRole
 
-from music_assistant.providers.sendspin.constants import CONF_SENDSPIN_STATIC_DELAY
+from music_assistant.models.troubleshoot import PROBLEM_OUT_OF_SYNC
+from music_assistant.providers.sendspin.calibration_session import CalibrationPlayer
+from music_assistant.providers.sendspin.constants import (
+    CONF_SENDSPIN_STATIC_DELAY,
+    TROUBLESHOOT_SENDSPIN_SYNC_STEP_ID,
+)
 from music_assistant.providers.sendspin.player import SendspinBasePlayer, SendspinPlayer
 
 if TYPE_CHECKING:
@@ -191,6 +196,52 @@ async def test_delay_setting_follows_the_declared_commands(
         entries = await player.get_config_entries()
 
     assert (CONF_SENDSPIN_STATIC_DELAY in {entry.key for entry in entries}) is offered
+
+
+@pytest.mark.parametrize(
+    ("eligible", "handover_step_id"),
+    [
+        (["own", "other"], TROUBLESHOOT_SENDSPIN_SYNC_STEP_ID),
+        # nothing to measure it against
+        (["own"], None),
+        # it can not take part itself
+        (["other", "third"], None),
+    ],
+)
+async def test_out_of_sync_hands_over_to_sendspin_sync_when_it_can_measure(
+    eligible: list[str], handover_step_id: str | None
+) -> None:
+    """Measuring is offered for a player Sendspin Sync lists, next to another speaker."""
+    player = _entries_player()
+    player._player = MagicMock(player_id="own")
+    cast("MagicMock", player._provider).calibration.get_eligible_players = AsyncMock(
+        return_value=[
+            CalibrationPlayer(player_id, player_id, busy=False, adjustable=True, silent=False)
+            for player_id in eligible
+        ]
+    )
+    player_role = MagicMock(state_supported_commands=[PlayerCommand.SET_STATIC_DELAY])
+
+    with patch.object(SendspinPlayer, "_player_role", new_callable=PropertyMock) as role:
+        role.return_value = player_role
+        (problem,) = await player.get_troubleshoot_problems()
+
+    assert problem.id == PROBLEM_OUT_OF_SYNC
+    assert problem.settings == {CONF_SENDSPIN_STATIC_DELAY: None}
+    assert problem.handover_step_id == handover_step_id
+
+
+async def test_out_of_sync_is_not_declared_for_a_device_that_takes_no_delay() -> None:
+    """A device without a delay command gets no out of sync problem, so no hand-over either."""
+    player = _entries_player()
+    player_role = MagicMock(state_supported_commands=[PlayerCommand.VOLUME])
+
+    with patch.object(SendspinPlayer, "_player_role", new_callable=PropertyMock) as role:
+        role.return_value = player_role
+        problems = await player.get_troubleshoot_problems()
+
+    assert problems == []
+    cast("MagicMock", player._provider).calibration.get_eligible_players.assert_not_called()
 
 
 @pytest.mark.parametrize(

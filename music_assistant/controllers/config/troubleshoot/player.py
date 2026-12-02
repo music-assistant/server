@@ -2,8 +2,9 @@
 The part of the troubleshooter for the playback problems of a player.
 
 It asks what the user notices on a player and offers the change of its settings that helps,
-which the flow engine saves when the flow finishes. When there is nothing left to change, the
-flow ends in a report of the problem instead.
+which the flow engine saves when the flow finishes. A problem its protocol declares can also
+hand over to something else that helps. When there is nothing left to change, the flow ends in
+a report of the problem instead.
 
 The settings it looks at are those of the protocol the player plays through, as the config of
 the player holds them. Besides its own problems it offers the ones that protocol declares.
@@ -39,12 +40,14 @@ from music_assistant.controllers.config.troubleshoot.ai import (
 from music_assistant.controllers.config.troubleshoot.helpers import (
     CONF_GROUP_LEADER_NOTE,
     CONF_PROBLEM,
+    DECLARED_FIX_STEP_ID,
     DECLARED_PROBLEM_STEP_ID,
     NOT_LISTED,
     PLAYER_SAVED_STEP_ID,
     PROBLEM_DESCRIBE,
     PROBLEM_NOT_LISTED,
     PROVIDER_ERROR_STATUSES,
+    create_declared_fix_entry,
     create_declared_hint,
     create_problem_entry,
     describe_settings,
@@ -112,8 +115,9 @@ async def run_player_troubleshooter(session: SetupSession, player: Player) -> No
     """
     Run the part of the troubleshooter for a player.
 
-    Finishes with the values to save, by the key of their entry in the config of the player, or
-    on the report step with the problem and the details of the player to report.
+    Finishes with the values to save, by the key of their entry in the config of the player, on
+    the step a declared problem hands over on, or on the report step with the problem and the
+    details of the player to report.
 
     :param session: The session of the flow.
     :param player: The player to troubleshoot.
@@ -163,6 +167,14 @@ async def run_player_troubleshooter(session: SetupSession, player: Player) -> No
         and protocol is not None
         and (changes := get_declared_changes(declared_problem, settings.entries))
     ):
+        if declared_problem.handover_step_id is not None:
+            fix_entry = create_declared_fix_entry(declared_problem, protocol.translation_owner)
+            values = await session.form([fix_entry], step_id=DECLARED_FIX_STEP_ID)
+            if values[fix_entry.key] == declared_problem.handover_step_id:
+                session.finish_step_id = declared_problem.handover_step_id
+                session.finish_translation_owner = protocol.translation_owner
+                await session.finish({"player_id": player.player_id})
+                return
         await _offer_player_changes(
             session,
             player,

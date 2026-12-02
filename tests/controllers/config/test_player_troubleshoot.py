@@ -38,6 +38,8 @@ from music_assistant.controllers.config.troubleshoot.ai import (
 from music_assistant.controllers.config.troubleshoot.helpers import (
     CONF_GROUP_LEADER_NOTE,
     CONF_PROBLEM,
+    DECLARED_FIX_STEP_ID,
+    DECLARED_PROBLEM_STEP_ID,
     PLAYER_SAVED_STEP_ID,
     REPORT_STEP_ID,
 )
@@ -68,6 +70,8 @@ QUALITY_REPLY = (
     '{"answer": "Lower the quality.", "analysis": "Wi-Fi too slow.", "settings": '
     f'[{{"key": "{CONF_PLAYBACK_QUALITY}", "value": "compressed"}}]}}'
 )
+HANDOVER_STEP_ID = "measure_delay"
+FIX_KEY = f"troubleshoot_{PROBLEM_OUT_OF_SYNC}_fix"
 # the protocols play media and take a queue, so they get every playback setting
 FEATURES = {PlayerFeature.VOLUME_SET, PlayerFeature.PLAY_MEDIA, PlayerFeature.ENQUEUE}
 
@@ -95,6 +99,8 @@ class _OutOfSyncProtocol(MockProtocol):
 
     # the delay the problem it declares proposes, None to leave it to the user
     proposed_delay: ConfigValueType = None
+    # the FINISH step the problem it declares hands over on, None for a problem without one
+    handover_step_id: str | None = None
 
     async def get_config_entries(self) -> list[ConfigEntry]:
         """Return the delay setting."""
@@ -104,7 +110,9 @@ class _OutOfSyncProtocol(MockProtocol):
         """Return the out of sync problem, with its delay setting."""
         return [
             TroubleshootProblem(
-                PROBLEM_OUT_OF_SYNC, settings={CONF_SYNC_ADJUST: self.proposed_delay}
+                PROBLEM_OUT_OF_SYNC,
+                settings={CONF_SYNC_ADJUST: self.proposed_delay},
+                handover_step_id=self.handover_step_id,
             )
         ]
 
@@ -489,6 +497,48 @@ async def test_protocol_problem_with_its_value_in_effect_reports(mass: MusicAssi
     # a problem the troubleshooter shares between protocols has its label in the common strings
     assert step.result["summary"] == "Out of sync with other players or the TV"
     assert "Audio synchronization delay correction: 0" in step.result["details"]
+
+
+async def test_protocol_problem_with_a_handover_finishes_on_its_step(mass: MusicAssistant) -> None:
+    """A declared problem with a hand-over offers it as a choice, which ends the flow unsaved."""
+    _, protocol = _attach_player(mass, _OutOfSyncProtocol)
+    cast("_OutOfSyncProtocol", protocol).handover_step_id = HANDOVER_STEP_ID
+
+    step = await _pick(mass, PROBLEM_OUT_OF_SYNC)
+
+    assert step.step_id == DECLARED_FIX_STEP_ID
+    # one entry of cards, so a client goes on at a tap; the protocol labels them
+    (fix,) = step.entries
+    assert fix.key == FIX_KEY
+    assert fix.expanded_options
+    assert fix.translation_owner == protocol.translation_owner
+    assert [option.value for option in fix.options] == [HANDOVER_STEP_ID, DECLARED_PROBLEM_STEP_ID]
+    finish = await mass.config.submit_setup_flow(step.flow_id, {FIX_KEY: HANDOVER_STEP_ID})
+
+    assert finish.type == FlowStepType.FINISH
+    assert finish.step_id == HANDOVER_STEP_ID
+    assert finish.result == {"player_id": PLAYER_ID}
+    # the protocol has the texts of its own step
+    assert finish.translation_owner == protocol.translation_owner
+    assert await _value(mass, PLAYER_ID, CONF_SYNC_ADJUST) == 0
+
+
+async def test_protocol_problem_with_a_handover_still_sets_its_delay(mass: MusicAssistant) -> None:
+    """Picking the settings over the hand-over offers and saves them as without one."""
+    _, protocol = _attach_player(mass, _OutOfSyncProtocol)
+    cast("_OutOfSyncProtocol", protocol).handover_step_id = HANDOVER_STEP_ID
+
+    step = await _pick(mass, PROBLEM_OUT_OF_SYNC)
+    step = await mass.config.submit_setup_flow(step.flow_id, {FIX_KEY: DECLARED_PROBLEM_STEP_ID})
+
+    assert step.step_id == DECLARED_PROBLEM_STEP_ID
+    assert step.entries[0].key == f"troubleshoot_{PROBLEM_OUT_OF_SYNC}"
+    assert _setting_entries(step) == {CONF_SYNC_ADJUST: 0}
+    finish = await mass.config.submit_setup_flow(step.flow_id, {CONF_SYNC_ADJUST: 40})
+
+    assert finish.step_id == PLAYER_SAVED_STEP_ID
+    assert finish.translation_owner == "core.config"
+    assert await _value(mass, PLAYER_ID, CONF_SYNC_ADJUST) == 40
 
 
 async def test_last_used_protocol_is_troubleshot_once_idle(mass: MusicAssistant) -> None:

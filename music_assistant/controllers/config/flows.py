@@ -381,6 +381,9 @@ class SetupFlowMixin:
           saved; the result holds its ``player_id`` or ``instance_id``.
         - ``reconfigure``: the provider needs the user to sign in again; the result holds the
           ``instance_id`` to start ``config/providers/reconfigure`` for.
+        - the step a problem of a player protocol hands over on, such as ``sendspin_sync``:
+          something outside the troubleshooter helps, with nothing saved; the result holds the
+          ``player_id``.
         - ``fixed``, ``rate_limited``, ``sync_retried`` or ``sync_running``: how things stand
           for the provider, with nothing saved; the result holds its ``instance_id``.
         - ``ai_answered``: the answer of the AI engine helped, with nothing saved and an empty

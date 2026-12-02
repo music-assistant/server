@@ -38,6 +38,9 @@ CONF_PROBLEM: Final[str] = "troubleshoot_problem"
 CONF_GROUP_LEADER_NOTE: Final[str] = "troubleshoot_group_leader_note"
 # the step that offers the settings of a problem a provider or player protocol declares
 DECLARED_PROBLEM_STEP_ID: Final[str] = "change_settings"
+# the step that asks how to fix a declared problem with a hand-over: on the FINISH step it
+# declares, whose result holds the player_id, or with its settings
+DECLARED_FIX_STEP_ID: Final[str] = "choose_fix"
 
 # the statuses of a provider that failed to load
 PROVIDER_ERROR_STATUSES: Final = (
@@ -119,6 +122,26 @@ def create_declared_hint(problem: TroubleshootProblem, translation_owner: str) -
     return ConfigEntry(
         key=f"troubleshoot_{problem.id}",
         type=ConfigEntryType.LABEL,
+        translation_owner=translation_owner,
+    )
+
+
+def create_declared_fix_entry(problem: TroubleshootProblem, translation_owner: str) -> ConfigEntry:
+    """
+    Return the entry that asks how to fix a declared problem with a hand-over, picked by its card.
+
+    :param problem: The declared problem, which has a hand-over.
+    :param translation_owner: The namespace of the provider that declares it.
+    """
+    return ConfigEntry(
+        key=f"troubleshoot_{problem.id}_fix",
+        type=ConfigEntryType.STRING,
+        required=True,
+        options=[
+            ConfigValueOption(str(problem.handover_step_id)),
+            ConfigValueOption(DECLARED_PROBLEM_STEP_ID),
+        ],
+        expanded_options=True,
         translation_owner=translation_owner,
     )
 

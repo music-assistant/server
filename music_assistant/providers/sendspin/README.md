@@ -101,6 +101,10 @@ so they play together. `SendspinCalibration` in `calibration.py` holds it, the w
   and stop a session, make one speaker audible, and turn the measured offsets into
   static delays.
 
+The troubleshooter offers it as well: the out of sync problem a Sendspin player
+declares hands over on the FINISH step `sendspin_sync`, with the `player_id` as its
+result, while that player and at least one other speaker are eligible.
+
 The delays of a run are relative to the earliest speaker of that run, so all
 speakers that play together belong in one run.
 

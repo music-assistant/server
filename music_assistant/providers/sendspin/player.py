@@ -142,6 +142,7 @@ from .constants import (
     SOURCE_AUTOSTART_OFF,
     SOURCE_INPUT_DISMISS,
     SOURCE_INPUT_PAIR,
+    TROUBLESHOOT_SENDSPIN_SYNC_STEP_ID,
 )
 from .helpers import (
     AlertText,
@@ -2317,7 +2318,13 @@ class SendspinPlayer(SendspinBasePlayer):
         ):
             return []
         return [
-            TroubleshootProblem(PROBLEM_OUT_OF_SYNC, settings={CONF_SENDSPIN_STATIC_DELAY: None})
+            TroubleshootProblem(
+                PROBLEM_OUT_OF_SYNC,
+                settings={CONF_SENDSPIN_STATIC_DELAY: None},
+                handover_step_id=(
+                    TROUBLESHOOT_SENDSPIN_SYNC_STEP_ID if await self._can_be_measured() else None
+                ),
+            )
         ]
 
     def take_volume_reports(self) -> None:
@@ -2873,6 +2880,15 @@ class SendspinPlayer(SendspinBasePlayer):
             self.config.get_value(CONF_SENDSPIN_STATIC_DELAY, self.static_delay_default_ms),
         )
         player_role.set_output_delay(config_value)
+
+    async def _can_be_measured(self) -> bool:
+        """Return whether Sendspin Sync can measure this player against another speaker."""
+        if self.player is None:
+            return False
+        # as the page of Sendspin Sync lists them, so the two never disagree
+        calibration = cast("SendspinProvider", self.provider).calibration
+        eligible = {speaker.player_id for speaker in await calibration.get_eligible_players()}
+        return self.player.player_id in eligible and len(eligible) > 1
 
     def _take_reported_volume(self, volume: int, muted: bool) -> None:
         """Take the volume and mute the client reported, and the controls it declares with them."""
