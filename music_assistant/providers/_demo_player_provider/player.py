@@ -152,8 +152,10 @@ class DemoPlayer(PlayerProtocol):
         """Return the problems the troubleshooter offers for a player playing through this protocol."""
         # OPTIONAL
         # the troubleshooter of a player shows each as a card next to its own playback problems,
-        # and offers the settings of this protocol that it names (see DEVELOPMENT.md). A protocol
-        # with a delay setting offers it for a player that is out of sync, for the user to set:
+        # and offers the settings of this protocol that it names, see
+        # https://contributors.music-assistant.io/providers/troubleshooter-problems/
+        # A protocol with a delay setting offers it for a player that is out of sync, for the
+        # user to set:
         # return [TroubleshootProblem(PROBLEM_OUT_OF_SYNC, settings={CONF_SYNC_ADJUST: None})]
         return []
 
