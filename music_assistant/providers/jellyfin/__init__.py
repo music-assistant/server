@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import re
 import socket
 from asyncio import TaskGroup
+from collections import Counter
 from collections.abc import AsyncGenerator, Sequence
 from itertools import batched
 from typing import TYPE_CHECKING, cast
@@ -24,6 +26,7 @@ from music_assistant_models.errors import (
     LoginFailed,
     MediaNotFoundError,
     ProviderUnavailableError,
+    UnsupportedFeaturedException,
 )
 from music_assistant_models.media_items import (
     Album,
@@ -479,7 +482,8 @@ class JellyfinProvider(MusicProvider):
             _entry_id_at(entry_ids, position) for position in sorted(set(positions_to_remove))
         ]
         # Jellyfin removes every entry that shares the given entry id
-        if any(entry_ids.count(entry_id) != removed.count(entry_id) for entry_id in removed):
+        entry_counts = Counter(entry_ids)
+        if any(entry_counts[entry_id] != count for entry_id, count in Counter(removed).items()):
             raise InvalidDataError(
                 "Jellyfin can only remove all copies of a track that is in the playlist "
                 "more than once"
@@ -498,6 +502,7 @@ class JellyfinProvider(MusicProvider):
         self, prov_playlist_id: str, positions: Sequence[int], to_position: int | None = None
     ) -> None:
         """Move tracks of a playlist as one block to another position (all 1-based)."""
+        await self._check_move_support()
         entry_ids = await self._get_playlist_entry_ids(prov_playlist_id)
         if to_position is None:
             to_position = len(entry_ids) - len(positions) + 1
@@ -731,6 +736,14 @@ class JellyfinProvider(MusicProvider):
                 )
         finally:
             await self.forget_playlist_tracks(playlist_id)
+
+    async def _check_move_support(self) -> None:
+        """Raise when the server cannot place moved playlist tracks reliably."""
+        info = await self._client._session.get_json("/System/Info/Public", params={})
+        version = tuple(int(part) for part in re.findall(r"\d+", info.get("Version", ""))[:2])
+        # Jellyfin before 10.11 places a track moved down one position too far
+        if version < (10, 11):
+            raise UnsupportedFeaturedException("Reordering playlists needs Jellyfin 10.11 or newer")
 
     async def _get_playlist_entry_ids(self, playlist_id: str) -> list[str | None]:
         """Return the entry id of every playlist position, in playlist order."""
