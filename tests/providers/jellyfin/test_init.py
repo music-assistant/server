@@ -162,6 +162,46 @@ async def test_saved_token_check_failure(
         await provider.handle_async_init()
 
 
+async def test_password_sign_in_on_start() -> None:
+    """Test a provider set up with a password signs in with it when it starts."""
+    provider = _password_provider()
+    client = mock.MagicMock()
+    authenticate = mock.AsyncMock(return_value=client)
+
+    with mock.patch("music_assistant.providers.jellyfin.authenticate_by_name", authenticate):
+        await provider.handle_async_init()
+
+    authenticate.assert_awaited_once_with(mock.ANY, "username", "password")
+    assert provider._client is client
+
+
+@pytest.mark.parametrize(
+    ("error", "expected"),
+    [
+        (lambda: _response_error(401), LoginFailed),
+        (lambda: _response_error(403), LoginFailed),
+        (lambda: _response_error(503), ProviderUnavailableError),
+        (lambda: ClientConnectionError("connection refused"), ProviderUnavailableError),
+        (TimeoutError, ProviderUnavailableError),
+    ],
+    ids=["unauthorized", "forbidden", "server-error", "connection-refused", "timeout"],
+)
+async def test_password_sign_in_failure(
+    error: Callable[[], Exception], expected: type[Exception]
+) -> None:
+    """Test rejected credentials ask for a new sign-in and an unreachable server is retried."""
+    provider = _password_provider()
+
+    with (
+        mock.patch(
+            "music_assistant.providers.jellyfin.authenticate_by_name",
+            mock.AsyncMock(side_effect=error()),
+        ),
+        pytest.raises(expected),
+    ):
+        await provider.handle_async_init()
+
+
 async def test_password_setup_clears_quick_connect_credentials() -> None:
     """Switching to password authentication removes stale token credentials."""
     collected: dict[str, Any] = {}
@@ -370,6 +410,25 @@ def _token_provider() -> JellyfinProvider:
         "verify_ssl": True,
         CONF_ACCESS_TOKEN: "saved-token",
         CONF_USER_ID: "saved-user",
+        "device_id": "saved-device",
+    }
+    mass = mock.MagicMock()
+    mass.version = "1.0"
+    manifest = mock.MagicMock(domain="jellyfin")
+    config = mock.MagicMock()
+    config.get_value.return_value = "GLOBAL"
+    provider = JellyfinProvider(mass, manifest, config)
+    provider.get_setup_value = setup_values.get  # type: ignore[method-assign,assignment]
+    return provider
+
+
+def _password_provider() -> JellyfinProvider:
+    """Create a Jellyfin provider whose setup data holds a username and password."""
+    setup_values = {
+        "url": "https://jellyfin.example",
+        "verify_ssl": True,
+        CONF_USERNAME: "username",
+        CONF_PASSWORD: "password",
         "device_id": "saved-device",
     }
     mass = mock.MagicMock()

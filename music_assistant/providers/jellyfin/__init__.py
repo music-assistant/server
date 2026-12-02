@@ -241,8 +241,10 @@ class JellyfinProvider(MusicProvider):
                     username,
                     str(self.get_setup_value(CONF_PASSWORD) or ""),
                 )
-            except Exception as err:
-                raise LoginFailed(f"Authentication failed: {err}") from err
+            except (ClientError, TimeoutError) as err:
+                if isinstance(err, ClientResponseError) and err.status in (401, 403):
+                    raise LoginFailed(f"Authentication failed: {err}") from err
+                raise ProviderUnavailableError(f"Jellyfin server is unreachable: {err}") from err
 
     @property
     def is_streaming_provider(self) -> bool:
