@@ -6,7 +6,7 @@ import asyncio
 import hashlib
 import socket
 from asyncio import TaskGroup
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Sequence
 from itertools import batched
 from typing import TYPE_CHECKING, cast
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
@@ -43,6 +43,7 @@ from music_assistant.constants import (
     UNKNOWN_ARTIST_ID_MBID,
 )
 from music_assistant.controllers.cache import use_cache
+from music_assistant.helpers.playlists import playlist_block_move_steps
 from music_assistant.mass import MusicAssistant
 from music_assistant.models import ProviderInstanceType
 from music_assistant.models.music_provider import MusicProvider
@@ -93,6 +94,7 @@ SUPPORTED_FEATURES = {
     ProviderFeature.LIBRARY_TRACKS,
     ProviderFeature.LIBRARY_PLAYLISTS,
     ProviderFeature.PLAYLIST_TRACKS_EDIT,
+    ProviderFeature.PLAYLIST_TRACKS_MOVE,
     ProviderFeature.BROWSE,
     ProviderFeature.SEARCH,
     ProviderFeature.ARTIST_ALBUMS,
@@ -467,33 +469,47 @@ class JellyfinProvider(MusicProvider):
     async def remove_playlist_tracks(
         self, prov_playlist_id: str, positions_to_remove: tuple[int, ...]
     ) -> None:
-        """Remove the selected one-based playlist positions, preserving other occurrences."""
+        """Remove the selected one-based playlist positions."""
         if not positions_to_remove:
             return
         if any(position < 1 for position in positions_to_remove):
             raise InvalidDataError("Playlist positions must be positive")
-        entry_ids: list[str] = []
-        for page in sorted({(position - 1) // 100 for position in positions_to_remove}):
-            result = await self._client._session.get_json(
-                f"/Playlists/{prov_playlist_id}/Items",
-                params={
-                    "userId": self._client._user_id,
-                    "startIndex": str(page * 100),
-                    "limit": "100",
-                },
+        entry_ids = await self._get_playlist_entry_ids(prov_playlist_id)
+        removed = [
+            _entry_id_at(entry_ids, position) for position in sorted(set(positions_to_remove))
+        ]
+        # Jellyfin removes every entry that shares the given entry id
+        if any(entry_ids.count(entry_id) != removed.count(entry_id) for entry_id in removed):
+            raise InvalidDataError(
+                "Jellyfin can only remove all copies of a track that is in the playlist "
+                "more than once"
             )
-            for position in sorted(set(positions_to_remove)):
-                if (position - 1) // 100 != page:
-                    continue
-                index = (position - 1) % 100
-                if index >= len(result["Items"]) or not (
-                    entry_id := result["Items"][index].get("PlaylistItemId")
-                ):
-                    raise InvalidDataError("Playlist position is unavailable or has no entry ID")
-                entry_ids.append(entry_id)
         await self._edit_playlist_items(
-            prov_playlist_id, "DELETE", {"entryIds": ",".join(entry_ids)}
+            prov_playlist_id, "DELETE", {"entryIds": ",".join(dict.fromkeys(removed))}
         )
+
+    async def move_playlist_track(
+        self, prov_playlist_id: str, from_position: int, to_position: int
+    ) -> None:
+        """Move one track of a playlist to another position (both 1-based)."""
+        await self.move_playlist_tracks(prov_playlist_id, [from_position], to_position)
+
+    async def move_playlist_tracks(
+        self, prov_playlist_id: str, positions: Sequence[int], to_position: int | None = None
+    ) -> None:
+        """Move tracks of a playlist as one block to another position (all 1-based)."""
+        entry_ids = await self._get_playlist_entry_ids(prov_playlist_id)
+        if to_position is None:
+            to_position = len(entry_ids) - len(positions) + 1
+        steps = playlist_block_move_steps(len(entry_ids), positions, to_position)
+        moves = _plan_jellyfin_moves(entry_ids, steps)
+        try:
+            for entry_id, new_index in moves:
+                await self._send_request(
+                    "POST", f"/Playlists/{prov_playlist_id}/Items/{entry_id}/Move/{new_index}"
+                )
+        finally:
+            await self.forget_playlist_tracks(prov_playlist_id)
 
     @use_cache(3600)  # Cache for 1 hour
     async def get_playlist_tracks(self, prov_playlist_id: str, page: int = 0) -> list[Track]:
@@ -704,25 +720,52 @@ class JellyfinProvider(MusicProvider):
         self, playlist_id: str, method: str, params: dict[str, str]
     ) -> None:
         """Edit playlist entries using the connection's authenticated session."""
-        config = self._client._session_config
         key = "ids" if method == "POST" else "entryIds"
         try:
             # 100 Jellyfin IDs leave ample room below Kestrel's 8 KiB request-line limit.
             for batch in batched(params[key].split(","), 100, strict=False):
-                async with config.session.request(
+                await self._send_request(
                     method,
-                    f"{self._client.base_url}/Playlists/{playlist_id}/Items",
-                    params={**params, key: ",".join(batch)},
-                    headers={
-                        "Authorization": config.authentication_header(self._client._access_token),
-                        "User-Agent": config.user_agent,
-                    },
-                    ssl=config.verify_ssl,
-                    raise_for_status=True,
-                ) as response:
-                    await response.read()
+                    f"/Playlists/{playlist_id}/Items",
+                    {**params, key: ",".join(batch)},
+                )
         finally:
             await self.forget_playlist_tracks(playlist_id)
+
+    async def _get_playlist_entry_ids(self, playlist_id: str) -> list[str | None]:
+        """Return the entry id of every playlist position, in playlist order."""
+        entry_ids: list[str | None] = []
+        while True:
+            result = await self._client._session.get_json(
+                f"/Playlists/{playlist_id}/Items",
+                params={
+                    "userId": self._client._user_id,
+                    "startIndex": str(len(entry_ids)),
+                    "limit": "100",
+                },
+            )
+            entry_ids.extend(item.get("PlaylistItemId") for item in result["Items"])
+            if not result["Items"] or len(entry_ids) >= result["TotalRecordCount"]:
+                return entry_ids
+
+    async def _send_request(
+        self, method: str, path: str, params: dict[str, str] | None = None
+    ) -> None:
+        """Send a write request using the connection's authenticated session."""
+        # aiojellyfin has no playlist writers; reuse its authenticated session settings.
+        config = self._client._session_config
+        async with config.session.request(
+            method,
+            f"{self._client.base_url}{path}",
+            params=params,
+            headers={
+                "Authorization": config.authentication_header(self._client._access_token),
+                "User-Agent": config.user_agent,
+            },
+            ssl=config.verify_ssl,
+            raise_for_status=True,
+        ) as response:
+            await response.read()
 
 
 def _normalize_jellyfin_media_url(url: str) -> str:
@@ -734,3 +777,30 @@ def _normalize_jellyfin_media_url(url: str) -> str:
 
     query = [("apiKey" if key.lower() == "api_key" else key, value) for key, value in query]
     return urlunsplit(parsed._replace(query=urlencode(query)))
+
+
+def _entry_id_at(entry_ids: list[str | None], position: int) -> str:
+    """Return the entry id at a one-based playlist position."""
+    if not 1 <= position <= len(entry_ids) or not (entry_id := entry_ids[position - 1]):
+        raise InvalidDataError("Playlist position is unavailable or has no entry ID")
+    return entry_id
+
+
+def _plan_jellyfin_moves(
+    entry_ids: list[str | None], steps: list[tuple[int, int]]
+) -> list[tuple[str, int]]:
+    """Return the (entry id, zero-based index) Move calls for the single-track steps."""
+    current = list(entry_ids)
+    moves: list[tuple[str, int]] = []
+    for from_position, to_position in steps:
+        entry_id = _entry_id_at(current, from_position)
+        # Jellyfin looks up the moved entry, and the entry it lands after, by entry id and
+        # takes the first match, so both must be the first copy of their track
+        anchor = to_position - 1 if 1 < to_position < len(current) else from_position
+        if any(current.index(current[pos - 1]) != pos - 1 for pos in (from_position, anchor)):
+            raise InvalidDataError(
+                "Jellyfin cannot move a repeated copy of a track, or place a track right after one"
+            )
+        current.insert(to_position - 1, current.pop(from_position - 1))
+        moves.append((entry_id, to_position - 1))
+    return moves
