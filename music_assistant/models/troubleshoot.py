@@ -40,6 +40,7 @@ class TroubleshootProblem:
     # settings: the settings that help, by their bare config key, each with the value to propose;
     # None leaves the value to the user, who starts from the current one
     settings: dict[str, ConfigValueType] = field(default_factory=dict)
-    # handover_step_id: the FINISH step a client hands over on to something else that helps, such
-    # as a page of the provider, offered next to the settings; its result holds the player_id
+    # handover_step_id: for a problem of a player protocol, the FINISH step a client hands over
+    # on to something else that helps, such as a page of the provider, offered next to the
+    # settings; its result holds the player_id
     handover_step_id: str | None = None

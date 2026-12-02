@@ -224,7 +224,7 @@
     "troubleshoot_out_of_sync_fix": {
       "label": "How do you want to bring this player in sync?",
       "options": {
-        "sendspin_sync": "Measure it with Sendspin Sync",
+        "sendspin_sync": "Measure it with Speaker sync",
         "change_settings": "Set the delay by hand"
       },
       "option_descriptions": {
@@ -235,8 +235,8 @@
   },
   "setup_flow": {
     "sendspin_sync": {
-      "title": "Measure it with Sendspin Sync",
-      "description": "Sendspin Sync measures your speakers with the microphone of your phone and sets their delays for you. Open it from the settings of the Sendspin provider, under Settings."
+      "title": "Measure it with Speaker sync",
+      "description": "Speaker sync measures your speakers with the microphone of your phone and sets their delays for you. To open it, go to the settings of Sendspin and select Sync speaker timing."
     },
     "approve_device": {
       "title": "How do you want to connect?",
