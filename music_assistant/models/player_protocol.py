@@ -230,6 +230,7 @@ class PlayerProtocol(ABC):
     _attr_expose_to_ha_by_default: bool = True
     _attr_enabled_by_default: bool = True
     _attr_session_only: bool = False
+    _attr_name_identifies_device: bool = False
     _attr_needs_setup: bool = False
     _attr_setup_reason: str | None = None
     _attr_underlying_protocol_id: str | None = None
@@ -746,6 +747,16 @@ class PlayerProtocol(ABC):
         a browser tab, an app or a virtual player.
         """
         return self._attr_session_only
+
+    @property
+    def name_identifies_device(self) -> bool:
+        """
+        Return if no other device on the network advertises the name of this one.
+
+        True where discovery keeps a name unique (e.g. an mDNS service name), so a protocol
+        that comes back under a new id with the name and host it had is that device.
+        """
+        return self._attr_name_identifies_device
 
     @property
     def static_group_members(self) -> list[str]:
