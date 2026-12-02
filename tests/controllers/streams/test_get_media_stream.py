@@ -25,6 +25,7 @@ from music_assistant.controllers.streams.constants import (
     RADIO_BUFFER_SIZE,
 )
 from music_assistant.controllers.streams.controller import StreamsController
+from music_assistant.controllers.streams.errors import RadioStreamRefusedError
 from music_assistant.controllers.streams.file_stream import PRECISE_LENGTH_MARGIN, declared_frames
 from music_assistant.helpers.audio import (
     HTTP_HEADERS,
@@ -2266,3 +2267,25 @@ async def test_get_media_stream_keeps_the_declared_length_unless_the_seek_is_by_
     )
 
     assert streamdetails.duration == 3600
+
+
+@pytest.mark.asyncio
+async def test_full_radio_station_error_from_ffmpeg_feeder_remains_typed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A full radio station reported by the source survives the ffmpeg stage."""
+    provider = _limited_provider()
+    _FeederErrorFFMpeg.error = RadioStreamRefusedError(
+        "http://radio.example.com/stream", "403 Too many clients connected"
+    )
+    monkeypatch.setattr(audio_mod, "FFMpeg", _FeederErrorFFMpeg)
+    audio = _make_audio_controller()
+    cast("MagicMock", audio.mass).get_provider.return_value = MagicMock()
+
+    with pytest.raises(RadioStreamRefusedError):
+        await _drain(
+            audio.get_media_stream(
+                _provider_http_streamdetails(provider),
+                _make_pcm_format(),
+            )
+        )

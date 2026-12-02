@@ -414,6 +414,7 @@
   "common.errors.provider_stream_limit": "{0} has reached its limit of {1} simultaneous streams. Stop playback on another player and try again.",
   "common.errors.provider_unavailable": "The provider is currently unavailable.",
   "common.errors.queue_empty": "The queue is empty.",
+  "common.errors.radio_stream_refused": "The radio station refused the connection ({0}).",
   "common.errors.rate_limited": "Rate limit reached. Please try again later.",
   "common.errors.rate_limited_hours": "Rate limit reached. Please try again in about {0} hours.",
   "common.errors.rate_limited_minutes": "Rate limit reached. Please try again in about {0} minutes.",

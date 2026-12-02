@@ -1471,6 +1471,7 @@
     "invalid_provider_id": "The provider media item identifier is invalid.",
     "retries_exhausted": "Retries exhausted. The operation could not be completed.",
     "resource_temporarily_unavailable": "This resource is temporarily unavailable. Please try again later.",
+    "radio_stream_refused": "The radio station refused the connection ({0}).",
     "provider_permission_denied": "The provider denied this action due to insufficient permissions.",
     "action_unavailable": "This action is currently unavailable.",
     "authentication_required": "Authentication is required.",

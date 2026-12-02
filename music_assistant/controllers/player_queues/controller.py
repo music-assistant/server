@@ -116,6 +116,7 @@ from music_assistant.controllers.player_queues.state import (
 )
 from music_assistant.controllers.player_queues.stream_feeder import StreamFeederMixin
 from music_assistant.controllers.players.constants import SwitchedOffAction
+from music_assistant.controllers.streams.errors import RadioStreamRefusedError
 from music_assistant.controllers.webserver.helpers.auth_middleware import (
     get_current_user,
     has_player_access,
@@ -3917,13 +3918,14 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
                             load_err,
                             (
                                 ProviderStreamLimitError,
+                                RadioStreamRefusedError,
                                 ResourceTemporarilyUnavailable,
                                 RetriesExhausted,
                             ),
                         ):
-                            # the requested item is playable, its provider is just at capacity
-                            # or asked us to back off: report that instead of silently
-                            # advancing to another item
+                            # the requested item is playable, its provider is just at capacity,
+                            # asked us to back off or the radio station refused us: report that
+                            # instead of silently advancing to another item
                             self.logger.error("%s", load_err)
                             await self._end_failed_start(queue_data)
                             raise

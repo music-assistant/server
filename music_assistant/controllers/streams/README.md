@@ -70,6 +70,7 @@ controllers/streams/
   announcements.py     - AnnouncementRenderer: renders an announcement (chime + clip) once in memory for all its readers
   live_announcements.py - LiveAnnouncementManager: inbound WebSocket for spoken audio, played as an announcement
   constants.py         - Shared constants (buffer sizes, config keys)
+  errors.py            - Error types raised while acquiring a stream (RadioStreamRefusedError)
   ogg_handler.py       - Chained OGG stream stitching for radio
   smart_fades/         - Smart crossfade planning and mixing
     mixer.py           - SmartFadesMixer: loads both analysis rows, picks the fade, runs the mix
