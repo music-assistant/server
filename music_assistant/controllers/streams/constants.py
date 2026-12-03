@@ -310,7 +310,7 @@ CACHE_PROVIDER: Final[str] = "audio"
 # A provider that found no match for a track is not searched for it again until
 # its cache entry expires.
 CACHE_CATEGORY_NO_TRACK_MATCH: Final[int] = 101
-NO_TRACK_MATCH_EXPIRATION: Final[int] = 24 * 3600
+NO_TRACK_MATCH_EXPIRATION: Final[int] = 7 * 24 * 3600
 
 # The codecs a radio station, podcast episode or audiobook is known to hold lossy audio
 # in. A container that can also hold lossless audio (Ogg, MP4) is none of them.
