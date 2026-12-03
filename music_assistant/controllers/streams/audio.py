@@ -2253,13 +2253,7 @@ class StreamsAudio:
                     start_gain = await self._estimate_start_gain(
                         queue_item, streamdetails, loudness_estimate
                     )
-                    item_gain = self.item_gains.get_or_create(
-                        streamdetails,
-                        start_gain,
-                        # a gain above 0 dB plays limited, by the limiter below or a player's DSP
-                        may_exceed_zero=start_gain > 0
-                        or self._is_dsp_active_for_queue(streamdetails.queue_id),
-                    )
+                    item_gain = self.item_gains.get_or_create(streamdetails, start_gain)
                 if GainStage.supports(audio_buffer.pcm_format):
                     if audio_buffer.mode == BufferMode.ROLLING:
                         item_gain.follow_rolling_buffer(audio_buffer)
@@ -4335,15 +4329,14 @@ class StreamsAudio:
             self.mass.streams.audio_analysis.get_running_loudness(streamdetails),
             spoken=streamdetails.media_type != MediaType.TRACK,
         )
-        if gain is None:
+        if gain is None or not item_gain.correct(gain) or item_gain.correction is None:
             return
-        item_gain.correct(gain)
         self.logger.debug(
             "Volume normalization gain of %s moves from %s dB to %s dB from %s s on",
             streamdetails.uri,
             item_gain.start_gain,
-            item_gain.correction.gain if item_gain.correction else item_gain.start_gain,
-            item_gain.correction.start if item_gain.correction else "-",
+            item_gain.correction.gain,
+            item_gain.correction.start,
         )
 
     async def _estimate_start_gain(

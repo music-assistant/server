@@ -203,7 +203,8 @@ async def test_an_item_with_its_own_loudness_plays_at_its_measured_gain(
     ("related", "dsp", "may_exceed_zero"),
     [
         pytest.param(-10.0, False, False, id="lowered, limiter not added"),
-        pytest.param(-10.0, True, True, id="lowered, the dsp limits"),
+        # a DSP that owns the limiting can be switched off while the item plays
+        pytest.param(-10.0, True, False, id="lowered, a dsp runs"),
         pytest.param(-21.0, False, True, id="raised, limited"),
     ],
 )
@@ -214,7 +215,7 @@ async def test_a_correction_may_raise_the_gain_above_zero_only_where_it_is_limit
     dsp: bool,
     may_exceed_zero: bool,
 ) -> None:
-    """An item that started without the limiter is never corrected above 0 dB."""
+    """An item that started at or below 0 dB is never corrected above it, DSP or not."""
     monkeypatch.setattr(harness.controller, "_is_dsp_active_for_queue", lambda _queue_id: dsp)
     harness.related.return_value = RelatedLoudness(related, RelatedLoudnessBasis.ALBUM, 3)
     queue_item = harness.item()
@@ -454,9 +455,9 @@ def test_a_gain_leaves_with_the_stream_details_of_its_item() -> None:
         audio_format=PCM_FORMAT,
         media_type=MediaType.TRACK,
     )
-    gain = gains.get_or_create(streamdetails, -4.0, may_exceed_zero=False)
+    gain = gains.get_or_create(streamdetails, -4.0)
 
-    assert gains.get_or_create(streamdetails, 3.0, may_exceed_zero=True) is gain
+    assert gains.get_or_create(streamdetails, 3.0) is gain
     assert gains.get(streamdetails) is gain
 
     del streamdetails

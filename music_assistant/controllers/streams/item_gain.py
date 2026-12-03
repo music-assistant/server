@@ -52,18 +52,18 @@ class GainCorrection:
 class ItemGain:
     """The volume normalization gain of an item, as a function of the position in it."""
 
-    def __init__(self, start_gain: float, may_exceed_zero: bool) -> None:
+    def __init__(self, start_gain: float) -> None:
         """
         Initialize the gain of an item.
 
         :param start_gain: Gain in dB from the first sample of the item.
-        :param may_exceed_zero: Whether a correction may raise the gain above 0 dB, which needs
-            a limiter (or a player's DSP that owns the limiting) the item's streams may not have.
         """
         self.start_gain = start_gain
-        self.may_exceed_zero = may_exceed_zero
+        # a stream of an item that starts at or below 0 dB may have no limiter, so a correction
+        # never raises such an item above 0 dB
+        self.may_exceed_zero = start_gain > 0
         self.correction: GainCorrection | None = None
-        # the one correction is used, also when re-anchoring dropped its ramp
+        # the one correction is installed
         self.corrected = False
         # the furthest whole second of the item a reader has been given
         self._furthest = -1
@@ -90,35 +90,44 @@ class ItemGain:
             return min(self.start_gain + moved, correction.gain)
         return max(self.start_gain - moved, correction.gain)
 
-    def correct(self, gain: float) -> None:
+    def correct(self, gain: float) -> bool:
         """
         Move the gain to the given gain, from the first second no reader has had yet.
 
-        Only the first call corrects: the item gets one correction at most.
+        The item gets one correction at most: once one is installed, later calls do nothing.
 
         :param gain: Gain in dB to move to.
+        :returns: Whether this call installed the correction; a gain that would change nothing
+            (also once kept at 0 dB) installs none.
         """
         if self.corrected:
-            return
-        self.corrected = True
+            return False
         if not self.may_exceed_zero:
             gain = min(gain, 0.0)
         if round(gain, 2) == self.start_gain:
-            return
+            return False
+        self.corrected = True
         self.correction = GainCorrection(start=float(self._furthest + 1), gain=round(gain, 2))
+        return True
 
     def follow_rolling_buffer(self, buffer: object) -> None:
         """
         Count positions in a rolling buffer, which counts from its own start.
 
-        A new rolling buffer plays on at the gain the item reached, from its own start.
+        A new rolling buffer plays on at the gain the item reached, from its own start, and a
+        correction that is still under way goes on from there to its gain.
 
         :param buffer: The rolling buffer a reader of the item reads.
         """
         if self._rolling_buffer is not None and self._rolling_buffer() is not buffer:
-            if self.correction is not None:
-                self.start_gain = self.correction.gain
-                self.correction = None
+            if (correction := self.correction) is not None:
+                # the gain at the end of the last second a reader had
+                self.start_gain = round(self.gain_at(self._furthest + 1), 2)
+                self.correction = (
+                    None
+                    if self.start_gain == correction.gain
+                    else GainCorrection(start=0.0, gain=correction.gain)
+                )
             self._furthest = -1
         self._rolling_buffer = weakref.ref(buffer)
 
@@ -170,9 +179,10 @@ class GainStage:
 
     def apply(self, position: int, chunk: bytes) -> bytes:
         """
-        Return a whole-second chunk of the buffer with the gain applied, as 32-bit float PCM.
+        Return a chunk of the buffer with the gain applied, as 32-bit float PCM.
 
-        :param position: The position of the chunk in the item, in whole seconds.
+        :param position: The position of the chunk in the item, in whole seconds. A chunk holds
+            a second of audio, or less at the end of the item.
         :param chunk: The PCM of the chunk, in the format of the buffer.
         """
         if self._before_chunk is not None:
@@ -186,7 +196,7 @@ class GainStage:
         channels = self._pcm_format.channels
         frames = samples.size // channels
         start_gain = gain.gain_at(position)
-        end_gain = gain.gain_at(position + 1)
+        end_gain = gain.gain_at(position + frames / self._pcm_format.sample_rate)
         if start_gain == end_gain:
             samples *= np.float32(10 ** (start_gain / 20))
         else:
@@ -214,19 +224,16 @@ class ItemGains:
         """
         return self._gains.get(id(streamdetails))
 
-    def get_or_create(
-        self, streamdetails: StreamDetails, start_gain: float, may_exceed_zero: bool
-    ) -> ItemGain:
+    def get_or_create(self, streamdetails: StreamDetails, start_gain: float) -> ItemGain:
         """
         Return the gain of an item, giving it one that starts at the given gain when it has none.
 
         :param streamdetails: The stream details of the item.
         :param start_gain: Gain in dB the item plays at from its first sample, if it has no gain.
-        :param may_exceed_zero: Whether a correction may raise a new gain above 0 dB.
         """
         key = id(streamdetails)
         if (gain := self._gains.get(key)) is None:
-            gain = self._gains[key] = ItemGain(start_gain, may_exceed_zero)
+            gain = self._gains[key] = ItemGain(start_gain)
             weakref.finalize(streamdetails, self._gains.pop, key, None)
         return gain
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import shutil
+from typing import TYPE_CHECKING
 
 import numpy as np
 import pytest
@@ -21,6 +22,9 @@ from music_assistant.controllers.streams.item_gain import (
     ItemGain,
     corrected_gain,
 )
+
+if TYPE_CHECKING:
+    from collections.abc import AsyncGenerator
 
 RATE = 8000
 TARGET = -14.0
@@ -51,7 +55,7 @@ def _noise_second(pcm_format: AudioFormat, seed: int) -> bytes:
 
 def test_the_gain_moves_once_at_the_correction_rate() -> None:
     """The gain holds, then moves at 0.2 dB per second to the corrected gain and stays there."""
-    gain = ItemGain(-4.0, may_exceed_zero=True)
+    gain = ItemGain(-4.0)
     gain.mark_served(9)
     gain.correct(-6.0)
 
@@ -63,17 +67,45 @@ def test_the_gain_moves_once_at_the_correction_rate() -> None:
     assert gain.gain_at(30) == -6.0
 
 
-def test_a_correction_up_moves_up_and_stops_at_zero_where_it_is_not_limited() -> None:
-    """An item that started without a limiter is never raised above 0 dB."""
-    limited = ItemGain(-2.0, may_exceed_zero=True)
-    limited.correct(3.0)
-    unlimited = ItemGain(-2.0, may_exceed_zero=False)
+def test_a_correction_up_stops_at_zero_for_an_item_that_started_at_or_below_zero() -> None:
+    """Only an item that started above 0 dB, and so with the limiter, is raised above it."""
+    limited = ItemGain(2.0)
+    limited.correct(5.0)
+    unlimited = ItemGain(-2.0)
     unlimited.correct(3.0)
 
-    assert limited.gain_at(100) == 3.0
-    assert limited.max_gain == 3.0
+    assert limited.gain_at(100) == 5.0
+    assert limited.max_gain == 5.0
     assert unlimited.gain_at(100) == 0.0
     assert unlimited.max_gain == 0.0
+
+
+def test_a_correction_that_changes_nothing_leaves_the_one_correction() -> None:
+    """An item kept at 0 dB that is asked to go up can still be turned down later."""
+    gain = ItemGain(0.0)
+
+    assert gain.correct(4.0) is False
+    assert not gain.corrected
+    assert gain.correction is None
+    assert gain.correct(-3.0) is True
+    assert gain.gain_at(100) == -3.0
+    assert gain.correct(-6.0) is False
+
+
+def test_the_ramp_of_the_last_chunk_ends_where_the_chunk_ends() -> None:
+    """A last chunk shorter than a second gets the part of the ramp it covers."""
+    item_gain = ItemGain(-4.0)
+    item_gain.correct(-10.0)
+    mono = _format(ContentType.PCM_F32LE, 32, channels=1)
+    frames = RATE // 2
+    chunk = np.full(frames, 0.5, dtype="<f4").tobytes()
+
+    out = np.frombuffer(GainStage(item_gain, mono).apply(2, chunk), dtype="<f4")
+
+    factors = out / np.float32(0.5)
+    assert 20 * np.log10(factors[0]) == pytest.approx(item_gain.gain_at(2), abs=1e-4)
+    last = 2 + (frames - 1) / RATE
+    assert 20 * np.log10(factors[-1]) == pytest.approx(item_gain.gain_at(last), abs=1e-4)
 
 
 @pytest.mark.parametrize(
@@ -112,7 +144,7 @@ def test_what_calls_for_a_correction(
     expected: float | None,
 ) -> None:
     """The estimate assumed -10 LUFS (a -4 dB gain at a -14 LUFS target)."""
-    gain = ItemGain(-4.0, may_exceed_zero=True)
+    gain = ItemGain(-4.0)
 
     assert corrected_gain(gain, TARGET, measured, running, spoken) == expected
 
@@ -131,7 +163,7 @@ def test_what_calls_for_a_correction(
 async def test_the_stage_matches_the_ffmpeg_volume_filter(pcm_format: AudioFormat) -> None:
     """A constant gain from the stage is the gain the ffmpeg volume filter applies."""
     chunk = _noise_second(pcm_format, 1)
-    stage = GainStage(ItemGain(-4.5, may_exceed_zero=False), pcm_format)
+    stage = GainStage(ItemGain(-4.5), pcm_format)
     sample_format = {16: "s16le", 24: "s24le", 32: "s32le"}[pcm_format.bit_depth]
     if pcm_format.content_type == ContentType.PCM_F32LE:
         sample_format = "f32le"
@@ -151,13 +183,57 @@ async def test_the_stage_matches_the_ffmpeg_volume_filter(pcm_format: AudioForma
     assert np.max(np.abs(ours - theirs)) < 2**-15
 
 
+async def test_interleaved_readers_and_a_re_read_get_the_same_samples_at_the_same_position() -> (
+    None
+):
+    """One reader ahead and one behind across a correction, then a re-read, agree everywhere."""
+    seconds = 40
+    buffer = AudioBuffer(S16)
+    for second in range(seconds):
+        await buffer._put(_noise_second(S16, second))
+    await buffer._set_eof()
+    item_gain = ItemGain(-4.0)
+    calls = 0
+
+    def _correct_on_the_twelfth_chunk() -> None:
+        nonlocal calls
+        calls += 1
+        if calls == 12:
+            item_gain.correct(-8.0)
+
+    def _reader(start_ms: int, correcting: bool) -> AsyncGenerator[bytes]:
+        stage = GainStage(item_gain, S16, _correct_on_the_twelfth_chunk if correcting else None)
+        return buffer.get_stream(
+            output_format=stage.output_format, seek_position_ms=start_ms, gain_stage=stage
+        )
+
+    ahead, behind = _reader(0, True), _reader(0, True)
+    got_ahead: list[bytes] = []
+    got_behind: list[bytes] = []
+    # the one ahead reads two seconds for every one of the one behind
+    while len(got_behind) < seconds:
+        for _ in range(2):
+            if len(got_ahead) < seconds:
+                got_ahead.append(await anext(ahead))
+        got_behind.append(await anext(behind))
+    assert item_gain.correction is not None
+    # installed after what the one ahead had: it read 8 seconds by the twelfth chunk
+    assert item_gain.correction.start == 8.0
+
+    re_read = [chunk async for chunk in _reader(0, False)]
+    from_seven_and_a_half = b"".join([chunk async for chunk in _reader(7500, False)])
+
+    assert got_behind == got_ahead == re_read
+    assert from_seven_and_a_half == b"".join(re_read)[int(7.5 * RATE) * 2 * 4 :]
+
+
 async def test_every_reader_gets_the_same_gain_at_the_same_position() -> None:
     """A second reader and a re-read after the correction get the samples the first one got."""
     buffer = AudioBuffer(S16)
     for second in range(30):
         await buffer._put(_noise_second(S16, second))
     await buffer._set_eof()
-    item_gain = ItemGain(-4.0, may_exceed_zero=False)
+    item_gain = ItemGain(-4.0)
     corrections = iter([None] * 10 + [-7.0] + [None] * 100)
 
     def _maybe_correct() -> None:
@@ -186,19 +262,27 @@ async def test_every_reader_gets_the_same_gain_at_the_same_position() -> None:
     assert seek_into_ramp == first[int(12.5 * RATE) * 2 * 4 :]
 
 
-async def test_a_new_rolling_buffer_plays_on_at_the_gain_the_item_reached() -> None:
-    """A station counts positions from the start of each buffer, so a new one starts settled."""
-    item_gain = ItemGain(-4.0, may_exceed_zero=False)
-    first = AudioBuffer(S16, mode=BufferMode.ROLLING)
-    item_gain.follow_rolling_buffer(first)
+@pytest.mark.parametrize(
+    ("served_until", "expected"),
+    [
+        # 5 s into the ramp from -4 dB, at 0.2 dB/s: -5 dB, and on to -7 dB
+        pytest.param(64, [-5.0, -6.0, -7.0, -7.0], id="under way"),
+        pytest.param(59, [-4.0, -5.0, -6.0, -7.0], id="not started"),
+        pytest.param(90, [-7.0, -7.0, -7.0, -7.0], id="reached"),
+    ],
+)
+async def test_a_new_rolling_buffer_goes_on_at_the_gain_the_station_reached(
+    served_until: int, expected: list[float]
+) -> None:
+    """A station counts positions from the start of each buffer; its gain carries over."""
+    item_gain = ItemGain(-4.0)
+    item_gain.follow_rolling_buffer(AudioBuffer(S16, mode=BufferMode.ROLLING))
     item_gain.mark_served(59)
     item_gain.correct(-7.0)
-    assert item_gain.gain_at(60) == -4.0
+    item_gain.mark_served(served_until)
 
-    second = AudioBuffer(S16, mode=BufferMode.ROLLING)
-    item_gain.follow_rolling_buffer(second)
+    item_gain.follow_rolling_buffer(AudioBuffer(S16, mode=BufferMode.ROLLING))
 
-    assert item_gain.gain_at(0) == -7.0
-    assert item_gain.corrected
-    item_gain.correct(-1.0)
-    assert item_gain.gain_at(100) == -7.0
+    assert [item_gain.gain_at(t) for t in (0, 5, 10, 20)] == pytest.approx(expected)
+    # still one correction
+    assert item_gain.correct(-1.0) is False
