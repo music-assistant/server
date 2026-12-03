@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+from dataclasses import replace
 from typing import TYPE_CHECKING, cast
 
 from music_assistant_models.config_entries import ConfigEntry
@@ -23,7 +24,7 @@ from music_assistant.constants import (
 from music_assistant.helpers.player import served_duration
 from music_assistant.helpers.util import is_valid_mac_address
 from music_assistant.models.player import DeviceInfo, PlayerMedia, PlayerSource
-from music_assistant.models.player_protocol import PlayableFormat, PlayerProtocol
+from music_assistant.models.player_protocol import Delivery, PlayableFormat, PlayerProtocol
 from music_assistant.providers.bluesound.const import (
     END_OF_TRACK_POLL_INTERVAL,
     IDLE_POLL_INTERVAL,
@@ -135,12 +136,12 @@ class BluesoundPlayer(PlayerProtocol):
 
     @property
     def playable_formats(self) -> list[PlayableFormat]:
-        """Return the codecs the player plays, with FLAC only on the continuous stream."""
-        formats = super().playable_formats
-        if self.flow_mode:
-            return formats
-        # a track in FLAC has no exact length up front, which BluOS needs
-        return [fmt for fmt in formats if fmt.codec != ContentType.FLAC]
+        """Return the codecs the player plays, with FLAC as an HLS stream."""
+        # FLAC has no exact length up front, which BluOS needs: as HLS a track declares it
+        return [
+            replace(fmt, deliveries=(Delivery.HLS,)) if fmt.codec == ContentType.FLAC else fmt
+            for fmt in super().playable_formats
+        ]
 
     async def setup(self) -> None:
         """Set up the player."""
