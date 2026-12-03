@@ -236,6 +236,29 @@ async def test_select_pcm_format_keeps_mono_source_mono() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("source_rate", "expected"),
+    [(44100, 44100), (48000, 48000), (96000, 48000), (22050, 44100)],
+    ids=["supported", "highest-supported", "above-every-rate", "below-every-rate"],
+)
+async def test_an_item_is_read_at_the_highest_rate_its_player_takes_up_to_its_source(
+    source_rate: int, expected: int
+) -> None:
+    """A source is never upsampled, unless it is below every rate its player takes."""
+    audio = _make_streams_audio()
+    audio.mass.config.get_protocol_value = MagicMock(  # type: ignore[method-assign]
+        side_effect=lambda _id, _key, default=None: default
+    )
+    player = _make_player(supported=[(44100, 16), (48000, 24)])
+    streamdetails = _make_streamdetails(sample_rate=source_rate, bit_depth=16)
+
+    pcm_format = await audio.select_pcm_format(player, streamdetails, crossfade_enabled=False)
+
+    assert pcm_format.sample_rate == expected
+    assert audio.item_output_format(ContentType.WAV, player, streamdetails).sample_rate == expected
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("crossfade", [False, True], ids=["plain", "crossfade"])
 @pytest.mark.parametrize(
     ("supported", "source_rate", "source_depth"),

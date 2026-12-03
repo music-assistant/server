@@ -378,6 +378,24 @@ def _snap_supported_rate_up(target: int, supported_sample_rates: list[int]) -> i
     return max(same_family) if same_family else max(supported_sample_rates)
 
 
+def _item_sample_rate(player: PlayerProtocol, streamdetails: StreamDetails) -> int:
+    """
+    Return the sample rate a single queue item is read in for a player.
+
+    :param player: The player the item is streamed to.
+    :param streamdetails: The stream details of the item.
+    """
+    supported_sample_rates = [sr for sr, _ in player.get_supported_sample_rates()]
+    # snap-down: pick the highest supported rate <= source. when the source rate
+    # is below every supported rate (e.g. 22 kHz content on a 44.1k-only player),
+    # fall back to the lowest supported rate instead of a hardcoded 48 kHz that
+    # the player may not actually support.
+    return max(
+        (r for r in supported_sample_rates if r <= streamdetails.audio_format.sample_rate),
+        default=min(supported_sample_rates),
+    )
+
+
 async def _continue_mix(head: bytes, mix: AsyncGenerator[bytes]) -> AsyncGenerator[bytes]:
     """
     Yield a boundary mix from where the outgoing stream stopped consuming it.
@@ -1835,14 +1853,10 @@ class StreamsAudio:
         :param player: The player the audio is encoded for.
         :param streamdetails: The stream details of the item.
         """
-        supported_sample_rates = [sr for sr, _ in player.get_supported_sample_rates()]
         return self._output_format(
             output_codec.value,
             player,
-            # the rate select_pcm_format reads the item in
-            _snap_supported_rate_down(
-                streamdetails.audio_format.sample_rate, supported_sample_rates
-            ),
+            _item_sample_rate(player, streamdetails),
             # the depth an item is processed in is never below that of its source
             INTERNAL_PCM_FORMAT.bit_depth,
             streamdetails.media_type,
@@ -1874,15 +1888,7 @@ class StreamsAudio:
         """
         if streamdetails.media_type == MediaType.AUDIO_SOURCE:
             return self._select_audio_source_pcm_format(player, streamdetails)
-        supported_sample_rates = [sr for sr, _ in player.get_supported_sample_rates()]
-        # snap-down: pick the highest supported rate <= source. when the source rate
-        # is below every supported rate (e.g. 22 kHz content on a 44.1k-only player),
-        # fall back to the lowest supported rate instead of a hardcoded 48 kHz that
-        # the player may not actually support.
-        output_sample_rate = max(
-            (r for r in supported_sample_rates if r <= streamdetails.audio_format.sample_rate),
-            default=min(supported_sample_rates),
-        )
+        output_sample_rate = _item_sample_rate(player, streamdetails)
         content_type, bit_depth = self._pick_pcm_bit_depth(
             (player,),
             streamdetails,
