@@ -125,8 +125,9 @@ class PlayerQueueData:
     # queue_item_id of the last upcoming item placed by Smart Fades ordering; playback orders the
     # next batch behind it
     fade_ordered_until: str | None = None
-    # queue_item_ids a "play next" placed right behind what the player holds; what a dynamic queue
-    # mixes in or rebuilds goes behind those still upcoming. May name items that went or played
+    # queue_item_ids a "play next" placed right behind what the player holds; what an add mixes in,
+    # or a dynamic queue rebuilds, goes behind those still upcoming. May name items that went or
+    # played
     play_next_item_ids: set[str] = field(default_factory=set)
     # queue_item_id whose audio the player last started fetching. Unlike index_in_buffer,
     # which the crossfade preload raises to a track the player was never given, this only
