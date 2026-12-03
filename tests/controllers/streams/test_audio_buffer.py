@@ -1594,6 +1594,7 @@ async def mass_minimal(mass_minimal: MusicAssistant) -> MusicAssistant:
         get_active_queue=lambda _queue_id: None,
         get_next_item=lambda _queue_id, _item_id: None,
         prepare_next_audio_buffer=lambda _queue_id, _item_id: None,
+        hint_next_item=lambda _queue_id, _item_id: None,
         track_fully_buffered=lambda _queue_id, _item_id: None,
         register_audio_buffer=lambda _queue_item, _audio_buffer: None,
         release_unneeded_audio=lambda _queue_id: None,
@@ -1612,6 +1613,7 @@ class _FakeAudioBuffer:
     """AudioBuffer test double that streams a fixed run of 1-second chunks."""
 
     has_error = False
+    is_realtime = False
     pcm_format = TEST_PCM_FORMAT
 
     @classmethod
@@ -1740,6 +1742,139 @@ async def test_prebuffer_trigger_follows_the_streamed_item(mass_minimal: MusicAs
 
     assert looked_up == ["current"]
     assert calls == [("player_a", "current")]
+
+
+class _LeadingSourceBuffer(_FakeAudioBuffer):
+    """AudioBuffer test double whose source delivers a fixed number of seconds ahead of its reader."""
+
+    first_buffered_chunk = 0
+
+    def __init__(self, duration: int, lead: int, is_realtime: bool) -> None:
+        self.duration = duration
+        self.lead = lead
+        self.is_realtime = is_realtime
+        self.read = 0
+
+    @property
+    def seconds_available(self) -> int:
+        """Return the seconds the source has delivered."""
+        return min(self.read + self.lead, self.duration)
+
+    @property
+    def eof(self) -> bool:
+        """Return whether the source has delivered the whole item."""
+        return self.seconds_available >= self.duration
+
+    async def get_stream(self, **_kwargs: Any) -> AsyncGenerator[bytes]:
+        while self.read < self.duration:
+            self.read += 1
+            yield ONE_SECOND_CHUNK
+
+
+async def _stream_ahead_of_the_player(
+    mass: MusicAssistant,
+    *,
+    lead: int,
+    is_realtime: bool = True,
+    next_item_id: Callable[[int], str] = lambda _read: "next",
+) -> tuple[list[tuple[str, int]], list[int]]:
+    """
+    Stream a 300s track whose source delivers its audio ahead of the player.
+
+    :param lead: Seconds the source is ahead of what the player read.
+    :param is_realtime: Whether the source hands its audio over at playback pace.
+    :param next_item_id: The id of the item that follows the streamed one, by seconds read.
+    :return: The item that followed and the seconds the source had delivered at each hint, and
+        the seconds read at each preparation of the next item.
+    """
+    streamdetails = _make_stream_details(MediaType.TRACK, duration=300, allow_seek=True)
+    streamdetails.is_realtime = is_realtime
+    streamdetails.loudness = -10.0  # skip the audio-analysis hydration call
+    current_item = QueueItem(
+        queue_id="player_a",
+        queue_item_id="current",
+        name="Current",
+        duration=300,
+        streamdetails=streamdetails,
+    )
+    buffer = _LeadingSourceBuffer(300, lead, is_realtime)
+    hints: list[tuple[str, int]] = []
+    preparations: list[int] = []
+
+    def _get_next_item(_queue_id: str, _item_id: str) -> SimpleNamespace:
+        return SimpleNamespace(queue_item_id=next_item_id(buffer.read), media_type=MediaType.TRACK)
+
+    def _hint_next_item(queue_id: str, queue_item_id: str) -> None:
+        assert (queue_id, queue_item_id) == ("player_a", "current")
+        assert not buffer.eof
+        hints.append((next_item_id(buffer.read), buffer.seconds_available))
+
+    queues = cast("Any", mass.player_queues)
+    queues.get_next_item = _get_next_item
+    queues.hint_next_item = _hint_next_item
+    queues.prepare_next_audio_buffer = lambda *_args: preparations.append(buffer.read)
+
+    async def _get_buffer(**_kwargs: Any) -> _LeadingSourceBuffer:
+        return buffer
+
+    controller = StreamsAudio(mass)
+    with patch.object(AudioBuffer, "get_buffer", _get_buffer):
+        async for _chunk in controller.get_queue_item_stream(current_item, TEST_PCM_FORMAT):
+            pass
+    return hints, preparations
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("lead", [0, 30, 80, 200, 260], ids=lambda lead: f"lead-{lead}s")
+async def test_a_realtime_source_hints_the_next_item_by_how_far_it_delivered(
+    mass_minimal: MusicAssistant, lead: int
+) -> None:
+    """
+    A realtime source hears which item follows 60s before its own end, however far it leads.
+
+    It can only line that item up while it still delivers the streamed one, so a hint timed by
+    the player's position misses it once the source leads by more than those 60s. A player that
+    starts the item after that point hints at its first read.
+    """
+    hints, preparations = await _stream_ahead_of_the_player(mass_minimal, lead=lead)
+
+    assert hints == [("next", max(240, lead + 1))]
+    # the preparation of the next item still follows the player
+    assert preparations == [240]
+
+
+@pytest.mark.asyncio
+async def test_a_source_that_fills_ahead_hints_nothing(mass_minimal: MusicAssistant) -> None:
+    """A source that is not realtime keeps the next item's preparation by the player's position."""
+    hints, preparations = await _stream_ahead_of_the_player(
+        mass_minimal, lead=80, is_realtime=False
+    )
+
+    assert hints == []
+    assert preparations == [240]
+
+
+@pytest.mark.asyncio
+async def test_a_realtime_source_is_hinted_again_when_another_item_comes_to_follow(
+    mass_minimal: MusicAssistant,
+) -> None:
+    """
+    A queue change after the hint hints the item that follows now, while the source delivers.
+
+    Once the source has delivered the whole item it can no longer line anything up.
+    """
+
+    def _next_item_id(read: int) -> str:
+        if read < 170:
+            return "next"
+        # the queue changes twice while the source still delivers, then once more after
+        return "moved" if read < 190 else "inserted" if read < 230 else "late"
+
+    hints, _preparations = await _stream_ahead_of_the_player(
+        mass_minimal, lead=80, next_item_id=_next_item_id
+    )
+
+    assert hints == [("next", 240), ("moved", 250), ("inserted", 270)]
 
 
 @pytest.mark.asyncio
