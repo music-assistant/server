@@ -569,3 +569,32 @@ async def test_an_episode_or_audiobook_in_the_cloud_queue_follows_its_source(
     assert window.items[0].uri.endswith(f"/pos/0/{player.protocol_id}.{extension}")
     assert item["track"]["contentType"] == content_type
     assert item.get("policies") == policies
+
+
+async def test_an_episode_that_is_up_next_is_told_as_an_mp3_file_before_its_source_is_open(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The item of the window names what the request for its audio is expected to get."""
+    player, _ = _make_speaker(monkeypatch)
+    _set_queue(player, MediaType.TRACK, MediaType.PODCAST_EPISODE)
+    episode = cast("Any", player.mass.player_queues).items[1]
+    episode.media_item = MagicMock(media_type=MediaType.PODCAST_EPISODE, uri="library://item/1")
+    # as a podcast feed gives it: its codec and its length come with the source, once open
+    episode.streamdetails = StreamDetails(
+        provider="podcastfeed",
+        item_id="item1",
+        audio_format=AudioFormat(content_type=ContentType.UNKNOWN),
+        media_type=MediaType.PODCAST_EPISODE,
+        stream_type=StreamType.HTTP,
+        path="http://podcast.example.com/item1",
+        duration=180,
+        allow_seek=True,
+    )
+
+    await player.play_media(_media(MediaType.TRACK))
+    window = await player.build_cloud_queue_window(None)
+    item = _make_cloud_queue()._parse_sonos_queue_item(player, window.items[1], "item1@1")
+
+    assert window.items[1].uri.endswith(f"/pos/1/{player.protocol_id}.mp3")
+    assert item["track"]["contentType"] == "audio/mpeg"
+    assert item.get("policies") == {"canSeek": True}
