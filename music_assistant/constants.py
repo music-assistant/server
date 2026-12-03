@@ -71,7 +71,7 @@ PLAYLIST_MEDIA_TYPES: Final[tuple[MediaType, ...]] = (
 # a new enum value or error code, a change in what an existing field holds, or a command that
 # only the bundled frontend uses: the frontend ships in lockstep with the server and never
 # gates on this.
-API_SCHEMA_VERSION: Final[int] = 129
+API_SCHEMA_VERSION: Final[int] = 130
 
 # MIN_SCHEMA_VERSION is the minimum API schema version that the current server
 # version can work with. Only bump when there are breaking changes to existing
@@ -137,6 +137,7 @@ CONF_AI_DEFAULT_ENGINES_MIGRATED: Final[str] = "ai_default_engines_migrated"
 CONF_CROSSFADE_OVERLAY_PLAYBACK_METHOD_MIGRATED: Final[str] = (
     "crossfade_overlay_playback_method_migrated"
 )
+CONF_BLUESOUND_PLAYBACK_METHOD_MIGRATED: Final[str] = "bluesound_playback_method_migrated"
 CONF_PLAYER_SPLIT_SESSION_ONLY: Final[str] = "player_split_session_only"
 CONF_PLAYER_SPLIT_TREE: Final[str] = "player_split_tree"
 # the rate correction the timeline clock runs on, as measured on this host
@@ -180,7 +181,6 @@ DEFAULT_SUBWOOFER_LEVEL: Final[int] = 0
 DEFAULT_SUBWOOFER_OWN_CROSSOVER: Final[bool] = False
 DEFAULT_HIGH_PASS_MAIN_SPEAKERS: Final[bool] = True
 CONF_PLAYBACK_METHOD: Final[str] = "playback_method"
-CONF_FLOW_MODE_SAMPLE_RATE: Final[str] = "flow_mode_sample_rate"
 CONF_LOG_LEVEL: Final[str] = "log_level"
 CONF_HIDE_GROUP_CHILDS: Final[str] = "hide_group_childs"
 CONF_CROSSFADE_DURATION: Final[str] = "crossfade_duration"
@@ -481,31 +481,6 @@ class PlaybackMethod(StrEnum):
 
 
 # some reusable player config entries
-
-FLOW_MODE_SAMPLE_RATE_SMART: Final[str] = "smart"
-FLOW_MODE_SAMPLE_RATE_BIT_PERFECT: Final[str] = "bit_perfect"
-FLOW_MODE_SAMPLE_RATE_48000: Final[str] = "48000"
-FLOW_MODE_SAMPLE_RATE_96000: Final[str] = "96000"
-FLOW_MODE_SAMPLE_RATE_HIGHEST: Final[str] = "highest"
-
-CONF_ENTRY_FLOW_MODE_SAMPLE_RATE = ConfigEntry(
-    key=CONF_FLOW_MODE_SAMPLE_RATE,
-    type=ConfigEntryType.STRING,
-    options=[
-        ConfigValueOption(FLOW_MODE_SAMPLE_RATE_SMART),
-        ConfigValueOption(FLOW_MODE_SAMPLE_RATE_BIT_PERFECT),
-        ConfigValueOption(FLOW_MODE_SAMPLE_RATE_48000),
-        ConfigValueOption(FLOW_MODE_SAMPLE_RATE_96000),
-        ConfigValueOption(FLOW_MODE_SAMPLE_RATE_HIGHEST),
-    ],
-    default_value=FLOW_MODE_SAMPLE_RATE_SMART,
-    depends_on=CONF_PLAYBACK_METHOD,
-    depends_on_value=PlaybackMethod.CONTINUOUS.value,
-    category="protocol_generic",
-    advanced=True,
-    requires_reload=True,
-)
-
 
 CONF_ENTRY_AUTO_PLAY = ConfigEntry(
     key=CONF_AUTO_PLAY,

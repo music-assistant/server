@@ -16,6 +16,15 @@ CONF_SPEAKER_CHANNEL_SETTING = "speaker_{n}_channel_setting"
 CONF_SPEAKER_OUTPUT_DELAY = "speaker_{n}_output_delay"
 CONF_SPEAKER_STATE = "speaker_{n}_state"
 CONF_SPEAKER_DISPLAY_NAME = "speaker_{n}_display_name"
+# The groups of the multi-channel players each speaker was let go of, by its client id, with
+# the state of each: removed from the speaker until it confirms it holds it no more, then left
+# alone for good.
+CONF_RELEASED_SPEAKERS = "multi_channel_released_speakers"
+RELEASED_TO_CLEAR = "to_clear"
+RELEASED_LET_GO = "let_go"
+# The groups kept per speaker, the oldest dropped first: one only matters while another server
+# may still store it on the speaker.
+MAX_RELEASED_GROUPS = 8
 
 CONF_SENDSPIN_STATIC_DELAY = "sendspin_static_delay"
 # the static delays the user set for the protocols that do not carry the output now, by their id

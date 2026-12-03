@@ -78,6 +78,7 @@ from music_assistant.controllers.config.filesystem_consolidation import (
     consolidate_filesystem_sources,
 )
 from music_assistant.controllers.config.playback_method_migration import (
+    migrate_bluesound_playback_method,
     migrate_crossfade_overlay_playback_method,
 )
 from music_assistant.controllers.config.provider_access_migration import (
@@ -437,6 +438,7 @@ class MusicAssistant:
         # settings migrations, and must precede the provider load so the players start with it.
         # TODO: remove after 2.13 release
         await migrate_crossfade_overlay_playback_method(self)
+        await migrate_bluesound_playback_method(self)
         # one-off: hand the favorites the library migration parked to their users. Needs the
         # owners of the music sources (migrated just above) and the users from the auth
         # database, neither of which is there while the library migrates.

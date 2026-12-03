@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import re
 from collections.abc import Callable
@@ -48,6 +49,7 @@ from aiosendspin.server import (
     SendspinEvent,
     SendspinServer,
 )
+from aiosendspin.server.roles.player.events import MultichannelGroupChangedEvent
 from aiosendspin.server.roles.registry import role_requires_pairing
 from music_assistant_models.auth import Scope
 from music_assistant_models.config_entries import ConfigEntry
@@ -121,6 +123,7 @@ from music_assistant.providers.sendspin.calibration import (
 from music_assistant.providers.sendspin.constants import (
     CONF_ALLOW_LEGACY_CLIENTS,
     CONF_MULTI_CHANNEL_GROUP_ID,
+    CONF_RELEASED_SPEAKERS,
     CONF_SENDSPIN_STATIC_DELAY,
     CONF_SPEAKER_CHANNEL,
     CONF_SPEAKER_CLIENT_ID,
@@ -128,9 +131,12 @@ from music_assistant.providers.sendspin.constants import (
     CONF_SPEAKER_OUTPUT_DELAY,
     CONF_VIRTUAL_PLAYER_OWNER,
     DEFAULT_SERVER_PORT,
+    MAX_RELEASED_GROUPS,
     MAX_SENDSPIN_STATIC_DELAY,
     MIN_SENDSPIN_STATIC_DELAY,
     MULTI_CHANNEL_ID_PREFIX,
+    RELEASED_LET_GO,
+    RELEASED_TO_CLEAR,
     VIRTUAL_PLAYER_ID_PREFIX,
 )
 from music_assistant.providers.sendspin.hass_auto_pair import HassAutoPairer
@@ -142,9 +148,13 @@ from music_assistant.providers.sendspin.helpers import (
 from music_assistant.providers.sendspin.local_pair import LocalAutoPairer
 from music_assistant.providers.sendspin.multi_channel import (
     LAYOUT_CHANNELS,
+    SPEAKER_JOIN_GRACE,
     SendspinMultiChannelPlayer,
+    group_id_of,
+    group_store,
     layout_of,
     new_group_id,
+    reported_group,
     stored_speakers,
 )
 from music_assistant.providers.sendspin.player import (
@@ -162,7 +172,9 @@ from music_assistant.providers.sendspin.sources import SendspinSources
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Collection, Sequence
 
+    from aiosendspin.models.player import MultichannelGroup
     from aiosendspin.noise.trust_store import ServerPairingStore
+    from aiosendspin.server import ClientEvent
     from aiosendspin.server.audio import AudioFormat as SendspinAudioFormat
     from aiosendspin.server.client import SendspinClient
     from aiosendspin.server.server import ExternalStreamStartRequest
@@ -177,6 +189,7 @@ if TYPE_CHECKING:
     from music_assistant.controllers.webserver.auth import AuthenticationManager
     from music_assistant.models.player import Player
     from music_assistant.providers.hass import HomeAssistantProvider
+    from music_assistant.providers.sendspin.announce import GroupAnnouncement
 
 
 SUPPORTED_FEATURES = {
@@ -432,6 +445,12 @@ class SendspinProvider(AudioSourceMixin, PlayerProvider):
         self._virtual_players = {}
         # speaker client id -> the protocol id of the multi-channel player it belongs to
         self._multi_channel_speakers: dict[str, str] = {}
+        # speaker client id -> the group id of each set it was let go of -> the state of that group
+        self._released_speakers: dict[str, dict[str, str]] = {}
+        # speaker client id -> the group sent to it last over its connection, None for a removal
+        self._sent_groups: dict[str, MultichannelGroup | None] = {}
+        # client id -> the removal of the listener that follows the groups the client reports
+        self._report_listeners: dict[str, Callable[[], None]] = {}
         # speakers of a set taken apart while they were away, registered once they are back
         self._held_elsewhere = set()
         self._held_unapproved = set()
@@ -439,6 +458,13 @@ class SendspinProvider(AudioSourceMixin, PlayerProvider):
         self._refused_here = {}
         self._unencrypted_clients = set()
         self._announced_clients = set()
+        # The announcements of group players that are mixed into playback sessions, by the
+        # id of the group player (see announce.py).
+        self.group_announcements: dict[str, GroupAnnouncement] = {}
+        # Shared instants (server clock, in microseconds) of the announcements of group
+        # players, by group player id and the key of the announcement audio: the sessions
+        # that play for one group start the clip together (see shared_announcement_instant).
+        self.announce_plans: dict[tuple[str, str], int] = {}
         self._pin_sessions: dict[str, PinPairingSession] = {}
         self._pending_pairing_evictions: set[str] = set()
         self._running_pairing_evictions: set[asyncio.Task[None]] = set()
@@ -569,10 +595,13 @@ class SendspinProvider(AudioSourceMixin, PlayerProvider):
         match event:
             case ClientAddedEvent(client_id):
                 self._announced_clients.add(client_id)
+                self._follow_reports_of(client_id)
                 event_version = self._begin_client_event(client_id)
                 self.mass.create_task(self._handle_client_added(client_id, event_version))
             case ClientRemovedEvent(client_id):
                 self._announced_clients.discard(client_id)
+                if (remove_listener := self._report_listeners.pop(client_id, None)) is not None:
+                    remove_listener()
                 self._set_held_elsewhere(client_id, held=False)
                 self._unencrypted_clients.discard(client_id)
                 self._refresh_speaker(client_id)
@@ -589,6 +618,8 @@ class SendspinProvider(AudioSourceMixin, PlayerProvider):
                 self.logger.info("Client %s can no longer use its pairing", client_id)
                 self.mass.create_task(self._refresh_player(client_id))
             case ClientConnectedEvent(client_id):
+                # a new connection may have lost what was sent over the one before
+                self._sent_groups.pop(client_id, None)
                 client = self.server_api.get_client(client_id)
                 if client is not None and client.connection_security is None:
                     self._unencrypted_clients.add(client_id)
@@ -604,6 +635,13 @@ class SendspinProvider(AudioSourceMixin, PlayerProvider):
                 self.mass.loop.call_soon(self._refresh_player_state, client_id)
                 self.mass.loop.call_soon(self._hass_auto_pairer.on_client_connected, client_id)
                 self.mass.loop.call_soon(self._local_auto_pairer.on_client_connected, client_id)
+                # a client that reports the group it reported before raises no event for it
+                self.mass.call_later(
+                    SPEAKER_JOIN_GRACE,
+                    self._follow_reported_group,
+                    client_id,
+                    task_id=f"sendspin_reported_group_{client_id}",
+                )
             case ClientDisconnectedEvent(client_id, goodbye_reason):
                 self._refresh_speaker(client_id)
                 self._set_held_elsewhere(
@@ -1170,6 +1208,13 @@ class SendspinProvider(AudioSourceMixin, PlayerProvider):
         member = self._get_multi_channel_speaker(client_id)
         set_player.add_speaker(member, channel)
         self._multi_channel_speakers[client_id] = protocol_id
+        # combined into the group on purpose, the speaker may hold it again
+        if (released := self._released_speakers.get(client_id)) is not None and (
+            released.pop(group_id_of(protocol_id), None) is not None
+        ):
+            if not released:
+                del self._released_speakers[client_id]
+            self._store_released_speakers()
         await set_player.take_speakers()
         await self._signal_multi_channel_config_updated(set_player)
         self.logger.info(
@@ -1195,7 +1240,7 @@ class SendspinProvider(AudioSourceMixin, PlayerProvider):
         set_player = self._get_multi_channel_player(protocol_id)
         client_id = set_player.remove_speaker(number)
         del self._multi_channel_speakers[client_id]
-        await self._release_speaker(client_id)
+        await self._release_speaker(client_id, group_id_of(protocol_id))
         await self._signal_multi_channel_config_updated(set_player)
         self.logger.info(
             "Speaker %s removed from multi-channel player %s", client_id, set_player.display_name
@@ -1220,7 +1265,7 @@ class SendspinProvider(AudioSourceMixin, PlayerProvider):
         if self.server_api.get_client(protocol_id) is not None:
             await self.server_api.remove_client(protocol_id)
         for client_id in speaker_ids:
-            await self._release_speaker(client_id)
+            await self._release_speaker(client_id, group_id_of(protocol_id))
         self.logger.info("Multi-channel player %s removed", protocol_id)
 
     def get_multi_channel_layouts(self) -> dict[ChannelLayout, tuple[SpeakerChannel, ...]]:
@@ -1267,6 +1312,20 @@ class SendspinProvider(AudioSourceMixin, PlayerProvider):
         :param client_id: The client id of the speaker.
         """
         return self._multi_channel_speakers.get(client_id)
+
+    def write_group(self, client: SendspinClient, group: MultichannelGroup | None) -> None:
+        """
+        Store a multichannel group on a speaker that lets a server store it, or remove it with None.
+
+        A speaker gets a group at most once per connection, and none it reports already while
+        nothing was sent to it over that connection.
+
+        :param client: The client of the speaker.
+        :param group: The group, or None to remove the group of the speaker.
+        """
+        if client.client_id not in self._sent_groups and reported_group(client) == group:
+            return
+        self._send_group(client, group)
 
     def is_silent_client(self, client_id: str) -> bool:
         """
@@ -1632,10 +1691,15 @@ class SendspinProvider(AudioSourceMixin, PlayerProvider):
         for cb in self.unregister_cbs:
             cb()
         self.unregister_cbs = []
+        for remove_listener in self._report_listeners.values():
+            remove_listener()
+        self._report_listeners.clear()
         self._client_event_task_counts.clear()
         self._client_event_versions.clear()
         self._virtual_players.clear()
         self._multi_channel_speakers.clear()
+        self._released_speakers.clear()
+        self._sent_groups.clear()
         self._bridge_waiters.clear()
 
     async def get_audio_sources(self) -> list[AudioSource]:
@@ -1791,24 +1855,18 @@ class SendspinProvider(AudioSourceMixin, PlayerProvider):
         """
         Apply Home Assistant-sourced enrichment to ESPHome-backed Sendspin players.
 
-        Applies the HA display name and resolves the HA media_player entity that
-        announcements are relayed to: ESPHome devices support announcements
-        natively, but that capability is only reachable through the HA API.
-        Players are correlated by the MAC address they report.
+        Applies the HA display name. Players are correlated by the MAC address they
+        report.
         """
-        mac_players: list[tuple[SendspinBasePlayer, str]] = []
-        for player in players:
-            if mac_address := _reported_mac_address(player):
-                mac_players.append((player, mac_address))
-            elif isinstance(player, SendspinPlayer):
-                player.set_hass_announce_entity(None)
+        mac_players = [
+            (player, mac_address)
+            for player in players
+            if (mac_address := _reported_mac_address(player))
+        ]
         if not mac_players:
             return
         hass = cast("HomeAssistantProvider | None", self.mass.get_provider("hass"))
         if hass is None or not hass.available:
-            for player, _ in mac_players:
-                if isinstance(player, SendspinPlayer):
-                    player.set_hass_announce_entity(None)
             return
         try:
             device_infos = await hass.get_media_player_device_infos(
@@ -1821,10 +1879,6 @@ class SendspinProvider(AudioSourceMixin, PlayerProvider):
             device_info = device_infos.get(mac_address)
             if device_info is not None and device_info["name"]:
                 player._attr_name = device_info["name"]
-            if isinstance(player, SendspinPlayer):
-                player.set_hass_announce_entity(
-                    device_info["announce_entity_id"] if device_info is not None else None
-                )
 
     async def _refresh_hass_esphome_enrichment(self) -> None:
         """Re-apply the HA enrichment to all registered players that report a MAC address (in place)."""
@@ -2494,13 +2548,132 @@ class SendspinProvider(AudioSourceMixin, PlayerProvider):
                 data=await self.mass.config.get_player_config(player.player_id),
             )
 
-    async def _release_speaker(self, client_id: str) -> None:
-        """Let a speaker go that belongs to no multi-channel player anymore, as a client of its own."""
-        if (client := self.server_api.get_client(client_id)) is None:
+    async def _release_speaker(self, client_id: str, group_id: str) -> None:
+        """
+        Let a speaker go that belongs to no multi-channel player anymore, as a client of its own.
+
+        Its group is removed from it once it is connected, also after a restart, until it confirms
+        once that it holds it no more. The speaker is never combined into that group again by
+        itself.
+
+        :param client_id: The client id of the speaker.
+        :param group_id: The group id of the multi-channel player it belonged to.
+        """
+        client = self.server_api.get_client(client_id)
+        # one that can store a group may not have answered a group sent to it yet, so only what
+        # one that can not reports counts as confirmed
+        confirmed = (
+            client is not None
+            and client.is_connected
+            and group_store(client) is None
+            and ((reported := reported_group(client)) is None or reported.id != group_id)
+        )
+        released = self._released_speakers.setdefault(client_id, {})
+        # the newest last, as the oldest goes first beyond the bound
+        released.pop(group_id, None)
+        released[group_id] = RELEASED_LET_GO if confirmed else RELEASED_TO_CLEAR
+        while len(released) > MAX_RELEASED_GROUPS:
+            del released[next(iter(released))]
+        self._store_released_speakers()
+        if client is None:
             return
+        if not confirmed:
+            self._send_group(client, None)
         await client.ungroup()
         if client.is_connected:
             self._add_client_without_protocol(client_id)
+
+    def _follow_reported_group(self, client_id: str) -> None:
+        """
+        Follow the multichannel group a connected client that belongs to no set reports.
+
+        Call it on a report of the client, and once the client reported its state on a new
+        connection. A speaker let go of a set that still reports the group of that set gets it
+        removed, until it reports no group or another one once; that group is left alone then,
+        also when another server stores it on the speaker again.
+
+        :param client_id: The client id.
+        """
+        if (
+            client_id in self._multi_channel_speakers
+            or (released := self._released_speakers.get(client_id)) is None
+            or (client := self.server_api.get_client(client_id)) is None
+            or not client.is_connected
+        ):
+            return
+        reported = reported_group(client)
+        confirmed = [
+            group_id
+            for group_id, state in released.items()
+            if state == RELEASED_TO_CLEAR and (reported is None or reported.id != group_id)
+        ]
+        for group_id in confirmed:
+            released[group_id] = RELEASED_LET_GO
+        if confirmed:
+            self._store_released_speakers()
+        if reported is not None and released.get(reported.id) == RELEASED_TO_CLEAR:
+            self._send_group(client, None)
+
+    def _follow_reports_of(self, client_id: str) -> None:
+        """Follow the groups a client reports, from its first state on and also without a protocol."""
+        if (client := self.server_api.get_client(client_id)) is None:
+            return
+        if (remove_listener := self._report_listeners.pop(client_id, None)) is not None:
+            remove_listener()
+
+        def _on_client_event(_client: SendspinClient, event: ClientEvent) -> None:
+            if isinstance(event, MultichannelGroupChangedEvent):
+                self._follow_reported_group(client_id)
+
+        self._report_listeners[client_id] = client.add_event_listener(_on_client_event)
+
+    def _send_group(self, client: SendspinClient, group: MultichannelGroup | None) -> None:
+        """Send a group to a speaker that lets a server store it, unless it got it over this connection."""
+        client_id = client.client_id
+        if (store := group_store(client)) is None or (
+            client_id in self._sent_groups and self._sent_groups[client_id] == group
+        ):
+            return
+        self._sent_groups[client_id] = group
+        store.set_multichannel_group(group)
+
+    def _read_released_speakers(self) -> dict[str, dict[str, str]]:
+        """Return the stored speakers let go of a multi-channel player, leaving out what is damaged."""
+        raw = self.mass.config.get_raw_provider_config_value(
+            self.instance_id, CONF_RELEASED_SPEAKERS
+        )
+        try:
+            stored = json.loads(raw) if isinstance(raw, str) else raw
+        except ValueError:
+            stored = raw
+        released: dict[str, dict[str, str]] = {}
+        damaged = raw is not None and not isinstance(stored, dict)
+        for client_id, groups in stored.items() if isinstance(stored, dict) else ():
+            if not isinstance(groups, dict):
+                damaged = True
+                continue
+            entries = list(groups.items())
+            kept = {
+                group_id: state
+                for group_id, state in entries
+                if isinstance(group_id, str) and state in (RELEASED_TO_CLEAR, RELEASED_LET_GO)
+            }
+            damaged = damaged or not kept or len(kept) != len(entries)
+            if kept:
+                released[client_id] = dict(list(kept.items())[-MAX_RELEASED_GROUPS:])
+        if damaged:
+            self.logger.warning(
+                "Left out what is damaged of the stored speakers let go of a multi-channel "
+                "player: %s",
+                raw,
+            )
+        return released
+
+    def _store_released_speakers(self) -> None:
+        """Store the speakers let go of a multi-channel player that may still report its group."""
+        self.mass.config.set_raw_provider_config_value(
+            self.instance_id, CONF_RELEASED_SPEAKERS, json.dumps(self._released_speakers)
+        )
 
     def _get_multi_channel_speaker(self, client_id: str) -> SendspinPlayer:
         """
@@ -2555,7 +2728,12 @@ class SendspinProvider(AudioSourceMixin, PlayerProvider):
         return None
 
     def _restore_multi_channel_players(self) -> None:
-        """Register the silent clients of the stored multi-channel players."""
+        """
+        Register the silent clients of the stored multi-channel players.
+
+        The speakers let go of a multi-channel player that may still report its group are read too.
+        """
+        self._released_speakers = self._read_released_speakers()
         for protocol_id in self.mass.config.get_protocol_ids_of_provider(self.instance_id):
             if not protocol_id.startswith(MULTI_CHANNEL_ID_PREFIX):
                 continue
@@ -2607,12 +2785,22 @@ class SendspinProvider(AudioSourceMixin, PlayerProvider):
     def _on_player_state_updated(
         self, updated_player: Player, changed_values: dict[str, tuple[Any, Any]]
     ) -> None:
-        """Rename the Sendspin groups after a change of a group player or of who it holds."""
+        """
+        Rename the Sendspin groups after a change of a group player or of who it holds.
+
+        A renamed multi-channel player is stored with its new name on its speakers.
+        """
         if changed_values.keys().isdisjoint(("active_group", "name")):
             return
         for protocol in self.protocols:
             if isinstance(protocol, SendspinBasePlayer):
                 protocol.refresh_group_name()
+            if (
+                "name" in changed_values
+                and isinstance(protocol, SendspinMultiChannelPlayer)
+                and protocol.player is updated_player
+            ):
+                protocol.store_group()
 
     def _on_player_updated(self, event: MassEvent) -> None:
         """Forward a player change to the Sendspin players, so their controls follow its source."""

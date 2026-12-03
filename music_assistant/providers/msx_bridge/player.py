@@ -21,7 +21,7 @@ from music_assistant_models.player import DeviceInfo
 
 from music_assistant.constants import PlaybackMethod, PlaybackQuality
 from music_assistant.models.player import PlayerMedia
-from music_assistant.models.player_protocol import PlayerProtocol
+from music_assistant.models.player_protocol import PlayableFormat, PlayerProtocol
 
 if TYPE_CHECKING:
     from .provider import MSXBridgeProvider
@@ -103,12 +103,9 @@ class MSXPlayer(PlayerProtocol):
         return 5 if self.playback_state == PlaybackState.PLAYING else 30
 
     @property
-    def playback_quality_codecs(self) -> dict[PlaybackQuality, ContentType]:
-        """Return the codec for each playback quality level the TV can play."""
-        return {
-            PlaybackQuality.LOSSLESS_COMPRESSED: ContentType.FLAC,
-            PlaybackQuality.COMPRESSED: ContentType.MP3,
-        }
+    def playable_formats(self) -> list[PlayableFormat]:
+        """Return the codecs the TV plays, FLAC and MP3."""
+        return [fmt for fmt in super().playable_formats if fmt.codec != ContentType.WAV]
 
     @property
     def default_playback_quality(self) -> PlaybackQuality:

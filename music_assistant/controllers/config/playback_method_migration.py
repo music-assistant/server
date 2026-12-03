@@ -9,6 +9,11 @@ the playback method of those players once, so they keep playing as they did: for
 player itself, and for the queue of every sync group that lists the player as a member. A player
 that is offline at the upgrade is covered as well: only stored data is read.
 
+A Bluesound player played one continuous stream only, and now plays track by track by default,
+which has no crossfade or audio overlay. A second step stores the continuous stream for a
+Bluesound player whose queue (or the queue of a sync group it is a member of) has crossfade or the
+audio overlay on, unless a playback method is stored for it already.
+
 Unlike the `settings.json` migrations in `migrations.py`, it needs the cached queues, so it runs
 from `MusicAssistant.start()` once the cache is set up - and before the providers load, so every
 player starts with the playback method stored here.
@@ -24,6 +29,7 @@ from typing import TYPE_CHECKING, Any
 from music_assistant_models.enums import ProtocolRole
 
 from music_assistant.constants import (
+    CONF_BLUESOUND_PLAYBACK_METHOD_MIGRATED,
     CONF_CROSSFADE_OVERLAY_PLAYBACK_METHOD_MIGRATED,
     CONF_GROUP_MEMBERS,
     CONF_PLAYBACK_METHOD,
@@ -48,6 +54,8 @@ PLAYER_QUEUES_DOMAIN = "player_queues"
 NON_GAPLESS_PROVIDER_DOMAINS = frozenset({"chromecast", "roku_media_assistant", "raumfeld"})
 
 SYNC_GROUP_DOMAIN = "sync_group"
+
+BLUESOUND_DOMAIN = "bluesound"
 
 
 async def migrate_crossfade_overlay_playback_method(mass: MusicAssistant) -> None:
@@ -108,6 +116,67 @@ async def migrate_crossfade_overlay_playback_method(mass: MusicAssistant) -> Non
     mass.config.set(CONF_CROSSFADE_OVERLAY_PLAYBACK_METHOD_MIGRATED, True, immediate=True)
 
 
+async def migrate_bluesound_playback_method(mass: MusicAssistant) -> None:
+    """
+    Store the continuous stream for the Bluesound players whose queue has crossfade or the overlay on.
+
+    Runs at most once per install and never raises: an install where it fails is retried on
+    the next startup.
+
+    :param mass: The MusicAssistant instance, with its cache set up.
+    """
+    if mass.config.get(CONF_BLUESOUND_PLAYBACK_METHOD_MIGRATED, False):
+        return
+    try:
+        queue_states = await mass.cache.get_all(
+            provider=PLAYER_QUEUES_DOMAIN, category=CACHE_CATEGORY_PLAYER_QUEUE_STATE
+        )
+        crossfade_default = (
+            mass.config.get_raw_core_config_value(
+                PLAYER_QUEUES_DOMAIN, CONF_CROSSFADE_ENABLED, DEFAULT_CROSSFADE_ENABLED
+            )
+            is True
+        )
+        protocols = mass.config.get(CONF_PLAYER_PROTOCOLS, {})
+        protocols = protocols if isinstance(protocols, dict) else {}
+        groups_by_member = _sync_groups_by_member(protocols)
+        changed = 0
+        for protocol_id, record in list(protocols.items()):
+            if (
+                not isinstance(record, dict)
+                or _provider_domain(record) != BLUESOUND_DOMAIN
+                or not isinstance(player_id := record.get("player_id"), str)
+            ):
+                continue
+            values = record.get("values")
+            values = dict(values) if isinstance(values, dict) else {}
+            if CONF_PLAYBACK_METHOD in values:
+                continue
+            queue_ids = (player_id, *groups_by_member.get(player_id, ()))
+            if not any(
+                _plays_continuous_stream(record, queue_states.get(queue_id), crossfade_default)
+                or _crossfade_on(queue_states.get(queue_id), crossfade_default)
+                for queue_id in queue_ids
+            ):
+                continue
+            values[CONF_PLAYBACK_METHOD] = PlaybackMethod.CONTINUOUS.value
+            mass.config.set(f"{CONF_PLAYER_PROTOCOLS}/{protocol_id}/values", values)
+            changed += 1
+        if changed:
+            LOGGER.info(
+                "Stored the continuous stream as playback method of %s Bluesound player(s) "
+                "with crossfade or the audio overlay on",
+                changed,
+            )
+        await mass.config.async_save()
+    except Exception:
+        # an escape here would abort the boot. The flag stays unset, so the next startup
+        # retries the (idempotent) step
+        LOGGER.exception("Unable to keep the continuous stream for Bluesound players")
+        return
+    mass.config.set(CONF_BLUESOUND_PLAYBACK_METHOD_MIGRATED, True, immediate=True)
+
+
 def _plays_continuous_stream(
     record: dict[str, Any], queue_state: Any, crossfade_default: bool
 ) -> bool:
@@ -129,9 +198,22 @@ def _plays_continuous_stream(
     queue = queue if isinstance(queue, dict) else {}
     if queue.get("overlay_enabled") is True and isinstance(queue.get("overlay_source"), dict):
         return True
+    return (
+        _crossfade_on(state, crossfade_default)
+        and _provider_domain(record) in NON_GAPLESS_PROVIDER_DOMAINS
+    )
+
+
+def _crossfade_on(queue_state: Any, crossfade_default: bool) -> bool:
+    """
+    Return whether crossfade is on for a queue.
+
+    :param queue_state: The cached state of the queue, if there is one.
+    :param crossfade_default: Whether crossfade is on for a queue that does not pin it.
+    """
+    state = queue_state if isinstance(queue_state, dict) else {}
     override = state.get("crossfade_override")
-    crossfade = override if isinstance(override, bool) else crossfade_default
-    return crossfade and _provider_domain(record) in NON_GAPLESS_PROVIDER_DOMAINS
+    return override if isinstance(override, bool) else crossfade_default
 
 
 def _sync_groups_by_member(protocols: dict[str, Any]) -> dict[str, list[str]]:

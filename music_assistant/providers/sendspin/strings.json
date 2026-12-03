@@ -22,10 +22,6 @@
         "player_queue": "Only available with \"Allow legacy clients\" switched off in the Sendspin settings."
       }
     },
-    "flow_mode_sample_rate": {
-      "label": "Sample rate selection",
-      "description": "Select the sample rate of the audio sent to this player. By default, it follows the sample rate of the first track that is played."
-    },
     "allow_legacy_clients": {
       "label": "Allow legacy clients",
       "description": "Accept legacy Sendspin clients that don't implement the current specification, including clients that connect without encryption, so their traffic can be intercepted on the local network. \nWith this off, only spec-compliant clients can connect, and most Sendspin devices and apps need an update first. Sendspin is still a release candidate, so a later Music Assistant update can require client updates again. \nThis option is temporary and will be removed in a future release."

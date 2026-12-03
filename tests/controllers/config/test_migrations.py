@@ -33,7 +33,9 @@ from music_assistant.controllers.config.migrations import (
     _migrate_bose_soundtouch_presets,
     _migrate_drop_derived_protocol_output_channels,
     _migrate_drop_fixed_content_length,
+    _migrate_drop_flow_mode_sample_rate,
     _migrate_drop_http_profile,
+    _migrate_drop_smart_shuffle_optimize_smart_fades,
     _migrate_drop_ugp_output_format,
     _migrate_emby_album_artists_heal,
     _migrate_flow_mode_to_playback_method,
@@ -473,6 +475,136 @@ def test_migrate_drop_ugp_output_format_tolerates_malformed_data(tree: str) -> N
         "b": {"provider": "universal_group"},
         "c": {"provider": "universal_group", "values": None},
     }
+
+
+def test_migrate_drop_flow_mode_sample_rate_drops_every_stored_value() -> None:
+    """The flow mode sample rate is dropped from every player and protocol, in any shape."""
+    data: dict[str, Any] = {
+        "players": {
+            # a player holding a copy of its protocol's value under a prefixed key
+            "pl_sonos": {
+                "provider": "sonos",
+                "values": {
+                    "dlna_a||protocol||flow_mode_sample_rate": "bit_perfect",
+                    "dlna_a||protocol||playback_method": "continuous",
+                    "hide_in_ui": True,
+                },
+            },
+            "pl_ap": {"provider": "airplay", "values": {"hide_in_ui": False}},
+        },
+        "player_protocols": {
+            "dlna_a": {
+                "provider": "dlna",
+                "values": {"flow_mode_sample_rate": "48000", "playback_method": "continuous"},
+            },
+            "spb_a": {"provider": "sendspin", "values": {"flow_mode_sample_rate": "highest"}},
+            # a value no version offered, and one that is no string
+            "cast_a": {"provider": "chromecast", "values": {"flow_mode_sample_rate": "192000"}},
+            "cast_b": {"provider": "chromecast", "values": {"flow_mode_sample_rate": None}},
+            # a protocol that kept the default stores no value
+            "sonos_a": {"provider": "sonos", "values": {"playback_quality": "compressed"}},
+        },
+    }
+
+    assert _migrate_drop_flow_mode_sample_rate(data) is True
+    assert data["players"]["pl_sonos"]["values"] == {
+        "dlna_a||protocol||playback_method": "continuous",
+        "hide_in_ui": True,
+    }
+    assert data["players"]["pl_ap"]["values"] == {"hide_in_ui": False}
+    assert data["player_protocols"]["dlna_a"]["values"] == {"playback_method": "continuous"}
+    assert data["player_protocols"]["spb_a"]["values"] == {}
+    assert data["player_protocols"]["cast_a"]["values"] == {}
+    assert data["player_protocols"]["cast_b"]["values"] == {}
+    assert data["player_protocols"]["sonos_a"]["values"] == {"playback_quality": "compressed"}
+    assert _migrate_drop_flow_mode_sample_rate(data) is False
+
+
+async def test_migrate_drops_the_flow_mode_sample_rate_of_a_config_from_before_the_split() -> None:
+    """A config from before the split keeps the setting in no record the split makes."""
+    data: dict[str, Any] = {
+        "players": {
+            # a player with the copy it held of its protocol player's value
+            "sonos_1": {
+                "provider": "sonos",
+                "player_type": "player",
+                "values": {"dlna_1||protocol||flow_mode_sample_rate": "96000"},
+            },
+            "dlna_1": {
+                "provider": "dlna",
+                "player_type": "protocol",
+                "values": {
+                    "protocol_parent_id": "sonos_1",
+                    "flow_mode_sample_rate": "bit_perfect",
+                },
+            },
+            "spb_1": {
+                "provider": "sendspin",
+                "player_type": "player",
+                "values": {"flow_mode_sample_rate": "48000"},
+            },
+        }
+    }
+
+    assert await migrate(data) is True
+
+    records = [*data["players"].values(), *data["player_protocols"].values()]
+    assert not [
+        key for record in records for key in record["values"] if "flow_mode_sample_rate" in key
+    ]
+    assert data["player_protocols"]["dlna_1"]["values"] == {}
+    assert data["player_protocols"]["spb_1"]["values"] == {}
+    assert await migrate(data) is False
+
+
+async def test_migrate_drops_the_flow_mode_sample_rate_of_a_split_config() -> None:
+    """A split config loses the flow mode sample rate its protocols hold."""
+    data: dict[str, Any] = {
+        CONF_PLAYER_SPLIT_SESSION_ONLY: True,
+        CONF_PLAYER_SPLIT_TREE: True,
+        "players": {
+            "pl_a": {"player_id": "pl_a", "provider": "dlna", "values": {"hide_in_ui": True}}
+        },
+        "player_protocols": {
+            "dlna_a": {
+                "protocol_id": "dlna_a",
+                "provider": "dlna",
+                "player_id": "pl_a",
+                "role": "native",
+                "enabled": True,
+                "values": {"flow_mode_sample_rate": "smart", "playback_method": "continuous"},
+            }
+        },
+    }
+
+    assert await migrate(data) is True
+
+    assert data["player_protocols"]["dlna_a"]["values"] == {"playback_method": "continuous"}
+    assert data["players"]["pl_a"]["values"] == {"hide_in_ui": True}
+    assert await migrate(data) is False
+
+
+@pytest.mark.parametrize("tree", ["players", "player_protocols"])
+def test_migrate_drop_flow_mode_sample_rate_tolerates_malformed_data(tree: str) -> None:
+    """Missing or non-dict records and values are skipped without raising."""
+    assert _migrate_drop_flow_mode_sample_rate({}) is False
+    assert _migrate_drop_flow_mode_sample_rate({tree: "broken"}) is False
+    assert _migrate_drop_flow_mode_sample_rate({tree: None}) is False
+    data: dict[str, Any] = {
+        tree: {
+            "a": "broken",
+            "b": {"provider": "dlna"},
+            "c": {"provider": "dlna", "values": None},
+            "d": {"provider": "dlna", "values": ["flow_mode_sample_rate"]},
+            "e": {"provider": "dlna", "values": {"flow_mode_sample_rate": {"broken": True}}},
+        }
+    }
+    assert _migrate_drop_flow_mode_sample_rate(data) is True
+    assert data[tree]["a"] == "broken"
+    assert "values" not in data[tree]["b"]
+    assert data[tree]["c"]["values"] is None
+    assert data[tree]["d"]["values"] == ["flow_mode_sample_rate"]
+    assert data[tree]["e"]["values"] == {}
 
 
 def test_migrate_output_codec_moves_every_codec_to_its_playback_quality() -> None:
@@ -2256,6 +2388,52 @@ def test_migrate_artist_catalogue_selection_leaves_other_data_alone() -> None:
     for data in cases:
         before = deepcopy(data)
         assert _migrate_artist_catalogue_selection(data) is False
+        assert data == before
+
+
+async def test_migrate_drops_the_smart_fades_ordering_switch_of_every_queue_config() -> None:
+    """The removed switch is dropped from the global and every per-queue config, nothing else."""
+    data: dict[str, Any] = {
+        "core": {
+            "player_queues": {
+                "values": {"smart_shuffle_optimize_smart_fades": "enabled", "other": "kept"}
+            }
+        },
+        "player_queues": {
+            "q1": {
+                "queue_id": "q1",
+                "values": {
+                    "smart_shuffle_optimize_smart_fades": "global",
+                    "smart_shuffle_enabled": "enabled",
+                },
+            },
+            "q2": {"queue_id": "q2", "values": {"smart_shuffle_optimize_smart_fades": "disabled"}},
+            "q3": {"queue_id": "q3", "values": {"crossfade_mode": "smart_crossfade"}},
+        },
+    }
+
+    assert await migrate(data) is True
+
+    assert data["core"]["player_queues"]["values"] == {"other": "kept"}
+    assert data["player_queues"]["q1"]["values"] == {"smart_shuffle_enabled": "enabled"}
+    assert data["player_queues"]["q2"]["values"] == {}
+    assert data["player_queues"]["q3"]["values"] == {"crossfade_mode": "smart_crossfade"}
+    assert _migrate_drop_smart_shuffle_optimize_smart_fades(data) is False
+
+
+def test_migrate_drop_smart_fades_ordering_switch_tolerates_malformed_data() -> None:
+    """A missing or malformed queue config is left as it is."""
+    cases: list[dict[str, Any]] = [
+        {},
+        {"core": "broken", "player_queues": "broken"},
+        {"core": {"player_queues": "broken"}, "player_queues": None},
+        {"core": {"player_queues": {"values": None}}},
+        {"core": {"player_queues": {"values": ["smart_shuffle_optimize_smart_fades"]}}},
+        {"player_queues": {"q1": "broken", "q2": {"queue_id": "q2"}, "q3": {"values": "x"}}},
+    ]
+    for data in cases:
+        before = deepcopy(data)
+        assert _migrate_drop_smart_shuffle_optimize_smart_fades(data) is False
         assert data == before
 
 

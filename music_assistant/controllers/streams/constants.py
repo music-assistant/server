@@ -270,6 +270,10 @@ VOICE_OVER_RAMP: Final[float] = 0.4
 # Maximum wait for a provider source-stream slot before a speculative attempt gives up.
 STREAM_SLOT_WAIT_TIMEOUT: Final[float] = 5.0
 
+# Seconds before the end of a queue item at which the item after it is prepared, or hinted to
+# the realtime source of the item.
+NEXT_ITEM_LEAD_SECONDS: Final[int] = 60
+
 # Seconds an AudioBuffer may go unread before it releases its audio. The queue's pause timeout
 # is capped below this, as a paused player could not continue on a released buffer.
 BUFFER_INACTIVITY_TIMEOUT: Final[int] = 300
@@ -280,6 +284,10 @@ STREAM_SLOT_PLAYBACK_WAIT_TIMEOUT: Final[float] = 15.0
 # Maximum time spent searching other streaming providers for an alternative mapping
 # when every known candidate is capacity-saturated.
 STREAM_SLOT_MATCH_TIMEOUT: Final[float] = 5.0
+
+# Maximum time spent searching other streaming providers for a track its own sources list
+# as unplayable, as nothing plays without a match.
+UNPLAYABLE_TRACK_MATCH_TIMEOUT: Final[float] = 10.0
 
 # Maximum seconds we wait for the buffer to catch up on a forward seek.
 # Beyond this, the stream is re-fetched at the seek position.
@@ -303,14 +311,14 @@ DEFAULT_PORT: Final[int] = 8097
 # Cache constants for resolved radio URLs
 CACHE_CATEGORY_RESOLVED_RADIO_URL: Final[int] = 100
 CACHE_PROVIDER: Final[str] = "audio"
-# A provider that found no match for a library track is not searched for it again until
+# A provider that found no match for a track is not searched for it again until
 # its cache entry expires.
 CACHE_CATEGORY_NO_TRACK_MATCH: Final[int] = 101
-NO_TRACK_MATCH_EXPIRATION: Final[int] = 24 * 3600
+NO_TRACK_MATCH_EXPIRATION: Final[int] = 7 * 24 * 3600
 
-# The codecs a radio station is known to send lossy audio in. A container that can also
-# hold lossless audio (Ogg, MP4) is none of them.
-LOSSY_RADIO_CODECS: Final[frozenset[ContentType]] = frozenset(
+# The codecs a radio station, podcast episode or audiobook is known to hold lossy audio
+# in. A container that can also hold lossless audio (Ogg, MP4) is none of them.
+LOSSY_SOURCE_CODECS: Final[frozenset[ContentType]] = frozenset(
     {
         ContentType.MP3,
         ContentType.MPEG,
@@ -334,3 +342,5 @@ AA_DB_SCHEMA_VERSION: Final[int] = 1
 AA_TABLE_ANALYSIS: Final[str] = DB_TABLE_AUDIO_ANALYSIS
 AA_TABLE_FAILURES: Final[str] = DB_TABLE_AUDIO_ANALYSIS_FAILURES
 AA_TABLE_SETTINGS: Final[str] = DB_TABLE_SETTINGS
+# which album, artists or podcast a played item belongs to, for its loudness estimate
+AA_TABLE_RELATIONS: Final[str] = "audio_analysis_relations"

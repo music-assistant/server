@@ -32,7 +32,6 @@ from music_assistant.constants import (
     ATTR_VOLUME_TARGET,
     CONF_PASSWORD,
     CONF_SYNC_ADJUST,
-    PlaybackQuality,
 )
 from music_assistant.controllers.streams.audio import overlay_active
 from music_assistant.helpers.util import get_primary_ip_address_from_zeroconf, is_valid_mac_address
@@ -41,7 +40,12 @@ from music_assistant.models.player import (
     DeviceInfo,
     PlayerMedia,
 )
-from music_assistant.models.player_protocol import AnnouncementFeature, PlayerProtocol
+from music_assistant.models.player_protocol import (
+    AnnouncementFeature,
+    PlayableFormat,
+    PlayerProtocol,
+    playable_formats_for,
+)
 from music_assistant.models.setup_flow import AbortFlow
 from music_assistant.models.troubleshoot import PROBLEM_OUT_OF_SYNC, TroubleshootProblem
 
@@ -204,12 +208,6 @@ class AirPlayPlayer(PlayerProtocol):
         return super().name
 
     @property
-    def playback_quality_codecs(self) -> dict[PlaybackQuality, ContentType]:
-        """Return the codec for each playback quality level the player can play."""
-        # the cliairplay binary always encodes ALAC
-        return {PlaybackQuality.LOSSLESS_COMPRESSED: ContentType.ALAC}
-
-    @property
     def protocol(self) -> StreamingProtocol:
         """Get the streaming protocol to use/prefer for this player."""
         # AirPlay 2 whenever the device can speak it and RAOP is not being forced;
@@ -298,15 +296,27 @@ class AirPlayPlayer(PlayerProtocol):
         return self._hires_enabled_here
 
     @property
-    def supported_sample_rates(self) -> list[tuple[int, int]]:
-        """Return the (sample_rate, bit_depth) pairs this player natively supports."""
+    def playable_formats(self) -> list[PlayableFormat]:
+        """Return ALAC, in its 24 bit sample rates while hi-res playback is enabled."""
+        # the cliairplay binary always encodes ALAC
         # Both 24-bit rates, also for a receiver that lists one: every member
         # converts the shared session audio to its own stream format (see
         # get_stream_pcm_format), and a narrower list could leave a group without
         # a common rate.
         if self.hires_playback_enabled:
-            return AIRPLAY_HIRES_SAMPLE_RATES
-        return [(AIRPLAY_PCM_FORMAT.sample_rate, AIRPLAY_PCM_FORMAT.bit_depth)]
+            return playable_formats_for((ContentType.ALAC,), AIRPLAY_HIRES_SAMPLE_RATES)
+        return [
+            PlayableFormat(
+                ContentType.ALAC,
+                (AIRPLAY_PCM_FORMAT.sample_rate,),
+                (AIRPLAY_PCM_FORMAT.bit_depth,),
+            )
+        ]
+
+    @property
+    def declares_supported_sample_rates(self) -> bool:
+        """Return True: the playable formats hold the sample rates the player plays."""
+        return True
 
     @property
     def needs_setup(self) -> bool:

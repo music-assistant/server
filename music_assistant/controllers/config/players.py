@@ -40,7 +40,6 @@ from music_assistant.constants import (
     CONF_ENTRY_AUTO_PLAY,
     CONF_ENTRY_CROSSFADE_DIFFERENT_SAMPLE_RATES,
     CONF_ENTRY_ENABLE_ICY_METADATA,
-    CONF_ENTRY_FLOW_MODE_SAMPLE_RATE,
     CONF_ENTRY_IDLE_POWER_OFF,
     CONF_ENTRY_MAX_VOLUME,
     CONF_ENTRY_MIN_VOLUME,
@@ -1290,12 +1289,12 @@ class PlayerConfigMixin:
         :param player: the protocol object
         """
         default_entries: list[ConfigEntry]
-        is_dedicated_group_player = (
-            player.type == PlayerType.GROUP
-            and not player.protocol_id.startswith((UGP_PREFIX, SGP_PREFIX))
+        # a universal or sync group plays through its members, which carry the audio settings
+        plays_through_members = player.type == PlayerType.GROUP and player.protocol_id.startswith(
+            (UGP_PREFIX, SGP_PREFIX)
         )
         is_http_based_player_protocol = player.provider.domain not in NON_HTTP_PROVIDERS
-        if player.type == PlayerType.GROUP and not is_dedicated_group_player:
+        if plays_through_members:
             # no audio related entries for universal group players or sync group players
             default_entries = []
         elif PlayerFeature.PLAY_MEDIA not in player.supported_features:
@@ -1326,8 +1325,10 @@ class PlayerConfigMixin:
                 # only inject the sample-rates config when the player can't declare its rates itself
                 if not player.declares_supported_sample_rates:
                     default_entries.append(CONF_ENTRY_SAMPLE_RATES)
-                default_entries.append(CONF_ENTRY_FLOW_MODE_SAMPLE_RATE)
-        if PlayerFeature.GAPLESS_PLAYBACK in player.supported_features:
+        if (
+            PlayerFeature.GAPLESS_PLAYBACK in player.supported_features
+            and not plays_through_members
+        ):
             default_entries.append(CONF_ENTRY_CROSSFADE_DIFFERENT_SAMPLE_RATES)
         # request player specific entries
         player_entries = await player.get_config_entries()

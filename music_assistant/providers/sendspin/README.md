@@ -192,7 +192,7 @@ The Sendspin provider registers these API commands for WebRTC signaling:
 
 | Command | Parameters | Description |
 |---------|------------|-------------|
-| `sendspin/ice_servers` | None | Get ICE server configurations (STUN/TURN). Returns HA Cloud TURN servers if available. |
+| `sendspin/ice_servers` | None | Get ICE server configurations (STUN/TURN). Returns HA Link TURN servers if available. |
 | `sendspin/connect` | `offer: {sdp, type}` | Initiate WebRTC connection with SDP offer. Returns `{session_id, answer, ice_candidates}`. |
 | `sendspin/ice` | `session_id, candidate` | Exchange ICE candidates for NAT traversal. |
 | `sendspin/disconnect` | `session_id` | Clean up WebRTC session. |
@@ -201,7 +201,7 @@ The Sendspin provider registers these API commands for WebRTC signaling:
 
 The provider automatically provides optimal ICE servers:
 
-1. **Home Assistant Cloud TURN servers** (if HA Cloud is available with active subscription)
+1. **Home Assistant Link TURN servers** (if HA Link is available with active subscription)
    - Provides reliable connections through firewalls and symmetric NAT
    - Requires HA 2025.12.0b6 or later
 
@@ -289,10 +289,79 @@ Sendspin players support:
 - **Volume control** - Set volume level (0-100) and mute
 - **Synchronized playback** - Sample-accurate sync across grouped players
 - **Per-player DSP** - Individual equalizer settings per device
-- **Player grouping** - Create multi-room audio groups. A group plays at the sample rate of what it plays, kept within the lowest and highest rate its members play; a member at another rate gets the group audio converted to its own rate
+- **Player grouping** - Create multi-room audio groups. A group plays at the sample rate of what it plays, kept within the lowest and highest rate its members play; a member at another rate gets the group audio converted to its own rate. A continuous stream keeps the rate of its first track; played track by track, a later track switches the rate only up, to a higher one
 - **Metadata display** - Track info, artwork, progress
 - **Playback control** - Play, pause, stop, next, previous
 - **Repeat/Shuffle** - Queue control from clients, or control of the external source that plays, such as Spotify Connect. Clients are not offered the commands that source cannot do
+
+## Announcements
+
+While a session plays, an announcement is mixed into its audio: the music goes down, the
+clip plays on top at the announcement volume and the music comes back. The stream is not
+interrupted and a group stays in sync. A player that plays nothing has nothing to mix
+into, so it offers no announcement of its own then and the players controller plays the
+clip as a stream.
+
+- **Where the mix happens.** `AnnouncementOverlay` sits at a fixed place in the session
+  audio, before the DSP of the members, so one mix is in sync on every channel and gets
+  the DSP of each player. Every chunk the session produces passes through it. The clip is
+  wrapped in ducked silence (`helpers/announcements.py`, shared with AirPlay): a lead-in,
+  the clip, a tail.
+- **Audio that was sent already.** A session sends up to 30 seconds ahead. The commit loop
+  cuts the stream at the first chunk the players can still take a replacement for (their
+  lead time plus a margin), with a timed `stream/clear`, takes the chunks from the cut on
+  out of its history and commits them again with the overlay mixed in. The member DSP
+  processes start over and take the queued audio again, in order with what the producer
+  feeds them. A filter that starts over without the audio before it clicks, so they first
+  take the last second of audio before the cut, and what they make of that is dropped. A
+  cut needs the audio of every channel as it was sent, so the stream keeps that for the
+  channel of each player with DSP too, whatever the playback method: about as much as is
+  sent ahead (30 seconds), as for the main channel. A live source (radio, line-in,
+  Spotify Connect) has nothing sent ahead to replace: the clip starts with the audio that
+  is sent next. A clip that runs past the last audio plays out over silence.
+- **Audio that cannot be replaced.** A client that changes format with the next item only
+  takes a cut from that item on, and audio in a format the session had before is not sent
+  again, so the clip can only start with that item then. An announcement has to be heard
+  soon: when the audio that was sent keeps it waiting for more than a few seconds, the
+  session does not mix it in and the players controller plays the announcement.
+- **Which session.** One mix is heard on every player of a session. So an announcement is
+  mixed in for a player that plays alone, and for the members of a group player that
+  announces: those calls name the group player, share the overlay of their session, and
+  sessions that play for one group start at one planned instant. The same clip asked for
+  on a member itself is an announcement of its own. A group gets the mix on all its
+  members or on none: the first call finds out whether every session that plays for the
+  group can take it, and when one cannot, every call hands the announcement back, so the
+  group plays it itself and in step. A session that also plays for a player outside the
+  group cannot: that player would hear it too. A call that comes later, also after the
+  clip started or ended, only takes part in what its session has for the announcement. A
+  player addressed alone while it plays with others is not mixed in.
+- **Volume.** Each call sets the volume of its own player in the lead-in and puts it back
+  in the tail. A client plays audio its output delay before its timestamp and changes its
+  volume when the command arrives, so each command is sent that much earlier. The music
+  under the clip is turned down further by what the volume change adds (the volume curve
+  of the spec, amplitude = (volume / 100)^1.5), so it keeps the duck level; in a group the
+  player that changes most decides, so the clip is clear on every player and the music is
+  quieter than the duck level on the others. A player that was at volume 0 does not
+  count there, unless they all were. Both only hold for the volume of the client
+  itself: a volume that goes through another control (an amplifier, a Home Assistant
+  entity) is set at the time of the audio, and the music is not turned down further for
+  it. A player without a volume to set gets the clip at the level it plays at.
+- **The offer, and when it cannot be mixed in.** A player offers the announcement while
+  its session plays, for a player that plays alone or whose group player announces. Not
+  with a bridged player in the session, which takes no timed clear and announces through
+  the output it rides on. The offer is part of the features of the player, which are read
+  all the time, also by the session while it resolves the channel of a player. So it only
+  looks at what is at hand, and whether the mix can start is checked when the
+  announcement is asked for: the lead of the players, the audio that can be replaced and
+  how long the announcement would wait. When it cannot, or the mix is lost before any of
+  it was sent (the playback ended or changed its audio format while the clip was
+  rendered, or the players refused the cut), the call raises
+  `NativeAnnouncementUnavailable` and the players controller plays the announcement with
+  its default implementation.
+- **End.** The volume is put back and the call returns by the audio as it was sent: when
+  the server clock passes the end of the clip and of the overlay in that audio, so a
+  source that stalls moves both. A stop, a seek or new media ends the playback and the
+  overlay with it; the volume is put back.
 
 ## Files
 
@@ -301,6 +370,8 @@ Sendspin players support:
 | `provider.py` | Main provider class, handles WebRTC signaling and server lifecycle |
 | `player.py` | Player implementation with playback, grouping, and metadata handling |
 | `playback.py` | Playback pipeline with DSP channel processing and timed frame commits |
+| `announce.py` | Announcements mixed into playback: which session, the volume around the clip |
+| `announce_overlay.py` | The mix itself: the clip placed in the session audio, with the music ducked |
 | `sources.py` | Line-in sources of source-role clients, with their clock bridge and autostart |
 | `calibration.py` | Speaker calibration: the calibration track and the `sendspin/calibration/` API commands |
 | `calibration_session.py` | A calibration session: grouping, isolating and restoring the speakers, and the offset to static delay maths |
@@ -474,6 +545,31 @@ their channels in order.
 - Taking a set apart is removing its player: its speakers register as clients of their own again,
   one that is away once it connects again. A speaker belongs to one set; a second request for it
   is refused.
+- The set is also stored on each of its speakers that lets a server store its multichannel group
+  (`set_multichannel_group` of the Sendspin spec), so another Sendspin server finds it too: the
+  group id, the name of the set (at most 64 bytes) and the channel of that speaker. A speaker
+  gets it when the set takes it, also when it connects again, after a change of the channels or
+  the name, and when it reports another group or none: the record of the set wins. A speaker
+  gets a group at most once per connection, so one that answers late gets no second copy, and
+  one that reports another group after it got the group of its set (another server stored its
+  own) gets it again only on its next connection; two servers never store theirs in turn. A
+  speaker that reports the group of its set gets nothing, and one that does not let a server
+  store its group plays in its set all the same.
+- A speaker that leaves its set, as the set is taken apart or it is removed from it, is let go
+  of its group for good. The provider keeps each group a speaker was let go of
+  (`multi_channel_released_speakers` in its stored values: by client id, each group id with its
+  state; at most 8 per speaker, the oldest dropped first; read leaving out what is damaged). A
+  group starts as to clear: the speaker gets it removed, whatever it reports at that moment, as
+  it may not have answered the group it got yet, and again once per connection while it reports
+  it, so one that is away
+  at that moment, also over a restart, has it removed once it is connected. The first report
+  after that of no group or another one moves the group to let go, and from then on the group
+  is left alone on that speaker: when another server stores it on the speaker again, nothing is
+  sent. A connected speaker that can not store a group and reports no group or another one is
+  let go of at once. Adding the speaker to that same set by hand forgets the group again. The
+  provider follows the groups every client reports from its first state on, also while it has
+  no protocol, and once more after each connection, as a client that reports the group it
+  reported before reports no change.
 
 ## Related Documentation
 

@@ -370,8 +370,8 @@ class AirPlayProvider(PlayerProvider):
         # (group player id, render key) -> unix ms. The controller
         # forwards a group-entity announcement to every member concurrently;
         # each call arms its own member and reuses the instant the first call
-        # planned, so all rooms render the clip in sync (managed by
-        # announce.py, pruned as plans pass).
+        # planned, so all rooms render the clip in sync (see
+        # shared_announcement_instant, pruned as plans pass).
         self._announce_plans: dict[tuple[str, str], int] = {}
 
         # Initialize Sendspin bridge manager for protocol linking

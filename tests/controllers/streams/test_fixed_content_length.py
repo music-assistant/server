@@ -2,20 +2,32 @@
 
 from __future__ import annotations
 
-from typing import Any
-from unittest.mock import AsyncMock, MagicMock, patch
+from functools import partial
+from typing import TYPE_CHECKING, Any
+from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import pytest
 from aiohttp import HttpVersion, HttpVersion10, HttpVersion11, web
 from aiohttp.test_utils import make_mocked_request
-from music_assistant_models.enums import ContentType, CrossfadeMode, MediaType, StreamType
+from music_assistant_models.enums import (
+    ContentType,
+    CrossfadeMode,
+    MediaType,
+    PlaybackState,
+    StreamType,
+)
 from music_assistant_models.media_items import AudioFormat
 from music_assistant_models.queue_item import QueueItem
 from music_assistant_models.streamdetails import StreamDetails
 
+from music_assistant.constants import PlaybackMethod
 from music_assistant.controllers.player_queues.state import PlayerQueueData
 from music_assistant.controllers.streams.controller import StreamsController
 from music_assistant.helpers.audio import calculate_content_length
+from tests.common import MockProtocol, MockProvider
+
+if TYPE_CHECKING:
+    from collections.abc import AsyncGenerator
 
 QUEUE_ID = "q1"
 SESSION_ID = "sess1"
@@ -30,6 +42,25 @@ MATCH_INFO = {
     "player_id": PLAYER_ID,
     "fmt": "flac",
 }
+
+
+class _TrackByTrackProtocol(MockProtocol):
+    """A protocol that needs a content length and plays a queue one item at a time."""
+
+    @property
+    def requires_content_length(self) -> bool:
+        """Return that the player needs a content length."""
+        return True
+
+    @property
+    def playback_methods(self) -> set[PlaybackMethod]:
+        """Return track by track only."""
+        return {PlaybackMethod.TRACK_BY_TRACK}
+
+    @property
+    def default_playback_method(self) -> PlaybackMethod:
+        """Return track by track."""
+        return PlaybackMethod.TRACK_BY_TRACK
 
 
 def _queue_item(duration: int | None) -> QueueItem:
@@ -65,11 +96,17 @@ def _controller(queue_item: QueueItem, fixed_content_length: bool) -> MagicMock:
         items=[queue_item],
         session_id=SESSION_ID,
     )
-    player = MagicMock(requires_content_length=fixed_content_length)
-
     ctrl = MagicMock()
+    player = (
+        _TrackByTrackProtocol(MockProvider("test", mass=ctrl.mass), PLAYER_ID, "Player")
+        if fixed_content_length
+        else MagicMock(requires_content_length=False)
+    )
     ctrl._open_item_streams = {}
+    ctrl._ended_item_streams = {}
     ctrl._active_output_streams = 0
+    ctrl._requested_item_ids.return_value = set()
+    ctrl._release_abandoned_item_sources = AsyncMock()
     ctrl.get_crossfade_mode.return_value = CrossfadeMode.DISABLED
     ctrl._get_flow_start_item.return_value = queue_item
     ctrl.mass.player_queues.get.return_value = queue_data.queue
@@ -101,6 +138,24 @@ async def _serve_item(ctrl: MagicMock, version: HttpVersion = HttpVersion11) -> 
     return await StreamsController.serve_queue_item_stream(ctrl, request)
 
 
+async def _stream_item(ctrl: MagicMock) -> web.StreamResponse:
+    """
+    Stream the single item to a player that reads it to its end, and return the response.
+
+    :param ctrl: The streams controller.
+    """
+
+    async def _encoded(**_kwargs: Any) -> AsyncGenerator[bytes]:
+        yield b"\0" * 1024
+
+    writer = Mock(
+        write=AsyncMock(), write_headers=AsyncMock(), write_eof=AsyncMock(), drain=AsyncMock()
+    )
+    request = make_mocked_request("GET", "/single/item.flac", match_info=MATCH_INFO, writer=writer)
+    with patch("music_assistant.controllers.streams.controller.get_ffmpeg_stream", _encoded):
+        return await StreamsController.serve_queue_item_stream(ctrl, request)
+
+
 async def _serve_flow(ctrl: MagicMock, version: HttpVersion = HttpVersion11) -> web.StreamResponse:
     """
     Answer a player's probe of the flow stream and return the prepared response.
@@ -112,25 +167,17 @@ async def _serve_flow(ctrl: MagicMock, version: HttpVersion = HttpVersion11) -> 
     return await StreamsController.serve_queue_flow_stream(ctrl, request)
 
 
-async def test_a_track_with_a_duration_gets_its_own_length() -> None:
-    """A player that needs a fixed length gets the length of the track itself."""
+def test_the_trait_protocol_plays_single_items() -> None:
+    """The protocol of these tests gets a stream per item, not the continuous stream."""
     ctrl = _controller(_queue_item(duration=180), fixed_content_length=True)
 
-    with patch(
-        "music_assistant.controllers.streams.controller.get_content_length",
-        AsyncMock(return_value=1_234_567),
-    ) as get_length:
-        resp = await _serve_item(ctrl)
-
-    assert resp.content_length == 1_234_567
-    get_length.assert_awaited_once()
-    assert get_length.await_args is not None
-    assert get_length.await_args.args[2:] == (OUTPUT_FORMAT, 180)
+    assert not ctrl.mass.players.get_output_protocol.return_value.flow_mode
 
 
-async def test_a_track_without_a_duration_gets_the_placeholder_length() -> None:
-    """A track of unknown length is announced with a length it will never reach."""
-    ctrl = _controller(_queue_item(duration=None), fixed_content_length=True)
+@pytest.mark.parametrize("duration", [180, None], ids=["duration", "no duration"])
+async def test_a_track_that_is_no_file_gets_the_placeholder_length(duration: int | None) -> None:
+    """A track that is no file is announced with a length it will never reach."""
+    ctrl = _controller(_queue_item(duration=duration), fixed_content_length=True)
 
     resp = await _serve_item(ctrl)
 
@@ -146,13 +193,45 @@ async def test_a_flow_stream_gets_the_placeholder_length() -> None:
     assert resp.content_length == PLACEHOLDER_LENGTH
 
 
+@pytest.mark.parametrize("fixed_content_length", [True, False], ids=["trait", "no trait"])
+async def test_the_connection_closes_when_the_audio_ends_short_of_the_length(
+    fixed_content_length: bool,
+) -> None:
+    """
+    A player given a length the track never reaches is not left waiting for the rest.
+
+    The connection closes once the player played the item out, after the route's cleanup.
+    """
+    queue_item = _queue_item(duration=180)
+    ctrl = _controller(queue_item, fixed_content_length)
+    cleaned_up_before_close: list[bool] = []
+    if fixed_content_length:
+        queue = ctrl.mass.player_queues.queue_data.return_value.queue
+        queue.state = PlaybackState.PLAYING
+        queue.current_item = queue_item
+        ctrl._item_played_out = partial(StreamsController._item_played_out, ctrl)
+
+        async def _finish_item_stream(*args: Any) -> None:
+            cleaned_up_before_close.append(ctrl._ended_item_ids.return_value.add.called)
+            await StreamsController._finish_item_stream(ctrl, *args)
+
+        ctrl._finish_item_stream = _finish_item_stream
+
+    resp = await _stream_item(ctrl)
+
+    assert resp.content_length == (PLACEHOLDER_LENGTH if fixed_content_length else None)
+    assert resp.keep_alive is not fixed_content_length
+    assert cleaned_up_before_close == ([True] if fixed_content_length else [])
+
+
 @pytest.mark.parametrize("serve", [_serve_item, _serve_flow], ids=["item", "flow"])
+@pytest.mark.parametrize("duration", [180, None], ids=["duration", "no duration"])
 @pytest.mark.parametrize("version", [HttpVersion10, HttpVersion11], ids=["http10", "http11"])
 async def test_no_length_and_no_forced_chunking_without_the_trait(
-    serve: Any, version: HttpVersion
+    serve: Any, duration: int | None, version: HttpVersion
 ) -> None:
     """Without the trait a player gets no length and chunking is left to the HTTP version."""
-    ctrl = _controller(_queue_item(duration=180), fixed_content_length=False)
+    ctrl = _controller(_queue_item(duration=duration), fixed_content_length=False)
 
     resp = await serve(ctrl, version)
 

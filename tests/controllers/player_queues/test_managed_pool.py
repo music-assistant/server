@@ -499,7 +499,7 @@ async def test_fill_reconciles_after_smart_fade_reordering(
     """Reordering a refill must not skip finite-source bookkeeping."""
     queues = MagicMock()
     pool = ManagedPool(queues)
-    queue = MagicMock(queue_id="q1", current_index=None)
+    queue = MagicMock(queue_id="q1", current_index=None, smart_fades_active=True)
     tail = _artist_track("tail", "Tail Artist")
     queue_data = SimpleNamespace(
         queue=queue,
@@ -509,7 +509,6 @@ async def test_fill_reconciles_after_smart_fade_reordering(
 
     queues.queue_data_or_none.return_value = queue_data
     queues.recency_windows.return_value = RecencyWindows()
-    queues.smart_fade_ordering_enabled.return_value = True
     queues.mass.music.recency.snapshot = AsyncMock(return_value=_snapshot())
 
     source = _source(["a", "b"], fill_mode=DynamicFillMode.TRACKS)

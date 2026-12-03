@@ -1,11 +1,12 @@
 """
-A track served to a player as a file.
+A track, podcast episode or audiobook served to a player as a file.
 
 Some players are built around files: they want the length of a track up front, and they
 pause, resume and seek by asking for a part of the file. For such a player a track becomes
 a WAV or an MP3 file with a declared length. The file is virtual: every part is encoded
 while it is sent, and only the start of the file is kept in memory. A track that is mixed
-with its neighbours also keeps the audio of those mixes, see `MixedTrack`.
+with its neighbours also keeps the audio of those mixes, see `MixedTrack`. A podcast
+episode and an audiobook are served the same way.
 """
 
 from __future__ import annotations
@@ -16,9 +17,9 @@ import time
 from copy import copy
 from typing import TYPE_CHECKING, Final, NamedTuple
 
-from music_assistant_models.enums import ContentType
+from music_assistant_models.enums import ContentType, MediaType
 
-from music_assistant.helpers.audio import create_streaming_wave_header
+from music_assistant.helpers.audio import WAVE_HEADER_SIZE, create_streaming_wave_header
 from music_assistant.helpers.ffmpeg import DEFAULT_MP3_BIT_RATE
 
 if TYPE_CHECKING:
@@ -51,6 +52,12 @@ RUN_IN_SECONDS: Final[int] = 1
 
 # The codecs a file can have: their size is known before the audio is encoded.
 FILE_CODECS: Final = (ContentType.WAV, ContentType.MP3)
+
+# The kinds of media a file can hold: those that have an end.
+FILE_MEDIA_TYPES: Final = (MediaType.TRACK, MediaType.PODCAST_EPISODE, MediaType.AUDIOBOOK)
+
+# The most audio a WAV file holds, in bytes: its header counts its size in 32 bits.
+WAV_MAX_DATA_SIZE: Final[int] = 0xFFFFFFFF - (WAVE_HEADER_SIZE - 8)
 
 # An MP3 file is a row of frames at a constant bit rate, without a tag or a Xing header in
 # front of them. Without the bit reservoir no frame holds audio of another one, so a part
@@ -96,6 +103,10 @@ MAX_MIXED_FILES_PER_PLAYER: Final[int] = 2
 # Seconds a player gets to hang up, or to ask for another part, after the start of a file
 # was sent to it from memory.
 PROBE_GRACE: Final[float] = 0.3
+
+# Seconds the first request for the audio of a podcast episode waits for its source to
+# tell how long that audio is. A source that takes longer leaves the episode a stream.
+SOURCE_LENGTH_WAIT: Final[float] = 5.0
 
 _RANGE_HEADER: Final = re.compile(r"bytes=(\d*)-(\d*)")
 
@@ -151,6 +162,49 @@ def declared_frames(queue_item: QueueItem, sample_rate: int) -> int:
         else:
             seconds = longest + 1
     return max(round((seconds - int(streamdetails.seek_position)) * sample_rate), 0)
+
+
+def source_length_is_known(queue_item: QueueItem) -> bool:
+    """
+    Return whether the source of a queue item has told how long its audio is.
+
+    It has once it was read to its end, or once it reported a length: one its provider
+    gave, one an earlier stream measured, or one ffmpeg read from it, be it an estimate.
+
+    :param queue_item: The queue item.
+    """
+    streamdetails = queue_item.streamdetails
+    buffer = streamdetails.buffer if streamdetails is not None else None
+    return buffer is not None and bool(
+        (buffer.eof and not buffer.has_error) or buffer.source_duration or buffer.source_length_read
+    )
+
+
+def source_length_is_pending(queue_item: QueueItem) -> bool:
+    """
+    Return whether the source of a queue item can still tell how long its audio is.
+
+    It can until it was opened: a source that delivers audio has told its length, or has
+    none to tell.
+
+    :param queue_item: The queue item.
+    """
+    streamdetails = queue_item.streamdetails
+    buffer = streamdetails.buffer if streamdetails is not None else None
+    return not source_length_is_known(queue_item) and (buffer is None or not buffer.ready.is_set())
+
+
+def fits_in_file(frames: int, output_format: AudioFormat) -> bool:
+    """
+    Return whether a file of a format can hold an amount of audio.
+
+    :param frames: Length of the audio in frames.
+    :param output_format: Format of the file.
+    """
+    if output_format.content_type != ContentType.WAV:
+        return True
+    data_size = frames * output_format.channels * (output_format.bit_depth // 8)
+    return data_size <= WAV_MAX_DATA_SIZE
 
 
 def mp3_frame_count(samples: int) -> int:

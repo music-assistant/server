@@ -13,19 +13,19 @@ from music_assistant.constants import (
     CONF_RADIO_PLAYBACK_QUALITY,
     PlaybackQuality,
 )
-from music_assistant.models.player_protocol import PlayerProtocol
+from music_assistant.models.player_protocol import PlayableFormat, PlayerProtocol
 
 
 class _LossyOnlyProtocol(PlayerProtocol):
     """A protocol that plays the uncompressed and the compressed level only."""
 
     @property
-    def playback_quality_codecs(self) -> dict[PlaybackQuality, ContentType]:
-        """Return the codecs of the levels it plays."""
-        return {
-            PlaybackQuality.LOSSLESS_UNCOMPRESSED: ContentType.WAV,
-            PlaybackQuality.COMPRESSED: ContentType.AAC,
-        }
+    def playable_formats(self) -> list[PlayableFormat]:
+        """Return the codecs it plays."""
+        return [
+            PlayableFormat(ContentType.WAV, (44100,), (16,)),
+            PlayableFormat(ContentType.AAC, (44100,), (16,)),
+        ]
 
     @property
     def default_playback_quality(self) -> PlaybackQuality:
@@ -37,21 +37,33 @@ class _NoLevelsProtocol(PlayerProtocol):
     """A protocol that picks its format with its own settings."""
 
     @property
-    def playback_quality_codecs(self) -> dict[PlaybackQuality, ContentType]:
-        """Return no levels."""
-        return {}
+    def playable_formats(self) -> list[PlayableFormat]:
+        """Return no formats."""
+        return []
 
 
 class _LosslessOnlyProtocol(PlayerProtocol):
     """A protocol without a compressed level."""
 
     @property
-    def playback_quality_codecs(self) -> dict[PlaybackQuality, ContentType]:
-        """Return the codecs of the levels it plays."""
-        return {
-            PlaybackQuality.LOSSLESS_UNCOMPRESSED: ContentType.WAV,
-            PlaybackQuality.LOSSLESS_COMPRESSED: ContentType.FLAC,
-        }
+    def playable_formats(self) -> list[PlayableFormat]:
+        """Return the codecs it plays."""
+        return [
+            PlayableFormat(ContentType.WAV, (44100,), (16,)),
+            PlayableFormat(ContentType.FLAC, (44100,), (16,)),
+        ]
+
+
+class _NoUncompressedProtocol(PlayerProtocol):
+    """A protocol without an uncompressed level."""
+
+    @property
+    def playable_formats(self) -> list[PlayableFormat]:
+        """Return the codecs it plays."""
+        return [
+            PlayableFormat(ContentType.FLAC, (44100,), (16,)),
+            PlayableFormat(ContentType.MP3, (44100,), (16,)),
+        ]
 
 
 class _UncompressedLiveProtocol(PlayerProtocol):
@@ -112,8 +124,8 @@ def test_output_codec_is_the_codec_of_the_configured_level(
 @pytest.mark.parametrize(
     ("protocol_class", "stored", "codec"),
     [
-        (PlayerProtocol, None, ContentType.FLAC),
-        (PlayerProtocol, "best", ContentType.FLAC),
+        (PlayerProtocol, None, ContentType.WAV),
+        (PlayerProtocol, "best", ContentType.WAV),
         (_LossyOnlyProtocol, None, ContentType.AAC),
         # a level the protocol does not offer, stored before it stopped offering it
         (_LossyOnlyProtocol, "lossless_compressed", ContentType.AAC),
@@ -125,6 +137,22 @@ def test_output_codec_falls_back_to_the_codec_of_the_default_level(
 ) -> None:
     """Without a level the protocol offers, it is streamed in the codec of its default level."""
     assert _protocol(protocol_class, stored).output_codec == codec
+
+
+@pytest.mark.parametrize(
+    ("protocol_class", "level"),
+    [
+        (PlayerProtocol, PlaybackQuality.LOSSLESS_UNCOMPRESSED),
+        (_NoUncompressedProtocol, PlaybackQuality.LOSSLESS_COMPRESSED),
+        (_NoLevelsProtocol, PlaybackQuality.LOSSLESS_COMPRESSED),
+        (_LossyOnlyProtocol, PlaybackQuality.COMPRESSED),
+    ],
+)
+def test_default_level_is_the_highest_level_offered(
+    protocol_class: type[PlayerProtocol], level: PlaybackQuality
+) -> None:
+    """Unless the protocol sets its own default, it defaults to the highest level it offers."""
+    assert _protocol(protocol_class, None).default_playback_quality is level
 
 
 @pytest.mark.parametrize(
@@ -168,16 +196,16 @@ def test_live_sources_follow_the_playback_quality_where_every_level_fits(
 
 
 @pytest.mark.parametrize(
-    ("protocol_class", "radio", "station_is_lossy", "codec"),
+    ("protocol_class", "radio", "source_is_lossy", "codec"),
     [
         # following the station, the default
         (PlayerProtocol, None, True, ContentType.MP3),
         (PlayerProtocol, "follow_station", True, ContentType.MP3),
-        (PlayerProtocol, "follow_station", False, ContentType.FLAC),
+        (PlayerProtocol, "follow_station", False, ContentType.WAV),
         (_LossyOnlyProtocol, "follow_station", True, ContentType.AAC),
         # a protocol without a compressed level plays every station in its playback quality
-        (_LosslessOnlyProtocol, "follow_station", True, ContentType.FLAC),
-        (PlayerProtocol, "same_as_playback_quality", True, ContentType.FLAC),
+        (_LosslessOnlyProtocol, "follow_station", True, ContentType.WAV),
+        (PlayerProtocol, "same_as_playback_quality", True, ContentType.WAV),
         (PlayerProtocol, "lossless_uncompressed", True, ContentType.WAV),
         (PlayerProtocol, "compressed", False, ContentType.MP3),
         # a level the protocol does not offer falls back to following the station
@@ -188,13 +216,39 @@ def test_live_sources_follow_the_playback_quality_where_every_level_fits(
 def test_radio_codec_follows_the_setting_for_radio(
     protocol_class: type[PlayerProtocol],
     radio: str | None,
-    station_is_lossy: bool,
+    source_is_lossy: bool,
     codec: ContentType,
 ) -> None:
     """A radio station is streamed in the codec the setting for radio picks for it."""
     protocol = _protocol(protocol_class, None, {CONF_RADIO_PLAYBACK_QUALITY: radio})
 
-    assert protocol.output_codec_for(MediaType.RADIO, station_is_lossy) == codec
+    assert protocol.output_codec_for(MediaType.RADIO, source_is_lossy) == codec
+
+
+@pytest.mark.parametrize("media_type", [MediaType.PODCAST_EPISODE, MediaType.AUDIOBOOK])
+@pytest.mark.parametrize(
+    ("protocol_class", "playback", "source_is_lossy", "codec"),
+    [
+        (PlayerProtocol, "lossless_compressed", True, ContentType.MP3),
+        (PlayerProtocol, "lossless_compressed", False, ContentType.FLAC),
+        (PlayerProtocol, "lossless_uncompressed", True, ContentType.MP3),
+        (PlayerProtocol, "lossless_uncompressed", False, ContentType.WAV),
+        (_LossyOnlyProtocol, "lossless_uncompressed", True, ContentType.AAC),
+        # a protocol without a compressed level plays every source in its playback quality
+        (_LosslessOnlyProtocol, "lossless_compressed", True, ContentType.FLAC),
+    ],
+)
+def test_episode_and_audiobook_codec_follows_the_source(
+    media_type: MediaType,
+    protocol_class: type[PlayerProtocol],
+    playback: str,
+    source_is_lossy: bool,
+    codec: ContentType,
+) -> None:
+    """A podcast episode or audiobook is streamed compressed when its source is lossy."""
+    protocol = _protocol(protocol_class, playback, {CONF_RADIO_PLAYBACK_QUALITY: "compressed"})
+
+    assert protocol.output_codec_for(media_type, source_is_lossy) == codec
 
 
 def test_other_media_takes_the_playback_quality() -> None:
@@ -208,7 +262,7 @@ def test_other_media_takes_the_playback_quality() -> None:
         },
     )
 
-    assert protocol.output_codec_for(MediaType.TRACK, station_is_lossy=True) == ContentType.FLAC
+    assert protocol.output_codec_for(MediaType.TRACK, source_is_lossy=True) == ContentType.FLAC
 
 
 def _protocol(

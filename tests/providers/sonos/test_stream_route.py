@@ -22,10 +22,12 @@ from music_assistant.constants import (
     CONF_RADIO_PLAYBACK_QUALITY,
 )
 from music_assistant.controllers.streams import StreamsController
+from music_assistant.controllers.streams.audio_buffer import AudioBuffer
 from music_assistant.providers.sonos.player import SonosPlayer
 from tests.providers.sonos.test_cloud_queue import (
     QUEUE_ID,
     _loads_into_a_session,
+    _make_cloud_queue,
     _make_player,
     _make_queue_item,
 )
@@ -76,8 +78,9 @@ def _make_speaker(
     queue = mass.player_queues.queue
     queue.crossfade_enabled = False
     queue.overlay_enabled = False
-    mass.streams.resolve_stream_url = MethodType(StreamsController.resolve_stream_url, mass.streams)
-    mass.streams._station_is_lossy = MethodType(StreamsController._station_is_lossy, mass.streams)
+    mass.streams._lossy_sources = {}
+    for name in ("resolve_stream_url", "_source_is_lossy"):
+        setattr(mass.streams, name, MethodType(getattr(StreamsController, name), mass.streams))
     player._provider = MagicMock()
     player._provider.mass = mass
     group = MagicMock()
@@ -515,3 +518,83 @@ async def test_a_track_started_from_a_playing_radio_stream_loads_the_cloud_queue
     assert player.cloud_queue_id == QUEUE_ID
     assert player._flow_queue_id is None
     assert player._queue_session_id == "loaded-session"
+
+
+@pytest.mark.parametrize("media_type", [MediaType.PODCAST_EPISODE, MediaType.AUDIOBOOK])
+@pytest.mark.parametrize(
+    ("playback_quality", "source", "extension", "content_type", "policies"),
+    [
+        # a lossy source goes out as an MP3 file, whatever the playback quality of the speaker
+        (None, ContentType.MP3, "mp3", "audio/mpeg", {"canSeek": True}),
+        ("lossless_compressed", ContentType.MP3, "mp3", "audio/mpeg", {"canSeek": True}),
+        # a lossless one in the playback quality
+        (None, ContentType.FLAC, "wav", "audio/wav", {"canSeek": True}),
+        ("lossless_compressed", ContentType.FLAC, "flac", "audio/flac", None),
+    ],
+)
+async def test_an_episode_or_audiobook_in_the_cloud_queue_follows_its_source(
+    monkeypatch: pytest.MonkeyPatch,
+    media_type: MediaType,
+    playback_quality: str | None,
+    source: ContentType,
+    extension: str,
+    content_type: str,
+    policies: dict[str, bool] | None,
+) -> None:
+    """The speaker is told the codec of an episode or audiobook with the item of its window."""
+    player, _ = _make_speaker(monkeypatch, playback_quality)
+    _set_queue(player, media_type)
+    queue_item = cast("Any", player.mass.player_queues).items[0]
+    queue_item.media_item = MagicMock(media_type=media_type, uri="library://item/0")
+    queue_item.streamdetails = StreamDetails(
+        provider="podcastfeed",
+        item_id="item0",
+        audio_format=AudioFormat(content_type=source),
+        media_type=media_type,
+        stream_type=StreamType.HTTP,
+        path="http://podcast.example.com/item0",
+        duration=180,
+        allow_seek=True,
+    )
+    # the item that starts: its source is open and told how long its audio is
+    queue_item.streamdetails.buffer = AudioBuffer(
+        AudioFormat(content_type=ContentType.PCM_S16LE, sample_rate=44100, bit_depth=16)
+    )
+    queue_item.streamdetails.buffer.source_length_read = True
+
+    await player.play_media(_media(media_type))
+    window = await player.build_cloud_queue_window(None)
+    item = _make_cloud_queue()._parse_sonos_queue_item(player, window.items[0], "item0@0")
+
+    assert window.items[0].uri.endswith(f"/pos/0/{player.protocol_id}.{extension}")
+    assert item["track"]["contentType"] == content_type
+    assert item.get("policies") == policies
+
+
+async def test_an_episode_that_is_up_next_is_told_as_an_mp3_file_before_its_source_is_open(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The item of the window names what the request for its audio is expected to get."""
+    player, _ = _make_speaker(monkeypatch)
+    _set_queue(player, MediaType.TRACK, MediaType.PODCAST_EPISODE)
+    episode = cast("Any", player.mass.player_queues).items[1]
+    episode.media_item = MagicMock(media_type=MediaType.PODCAST_EPISODE, uri="library://item/1")
+    # as a podcast feed gives it: its codec and its length come with the source, once open
+    episode.streamdetails = StreamDetails(
+        provider="podcastfeed",
+        item_id="item1",
+        audio_format=AudioFormat(content_type=ContentType.UNKNOWN),
+        media_type=MediaType.PODCAST_EPISODE,
+        stream_type=StreamType.HTTP,
+        path="http://podcast.example.com/item1",
+        duration=180,
+        allow_seek=True,
+    )
+
+    await player.play_media(_media(MediaType.TRACK))
+    window = await player.build_cloud_queue_window(None)
+    item = _make_cloud_queue()._parse_sonos_queue_item(player, window.items[1], "item1@1")
+
+    assert window.items[1].uri.endswith(f"/pos/1/{player.protocol_id}.mp3")
+    assert item["track"]["contentType"] == "audio/mpeg"
+    assert item.get("policies") == {"canSeek": True}

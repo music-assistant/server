@@ -204,6 +204,7 @@ async def test_a_power_that_is_back_twice_leaves_one_connection(
     await speaker.on_detach()
 
 
+@pytest.mark.usefixtures("virtual_clock")
 @pytest.mark.parametrize("answer", ["the port does not answer", "the connect fails"])
 async def test_a_speaker_that_does_not_answer_yet_is_tried_again_soon(
     timer_mass: MusicAssistant, answer: str
@@ -227,6 +228,7 @@ async def test_a_speaker_that_does_not_answer_yet_is_tried_again_soon(
     assert retry.when() - timer_mass.loop.time() == pytest.approx(5, abs=0.5)
 
 
+@pytest.mark.usefixtures("virtual_clock")
 async def test_a_speaker_whose_connect_is_ended_before_it_answers_is_tried_again_soon(
     timer_mass: MusicAssistant,
 ) -> None:
@@ -247,6 +249,7 @@ async def test_a_speaker_whose_connect_is_ended_before_it_answers_is_tried_again
     assert retry.when() - timer_mass.loop.time() == pytest.approx(5, abs=0.5)
 
 
+@pytest.mark.usefixtures("virtual_clock")
 async def test_a_restore_that_is_ended_while_the_old_connection_closes_leaves_a_retry(
     timer_mass: MusicAssistant,
 ) -> None:

@@ -2,24 +2,35 @@
 
 from __future__ import annotations
 
+import asyncio
 from typing import cast
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from music_assistant_models.enums import MediaType, VolumeNormalizationMode
+from music_assistant_models.enums import ContentType, MediaType, VolumeNormalizationMode
+from music_assistant_models.media_items import AudioFormat
 
 from music_assistant.constants import CONF_LOG_LEVEL
-from music_assistant.controllers.streams.audio_analysis import PROVIDER_LOUDNESS_DOMAIN
+from music_assistant.controllers.streams.audio_analysis import (
+    PROVIDER_LOUDNESS_DOMAIN,
+    AudioAnalysisController,
+)
+from music_assistant.controllers.streams.audio_buffer import AudioBuffer
 from music_assistant.helpers.datetime import utc
 from music_assistant.models.audio_analysis import AudioAnalysisData, AudioAnalysisError
 from music_assistant.models.audio_analysis_provider import AnalysisSessionData
 from music_assistant.providers.loudness_analysis.provider import (
     CONF_WRITE_REPLAYGAIN_TAGS,
     DECODE_FAILURE_RETRY_DELAY,
+    MAX_DURATION_SECONDS,
     MIN_DURATION_SECONDS,
     LoudnessAnalysisProvider,
     LoudnessSessionData,
     _parse_ebur128_metrics,
+)
+
+PCM_FORMAT = AudioFormat(
+    content_type=ContentType.PCM_S16LE, sample_rate=8000, bit_depth=16, channels=1
 )
 
 
@@ -519,3 +530,183 @@ async def test_start_analysis_proceeds_when_no_provider_loudness(
 
     assert result is True
     assert "session-gate-proceed" in provider._data
+
+
+# ---------------------------------------------------------------------------
+# storing at the cap
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_process_pcm_chunk_stores_the_measurement_at_the_cap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An item longer than the cap is stored once the cap is reached, not at its end."""
+    provider = _make_provider()
+    provider.available = True
+    session_data, streamdetails = _make_session_data()
+    session_data.chunks_received = MAX_DURATION_SECONDS - 1
+    provider._data["sess"] = session_data
+    provider._sessions["sess"] = AnalysisSessionData(
+        streamdetails=streamdetails, audio_format=MagicMock()
+    )
+    monkeypatch.setattr(
+        "music_assistant.providers.loudness_analysis.provider._parse_ebur128_metrics",
+        lambda _log: (-14.5, 7.2, -1.2),
+    )
+    ffmpeg = cast("MagicMock", session_data.ffmpeg)
+
+    await provider.process_pcm_chunk("sess", b"\x00" * 16)
+
+    set_analysis = cast("AsyncMock", provider.mass.streams.audio_analysis.set_audio_analysis)
+    set_analysis.assert_awaited_once()
+    assert set_analysis.call_args.kwargs["analysis"].loudness_integrated == -14.5
+    # the rest of the stream reaches no session any more
+    await provider.process_pcm_chunk("sess", b"\x00" * 16)
+    assert ffmpeg.write.await_count == 1
+    await provider.finalize("sess")
+    set_analysis.assert_awaited_once()
+
+
+def _wire_playback_analysis(
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[AudioAnalysisController, LoudnessAnalysisProvider, AsyncMock]:
+    """Return a controller and a loudness provider that measure a playback buffer together."""
+    provider = _make_provider()
+    provider.available = True
+    mass = cast("MagicMock", provider.mass)
+    mass.create_task = MagicMock(side_effect=asyncio.ensure_future)
+    mass.get_providers = MagicMock(return_value=[provider])
+    mass.get_provider = MagicMock(return_value=provider)
+    streams = MagicMock()
+    streams.mass = mass
+    controller = AudioAnalysisController(streams)
+    controller._database_ready = True
+
+    ffmpeg = MagicMock()
+    for method in ("start", "write", "write_eof", "wait", "close"):
+        setattr(ffmpeg, method, AsyncMock())
+    ffmpeg.closed = False
+    ffmpeg.log_history = []
+    monkeypatch.setattr(
+        "music_assistant.providers.loudness_analysis.provider.FFMpeg",
+        MagicMock(return_value=ffmpeg),
+    )
+    monkeypatch.setattr(
+        "music_assistant.providers.loudness_analysis.provider._parse_ebur128_metrics",
+        lambda _log: (-19.0, 4.0, -3.0),
+    )
+    return controller, provider, mass.streams.audio_analysis.set_audio_analysis
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("media_type", "duration"),
+    [
+        (MediaType.PODCAST_EPISODE, 3600),
+        (MediaType.AUDIOBOOK, 36000),
+        (MediaType.RADIO, None),
+    ],
+)
+async def test_measurement_is_stored_from_a_start_in_the_middle(
+    monkeypatch: pytest.MonkeyPatch, media_type: MediaType, duration: int | None
+) -> None:
+    """Radio, episodes and audiobooks are stored after the cap from wherever playback starts."""
+    controller, _provider, set_analysis = _wire_playback_analysis(monkeypatch)
+    streamdetails = MagicMock()
+    streamdetails.media_type = media_type
+    streamdetails.uri = f"test://{media_type.value}/1"
+    streamdetails.item_id = "1"
+    streamdetails.provider = "test_provider"
+    streamdetails.duration = duration
+    streamdetails.queue_id = "queue-1"
+    streamdetails.loudness = None
+    streamdetails.volume_normalization_mode = VolumeNormalizationMode.DYNAMIC
+    audio_buffer = AudioBuffer(PCM_FORMAT)
+    audio_buffer.max_size_seconds = MAX_DURATION_SECONDS + 10
+    # playback starts half an hour into the item (a station has no position of its own)
+    audio_buffer._discarded_chunks = 0 if duration is None else 1800
+
+    await controller.start_analysis(audio_buffer, streamdetails)
+    # the stream never ends cleanly: the listener stops after the cap
+    for _ in range(MAX_DURATION_SECONDS):
+        await audio_buffer._put(b"\x00" * PCM_FORMAT.pcm_sample_size)
+    for _ in range(100):
+        if set_analysis.await_count:
+            break
+        await asyncio.sleep(0.01)
+    await audio_buffer.clear()
+
+    set_analysis.assert_awaited_once()
+    assert set_analysis.call_args.kwargs["media_type"] == media_type
+    assert set_analysis.call_args.kwargs["analysis"].loudness_integrated == -19.0
+
+
+@pytest.mark.asyncio
+async def test_stored_measurement_is_not_measured_again_from_the_middle(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A stored measurement (from a clean end or the cap) is never replaced by a partial one."""
+    controller, provider, set_analysis = _wire_playback_analysis(monkeypatch)
+    cast(
+        "AsyncMock", provider.mass.streams.audio_analysis.get_audio_analysis_version
+    ).return_value = provider.analysis_version
+    streamdetails = MagicMock()
+    streamdetails.media_type = MediaType.PODCAST_EPISODE
+    streamdetails.uri = "test://episode/1"
+    streamdetails.duration = 3600
+    streamdetails.volume_normalization_mode = VolumeNormalizationMode.DYNAMIC
+    audio_buffer = AudioBuffer(PCM_FORMAT)
+    audio_buffer._discarded_chunks = 1800
+
+    await controller.start_analysis(audio_buffer, streamdetails)
+
+    assert not controller._active_sessions
+    assert not provider._data
+    set_analysis.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("session_end", "tag_written"), [("finalize", True), ("cancel", False)])
+async def test_replaygain_tag_waits_for_the_end_of_a_session_stored_at_the_cap(
+    monkeypatch: pytest.MonkeyPatch, session_end: str, tag_written: bool
+) -> None:
+    """
+    The tag of a session stored at the cap is written only once its file was read to the end.
+
+    A cancelled session (stopped, or seeked away while another stream may read the same file)
+    keeps its stored measurement but writes no tag.
+    """
+    provider = _make_loudness_provider(write_replaygain_tags=True)
+    provider.available = True
+    set_analysis = AsyncMock()
+    cast("MagicMock", provider.mass).streams.audio_analysis.set_audio_analysis = set_analysis
+    session_data, streamdetails = _make_session_data()
+    streamdetails.path = "/books/long.m4b"
+    session_data.chunks_received = MAX_DURATION_SECONDS - 1
+    provider._data["sess"] = session_data
+    provider._sessions["sess"] = AnalysisSessionData(
+        streamdetails=streamdetails, audio_format=MagicMock()
+    )
+    monkeypatch.setattr(
+        "music_assistant.providers.loudness_analysis.provider._parse_ebur128_metrics",
+        lambda _log: (-14.0, 7.2, -1.2),
+    )
+    write_mock = AsyncMock(return_value=True)
+    monkeypatch.setattr(
+        "music_assistant.providers.loudness_analysis.provider.write_replaygain_track_gain",
+        write_mock,
+    )
+
+    await provider.process_pcm_chunk("sess", b"\x00" * 16)
+
+    set_analysis.assert_awaited_once()
+    write_mock.assert_not_awaited()
+
+    await getattr(provider, session_end)("sess")
+
+    if tag_written:
+        write_mock.assert_awaited_once_with("/books/long.m4b", -4.0)
+    else:
+        write_mock.assert_not_awaited()
+    assert not provider._held_tags

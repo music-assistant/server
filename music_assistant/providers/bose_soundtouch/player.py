@@ -225,7 +225,11 @@ class BoseSoundTouchPlayer(PlayerProtocol):
             await self.avt.stop()
             await self.avt.set_url(media)
             await self.avt.play()
+            self._attr_current_media = media
+            self._attr_elapsed_time = 0
+            self._attr_elapsed_time_last_updated = time.time()
             self._attr_poll_interval = PLAYBACK_POLL_INTERVAL
+        self.update_state()
 
     async def stop(self) -> None:
         """Stop command."""

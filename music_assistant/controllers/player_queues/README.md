@@ -62,7 +62,8 @@ and the targets for playback, and coordinates with several sibling controllers:
   and pre-loading items, and provides the audio-buffer primitive. It also drives next-track buffer
   warming: near the end of the item being streamed, or once a realtime source has delivered all
   of its audio, it calls back into the queue controller to prepare the audio buffer of the item
-  that follows the streamed one.
+  that follows the streamed one. Once a realtime source nears the end of its item, it has the
+  queue controller hint the item that follows to that source, which can play it on gaplessly.
 - **Config Controller (`mass.config`)** — supplies this controller's own core config values
   (default enqueue options and selection modes), read back at enqueue time.
 - **Cache Controller (`mass.cache`)** — persists and restores each queue's `PlayerQueueData` (its
@@ -422,9 +423,9 @@ the next episode/book → appended `QueueItem`s.
 
 ## Smart Shuffle and Smart Fades Ordering
 
-When the option is enabled and Smart crossfade is active, Smart Shuffle can use the analysis Smart
-Fades already has to improve the order of upcoming tracks. Recency stays in charge and no new tracks
-are selected.
+When Smart crossfade is active, Smart Shuffle uses the analysis Smart Fades already has to improve
+the order of upcoming tracks. There is no separate setting for it. Recency stays in charge and no
+new tracks are selected.
 
 In Normal Mode, MA leaves the current/buffered part of the queue alone and reorders only the future
 part it already considers safe to move, one batch of `SMART_FADE_ORDERING_BATCH` tracks at a time
@@ -468,6 +469,18 @@ track that is reached, never one per track of the list for a single play request
 looked up it is on no music source: it still counts as enqueueable
 (`helpers.can_be_enqueued`), seeds no similar-tracks refill, and a queue that holds one can
 not be saved as a playlist.
+
+A playlist entry its own service lists but can not play (every copy flagged unavailable, as a
+region-blocked track or every catalogue track on a free iHeartRadio account) goes onto the queue
+only when it may play from elsewhere (`ResolvedItem.look_up_when_played`): the library has a copy
+of the same song the playback user can play, or a streaming service the streams controller would
+search for it at stream time has not recently found nothing for it (see its README). The enqueue
+check reads no music service, only the library and the remembered misses, and looks at the same
+service accounts that search would use. When the queue loads such an entry, a database row the
+track already has is used as for any track, else that library copy is swapped in; otherwise the
+streams controller searches for it when it selects the stream. An entry whose service is merely
+unreachable, or that every service it would be searched on had no match for, is left out. Radio
+seeds, autoplay and the managed pool leave all such entries out.
 
 ## Queue Item Origin
 
@@ -514,6 +527,19 @@ of the album's sources lists. The source is chosen at enqueue time, so a changed
 applies to the albums queued after it; only `best_quality_per_track` also reaches the albums
 already queued, as it ignores their pins at playback. The upgrade threshold is applied at
 playback, so it reaches them as well.
+
+An album with nothing to play whose own sources give it, or every track it lists, as unplayable
+(a catalogue album on a free account, a region-blocked album) is linked to the same album on
+another streaming service (`AlbumsController.link_playable_copy`) and then played from it. The
+other streaming services the playback user may play from are searched in turn, their own accounts
+first and one account per service, with the strict match the library links albums with; the
+first service that has the album wins. Its copy is stored as a mapping on the album's database
+row (`store_found_copies`), which is created outside the library and without a media item event
+for an album that has none, so the album's playback listing lists it from then on and playing the
+album again searches nothing. A service found not to have the album is not searched for it again
+for a week. A source that is merely not loaded does not count as unplayable, and only an album
+played on its own is searched for, never the albums of an artist, genre or folder, nor an album
+that plays only its library tracks.
 
 Data flow: media item → `ResolvedItem`s with their origin → `QueueItem.origin` → the pinned copy
 first when the stream is selected.
@@ -623,6 +649,11 @@ does not hold is refused by `check_playback_method`, with an error that names th
 the player whose settings hold it (the leader, for a group); switching off always works. A provider
 refuses its own features through it too, with texts of its own. A queue that has crossfade on where
 it cannot play keeps the setting and plays without crossfade.
+
+The queue's `crossfade_available` tells clients whether switching crossfade on would be accepted,
+by the same rule. It is derived at runtime, not cached, and refreshed (with a queue update when it
+changes) on every update of the queue's player and whenever a player config is saved, which covers
+a changed playback method of a group's leader.
 
 ## Future Direction
 

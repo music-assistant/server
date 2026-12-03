@@ -169,7 +169,7 @@ def test_sample_rates_are_chosen_per_room() -> None:
 
 def test_a_room_plays_the_rates_chosen_for_it() -> None:
     """The player declares no rates of its own, so the room's sample rate setting applies."""
-    assert _host_room_player().supported_sample_rates is None
+    assert _host_room_player().declares_supported_sample_rates is False
 
 
 def test_continuous_stream_is_the_default_playback_method() -> None:
@@ -187,9 +187,9 @@ def test_a_room_fetches_files() -> None:
     assert _flow_player().fetches_files is True
 
 
-def test_a_room_plays_flac_by_default() -> None:
-    """Only WAV and MP3 are files, so a room gets none until its user picks such a quality."""
-    assert _flow_player().output_codec is ContentType.FLAC
+def test_a_room_plays_wav_by_default() -> None:
+    """A room starts on the lossless uncompressed level, which is a file when it plays per track."""
+    assert _flow_player().output_codec is ContentType.WAV
 
 
 def test_near_track_end() -> None:

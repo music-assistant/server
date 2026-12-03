@@ -10,8 +10,15 @@ from unittest.mock import AsyncMock, MagicMock, call
 
 import pytest
 from aiosonos.exceptions import FailedCommand
-from music_assistant_models.enums import CrossfadeMode, MediaType, PlaybackState, RepeatMode
+from music_assistant_models.enums import (
+    ContentType,
+    CrossfadeMode,
+    MediaType,
+    PlaybackState,
+    RepeatMode,
+)
 from music_assistant_models.errors import InvalidDataError
+from music_assistant_models.media_items import AudioFormat
 from music_assistant_models.player import PlayerMedia
 from music_assistant_models.player_queue import PlayerQueue
 from music_assistant_models.queue_item import QueueItem
@@ -20,7 +27,7 @@ from music_assistant.constants import CONF_PLAYBACK_QUALITY
 from music_assistant.controllers.player_queues import PlayerQueuesController
 from music_assistant.controllers.player_queues.state import PlayerQueueData
 from music_assistant.controllers.streams import StreamsController
-from music_assistant.models.player import Player
+from music_assistant.models.player import DeviceInfo, Player
 from music_assistant.providers.sonos.cloud_queue import SonosCloudQueue, _requested_max
 from music_assistant.providers.sonos.const import PLAYBACK_STATE_MAP
 from music_assistant.providers.sonos.player import SonosPlayer, SonosQueueWindow
@@ -51,6 +58,10 @@ class _FakeQueues:
     def get(self, queue_id: str) -> MagicMock | None:
         """Return the queue for the given id."""
         return self.queue if queue_id == QUEUE_ID else None
+
+    def queue_data_or_none(self, queue_id: str) -> None:
+        """Return no record of the queue: it plays in no session."""
+        return
 
     def index_by_id(self, queue_id: str, item_id: str) -> int | None:
         """Return the index of the item with the given id."""
@@ -99,11 +110,26 @@ def _make_player(items: list[QueueItem], current_index: int = 0) -> tuple[SonosP
     mass.streams.mass = mass
     mass.streams.get_crossfade_mode.return_value = CrossfadeMode.DISABLED
     mass.streams.audio.fade_into_pending.return_value = False
-    mass.streams.serves_as_file = MethodType(StreamsController.serves_as_file, mass.streams)
+    mass.streams._file_choices = {}
+    mass.streams._lossy_sources = {}
+    mass.streams.audio.item_output_format.return_value = AudioFormat(
+        content_type=ContentType.WAV, sample_rate=44100, bit_depth=16
+    )
+    for name in (
+        "serves_as_file",
+        "_can_be_file",
+        "_fades_into_next_item",
+        "_plays_again_with_its_mixes",
+        "_fits_in_file",
+        "_file_choice",
+        "_source_is_lossy",
+    ):
+        setattr(mass.streams, name, MethodType(getattr(StreamsController, name), mass.streams))
     player = SonosPlayer.__new__(SonosPlayer)
     # a speaker as it comes: every setting at its default
     player._config = MagicMock()
     player._config.get_value = MagicMock(side_effect=lambda _key, default=None: default)
+    player._attr_device_info = DeviceInfo(model="Era 100", manufacturer="Sonos")
     player.mass = mass
     player.logger = logging.getLogger("test.sonos.cloud_queue")
     player._protocol_id = "sonos_player"
@@ -757,6 +783,32 @@ async def test_only_a_track_served_as_a_file_allows_a_seek(
     body = json.loads(response.text or "{}")
     assert [item["id"] for item in body["items"]] == ["track0@0", "radio0@0"]
     assert [item.get("policies") for item in body["items"]] == policies
+
+
+async def test_an_audiobook_served_as_a_file_allows_a_seek() -> None:
+    """Test the speaker may seek in an audiobook it gets as a file."""
+    player, _ = _make_player([_make_media_queue_item("book0", MediaType.AUDIOBOOK)])
+    request = MagicMock()
+    request.query = {"itemId": "book0@0"}
+
+    response = await _make_cloud_queue()._handle_sonos_queue_itemwindow(player, request)
+
+    body = json.loads(response.text or "{}")
+    assert [item.get("policies") for item in body["items"]] == [{"canSeek": True}]
+
+
+async def test_an_audiobook_too_long_for_a_wav_file_allows_no_seek() -> None:
+    """Test the speaker may not seek in an audiobook whose WAV file would pass 4 GiB."""
+    book = _make_media_queue_item("book0", MediaType.AUDIOBOOK)
+    book.duration = 7 * 3600
+    player, _ = _make_player([book])
+    request = MagicMock()
+    request.query = {"itemId": "book0@0"}
+
+    response = await _make_cloud_queue()._handle_sonos_queue_itemwindow(player, request)
+
+    body = json.loads(response.text or "{}")
+    assert [item.get("policies") for item in body["items"]] == [None]
 
 
 @pytest.mark.parametrize(
@@ -1498,6 +1550,7 @@ async def test_another_http_error_is_still_reported(caplog: pytest.LogCaptureFix
     assert "reported 500 (http)" in caplog.text
 
 
+@pytest.mark.usefixtures("virtual_clock")
 @pytest.mark.parametrize(
     ("woken", "playing", "expect_nudge"),
     [(True, False, True), (True, True, False), (False, False, False)],
