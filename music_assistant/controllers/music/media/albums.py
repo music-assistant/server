@@ -886,7 +886,7 @@ class AlbumsController(MediaControllerBase[Album]):
         as the library links albums, the playback user's own services first, until one has it.
         Its copy is added to the album's database row, which is created outside the library for
         an album that has none. A service found not to have the album is not searched for it
-        again for a day.
+        again for a week.
 
         :param album: The album, as its own service lists it or as the library holds it.
         :param allowed: The provider instances that may serve the playback, None for all.

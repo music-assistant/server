@@ -51,7 +51,7 @@ LISTED_EXTERNAL_ITEM_CACHE_EXPIRATION: Final[int] = 30 * 24 * 3600
 # the albums a streaming service was found not to have a playable copy of
 CACHE_CATEGORY_MISSING_ALBUM_COPIES: Final[int] = 14
 # how long that service is not searched again for the album
-MISSING_ALBUM_COPY_CACHE_EXPIRATION: Final[int] = 24 * 3600
+MISSING_ALBUM_COPY_CACHE_EXPIRATION: Final[int] = 7 * 24 * 3600
 # how long an assembled listing is served without asking the providers again
 LISTING_CACHE_EXPIRATION: Final[int] = 15 * 60
 # a browse folder can show what is live right now, so it is kept just long enough to page
