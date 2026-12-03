@@ -98,7 +98,7 @@ class HomeAssistantPlayer(PlayerProtocol):
             self._attr_device_info.add_identifier(IdentifierType.UUID, entity_registry_id)
         self._attr_playback_state = StateMap.get(hass_state["state"], PlaybackState.IDLE)
         # Work out supported features
-        # no ENQUEUE: hass media players are a hot mess so play it safe and always use flow mode
+        # no ENQUEUE: hass media players are a hot mess so play it safe and default to flow mode
         self._attr_supported_features = {PlayerFeature.PLAY_MEDIA}
         hass_supported_features = parse_supported_features(
             hass_state["attributes"].get("supported_features"), protocol_id, self.logger

@@ -1400,8 +1400,8 @@ async def test_provider_selects_player_model_from_device_identity(
 
     with (
         patch(
-            "music_assistant.providers.airplay.provider.get_primary_ip_address_from_zeroconf",
-            return_value="192.168.1.10",
+            "music_assistant.providers.airplay.provider.get_ip_addresses_from_zeroconf",
+            return_value=["192.168.1.10"],
         ),
         patch(
             "music_assistant.providers.airplay.provider.get_model_info",
@@ -1456,8 +1456,8 @@ async def test_apple_device_setup_attaches_discovered_companion_service() -> Non
 
     with (
         patch(
-            "music_assistant.providers.airplay.provider.get_primary_ip_address_from_zeroconf",
-            return_value="fd00::10",
+            "music_assistant.providers.airplay.provider.get_ip_addresses_from_zeroconf",
+            return_value=["fd00::10"],
         ),
         patch(
             "music_assistant.providers.airplay.provider.get_model_info",
@@ -1618,8 +1618,8 @@ async def test_generic_device_setup_skips_control_discovery() -> None:
 
     with (
         patch(
-            "music_assistant.providers.airplay.provider.get_primary_ip_address_from_zeroconf",
-            return_value="192.168.1.10",
+            "music_assistant.providers.airplay.provider.get_ip_addresses_from_zeroconf",
+            return_value=["192.168.1.10"],
         ),
         patch(
             "music_assistant.providers.airplay.provider.get_model_info",

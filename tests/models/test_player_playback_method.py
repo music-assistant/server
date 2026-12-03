@@ -6,7 +6,7 @@ import ast
 import logging
 from pathlib import Path
 from typing import Any
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, PropertyMock, patch
 
 import pytest
 from music_assistant_models.enums import PlayerFeature
@@ -15,14 +15,42 @@ import music_assistant.providers
 from music_assistant.constants import CONF_PLAYBACK_METHOD, PlaybackMethod
 from music_assistant.controllers.config.migrations import _migrate_flow_mode_to_playback_method
 from music_assistant.models.player_protocol import PlayerProtocol
+from music_assistant.providers._demo_player_provider.player import DemoPlayer
+from music_assistant.providers.airplay.control_player import AirPlayControlPlayer
+from music_assistant.providers.airplay.player import AirPlayPlayer, GenericAirPlayPlayer
+from music_assistant.providers.airplay.speaker import AirPlaySpeaker
+from music_assistant.providers.alexa import AlexaPlayer
+from music_assistant.providers.amplipi.player import AmpliPiZonePlayer
+from music_assistant.providers.bluesound.player import BluesoundPlayer
+from music_assistant.providers.bose_soundtouch.player import BoseSoundTouchPlayer
+from music_assistant.providers.chromecast.player import ChromecastPlayer
+from music_assistant.providers.dlna.player import DLNAPlayer
+from music_assistant.providers.fully_kiosk.player import FullyKioskPlayer
+from music_assistant.providers.hass_players.player import HomeAssistantPlayer
+from music_assistant.providers.heos.player import HeosPlayer
+from music_assistant.providers.mpd.player import MPDPlayer
 from music_assistant.providers.msx_bridge.player import MSXPlayer
+from music_assistant.providers.musiccast.player import MusicCastPlayer
 from music_assistant.providers.raumfeld.player import RaumfeldPlayer
+from music_assistant.providers.roku_media_assistant.player import MediaAssistantPlayer
+from music_assistant.providers.samsung_wam.player import WamPlayer
+from music_assistant.providers.sendspin.multi_channel import SendspinMultiChannelPlayer
+from music_assistant.providers.sendspin.player import SendspinPlayer
+from music_assistant.providers.snapcast.player import SnapCastPlayer
+from music_assistant.providers.sonos.player import SonosPlayer
+from music_assistant.providers.sonos_s1.player import SonosPlayer as SonosS1Player
+from music_assistant.providers.squeezelite.player import SqueezelitePlayer
 from music_assistant.providers.sync_group.player import SyncGroupPlayer
 from music_assistant.providers.universal_group.player import UniversalGroupPlayer
+from music_assistant.providers.wiim.player import WiimPlayer
+from music_assistant.providers.yandex_station.player import YandexStationPlayer
 from tests.common import MockProtocol, MockProvider
 
 QUEUE_FEATURES = {PlayerFeature.PLAY_MEDIA, PlayerFeature.ENQUEUE}
 NO_QUEUE_FEATURES = {PlayerFeature.PLAY_MEDIA}
+TRACK_BY_TRACK = PlaybackMethod.TRACK_BY_TRACK
+PLAYER_QUEUE = PlaybackMethod.PLAYER_QUEUE
+CONTINUOUS = PlaybackMethod.CONTINUOUS
 
 
 class _RequiresFlowModeProtocol(PlayerProtocol):
@@ -104,17 +132,29 @@ def _raumfeld(stored: Any = None) -> Any:
     return room
 
 
+def _airplay(stored: Any = None) -> Any:
+    """
+    Return an AirPlay player with the given stored playback method.
+
+    :param stored: The stored playback method.
+    """
+    player = _protocol(AirPlayPlayer, stored)
+    # a device that carries no set of speakers, which reports its own features
+    player.airplay_discovery_info = None
+    return player
+
+
 @pytest.mark.parametrize(
     ("protocol", "methods", "default"),
     [
         (
             _protocol(PlayerProtocol, features=QUEUE_FEATURES),
-            {PlaybackMethod.PLAYER_QUEUE, PlaybackMethod.CONTINUOUS},
+            {PlaybackMethod.TRACK_BY_TRACK, PlaybackMethod.PLAYER_QUEUE, PlaybackMethod.CONTINUOUS},
             PlaybackMethod.PLAYER_QUEUE,
         ),
         (
             _protocol(PlayerProtocol, features=NO_QUEUE_FEATURES),
-            {PlaybackMethod.CONTINUOUS},
+            {PlaybackMethod.TRACK_BY_TRACK, PlaybackMethod.CONTINUOUS},
             PlaybackMethod.CONTINUOUS,
         ),
         (
@@ -129,7 +169,7 @@ def _raumfeld(stored: Any = None) -> Any:
         ),
         (
             _raumfeld(),
-            {PlaybackMethod.PLAYER_QUEUE, PlaybackMethod.CONTINUOUS},
+            {PlaybackMethod.TRACK_BY_TRACK, PlaybackMethod.PLAYER_QUEUE, PlaybackMethod.CONTINUOUS},
             PlaybackMethod.CONTINUOUS,
         ),
         (
@@ -172,6 +212,180 @@ def test_methods_and_default_per_kind_of_protocol(
     assert protocol.playback_method is default
 
 
+# every protocol class that ships and plays media, with the features it reports, the methods it
+# offers and its default
+_SHIPPING: list[Any] = [
+    pytest.param(AirPlayPlayer, NO_QUEUE_FEATURES, {CONTINUOUS}, CONTINUOUS, id="airplay"),
+    pytest.param(
+        GenericAirPlayPlayer, NO_QUEUE_FEATURES, {CONTINUOUS}, CONTINUOUS, id="airplay_generic"
+    ),
+    pytest.param(AirPlaySpeaker, NO_QUEUE_FEATURES, {CONTINUOUS}, CONTINUOUS, id="airplay_speaker"),
+    pytest.param(
+        AirPlayControlPlayer, NO_QUEUE_FEATURES, {CONTINUOUS}, CONTINUOUS, id="airplay_control"
+    ),
+    pytest.param(AlexaPlayer, NO_QUEUE_FEATURES, {CONTINUOUS}, CONTINUOUS, id="alexa"),
+    pytest.param(AmpliPiZonePlayer, NO_QUEUE_FEATURES, {CONTINUOUS}, CONTINUOUS, id="amplipi"),
+    pytest.param(
+        BluesoundPlayer,
+        NO_QUEUE_FEATURES,
+        {TRACK_BY_TRACK, CONTINUOUS},
+        TRACK_BY_TRACK,
+        id="bluesound",
+    ),
+    pytest.param(
+        BoseSoundTouchPlayer,
+        NO_QUEUE_FEATURES,
+        {TRACK_BY_TRACK, CONTINUOUS},
+        CONTINUOUS,
+        id="bose_soundtouch",
+    ),
+    pytest.param(
+        ChromecastPlayer,
+        QUEUE_FEATURES,
+        {TRACK_BY_TRACK, PLAYER_QUEUE, CONTINUOUS},
+        PLAYER_QUEUE,
+        id="chromecast",
+    ),
+    pytest.param(
+        DLNAPlayer,
+        QUEUE_FEATURES,
+        {TRACK_BY_TRACK, PLAYER_QUEUE, CONTINUOUS},
+        PLAYER_QUEUE,
+        id="dlna_takes_a_next_track",
+    ),
+    pytest.param(
+        DLNAPlayer,
+        NO_QUEUE_FEATURES,
+        {TRACK_BY_TRACK, CONTINUOUS},
+        CONTINUOUS,
+        id="dlna_takes_no_next_track",
+    ),
+    pytest.param(
+        FullyKioskPlayer,
+        NO_QUEUE_FEATURES,
+        {TRACK_BY_TRACK, CONTINUOUS},
+        CONTINUOUS,
+        id="fully_kiosk",
+    ),
+    pytest.param(
+        HomeAssistantPlayer,
+        NO_QUEUE_FEATURES,
+        {TRACK_BY_TRACK, CONTINUOUS},
+        CONTINUOUS,
+        id="hass_players",
+    ),
+    pytest.param(
+        HeosPlayer, NO_QUEUE_FEATURES, {TRACK_BY_TRACK, CONTINUOUS}, CONTINUOUS, id="heos"
+    ),
+    pytest.param(MPDPlayer, NO_QUEUE_FEATURES, {TRACK_BY_TRACK, CONTINUOUS}, CONTINUOUS, id="mpd"),
+    pytest.param(
+        MSXPlayer, NO_QUEUE_FEATURES, {TRACK_BY_TRACK, CONTINUOUS}, TRACK_BY_TRACK, id="msx_bridge"
+    ),
+    pytest.param(
+        MusicCastPlayer,
+        QUEUE_FEATURES,
+        {TRACK_BY_TRACK, PLAYER_QUEUE, CONTINUOUS},
+        PLAYER_QUEUE,
+        id="musiccast",
+    ),
+    pytest.param(
+        RaumfeldPlayer,
+        QUEUE_FEATURES,
+        {TRACK_BY_TRACK, PLAYER_QUEUE, CONTINUOUS},
+        CONTINUOUS,
+        id="raumfeld",
+    ),
+    pytest.param(
+        MediaAssistantPlayer,
+        QUEUE_FEATURES,
+        {TRACK_BY_TRACK, PLAYER_QUEUE, CONTINUOUS},
+        PLAYER_QUEUE,
+        id="roku",
+    ),
+    pytest.param(WamPlayer, NO_QUEUE_FEATURES, {CONTINUOUS}, CONTINUOUS, id="samsung_wam"),
+    pytest.param(
+        SendspinPlayer,
+        NO_QUEUE_FEATURES,
+        {CONTINUOUS},
+        CONTINUOUS,
+        id="sendspin_legacy_clients_allowed",
+    ),
+    pytest.param(
+        SendspinPlayer,
+        QUEUE_FEATURES,
+        {PLAYER_QUEUE, CONTINUOUS},
+        PLAYER_QUEUE,
+        id="sendspin_legacy_clients_off",
+    ),
+    pytest.param(
+        SendspinMultiChannelPlayer,
+        QUEUE_FEATURES,
+        {PLAYER_QUEUE, CONTINUOUS},
+        PLAYER_QUEUE,
+        id="sendspin_multi_channel",
+    ),
+    pytest.param(SnapCastPlayer, NO_QUEUE_FEATURES, {CONTINUOUS}, CONTINUOUS, id="snapcast"),
+    pytest.param(SonosPlayer, QUEUE_FEATURES, {PLAYER_QUEUE, CONTINUOUS}, PLAYER_QUEUE, id="sonos"),
+    pytest.param(
+        SonosS1Player,
+        QUEUE_FEATURES,
+        {TRACK_BY_TRACK, PLAYER_QUEUE, CONTINUOUS},
+        PLAYER_QUEUE,
+        id="sonos_s1",
+    ),
+    pytest.param(
+        SqueezelitePlayer,
+        QUEUE_FEATURES,
+        {TRACK_BY_TRACK, PLAYER_QUEUE, CONTINUOUS},
+        PLAYER_QUEUE,
+        id="squeezelite",
+    ),
+    # a sync group follows its leader, see above
+    pytest.param(
+        SyncGroupPlayer,
+        NO_QUEUE_FEATURES,
+        {PLAYER_QUEUE, CONTINUOUS},
+        PLAYER_QUEUE,
+        id="sync_group_without_leader",
+    ),
+    pytest.param(
+        UniversalGroupPlayer, NO_QUEUE_FEATURES, {CONTINUOUS}, CONTINUOUS, id="universal_group"
+    ),
+    pytest.param(
+        WiimPlayer,
+        QUEUE_FEATURES,
+        {TRACK_BY_TRACK, PLAYER_QUEUE, CONTINUOUS},
+        PLAYER_QUEUE,
+        id="wiim",
+    ),
+    pytest.param(
+        YandexStationPlayer,
+        NO_QUEUE_FEATURES,
+        {TRACK_BY_TRACK, CONTINUOUS},
+        CONTINUOUS,
+        id="yandex_station",
+    ),
+    pytest.param(DemoPlayer, NO_QUEUE_FEATURES, {CONTINUOUS}, CONTINUOUS, id="demo"),
+]
+
+
+@pytest.mark.parametrize(("protocol_class", "features", "methods", "default"), _SHIPPING)
+def test_methods_and_default_of_every_player_that_ships(
+    protocol_class: type[PlayerProtocol],
+    features: set[PlayerFeature],
+    methods: set[PlaybackMethod],
+    default: PlaybackMethod,
+) -> None:
+    """Every player offers the methods it can do, and keeps the default it plays without a choice."""
+    protocol = _protocol(protocol_class)
+    # the features of some players depend on their device, here they are the ones it reports
+    with patch.object(
+        protocol_class, "supported_features", new_callable=PropertyMock, return_value=features
+    ):
+        assert protocol.playback_methods == methods
+        assert protocol.default_playback_method is default
+
+
 @pytest.mark.parametrize(
     ("stored", "method"),
     [
@@ -189,7 +403,8 @@ def test_playback_method_is_the_stored_one_the_protocol_offers(
     stored: Any, method: PlaybackMethod
 ) -> None:
     """A stored method the protocol cannot do falls back to its default."""
-    assert _protocol(PlayerProtocol, stored, QUEUE_FEATURES).playback_method is method
+    # a Sonos speaker is handed its next track, and leaves track by track out
+    assert _protocol(SonosPlayer, stored, QUEUE_FEATURES).playback_method is method
 
 
 def test_a_stored_method_falls_back_on_a_protocol_that_cannot_do_it() -> None:
@@ -265,14 +480,7 @@ _KINDS: list[tuple[str, Any, bool, bool, bool, str]] = [
         False,
         "sendspin",
     ),
-    (
-        "airplay",
-        lambda stored: _protocol(PlayerProtocol, stored, NO_QUEUE_FEATURES),
-        True,
-        False,
-        False,
-        "airplay",
-    ),
+    ("airplay", _airplay, True, False, False, "airplay"),
     ("universal_group", _universal_group, True, False, False, "universal_group"),
 ]
 

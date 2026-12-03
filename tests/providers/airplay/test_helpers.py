@@ -15,6 +15,7 @@ from music_assistant.providers.airplay.constants import (
 )
 from music_assistant.providers.airplay.helpers import (
     _CLI_BINARY_CHECK_TIMEOUT,
+    ReceiverInfo,
     SetKind,
     SetMembership,
     cli_clock_args,
@@ -26,7 +27,7 @@ from music_assistant.providers.airplay.helpers import (
     is_apple_device,
     is_apple_tv,
     parse_set_membership,
-    probe_audio_formats,
+    probe_receiver_info,
     serialize_txt_records,
     supports_airplay2,
     supports_companion_pairing,
@@ -235,22 +236,61 @@ async def test_get_cli_binary_raises_when_check_times_out(monkeypatch: pytest.Mo
         ({"deviceid": "AA:BB:CC:DD:EE:FF"}, False),
     ],
 )
-async def test_probe_audio_formats(info: dict[str, Any], expected_hires: bool) -> None:
+async def test_probe_receiver_info_formats(info: dict[str, Any], expected_hires: bool) -> None:
     """The advertised formats are read from the union of both /info stream tables."""
     mass = _mass_serving_info(info)
 
-    formats = await probe_audio_formats(mass, "10.0.0.5", 7000)
+    receiver = await probe_receiver_info(mass, "10.0.0.5", 7000)
 
-    assert bool(formats & (ALAC_44100_24 | ALAC_48000_24)) is expected_hires
+    assert bool(receiver.audio_formats & (ALAC_44100_24 | ALAC_48000_24)) is expected_hires
     mass.http_session.get.assert_called_once()
     assert mass.http_session.get.call_args.args[0] == "http://10.0.0.5:7000/info"
 
 
-async def test_probe_audio_formats_ipv6_address() -> None:
+async def test_probe_receiver_info_reads_the_device_id_from_the_same_answer() -> None:
+    """One /info answer tells both who the receiver is and the formats it advertises."""
+    mass = _mass_serving_info(
+        {
+            "deviceID": "AA:BB:CC:DD:EE:FF",
+            "supportedAudioFormatsExtended": {"bufferStream": [21]},
+        }
+    )
+
+    receiver = await probe_receiver_info(mass, "10.0.0.5", 7000)
+
+    assert receiver == ReceiverInfo(device_id="AA:BB:CC:DD:EE:FF", audio_formats=ALAC_48000_24)
+    mass.http_session.get.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "device_id",
+    [
+        # no deviceID at all
+        None,
+        "00:00:00:00:00:00",
+        "FF:FF:FF:FF:FF:FF",
+        "not-a-mac-address",
+        "AA:BB:CC:DD:EE",
+        0xAABBCCDDEEFF,
+    ],
+)
+async def test_probe_receiver_info_without_a_valid_device_id(device_id: Any) -> None:
+    """A receiver that names no valid MAC address as its id does not say who it is."""
+    info: dict[str, Any] = {"supportedAudioFormatsExtended": {"bufferStream": [21]}}
+    if device_id is not None:
+        info["deviceID"] = device_id
+    mass = _mass_serving_info(info)
+
+    receiver = await probe_receiver_info(mass, "10.0.0.5", 7000)
+
+    assert receiver == ReceiverInfo(device_id=None, audio_formats=ALAC_48000_24)
+
+
+async def test_probe_receiver_info_ipv6_address() -> None:
     """An IPv6 receiver address is bracketed for the request URL."""
     mass = _mass_serving_info({})
 
-    await probe_audio_formats(mass, "fe80::1", 7000)
+    await probe_receiver_info(mass, "fe80::1", 7000)
 
     assert mass.http_session.get.call_args.args[0] == "http://[fe80::1]:7000/info"
 
@@ -261,13 +301,19 @@ async def test_probe_audio_formats_ipv6_address() -> None:
         ClientError("unreachable"),
         TimeoutError,
         b"not-a-plist",
+        plistlib.dumps(["AA:BB:CC:DD:EE:FF"], fmt=plistlib.FMT_BINARY),
+        403,
         404,
     ],
 )
-async def test_probe_audio_formats_failures(response: Any) -> None:
-    """An unreachable, slow or nonsensical receiver reports no formats instead of raising."""
+async def test_probe_receiver_info_failures(response: Any) -> None:
+    """An unreachable, refusing or nonsensical receiver tells nothing instead of raising."""
     if isinstance(response, int):
-        mass = _mass_serving_info({}, status=response)
+        # the body of a refused request names an id and formats, which must not be taken
+        mass = _mass_serving_info(
+            {"deviceID": "AA:BB:CC:DD:EE:FF", "supportedFormats": {"audioStream": 1 << 21}},
+            status=response,
+        )
     elif isinstance(response, bytes):
         mass = _mass_serving_info({})
         mass.http_session.get.return_value.__aenter__.return_value.read = AsyncMock(
@@ -277,7 +323,9 @@ async def test_probe_audio_formats_failures(response: Any) -> None:
         mass = MagicMock()
         mass.http_session.get = MagicMock(side_effect=response)
 
-    assert await probe_audio_formats(mass, "10.0.0.5", 7000) == 0
+    assert await probe_receiver_info(mass, "10.0.0.5", 7000) == ReceiverInfo(
+        device_id=None, audio_formats=0
+    )
 
 
 def _mass_serving_info(info: dict[str, Any], status: int = 200) -> MagicMock:

@@ -822,6 +822,7 @@ class StreamsController(CoreController):
         """Handle logic after all core controllers have been set up."""
         # the music library migrations have moved any legacy analysis rows over by now
         await self._audio_analysis.setup_database()
+        self.mass.create_task(self._audio_analysis.seed_related_loudness())
         # the inbound half of a live announcement rides on the webserver: it is the only
         # one of the two servers that authenticates (and that browsers reach over https)
         self.live_announcements.setup()
@@ -3088,19 +3089,21 @@ class StreamsController(CoreController):
             crossfade_mode = self.get_crossfade_mode(queue)
         if (
             crossfade_mode != CrossfadeMode.DISABLED
-            and PlayerFeature.GAPLESS_PLAYBACK not in player.supported_features
+            and (refusal := _item_stream_mix_refusal(player)) is not None
         ):
             if crossfade_mode == CrossfadeMode.VOICE_OVER:
                 self.logger.debug(
-                    "Ignoring the tail overlap of %s: player %s does not play gapless",
+                    "Ignoring the tail overlap of %s: player %s %s",
                     queue_item.name,
                     player.display_name,
+                    refusal,
                 )
             else:
                 self.logger.debug(
-                    'Crossfade disabled: player %s does not play gapless, pick "Continuous '
-                    'stream" as its playback method to crossfade on this player',
+                    'Crossfade disabled: player %s %s, pick "Continuous stream" as its '
+                    "playback method to crossfade on this player",
                     player.display_name,
+                    refusal,
                 )
             crossfade_mode = CrossfadeMode.DISABLED
         return crossfade_mode
@@ -3696,7 +3699,7 @@ class StreamsController(CoreController):
         if player.requires_complete_files and (
             self.audio.fade_into_pending(queue.queue_id, queue_item.queue_item_id)
             or (
-                PlayerFeature.GAPLESS_PLAYBACK in player.supported_features
+                _item_stream_mix_refusal(player) is None
                 and self._fades_into_next_item(queue, queue_item)
             )
         ):
@@ -3978,6 +3981,22 @@ def _session_choices(
         return {}
     choices[queue_id] = (session_id, {})
     return choices[queue_id][1]
+
+
+def _item_stream_mix_refusal(player: PlayerProtocol) -> str | None:
+    """
+    Return why the stream of a single queue item does not mix its end into the next item.
+
+    None when it does: on a player that plays gapless, with a playback method that mixes item
+    boundaries.
+
+    :param player: The player that plays the item.
+    """
+    if PlayerFeature.GAPLESS_PLAYBACK not in player.supported_features:
+        return "does not play gapless"
+    if not player.mixes_item_boundaries:
+        return "does not mix tracks with its playback method"
+    return None
 
 
 def _request_queue_item_id(request: web.Request) -> str:

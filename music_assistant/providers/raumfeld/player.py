@@ -105,7 +105,7 @@ FLOW_QUEUE_LAG = 12
 # divergence (a seek, a stall) is still corrected promptly.
 POSITION_DRIFT_THRESHOLD = 1.0
 # The settings below only matter with flow mode switched off, where each queue item is
-# played as its own stream and the provider starts the next one itself.
+# played as its own stream. Queued on the player, the provider starts the next one itself.
 # How close (seconds) to the track's end counts as "near the end": both switches to the
 # fast poll and gates auto-advance, so a mid-track buffer stall can't pass for a finish.
 NEAR_END_WINDOW = 10
@@ -738,7 +738,8 @@ class RaumfeldPlayer(PlayerProtocol):
         In flow mode (the default) this is the whole queue as one continuous stream and MA
         advances the queue inside it, so this runs on the first play and again whenever MA
         restarts the flow (a seek, for example). With flow mode off it is one
-        queue item, and the provider starts the next one itself when this one finishes.
+        queue item. Queued on the player, the provider starts the next one itself when this
+        one finishes; track by track, the queue does.
         """
         self._drop_ended_external()
         if media.uri.startswith(EXTERNAL_URI_SCHEME):
@@ -760,7 +761,8 @@ class RaumfeldPlayer(PlayerProtocol):
             self.update_state()
             return
         self._mark_play_started()
-        # a new item supersedes the queued next one; MA enqueues the next after it again
+        # a new item supersedes the queued next one; queued on the player, MA enqueues the
+        # next after it again
         self._clear_next()
         self._clear_external()
         self._advance_armed = not self.flow_mode
@@ -1238,9 +1240,11 @@ class RaumfeldPlayer(PlayerProtocol):
                 self._near_end = _near_track_end(position)
 
         # With flow mode off each item is its own stream and nothing advances the queue on
-        # the device, so start the next item here - from the end watch, which catches the
-        # stop within a fraction of a second, or this poll as the fallback. (With flow mode
-        # on, MA advances the queue inside the flow and none of this is armed.)
+        # the device. Queued on the player, start the next item here - from the end watch,
+        # which catches the stop within a fraction of a second, or this poll as the
+        # fallback. Track by track nothing is queued: the queue starts the next item once
+        # the room reports the stop. (With flow mode on, MA advances the queue inside the
+        # flow and none of this is armed.)
         if self._advance_armed:
             if playing:
                 self._schedule_end_watch(position)
@@ -1248,8 +1252,8 @@ class RaumfeldPlayer(PlayerProtocol):
                 self._maybe_advance(playing, ended)
 
         # poll fast right after a play command so MA sees playback actually start, and in
-        # the final seconds of a track when this room advances the queue itself; a relaxed
-        # rate while it plays on, the slow rate when idle
+        # the final seconds of a track played as its own stream, so its end is seen at once;
+        # a relaxed rate while it plays on, the slow rate when idle
         recently_started = (time.time() - self._play_started_at) < STARTUP_POLL_WINDOW
         evented = (
             self._rendering_events

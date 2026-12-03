@@ -11,7 +11,7 @@ from music_assistant_models.errors import MusicAssistantError
 from music_assistant_models.player import DeviceInfo, PlayerMedia
 from propcache import under_cached_property as cached_property
 
-from music_assistant.constants import PlaybackQuality
+from music_assistant.constants import PlaybackMethod, PlaybackQuality
 from music_assistant.helpers.util import is_valid_mac_address
 from music_assistant.models.player_protocol import PlayableFormat, PlayerProtocol
 from music_assistant.providers.snapcast.constants import (
@@ -119,6 +119,11 @@ class SnapCastPlayer(PlayerProtocol):
     def default_playback_quality(self) -> PlaybackQuality:
         """Return the playback quality level of the codec of the built-in Snapserver."""
         return next(iter(self.playback_quality_codecs), super().default_playback_quality)
+
+    @property
+    def playback_methods(self) -> set[PlaybackMethod]:
+        """Return the playback methods, without track by track: the audio is one stream."""
+        return super().playback_methods - {PlaybackMethod.TRACK_BY_TRACK}
 
     @property
     def synced_to(self) -> str | None:

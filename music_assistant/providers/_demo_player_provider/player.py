@@ -85,18 +85,19 @@ class DemoPlayer(PlayerProtocol):
     def playback_methods(self) -> set[PlaybackMethod]:
         """Return the playback methods the player can play a queue with."""
         # OPTIONAL
-        # The default is the player queue (the next track is handed over ahead of time with
-        # enqueue_next_media) and the continuous stream for a player with
-        # PlayerFeature.ENQUEUE, else the continuous stream only. Override this when that
-        # does not fit your player, for example to offer PlaybackMethod.TRACK_BY_TRACK on a
-        # player without PlayerFeature.ENQUEUE: the queue then starts each next track once
-        # the player went idle at the end of the one before, so it must report its state and
-        # its position while it plays. A player that asks for each next track itself also
-        # overrides requests_next_item. The user picks one of these in the playback method
-        # setting; without a choice the player queue plays when offered, else the continuous
-        # stream: override default_playback_method for another default.
-        # This demo player takes no next track, so it plays a queue as one continuous stream.
-        return {PlaybackMethod.CONTINUOUS}
+        # Every player is offered track by track (PlaybackMethod.TRACK_BY_TRACK) and the
+        # continuous stream, and the player queue (the next track is handed over ahead of time
+        # with enqueue_next_media) with PlayerFeature.ENQUEUE. Track by track, the queue starts
+        # each next track once the player went idle at the end of the one before, so the
+        # player must report the item it plays, its state and its position while it plays. A
+        # player that asks for each next track itself also overrides requests_next_item.
+        # Override this to leave a method out, such as track by track on a player that gets a
+        # queue as one stream pushed to it or that cannot report the end of a track. The user
+        # picks one of these in the playback method setting; without a choice the player queue
+        # plays when offered, else the continuous stream: override default_playback_method for
+        # another default.
+        # This demo player does not report the end of a track, so it leaves track by track out.
+        return super().playback_methods - {PlaybackMethod.TRACK_BY_TRACK}
 
     @property
     def playable_formats(self) -> list[PlayableFormat]:
@@ -326,10 +327,10 @@ class DemoPlayer(PlayerProtocol):
         # a single item from the queue on the player and the uri within the media
         # object will then contain the URL to play that single queue item.
 
-        # If your player provider does not support enqueuing of items, it can declare
-        # PlaybackMethod.TRACK_BY_TRACK in playback_methods: the queue controller will then
-        # call this play_media method for each item in the queue to play them one by one,
-        # each one once the player reported that it stopped at the end of the one before.
+        # On track by track (PlaybackMethod.TRACK_BY_TRACK, offered unless the player leaves
+        # it out of playback_methods) the queue controller calls this play_media method for
+        # each item in the queue to play them one by one, each one once the player reported
+        # that it stopped at the end of the one before.
 
         # In order to support true gapless and/or enqueuing, we offer the option of
         # 'flow_mode' playback. In that case the queue controller will stitch together

@@ -28,7 +28,7 @@ from music_assistant_models.enums import (
 from music_assistant_models.errors import ActionUnavailable
 from music_assistant_models.player import DeviceInfo, PlayerMedia
 
-from music_assistant.constants import CONF_PASSWORD, CONF_USERNAME
+from music_assistant.constants import CONF_PASSWORD, CONF_USERNAME, PlaybackMethod
 from music_assistant.helpers.util import lock
 from music_assistant.models.player_protocol import PlayerProtocol
 from music_assistant.models.player_provider import PlayerProvider
@@ -335,6 +335,11 @@ class AlexaPlayer(PlayerProtocol):
         """Get the AlexaAPI instance for this player."""
         provider = cast("AlexaProvider", self.provider)
         return AlexaAPI(self.device, provider.login)
+
+    @property
+    def playback_methods(self) -> set[PlaybackMethod]:
+        """Return the playback methods, without track by track: it reports no end of a track."""
+        return super().playback_methods - {PlaybackMethod.TRACK_BY_TRACK}
 
     async def stop(self) -> None:
         """Handle STOP command on the player."""

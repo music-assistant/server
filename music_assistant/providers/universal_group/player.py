@@ -35,6 +35,7 @@ from music_assistant.constants import (
     CONF_POWER_CONTROL,
     DEFAULT_STREAM_HEADERS,
     DLNA_CONTENT_FEATURES_REALTIME,
+    PlaybackMethod,
 )
 from music_assistant.controllers.players.constants import PlayerLockPurpose
 from music_assistant.controllers.streams.audio_processing import get_media_session_id
@@ -120,6 +121,11 @@ class UniversalGroupPlayer(PlayerProtocol):
     def declares_supported_sample_rates(self) -> bool:
         """Return True: the playable formats hold the sample rates the group plays."""
         return True
+
+    @property
+    def playback_methods(self) -> set[PlaybackMethod]:
+        """Return the playback methods, without track by track: its members get one stream."""
+        return super().playback_methods - {PlaybackMethod.TRACK_BY_TRACK}
 
     @property
     def supported_features(self) -> set[PlayerFeature]:
