@@ -400,7 +400,6 @@ def derive_player_state(inputs: StateInputs) -> tuple[PlayerState, StateEffects]
         group_members=UniqueList(_group_members(inputs, synced_to)),
         static_group_members=UniqueList(_static_group_members(inputs)),
         can_group_with=_can_group_with(inputs, synced_to, active_source),
-        groupable_with=_groupable_with(inputs),
         synced_to=synced_to,
         active_source=active_source,
         active_source_audio=_active_source_audio(inputs, synced_to, active_group),
@@ -1163,37 +1162,6 @@ def _can_group_with(
     for candidate in _players(inputs, inputs.protocol_can_group_with):
         if _should_include_player(candidate):
             result.add(candidate.player_id)
-    return result
-
-
-def _groupable_with(inputs: StateInputs) -> set[str]:
-    """
-    Return the ids of the players the player can be put in a group with.
-
-    What its own protocol and its audio protocols can group with, whatever any player
-    plays now: unlike _can_group_with it keeps a player that leads a playing group, an
-    active external source does not drop the audio protocols' options, and a synced
-    player keeps its options. Two zones that each play with their own leader can so
-    still be put in one new group, both leaders included.
-    """
-    if inputs.grouping_locked:
-        return set()
-
-    def _include(player: PeerSnapshot) -> bool:
-        return (
-            player.available and player.player_id != inputs.player_id and not player.grouping_locked
-        )
-
-    result = {
-        candidate.player_id
-        for candidate in _players(inputs, inputs.can_group_with)
-        if candidate.type not in (PlayerType.UNKNOWN, PlayerType.SOURCE) and _include(candidate)
-    }
-    result.update(
-        candidate.player_id
-        for candidate in _players(inputs, inputs.protocol_can_group_with)
-        if _include(candidate)
-    )
     return result
 
 

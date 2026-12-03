@@ -41,24 +41,18 @@ class SyncGroupProvider(PlayerProvider):
         # validation to ensure all members are compatible (can_group_with check)
         members = [x for x in members if x in [y.player_id for y in self.mass.players]]
         final_members: list[str] = []
-        # the first member that can group with others; later members are checked against
-        # it. groupable_with, not can_group_with: what any member plays now must not
-        # decide who is in the new group (e.g. the leaders of two zones that both play)
-        first: Player | None = None
+        reference: Player | None = None
         for member_id in members:
             member = self.mass.players.get_player(member_id)
             if member is None or not member.available or member.offline_by_power_control:
                 continue
-            if first is None:
-                if member.groupable_with:
-                    first = member
-            elif member_id not in first.groupable_with:
-                self.logger.info(
-                    "Leaving %s out of new group %s: it can't group with %s",
-                    member.name,
-                    name,
-                    first.name,
-                )
+            if reference is None:
+                # the first member that lists players to group with is the one the
+                # members after it are checked against
+                if self._group_options(member):
+                    reference = member
+            elif not self._can_share_group(reference, member):
+                # member is not compatible with the current group, skip it
                 continue
             final_members.append(member_id)
         protocol_id = f"{SGP_PREFIX}{shortuuid.random(8).lower()}"
@@ -84,3 +78,28 @@ class SyncGroupProvider(PlayerProvider):
             if self.get_protocol(protocol_id):
                 continue  # already attached
             await self.mass.players.register(SyncGroupPlayer(self, protocol_id))
+
+    def _can_share_group(self, player: Player, other: Player) -> bool:
+        """
+        Return whether two players can be members of the same sync group.
+
+        :param player: One of the two players.
+        :param other: The other player.
+        """
+        # can_group_with holds what a player can take as a member right now, which leaves
+        # out a player that leads a playing group. The two can sync when either names the
+        # other.
+        options, other_options = self._group_options(player), self._group_options(other)
+        return other.player_id in options or player.player_id in other_options
+
+    def _group_options(self, player: Player) -> set[str]:
+        """
+        Return the ids of the players a player can group with.
+
+        :param player: The player.
+        """
+        if not player.can_group_with and player.synced_to:
+            # a player that follows another one lists nothing, its sync leader stands in
+            leader = self.mass.players.get_player(player.synced_to)
+            return leader.can_group_with if leader else set()
+        return player.can_group_with

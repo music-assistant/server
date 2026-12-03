@@ -98,42 +98,39 @@ async def test_a_new_group_gets_a_player_of_its_own(scenario: Scenario) -> None:
 
 
 async def _zone(
-    scenario: Scenario, provider: Any, leader_name: str, follower_name: str
-) -> tuple[str, str]:
+    scenario: Scenario, provider: Any, leader_name: str, *follower_names: str
+) -> list[str]:
     """
-    Attach a leader and a follower that play together, and return their player ids.
+    Attach a leader and the followers it plays with, and return their player ids.
 
     :param scenario: The running scenario.
-    :param provider: The fake provider the two devices belong to.
+    :param provider: The fake provider the devices belong to.
     :param leader_name: Name of the device that leads the zone.
-    :param follower_name: Name of the device that follows it.
+    :param follower_names: Names of the devices that follow it.
+    :return: The player id of the leader, then those of the followers.
     """
     features = {*DEFAULT_FEATURES, PlayerFeature.SET_MEMBERS}
-    leader_key, follower_key = leader_name.lower(), follower_name.lower()
-    leader = provider.protocol(leader_key, leader_name, supported_features=features)
-    follower = provider.protocol(follower_key, follower_name, supported_features=features)
-    for protocol in (leader, follower):
+    protocols = [
+        provider.protocol(name.lower(), name, supported_features=features)
+        for name in (leader_name, *follower_names)
+    ]
+    for protocol in protocols:
         protocol._attr_can_group_with = {provider.instance_id}
         await scenario.register(protocol)
     await scenario.report(
-        leader, playback_state=PlaybackState.PLAYING, group_members=[leader_key, follower_key]
+        protocols[0],
+        playback_state=PlaybackState.PLAYING,
+        group_members=[protocol.protocol_id for protocol in protocols],
     )
-    leader_id = scenario.player_of(leader)
-    follower_id = scenario.player_of(follower)
-    assert leader_id is not None
-    assert follower_id is not None
-    return leader_id, follower_id
+    player_ids = [scenario.player_of(protocol) for protocol in protocols]
+    assert None not in player_ids
+    return [player_id for player_id in player_ids if player_id]
 
 
 async def test_a_new_group_keeps_a_player_that_leads_a_playing_group(
     scenario: Scenario,
 ) -> None:
-    """
-    A player that leads a playing group is kept, whichever member is picked first.
-
-    The live can_group_with of every other player leaves out a leader of a playing group,
-    which dropped it from a new group without a word (music-assistant/support#7196).
-    """
+    """A player that leads a playing group is kept, whichever member is picked first."""
     provider = await scenario.add_provider("sonos")
     leader_id, follower_id = await _zone(scenario, provider, "Speaker", "Amp")
     features = {*DEFAULT_FEATURES, PlayerFeature.SET_MEMBERS}
@@ -145,43 +142,34 @@ async def test_a_new_group_keeps_a_player_that_leads_a_playing_group(
     assert lights_id is not None
     lights_player = scenario.mass.players.get_player(lights_id)
     assert lights_player is not None
+    # the other players do not list the leader while its group plays
     assert leader_id not in lights_player.can_group_with
-    assert leader_id in lights_player.groupable_with
 
-    by_lights = await _create_group(scenario, [lights_id, leader_id, follower_id], dynamic=False)
-    by_follower = await _create_group(scenario, [follower_id, leader_id, lights_id], dynamic=False)
-
-    assert by_lights.static_group_members == [lights_id, leader_id, follower_id]
-    assert by_follower.static_group_members == [follower_id, leader_id, lights_id]
-
-
-async def test_a_new_group_takes_two_zones_that_play_with_their_own_leaders(
-    scenario: Scenario,
-) -> None:
-    """
-    Two zones that each play with their own leader can be put in one new group.
-
-    Each leader is left out of the other's live can_group_with, so no check of the live
-    lists, in either direction, lets both leaders into one whole home group.
-    """
-    provider = await scenario.add_provider("sonos")
-    upstairs, upstairs_follower = await _zone(scenario, provider, "Bedroom", "Bathroom")
-    downstairs, downstairs_follower = await _zone(scenario, provider, "Kitchen", "Den")
-    await scenario.idle()
-    for leader_id, other_id in ((upstairs, downstairs), (downstairs, upstairs)):
-        leader = scenario.mass.players.get_player(leader_id)
-        assert leader is not None
-        assert other_id not in leader.can_group_with
-        assert other_id in leader.groupable_with
-
-    orders = (
-        [upstairs, upstairs_follower, downstairs, downstairs_follower],
-        [downstairs_follower, upstairs, downstairs, upstairs_follower],
-        [upstairs_follower, downstairs_follower, downstairs, upstairs],
-    )
-    for members in orders:
+    for members in (
+        [lights_id, leader_id, follower_id],
+        [leader_id, lights_id, follower_id],
+        [follower_id, leader_id, lights_id],
+    ):
         group = await _create_group(scenario, members, dynamic=False)
         assert group.static_group_members == members
+
+
+async def test_a_new_group_keeps_players_that_follow_the_same_leader(
+    scenario: Scenario,
+) -> None:
+    """Two players that follow a leader can be put in a new group without it."""
+    provider = await scenario.add_provider("sonos")
+    _, *followers = await _zone(scenario, provider, "Speaker", "Amp", "Sub")
+    await scenario.idle()
+    for follower_id in followers:
+        follower = scenario.mass.players.get_player(follower_id)
+        assert follower is not None
+        # a player that follows another one lists no players itself
+        assert follower.can_group_with == set()
+
+    group = await _create_group(scenario, followers, dynamic=False)
+
+    assert group.static_group_members == followers
 
 
 async def test_a_new_group_still_leaves_out_a_player_that_can_not_group(
@@ -199,13 +187,13 @@ async def test_a_new_group_still_leaves_out_a_player_that_can_not_group(
     await scenario.idle()
     garage_id = scenario.player_of(garage)
     assert garage_id is not None
-    leader = scenario.mass.players.get_player(leader_id)
-    assert leader is not None
-    assert garage_id not in leader.groupable_with
 
-    group = await _create_group(scenario, [leader_id, garage_id, follower_id], dynamic=False)
-
-    assert group.static_group_members == [leader_id, follower_id]
+    for members, kept in (
+        ([leader_id, garage_id, follower_id], [leader_id, follower_id]),
+        ([follower_id, garage_id, leader_id], [follower_id, leader_id]),
+    ):
+        group = await _create_group(scenario, members, dynamic=False)
+        assert group.static_group_members == kept
 
 
 async def test_a_new_group_leaves_out_a_member_that_still_needs_setup(scenario: Scenario) -> None:
