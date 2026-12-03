@@ -114,6 +114,11 @@ class BluesoundPlayer(PlayerProtocol):
         return True
 
     @property
+    def can_seek_in_file(self) -> bool:
+        """Return whether the player reports it can seek in the track it plays now."""
+        return self.status.can_seek
+
+    @property
     def requires_complete_files(self) -> bool:
         """Return True: BluOS drops the audio it holds when a body ends short of its length."""
         return True

@@ -3480,7 +3480,8 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
         """
         Let the player seek to a position in the file of the item the queue plays.
 
-        The playback session goes on, and a paused player stays paused at the position.
+        The playback session goes on. Whether a paused player stays paused at the position or
+        plays on depends on the device.
 
         :param queue: The queue to seek in.
         :param protocol: The protocol from `_get_file_seek_protocol`.
