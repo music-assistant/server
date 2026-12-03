@@ -192,7 +192,7 @@ The Sendspin provider registers these API commands for WebRTC signaling:
 
 | Command | Parameters | Description |
 |---------|------------|-------------|
-| `sendspin/ice_servers` | None | Get ICE server configurations (STUN/TURN). Returns HA Cloud TURN servers if available. |
+| `sendspin/ice_servers` | None | Get ICE server configurations (STUN/TURN). Returns HA Link TURN servers if available. |
 | `sendspin/connect` | `offer: {sdp, type}` | Initiate WebRTC connection with SDP offer. Returns `{session_id, answer, ice_candidates}`. |
 | `sendspin/ice` | `session_id, candidate` | Exchange ICE candidates for NAT traversal. |
 | `sendspin/disconnect` | `session_id` | Clean up WebRTC session. |
@@ -201,7 +201,7 @@ The Sendspin provider registers these API commands for WebRTC signaling:
 
 The provider automatically provides optimal ICE servers:
 
-1. **Home Assistant Cloud TURN servers** (if HA Cloud is available with active subscription)
+1. **Home Assistant Link TURN servers** (if HA Link is available with active subscription)
    - Provides reliable connections through firewalls and symmetric NAT
    - Requires HA 2025.12.0b6 or later
 
