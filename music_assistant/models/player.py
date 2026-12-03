@@ -287,6 +287,7 @@ def _state_fingerprint(state: PlayerState) -> dict[str, Any]:
         "group_members": tuple(state.group_members),
         "static_group_members": tuple(state.static_group_members),
         "can_group_with": frozenset(state.can_group_with),
+        "groupable_with": frozenset(state.groupable_with),
         "synced_to": state.synced_to,
         "active_sound_mode": state.active_sound_mode,
         "active_source": state.active_source,
@@ -737,6 +738,17 @@ class Player:
     def can_group_with(self) -> set[str]:
         """Return the ids of the players the player can group with."""
         return self._state.can_group_with
+
+    @property
+    def groupable_with(self) -> set[str]:
+        """
+        Return the ids of the players this player can be put in a group with.
+
+        Unlike can_group_with, this does not depend on what any player plays now: it
+        keeps players that lead a playing group and is not empty while this player is
+        synced. Check the members of a new group against this.
+        """
+        return self._state.groupable_with
 
     @property
     def synced_to(self) -> str | None:
@@ -2502,9 +2514,10 @@ class Player:
         protocol_can_group_with: set[str] = set()
         grouping_locked = own_protocol.grouping_locked if own_protocol else False
         synced_to = resolve_synced_to(own, linked, peers)
-        # a player that is synced or keeps its grouping locked has nothing to group with,
-        # which saves looking up all protocols of the providers it can group through
-        if not grouping_locked and synced_to is None:
+        # a player that keeps its grouping locked has nothing to group with, which saves
+        # looking up all protocols of the providers it can group through. A synced player
+        # still collects them: it can join no group now, but can be put in a new one
+        if not grouping_locked:
             if own_protocol is not None:
                 can_group_with = self._collect_can_group_with(peers, own_protocol)
             for protocol in self._audio_protocols:

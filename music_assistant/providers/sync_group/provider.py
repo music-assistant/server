@@ -41,16 +41,24 @@ class SyncGroupProvider(PlayerProvider):
         # validation to ensure all members are compatible (can_group_with check)
         members = [x for x in members if x in [y.player_id for y in self.mass.players]]
         final_members: list[str] = []
-        can_group_with: set[str] = set()
+        # the first member that can group with others; later members are checked against
+        # it. groupable_with, not can_group_with: what any member plays now must not
+        # decide who is in the new group (e.g. the leaders of two zones that both play)
+        first: Player | None = None
         for member_id in members:
             member = self.mass.players.get_player(member_id)
             if member is None or not member.available or member.offline_by_power_control:
                 continue
-            if not can_group_with:
-                # first member, add all its compatible players to the can_group_with set
-                can_group_with = set(member.can_group_with)
-            elif member_id not in can_group_with:
-                # member is not compatible with the current group, skip it
+            if first is None:
+                if member.groupable_with:
+                    first = member
+            elif member_id not in first.groupable_with:
+                self.logger.info(
+                    "Leaving %s out of new group %s: it can't group with %s",
+                    member.name,
+                    name,
+                    first.name,
+                )
                 continue
             final_members.append(member_id)
         protocol_id = f"{SGP_PREFIX}{shortuuid.random(8).lower()}"

@@ -6,7 +6,7 @@ import copy
 import time
 from statistics import median
 from typing import Any
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, PropertyMock, patch
 
 import pytest
 from music_assistant_models.audio_processing import (
@@ -778,10 +778,10 @@ class TestInputCollection:
     """What update_state looks up to calculate the state."""
 
     @pytest.mark.parametrize("synced", [True, False])
-    def test_grouping_candidates_are_only_looked_up_for_a_player_that_can_group(
+    def test_grouping_candidates_are_looked_up_also_for_a_synced_player(
         self, mock_mass: MagicMock, synced: bool
     ) -> None:
-        """A synced player has nothing to group with, so its candidates are left alone."""
+        """A synced player can join no group now, but can be put in a new one."""
         provider = MockProvider("test_provider", mass=mock_mass)
         player, protocol = attach_mock(provider, "player_1", "Player 1")
         protocol._attr_can_group_with = {"test_instance"}
@@ -791,7 +791,24 @@ class TestInputCollection:
         player.update_state(signal_event=False)
 
         assert player.synced_to == (leader.player_id if synced else None)
-        assert mock_mass.get_provider.called is not synced
+        assert mock_mass.get_provider.called
+
+    def test_grouping_candidates_are_not_looked_up_while_grouping_is_locked(
+        self, mock_mass: MagicMock
+    ) -> None:
+        """A player whose provider keeps its grouping read-only has nothing to group with."""
+        provider = MockProvider("test_provider", mass=mock_mass)
+        player, protocol = attach_mock(provider, "player_1", "Player 1")
+        protocol._attr_can_group_with = {"test_instance"}
+
+        with patch.object(
+            type(protocol), "grouping_locked", new_callable=PropertyMock, return_value=True
+        ):
+            player.update_state(signal_event=False)
+
+        assert not mock_mass.get_provider.called
+        assert player.can_group_with == set()
+        assert player.groupable_with == set()
 
     @pytest.mark.parametrize("grouped_id", ["member", "member_protocol", "old_member"])
     @pytest.mark.parametrize("can_play", [True, False])
