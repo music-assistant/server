@@ -425,11 +425,10 @@ class MPDPlayer(PlayerProtocol):
         if self._idle_client is None:
             return
         try:
-            # MPD's idle command blocks until a subsystem changes, then yields
-            # the subsystem name. We act on player/mixer/playlist changes.
-            async for subsystem in self._idle_client.idle():
-                if subsystem in ("player", "mixer", "playlist"):
-                    await self._fetch_and_sync_state()
+            # MPD's idle command blocks until one of these subsystems changes, then
+            # yields the list of subsystems that changed.
+            async for _changed in self._idle_client.idle(("player", "mixer", "playlist")):
+                await self._fetch_and_sync_state()
         except (MPDError, OSError) as err:
             self._handle_connection_lost(err)
 
