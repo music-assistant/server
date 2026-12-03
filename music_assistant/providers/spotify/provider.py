@@ -937,12 +937,26 @@ class SpotifyProvider(MusicProvider):
                         use_global_session=use_global,
                         **page_kwargs,
                     )
-                break
             except MediaNotFoundError:
                 if use_global or not self.dev_session_active:
                     raise
                 # Development Mode exposes metadata but restricts items for non-owned playlists.
                 use_global = True
+                continue
+            entries = spotify_result.get("items") or []
+            # Development Mode can also list the entries of a non-owned playlist with the
+            # track of each entry left out
+            if (
+                self.dev_session_active
+                and not use_global
+                and entries
+                and not any(
+                    entry and (entry.get("item") or entry.get("track")) for entry in entries
+                )
+            ):
+                use_global = True
+                continue
+            break
 
         if use_global and not known_global:
             await self._set_playlist_requires_global_token(prov_playlist_id)

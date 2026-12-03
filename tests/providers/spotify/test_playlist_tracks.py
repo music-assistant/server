@@ -596,6 +596,46 @@ async def test_restricted_playlist_page_retries_with_global_session() -> None:
     assert tracks[0].item_id == "global-track"
 
 
+async def test_playlist_entries_withheld_from_developer_session_are_read_globally() -> None:
+    """
+    A developer-session page that lists the entries without their tracks is read globally.
+
+    The playlist is remembered as global, so the next read skips the developer session.
+    """
+    harness = _make_provider()
+    global_playlists: set[str] = set()
+    harness.requires_global.side_effect = lambda playlist_id: playlist_id in global_playlists
+    harness.set_global.side_effect = global_playlists.add
+
+    async def get_data(endpoint: str, **kwargs: Any) -> dict[str, Any]:
+        if endpoint == f"playlists/{PLAYLIST_ID}":
+            return {"snapshot_id": "s1", "items": {"total": 2}}
+        entries: list[dict[str, Any]]
+        if kwargs["use_global_session"]:
+            entries = [{"item": _spotify_track(f"track-{index}")} for index in range(2)]
+        else:
+            # Development Mode lists the entries of a playlist the user does not own,
+            # but leaves out what each entry holds
+            entries = [{"added_at": "2026-12-02", "item": None, "track": None}] * 2
+        return {"total": 2, "items": entries}
+
+    get_data_mock, _cache_get, _cache_set = _use_real_page_cache(harness, get_data)
+    get_playlist_tracks: Any = SpotifyProvider.get_playlist_tracks.__wrapped__  # type: ignore[attr-defined]
+
+    first = await get_playlist_tracks(harness.provider, PLAYLIST_ID, page=0)
+    second = await get_playlist_tracks(harness.provider, PLAYLIST_ID, page=0)
+
+    page_sessions = [
+        args.kwargs["use_global_session"]
+        for args in get_data_mock.await_args_list
+        if args.args[0] == f"playlists/{PLAYLIST_ID}/items"
+    ]
+    assert page_sessions == [False, True]
+    harness.set_global.assert_awaited_once_with(PLAYLIST_ID)
+    assert [track.item_id for track in first] == ["track-0", "track-1"]
+    assert [track.item_id for track in second] == ["track-0", "track-1"]
+
+
 @pytest.mark.parametrize(
     ("dev_session_active", "requires_global", "use_global_session"),
     [(False, False, False), (True, True, True)],
