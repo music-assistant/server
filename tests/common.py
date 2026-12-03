@@ -203,6 +203,15 @@ async def wait_for_sync_completion(mass: MusicAssistant) -> AsyncGenerator[None]
             release_cb()
 
 
+async def wait_for_cache_writes(mass: MusicAssistant) -> None:
+    """
+    Wait for the background tasks of the server, so what `@use_cache` fetched is kept.
+
+    :param mass: The server whose background tasks to wait for.
+    """
+    await asyncio.gather(*tuple(mass._tracked_tasks.values()))
+
+
 def scheduled_call(coro: CoroutineType[Any, Any, Any]) -> tuple[str, dict[str, Any]]:
     """
     Return the name and bound arguments of a coroutine handed to mass.create_task.

@@ -11,8 +11,9 @@ from music_assistant_models.enums import ExternalID, MediaType, ProviderFeature
 from music_assistant_models.errors import LoginFailed, MediaNotFoundError
 from music_assistant_models.media_items import Album, Artist, Playlist, Track
 
+from music_assistant.mass import MusicAssistant
 from music_assistant.providers.tidal.provider import SUPPORTED_FEATURES, TidalProvider
-from tests.common import use_real_create_task
+from tests.common import use_real_create_task, wait_for_cache_writes
 
 
 @pytest.fixture
@@ -58,6 +59,14 @@ def config_mock() -> Mock:
 def provider(mass_mock: Mock, manifest_mock: Mock, config_mock: Mock) -> TidalProvider:
     """Return a TidalProvider instance."""
     return TidalProvider(mass_mock, manifest_mock, config_mock)
+
+
+@pytest.fixture
+async def cached_provider(provider: TidalProvider, mass_minimal: MusicAssistant) -> TidalProvider:
+    """Return the TidalProvider, backed by a real cache."""
+    await mass_minimal.cache._setup_database()
+    provider.mass = mass_minimal
+    return provider
 
 
 async def test_provider_initialization(
@@ -253,6 +262,36 @@ async def test_get_album_by_external_id_delegates_to_media(provider: TidalProvid
 
         mock_get.assert_called_with("00602547852748", ExternalID.BARCODE)
         assert result is not None
+
+
+async def test_get_track_by_external_id_not_found_is_cached(cached_provider: TidalProvider) -> None:
+    """Test a track Tidal does not have is looked up once, then answered from the cache."""
+    with patch.object(
+        cached_provider.media, "get_track_by_external_id", new_callable=AsyncMock
+    ) as mock_get:
+        mock_get.return_value = None
+        lookup = cached_provider.get_track_by_external_id
+
+        assert await lookup("US1234567890", ExternalID.ISRC) is None
+        await wait_for_cache_writes(cached_provider.mass)
+        assert await lookup("US1234567890", ExternalID.ISRC) is None
+
+        mock_get.assert_awaited_once()
+
+
+async def test_get_album_by_external_id_not_found_is_cached(cached_provider: TidalProvider) -> None:
+    """Test an album Tidal does not have is looked up once, then answered from the cache."""
+    with patch.object(
+        cached_provider.media, "get_album_by_external_id", new_callable=AsyncMock
+    ) as mock_get:
+        mock_get.return_value = None
+        lookup = cached_provider.get_album_by_external_id
+
+        assert await lookup("00602547852748", ExternalID.BARCODE) is None
+        await wait_for_cache_writes(cached_provider.mass)
+        assert await lookup("00602547852748", ExternalID.BARCODE) is None
+
+        mock_get.assert_awaited_once()
 
 
 def test_supported_features_include_external_id_lookups() -> None:
