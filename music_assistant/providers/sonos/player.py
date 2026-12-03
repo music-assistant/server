@@ -1148,7 +1148,7 @@ class SonosPlayer(PlayerProtocol):
         :param queue_index: The queue position the speaker fetched.
         :param queue_item_id: The queue item whose audio went out for that position.
         """
-        served_before = any(index == queue_index for index, _ in self._served_bindings.values())
+        served_before = (queue_index, queue_item_id) in self._served_bindings.values()
         # a position outside the window last served is one the speaker learnt of some other
         # way (a load that named its first item): it holds the served item's own id there
         held_id = (
@@ -2692,6 +2692,8 @@ class SonosPlayer(PlayerProtocol):
             or (queue_item := queue.current_item) is None
             # an item fetched ahead, or the one before after a skip back, is not resumed
             or queue_item.queue_item_id != queue_item_id
+            # a radio station or live source the speaker gave up on is restarted on its own path
+            or queue_item.media_type in (MediaType.RADIO, MediaType.AUDIO_SOURCE)
             or not self._paused_in_item(group, queue_item_id)
             or self.is_served_as_file(queue_item_id)
         ):

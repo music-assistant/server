@@ -8,11 +8,12 @@ moves on to the next track. That second request has the track loaded again where
 
 from collections.abc import AsyncIterator, Coroutine
 from contextlib import asynccontextmanager
-from typing import Any
+from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from aiosonos.api.models import PlayBackState as SonosPlayBackState
+from music_assistant_models.enums import MediaType
 from music_assistant_models.queue_item import QueueItem
 
 from music_assistant.providers.sonos.player import SonosPlayer
@@ -31,6 +32,7 @@ def _paused_speaker(
     current_item_id: str = ITEM_ID,
     reported_item_id: str = ITEM_ID,
     served_as_file: bool = False,
+    media_type: MediaType = MediaType.TRACK,
 ) -> tuple[SonosPlayer, MagicMock, list[Coroutine[Any, Any, None]]]:
     """
     Create a speaker that leads its group and plays a cloud queue, paused in one of its items.
@@ -42,6 +44,7 @@ def _paused_speaker(
     :param current_item_id: The item the MA queue plays now.
     :param reported_item_id: The item the speaker's playback status names.
     :param served_as_file: Whether the items are served to the speaker as a file.
+    :param media_type: The media type of the item the MA queue plays now.
     :return: The speaker, its mocked mass and the coroutines it scheduled.
     """
     player, mass, client = _connected_player()
@@ -55,7 +58,7 @@ def _paused_speaker(
     queue_item = QueueItem(
         queue_id=QUEUE_ID, queue_item_id=current_item_id, name=current_item_id, duration=180
     )
-    queue_item.streamdetails = MagicMock(seek_position=seek_position)
+    queue_item.streamdetails = MagicMock(seek_position=seek_position, media_type=media_type)
     mass.player_queues.get.side_effect = lambda queue_id: (
         MagicMock(current_item=queue_item, playback_speed=playback_speed)
         if queue_id == QUEUE_ID
@@ -151,6 +154,40 @@ def test_an_item_that_is_not_the_one_the_queue_plays_is_not_loaded() -> None:
 def test_an_item_the_speaker_does_not_report_paused_in_is_not_loaded() -> None:
     """A speaker whose status names another item is not paused in the item it asks for."""
     player, _, scheduled = _paused_speaker(reported_item_id="track2")
+
+    _ask_twice(player)
+
+    assert not scheduled
+
+
+def test_another_item_at_a_position_served_before_is_not_asked_again() -> None:
+    """A position that held another item before, as after a queue edit, is a first request."""
+    player, _, scheduled = _paused_speaker()
+
+    player.on_queue_position_served(1, "track0")
+    player.on_queue_position_served(1, ITEM_ID)
+
+    assert not scheduled
+
+
+@pytest.mark.parametrize("media_type", [MediaType.RADIO, MediaType.AUDIO_SOURCE])
+def test_a_radio_station_or_live_source_keeps_its_own_restart(media_type: MediaType) -> None:
+    """An item without an end is not loaded again at a position."""
+    player, _, scheduled = _paused_speaker(media_type=media_type)
+
+    _ask_twice(player)
+
+    assert not scheduled
+
+
+@pytest.mark.parametrize("state", ["not_connected", "not_the_coordinator"])
+def test_a_speaker_that_does_not_lead_its_group_or_is_gone_loads_nothing(state: str) -> None:
+    """Only the connected speaker that leads its group plays the cloud queue."""
+    player, _, scheduled = _paused_speaker()
+    if state == "not_connected":
+        player.connected = False
+    else:
+        cast("MagicMock", player.client).player.is_coordinator = False
 
     _ask_twice(player)
 
