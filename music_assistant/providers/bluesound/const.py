@@ -8,6 +8,9 @@ from music_assistant.models.player import PlayerSource
 
 IDLE_POLL_INTERVAL = 30
 PLAYBACK_POLL_INTERVAL = 10
+# while a track of its own is within PLAYBACK_POLL_INTERVAL of its end, so the queue starts
+# the next one without a long silence
+END_OF_TRACK_POLL_INTERVAL = 1
 
 # how many polls a playing player may report 'connecting' before it counts as stopped.
 # spans the grace period the streams controller gives a player to empty its buffer.

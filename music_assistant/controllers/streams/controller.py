@@ -30,6 +30,7 @@ from music_assistant_models.enums import (
     ContentType,
     CrossfadeMode,
     MediaType,
+    PlaybackState,
     PlayerFeature,
     ProviderType,
     RepeatMode,
@@ -74,6 +75,7 @@ from music_assistant.constants import (
     VERBOSE_LOG_LEVEL,
     WILDCARD_BIND_IPS,
 )
+from music_assistant.controllers.player_queues.constants import FLOW_PLAYED_OUT_MARGIN
 from music_assistant.controllers.players.helpers import AnnounceData
 from music_assistant.controllers.streams.announcements import (
     DEFAULT_RENDER_TIMEOUT,
@@ -1163,6 +1165,7 @@ class StreamsController(CoreController):
             if request.method == "GET"
             else None
         )
+        hold_until_played_out = False
         try:
             if pq_data.session_id != session_id:
                 # rotated between the validation above and the registration: the
@@ -1507,8 +1510,9 @@ class StreamsController(CoreController):
                 resp.force_close()
             elif player.requires_content_length:
                 # the body ends short of the length declared above: without a close the
-                # player waits for the rest
-                resp.force_close()
+                # player waits for the rest. Such a player drops the audio it holds at the
+                # close, so it is closed once it played the item out (after the cleanup below)
+                hold_until_played_out = True
             return resp
         finally:
             if end_item_claim is not None:
@@ -1561,6 +1565,10 @@ class StreamsController(CoreController):
                         queue_id,
                         exc_info=True,
                     )
+            if hold_until_played_out:
+                await self._finish_item_stream(
+                    request, resp, pq_data, queue_item, session_id, player
+                )
 
     async def serve_audio_source_stream(self, request: web.Request) -> web.StreamResponse:
         """Stream a live AudioSource playing on a player."""
@@ -3254,6 +3262,65 @@ class StreamsController(CoreController):
         # advertise is relayed to the player but never applied to the response itself.
         # Without this the player is left waiting on a stream that already ended.
         resp.force_close()
+
+    async def _finish_item_stream(
+        self,
+        request: web.Request,
+        resp: web.StreamResponse,
+        queue_data: PlayerQueueData,
+        queue_item: QueueItem,
+        session_id: str,
+        protocol: PlayerProtocol,
+    ) -> None:
+        """
+        Close a fully served single item stream once the player played its audio out.
+
+        :param request: The request of the player.
+        :param resp: The response, already fully written.
+        :param queue_data: The data of the queue the item belongs to.
+        :param queue_item: The queue item the stream carried.
+        :param session_id: Stream session this response was opened for.
+        :param protocol: The output protocol that requested the stream.
+        """
+        for _ in range(FLOW_STREAM_MAX_LEAD_OUT_SECONDS):
+            if request.transport is None or self._item_played_out(
+                queue_data, queue_item, session_id, protocol
+            ):
+                break
+            await asyncio.sleep(1)
+        resp.force_close()
+
+    def _item_played_out(
+        self,
+        queue_data: PlayerQueueData,
+        queue_item: QueueItem,
+        session_id: str,
+        protocol: PlayerProtocol,
+    ) -> bool:
+        """
+        Return whether a player is done with the audio of the single item stream of a queue item.
+
+        True once the protocol has played everything the stream sent, and as soon as the queue
+        moved on: to another item, a newer session, or a stop.
+
+        :param queue_data: The data of the queue the item belongs to.
+        :param queue_item: The queue item the stream carried.
+        :param session_id: Stream session the stream was opened for.
+        :param protocol: The output protocol that requested the stream.
+        """
+        queue = queue_data.queue
+        if (
+            queue_data.session_id != session_id
+            or queue.state != PlaybackState.PLAYING
+            or queue.current_item is None
+            or queue.current_item.queue_item_id != queue_item.queue_item_id
+        ):
+            return True
+        streamed = queue_item.streamdetails.seconds_streamed if queue_item.streamdetails else None
+        # both are in the time of the stream (after any speed change), which starts at a seek
+        # position
+        played = protocol.corrected_elapsed_time or 0
+        return played >= (streamed or 0) - FLOW_PLAYED_OUT_MARGIN
 
     def _watch_lost_stream(
         self,

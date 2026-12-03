@@ -7,7 +7,7 @@ import time
 from typing import TYPE_CHECKING, cast
 
 from music_assistant_models.config_entries import ConfigEntry
-from music_assistant_models.enums import IdentifierType, PlaybackState
+from music_assistant_models.enums import ContentType, IdentifierType, PlaybackState
 from music_assistant_models.errors import PlayerCommandFailed
 from pyblu import Player as BluosPlayer
 from pyblu import Status, SyncStatus
@@ -17,12 +17,16 @@ from pyblu.errors import PlayerUnexpectedResponseError, PlayerUnreachableError
 from music_assistant.constants import (
     CONF_ENTRY_ICY_METADATA_DEFAULT_FULL,
     MAIN_ZONE,
+    PlaybackMethod,
+    PlaybackQuality,
     create_sample_rates_config_entry,
 )
+from music_assistant.helpers.player import served_duration
 from music_assistant.helpers.util import is_valid_mac_address
 from music_assistant.models.player import DeviceInfo, PlayerMedia, PlayerSource
 from music_assistant.models.player_protocol import PlayerProtocol
 from music_assistant.providers.bluesound.const import (
+    END_OF_TRACK_POLL_INTERVAL,
     IDLE_POLL_INTERVAL,
     INPUT_URL_PREFIXES,
     MAX_CONNECTING_POLLS,
@@ -67,6 +71,10 @@ class BluesoundPlayer(PlayerProtocol):
         self.poll_state = POLL_STATE_STATIC
         self.dynamic_poll_count: int = 0
         self._connecting_polls: int = 0
+        self._connecting_since: float | None = None
+        # the seconds the track of its own the player was handed last plays in, None for a
+        # stream without an end (the continuous stream, radio)
+        self._track_length: float | None = None
         self._listen_task: asyncio.Task[None] | None = None
         # the entries of the inputs of the player, by their BluOS id and by their url
         self._input_source_ids: dict[str, str] = {}
@@ -100,6 +108,39 @@ class BluesoundPlayer(PlayerProtocol):
         """Return if the player needs a Content-Length on a stream that has no length."""
         # BluOS keeps looping the audio without one
         return True
+
+    @property
+    def fetches_files(self) -> bool:
+        """Return True: a track played on its own gets its exact length as a file."""
+        return True
+
+    @property
+    def requires_complete_files(self) -> bool:
+        """Return True: BluOS drops the audio it holds when a body ends short of its length."""
+        return True
+
+    @property
+    def playback_methods(self) -> set[PlaybackMethod]:
+        """Return track by track, and the continuous stream for gapless playback and crossfade."""
+        return {PlaybackMethod.TRACK_BY_TRACK, PlaybackMethod.CONTINUOUS}
+
+    @property
+    def default_playback_method(self) -> PlaybackMethod:
+        """Return track by track, which hands the player each track with its exact length."""
+        return PlaybackMethod.TRACK_BY_TRACK
+
+    @property
+    def playback_quality_codecs(self) -> dict[PlaybackQuality, ContentType]:
+        """Return the playback quality levels, with FLAC only on the continuous stream."""
+        codecs = super().playback_quality_codecs
+        if self.flow_mode:
+            return codecs
+        # a track in FLAC has no exact length up front, which BluOS needs
+        return {
+            level: codec
+            for level, codec in codecs.items()
+            if level != PlaybackQuality.LOSSLESS_COMPRESSED
+        }
 
     async def setup(self) -> None:
         """Set up the player."""
@@ -197,6 +238,7 @@ class BluesoundPlayer(PlayerProtocol):
         self.logger.debug("Play_media called")
         self.logger.debug(media)
         url = await self.provider.mass.streams.resolve_stream_url(self.protocol_id, media)
+        self._track_length = None if "/flow/" in url else self._stream_length(media, url)
         play_state = await self.client.play_url(url, timeout=1)
 
         # Enable dynamic polling
@@ -279,6 +321,10 @@ class BluesoundPlayer(PlayerProtocol):
         """Poll player for state updates."""
         await self.update_attributes()
 
+    def on_file_requested_again(self) -> None:
+        """Poll the player at a short interval after it resumed or seeked by itself."""
+        self._set_polling_dynamic()
+
     def _resolve_source(self) -> None:
         """Check  PLAYER_SOURCE_MAP for known sources, otherwise create a new source."""
 
@@ -360,10 +406,22 @@ class BluesoundPlayer(PlayerProtocol):
         # but stuck, and reporting it idle is what lets playback recover.
         if self.status.state == "connecting" and self._attr_playback_state == PlaybackState.PLAYING:
             self._connecting_polls += 1
-            if self._connecting_polls <= MAX_CONNECTING_POLLS:
+            now = time.time()
+            if self._connecting_since is None:
+                self._connecting_since = now
+            if self._plays_own_track():
+                # polled faster near its end: hold for the time the polls take at the playback
+                # interval, and no longer than the track lasts
+                if (
+                    now - self._connecting_since < MAX_CONNECTING_POLLS * PLAYBACK_POLL_INTERVAL
+                    and (self.status.seconds or 0) < cast("float", self._track_length)
+                ):
+                    return PlaybackState.PLAYING
+            elif self._connecting_polls <= MAX_CONNECTING_POLLS:
                 return PlaybackState.PLAYING
         else:
             self._connecting_polls = 0
+            self._connecting_since = None
         return PLAYBACK_STATE_MAP[self.status.state]
 
     async def update_attributes(self) -> None:
@@ -392,7 +450,11 @@ class BluesoundPlayer(PlayerProtocol):
         if self.poll_state != POLL_STATE_DYNAMIC:
             if self._attr_playback_state == PlaybackState.PLAYING:
                 self.logger.debug("Setting playback poll interval")
-                self._attr_poll_interval = PLAYBACK_POLL_INTERVAL
+                self._attr_poll_interval = (
+                    END_OF_TRACK_POLL_INTERVAL
+                    if self._nears_track_end()
+                    else PLAYBACK_POLL_INTERVAL
+                )
             else:
                 self.logger.debug("Setting idle poll interval")
                 self._attr_poll_interval = IDLE_POLL_INTERVAL
@@ -511,6 +573,40 @@ class BluesoundPlayer(PlayerProtocol):
             if key
         }
         return [_preset_to_ma_source(preset) for preset in presets] + inputs_as_sources
+
+    def _stream_length(self, media: PlayerMedia, url: str) -> float | None:
+        """
+        Return the seconds the player takes to play the stream of a single item, if known.
+
+        :param media: The media the stream plays.
+        :param url: The URL the player gets the stream from.
+        """
+        if (length := served_duration(media, url)) is None:
+            return None
+        item = (
+            self.mass.player_queues.get_item(media.source_id, media.queue_item_id)
+            if media.source_id and media.queue_item_id
+            else None
+        )
+        # the player reports its position in stream time, which runs at the item's speed
+        speed = float(item.extra_attributes.get("playback_speed") or 1.0) if item else 1.0
+        return length / speed
+
+    def _plays_own_track(self) -> bool:
+        """Return whether the player plays the track of its own it was handed last."""
+        return (
+            self._track_length is not None
+            and bool(self.status.stream_url)
+            and self.mass.streams.base_url in cast("str", self.status.stream_url)
+        )
+
+    def _nears_track_end(self) -> bool:
+        """Return whether the track of its own the player plays ends within a playback poll."""
+        return (
+            self._plays_own_track()
+            and cast("float", self._track_length) - (self.status.seconds or 0)
+            <= PLAYBACK_POLL_INTERVAL
+        )
 
     def _set_polling_dynamic(self, poll_count: int = 6, poll_interval: float = 0.5) -> None:
         self.poll_state = POLL_STATE_DYNAMIC
