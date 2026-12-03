@@ -125,6 +125,7 @@ from music_assistant.controllers.streams.constants import (
     HLS_RADIO_MIN_START_SEGMENTS,
     HLS_RADIO_SEGMENT_RETRIES,
     ICY_PLACEHOLDER_IMAGE_URLS,
+    LOUDNESS_ESTIMATE_WAIT_SECONDS,
     MIN_VOICE_OVER_DURATION,
     NEXT_ITEM_LEAD_SECONDS,
     NO_TRACK_MATCH_EXPIRATION,
@@ -2146,7 +2147,8 @@ class StreamsAudio:
         )
         buffer_user = BufferUser(claim.name)
         self._claim_item(claim, queue_item)
-        loudness_estimate: asyncio.Task[RelatedLoudness | None] | None = None
+        # the lookup of the loudness estimate, with the stream details it was started for
+        loudness_estimate: tuple[StreamDetails, asyncio.Task[RelatedLoudness | None]] | None = None
         try:
             # hydrate loudness from audio analysis (just-in-time, so that a measurement
             # completed during a previous play is picked up here). A live analyzer run
@@ -2176,8 +2178,11 @@ class StreamsAudio:
                 and self.item_gains.get(streamdetails) is None
             ):
                 # looked up while the buffer gets ready, so it never delays the first audio
-                loudness_estimate = asyncio.create_task(
-                    self._get_related_loudness(streamdetails, queue_item.media_item)
+                loudness_estimate = (
+                    streamdetails,
+                    asyncio.create_task(
+                        self._get_related_loudness(streamdetails, queue_item.media_item)
+                    ),
                 )
 
             # get or create the AudioBuffer (stores raw decoded PCM). This runs before the
@@ -2442,8 +2447,8 @@ class StreamsAudio:
                 # this reader leave when the stream ends
                 await media_stream_gen.aclose()
         finally:
-            if loudness_estimate is not None and not loudness_estimate.done():
-                loudness_estimate.cancel()
+            if loudness_estimate is not None and not loudness_estimate[1].done():
+                loudness_estimate[1].cancel()
             self._claim_item(claim, None)
             buffer_user.release()
 
@@ -4292,18 +4297,32 @@ class StreamsAudio:
         self,
         queue_item: QueueItem,
         streamdetails: StreamDetails,
-        loudness_estimate: asyncio.Task[RelatedLoudness | None] | None,
+        loudness_estimate: tuple[StreamDetails, asyncio.Task[RelatedLoudness | None]] | None,
     ) -> float:
         """
         Return the gain an item without a loudness value of its own starts at.
 
+        Waits at most LOUDNESS_ESTIMATE_WAIT_SECONDS for the estimate.
+
         :param queue_item: The queue item.
         :param streamdetails: The stream details of the item.
-        :param loudness_estimate: The lookup of its related loudness, if one was started.
+        :param loudness_estimate: The lookup of its related loudness, if one was started, with
+            the stream details it was started for.
         """
-        related = await (
-            loudness_estimate or self._get_related_loudness(streamdetails, queue_item.media_item)
-        )
+        if loudness_estimate is not None and loudness_estimate[0] is streamdetails:
+            lookup = loudness_estimate[1]
+        else:
+            # none was started, or for stream details another copy of the item has replaced
+            if loudness_estimate is not None:
+                loudness_estimate[1].cancel()
+            lookup = asyncio.create_task(
+                self._get_related_loudness(streamdetails, queue_item.media_item)
+            )
+        related: RelatedLoudness | None = None
+        try:
+            related = await asyncio.wait_for(lookup, LOUDNESS_ESTIMATE_WAIT_SECONDS)
+        except TimeoutError:
+            self.logger.debug("Loudness estimate for %s is late", streamdetails.uri)
         if related is None or streamdetails.target_loudness is None:
             gain = self._fixed_normalization_gain(streamdetails)
             self.logger.debug(

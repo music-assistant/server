@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import gc
+import time
 from collections.abc import AsyncGenerator, Callable
 from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock
@@ -25,6 +27,7 @@ from music_assistant.controllers.streams.audio_analysis import (
     RelatedLoudness,
     RelatedLoudnessBasis,
 )
+from music_assistant.controllers.streams.constants import LOUDNESS_ESTIMATE_WAIT_SECONDS
 from music_assistant.controllers.streams.controller import (
     _volume_normalization_preference_options as audio_controller_options,
 )
@@ -78,8 +81,21 @@ class _Harness:
         self, media_type: MediaType = MediaType.TRACK, loudness: float | None = None
     ) -> MagicMock:
         """Return a queue item with stream details resolved as get_stream_details does."""
+        queue_item = MagicMock(userid=None)
+        queue_item.media_type = media_type
+        queue_item.streamdetails = self.stream_details(media_type, loudness)
+        queue_item.name = "Item A"
+        return queue_item
+
+    def stream_details(
+        self,
+        media_type: MediaType = MediaType.TRACK,
+        loudness: float | None = None,
+        provider: str = "test_provider",
+    ) -> StreamDetails:
+        """Return stream details resolved as get_stream_details does."""
         streamdetails = StreamDetails(
-            provider="test_provider",
+            provider=provider,
             item_id="item_a",
             audio_format=PCM_FORMAT,
             media_type=media_type,
@@ -90,11 +106,7 @@ class _Harness:
         streamdetails.volume_normalization_mode = self.controller._resolve_normalization_mode(
             streamdetails, QUEUE_ID
         )
-        queue_item = MagicMock(userid=None)
-        queue_item.media_type = media_type
-        queue_item.streamdetails = streamdetails
-        queue_item.name = "Item A"
-        return queue_item
+        return streamdetails
 
     async def stream_filters(self, queue_item: MagicMock) -> list[str]:
         """Stream a queue item and return the filter chain applied to its buffer."""
@@ -283,6 +295,64 @@ async def test_a_measurement_that_finishes_while_the_buffer_gets_ready_is_used(
         == VolumeNormalizationMode.MEASUREMENT_ONLY
     )
     assert harness.controller.item_gains.get(queue_item.streamdetails) is None
+
+
+@pytest.mark.asyncio
+async def test_a_lookup_that_does_not_answer_does_not_hold_up_the_first_audio(
+    harness: _Harness,
+) -> None:
+    """Without an estimate within the bound, the item starts at the fixed gain."""
+    never = asyncio.Event()
+
+    async def _hangs(*_args: Any) -> RelatedLoudness:
+        await never.wait()
+        return RELATED
+
+    harness.related.side_effect = _hangs
+    started = time.monotonic()
+
+    assert await harness.stream_filters(harness.item()) == [f"volume={FIXED_GAIN_TRACKS}dB"]
+    assert time.monotonic() - started < LOUDNESS_ESTIMATE_WAIT_SECONDS + 0.2
+
+
+@pytest.mark.asyncio
+async def test_a_lookup_that_answers_within_the_bound_after_the_buffer_is_ready_is_used(
+    harness: _Harness,
+) -> None:
+    """An estimate that lands shortly after the buffer got ready still sets the gain."""
+
+    async def _slow(*_args: Any) -> RelatedLoudness:
+        await asyncio.sleep(LOUDNESS_ESTIMATE_WAIT_SECONDS / 2)
+        return RELATED
+
+    harness.related.side_effect = _slow
+
+    assert await harness.stream_filters(harness.item()) == ["volume=-4.0dB"]
+
+
+@pytest.mark.asyncio
+async def test_the_estimate_is_for_the_copy_that_supplies_the_audio(harness: _Harness) -> None:
+    """A copy of the item chosen while the buffer gets ready gets an estimate of its own."""
+    queue_item = harness.item()
+    original = queue_item.streamdetails
+    other = harness.stream_details(provider="other_provider")
+
+    async def _by_copy(streamdetails: StreamDetails, *_args: Any) -> RelatedLoudness:
+        # the other copy is louder: -14 - (-12) = -2 dB
+        if streamdetails is other:
+            return RelatedLoudness(-12.0, RelatedLoudnessBasis.PROVIDER, 40)
+        return RELATED
+
+    harness.related.side_effect = _by_copy
+
+    def _reselect(_streamdetails: StreamDetails) -> None:
+        queue_item.streamdetails = other
+
+    harness.while_buffering = _reselect
+
+    assert await harness.stream_filters(queue_item) == ["volume=-2.0dB"]
+    assert harness.controller.item_gains.get(other) is not None
+    assert harness.controller.item_gains.get(original) is None
 
 
 def test_a_gain_leaves_with_the_stream_details_of_its_item() -> None:

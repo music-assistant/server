@@ -32,6 +32,10 @@ OUTCOME_ONLY_NORMALIZATION_MODES: Final = (
 # Ceiling of the limiter that catches peaks a positive normalization gain pushes past full scale.
 NORMALIZATION_LIMITER_CEILING_DB: Final = -2.0
 
+# Seconds the first audio of an item waits at most for its loudness estimate once its buffer is
+# ready. Without the estimate by then, the item starts at the fixed gain.
+LOUDNESS_ESTIMATE_WAIT_SECONDS: Final = 0.25
+
 
 class BufferMode(StrEnum):
     """Buffer mode determines buffer behavior."""
