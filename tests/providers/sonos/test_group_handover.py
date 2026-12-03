@@ -5,11 +5,11 @@ import copy
 import json
 import logging
 import time
-from collections.abc import AsyncGenerator, AsyncIterator, Callable, Coroutine, Iterator
-from contextlib import asynccontextmanager, contextmanager
+from collections.abc import AsyncGenerator, AsyncIterator, Callable, Coroutine
+from contextlib import asynccontextmanager
 from functools import partial
 from typing import Any, cast
-from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch
+from unittest.mock import AsyncMock, MagicMock, PropertyMock
 
 import pytest
 from aiosonos.client import SonosLocalApiClient
@@ -28,7 +28,6 @@ from music_assistant.providers.sonos.cloud_queue import SonosCloudQueue
 from music_assistant.providers.sonos.player import SonosPlayer
 from music_assistant.providers.sonos.provider import SonosPlayerProvider
 from music_assistant.providers.sync_group.player import SyncGroupPlayer
-from tests.common import virtual_loop_clock
 from tests.providers.sonos.test_cloud_queue import (
     QUEUE_ID,
     _FakeQueues,
@@ -466,8 +465,13 @@ class _Household:
 @pytest.fixture
 async def make_home(
     monkeypatch: pytest.MonkeyPatch,
+    virtual_clock: None,  # noqa: ARG001
 ) -> AsyncGenerator[Callable[..., _Household]]:
-    """Return a factory of households, whose background work ends with the test."""
+    """
+    Return a factory of households, whose background work ends with the test.
+
+    A test with a household runs on the virtual clock: time passes only while it waits.
+    """
     homes: list[_Household] = []
 
     def _make(playback_quality: str = "lossless_uncompressed") -> _Household:
@@ -514,17 +518,6 @@ CLEAN: dict[str, object] = {
 async def _step_out(home: _Household, leader: str = KITCHEN) -> None:
     """Let the sync group take its leader out, as its change of leader does."""
     await home.speakers[leader].set_members(player_ids_to_remove=[leader])
-
-
-@contextmanager
-def _on_loop_clock() -> Iterator[None]:
-    """Run the hand-over waits on loop time that moves only when the loop has nothing to do."""
-    loop = asyncio.get_running_loop()
-    with (
-        virtual_loop_clock(),
-        patch("music_assistant.providers.sonos.player.time.monotonic", lambda: loop.time()),
-    ):
-        yield
 
 
 async def _until(condition: Callable[[], bool]) -> None:
@@ -1267,10 +1260,8 @@ async def test_a_speaker_that_was_asked_too_early_is_asked_again(
     for player_id in asked:
         home.asked_too_early[player_id] = 2
 
-    # the polls and their deadline run on loop time, which a busy CI worker does not move
-    with _on_loop_clock():
-        await _step_out(home)
-        await asyncio.gather(*home.tasks)
+    await _step_out(home)
+    await asyncio.gather(*home.tasks)
 
     assert home.bathroom.group_queue_id == QUEUE_ID
     assert _kept(home.kitchen) == CLEAN
@@ -1576,7 +1567,7 @@ async def test_a_queue_stays_where_it_is_when_no_member_is_known_to_lead_the_gro
     kept = _kept(home.kitchen)
     loop = asyncio.get_running_loop()
 
-    with caplog.at_level(logging.WARNING), _on_loop_clock():
+    with caplog.at_level(logging.WARNING):
         started = loop.time()
         await _step_out(home)
         elapsed = loop.time() - started

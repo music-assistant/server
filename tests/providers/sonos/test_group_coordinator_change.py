@@ -264,6 +264,7 @@ async def test_the_hand_over_waits_for_the_new_coordinator_to_report_the_role() 
     home.transfer.assert_awaited_once()
 
 
+@pytest.mark.usefixtures("virtual_clock")
 @pytest.mark.asyncio
 async def test_a_new_coordinator_that_does_not_report_the_role_by_itself_is_asked() -> None:
     """The groups event of the new coordinator can be seconds late, so its groups are asked for."""

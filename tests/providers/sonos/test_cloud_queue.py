@@ -1550,6 +1550,7 @@ async def test_another_http_error_is_still_reported(caplog: pytest.LogCaptureFix
     assert "reported 500 (http)" in caplog.text
 
 
+@pytest.mark.usefixtures("virtual_clock")
 @pytest.mark.parametrize(
     ("woken", "playing", "expect_nudge"),
     [(True, False, True), (True, True, False), (False, False, False)],
