@@ -3308,10 +3308,9 @@ class StreamsController(CoreController):
         ):
             return True
         streamed = queue_item.streamdetails.seconds_streamed if queue_item.streamdetails else None
-        # the player reports its position in the stream, which starts at a seek position and
-        # runs at the playback speed of the item
-        speed = float(queue_item.extra_attributes.get("playback_speed") or 1.0)
-        played = (protocol.corrected_elapsed_time or 0) * speed
+        # both are in the time of the stream (after any speed change), which starts at a seek
+        # position
+        played = protocol.corrected_elapsed_time or 0
         return played >= (streamed or 0) - FLOW_PLAYED_OUT_MARGIN
 
     def _watch_lost_stream(

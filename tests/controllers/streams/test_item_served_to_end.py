@@ -342,15 +342,16 @@ class _PlayOut:
         self.resp.force_close.assert_called_once()
 
 
-@pytest.mark.parametrize(("speed", "waits"), [(1.0, 30), (1.5, 20)])
-async def test_the_hold_ends_once_the_item_played_out(speed: float, waits: int) -> None:
-    """The stream closes once the player played all it sent, at the speed of the item."""
+@pytest.mark.parametrize("speed", [1.0, 1.5, 0.5])
+async def test_the_hold_ends_once_the_item_played_out(speed: float) -> None:
+    """The stream closes once the player played all it sent, whatever the speed of the item."""
     play_out = _PlayOut(seconds_streamed=30.5, speed=speed)
     play_out.protocol.corrected_elapsed_time = 0.0
 
     await play_out.run()
 
-    assert play_out.waits == waits
+    # the streamed seconds and the position of the player are both in the time of the stream
+    assert play_out.waits == 30
 
 
 @pytest.mark.parametrize("change", ["session", "stop", "another item", "transport"])
