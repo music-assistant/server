@@ -41,6 +41,7 @@ from music_assistant.controllers.streams.file_stream import (
 from music_assistant.controllers.streams.mixed_track import SMART_FADE_STRETCH, MixedTrack
 from music_assistant.controllers.streams.smart_fades.models import CrossfadeTimingInfo
 from music_assistant.helpers.ffmpeg import check_ffmpeg_version
+from music_assistant.models.player_protocol import PlayerProtocol
 from tests.controllers.streams.test_crossfade_transition import (
     STANDARD_CROSSFADE_DURATION,
     TEST_PCM_FORMAT,
@@ -78,6 +79,17 @@ TRIMMED = 0.2 - 1 / RATE
 TRACK_SECONDS = 12
 # the tracks whose parts are joined: long enough to seek in before a mix starts
 JOIN_SECONDS = 16
+
+
+def _protocol(**attributes: Any) -> MagicMock:
+    """
+    Return a player protocol with the given attributes, which picks its deliveries for real.
+
+    :param attributes: The attributes of the protocol.
+    """
+    protocol = MagicMock(**attributes)
+    protocol.deliveries_for = MethodType(PlayerProtocol.deliveries_for, protocol)
+    return protocol
 
 
 def _tone(seconds: float, seed: int, pcm_format: AudioFormat = PCM_F32) -> bytes:
@@ -167,7 +179,7 @@ class _Rig:
             items=list(self.items.values()),
             session_id=SESSION_ID,
         )
-        self.player = MagicMock(
+        self.player = _protocol(
             protocol_id=PLAYER_ID,
             group_members=[],
             fetches_files=True,
@@ -211,17 +223,25 @@ class _Rig:
         ctrl._requested_item_ids.return_value = set()
         ctrl._release_abandoned_item_sources = AsyncMock()
         ctrl._file_streams = FileStreams()
-        ctrl._file_choices = {}
+        ctrl._delivery_choices = {}
         # bind the real methods: the mocked self would silently swallow them otherwise
         for name in (
             "serves_as_file",
-            "_can_be_file",
+            "item_delivery",
+            "_can_deliver",
+            "_can_be_served_in_parts",
             "_fades_into_next_item",
             "_plays_again_with_its_mixes",
             "_fits_in_file",
-            "_file_choice",
+            "_delivery_choice",
+            "_settle_delivery",
+            "_item_codec",
+            "_streams_as_hls",
+            "_goes_out_as_hls",
+            "_item_audio_input",
             "_select_item_crossfade_mode",
             "_serve_file",
+            "_declared_length",
             "_send_file_part",
             "_encode_file",
         ):

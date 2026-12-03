@@ -57,6 +57,8 @@ WAVE_HEADER_SIZE: Final[int] = 44
 # Strict DLNA/UPnP devices reject non-standard MIME types (e.g. audio/mp3).
 _MIME_TYPE_OVERRIDES: Final[dict[str, str]] = {
     "mp3": "audio/mpeg",
+    # the playlist of an HLS stream
+    "m3u8": "application/vnd.apple.mpegurl",
 }
 
 DSD_CONTENT_TYPES: Final[frozenset[ContentType]] = frozenset(
@@ -75,7 +77,7 @@ def get_mime_type(format_str: str) -> str:
     Get the proper IANA MIME type for a given audio format string.
 
     :param format_str: The audio format string (e.g. "mp3", "flac",
-        "pcm;codec=pcm;rate=44100;bitrate=16;channels=2").
+        "pcm;codec=pcm;rate=44100;bitrate=16;channels=2"), or "m3u8" for an HLS playlist.
     """
     base_format = format_str.split(";", maxsplit=1)[0]
     if override := _MIME_TYPE_OVERRIDES.get(base_format):

@@ -73,7 +73,7 @@ def _controller(
     ctrl.mass = MagicMock()
     ctrl.mass.players.get_player.return_value = queue_player
     ctrl.mass.players._resolve_playback_owner = Mock(side_effect=lambda player: player)
-    ctrl.mass.streams.sent_as_file = Mock(return_value=True)
+    ctrl.mass.streams.sent_in_parts = Mock(return_value=True)
     ctrl.signal_update = Mock()  # type: ignore[method-assign]
     ctrl._check_player_permission = Mock()  # type: ignore[method-assign]
     ctrl._parse_player_current_item_id = Mock(return_value=ITEM_ID)  # type: ignore[method-assign]
@@ -130,8 +130,8 @@ async def test_a_paused_player_seeks_in_its_file_and_stays_paused() -> None:
     assert queue.resume_pos == 30
 
 
-def _not_sent_as_file(ctrl: PlayerQueuesController, _protocol: MagicMock) -> None:
-    ctrl.mass.streams.sent_as_file.return_value = False  # type: ignore[attr-defined]
+def _not_sent_in_parts(ctrl: PlayerQueuesController, _protocol: MagicMock) -> None:
+    ctrl.mass.streams.sent_in_parts.return_value = False  # type: ignore[attr-defined]
 
 
 def _plays_another_item(ctrl: PlayerQueuesController, _protocol: MagicMock) -> None:
@@ -158,7 +158,7 @@ def _no_protocol(ctrl: PlayerQueuesController, _protocol: MagicMock) -> None:
 @pytest.mark.parametrize(
     ("change", "seek_position"),
     [
-        (_not_sent_as_file, 0),
+        (_not_sent_in_parts, 0),
         (_plays_another_item, 0),
         (_transitioning, 0),
         (_cannot_seek, 0),

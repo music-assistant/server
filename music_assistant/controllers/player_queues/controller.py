@@ -3460,7 +3460,7 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
             or self._queue_data[queue_id].transitioning
             or self._parse_player_current_item_id(queue_id, queue_player)
             != current_item.queue_item_id
-            or not self.mass.streams.sent_as_file(queue_id, current_item.queue_item_id)
+            or not self.mass.streams.sent_in_parts(queue_id, current_item.queue_item_id)
         ):
             return None
         # a group renders through the protocol of its leader

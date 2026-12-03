@@ -20,7 +20,7 @@ from abc import ABC
 from collections.abc import AsyncIterator, Callable, Iterable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from enum import Enum
+from enum import Enum, StrEnum
 from typing import TYPE_CHECKING, Any, TypeVar, cast, final, overload
 
 from music_assistant_models.config_entries import MULTI_VALUE_SPLITTER, ConfigValueType
@@ -139,13 +139,32 @@ class NativeAnnouncementUnavailable(Exception):
     """
 
 
+class Delivery(StrEnum):
+    """How a player can be handed a stream."""
+
+    # one response without a length
+    STREAM = "stream"
+    # a file with a length, which the player fetches in parts
+    FILE = "file"
+    # an HLS playlist of fragmented MP4 segments: one with its length for a queue item that has
+    # one, a live one for a stream without a length
+    HLS = "hls"
+
+
 @dataclass(frozen=True)
 class PlayableFormat:
-    """A codec a player plays, with the sample rates and bit depths it plays it in."""
+    """
+    A codec a player plays, with the sample rates and bit depths it plays it in.
+
+    The deliveries are the only ways the player takes a stream in the codec, in order of
+    preference. None declared leaves it to the traits of its protocol, see
+    `PlayerProtocol.deliveries_for`.
+    """
 
     codec: ContentType
     sample_rates: tuple[int, ...]
     bit_depths: tuple[int, ...]
+    deliveries: tuple[Delivery, ...] = ()
 
 
 def playable_formats_for(
@@ -328,7 +347,8 @@ class PlayerProtocol(ABC):
 
         Such a player wants to know the length of a track up front, and pauses, resumes and
         seeks by asking for a part of it. It gets a track, a podcast episode or an audiobook
-        as a file where that is possible, see `StreamsController.serves_as_file`.
+        as a file where that is possible, see `StreamsController.item_delivery`. A codec whose
+        playable formats declare their deliveries goes by those instead.
         """
         return False
 
@@ -337,10 +357,10 @@ class PlayerProtocol(ABC):
         """
         Return if the player can seek in the file it plays now, by itself.
 
-        A seek in a queue item that is served to such a player as a file (see
-        `fetches_files`) then goes to `seek`, with the position in that file, instead of
-        starting a new playback at the position. Override this for a player whose `seek`
-        moves within such a file, with what the device reports about what it plays now.
+        A seek in a queue item that is served to such a player as a file or as an HLS stream
+        with its length (see `deliveries_for`) then goes to `seek`, with the position in it,
+        instead of starting a new playback at the position. Override this for a player whose
+        `seek` moves within such an item, with what the device reports about what it plays now.
         """
         return False
 
@@ -426,6 +446,46 @@ class PlayerProtocol(ABC):
         """
         return playable_formats_for(
             (ContentType.WAV, ContentType.FLAC, ContentType.MP3), _SAMPLE_RATES_SETTING_PAIRS
+        )
+
+    @final
+    def deliveries_for(self, codec: ContentType) -> tuple[Delivery, ...]:
+        """
+        Return the ways the player can be handed a stream in a codec, in order of preference.
+
+        Those the playable formats of the codec declare, and only those. Else what the traits
+        of the protocol give: a file for a player that fetches files (see `fetches_files`),
+        then a stream for what can be handed over in no other way.
+
+        :param codec: The codec the stream is in.
+        """
+        declared = [
+            delivery
+            for playable in self.playable_formats
+            if playable.codec == codec
+            for delivery in playable.deliveries
+        ]
+        if declared:
+            return tuple(dict.fromkeys(declared))
+        if self.fetches_files:
+            return (Delivery.FILE, Delivery.STREAM)
+        return (Delivery.STREAM,)
+
+    @final
+    def deliverable_codec(self, codec: ContentType, deliveries: Iterable[Delivery]) -> ContentType:
+        """
+        Return the codec a stream goes out in that can only be handed over in some ways.
+
+        That is the codec itself when the player takes it in one of those ways (see
+        `deliveries_for`), else the uncompressed level of the player.
+
+        :param codec: The codec the player is streamed in.
+        :param deliveries: The ways the stream can be handed over.
+        """
+        if not set(deliveries).isdisjoint(self.deliveries_for(codec)):
+            return codec
+        return self.playback_quality_codecs.get(
+            PlaybackQuality.LOSSLESS_UNCOMPRESSED, ContentType.WAV
         )
 
     @property
@@ -2133,6 +2193,7 @@ __all__ = [
     # for convenience reasons
     "EXTRA_ATTRIBUTES_TYPES",
     "AnnouncementFeature",
+    "Delivery",
     "DeviceInfo",
     "PlayableFormat",
     "PlayerMedia",

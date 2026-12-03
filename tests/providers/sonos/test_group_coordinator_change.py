@@ -451,7 +451,7 @@ async def test_a_moved_group_of_a_group_players_queue_stops_playback() -> None:
     home.office.cloud_queue_id = home.office.group_queue_id = SYNC_GROUP
     home.serve(f"mass:{SYNC_GROUP}")
     # no track the speaker that took over plays on by itself: it is not served as a file
-    home.mass.streams.serves_as_file.return_value = False
+    home.mass.streams.serves_in_parts.return_value = False
     # the group player's queue does not follow this player's report
     home.queue.state = PlaybackState.PLAYING
 

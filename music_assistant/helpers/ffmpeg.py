@@ -645,7 +645,7 @@ def get_ffmpeg_resample_filter(
     return resample_filter
 
 
-def get_ffmpeg_args(
+def get_ffmpeg_args(  # noqa: PLR0915
     input_format: AudioFormat,
     output_format: AudioFormat,
     filter_params: Sequence[str | ComplexFilter],
@@ -785,6 +785,26 @@ def get_ffmpeg_args(
             "0",
             "-frame_size",
             "4096",
+        ]
+    elif (
+        output_format.content_type == ContentType.MP4
+        and output_format.codec_type == ContentType.FLAC
+    ):
+        # FLAC in fragmented MP4, which the segments of an HLS stream are cut from. The caller
+        # gives the frame size and the length of a fragment
+        output_args += [
+            "-c:a",
+            "flac",
+            "-sample_fmt",
+            "s32" if output_format.bit_depth > 16 else "s16",
+            "-ar",
+            str(output_format.sample_rate),
+            "-compression_level",
+            "0",
+            "-f",
+            "mp4",
+            "-movflags",
+            "+frag_keyframe+empty_moov+default_base_moof",
         ]
     else:
         raise RuntimeError("Invalid/unsupported output format specified")
