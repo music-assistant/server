@@ -24,6 +24,7 @@ from music_assistant_models.player import DeviceInfo, PlayerMedia
 
 from music_assistant.constants import (
     CONF_PASSWORD,
+    PlaybackMethod,
     PlaybackQuality,
 )
 from music_assistant.models.player_protocol import PlayerProtocol
@@ -124,6 +125,11 @@ class MPDPlayer(PlayerProtocol):
         if self._attr_playback_state == PlaybackState.PLAYING:
             return ELAPSED_POLL_INTERVAL
         return HEALTHCHECK_POLL_INTERVAL
+
+    @property
+    def playback_methods(self) -> set[PlaybackMethod]:
+        """Return track by track and the continuous stream, as MPD gets no next item ahead."""
+        return {PlaybackMethod.TRACK_BY_TRACK, PlaybackMethod.CONTINUOUS}
 
     @property
     def playback_quality_codecs(self) -> dict[PlaybackQuality, ContentType]:

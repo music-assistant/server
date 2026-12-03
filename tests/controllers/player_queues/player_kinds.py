@@ -17,6 +17,7 @@ from music_assistant_models.enums import PlayerFeature
 from music_assistant.constants import CONF_PLAYBACK_METHOD, PlaybackMethod
 from music_assistant.models.player_protocol import PlayerProtocol
 from music_assistant.providers.dlna.player import DLNAPlayer
+from music_assistant.providers.mpd.player import MPDPlayer
 from music_assistant.providers.msx_bridge.player import MSXPlayer
 from music_assistant.providers.sync_group.player import SyncGroupPlayer
 from music_assistant.providers.universal_group.player import UniversalGroupPlayer
@@ -71,6 +72,15 @@ def dlna_renderer() -> Any:
 def msx_tv() -> Any:
     """Return a TV of the MSX bridge, whose app asks for each next track itself."""
     return _protocol(MSXPlayer, {PlayerFeature.PLAY_MEDIA, PlayerFeature.PAUSE})
+
+
+def mpd_server(stored: PlaybackMethod | None = None) -> Any:
+    """
+    Return an MPD server, which is handed one item at a time.
+
+    :param stored: The playback method the user picked, None for none.
+    """
+    return _protocol(MPDPlayer, {PlayerFeature.PLAY_MEDIA, PlayerFeature.PAUSE}, stored)
 
 
 def track_by_track() -> Any:
