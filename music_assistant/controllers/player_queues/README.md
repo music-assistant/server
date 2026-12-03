@@ -422,9 +422,9 @@ the next episode/book → appended `QueueItem`s.
 
 ## Smart Shuffle and Smart Fades Ordering
 
-When the option is enabled and Smart crossfade is active, Smart Shuffle can use the analysis Smart
-Fades already has to improve the order of upcoming tracks. Recency stays in charge and no new tracks
-are selected.
+When Smart crossfade is active, Smart Shuffle uses the analysis Smart Fades already has to improve
+the order of upcoming tracks. There is no separate setting for it. Recency stays in charge and no
+new tracks are selected.
 
 In Normal Mode, MA leaves the current/buffered part of the queue alone and reorders only the future
 part it already considers safe to move, one batch of `SMART_FADE_ORDERING_BATCH` tracks at a time

@@ -35,6 +35,7 @@ from music_assistant.controllers.config.migrations import (
     _migrate_drop_fixed_content_length,
     _migrate_drop_flow_mode_sample_rate,
     _migrate_drop_http_profile,
+    _migrate_drop_smart_shuffle_optimize_smart_fades,
     _migrate_drop_ugp_output_format,
     _migrate_emby_album_artists_heal,
     _migrate_flow_mode_to_playback_method,
@@ -2387,6 +2388,52 @@ def test_migrate_artist_catalogue_selection_leaves_other_data_alone() -> None:
     for data in cases:
         before = deepcopy(data)
         assert _migrate_artist_catalogue_selection(data) is False
+        assert data == before
+
+
+async def test_migrate_drops_the_smart_fades_ordering_switch_of_every_queue_config() -> None:
+    """The removed switch is dropped from the global and every per-queue config, nothing else."""
+    data: dict[str, Any] = {
+        "core": {
+            "player_queues": {
+                "values": {"smart_shuffle_optimize_smart_fades": "enabled", "other": "kept"}
+            }
+        },
+        "player_queues": {
+            "q1": {
+                "queue_id": "q1",
+                "values": {
+                    "smart_shuffle_optimize_smart_fades": "global",
+                    "smart_shuffle_enabled": "enabled",
+                },
+            },
+            "q2": {"queue_id": "q2", "values": {"smart_shuffle_optimize_smart_fades": "disabled"}},
+            "q3": {"queue_id": "q3", "values": {"crossfade_mode": "smart_crossfade"}},
+        },
+    }
+
+    assert await migrate(data) is True
+
+    assert data["core"]["player_queues"]["values"] == {"other": "kept"}
+    assert data["player_queues"]["q1"]["values"] == {"smart_shuffle_enabled": "enabled"}
+    assert data["player_queues"]["q2"]["values"] == {}
+    assert data["player_queues"]["q3"]["values"] == {"crossfade_mode": "smart_crossfade"}
+    assert _migrate_drop_smart_shuffle_optimize_smart_fades(data) is False
+
+
+def test_migrate_drop_smart_fades_ordering_switch_tolerates_malformed_data() -> None:
+    """A missing or malformed queue config is left as it is."""
+    cases: list[dict[str, Any]] = [
+        {},
+        {"core": "broken", "player_queues": "broken"},
+        {"core": {"player_queues": "broken"}, "player_queues": None},
+        {"core": {"player_queues": {"values": None}}},
+        {"core": {"player_queues": {"values": ["smart_shuffle_optimize_smart_fades"]}}},
+        {"player_queues": {"q1": "broken", "q2": {"queue_id": "q2"}, "q3": {"values": "x"}}},
+    ]
+    for data in cases:
+        before = deepcopy(data)
+        assert _migrate_drop_smart_shuffle_optimize_smart_fades(data) is False
         assert data == before
 
 
