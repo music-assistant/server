@@ -229,19 +229,19 @@ def test_radio_codec_follows_the_setting_for_radio(
 @pytest.mark.parametrize(
     ("protocol_class", "playback", "source_is_lossy", "codec"),
     [
-        (PlayerProtocol, None, True, ContentType.MP3),
-        (PlayerProtocol, None, False, ContentType.FLAC),
+        (PlayerProtocol, "lossless_compressed", True, ContentType.MP3),
+        (PlayerProtocol, "lossless_compressed", False, ContentType.FLAC),
         (PlayerProtocol, "lossless_uncompressed", True, ContentType.MP3),
         (PlayerProtocol, "lossless_uncompressed", False, ContentType.WAV),
         (_LossyOnlyProtocol, "lossless_uncompressed", True, ContentType.AAC),
         # a protocol without a compressed level plays every source in its playback quality
-        (_LosslessOnlyProtocol, None, True, ContentType.FLAC),
+        (_LosslessOnlyProtocol, "lossless_compressed", True, ContentType.FLAC),
     ],
 )
 def test_episode_and_audiobook_codec_follows_the_source(
     media_type: MediaType,
     protocol_class: type[PlayerProtocol],
-    playback: str | None,
+    playback: str,
     source_is_lossy: bool,
     codec: ContentType,
 ) -> None:
