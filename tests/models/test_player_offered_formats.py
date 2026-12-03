@@ -125,23 +125,15 @@ def test_formats_of_a_player_that_follows_the_setting(
     }
 
 
-@pytest.mark.parametrize(
-    ("playback_method", "levels"),
-    [
-        (PlaybackMethod.CONTINUOUS, DEFAULT_LEVELS),
-        (PlaybackMethod.TRACK_BY_TRACK, [(UNCOMPRESSED, WAV), (COMPRESSED, MP3)]),
-    ],
-)
-def test_formats_of_a_bluesound_player(
-    playback_method: PlaybackMethod, levels: list[tuple[PlaybackQuality, ContentType]]
-) -> None:
-    """A Bluesound player plays FLAC on the continuous stream only."""
+@pytest.mark.parametrize("playback_method", list(PlaybackMethod))
+def test_formats_of_a_bluesound_player(playback_method: PlaybackMethod) -> None:
+    """A Bluesound player plays FLAC with every playback method, as HLS; WAV stays its default."""
     protocol = _protocol(
         BluesoundPlayer, {"_cache": {}}, EVERY_OPTION, {CONF_PLAYBACK_METHOD: playback_method}
     )
 
     assert offered_formats(protocol) == {
-        "levels": levels,
+        "levels": DEFAULT_LEVELS,
         "default": UNCOMPRESSED,
         "declares_rates": False,
         "pairs": pairs_of_every_codec(EVERY_OPTION),
