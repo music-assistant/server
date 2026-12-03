@@ -74,6 +74,12 @@ LOGGER = logging.getLogger(f"{MASS_LOGGER_NAME}.audio_buffer")
 # Callback signature for cancel observers: invoked when the buffer is cancelled/cleared.
 CancelCallback = Callable[[], None]
 
+# Media types whose audio is analysed from any start position: any ten minutes of them tell
+# their loudness about as well as the whole. Other items are only analysed from their start.
+ANALYZED_FROM_ANY_POSITION: Final = frozenset(
+    {MediaType.RADIO, MediaType.PODCAST_EPISODE, MediaType.AUDIOBOOK}
+)
+
 # Maximum seconds to wait for the first playable audio, on top of any time the producer
 # is allowed to spend waiting for a provider source-stream slot.
 BUFFER_READY_TIMEOUT: Final[int] = 15
@@ -1119,9 +1125,8 @@ def _new_buffer(
     # attach analyze jobs for ahead-of-time processing
     # skip AudioSource and SoundEffect — they should not feed the long-running analyzer flow
     # (radio still runs analysis; the analyzer caps it at 10 minutes)
-    if seek_position_ms == 0 and streamdetails.media_type not in (
-        MediaType.AUDIO_SOURCE,
-        MediaType.SOUND_EFFECT,
+    if streamdetails.media_type not in (MediaType.AUDIO_SOURCE, MediaType.SOUND_EFFECT) and (
+        seek_position_ms == 0 or streamdetails.media_type in ANALYZED_FROM_ANY_POSITION
     ):
         # audio analysis providers (loudness, beat tracking, key detection, etc.).
         # Fire-and-forget: analysis setup — including a possible model (re)load — must never

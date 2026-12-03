@@ -737,6 +737,30 @@ async def test_get_buffer_still_starts_analysis_for_track() -> None:
 
 
 @pytest.mark.parametrize(
+    ("media_type", "analyzed"),
+    [
+        (MediaType.PODCAST_EPISODE, True),
+        (MediaType.AUDIOBOOK, True),
+        (MediaType.RADIO, True),
+        (MediaType.TRACK, False),
+    ],
+)
+async def test_get_buffer_analyses_a_start_in_the_middle_only_for_radio_and_spoken_word(
+    media_type: MediaType, analyzed: bool
+) -> None:
+    """Radio, episodes and audiobooks are analysed from any start; a track only from its start."""
+    mass, start_analysis, scheduled_tasks = _make_mass_for_get_buffer()
+    streamdetails = _make_stream_details(media_type, duration=3600, allow_seek=True)
+
+    buffer = await AudioBuffer.get_buffer(mass, streamdetails, 1_800_000, reason="test")
+    try:
+        await asyncio.gather(*scheduled_tasks)
+        assert start_analysis.await_count == int(analyzed)
+    finally:
+        await buffer.clear()
+
+
+@pytest.mark.parametrize(
     ("reason", "seek_position_ms", "slots", "expected"),
     [
         ("prepare", 264_000, 1, REALTIME_COLD_START_BANK),

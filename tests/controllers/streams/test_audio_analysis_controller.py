@@ -656,6 +656,45 @@ async def test_slow_provider_removed_after_timeout(
 
 
 @pytest.mark.asyncio
+async def test_fast_provider_finalizes_without_waiting_for_a_slow_one(
+    controller: AudioAnalysisController,
+    audio_buffer: AudioBuffer,
+    mock_stream_details: MagicMock,
+    mock_mass: MagicMock,
+) -> None:
+    """A provider that has read the whole buffer is finalized while a slower one still works."""
+    prov_slow = _create_mock_provider(instance_id="prov_slow", name="SlowProv")
+    release = asyncio.Event()
+
+    async def _slow(_session_id: str, _chunk: bytes) -> None:
+        await release.wait()
+
+    prov_slow.process_pcm_chunk = AsyncMock(side_effect=_slow)
+    prov_fast = _create_mock_provider(instance_id="prov_fast", name="FastProv")
+    mock_mass.get_providers.return_value = [prov_slow, prov_fast]
+    mock_mass.get_provider = MagicMock(
+        side_effect=lambda pid: {"prov_slow": prov_slow, "prov_fast": prov_fast}[pid]
+    )
+
+    await controller.start_analysis(audio_buffer, mock_stream_details)
+    await _send_chunks(audio_buffer, 3)
+    for _ in range(100):
+        if prov_fast.finalize.call_count:
+            break
+        await asyncio.sleep(0.01)
+
+    assert prov_fast.process_pcm_chunk.call_count == 3
+    prov_fast.finalize.assert_called_once()
+    assert prov_slow.process_pcm_chunk.call_count == 1
+    prov_slow.finalize.assert_not_called()
+
+    release.set()
+    await _await_tasks(mock_mass)
+    assert prov_slow.process_pcm_chunk.call_count == 3
+    prov_slow.finalize.assert_called_once()
+
+
+@pytest.mark.asyncio
 async def test_provider_rejects_analysis(
     controller: AudioAnalysisController,
     mock_mass: MagicMock,

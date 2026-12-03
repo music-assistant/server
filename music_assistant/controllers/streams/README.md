@@ -261,7 +261,7 @@ An item that declares a tail overlap keeps the stream without a length. The trac
 
 ## Audio Analysis
 
-When a buffer starts from the beginning of an item (not for audio sources or sound effects), `audio_buffer.py` hands it to `AudioAnalysisController.start_analysis()`. Every audio analysis provider that is offered the session can accept it and reads the same retained PCM at low priority, so a track is analysed while it plays without a second fetch. Results are stored in `audio_analysis.db`.
+When a buffer starts from the beginning of an item, or anywhere in a radio station, podcast episode or audiobook (`ANALYZED_FROM_ANY_POSITION`; never for audio sources or sound effects), `audio_buffer.py` hands it to `AudioAnalysisController.start_analysis()`. Every audio analysis provider that is offered the session can accept it and reads the same retained PCM at low priority, so an item is analysed while it plays without a second fetch. Each provider reads at its own pace, so a slow provider never holds back a faster one; one that falls behind the audio the buffer keeps leaves the session alone. A provider is finalized when the buffer ends cleanly with at least `ANALYSIS_MIN_COMPLETENESS_RATIO` of the item's duration read, and cancelled otherwise. Results are stored in `audio_analysis.db`. An item that has a stored result of the provider's current `analysis_version` is not analysed again.
 
 A provider declares the media types it is offered in `media_types` (tracks only by default). `_start_analysis_on_providers()` offers a session, live or background, only to the providers that declared its media type.
 
@@ -276,6 +276,7 @@ A provider can report what plays in a live source or on a radio station with `Au
 
 ### Loudness Measurement
 - Produced by the `loudness_analysis` provider (`providers/loudness_analysis/`): FFmpeg `ebur128` over up to 10 minutes of PCM
+- Stored as soon as the 10 minutes are measured, or when a shorter item ends cleanly. A stream that starts far into an episode, audiobook or station is stored only at the 10 minutes: any 10 minutes of spoken word or a station tell its loudness about as well as the whole
 - Result stored for future volume normalization (avoids dynamic mode overhead)
 
 ### Smart Fades Analysis

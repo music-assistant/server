@@ -110,8 +110,9 @@ class LoudnessAnalysisProvider(AudioAnalysisProvider):
             ) from err
         data.chunks_received += 1
         if data.chunks_received >= MAX_DURATION_SECONDS:
-            # cap the analysis window for very long streams
-            await self._send_eof(data)
+            # the measurement is complete at the cap: store it now instead of when the
+            # stream ends, which for a long item or a station may never come cleanly
+            await self.finalize(session_id)
 
     async def cancel(self, session_id: str) -> None:
         """Cancel an in-progress loudness analysis session and release its decoder."""
