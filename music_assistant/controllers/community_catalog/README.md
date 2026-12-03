@@ -33,7 +33,7 @@ Nothing is created until the catalog is switched on or a provider is installed. 
 
 ## When a Community Provider Loads
 
-A community provider is registered (its manifest and texts) only while it may load. Both ways the server imports provider code start from a registered manifest, so not registering is the whole gate. Its settings entries are ordinary provider entries; while the provider is not registered they are served as entries without a provider, with the reason from `unavailable_reason()`. An installed provider whose manifest names no support link gets its repository as one, so the app sends questions to its maintainer.
+A community provider is registered (its manifest and texts) only while it may load. Both ways the server imports provider code start from a registered manifest, so not registering is the whole gate. Its settings entries are ordinary provider entries; while the provider is not registered they are served as entries without a provider, with the reason from `unavailable_reason()`. An installed provider whose manifest names no support link gets the issues of its repository as one, so the app sends questions and problem reports to its maintainer.
 
 The state and the kept copy are read when the controller is set up, also in safe mode. Until the start below is done, the settings entries of what is installed say that it is still starting; in safe mode, where the start never runs, that nothing of the catalog runs.
 

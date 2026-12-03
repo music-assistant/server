@@ -212,7 +212,7 @@
     },
     "report_issue": {
       "title": "Report the problem",
-      "description": "The Music Assistant team can look into it. For a player, a wired connection or a stronger Wi-Fi signal is worth a try first, as playback problems often come from the network.\n\nWe handle problem reports on GitHub, which needs a free GitHub account. Download the diagnostics first, then drag the file into your report."
+      "description": "For a player, a wired connection or a stronger Wi-Fi signal is worth a try first, as playback problems often come from the network.\n\nProblem reports go on GitHub, which needs a free GitHub account. Download the diagnostics first, then drag the file into your report.\n\nMusic Assistant is an open source project of the Open Home Foundation. Many of the people who work on it are volunteers, so an answer to your report may take a while. Please be patient: a clear report with all the details helps to get it handled sooner."
     },
     "describe": {
       "title": "Troubleshoot with the help of AI",
