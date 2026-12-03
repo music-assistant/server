@@ -177,6 +177,7 @@ if TYPE_CHECKING:
     from music_assistant.controllers.webserver.auth import AuthenticationManager
     from music_assistant.models.player import Player
     from music_assistant.providers.hass import HomeAssistantProvider
+    from music_assistant.providers.sendspin.announce import GroupAnnouncement
 
 
 SUPPORTED_FEATURES = {
@@ -439,6 +440,13 @@ class SendspinProvider(AudioSourceMixin, PlayerProvider):
         self._refused_here = {}
         self._unencrypted_clients = set()
         self._announced_clients = set()
+        # The announcements of group players that are mixed into playback sessions, by the
+        # id of the group player (see announce.py).
+        self.group_announcements: dict[str, GroupAnnouncement] = {}
+        # Shared instants (server clock, in microseconds) of the announcements of group
+        # players, by group player id and the key of the announcement audio: the sessions
+        # that play for one group start the clip together (see shared_announcement_instant).
+        self.announce_plans: dict[tuple[str, str], int] = {}
         self._pin_sessions: dict[str, PinPairingSession] = {}
         self._pending_pairing_evictions: set[str] = set()
         self._running_pairing_evictions: set[asyncio.Task[None]] = set()
@@ -1791,24 +1799,18 @@ class SendspinProvider(AudioSourceMixin, PlayerProvider):
         """
         Apply Home Assistant-sourced enrichment to ESPHome-backed Sendspin players.
 
-        Applies the HA display name and resolves the HA media_player entity that
-        announcements are relayed to: ESPHome devices support announcements
-        natively, but that capability is only reachable through the HA API.
-        Players are correlated by the MAC address they report.
+        Applies the HA display name. Players are correlated by the MAC address they
+        report.
         """
-        mac_players: list[tuple[SendspinBasePlayer, str]] = []
-        for player in players:
-            if mac_address := _reported_mac_address(player):
-                mac_players.append((player, mac_address))
-            elif isinstance(player, SendspinPlayer):
-                player.set_hass_announce_entity(None)
+        mac_players = [
+            (player, mac_address)
+            for player in players
+            if (mac_address := _reported_mac_address(player))
+        ]
         if not mac_players:
             return
         hass = cast("HomeAssistantProvider | None", self.mass.get_provider("hass"))
         if hass is None or not hass.available:
-            for player, _ in mac_players:
-                if isinstance(player, SendspinPlayer):
-                    player.set_hass_announce_entity(None)
             return
         try:
             device_infos = await hass.get_media_player_device_infos(
@@ -1821,10 +1823,6 @@ class SendspinProvider(AudioSourceMixin, PlayerProvider):
             device_info = device_infos.get(mac_address)
             if device_info is not None and device_info["name"]:
                 player._attr_name = device_info["name"]
-            if isinstance(player, SendspinPlayer):
-                player.set_hass_announce_entity(
-                    device_info["announce_entity_id"] if device_info is not None else None
-                )
 
     async def _refresh_hass_esphome_enrichment(self) -> None:
         """Re-apply the HA enrichment to all registered players that report a MAC address (in place)."""

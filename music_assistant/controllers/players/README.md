@@ -715,7 +715,11 @@ and still waits for another one, holds that off.
   Without such a protocol the controller plays the announcement as media and restores what the
   player did before. It does that too when the native route would ignore a requested volume, as
   long as it can set and restore that volume itself: the player has a volume control and a known
-  level. An announcement to a player plays on that player alone, also when it is a member of a group
+  level. And when a protocol turns out unable to play the announcement natively after all: it raises
+  `NativeAnnouncementUnavailable` before anything of it is heard, and the announcement is played as
+  media instead, from the audio that is rendered already, by the group when none of its members
+  played it.
+  An announcement to a player plays on that player alone, also when it is a member of a group
   or leads others: played as media, it takes the player out of its group, or the members off the
   leader, for the clip and puts them back afterwards. An announcement to a group player plays on all
   its members: it goes to each member when they can start it together, else the group plays it as

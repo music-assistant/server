@@ -119,6 +119,15 @@ class AnnouncementFeature(Enum):
     """
 
 
+class NativeAnnouncementUnavailable(Exception):
+    """
+    Raised by play_announcement when the player cannot play the announcement natively after all.
+
+    Only before anything of the announcement was heard: the players controller then plays
+    it with its default implementation. Never sent to clients.
+    """
+
+
 class PlayerProtocol(ABC):
     """
     Base representation of one device on one protocol, as its provider handles it.
@@ -1217,6 +1226,8 @@ class PlayerProtocol(ABC):
         :param announcement: Details of the announcement that needs to be played on the player.
         :param volume_level: The volume level to play the announcement at (0..100).
             If not set, the player should use the current volume level.
+        :raises NativeAnnouncementUnavailable: If the player turns out unable to play it,
+            before anything of it was heard.
         """
         raise NotImplementedError(
             "play_announcement needs to be implemented when PlayerFeature.PLAY_ANNOUNCEMENT is set"
