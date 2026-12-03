@@ -166,8 +166,8 @@ def test_default_playback_quality(
     # a default the player does not offer would show as a disabled option in its settings
     assert level in protocol.playback_quality_codecs or not protocol.playback_quality_codecs
     assert protocol.output_codec_for(MediaType.TRACK) == track
-    assert protocol.output_codec_for(MediaType.RADIO, station_is_lossy=False) == radio
-    assert protocol.output_codec_for(MediaType.RADIO, station_is_lossy=True) == lossy_radio
+    assert protocol.output_codec_for(MediaType.RADIO, source_is_lossy=False) == radio
+    assert protocol.output_codec_for(MediaType.RADIO, source_is_lossy=True) == lossy_radio
     assert protocol.output_codec_for(MediaType.AUDIO_SOURCE) == live
 
 
