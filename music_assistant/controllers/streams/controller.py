@@ -116,6 +116,7 @@ from music_assistant.controllers.streams.file_stream import (
     FILE_MEDIA_TYPES,
     MAX_FILL_SECONDS,
     MAX_MIXED_FILES_PER_PLAYER,
+    SOURCE_LENGTH_WAIT,
     FileKey,
     FileStream,
     FileStreams,
@@ -125,6 +126,7 @@ from music_assistant.controllers.streams.file_stream import (
     parse_range,
     player_hangs_up,
     source_length_is_known,
+    source_length_is_pending,
 )
 from music_assistant.controllers.streams.live_announcements import (
     LIVE_ANNOUNCEMENT_STREAM_PATH,
@@ -975,6 +977,7 @@ class StreamsController(CoreController):
         queue_item: QueueItem,
         output_codec: ContentType | None = None,
         requested_format: AudioFormat | None = None,
+        settles: bool = True,
     ) -> bool:
         """
         Return whether the single item stream of a queue item is served to a player as a file.
@@ -987,9 +990,12 @@ class StreamsController(CoreController):
         :param queue_item: The queue item the stream carries.
         :param output_codec: The codec the stream is encoded in for the player, None for
             the codec the item is streamed in to it.
-        :param requested_format: The format a request for the audio of the item is answered
-            in, for the route that answers it. Whoever asks without one, before that request,
-            gets the answer from what is known of the item then.
+        :param requested_format: The format a request for the item is answered in, for the
+            route that answers it. Whoever asks without one, before that request, gets the
+            answer the request for its audio is expected to get: a podcast episode whose
+            source is not open yet counts as one whose source tells its length.
+        :param settles: Whether that request is one for the audio of the item. A probe
+            settles nothing.
         """
         if not (player.fetches_files and queue_item.media_type in FILE_MEDIA_TYPES):
             return False
@@ -1009,10 +1015,10 @@ class StreamsController(CoreController):
             stored = self._file_choice(queue.queue_id, queue_item.queue_item_id)
             if stored is not None:
                 return stored
-            choice = self._can_be_file(player, queue, queue_item) and self._fits_in_file(
-                player, queue_item, output_codec, requested_format
-            )
-        if requested_format is not None:
+            choice = self._can_be_file(
+                player, queue, queue_item, at_request=requested_format is not None
+            ) and self._fits_in_file(player, queue_item, output_codec, requested_format)
+        if requested_format is not None and settles:
             session_id = self.mass.player_queues.queue_data(queue.queue_id).session_id
             choices = _session_choices(self._file_choices, queue.queue_id, session_id, session_id)
             choices[queue_item.queue_item_id] = choice
@@ -1229,6 +1235,8 @@ class StreamsController(CoreController):
                     raise web.HTTPNotFound(
                         reason=f"No streamdetails for Queue item: {queue_item_id}"
                     )
+            if request.method == "GET" and queue_item.media_type == MediaType.PODCAST_EPISODE:
+                await self._wait_for_source_length(request, player, queue_item)
 
             standard_crossfade_duration = self.mass.config.get_raw_core_config_value(
                 CONF_PLAYER_QUEUES, CONF_CROSSFADE_DURATION, 8
@@ -1285,8 +1293,9 @@ class StreamsController(CoreController):
                 player,
                 queue_item,
                 output_format.content_type,
+                requested_format=output_format,
                 # a probe settles nothing: the source of the item may not be open yet
-                requested_format=output_format if request.method == "GET" else None,
+                settles=request.method == "GET",
             ):
                 return await self._serve_file(
                     request,
@@ -3545,12 +3554,13 @@ class StreamsController(CoreController):
         session_id: str | None,
     ) -> bool:
         """
-        Return whether an item of a queue follows its source and is known to hold lossy audio.
+        Return whether an item of a queue follows its source and counts as lossy audio.
 
-        A radio station, a podcast episode and an audiobook follow their source. What the
-        stream details of an item say when it is first asked about in a playback session
-        stands for the rest of that session, so the item keeps the codec, and with it the
-        stream url, a player got.
+        A radio station, a podcast episode and an audiobook follow their source. The codec
+        the stream details of an item name when it is first asked about in a playback
+        session stands for the rest of that session, so the item keeps the codec, and with
+        it the stream url, a player got. While they name none, a podcast episode counts as
+        lossy and nothing stands.
 
         :param media_type: The type of the media to stream.
         :param queue_id: The queue the item is on, if it is on one.
@@ -3574,19 +3584,24 @@ class StreamsController(CoreController):
         queue_item = self.mass.player_queues.get_item(queue_id, queue_item_id)
         # the stream details of an item are loaded once it starts or is up next; an item
         # that starts has been probed by then, so the codec it really sends is known
-        if queue_item is None or queue_item.streamdetails is None:
-            return False
-        audio_format = queue_item.streamdetails.audio_format
-        codec = (
-            audio_format.codec_type
-            if audio_format.codec_type != ContentType.UNKNOWN
-            else audio_format.content_type
-        )
+        streamdetails = queue_item.streamdetails if queue_item is not None else None
+        codec = ContentType.UNKNOWN
+        if streamdetails is not None:
+            audio_format = streamdetails.audio_format
+            codec = (
+                audio_format.codec_type
+                if audio_format.codec_type != ContentType.UNKNOWN
+                else audio_format.content_type
+            )
+        if codec == ContentType.UNKNOWN:
+            # nothing stands for the session on a codec that is not known yet. A podcast
+            # episode is compressed audio in practice, any other item is not known to be
+            return media_type == MediaType.PODCAST_EPISODE
         is_lossy = known[queue_item_id] = codec in LOSSY_SOURCE_CODECS
         return is_lossy
 
     def _can_be_file(
-        self, player: PlayerProtocol, queue: PlayerQueue, queue_item: QueueItem
+        self, player: PlayerProtocol, queue: PlayerQueue, queue_item: QueueItem, at_request: bool
     ) -> bool:
         """
         Return whether the audio of a queue item can be cut into a file for a player.
@@ -3594,6 +3609,8 @@ class StreamsController(CoreController):
         :param player: The player that fetches the stream.
         :param queue: The queue the item plays on.
         :param queue_item: The queue item the stream carries.
+        :param at_request: Whether a request for the item is being answered. Before it, an
+            episode whose source can still tell its length counts as one that does.
         """
         if not queue_item.duration or queue_item.extra_attributes.get("playback_speed", 1.0) != 1.0:
             return False
@@ -3601,9 +3618,11 @@ class StreamsController(CoreController):
         if overlay_mixed_in(queue, queue_item, flow_mode=False):
             return False
         # the duration a feed lists for an episode leaves out the ads its host adds: the
-        # length to declare is only known once its source told how long its audio is
-        if queue_item.media_type == MediaType.PODCAST_EPISODE and not source_length_is_known(
-            queue_item
+        # length to declare is only known once its source told how long its audio is. The
+        # request for its audio waits for a source that is not open yet
+        if queue_item.media_type == MediaType.PODCAST_EPISODE and not (
+            source_length_is_known(queue_item)
+            or (not at_request and source_length_is_pending(queue_item))
         ):
             return False
         # a file with a mix ends where the mix takes over, short of the size it declared
@@ -3708,6 +3727,45 @@ class StreamsController(CoreController):
         if record[0] != self.mass.player_queues.queue_data(queue_id).session_id:
             return None
         return record[1][queue_item_id]
+
+    async def _wait_for_source_length(
+        self, request: web.Request, player: PlayerProtocol, queue_item: QueueItem
+    ) -> None:
+        """
+        Let the source of a podcast episode tell its length before its audio is first sent.
+
+        Only the request that settles whether the episode goes out as a file waits, for a
+        source that is not open yet, and no longer than `SOURCE_LENGTH_WAIT`.
+
+        :param request: The request for the audio of the episode.
+        :param player: The player that fetches the stream.
+        :param queue_item: The episode, with its stream details resolved.
+        """
+        assert queue_item.streamdetails is not None
+        if not (
+            player.fetches_files
+            and ContentType.try_parse(request.match_info["fmt"]) in FILE_CODECS
+            and source_length_is_pending(queue_item)
+            and self._file_choice(queue_item.queue_id, queue_item.queue_item_id) is None
+        ):
+            return
+        opening = self.mass.create_task(
+            self.audio.get_audio_buffer(
+                queue_item,
+                seek_position_ms=int(queue_item.streamdetails.seek_position) * 1000,
+                reason="file length",
+                consumer_connected=lambda: is_connected(request),
+            ),
+            task_name=f"source_length_{queue_item.queue_id}",
+            log_exceptions=False,
+        )
+        # left running when the wait ends: whatever the request then gets reads from the
+        # source this opens, and reports a source that fails. A source tells its length
+        # with its first audio, before its buffer holds enough of it to be ready
+        with suppress(TimeoutError):
+            async with asyncio.timeout(SOURCE_LENGTH_WAIT):
+                while not (opening.done() or source_length_is_known(queue_item)):
+                    await asyncio.sleep(0.02)
 
     @staticmethod
     def _set_required(

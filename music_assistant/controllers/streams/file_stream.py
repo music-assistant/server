@@ -104,6 +104,10 @@ MAX_MIXED_FILES_PER_PLAYER: Final[int] = 2
 # was sent to it from memory.
 PROBE_GRACE: Final[float] = 0.3
 
+# Seconds the first request for the audio of a podcast episode waits for its source to
+# tell how long that audio is. A source that takes longer leaves the episode a stream.
+SOURCE_LENGTH_WAIT: Final[float] = 5.0
+
 _RANGE_HEADER: Final = re.compile(r"bytes=(\d*)-(\d*)")
 
 
@@ -174,6 +178,20 @@ def source_length_is_known(queue_item: QueueItem) -> bool:
     return buffer is not None and bool(
         (buffer.eof and not buffer.has_error) or buffer.source_duration or buffer.source_length_read
     )
+
+
+def source_length_is_pending(queue_item: QueueItem) -> bool:
+    """
+    Return whether the source of a queue item can still tell how long its audio is.
+
+    It can until it was opened: a source that delivers audio has told its length, or has
+    none to tell.
+
+    :param queue_item: The queue item.
+    """
+    streamdetails = queue_item.streamdetails
+    buffer = streamdetails.buffer if streamdetails is not None else None
+    return not source_length_is_known(queue_item) and (buffer is None or not buffer.ready.is_set())
 
 
 def fits_in_file(frames: int, output_format: AudioFormat) -> bool:
