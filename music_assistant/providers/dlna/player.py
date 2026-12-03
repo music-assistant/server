@@ -629,9 +629,9 @@ class DLNAPlayer(PlayerProtocol):
         # Passive speakers (like stereo pair satellites) don't have play capability
         if self.device.has_play_media:
             supported_features.add(PlayerFeature.PLAY_MEDIA)
-            # a renderer without the action to set its next track plays a queue in flow mode.
-            # One that lists it may still refuse it or stop at the end of a track: the queue
-            # then starts the next track on it (see end_of_item_advance_delay)
+            # a renderer without the action to set its next track plays a queue in flow mode
+            # by default. One that lists it may still refuse it or stop at the end of a track:
+            # the queue then starts the next track on it (see end_of_item_advance_delay)
             if self.device.has_next_transport_uri:
                 supported_features.add(PlayerFeature.ENQUEUE)
                 supported_features.add(PlayerFeature.GAPLESS_PLAYBACK)
