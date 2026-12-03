@@ -25,7 +25,6 @@ from music_assistant_models.enums import (
     MediaType,
     PlaybackState,
     StreamType,
-    VolumeNormalizationMode,
 )
 from music_assistant_models.errors import AudioError
 
@@ -1050,18 +1049,14 @@ def _new_buffer(
     crossfade_enabled = bool(
         queue and queue.crossfade_enabled and streamdetails.media_type == MediaType.TRACK
     )
-    dynamic_normalization = (
-        streamdetails.volume_normalization_mode == VolumeNormalizationMode.DYNAMIC
-    )
     if streamdetails.is_realtime:
         # A realtime source fills the buffer at playback pace, so every second of
         # audio asked for here is a second of extra startup delay - on a seek or a
         # track change as much as on a start. The queue's crossfade setting buys
         # nothing for such a source, because its fade streams in as it arrives and
         # is sized by the tail the outgoing track banked, not by what is resident
-        # here. Only dynamic normalization, which genuinely needs lookahead, raises
-        # this.
-        ready_threshold = 2 if dynamic_normalization else 1
+        # here.
+        ready_threshold = 1
         remaining = (streamdetails.duration or 0) - seek_seconds
         if (
             session_start
@@ -1076,10 +1071,6 @@ def _new_buffer(
             ready_threshold = max(ready_threshold, REALTIME_COLD_START_BANK)
     elif crossfade_enabled:
         ready_threshold = 8
-    elif dynamic_normalization:
-        # radio streams are continuous so the normalization will converge quickly,
-        # use a lower threshold to reduce startup latency
-        ready_threshold = 3 if streamdetails.media_type == MediaType.RADIO else 5
     else:
         ready_threshold = 2
 

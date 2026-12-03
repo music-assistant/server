@@ -1,0 +1,388 @@
+"""Tests for the gain an item plays at with Automatic volume normalization."""
+
+from __future__ import annotations
+
+import asyncio
+import gc
+import time
+from collections.abc import AsyncGenerator, Callable
+from typing import Any, cast
+from unittest.mock import AsyncMock, MagicMock
+
+import pytest
+from music_assistant_models.enums import ContentType, MediaType, VolumeNormalizationMode
+from music_assistant_models.media_items import AudioFormat
+from music_assistant_models.streamdetails import StreamDetails
+
+import music_assistant.controllers.streams.audio as audio_mod
+from music_assistant.constants import (
+    CONF_VALUE_ENABLED,
+    CONF_VOLUME_NORMALIZATION_FIXED_GAIN_RADIO,
+    CONF_VOLUME_NORMALIZATION_FIXED_GAIN_TRACKS,
+    CONF_VOLUME_NORMALIZATION_RADIO,
+    CONF_VOLUME_NORMALIZATION_TRACKS,
+)
+from music_assistant.controllers.streams.audio import StreamsAudio
+from music_assistant.controllers.streams.audio_analysis import (
+    RelatedLoudness,
+    RelatedLoudnessBasis,
+)
+from music_assistant.controllers.streams.constants import LOUDNESS_ESTIMATE_WAIT_SECONDS
+from music_assistant.controllers.streams.controller import (
+    _volume_normalization_preference_options as audio_controller_options,
+)
+from music_assistant.controllers.streams.item_gain import ItemGains
+
+PCM_FORMAT = AudioFormat(
+    content_type=ContentType.PCM_F32LE,
+    codec_type=ContentType.PCM_F32LE,
+    sample_rate=44100,
+    bit_depth=32,
+    channels=2,
+)
+LIMITER = "alimiter=limit=-2.0dB:level=false:asc=true:latency=true"
+TARGET_LOUDNESS = -14.0
+QUEUE_ID = "player_a"
+FIXED_GAIN_TRACKS = -6.0
+FIXED_GAIN_RADIO = -3.5
+# the album of the item measures -10 LUFS: -14 - (-10) = -4 dB
+RELATED = RelatedLoudness(-10.0, RelatedLoudnessBasis.ALBUM, 9)
+
+
+class _Harness:
+    """StreamsAudio with its buffer, config and analysis mocked out."""
+
+    def __init__(self, controller: StreamsAudio) -> None:
+        self.controller = controller
+        self.mass = cast("MagicMock", controller.mass)
+        self.filter_params: list[str] = []
+        self.preference = VolumeNormalizationMode.FALLBACK_DYNAMIC
+        # runs while the buffer gets ready, with the stream details of the item
+        self.while_buffering: Callable[[StreamDetails], None] | None = None
+        self.related = AsyncMock(return_value=RELATED)
+        self.mass.streams.audio_analysis.get_related_loudness = self.related
+        self.mass.streams.audio_analysis.get_audio_analysis = AsyncMock(return_value=None)
+        self.mass.streams.source_normalizes_audio.return_value = False
+        self.mass.streams.get_config_value.side_effect = self._config_value
+        self.mass.config.get_effective_player_queue_config_value.return_value = CONF_VALUE_ENABLED
+        self.mass.player_queues.queue_data_or_none.return_value = None
+        # an unknown player has no DSP, so a positive gain gets the limiter
+        self.mass.players.get_player.return_value = None
+
+    def _config_value(self, key: str, **_kwargs: Any) -> Any:
+        return {
+            CONF_VOLUME_NORMALIZATION_TRACKS: self.preference.value,
+            CONF_VOLUME_NORMALIZATION_RADIO: self.preference.value,
+            CONF_VOLUME_NORMALIZATION_FIXED_GAIN_TRACKS: FIXED_GAIN_TRACKS,
+            CONF_VOLUME_NORMALIZATION_FIXED_GAIN_RADIO: FIXED_GAIN_RADIO,
+        }[key]
+
+    def item(
+        self, media_type: MediaType = MediaType.TRACK, loudness: float | None = None
+    ) -> MagicMock:
+        """Return a queue item with stream details resolved as get_stream_details does."""
+        queue_item = MagicMock(userid=None)
+        queue_item.media_type = media_type
+        queue_item.streamdetails = self.stream_details(media_type, loudness)
+        queue_item.name = "Item A"
+        return queue_item
+
+    def stream_details(
+        self,
+        media_type: MediaType = MediaType.TRACK,
+        loudness: float | None = None,
+        provider: str = "test_provider",
+    ) -> StreamDetails:
+        """Return stream details resolved as get_stream_details does."""
+        streamdetails = StreamDetails(
+            provider=provider,
+            item_id="item_a",
+            audio_format=PCM_FORMAT,
+            media_type=media_type,
+        )
+        streamdetails.queue_id = QUEUE_ID
+        streamdetails.target_loudness = TARGET_LOUDNESS
+        streamdetails.loudness = loudness
+        streamdetails.volume_normalization_mode = self.controller._resolve_normalization_mode(
+            streamdetails, QUEUE_ID
+        )
+        return streamdetails
+
+    async def stream_filters(self, queue_item: MagicMock) -> list[str]:
+        """Stream a queue item and return the filter chain applied to its buffer."""
+        async for _ in self.controller.get_queue_item_stream(queue_item, PCM_FORMAT):
+            pass
+        return self.filter_params
+
+
+@pytest.fixture
+def harness(monkeypatch: pytest.MonkeyPatch) -> _Harness:
+    """Build the harness around a StreamsAudio with a mocked mass."""
+    test_harness = _Harness(StreamsAudio(MagicMock()))
+
+    class _FakeBuffer:
+        """AudioBuffer test double: records the filter_params, yields no audio."""
+
+        has_error = False
+        pcm_format = PCM_FORMAT
+
+        @classmethod
+        async def get_buffer(cls, **kwargs: Any) -> _FakeBuffer:
+            if test_harness.while_buffering is not None:
+                test_harness.while_buffering(kwargs["streamdetails"])
+            return cls()
+
+        async def get_stream(
+            self,
+            output_format: AudioFormat,
+            seek_position_ms: int = 0,
+            filter_params: list[str] | None = None,
+            exact_seek: bool = False,
+        ) -> AsyncGenerator[bytes]:
+            del output_format, seek_position_ms, exact_seek
+            test_harness.filter_params = filter_params or []
+            empty: tuple[bytes, ...] = ()
+            for chunk in empty:
+                yield chunk
+
+    monkeypatch.setattr(audio_mod, "AudioBuffer", _FakeBuffer)
+    return test_harness
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("preference", "loudness", "expected"),
+    [
+        pytest.param(
+            VolumeNormalizationMode.FALLBACK_DYNAMIC, -20.0, ["volume=6.0dB", LIMITER], id="quiet"
+        ),
+        pytest.param(VolumeNormalizationMode.FALLBACK_DYNAMIC, -9.0, ["volume=-5.0dB"], id="loud"),
+        # a stored Dynamic is Automatic
+        pytest.param(VolumeNormalizationMode.DYNAMIC, -9.0, ["volume=-5.0dB"], id="dynamic"),
+    ],
+)
+async def test_an_item_with_its_own_loudness_plays_at_its_measured_gain(
+    harness: _Harness,
+    preference: VolumeNormalizationMode,
+    loudness: float,
+    expected: list[str],
+) -> None:
+    """An item with a loudness value of its own keeps the static measured gain path."""
+    harness.preference = preference
+    queue_item = harness.item(loudness=loudness)
+
+    assert await harness.stream_filters(queue_item) == expected
+    assert (
+        queue_item.streamdetails.volume_normalization_mode
+        == VolumeNormalizationMode.MEASUREMENT_ONLY
+    )
+    assert queue_item.streamdetails.volume_normalization_gain_correct == float(
+        expected[0].removeprefix("volume=").removesuffix("dB")
+    )
+    harness.related.assert_not_awaited()
+    assert harness.controller.item_gains.get(queue_item.streamdetails) is None
+
+
+@pytest.mark.asyncio
+async def test_an_item_without_loudness_starts_at_the_estimate_of_related_audio(
+    harness: _Harness,
+) -> None:
+    """Without a value of its own an item plays at one gain from the loudness of related audio."""
+    queue_item = harness.item()
+
+    assert await harness.stream_filters(queue_item) == ["volume=-4.0dB"]
+    assert queue_item.streamdetails.volume_normalization_mode == VolumeNormalizationMode.DYNAMIC
+    assert queue_item.streamdetails.volume_normalization_gain_correct == -4.0
+    harness.related.assert_awaited_once_with(queue_item.streamdetails, queue_item.media_item)
+
+
+@pytest.mark.asyncio
+async def test_a_positive_estimated_gain_is_limited(harness: _Harness) -> None:
+    """A gain from an estimate that raises the level gets the limiter after it."""
+    harness.related.return_value = RelatedLoudness(-21.0, RelatedLoudnessBasis.ARTIST, 30)
+
+    assert await harness.stream_filters(harness.item()) == ["volume=7.0dB", LIMITER]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("media_type", "expected_gain"),
+    [
+        pytest.param(MediaType.TRACK, FIXED_GAIN_TRACKS, id="track"),
+        pytest.param(MediaType.PODCAST_EPISODE, FIXED_GAIN_TRACKS, id="episode"),
+        pytest.param(MediaType.AUDIOBOOK, FIXED_GAIN_TRACKS, id="audiobook"),
+        pytest.param(MediaType.RADIO, FIXED_GAIN_RADIO, id="radio"),
+    ],
+)
+@pytest.mark.parametrize("lookup", ["nothing related", "lookup fails"])
+async def test_an_item_without_any_estimate_plays_at_the_fixed_gain(
+    harness: _Harness, media_type: MediaType, expected_gain: float, lookup: str
+) -> None:
+    """With nothing to estimate from, an item plays at the fixed gain of its media type."""
+    if lookup == "nothing related":
+        harness.related.return_value = None
+    else:
+        harness.related.side_effect = RuntimeError("database gone")
+
+    assert await harness.stream_filters(harness.item(media_type)) == [f"volume={expected_gain}dB"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("media_type", "expected_gain"),
+    [
+        pytest.param(MediaType.TRACK, FIXED_GAIN_TRACKS, id="track"),
+        pytest.param(MediaType.PODCAST_EPISODE, FIXED_GAIN_TRACKS, id="episode"),
+        pytest.param(MediaType.AUDIOBOOK, FIXED_GAIN_TRACKS, id="audiobook"),
+        pytest.param(MediaType.RADIO, FIXED_GAIN_RADIO, id="radio"),
+    ],
+)
+async def test_fixed_gain_is_the_tracks_gain_for_everything_but_radio(
+    harness: _Harness, media_type: MediaType, expected_gain: float
+) -> None:
+    """The Fixed gain method reads the radio gain for radio and the tracks gain otherwise."""
+    harness.preference = VolumeNormalizationMode.FIXED_GAIN
+
+    assert await harness.stream_filters(harness.item(media_type)) == [f"volume={expected_gain}dB"]
+
+
+@pytest.mark.asyncio
+async def test_an_item_keeps_its_gain_when_it_is_measured_while_it_plays(
+    harness: _Harness,
+) -> None:
+    """A seek, a resume or the body after a fade plays at the gain the item started at."""
+    queue_item = harness.item()
+    assert await harness.stream_filters(queue_item) == ["volume=-4.0dB"]
+
+    # the measurement of the whole item finishes, and the item is resolved and streamed again
+    streamdetails = queue_item.streamdetails
+    streamdetails.loudness = -20.0
+    streamdetails.volume_normalization_mode = harness.controller._resolve_normalization_mode(
+        streamdetails, QUEUE_ID
+    )
+
+    assert streamdetails.volume_normalization_mode == VolumeNormalizationMode.DYNAMIC
+    assert await harness.stream_filters(queue_item) == ["volume=-4.0dB"]
+    harness.related.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_a_kept_gain_gives_way_to_another_method(harness: _Harness) -> None:
+    """A method picked while the item plays is applied to its next stream."""
+    queue_item = harness.item()
+    assert await harness.stream_filters(queue_item) == ["volume=-4.0dB"]
+
+    harness.preference = VolumeNormalizationMode.FIXED_GAIN
+
+    assert await harness.stream_filters(queue_item) == [f"volume={FIXED_GAIN_TRACKS}dB"]
+
+
+@pytest.mark.asyncio
+async def test_a_measurement_that_finishes_while_the_buffer_gets_ready_is_used(
+    harness: _Harness,
+) -> None:
+    """A measurement that finished ahead in the buffer wins over the estimate."""
+
+    def _measured(streamdetails: StreamDetails) -> None:
+        streamdetails.loudness = -20.0
+
+    harness.while_buffering = _measured
+    queue_item = harness.item()
+
+    assert await harness.stream_filters(queue_item) == ["volume=6.0dB", LIMITER]
+    assert (
+        queue_item.streamdetails.volume_normalization_mode
+        == VolumeNormalizationMode.MEASUREMENT_ONLY
+    )
+    assert harness.controller.item_gains.get(queue_item.streamdetails) is None
+
+
+@pytest.mark.asyncio
+async def test_a_lookup_that_does_not_answer_does_not_hold_up_the_first_audio(
+    harness: _Harness,
+) -> None:
+    """Without an estimate within the bound, the item starts at the fixed gain."""
+    never = asyncio.Event()
+
+    async def _hangs(*_args: Any) -> RelatedLoudness:
+        await never.wait()
+        return RELATED
+
+    harness.related.side_effect = _hangs
+    started = time.monotonic()
+
+    assert await harness.stream_filters(harness.item()) == [f"volume={FIXED_GAIN_TRACKS}dB"]
+    assert time.monotonic() - started < LOUDNESS_ESTIMATE_WAIT_SECONDS + 0.2
+
+
+@pytest.mark.asyncio
+async def test_a_lookup_that_answers_within_the_bound_after_the_buffer_is_ready_is_used(
+    harness: _Harness,
+) -> None:
+    """An estimate that lands shortly after the buffer got ready still sets the gain."""
+
+    async def _slow(*_args: Any) -> RelatedLoudness:
+        await asyncio.sleep(LOUDNESS_ESTIMATE_WAIT_SECONDS / 2)
+        return RELATED
+
+    harness.related.side_effect = _slow
+
+    assert await harness.stream_filters(harness.item()) == ["volume=-4.0dB"]
+
+
+@pytest.mark.asyncio
+async def test_the_estimate_is_for_the_copy_that_supplies_the_audio(harness: _Harness) -> None:
+    """A copy of the item chosen while the buffer gets ready gets an estimate of its own."""
+    queue_item = harness.item()
+    original = queue_item.streamdetails
+    other = harness.stream_details(provider="other_provider")
+
+    async def _by_copy(streamdetails: StreamDetails, *_args: Any) -> RelatedLoudness:
+        # the other copy is louder: -14 - (-12) = -2 dB
+        if streamdetails is other:
+            return RelatedLoudness(-12.0, RelatedLoudnessBasis.PROVIDER, 40)
+        return RELATED
+
+    harness.related.side_effect = _by_copy
+
+    def _reselect(_streamdetails: StreamDetails) -> None:
+        queue_item.streamdetails = other
+
+    harness.while_buffering = _reselect
+
+    assert await harness.stream_filters(queue_item) == ["volume=-2.0dB"]
+    assert harness.controller.item_gains.get(other) is not None
+    assert harness.controller.item_gains.get(original) is None
+
+
+def test_a_gain_leaves_with_the_stream_details_of_its_item() -> None:
+    """The registry keeps a gain only as long as the stream details of its item live."""
+    gains = ItemGains()
+    streamdetails = StreamDetails(
+        provider="test_provider",
+        item_id="item_a",
+        audio_format=PCM_FORMAT,
+        media_type=MediaType.TRACK,
+    )
+    gain = gains.get_or_create(streamdetails, -4.0)
+
+    assert gains.get_or_create(streamdetails, 3.0) is gain
+    assert gains.get(streamdetails) is gain
+
+    del streamdetails
+    gc.collect()
+
+    assert gains._gains == {}
+
+
+def test_the_methods_on_offer() -> None:
+    """Dynamic is no longer offered: Automatic (fallback_dynamic) took its place."""
+    offered = {option.value for option in audio_controller_options()}
+
+    assert offered == {
+        VolumeNormalizationMode.DISABLED,
+        VolumeNormalizationMode.MEASUREMENT_ONLY,
+        VolumeNormalizationMode.FALLBACK_FIXED_GAIN,
+        VolumeNormalizationMode.FIXED_GAIN,
+        VolumeNormalizationMode.FALLBACK_DYNAMIC,
+    }

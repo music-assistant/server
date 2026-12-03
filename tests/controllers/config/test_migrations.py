@@ -37,6 +37,7 @@ from music_assistant.controllers.config.migrations import (
     _migrate_drop_http_profile,
     _migrate_drop_smart_shuffle_optimize_smart_fades,
     _migrate_drop_ugp_output_format,
+    _migrate_dynamic_volume_normalization_to_automatic,
     _migrate_emby_album_artists_heal,
     _migrate_flow_mode_to_playback_method,
     _migrate_milkdrop_drop_color_tint,
@@ -3116,3 +3117,43 @@ def test_migrate_smart_fades_below_recommended_survives_malformed_data(
         "smart_fades": "broken",
         "smart_fades--x": {"domain": "smart_fades", "enabled": False},
     }
+
+
+def test_migrate_dynamic_volume_normalization_to_automatic() -> None:
+    """A stored Dynamic method becomes Automatic, once; other stored values stay."""
+    data: dict[str, Any] = {
+        "core": {
+            "streams": {
+                "values": {
+                    "volume_normalization_tracks": "dynamic",
+                    "volume_normalization_radio": "fixed_gain",
+                    "buffer_size": "dynamic",
+                }
+            }
+        }
+    }
+
+    assert _migrate_dynamic_volume_normalization_to_automatic(data) is True
+    assert data["core"]["streams"]["values"] == {
+        "volume_normalization_tracks": "fallback_dynamic",
+        "volume_normalization_radio": "fixed_gain",
+        "buffer_size": "dynamic",
+    }
+    assert _migrate_dynamic_volume_normalization_to_automatic(data) is False
+
+
+def test_migrate_dynamic_volume_normalization_tolerates_malformed_data() -> None:
+    """A missing or malformed streams config is left as it is."""
+    cases: list[dict[str, Any]] = [
+        {},
+        {"core": "broken"},
+        {"core": {"streams": None}},
+        {"core": {"streams": {"values": ["volume_normalization_tracks"]}}},
+        {"core": {"streams": {"values": {"volume_normalization_tracks": None}}}},
+        {"core": {"streams": {"values": {"volume_normalization_radio": 3}}}},
+        {"core": {"streams": {"values": {"volume_normalization_radio": "fallback_dynamic"}}}},
+    ]
+    for data in cases:
+        before = deepcopy(data)
+        assert _migrate_dynamic_volume_normalization_to_automatic(data) is False
+        assert data == before

@@ -470,9 +470,15 @@ def _stream(
             _stream(loudness=-9.0),
             VolumeNormalizationMode.MEASUREMENT_ONLY,
         ),
+        # a stored Dynamic preference is Automatic: a measurement is used where there is one
         (
             VolumeNormalizationMode.DYNAMIC,
             _stream(loudness=-9.0),
+            VolumeNormalizationMode.MEASUREMENT_ONLY,
+        ),
+        (
+            VolumeNormalizationMode.DYNAMIC,
+            _stream(),
             VolumeNormalizationMode.DYNAMIC,
         ),
         (
@@ -496,7 +502,8 @@ def _stream(
         "no_measurement_measurement_only",
         "no_measurement_fixed_gain_fallback",
         "measured",
-        "dynamic_chosen",
+        "dynamic_chosen_measured",
+        "dynamic_chosen_no_measurement",
         "sound_effect",
         "live_source",
         "no_target",

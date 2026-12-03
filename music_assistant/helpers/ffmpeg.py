@@ -617,24 +617,18 @@ async def get_ffmpeg_overlay_stream(
 def get_ffmpeg_resample_filter(
     input_format: AudioFormat,
     output_format: AudioFormat,
-    filter_params: Sequence[str | ComplexFilter],
 ) -> str | None:
     """
     Return the resampling and dithering filter required for a format conversion.
 
     :param input_format: Format entering FFmpeg.
     :param output_format: Requested FFmpeg output format.
-    :param filter_params: Filters that run before resampling.
     """
     if input_format.sample_rate == output_format.sample_rate and not (
         input_format.bit_depth > 16 and output_format.bit_depth == 16
     ):
         return None
-    libsoxr_support = get_global_cache_value(CACHE_ATTR_LIBSOXR_PRESENT)
-    # loudnorm and libsoxr cannot be combined due to https://trac.ffmpeg.org/ticket/11323
-    if libsoxr_support and not any(
-        "loudnorm" in value for value in filter_params if isinstance(value, str)
-    ):
+    if get_global_cache_value(CACHE_ATTR_LIBSOXR_PRESENT):
         resample_filter = "aresample=resampler=soxr:precision=30"
     else:
         resample_filter = "aresample=resampler=swr"
@@ -818,11 +812,7 @@ def get_ffmpeg_args(  # noqa: PLR0915
     if channel_filter := _get_channel_conform_filter(input_format.channels, output_format.channels):
         filter_params = [channel_filter, *filter_params]
 
-    if resample_filter := get_ffmpeg_resample_filter(
-        input_format,
-        output_format,
-        filter_params,
-    ):
+    if resample_filter := get_ffmpeg_resample_filter(input_format, output_format):
         filter_params.append(resample_filter)
 
     # a complex fragment brings its own inputs, which must follow the main input

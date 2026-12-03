@@ -998,14 +998,17 @@ def get_normalization_mode(
         # that out loud - the audio is levelled, just not by us
         return VolumeNormalizationMode.SOURCE
     if streamdetails.media_type == MediaType.SOUND_EFFECT:
-        # never measured, and the dynamic fallback compresses short clips
+        # sound effects are never measured
         return VolumeNormalizationMode.DISABLED
     if streamdetails.target_loudness is None:
         # no target loudness set, disable normalization
         return VolumeNormalizationMode.DISABLED
 
-    # handle no measurement available but fallback to dynamic mode is allowed
-    if streamdetails.loudness is None and preference == VolumeNormalizationMode.FALLBACK_DYNAMIC:
+    # Automatic without a measurement: a gain from the best estimate
+    if streamdetails.loudness is None and preference in (
+        VolumeNormalizationMode.FALLBACK_DYNAMIC,
+        VolumeNormalizationMode.DYNAMIC,
+    ):
         return VolumeNormalizationMode.DYNAMIC
 
     # handle no measurement available and no fallback allowed
@@ -1020,7 +1023,6 @@ def get_normalization_mode(
     if streamdetails.loudness is not None and preference not in (
         VolumeNormalizationMode.DISABLED,
         VolumeNormalizationMode.FIXED_GAIN,
-        VolumeNormalizationMode.DYNAMIC,
     ):
         return VolumeNormalizationMode.MEASUREMENT_ONLY
 

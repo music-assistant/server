@@ -271,8 +271,8 @@ class LoudnessAnalysisProvider(AudioAnalysisProvider):
             loudness_range=round(loudness_range, 2) if loudness_range is not None else None,
             true_peak=round(true_peak, 2) if true_peak is not None else None,
         )
-        # update in-memory streamdetails so subsequent seeks use the measurement
-        # instead of dynamic normalization
+        # update in-memory streamdetails so a gain chosen for the item from now on uses
+        # the measurement
         session.streamdetails.loudness = round(loudness, 2)
         self.logger.debug(
             "Loudness measurement for %s: %s LUFS (LRA=%s LU, peak=%s dBTP)",
