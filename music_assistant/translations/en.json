@@ -904,7 +904,7 @@
   "core.config.setup_flow.reconfigure.title": "Sign in again",
   "core.config.setup_flow.reloading.description": "This takes a moment.",
   "core.config.setup_flow.reloading.title": "Starting it again",
-  "core.config.setup_flow.report_issue.description": "The Music Assistant team can look into it. For a player, a wired connection or a stronger Wi-Fi signal is worth a try first, as playback problems often come from the network.\n\nWe handle problem reports on GitHub, which needs a free GitHub account. Download the diagnostics first, then drag the file into your report.",
+  "core.config.setup_flow.report_issue.description": "For a player, a wired connection or a stronger Wi-Fi signal is worth a try first, as playback problems often come from the network.\n\nProblem reports go on GitHub, which needs a free GitHub account. Download the diagnostics first, then drag the file into your report.\n\nMusic Assistant is an open source project of the Open Home Foundation. Many of the people who work on it are volunteers, so an answer to your report may take a while. Please be patient: a clear report with all the details helps to get it handled sooner.",
   "core.config.setup_flow.report_issue.title": "Report the problem",
   "core.config.setup_flow.saved.description": "Play a track or two to check. Still not right? Open the troubleshooter again and pick \"My problem is not listed, or nothing helped\".",
   "core.config.setup_flow.saved.title": "Saved",
