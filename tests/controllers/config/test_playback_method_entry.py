@@ -150,16 +150,17 @@ async def test_entry_is_offered_to_a_non_http_protocol(
 async def test_no_entry_for_a_sync_group_or_universal_group(
     mass_minimal: MusicAssistant, domain: str, protocol_id: str
 ) -> None:
-    """A group of Music Assistant has no playback method of its own."""
+    """A group of Music Assistant has no playback method or crossfade setting of its own."""
     entries = await _protocol_entries(
         mass_minimal,
-        QUEUE_FEATURES,
+        {*QUEUE_FEATURES, PlayerFeature.GAPLESS_PLAYBACK},
         domain=domain,
         protocol_id=protocol_id,
         player_type=PlayerType.GROUP,
     )
 
     assert _entry(entries, CONF_PLAYBACK_METHOD) is None
+    assert _entry(entries, CONF_ENTRY_CROSSFADE_DIFFERENT_SAMPLE_RATES.key) is None
 
 
 async def test_no_entry_for_a_protocol_that_plays_no_media(mass_minimal: MusicAssistant) -> None:
