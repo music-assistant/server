@@ -32,6 +32,7 @@ from music_assistant_models.errors import (
 from music_assistant_models.media_items import Album, Track
 
 from music_assistant.constants import EXTERNAL_ID_PROVIDER
+from music_assistant.controllers.cache import use_cache
 from music_assistant.controllers.music import MusicController
 from music_assistant.controllers.music.constants import CACHE_CATEGORY_EXTERNAL_IDS
 from music_assistant.helpers.external_ids import external_item_id, normalize_external_id
@@ -48,7 +49,7 @@ from music_assistant.providers.musicbrainz.models import (
     MusicBrainzUrl,
 )
 from music_assistant.providers.musicbrainz.provider import MusicbrainzProvider
-from tests.common import set_music_source_access
+from tests.common import set_music_source_access, wait_for_cache_writes
 
 from .helpers import ISRC, create_album, create_track
 
@@ -182,6 +183,47 @@ def _track_provider(instance_id: str) -> MagicMock:
 def _album_provider(instance_id: str) -> MagicMock:
     """Return a streaming provider that looks albums up by barcode."""
     return _provider(instance_id, ProviderFeature.ALBUM_BY_EXTERNAL_ID)
+
+
+class _CachedService:
+    """
+    A streaming service whose lookups by external id keep their answers a week, as real ones do.
+
+    Load its `provider`. `requests` are the lookups that reach the service; they find nothing
+    unless told otherwise.
+    """
+
+    def __init__(self, music: MusicController, instance_id: str) -> None:
+        """
+        Initialize the service of a provider that looks tracks and albums up.
+
+        :param music: The music controller under test, whose cache keeps the answers.
+        :param instance_id: The instance id of the provider.
+        """
+        self.mass = music.mass
+        self.instance_id = instance_id
+        self.domain = instance_id.split("_", maxsplit=1)[0]
+        self.requests = AsyncMock(return_value=None)
+        provider = _provider(
+            instance_id, ProviderFeature.TRACK_BY_EXTERNAL_ID, ProviderFeature.ALBUM_BY_EXTERNAL_ID
+        )
+        provider.get_track_by_external_id = AsyncMock(side_effect=self.get_track_by_external_id)
+        provider.get_album_by_external_id = AsyncMock(side_effect=self.get_album_by_external_id)
+        self.provider = provider
+
+    @use_cache(3600 * 24 * 7)
+    async def get_track_by_external_id(
+        self, external_id: str, external_id_type: ExternalID
+    ) -> Track | None:
+        """Ask the service for the track an external id names."""
+        return cast("Track | None", await self.requests(external_id, external_id_type))
+
+    @use_cache(3600 * 24 * 7)
+    async def get_album_by_external_id(
+        self, external_id: str, external_id_type: ExternalID
+    ) -> Album | None:
+        """Ask the service for the album an external id names."""
+        return cast("Album | None", await self.requests(external_id, external_id_type))
 
 
 def _relations(urls: Sequence[str]) -> list[MusicBrainzRelation]:
@@ -843,6 +885,94 @@ async def test_remembered_item_on_a_hidden_service_is_not_handed_out(
     assert found is not None
     assert (found.provider, found.item_id) == (MINE, "t9")
     assert _requests(theirs) == 1
+
+
+# ---------------------------------------------------------------------------
+# an id no service has
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("media_type", "external_id", "external_id_type"),
+    [
+        pytest.param(MediaType.TRACK, ISRC, ExternalID.ISRC, id="isrc"),
+        pytest.param(MediaType.ALBUM, BARCODE, ExternalID.BARCODE, id="barcode"),
+        pytest.param(MediaType.TRACK, RECORDING_ID, ExternalID.MB_RECORDING, id="recording"),
+    ],
+)
+async def test_id_no_service_has_is_asked_for_once(
+    music: MusicController, media_type: MediaType, external_id: str, external_id_type: ExternalID
+) -> None:
+    """An id no service has costs each service one request, however often it is looked up."""
+    spotify, tidal = _CachedService(music, "spotify_1"), _CachedService(music, "tidal_1")
+    _load(music, spotify.provider, tidal.provider, recording=_recording())
+    controller = music.get_controller(media_type)
+
+    assert await controller.get_item_by_external_id(external_id, external_id_type) is None
+    await wait_for_cache_writes(music.mass)
+    assert await controller.get_item_by_external_id(external_id, external_id_type) is None
+
+    assert spotify.requests.await_count == tidal.requests.await_count == 1
+
+
+@pytest.mark.parametrize("error", COULD_NOT_ANSWER)
+async def test_service_that_could_not_answer_is_asked_again(
+    music: MusicController, error: MusicAssistantError
+) -> None:
+    """A service that could not answer is asked again, while one that answered is not."""
+    spotify, tidal = _CachedService(music, "spotify_1"), _CachedService(music, "tidal_1")
+    spotify.requests.side_effect = [error, None]
+    _load(music, spotify.provider, tidal.provider)
+
+    with pytest.raises(type(error)) as excinfo:
+        await music.tracks.get_item_by_external_id(ISRC, ExternalID.ISRC)
+    assert excinfo.value is error
+    await wait_for_cache_writes(music.mass)
+    assert await music.tracks.get_item_by_external_id(ISRC, ExternalID.ISRC) is None
+    await wait_for_cache_writes(music.mass)
+
+    assert spotify.requests.await_count == 2
+    assert tidal.requests.await_count == 1
+
+
+async def test_service_added_later_is_still_asked(music: MusicController) -> None:
+    """A service added after an id was not found is asked for it, and what it has is found."""
+    spotify = _CachedService(music, "spotify_1")
+    _load(music, spotify.provider)
+    assert await music.tracks.get_item_by_external_id(ISRC, ExternalID.ISRC) is None
+    await wait_for_cache_writes(music.mass)
+
+    tidal = _CachedService(music, "tidal_1")
+    tidal.requests = _has(create_track("tidal_1", "t9"))
+    _load(music, spotify.provider, tidal.provider)
+    found = await music.tracks.get_item_by_external_id(ISRC, ExternalID.ISRC)
+    await wait_for_cache_writes(music.mass)
+
+    assert found is not None
+    assert (found.provider, found.item_id) == ("tidal_1", "t9")
+    assert spotify.requests.await_count == tidal.requests.await_count == 1
+
+
+async def test_another_members_own_service_is_still_asked(music: MusicController) -> None:
+    """An id one member's own service does not have is still asked for on another member's."""
+    theirs, mine = _CachedService(music, THEIRS), _CachedService(music, MY_SPOTIFY)
+    _load(music, theirs.provider, mine.provider)
+    set_music_source_access(music.mass, {THEIRS: _private(OWNER), MY_SPOTIFY: _private(MEMBER)})
+
+    with _as_user(OWNER):
+        assert await music.tracks.get_item_by_external_id(ISRC, ExternalID.ISRC) is None
+    await wait_for_cache_writes(music.mass)
+    assert (theirs.requests.await_count, mine.requests.await_count) == (1, 0)
+
+    with _as_user(MEMBER):
+        assert await music.tracks.get_item_by_external_id(ISRC, ExternalID.ISRC) is None
+    await wait_for_cache_writes(music.mass)
+    assert (theirs.requests.await_count, mine.requests.await_count) == (1, 1)
+
+    for user in (OWNER, MEMBER):
+        with _as_user(user):
+            assert await music.tracks.get_item_by_external_id(ISRC, ExternalID.ISRC) is None
+    assert (theirs.requests.await_count, mine.requests.await_count) == (1, 1)
 
 
 # ---------------------------------------------------------------------------

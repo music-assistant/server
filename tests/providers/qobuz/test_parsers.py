@@ -25,7 +25,9 @@ from music_assistant_models.errors import (
 from music_assistant_models.media_items import Album, Artist, Playlist, Track
 
 from music_assistant.constants import VARIOUS_ARTISTS_MBID, VARIOUS_ARTISTS_NAME
+from music_assistant.mass import MusicAssistant
 from music_assistant.providers.qobuz import SUPPORTED_FEATURES, VARIOUS_ARTISTS_ID, QobuzProvider
+from tests.common import wait_for_cache_writes
 
 # ---------------------------------------------------------------------------
 # Module-level fixture data — API response shapes.
@@ -125,6 +127,16 @@ def mock_provider() -> QobuzProvider:
     provider = QobuzProvider(mass, manifest, config, SUPPORTED_FEATURES)
     provider._user_auth_info = {"user": {"id": 123}}
     return provider
+
+
+@pytest.fixture
+async def cached_provider(
+    mock_provider: QobuzProvider, mass_minimal: MusicAssistant
+) -> QobuzProvider:
+    """Return the QobuzProvider, backed by a real cache."""
+    await mass_minimal.cache._setup_database()
+    mock_provider.mass = mass_minimal
+    return mock_provider
 
 
 class TestParseArtist:
@@ -654,6 +666,18 @@ class TestExternalIDLookup:
 
         assert result is None
 
+    async def test_track_by_isrc_not_found_is_cached(self, cached_provider: QobuzProvider) -> None:
+        """An ISRC Qobuz does not have is searched for once, then answered from the cache."""
+        search = AsyncMock(return_value={"tracks": {"items": []}})
+        cached_provider._get_data = search  # type: ignore[method-assign]
+        lookup = cached_provider.get_track_by_external_id
+
+        assert await lookup("USRC17607839", ExternalID.ISRC) is None
+        await wait_for_cache_writes(cached_provider.mass)
+        assert await lookup("USRC17607839", ExternalID.ISRC) is None
+
+        search.assert_awaited_once()
+
     async def test_album_by_barcode(self, mock_provider: QobuzProvider) -> None:
         """A matching album search result is hydrated into a full album."""
         barcode = "0886445085471"
@@ -754,6 +778,20 @@ class TestExternalIDLookup:
             await lookup(mock_provider, "0886445085471", ExternalID.BARCODE)
 
         assert exc_info.value.__cause__ is error
+
+    async def test_album_by_barcode_not_found_is_cached(
+        self, cached_provider: QobuzProvider
+    ) -> None:
+        """A barcode Qobuz does not have is searched for once, then answered from the cache."""
+        search = AsyncMock(return_value={"albums": {"items": []}})
+        cached_provider._get_data = search  # type: ignore[method-assign]
+        lookup = cached_provider.get_album_by_external_id
+
+        assert await lookup("0886445085471", ExternalID.BARCODE) is None
+        await wait_for_cache_writes(cached_provider.mass)
+        assert await lookup("0886445085471", ExternalID.BARCODE) is None
+
+        search.assert_awaited_once()
 
     @pytest.mark.parametrize(
         ("external_id", "external_id_type"),

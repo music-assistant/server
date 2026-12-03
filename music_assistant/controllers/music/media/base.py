@@ -2647,6 +2647,8 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
         if (feature := PROVIDER_FEATURE_BY_MEDIA_TYPE.get(self.media_type)) is None:
             return None
         could_not_answer: MusicAssistantError | None = None
+        # each provider keeps its answer, a "not found" included, so an id no provider has costs
+        # no request the next time; a provider that could not answer raises and is asked again
         for prov in self.mass.music.providers:
             if feature not in prov.supported_features:
                 continue
