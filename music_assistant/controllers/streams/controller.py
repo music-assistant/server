@@ -3787,9 +3787,13 @@ class StreamsController(CoreController):
             task_name=f"source_length_{queue_item.queue_id}",
             log_exceptions=False,
         )
-        # left running when the wait runs out: the stream the request then gets reads
-        # from the source this opens, and reports a source that fails
-        await asyncio.wait({opening}, timeout=SOURCE_LENGTH_WAIT)
+        # left running when the wait ends: whatever the request then gets reads from the
+        # source this opens, and reports a source that fails. A source tells its length
+        # with its first audio, before its buffer holds enough of it to be ready
+        with suppress(TimeoutError):
+            async with asyncio.timeout(SOURCE_LENGTH_WAIT):
+                while not (opening.done() or source_length_is_known(queue_item)):
+                    await asyncio.sleep(0.02)
 
     @staticmethod
     def _set_required(

@@ -267,6 +267,37 @@ async def test_the_first_fetch_of_an_episode_waits_for_its_source() -> None:
 
 
 @pytest.mark.usefixtures("passthrough_encoder")
+async def test_the_wait_ends_once_the_source_told_its_length() -> None:
+    """The answer does not wait for the audio the buffer of the source still has to take in."""
+    episode = _Rig(_tone(12), duration=12, media_type=MediaType.PODCAST_EPISODE)
+    request, download = episode.request()
+    answered = asyncio.Event()
+
+    def _encode_the_answer(*args: Any, **kwargs: Any) -> Any:
+        answered.set()
+        return episode._item_stream(*args, **kwargs)
+
+    episode.ctrl.audio.get_queue_item_stream.side_effect = _encode_the_answer
+
+    async def _tells_its_length_ahead_of_its_audio() -> None:
+        episode.buffer.source_length_read = True
+        await answered.wait()
+        await episode.decode()
+
+    opened = _source_opens(episode, _tells_its_length_ahead_of_its_audio)
+
+    # far within the wait a source gets that tells nothing
+    async with asyncio.timeout(1):
+        resp = await StreamsController.serve_queue_item_stream(episode.ctrl, request)
+
+    opened.assert_awaited_once()
+    assert resp.headers["Accept-Ranges"] == "bytes"
+    # a second more than listed, for a source that was not read out when it was answered
+    assert resp.content_length == HEADER_SIZE + 13 * BYTES_PER_SECOND
+    assert bytes(download.body)[HEADER_SIZE:] == episode.pcm
+
+
+@pytest.mark.usefixtures("passthrough_encoder")
 async def test_an_episode_stays_a_stream_when_its_source_takes_too_long() -> None:
     """The wait is short, and what the request then got stands while the episode plays."""
     episode = _Rig(_tone(12), duration=12, media_type=MediaType.PODCAST_EPISODE)
