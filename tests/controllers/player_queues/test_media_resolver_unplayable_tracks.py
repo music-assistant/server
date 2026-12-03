@@ -91,6 +91,7 @@ def _resolver(
     providers: list[SimpleNamespace],
     library_match: Track | None = None,
     misses: set[str] | None = None,
+    row: Track | None = None,
 ) -> MediaResolver:
     """
     Build a bare resolver with the given music providers and library match.
@@ -98,6 +99,7 @@ def _resolver(
     :param providers: The music providers loaded on the server.
     :param library_match: The library copy found for any track, or None.
     :param misses: The no-match cache keys the stream-time search has stored.
+    :param row: The database row any track has, or None.
     """
     resolver = MediaResolver.__new__(MediaResolver)
     resolver.logger = Mock()
@@ -107,6 +109,7 @@ def _resolver(
     resolver.mass.music.providers = providers
     resolver.mass.providers = providers
     resolver.mass.music.tracks.get_library_match = AsyncMock(return_value=library_match)
+    resolver.mass.music.tracks.get_library_item_by_prov_id = AsyncMock(return_value=row)
     resolver.mass.webserver.auth.get_user = AsyncMock(return_value=None)
 
     async def _cache_get(key: str, **kwargs: Any) -> bool | None:
@@ -238,6 +241,82 @@ async def test_unplayable_track_is_kept_with_a_library_copy_after_every_miss() -
 
     assert [x.item for x in resolved] == [unplayable]
     assert resolved[0].look_up_when_played
+
+
+def _row(*mappings: ProviderMapping) -> Track:
+    """
+    Build the database row of a track with the given copies.
+
+    :param mappings: The copies the row holds.
+    """
+    return Track(item_id="7", provider="library", name="t2", provider_mappings=set(mappings))
+
+
+async def test_unplayable_track_with_a_row_is_searched_under_its_row() -> None:
+    """A track that has a database row is kept while the row can still be searched for."""
+    unplayable = _track("t2", available=False)
+    row = _row(*unplayable.provider_mappings)
+    resolver = _resolver(
+        [_provider(IHEART), _provider(SPOTIFY)],
+        row=row,
+        # a miss under the track's own uri is not the one the search of the row stores
+        misses={_miss(unplayable, SPOTIFY)},
+    )
+    _serve(resolver, [unplayable])
+
+    resolved = await resolver._resolve_media_items(_playlist())
+
+    assert [x.item for x in resolved] == [unplayable]
+    assert resolved[0].look_up_when_played
+
+
+async def test_unplayable_track_with_a_row_is_dropped_when_every_service_had_no_match() -> None:
+    """A miss the search stored under the track's database row leaves the track out."""
+    unplayable = _track("t2", available=False)
+    row = _row(*unplayable.provider_mappings)
+    resolver = _resolver(
+        [_provider(IHEART), _provider(SPOTIFY)],
+        row=row,
+        misses={f"{row.item_id}/{SPOTIFY}"},
+    )
+    _serve(resolver, [_track("t1"), unplayable])
+
+    resolved = await resolver._resolve_media_items(_playlist())
+
+    assert [x.item.item_id for x in resolved] == ["t1"]
+
+
+async def test_unplayable_track_with_a_row_that_holds_a_playable_copy_is_kept() -> None:
+    """A copy stored on the track's database row keeps the track without any search left."""
+    unplayable = _track("t2", available=False)
+    found = next(iter(_track("s9", SPOTIFY).provider_mappings))
+    row = _row(*unplayable.provider_mappings, found)
+    resolver = _resolver([_provider(IHEART), _provider(SPOTIFY)], row=row)
+    _serve(resolver, [unplayable])
+
+    resolved = await resolver._resolve_media_items(_playlist())
+
+    assert [x.item for x in resolved] == [unplayable]
+    assert resolved[0].look_up_when_played
+
+
+async def test_unplayable_track_with_a_row_whose_copy_is_unreachable_is_dropped() -> None:
+    """A row with a copy on a source the playback user can not reach is not searched for."""
+    unplayable = _track("t2", available=False)
+    unreachable = ProviderMapping(
+        item_id="f1", provider_domain="filesystem_local", provider_instance="filesystem_local--x"
+    )
+    row = _row(*unplayable.provider_mappings, unreachable)
+    resolver = _resolver([_provider(IHEART), _provider(SPOTIFY)], row=row)
+    # no music source is loaded
+    get_provider = cast("Mock", resolver.mass.get_provider)
+    get_provider.side_effect = None
+    get_provider.return_value = None
+    _serve(resolver, [unplayable])
+
+    resolved = await resolver._resolve_media_items(_playlist())
+
+    assert resolved == []
 
 
 @pytest.mark.usefixtures("_iheart_not_loaded")

@@ -1336,9 +1336,20 @@ class MediaResolver:
         if not listed_as_unplayable(track.provider_mappings):
             return False
         audio = self.mass.streams.audio
+        tracks = self.mass.music.tracks
+        # the queue loads the track's database row when it has one, so that row is what
+        # plays, and what the search at stream time looks for and remembers a miss under
+        if row := await tracks.get_library_item_by_prov_id(track.item_id, track.provider):
+            if audio.get_stream_candidates(row.provider_mappings, sources.usable):
+                return True
+            return listed_as_unplayable(
+                row.provider_mappings
+            ) and await audio.has_searchable_match_providers(
+                row, sources.allowed, sources.preferred
+            )
         if await audio.has_searchable_match_providers(track, sources.allowed, sources.preferred):
             return True
-        library_match = await self.mass.music.tracks.get_library_match(track)
+        library_match = await tracks.get_library_match(track)
         return library_match is not None and bool(
             audio.get_stream_candidates(library_match.provider_mappings, sources.usable)
         )
