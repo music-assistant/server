@@ -18,7 +18,7 @@ from music_assistant.controllers.streams.controller import StreamsController
 from music_assistant.controllers.streams.file_stream import FileKey, FileStreams
 from music_assistant.controllers.streams.live_hls_stream import LiveHlsStream
 from music_assistant.helpers.ffmpeg import check_ffmpeg_version
-from music_assistant.models.media_capabilities import AudioSourceMixin
+from music_assistant.models.media_capabilities import AudioSourceMixin, AudioSourceRefusedError
 from music_assistant.models.player_protocol import Delivery, PlayableFormat
 from tests.controllers.streams.test_file_stream_route import (
     BASE_URL,
@@ -454,6 +454,31 @@ async def test_the_first_request_settles_whether_an_item_goes_out_with_its_lengt
 
     assert "#EXT-X-PLAYLIST-TYPE:EVENT" in playlist
     assert not rig.ctrl.serves_in_parts(rig.rig.player, queue_item)
+
+
+@pytest.mark.parametrize("refused", [False, True])
+async def test_a_live_source_that_fails_to_open_is_logged(
+    live_rig: _LiveRig, refused: bool
+) -> None:
+    """A source that does not open answers the playlist with a 404, and the log says why."""
+    rig = live_rig
+    session = MagicMock(
+        playback_session_id=SOURCE_SESSION_ID, player_id=SOURCE_PLAYER_ID, source_id="line_in"
+    )
+    rig.ctrl.mass.players.get_audio_source_session.return_value = session
+    rig.ctrl._resolve_audio_source_request.return_value = (session, rig.rig.player, MagicMock())
+    error = AudioSourceRefusedError("redirected") if refused else RuntimeError("plugin broke")
+    rig.ctrl._open_audio_source_stream = AsyncMock(side_effect=error)
+    request = _part_request(
+        "source", "index.m3u8", session_id=SOURCE_SESSION_ID, source_player_id=SOURCE_PLAYER_ID
+    )
+
+    rig.ctrl.logger.error.reset_mock()
+    with pytest.raises(web.HTTPNotFound):
+        await StreamsController.serve_audio_source_stream(rig.ctrl, request)
+
+    # a refusal is logged where the source refuses
+    assert rig.ctrl.logger.error.called is not refused
 
 
 async def test_a_player_that_takes_flac_as_a_stream_too_gets_no_live_hls() -> None:

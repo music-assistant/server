@@ -3663,7 +3663,16 @@ class StreamsController(CoreController):
             try:
                 # the owner for both, as the stream route does
                 source_stream = await self._open_audio_source_stream(session, session.player_id)
+            except AudioSourceRefusedError as err:
+                # logged where the source refused
+                raise web.HTTPNotFound(reason=str(err)) from err
             except Exception as err:
+                self.logger.error(
+                    "Failed to open AudioSource %s for %s: %s",
+                    session.source_id,
+                    player.display_name,
+                    err,
+                )
                 raise web.HTTPNotFound(reason=str(err)) from err
             try:
                 pcm_format, output_format = await self._audio_source_formats(
