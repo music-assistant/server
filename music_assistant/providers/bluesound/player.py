@@ -72,9 +72,9 @@ class BluesoundPlayer(PlayerProtocol):
         self.dynamic_poll_count: int = 0
         self._connecting_polls: int = 0
         self._connecting_since: float | None = None
-        # the length of the track of its own the player was handed last, None for a stream
-        # without an end (the continuous stream, radio)
-        self._track_length: int | None = None
+        # the seconds the track of its own the player was handed last plays in, None for a
+        # stream without an end (the continuous stream, radio)
+        self._track_length: float | None = None
         self._listen_task: asyncio.Task[None] | None = None
         # the entries of the inputs of the player, by their BluOS id and by their url
         self._input_source_ids: dict[str, str] = {}
@@ -238,7 +238,7 @@ class BluesoundPlayer(PlayerProtocol):
         self.logger.debug("Play_media called")
         self.logger.debug(media)
         url = await self.provider.mass.streams.resolve_stream_url(self.protocol_id, media)
-        self._track_length = None if "/flow/" in url else served_duration(media, url)
+        self._track_length = None if "/flow/" in url else self._stream_length(media, url)
         play_state = await self.client.play_url(url, timeout=1)
 
         # Enable dynamic polling
@@ -414,7 +414,7 @@ class BluesoundPlayer(PlayerProtocol):
                 # interval, and no longer than the track lasts
                 if (
                     now - self._connecting_since < MAX_CONNECTING_POLLS * PLAYBACK_POLL_INTERVAL
-                    and (self.status.seconds or 0) < cast("int", self._track_length)
+                    and (self.status.seconds or 0) < cast("float", self._track_length)
                 ):
                     return PlaybackState.PLAYING
             elif self._connecting_polls <= MAX_CONNECTING_POLLS:
@@ -574,6 +574,24 @@ class BluesoundPlayer(PlayerProtocol):
         }
         return [_preset_to_ma_source(preset) for preset in presets] + inputs_as_sources
 
+    def _stream_length(self, media: PlayerMedia, url: str) -> float | None:
+        """
+        Return the seconds the player takes to play the stream of a single item, if known.
+
+        :param media: The media the stream plays.
+        :param url: The URL the player gets the stream from.
+        """
+        if (length := served_duration(media, url)) is None:
+            return None
+        item = (
+            self.mass.player_queues.get_item(media.source_id, media.queue_item_id)
+            if media.source_id and media.queue_item_id
+            else None
+        )
+        # the player reports its position in stream time, which runs at the item's speed
+        speed = float(item.extra_attributes.get("playback_speed") or 1.0) if item else 1.0
+        return length / speed
+
     def _plays_own_track(self) -> bool:
         """Return whether the player plays the track of its own it was handed last."""
         return (
@@ -586,7 +604,7 @@ class BluesoundPlayer(PlayerProtocol):
         """Return whether the track of its own the player plays ends within a playback poll."""
         return (
             self._plays_own_track()
-            and cast("int", self._track_length) - (self.status.seconds or 0)
+            and cast("float", self._track_length) - (self.status.seconds or 0)
             <= PLAYBACK_POLL_INTERVAL
         )
 

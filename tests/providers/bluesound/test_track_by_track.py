@@ -201,6 +201,32 @@ async def test_a_track_is_polled_every_second_near_its_end() -> None:
     assert player.poll_interval == END_OF_TRACK_POLL_INTERVAL
 
 
+async def test_a_faster_track_is_polled_every_second_near_the_end_of_its_stream() -> None:
+    """At another speed the end of a track is where its stream ends, as the player counts it."""
+    player = _player()
+    speed = 1.5
+    queue_item = MagicMock(extra_attributes={"playback_speed": speed})
+    cast("Any", player.mass.player_queues).get_item = MagicMock(return_value=queue_item)
+    cast("Any", player.mass.streams).resolve_stream_url = AsyncMock(return_value=TRACK_URL)
+    media = PlayerMedia(
+        uri="library://track/1",
+        media_type=MediaType.TRACK,
+        duration=TRACK_LENGTH,
+        source_id="queue1",
+        queue_item_id="q1",
+    )
+    with patch.object(BluesoundPlayer, "update_state"):
+        await player.play_media(media)
+    player.dynamic_poll_count = 0
+    stream_length = TRACK_LENGTH / speed
+
+    await _poll(player, "stream", stream_length - PLAYBACK_POLL_INTERVAL - 1, TRACK_URL)
+    assert player.poll_interval == PLAYBACK_POLL_INTERVAL
+    await _poll(player, "stream", stream_length - PLAYBACK_POLL_INTERVAL + 1, TRACK_URL)
+    assert player.poll_interval == END_OF_TRACK_POLL_INTERVAL
+    cast("Any", player.mass.player_queues).get_item.assert_called_with("queue1", "q1")
+
+
 async def test_the_continuous_stream_keeps_the_playback_interval() -> None:
     """The continuous stream runs past the length of its first track at the playback interval."""
     player = _player()
