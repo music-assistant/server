@@ -3478,7 +3478,7 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
         self, queue: PlayerQueue, protocol: PlayerProtocol, position: int
     ) -> None:
         """
-        Let the player seek to a position in the file of the item the queue plays.
+        Let the player seek to a position in the item the queue plays, which it fetches in parts.
 
         The playback session goes on. Whether a paused player stays paused at the position or
         plays on depends on the device.
