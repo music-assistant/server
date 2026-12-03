@@ -315,7 +315,7 @@ async def test_webrtc_gateway_local_ice_servers_skip_non_udp_turn(
     """Test the local peer connection only gets ICE servers libjuice can use."""
     cert_pem, key_pem = cert_pems
     cred = {"username": "u", "credential": "p"}
-    # shape of what HA Cloud hands us: one UDP TURN url plus TCP/TLS variants
+    # shape of what HA Link hands us: one UDP TURN url plus TCP/TLS variants
     ha_cloud_ice_servers = [
         {"urls": "stun:stun.cloudflare.com:3478"},
         {"urls": "turn:turn.cloudflare.com:3478?transport=udp", **cred},
@@ -2404,7 +2404,7 @@ TURN_SERVERS = [{"urls": "turn:turn.example.com:3478", "username": "u", "credent
 
 
 class TestHaCloudStatus:
-    """The HA Cloud check decides between optimized (TURN) and basic remote access."""
+    """The HA Link check decides between optimized (TURN) and basic remote access."""
 
     @pytest.mark.parametrize(
         ("provider_kwargs", "expected"),
@@ -2453,7 +2453,7 @@ class TestHaCloudStatus:
 
     @pytest.mark.parametrize("cloud", [True, False], ids=["cloud", "no_cloud"])
     async def test_ice_servers(self, cloud: bool) -> None:
-        """HA Cloud TURN servers are handed out when available, public STUN servers otherwise."""
+        """HA Link TURN servers are handed out when available, public STUN servers otherwise."""
         manager = _create_remote_access_manager()
         cast("Mock", manager.mass).get_provider.return_value = (
             _hass_provider(ice_servers=TURN_SERVERS) if cloud else None
@@ -2576,7 +2576,7 @@ class TestRemoteAccessManagerLifecycle:
         gateway_class.assert_not_called()
 
     async def test_restart_with_a_new_mode_replaces_the_gateway(self) -> None:
-        """A restart after HA Cloud came or went replaces the running gateway."""
+        """A restart after HA Link came or went replaces the running gateway."""
         manager = _create_remote_access_manager()
         gateway = Mock(is_running=True)
         manager.gateway = gateway
@@ -2616,7 +2616,7 @@ class TestRemoteAccessManagerLifecycle:
         assert isinstance(manager.gateway, WebRTCGateway)
 
     async def test_no_gateway_when_turned_off_during_the_cloud_check(self) -> None:
-        """Remote access turned off while the HA Cloud status is fetched starts no gateway."""
+        """Remote access turned off while the HA Link status is fetched starts no gateway."""
         manager = _create_remote_access_manager()
         cast("Mock", manager.webserver).internal_base_url = "http://127.0.0.1:8095"
 

@@ -107,7 +107,7 @@ Manages WebRTC-based remote access for external connectivity:
 - **Remote ID**: Unique identifier (format: `MA-XXXX-XXXX`) for connecting to specific instances
 
 **How it works:**
-1. Remote access can be enabled regardless of Home Assistant Cloud subscription
+1. Remote access can be enabled regardless of Home Assistant Link subscription
 2. A unique Remote ID is generated and stored in config
 3. The gateway connects to the signaling server and registers with the Remote ID
 4. Remote clients (PWA or mobile apps) connect via WebRTC using the Remote ID
@@ -115,24 +115,24 @@ Manages WebRTC-based remote access for external connectivity:
 
 **Connection Modes:**
 
-- **Basic Mode** (default, no HA Cloud required):
+- **Basic Mode** (default, no HA Link required):
   - Uses public STUN servers (Home Assistant, Google, Cloudflare)
   - Works in most network configurations
   - May not work behind complex NAT setups or corporate firewalls
   - Free for all users
 
-- **Optimized Mode** (with HA Cloud subscription):
-  - Uses Home Assistant Cloud STUN/TURN servers
+- **Optimized Mode** (with HA Link subscription):
+  - Uses Home Assistant Link STUN/TURN servers
   - Reliable connections in all network configurations
   - TURN relay servers ensure connectivity even in restrictive networks
-  - Requires active Home Assistant Cloud subscription
+  - Requires active Home Assistant Link subscription
 
 **Key features:**
 - Automatic reconnection on signaling server disconnect
 - Multiple concurrent WebRTC sessions supported
 - No port forwarding required
 - End-to-end encryption via WebRTC (DTLS-SRTP)
-- Automatic mode switching when HA Cloud status changes
+- Automatic mode switching when HA Link status changes
 
 ### 4. WebSocket Client Handler ([websocket_client.py](websocket_client.py))
 
@@ -311,7 +311,7 @@ Remote access enables users to connect to their Music Assistant instance from an
 1. **Initialization**:
    - Remote access is enabled by user in settings
    - Remote ID generated/retrieved from config
-   - HA Cloud status checked (determines mode)
+   - HA Link status checked (determines mode)
    - Gateway connects to signaling server with appropriate ICE servers
    - Remote ID registered with signaling server
 
@@ -404,15 +404,15 @@ Most connections succeed with public STUN servers alone, but they may fail in:
 - Corporate firewalls that block UDP
 - Networks with restrictive firewall policies
 
-**Optimized Mode (HA Cloud):**
-- STUN/TURN servers provided by Home Assistant Cloud
+**Optimized Mode (HA Link):**
+- STUN/TURN servers provided by Home Assistant Link
 - Includes TURN relay servers for guaranteed connectivity
 
 ### Availability
 
 Remote access is available to all users:
 - **Basic Mode**: Always available, no subscription required
-- **Optimized Mode**: Requires active Home Assistant Cloud subscription
+- **Optimized Mode**: Requires active Home Assistant Link subscription
 
 ### API Endpoints
 
@@ -609,7 +609,7 @@ When modifying the auth database schema:
 3. **Test Gateway**: Check logs for "Starting remote access in basic/optimized mode" message
 4. **Test Connection**: Use PWA with Remote ID to connect externally
 5. **Monitor Sessions**: Check `remote_access/info` command for status and mode
-6. **Test Mode Switching**: Enable/disable HA Cloud and verify automatic mode switching
+6. **Test Mode Switching**: Enable/disable HA Link and verify automatic mode switching
 
 ## File Structure
 
