@@ -42,7 +42,11 @@ from music_assistant_models.media_items import (
 )
 
 from music_assistant.constants import DB_TABLE_ALBUM_ARTISTS, DB_TABLE_ALBUM_TRACKS, DB_TABLE_ALBUMS
-from music_assistant.controllers.music.constants import MATCH_SEARCH_LIMIT
+from music_assistant.controllers.music.constants import (
+    CACHE_CATEGORY_MISSING_ALBUM_COPIES,
+    MATCH_SEARCH_LIMIT,
+    MISSING_ALBUM_COPY_CACHE_EXPIRATION,
+)
 from music_assistant.controllers.music.helpers import (
     fill_track_from_recording,
     metadata_for_update,
@@ -872,6 +876,70 @@ class AlbumsController(MediaControllerBase[Album]):
                 await self.add_provider_mappings(db_album.item_id, match)
                 cur_provider_domains.add(provider.domain)
 
+    async def link_playable_copy(
+        self, album: Album, allowed: Sequence[str] | None, preferred: Sequence[str]
+    ) -> bool:
+        """
+        Link an album its own sources can not play to the same album on another streaming service.
+
+        The other streaming services the playback may use are searched for the album as strictly
+        as the library links albums, the playback user's own services first, until one has it.
+        Its copy is added to the album's database row, which is created outside the library for
+        an album that has none. A service found not to have the album is not searched for it
+        again for a week.
+
+        :param album: The album, as its own service lists it or as the library holds it.
+        :param allowed: The provider instances that may serve the playback, None for all.
+        :param preferred: The provider instances the playback user owns.
+        :return: Whether a playable copy was linked.
+        """
+        if not album.artists:
+            return False
+        # resolve the album's tracklist at most once for all the services searched
+        base_tracks_memo = _BaseTracksMemo()
+        for provider in self._playable_copy_providers(album, allowed, preferred):
+            cache_key = f"{album.uri}.{provider.instance_id}"
+            if await self.mass.cache.get(
+                cache_key,
+                provider=self.mass.music.domain,
+                category=CACHE_CATEGORY_MISSING_ALBUM_COPIES,
+            ):
+                continue
+            try:
+                matches = await self._match_provider(album, provider, True, base_tracks_memo)
+            except PROVIDER_FETCH_ERRORS as err:
+                # a failed search says nothing about the album, so it is not remembered
+                self.logger.log(
+                    provider_fetch_log_level(err),
+                    "Could not search %s for album %s: %s",
+                    provider.name,
+                    album.name,
+                    err,
+                )
+                continue
+            if any(mapping.available for mapping in matches):
+                db_album = (
+                    album if album.provider == "library" else await self.add_item_to_library(album)
+                )
+                # a copy another library album holds never merges the two albums
+                added = await self.add_unclaimed_provider_mappings(db_album.item_id, matches)
+                # the row of an album the library already has may hold the copy already
+                if any(
+                    mapping.available
+                    and (mapping in added or mapping in db_album.provider_mappings)
+                    for mapping in matches
+                ):
+                    self.logger.debug("Linked album %s to %s", album.name, provider.name)
+                    return True
+            await self.mass.cache.set(
+                cache_key,
+                True,
+                expiration=MISSING_ALBUM_COPY_CACHE_EXPIRATION,
+                provider=self.mass.music.domain,
+                category=CACHE_CATEGORY_MISSING_ALBUM_COPIES,
+            )
+        return False
+
     def album_from_item_mapping(self, item: ItemMapping) -> Album:
         """Create an Album object from an ItemMapping object."""
         # a library item mapping references an item already in the library, which has no
@@ -1467,6 +1535,36 @@ class AlbumsController(MediaControllerBase[Album]):
                 provider.name,
             )
         return matches
+
+    def _playable_copy_providers(
+        self, album: Album, allowed: Sequence[str] | None, preferred: Sequence[str]
+    ) -> list[MusicProvider]:
+        """
+        Return the streaming services to search for a playable copy of an album, in turn.
+
+        One account per service the album is not on, the playback user's own accounts first.
+
+        :param album: The album to find a copy of.
+        :param allowed: The provider instances that may serve the playback, None for all.
+        :param preferred: The provider instances the playback user owns.
+        """
+        own_domains = {mapping.provider_domain for mapping in album.provider_mappings}
+        providers: dict[str, MusicProvider] = {}
+        for provider in sorted(
+            self.mass.music.providers, key=lambda provider: provider.instance_id not in preferred
+        ):
+            if (
+                provider.domain in own_domains
+                or provider.domain in providers
+                or (allowed is not None and provider.instance_id not in allowed)
+                or not provider.available
+                or not provider.is_streaming_provider
+                or ProviderFeature.SEARCH not in provider.supported_features
+                or MediaType.ALBUM not in provider.supported_media_types
+            ):
+                continue
+            providers[provider.domain] = provider
+        return list(providers.values())
 
     async def _match_provider_by_barcode(
         self,

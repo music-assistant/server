@@ -515,6 +515,18 @@ applies to the albums queued after it; only `best_quality_per_track` also reache
 already queued, as it ignores their pins at playback. The upgrade threshold is applied at
 playback, so it reaches them as well.
 
+An album with nothing to play whose own sources give it, or every track it lists, as unplayable
+(a catalogue album on a free account, a region-blocked album) is linked to the same album on
+another streaming service (`AlbumsController.link_playable_copy`) and then played from it. The
+other streaming services the playback user may play from are searched in turn, their own accounts
+first and one account per service, with the strict match the library links albums with; the
+first service that has the album wins. Its copy is stored as a mapping on the album's database
+row, which is created outside the library for an album that has none, so the album's playback
+listing lists it from then on and playing the album again searches nothing. A service found not
+to have the album is not searched for it again for a week. A source that is merely not loaded does
+not count as unplayable, and only an album played on its own is searched for, never the albums of
+an artist, genre or folder, nor an album that plays only its library tracks.
+
 Data flow: media item → `ResolvedItem`s with their origin → `QueueItem.origin` → the pinned copy
 first when the stream is selected.
 
