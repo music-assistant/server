@@ -125,6 +125,13 @@ _PACE_BURST_S: Final[float] = 1.0
 # speaker. The speaker must ask for an item before its audio has fully arrived, or the
 # item after it is not taken up from the run.
 _MAX_LEAD_S: Final[float] = 60.0
+# A lead past this comes from a reader that stalled or started over (a regroup, an
+# announcement): the capture is then read below realtime until the lead is back at
+# _MAX_LEAD_S. At the limit the lead overshoots it by up to ~10 s around a boundary.
+_EXCESS_LEAD_S: Final[float] = 90.0
+# How fast the capture is read meanwhile. Stopping the engine instead would end the
+# item: the streams core gives up on a source that sends no audio for 20 s.
+_CATCH_UP_RATE: Final[float] = 0.5
 
 _READ_CHUNK_SIZE: Final[int] = 32768
 # one wait slice on the FIFO read; state (process exit, errors) is checked between slices
@@ -907,6 +914,8 @@ class _EngineRun:
     _pending_feed: str | None = None
     # the item the capture moved on from, whose stream may still be reading it
     _previous: _Item | None = None
+    # the capture is read below realtime until its readers are back at the lead limit
+    _lead_held: bool = False
 
     def __init__(
         self,
@@ -1857,14 +1866,29 @@ class _EngineRun:
             pace_anchor = await _keep_pace(pace_anchor, paced_bytes, pace_rate)
 
     def _pace_rate(self) -> float:
-        """Return how fast to read the capture, relative to realtime."""
-        seconds_ahead = 0
-        for item in (self._previous, self._item):
-            streamdetails = item.streamdetails if item is not None else None
-            buffer: AudioBuffer | None = streamdetails.buffer if streamdetails else None
-            if buffer is not None:
-                seconds_ahead += buffer.seconds_ahead
-        return 1.0 if seconds_ahead >= _MAX_LEAD_S else _PACE_RATE
+        """Return how fast to read the capture next, relative to realtime."""
+        lead_s = self._lead_s()
+        held = lead_s > (_MAX_LEAD_S if self._lead_held else _EXCESS_LEAD_S)
+        if held != self._lead_held:
+            self._lead_held = held
+            self.logger.debug(
+                "%s the Spotify capture at %d s ahead of its readers",
+                "Slowing down" if held else "Speeding up again",
+                lead_s,
+            )
+        if held:
+            return _CATCH_UP_RATE
+        return 1.0 if lead_s >= _MAX_LEAD_S else _PACE_RATE
+
+    def _lead_s(self) -> int:
+        """Return how far, in seconds, the capture runs ahead of what its readers asked for."""
+        current = _buffer_of(self._item)
+        lead_s = current.seconds_ahead if current is not None else 0
+        # the rest of the item before only counts while a stream still reads it: a skip
+        # leaves it unread for good
+        if (previous := _buffer_of(self._previous)) is not None and previous.has_readers:
+            lead_s += previous.seconds_ahead
+        return lead_s
 
     async def _route(self, raw: bytes) -> bool:
         """
@@ -2572,6 +2596,13 @@ async def _cancel_and_join(tasks: list[asyncio.Task[None]]) -> None:
     for task in tasks:
         with suppress(asyncio.CancelledError, Exception):
             await task
+
+
+def _buffer_of(item: _Item | None) -> AudioBuffer | None:
+    """Return the buffer the stream that takes an item fills, if any."""
+    streamdetails = item.streamdetails if item is not None else None
+    buffer: AudioBuffer | None = streamdetails.buffer if streamdetails is not None else None
+    return buffer
 
 
 async def _keep_pace(anchor: float, paced_bytes: int, rate: float) -> float:

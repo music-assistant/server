@@ -150,11 +150,14 @@ audio prefs, wire models) is shared infrastructure owned by the Spotify Connect 
   ffmpeg-side pacing on top of this. The pacing clock restarts after any gap instead
   of making it up, since catching up would mean exactly that unpaced burst. While the
   buffers of the item and of the one before it hold 60 s (`_MAX_LEAD_S`) or more beyond
-  the furthest their readers asked for, the capture is read at realtime. The lead then
-  stops growing, but it never shrinks: the engine is not read slower than realtime.
-  Without this limit an item's audio can fully arrive before the speaker asks for it,
-  nothing takes up the item after it from the running engine, and that item starts on
-  a fresh run.
+  the furthest their readers asked for, the capture is read at realtime. A lead past
+  90 s (`_EXCESS_LEAD_S`) comes from a reader that stalled or started over (a regroup,
+  an announcement): the capture is then read at 0.5x until the lead is back at 60 s.
+  It is not stopped for that, unlike for a full cushion: the streams core gives up on a
+  source that sends no audio for 20 s. The item before only counts while a stream still
+  reads it, since a skip leaves the rest of it unread for good. Without these limits an
+  item's audio can fully arrive before the speaker asks for it, nothing takes up the
+  item after it from the running engine, and that item starts on a fresh run.
 - **Backpressure is the cushion's**: the FIFO holds well under a second, so the reader
   drains it continuously into a small bounded cushion the item stream consumes. A full
   cushion — the item's buffer is at its memory-tiered capacity — suspends the capture

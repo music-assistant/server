@@ -25,6 +25,7 @@ from music_assistant.controllers.streams.audio_buffer import (
     AudioBuffer,
     AudioBufferDiscarded,
     AudioBufferEOF,
+    BufferUser,
     _new_buffer,
     _queue_playback_position,
 )
@@ -307,6 +308,19 @@ async def test_seconds_ahead_counts_from_the_furthest_read() -> None:
     assert audio_buffer.seconds_ahead == 3
     await audio_buffer._get(chunk_number=31)
     assert audio_buffer.seconds_ahead == 3
+
+
+def test_has_readers_counts_who_reads_but_not_who_only_waits() -> None:
+    """A party waiting for the audio to arrive is no reader, and a released one no longer reads."""
+    audio_buffer = AudioBuffer(TEST_PCM_FORMAT)
+    reader = BufferUser("stream")
+    BufferUser("prefetch", reads=False).attach(audio_buffer)
+    read_by: list[bool] = [audio_buffer.has_readers]
+    reader.attach(audio_buffer)
+    read_by.append(audio_buffer.has_readers)
+    reader.release()
+    read_by.append(audio_buffer.has_readers)
+    assert read_by == [False, True, False]
 
 
 @pytest.mark.asyncio

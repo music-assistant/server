@@ -289,6 +289,11 @@ class AudioBuffer:
         """Return the names of the parties that wait for this buffer's audio or read it."""
         return tuple(user.name for user in self._users)
 
+    @property
+    def has_readers(self) -> bool:
+        """Return whether a party reads this buffer's audio, or is set to read it."""
+        return any(user.reads for user in self._users)
+
     # -- Public methods --
 
     def release_if_unneeded(self) -> asyncio.Task[None] | None:
@@ -304,11 +309,7 @@ class AudioBuffer:
         if self._release_task is not None and not self._release_task.done():
             return self._release_task
         producer = self._producer_task
-        if (
-            self.cancelled
-            or any(user.reads for user in self._users)
-            or (producer is not None and producer.cancelling())
-        ):
+        if self.cancelled or self.has_readers or (producer is not None and producer.cancelling()):
             # given up already, in use, or its source is being stopped
             return None
         if self.may_release is None or not self.may_release(self):

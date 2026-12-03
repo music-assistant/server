@@ -16,6 +16,7 @@ run's teardown is under test.
 from __future__ import annotations
 
 import asyncio
+import itertools
 import sys
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from pathlib import Path
@@ -36,6 +37,8 @@ from music_assistant.providers.spotify.backends import StreamSupersededError
 from music_assistant.providers.spotify.backends import soloist as soloist_backend
 from music_assistant.providers.spotify.backends.soloist import (
     _BYTES_PER_SECOND,
+    _CATCH_UP_RATE,
+    _EXCESS_LEAD_S,
     _FEED_LEAD_S,
     _FRAME_BYTES,
     _MAX_LEAD_S,
@@ -3555,7 +3558,10 @@ class _VirtualFifo:
     """
 
     def __init__(
-        self, run: _EngineRun, monkeypatch: pytest.MonkeyPatch, rate: float | None = None
+        self,
+        run: _EngineRun,
+        monkeypatch: pytest.MonkeyPatch,
+        rate: float | None = None,
     ) -> None:
         """
         Have the run's capture read this FIFO and pace itself on its clock.
@@ -3567,6 +3573,8 @@ class _VirtualFifo:
         self.run = run
         self.rate = rate
         self.now = 0.0
+        # the audio the consumer took from the current item's cushion
+        self.delivered = bytearray()
         # when the capture got to read again after a stalled loop or a held cushion
         self.resumed_at = 0.0
         self.reads: list[tuple[float, int]] = []
@@ -3631,7 +3639,8 @@ class _VirtualFifo:
             self._hold = None
         else:
             while not chunks.empty():
-                chunks.get_nowait()
+                if (chunk := chunks.get_nowait()) is not None:
+                    self.delivered.extend(chunk)
         self._total += size
         self.reads.append((self.now, size))
         return b"\x01" * size
@@ -3698,15 +3707,94 @@ async def test_the_lead_counts_what_the_item_before_still_holds_for_its_reader(
     """The item the capture moved on from adds what its reader has not reached yet."""
     run = _live_run(tmp_path)
     outgoing, upcoming = await _cross_fed_boundary(run)
-
-    def _ahead(seconds: float) -> StreamDetails:
-        return cast("StreamDetails", SimpleNamespace(buffer=SimpleNamespace(seconds_ahead=seconds)))
-
     outgoing.streamdetails = _ahead(_MAX_LEAD_S - 20)
     upcoming.streamdetails = _ahead(19)
     assert run._pace_rate() == _PACE_RATE
     upcoming.streamdetails = _ahead(20)
     assert run._pace_rate() == 1.0
+
+
+def _ahead(seconds: float, *, read: bool = True) -> StreamDetails:
+    """
+    Return details whose buffer holds the given seconds beyond what its reader asked for.
+
+    :param seconds: The seconds the buffer holds beyond its reader.
+    :param read: Whether a stream still reads the buffer.
+    """
+    buffer = SimpleNamespace(seconds_ahead=seconds, has_readers=read)
+    return cast("StreamDetails", SimpleNamespace(buffer=buffer))
+
+
+def _leads(fifo: _VirtualFifo, *steps: tuple[float, float]) -> StreamDetails:
+    """Return details whose buffer is ahead of its reader by the lead of the last step reached."""
+
+    class _Buffer:
+        has_readers = True
+
+        @property
+        def seconds_ahead(self) -> float:
+            return next(lead for at, lead in reversed(steps) if fifo.now >= at)
+
+    return cast("StreamDetails", SimpleNamespace(buffer=_Buffer()))
+
+
+# the reader stalls at 5 s, and from 40 s on catches up to the lead limit by 45 s
+_STALLED_READER = (
+    (0.0, _MAX_LEAD_S),
+    (5.0, _EXCESS_LEAD_S + 1),
+    (40.0, _MAX_LEAD_S + 1),
+    (45.0, _MAX_LEAD_S),
+)
+
+
+async def test_an_excess_lead_slows_the_capture_until_it_is_back_at_the_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A reader far behind is let catch up, and once it is back at the limit the pace returns."""
+    run = _live_run(tmp_path)
+    fifo = _VirtualFifo(run, monkeypatch)
+    run.current_item.streamdetails = _leads(fifo, *_STALLED_READER)
+    await fifo.read_until(50.0)
+    assert fifo.read_s(6.0, 45.0) == pytest.approx(39.0 * _CATCH_UP_RATE, abs=2 * _CHUNK_S)
+    assert fifo.read_s(46.0, 50.0) == pytest.approx(4.0, abs=2 * _CHUNK_S)
+
+
+async def test_a_lead_short_of_the_excess_only_keeps_pace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Between the limit and the excess the engine keeps pace with its reader."""
+    run = _live_run(tmp_path)
+    fifo = _VirtualFifo(run, monkeypatch)
+    run.current_item.streamdetails = _leads(fifo, (0.0, _MAX_LEAD_S + 1), (5.0, _EXCESS_LEAD_S))
+    await fifo.read_until(20.0)
+    assert fifo.read_s(5.0, 20.0) == pytest.approx(15.0, abs=2 * _CHUNK_S)
+
+
+async def test_the_item_gets_its_audio_without_a_gap_while_its_readers_catch_up(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The streams core gives up on a source that goes quiet, so the catch-up never stops reading."""
+    run = _live_run(tmp_path)
+    fifo = _VirtualFifo(run, monkeypatch)
+    run.current_item.streamdetails = _leads(fifo, *_STALLED_READER)
+    await fifo.read_until(50.0)
+    read = sum(size for _, size in fifo.reads)
+    assert bytes(fifo.delivered) + _cushioned(run.current_item) == b"\x01" * read
+    read_at = [at for at, _ in fifo.reads]
+    longest_wait = max(later - earlier for earlier, later in itertools.pairwise(read_at))
+    assert longest_wait == pytest.approx(_CHUNK_S / _CATCH_UP_RATE, abs=0.01)
+
+
+async def test_a_skipped_item_before_no_longer_counts_towards_the_lead(tmp_path: Path) -> None:
+    """What the item before still holds only counts while a stream still reads it."""
+    run = _live_run(tmp_path)
+    outgoing, upcoming = await _cross_fed_boundary(run)
+    outgoing.streamdetails = _ahead(_EXCESS_LEAD_S - 5)
+    upcoming.streamdetails = _ahead(10)
+    assert run._pace_rate() == _CATCH_UP_RATE
+    # the queue skipped to the current item
+    outgoing.streamdetails = _ahead(_EXCESS_LEAD_S - 5, read=False)
+    assert run._pace_rate() == _PACE_RATE
 
 
 @pytest.mark.parametrize("gap", ["stalled_loop", "full_cushion"])
