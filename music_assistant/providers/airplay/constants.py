@@ -324,7 +324,9 @@ AIRPLAY_SILENT_MEMBER_TIMEOUT: Final[float] = 5.0
 # A native realtime stream reports it as its warm lead. The RAOP routes send
 # their playback lead ahead, the standard AirPlay buffer when they reported
 # none, plus what libraop adds to it. A buffered stream fills the buffer its
-# receiver reported, or that standard buffer, up to a margin.
+# receiver reported up to a margin, and without a reported one that standard
+# buffer up to the margin, or the receiver queue depth it was started with when
+# that is deeper.
 AIRPLAY_STANDARD_BUFFER_MS: Final[int] = 2000
 AIRPLAY_RAOP_SEND_AHEAD_MS: Final[int] = 250
 AIRPLAY_BUFFERED_PACING_MARGIN_MS: Final[int] = 250

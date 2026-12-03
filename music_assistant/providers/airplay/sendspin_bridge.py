@@ -59,6 +59,8 @@ from .helpers import cli_clock_time, player_id_to_mac_address
 from .stream import AirPlayStream
 
 if TYPE_CHECKING:
+    from collections.abc import Coroutine
+
     from aiosendspin.server import (
         ExternalStreamStartRequest,
         SendspinClient,
@@ -1535,12 +1537,12 @@ class _BridgeTransport:
         self._queued_frames = cut_frames
         if cut_frames < written_frames and (stream := self._airplay_stream) is not None:
             tail_bytes = (written_frames - cut_frames) * bytes_per_frame
-            written_bytes = stream.audio_bytes_written
-            # the writer goes on from the cut: no write may come between these two
+            # the tail as of now: the writer goes on from the cut, with no write in between
+            take_back = stream.replace_written_audio(tail_bytes)
             self._anchor_bytes_written += tail_bytes
             self.mass.create_task(
                 self._take_back_written_audio(
-                    stream, self._airplay_stream_start_task, tail_bytes, written_bytes
+                    stream, self._airplay_stream_start_task, tail_bytes, take_back
                 )
             )
 
@@ -2317,17 +2319,17 @@ class _BridgeTransport:
         stream: AirPlayStream,
         start_task: asyncio.Task[None] | None,
         tail_bytes: int,
-        written_bytes: int,
+        take_back: Coroutine[Any, Any, int | None],
     ) -> None:
         """
         Have the CLI give back the audio it was written last, and start over when it does not.
 
         :param stream: The stream the audio was written to.
         :param start_task: The start that anchored the stream the audio was written for.
-        :param tail_bytes: How much audio to take back, counted back from its end.
-        :param written_bytes: What the stream had been written when that audio ended.
+        :param tail_bytes: How much audio is taken back, counted back from its end.
+        :param take_back: Has the stream take that audio back (see replace_written_audio).
         """
-        late_bytes = await stream.replace_written_audio(tail_bytes, written_bytes)
+        late_bytes = await take_back
         if self._airplay_stream is not stream or self._airplay_stream_start_task is not start_task:
             # a newer start anchors the stream on the audio as it is now
             return

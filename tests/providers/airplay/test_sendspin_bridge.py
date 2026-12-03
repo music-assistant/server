@@ -663,8 +663,8 @@ async def test_a_clear_inside_the_written_audio_takes_it_back_from_the_cli() -> 
     """
     A cut before the write position has the CLI give back what it was written from there on.
 
-    The command carries that tail and all the process was ever written, and the writer goes
-    on from the cut.
+    That tail is what its stream held of the current anchor past the cut, whatever an earlier
+    one wrote to the process, and the writer goes on from the cut.
     """
     bridge = _make_bridge(clock_now_us=SENDSPIN_EPOCH_US)
     transport = _transport(bridge)
@@ -680,15 +680,15 @@ async def test_a_clear_inside_the_written_audio_takes_it_back_from_the_cli() -> 
     assert transport._write_queue.empty()
     assert transport._queued_frames == _expected_frames(bridge, cut_us)
     assert transport._written_bytes() == 3 * BRIDGE_BYTES_PER_SECOND
+    # asked for as of the cut, before the writer writes again
+    stream.replace_written_audio.assert_called_once_with(BRIDGE_BYTES_PER_SECOND)
     for index in range(15):
         bridge._on_audio_chunk(_pcm_chunk(cut_us + index * 100_000))
     # all of it follows the cut: nothing is trimmed off as written already
     assert _queued_bytes(transport) == 15 * BRIDGE_BYTES_PER_SECOND // 10
     (take_back,) = tasks
     await take_back
-    stream.replace_written_audio.assert_awaited_once_with(
-        BRIDGE_BYTES_PER_SECOND, earlier_stream_bytes + 4 * BRIDGE_BYTES_PER_SECOND
-    )
+    stream.replace_written_audio.assert_awaited_once_with(BRIDGE_BYTES_PER_SECOND)
 
 
 async def test_a_clear_before_the_anchor_takes_back_all_the_cli_was_written() -> None:
@@ -704,9 +704,7 @@ async def test_a_clear_before_the_anchor_takes_back_all_the_cli_was_written() ->
     assert transport._write_queue.empty()
     (take_back,) = tasks
     await take_back
-    stream.replace_written_audio.assert_awaited_once_with(
-        2 * BRIDGE_BYTES_PER_SECOND, 2 * BRIDGE_BYTES_PER_SECOND
-    )
+    stream.replace_written_audio.assert_awaited_once_with(2 * BRIDGE_BYTES_PER_SECOND)
 
 
 async def test_a_clear_beyond_the_delivered_audio_changes_nothing() -> None:
@@ -810,7 +808,7 @@ def test_a_clear_while_the_start_is_anchored_drops_the_held_chunks_from_its_time
 
 
 async def test_every_device_of_a_set_gives_back_its_own_audio() -> None:
-    """Each CLI of a set is told what it was written itself: the counts differ per process."""
+    """Each CLI of a set gives back what it was written itself, which differs per device."""
     bridge, homepods, apple_tv = _make_room_bridge(speakers=2)
     transports = [bridge._transports[device.protocol_id] for device in (*homepods, apple_tv)]
     process_bytes = [0, 12 * BRIDGE_BYTES_PER_SECOND, 5 * BRIDGE_BYTES_PER_SECOND]
@@ -826,10 +824,9 @@ async def test_every_device_of_a_set_gives_back_its_own_audio() -> None:
     assert len(tasks) == 3
     for take_back in tasks:
         await take_back
-    for stream, written, earlier in zip(streams, written_s, process_bytes, strict=True):
+    for stream, written in zip(streams, written_s, strict=True):
         stream.replace_written_audio.assert_awaited_once_with(
-            round((written - 3.0) * BRIDGE_BYTES_PER_SECOND),
-            earlier + round(written * BRIDGE_BYTES_PER_SECOND),
+            round((written - 3.0) * BRIDGE_BYTES_PER_SECOND)
         )
     assert all(transport._queued_frames == 3 * BRIDGE_SAMPLE_RATE for transport in transports)
 

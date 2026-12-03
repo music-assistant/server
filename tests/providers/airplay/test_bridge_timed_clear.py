@@ -38,6 +38,8 @@ from tests.providers.airplay.test_sendspin_bridge import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Coroutine
+
     from aiosendspin.server.push_stream import PushStream
 
 BRIDGE_FORMAT = AudioFormat(
@@ -81,17 +83,22 @@ class _Cli:
         stream.wait_clock_ready = AsyncMock(return_value=(ClockReadiness.UNREPORTED, 0))
         stream.start = AsyncMock(side_effect=lambda start_unix_ms, **_: start_unix_ms)
         stream.write_audio = AsyncMock(side_effect=self._write)
-        stream.replace_written_audio = AsyncMock(side_effect=self._replace)
+        stream.replace_written_audio = MagicMock(side_effect=self._replace)
 
     async def _write(self, data: bytes) -> None:
         self.audio += data
         self.stream.audio_bytes_written += len(data)
 
-    async def _replace(self, tail_bytes: int, written_bytes: int) -> int:
-        # the tail ends where the count says, whatever was written after it
-        end = len(self.audio) - (self.stream.audio_bytes_written - written_bytes)
-        del self.audio[end - tail_bytes : end]
-        return 0
+    def _replace(self, tail_bytes: int) -> Coroutine[Any, Any, int]:
+        written_bytes = self.stream.audio_bytes_written
+
+        async def take_back() -> int:
+            # the tail ends where the audio ended when it was asked for, whatever came after
+            end = len(self.audio) - (self.stream.audio_bytes_written - written_bytes)
+            del self.audio[end - tail_bytes : end]
+            return 0
+
+        return take_back()
 
 
 class _Rig:
@@ -237,13 +244,13 @@ async def test_a_cut_reaches_into_the_audio_the_cli_holds_and_leaves_the_timelin
         written_frames = len(rig.heard())
         # up to the bound, which the audio written last reaches past
         assert MAX_DEVICE_BUFFER_SECONDS <= rig.written_ahead_s() <= MAX_DEVICE_BUFFER_SECONDS + 0.1
-        rig.cli.stream.replace_written_audio.assert_not_awaited()
+        rig.cli.stream.replace_written_audio.assert_not_called()
 
         assert await rig.cut(seconds_ahead=5.0)
 
         cut_frame = round(0.5 * BRIDGE_SAMPLE_RATE)
-        rig.cli.stream.replace_written_audio.assert_awaited_once_with(
-            (written_frames - cut_frame) * BYTES_PER_FRAME, written_frames * BYTES_PER_FRAME
+        rig.cli.stream.replace_written_audio.assert_called_once_with(
+            (written_frames - cut_frame) * BYTES_PER_FRAME
         )
         np.testing.assert_array_equal(rig.heard(), _expected(cut_frame, cut_frame, (0, 0)))
 
@@ -253,7 +260,7 @@ async def test_a_cut_reaches_into_the_audio_the_cli_holds_and_leaves_the_timelin
         heard = rig.heard()
         assert MAX_DEVICE_BUFFER_SECONDS <= rig.written_ahead_s() <= MAX_DEVICE_BUFFER_SECONDS + 0.1
         np.testing.assert_array_equal(heard, _expected(len(heard), cut_frame, (0, 20_000)))
-        rig.cli.stream.replace_written_audio.assert_awaited_once()
+        rig.cli.stream.replace_written_audio.assert_called_once()
     finally:
         await rig.close()
 
@@ -273,13 +280,13 @@ async def test_a_cut_beyond_the_audio_the_cli_holds_only_drops_what_the_bridge_q
         cut_frame = round(7.5 * BRIDGE_SAMPLE_RATE)
         assert len(heard) > cut_frame
         np.testing.assert_array_equal(heard, _expected(len(heard), cut_frame, (0, 20_000)))
-        rig.cli.stream.replace_written_audio.assert_not_awaited()
+        rig.cli.stream.replace_written_audio.assert_not_called()
     finally:
         await rig.close()
 
 
-async def test_a_cut_closer_than_the_lead_of_the_bridge_is_refused() -> None:
-    """The stream takes no cut the speaker could not follow, and nothing changes."""
+async def test_a_cut_closer_than_the_start_lead_of_the_bridge_is_refused() -> None:
+    """The stream itself takes no cut closer than the lead the bridge starts with."""
     rig = _Rig()
     await rig.start()
     try:
@@ -289,6 +296,6 @@ async def test_a_cut_closer_than_the_lead_of_the_bridge_is_refused() -> None:
         assert not await rig.cut(seconds_ahead=BRIDGE_COLD_START_LEAD_MS / 1000 - 0.1)
 
         assert len(rig.heard()) == held
-        rig.cli.stream.replace_written_audio.assert_not_awaited()
+        rig.cli.stream.replace_written_audio.assert_not_called()
     finally:
         await rig.close()

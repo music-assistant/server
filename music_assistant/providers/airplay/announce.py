@@ -23,7 +23,7 @@ concurrently; each call arms its own member and they share one audible instant v
 the provider's announce-plan registry, so every room renders the clip in sync.
 A Sendspin-bridged player plays without a stream session to line up in, so it offers
 no coordinated start here: the announcement of its group is mixed into the audio of
-its Sendspin session instead, and only one that plays alone announces this way.
+its Sendspin session instead, and only one addressed on its own announces this way.
 """
 
 from __future__ import annotations

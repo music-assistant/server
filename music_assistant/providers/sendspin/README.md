@@ -357,13 +357,12 @@ clip as a stream.
 - **The offer, and when it cannot be mixed in.** A player offers the announcement while
   its session plays, for a player that plays alone or whose group player announces, with
   the exceptions for bridged players above. The offer is part of the features of the
-  player, which are read
-  all the time, also by the session while it resolves the channel of a player. So it only
-  looks at what is at hand, and whether the mix can start is checked when the
-  announcement is asked for: the lead of the players, the audio that can be replaced and
-  how long the announcement would wait. When it cannot, or the mix is lost before any of
-  it was sent (the playback ended or changed its audio format while the clip was
-  rendered, or the players refused the cut), the call raises
+  player, which are read all the time, also by the session while it resolves the channel
+  of a player. So it only looks at what is at hand, and whether the mix can start is
+  checked when the announcement is asked for: the lead of the players, the audio that can
+  be replaced and how long the announcement would wait. When it cannot, or the mix is lost
+  before any of it was sent (the playback ended or changed its audio format while the clip
+  was rendered, or the players refused the cut), the call raises
   `NativeAnnouncementUnavailable` and the players controller plays the announcement with
   its default implementation.
 - **End.** The volume is put back and the call returns by the audio as it was sent: when
