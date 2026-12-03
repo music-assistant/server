@@ -216,6 +216,22 @@ async def test_a_copy_another_library_album_holds_is_not_linked(
     assert {m.provider_instance for m in row.provider_mappings} == {IHEART}
 
 
+async def test_a_copy_the_library_album_already_holds_counts_as_linked(
+    music_mass: MusicAssistant,
+) -> None:
+    """An album the library already has from the matched service plays from that copy."""
+    albums = music_mass.music.albums
+    await albums.add_item_to_library(_album(SPOTIFY, "s-al"))
+    with _album_matches({SPOTIFY: "s-al"}, [_provider(SPOTIFY)]) as match:
+        assert await albums.link_playable_copy(_album(), None, [])
+
+    assert match.await_count == 1
+    assert await music_mass.music.database.get_count(DB_TABLE_ALBUMS) == 1
+    row = await albums.get_library_item_by_prov_id("al1", IHEART)
+    assert row is not None
+    assert {m.provider_instance for m in row.provider_mappings} == {IHEART, SPOTIFY}
+
+
 async def test_an_album_without_artists_is_not_searched_for(music_mass: MusicAssistant) -> None:
     """Without an artist the album can not be matched."""
     album = _album()

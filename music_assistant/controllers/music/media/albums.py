@@ -923,7 +923,12 @@ class AlbumsController(MediaControllerBase[Album]):
                 )
                 # a copy another library album holds never merges the two albums
                 added = await self.add_unclaimed_provider_mappings(db_album.item_id, matches)
-                if any(mapping.available for mapping in added):
+                # the row of an album the library already has may hold the copy already
+                if any(
+                    mapping.available
+                    and (mapping in added or mapping in db_album.provider_mappings)
+                    for mapping in matches
+                ):
                     self.logger.debug("Linked album %s to %s", album.name, provider.name)
                     return True
             await self.mass.cache.set(
