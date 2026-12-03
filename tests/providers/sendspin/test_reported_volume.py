@@ -41,6 +41,7 @@ _CLIENT_CODE = (
     "_is_current_client_event",
     "_await_client_hello",
     "_handle_client_removed",
+    "_look_for_set_of",
 )
 
 

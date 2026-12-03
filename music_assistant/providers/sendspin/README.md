@@ -570,6 +570,21 @@ their channels in order.
   provider follows the groups every client reports from its first state on, also while it has
   no protocol, and once more after each connection, as a client that reports the group it
   reported before reports no change.
+- Speakers that report a group the provider holds no set for, as another Sendspin server or the
+  speakers themselves set it up, become the multi-channel player of that group by themselves, as
+  combining makes it, with the group id, the name (else the names of the speakers) and the
+  channels they report. That happens only when every connected speaker that reports the group
+  reports one channel, can go up in a set and was never let go of that group here (in either
+  state), and their channels make up a layout. So a set taken apart here stays apart, also when
+  another server that still holds it stores its group on the speakers again. A speaker whose
+  partner is not connected stays a player of its own until it is, and speakers whose reports
+  make up no layout stay as they are, with nothing stored on them. A speaker that reports the
+  group of a set the provider holds joins it on the same terms when its channel makes up a
+  layout with the speakers of the set, such as a subwoofer that connects later. A
+  group reported by speakers that do not let a server store it is combined all the same, and
+  never written to them. When combining such a group fails, its speakers are players of their
+  own again with their group untouched and nothing kept of them, and the group is not tried
+  again before a restart.
 
 ## Related Documentation
 
