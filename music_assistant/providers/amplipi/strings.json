@@ -6,7 +6,7 @@
     },
     "playback_method": {
       "disabled_reasons": {
-        "track_by_track": "AmpliPi does not report the end of a track, so Music Assistant cannot start the next one."
+        "track_by_track": "Music Assistant does not learn from this player when a track has ended, so it cannot start the next one."
       }
     }
   },
