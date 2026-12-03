@@ -8,7 +8,12 @@ from unittest.mock import MagicMock
 import pytest
 from music_assistant_models.enums import ContentType, MediaType
 
-from music_assistant.constants import CONF_PLAYBACK_QUALITY, PlaybackQuality
+from music_assistant.constants import (
+    CONF_PLAYBACK_METHOD,
+    CONF_PLAYBACK_QUALITY,
+    PlaybackMethod,
+    PlaybackQuality,
+)
 from music_assistant.models.player_protocol import PlayerProtocol
 from music_assistant.providers._demo_player_provider.player import DemoPlayer
 from music_assistant.providers.airplay.control_player import AirPlayControlPlayer
@@ -61,7 +66,8 @@ DEFAULTS: list[Any] = [
     pytest.param(AirPlaySpeaker, {}, LOSSLESS, *[ContentType.ALAC] * 4, id="airplay_speaker"),
     pytest.param(AlexaPlayer, {}, UNCOMPRESSED, WAV, WAV, MP3, WAV, id="alexa"),
     pytest.param(AmpliPiZonePlayer, {}, UNCOMPRESSED, WAV, WAV, MP3, WAV, id="amplipi"),
-    pytest.param(BluesoundPlayer, {}, UNCOMPRESSED, WAV, WAV, MP3, WAV, id="bluesound"),
+    # the levels of a Bluesound player depend on its playback method, which is cached
+    pytest.param(BluesoundPlayer, {"_cache": {}}, UNCOMPRESSED, WAV, WAV, MP3, WAV, id="bluesound"),
     pytest.param(BoseSoundTouchPlayer, {}, COMPRESSED, MP3, MP3, MP3, MP3, id="bose_soundtouch"),
     pytest.param(ChromecastPlayer, {}, COMPRESSED, MP3, MP3, MP3, WAV, id="chromecast"),
     pytest.param(DLNAPlayer, {}, UNCOMPRESSED, WAV, WAV, MP3, WAV, id="dlna"),
@@ -177,7 +183,6 @@ def test_default_playback_quality(
         (AlexaPlayer, "compressed", MP3),
         (AmpliPiZonePlayer, "lossless_compressed", FLAC),
         (RaumfeldPlayer, "lossless_compressed", FLAC),
-        (BluesoundPlayer, "lossless_compressed", FLAC),
         (MediaAssistantPlayer, "compressed", MP3),
         (WamPlayer, "lossless_compressed", FLAC),
     ],
@@ -192,22 +197,40 @@ def test_a_picked_playback_quality_wins(
     assert protocol.output_codec_for(MediaType.AUDIO_SOURCE) == codec
 
 
+@pytest.mark.parametrize(
+    ("method", "codec"),
+    [(PlaybackMethod.CONTINUOUS, FLAC), (PlaybackMethod.TRACK_BY_TRACK, WAV)],
+)
+def test_a_picked_flac_plays_on_bluesound_with_the_continuous_stream_only(
+    method: PlaybackMethod, codec: ContentType
+) -> None:
+    """FLAC picked for a Bluesound player plays on the continuous stream, else WAV."""
+    protocol = _protocol(BluesoundPlayer, {"_cache": {}}, "lossless_compressed", method.value)
+
+    assert protocol.output_codec_for(MediaType.TRACK) == codec
+    assert protocol.output_codec_for(MediaType.AUDIO_SOURCE) == codec
+
+
 def _protocol(
-    protocol_class: type[PlayerProtocol], state: dict[str, Any], stored: str | None = None
+    protocol_class: type[PlayerProtocol],
+    state: dict[str, Any],
+    stored: str | None = None,
+    playback_method: str | None = None,
 ) -> PlayerProtocol:
     """
-    Return a protocol of the given class without a stored setting besides its playback quality.
+    Return a protocol of the given class with no stored settings but its playback quality and method.
 
     :param protocol_class: The protocol class to create.
     :param state: Attributes the playback quality of the protocol depends on.
     :param stored: The stored playback quality.
+    :param playback_method: The stored playback method.
     """
     # the protocol's __init__ depends on a full provider/mass wiring; the playback quality
     # only reads the config and the given state
     protocol = object.__new__(protocol_class)
     for name, value in state.items():
         setattr(protocol, name, value)
-    values = {CONF_PLAYBACK_QUALITY: stored}
+    values = {CONF_PLAYBACK_QUALITY: stored, CONF_PLAYBACK_METHOD: playback_method}
     config = MagicMock()
     config.get_value = MagicMock(side_effect=lambda key, default=None: values.get(key, default))
     protocol._config = config
