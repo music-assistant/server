@@ -1682,16 +1682,32 @@ def get_primary_ip_address_from_zeroconf(
     :param discovery_info: The zeroconf service info to extract the address from.
     :param prefer_ipv6: If True, prefer IPv6 addresses over IPv4.
     """
+    addresses = get_ip_addresses_from_zeroconf(discovery_info, prefer_ipv6=prefer_ipv6)
+    return addresses[0] if addresses else None
+
+
+def get_ip_addresses_from_zeroconf(
+    discovery_info: AsyncServiceInfo,
+    prefer_ipv6: bool = False,
+) -> list[str]:
+    """
+    Get the usable IP addresses from zeroconf discovery info, the preferred one first.
+
+    Loopback, link-local and unspecified addresses are left out.
+
+    :param discovery_info: The zeroconf service info to extract the addresses from.
+    :param prefer_ipv6: If True, prefer IPv6 addresses over IPv4.
+    """
     if prefer_ipv6:
         order = [IPVersion.V6Only, IPVersion.V4Only]
     else:
         order = [IPVersion.V4Only, IPVersion.V6Only]
-    for version in order:
-        for addr in discovery_info.ip_addresses_by_version(version):
-            if addr.is_loopback or addr.is_link_local or addr.is_unspecified:
-                continue
-            return str(addr)
-    return None
+    return [
+        str(addr)
+        for version in order
+        for addr in discovery_info.ip_addresses_by_version(version)
+        if not (addr.is_loopback or addr.is_link_local or addr.is_unspecified)
+    ]
 
 
 def get_port_from_zeroconf(discovery_info: AsyncServiceInfo) -> int | None:

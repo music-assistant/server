@@ -173,6 +173,21 @@ players controller, such as when a player is enabled or removed) offers exactly 
 have no attached protocol. A device whose services
 disappear from mDNS is unregistered: its player stays, unavailable, until the device returns.
 
+### Device Address
+
+A player gets its address from the mDNS records of its device. A record leads to an address only
+through its host name, and two devices can answer for one name (some announce a generic one such
+as `localhost.local`). So the device at an address decides (`AirPlayPlayer.select_address()`): a
+player takes the first address of its record where the device answers `/info` with the player's
+own id, or with no id at all (an Apple device refuses the request). When another device answers at
+every address, the player keeps the address it has. The same `/info` answer gives the audio
+formats of the device.
+
+A new player is registered on the preferred address without waiting and checked right after. A
+later record with another preferred address is checked in the background; a newer record replaces
+that check, and a record back on the current address stops it. A device without an
+`_airplay._tcp` record serves no `/info` and moves to a new address directly.
+
 ### Home Theater Sets
 
 An Apple TV can use one HomePod, or a stereo pair of them, as its speakers. It never passes a

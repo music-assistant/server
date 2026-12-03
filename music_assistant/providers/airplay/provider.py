@@ -36,8 +36,8 @@ from music_assistant.helpers.json import SerializableType
 from music_assistant.helpers.process import AsyncProcess
 from music_assistant.helpers.util import (
     get_ip_addresses,
+    get_ip_addresses_from_zeroconf,
     get_ip_pton,
-    get_primary_ip_address_from_zeroconf,
     select_free_port,
 )
 from music_assistant.models.player_provider import PlayerProvider
@@ -78,7 +78,6 @@ from .helpers import (
     is_airplay_record_of,
     is_apple_device,
     parse_set_membership,
-    probe_audio_formats,
 )
 from .player import AirPlayPlayer, GenericAirPlayPlayer
 from .sendspin_bridge import SendspinBridgeManager
@@ -652,9 +651,10 @@ class AirPlayProvider(PlayerProvider):
         )
 
         prefer_ipv6 = ":" in str(self.mass.streams.publish_ip)
-        address = get_primary_ip_address_from_zeroconf(discovery_info, prefer_ipv6=prefer_ipv6)
-        if not address:
+        addresses = get_ip_addresses_from_zeroconf(discovery_info, prefer_ipv6=prefer_ipv6)
+        if not addresses:
             return  # should not happen, but guard just in case
+        address = addresses[0]
 
         # if we reach this point, all preflights are ok and we can create the player
         self.logger.debug("Discovered AirPlay device %s on %s", display_name, address)
@@ -758,14 +758,13 @@ class AirPlayProvider(PlayerProvider):
             # not attached: the user disabled the player (e.g. a Mac, disabled by default)
             return
 
-        # A receiver only publishes its audio formats (and so whether it can do
-        # 24-bit) in its /info response, never in its mDNS records, so ask it
-        # directly. Off the discovery path: mdns callbacks are serialized per
-        # provider, so an unreachable device must not hold up the next player.
+        # Another device can answer for the host name of the record, and a receiver only
+        # publishes its audio formats (and so whether it can do 24-bit) in its /info
+        # response, never in its mDNS records: the /info answer at each address tells both.
+        # Off the discovery path: mdns callbacks are serialized per provider, so an
+        # unreachable device must not hold up the next player.
         if airplay_discovery_info and airplay_discovery_info.port:
-            self.mass.create_task(
-                self._learn_audio_formats(player, address, airplay_discovery_info.port)
-            )
+            self.mass.create_task(player.select_address(addresses, airplay_discovery_info.port))
 
         # Set up Sendspin bridge for protocol linking (if Sendspin provider is available)
         await self._bridge_manager.evaluate_bridge(player)
@@ -1002,11 +1001,6 @@ class AirPlayProvider(PlayerProvider):
         if session := speaker.session:
             await session.remove_client(speaker, reason=reason)
         speaker.stream = None
-
-    async def _learn_audio_formats(self, player: AirPlayPlayer, host: str, port: int) -> None:
-        """Read the audio formats a receiver advertises, so 24-bit can be auto-enabled."""
-        if formats := await probe_audio_formats(self.mass, host, port):
-            player.advertised_audio_formats = formats
 
     async def _is_own_airplay_receiver(
         self, display_name: str, discovery_info: AsyncServiceInfo
