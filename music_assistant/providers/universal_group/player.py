@@ -392,10 +392,11 @@ class UniversalGroupPlayer(PlayerProtocol):
             return None
         if not self.stream or self.stream.done:
             raise AudioError(f"There is no active stream for {self.display_name}")
+        member = self._member_name(dict(parse_qsl(urlparse(media.uri).query)).get("player_id"))
         if self.stream.base_pcm_format == pcm_format:
             # no conversion needed
-            return self.stream.subscribe_raw()
-        return self.stream.get_stream(output_format=pcm_format)
+            return self.stream.subscribe_raw(member)
+        return self.stream.get_stream(output_format=pcm_format, member=member)
 
     def get_shared_stream_url(self, media: PlayerMedia, protocol: PlayerProtocol) -> str | None:
         """
@@ -593,6 +594,16 @@ class UniversalGroupPlayer(PlayerProtocol):
             return None
         member_id = dict(parse_qsl(urlparse(media.uri).query)).get("player_id")
         return member_id if member_id in self._attr_group_members else None
+
+    def _member_name(self, player_id: str | None) -> str | None:
+        """
+        Return the name of a member, to tell the members of the stream apart in the log.
+
+        :param player_id: The player id a member asks for the stream with, if any.
+        """
+        if player_id and (member := self.mass.players.get_player(player_id)):
+            return member.name
+        return player_id
 
     async def _play_media_on_member(self, player_id: str, media: PlayerMedia) -> None:
         """Play media directly on a group member under its playback lock."""
@@ -876,6 +887,7 @@ class UniversalGroupPlayer(PlayerProtocol):
             output_format,
             filter_params=output_plan.filter_params if output_plan else None,
             head_start_s=head_start,
+            member=self._member_name(child_player_id),
         ):
             try:
                 await resp.write(chunk)
