@@ -295,6 +295,20 @@ async def test_duration_available_uses_exact_resident_byte_count() -> None:
     assert audio_buffer.duration_available == 1.5
 
 
+async def test_seconds_ahead_counts_from_the_furthest_read() -> None:
+    """Only audio beyond what a reader asked for counts as ahead, wherever the buffer starts."""
+    audio_buffer = AudioBuffer(TEST_PCM_FORMAT)
+    # a realtime source seeded at a seek numbers its chunks from there
+    audio_buffer._discarded_chunks = 30
+    for _ in range(5):
+        await audio_buffer._put(ONE_SECOND_CHUNK)
+    assert audio_buffer.seconds_ahead == 5
+    await audio_buffer._get(chunk_number=32)
+    assert audio_buffer.seconds_ahead == 3
+    await audio_buffer._get(chunk_number=31)
+    assert audio_buffer.seconds_ahead == 3
+
+
 @pytest.mark.asyncio
 async def test_put_and_get() -> None:
     """Basic put/get cycle works correctly."""

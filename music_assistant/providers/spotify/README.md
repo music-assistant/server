@@ -108,8 +108,9 @@ audio prefs, wire models) is shared infrastructure owned by the Spotify Connect 
   frees the moment an item's audio has *fully arrived* — the
   buffer's fill closes the provider stream at EOF and the fill-complete hook starts
   fetching the next queue item right away, so the engine's ~1.1x delivery surplus
-  compounds across a listening session. A new request for the very item being
-  delivered is a seek of it: the running engine seeks to the target. A continuation the seek
+  carries over from one item to the next, up to the lead limit (see Pacing). A new
+  request for the very item being delivered is a seek of it: the running engine seeks
+  to the target. A continuation the seek
   replaced (an audiobook's next chapter) ends with `StreamSupersededError` instead of
   taking the run back.
 - **The Spotify app can see the run.** While a queue plays, the engine shows up in the
@@ -147,7 +148,12 @@ audio prefs, wire models) is shared infrastructure owned by the Spotify Connect 
   both ear-tested: the surplus is the lead a boundary's crossfade is built from, while
   a large burst window is unpaced and audibly destabilizes track starts. Do not add
   ffmpeg-side pacing on top of this. The pacing clock restarts after any gap instead
-  of making it up, since catching up would mean exactly that unpaced burst.
+  of making it up, since catching up would mean exactly that unpaced burst. While the
+  item's buffer holds 60 s (`_MAX_LEAD_S`) or more beyond the furthest its reader asked
+  for, the capture is read at realtime. The lead then stops growing, but it never
+  shrinks: the engine is not read slower than realtime. Without this limit an item's
+  audio can fully arrive before the speaker asks for it, nothing takes up the item after
+  it from the running engine, and that item starts on a fresh run.
 - **Backpressure is the cushion's**: the FIFO holds well under a second, so the reader
   drains it continuously into a small bounded cushion the item stream consumes. A full
   cushion — the item's buffer is at its memory-tiered capacity — suspends the capture

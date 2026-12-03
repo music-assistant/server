@@ -274,6 +274,12 @@ class AudioBuffer:
         return self._discarded_chunks
 
     @property
+    def seconds_ahead(self) -> int:
+        """Return the seconds of audio the buffer holds beyond the furthest a reader asked for."""
+        total_chunks = self._discarded_chunks + len(self._chunks)
+        return total_chunks - max(self._read_position, self._discarded_chunks)
+
+    @property
     def source_name(self) -> str:
         """Return the name of the source that fills this buffer, for log lines."""
         return self._source_name

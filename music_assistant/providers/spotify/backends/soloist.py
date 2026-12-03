@@ -86,6 +86,7 @@ if TYPE_CHECKING:
 
     from music_assistant_models.streamdetails import StreamDetails
 
+    from music_assistant.controllers.streams.audio_buffer import AudioBuffer
     from music_assistant.helpers.json import SerializableType
     from music_assistant.helpers.pulse_capture import PulseCaptureServer
     from music_assistant.providers.spotify.provider import SpotifyProvider
@@ -118,6 +119,11 @@ _CACHE_SIZE_MB: Final[int] = 512
 #   destabilizes it — large bursts audibly worsened track starts.
 _PACE_RATE: Final[float] = 1.1
 _PACE_BURST_S: Final[float] = 1.0
+# While the item's buffer holds this much beyond the furthest its reader asked for, the
+# capture is read at realtime: the surplus has banked what a boundary needs, and more
+# only takes the engine further ahead of the speaker. The speaker must ask for an item
+# before its audio has fully arrived, or the item after it is not taken up from the run.
+_MAX_LEAD_S: Final[float] = 60.0
 
 _READ_CHUNK_SIZE: Final[int] = 32768
 # one wait slice on the FIFO read; state (process exit, errors) is checked between slices
@@ -1779,7 +1785,7 @@ class _EngineRun:
         assert reader is not None
         loop = asyncio.get_running_loop()
         pace_anchor: float | None = None
-        paced_bytes = 0
+        paced_bytes, pace_rate = 0, _PACE_RATE
         stalled_for = 0.0
         while not self._stopped:
             # once the engine is gone the FIFO only drains, so a short wait tells
@@ -1839,15 +1845,21 @@ class _EngineRun:
             if pace_anchor is None:
                 pace_anchor = loop.time()
                 paced_bytes = 0
+            if (rate := self._pace_rate()) != pace_rate:
+                # a change of pace starts a fresh clock, without the burst of a start
+                pace_rate, pace_anchor, paced_bytes = rate, loop.time() + _PACE_BURST_S, 0
             paced_bytes += len(raw)
             if not await self._route(raw):
                 return
-            paced_s = paced_bytes / (_BYTES_PER_SECOND * _PACE_RATE)
-            # time lost without a read timeout (a stalled loop, a full cushion) is
-            # not made up either: at most the burst is ever read unpaced
-            pace_anchor = max(pace_anchor, loop.time() - paced_s)
-            if (delay := pace_anchor + paced_s - _PACE_BURST_S - loop.time()) > 0:
-                await asyncio.sleep(delay)
+            pace_anchor = await _keep_pace(pace_anchor, paced_bytes, pace_rate)
+
+    def _pace_rate(self) -> float:
+        """Return how fast to read the capture, relative to realtime."""
+        streamdetails = self._item.streamdetails
+        buffer: AudioBuffer | None = streamdetails.buffer if streamdetails else None
+        if buffer is not None and buffer.seconds_ahead >= _MAX_LEAD_S:
+            return 1.0
+        return _PACE_RATE
 
     async def _route(self, raw: bytes) -> bool:
         """
@@ -2555,6 +2567,25 @@ async def _cancel_and_join(tasks: list[asyncio.Task[None]]) -> None:
     for task in tasks:
         with suppress(asyncio.CancelledError, Exception):
             await task
+
+
+async def _keep_pace(anchor: float, paced_bytes: int, rate: float) -> float:
+    """
+    Wait until the capture read since the pacing clock started is due at the given rate.
+
+    :param anchor: Loop time the pacing clock started at.
+    :param paced_bytes: Capture bytes read since then.
+    :param rate: How fast to read the capture, relative to realtime.
+    :return: The start of the clock, moved up past any time that was lost.
+    """
+    loop = asyncio.get_running_loop()
+    paced_s = paced_bytes / (_BYTES_PER_SECOND * rate)
+    # time lost without a read timeout (a stalled loop, a full cushion) is
+    # not made up either: at most the burst is ever read unpaced
+    anchor = max(anchor, loop.time() - paced_s)
+    if (delay := anchor + paced_s - _PACE_BURST_S - loop.time()) > 0:
+        await asyncio.sleep(delay)
+    return anchor
 
 
 async def _open_fifo_reader(

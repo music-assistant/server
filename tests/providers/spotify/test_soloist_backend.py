@@ -38,6 +38,7 @@ from music_assistant.providers.spotify.backends.soloist import (
     _BYTES_PER_SECOND,
     _FEED_LEAD_S,
     _FRAME_BYTES,
+    _MAX_LEAD_S,
     _MAX_LEAD_TRIM_S,
     _MAX_SWITCH_TRIM_S,
     _PACE_BURST_S,
@@ -3668,6 +3669,27 @@ async def test_a_capture_behind_its_pace_never_waits_on_it(
     await fifo.read_until(120.0)
     assert not fifo.sleeps
     assert fifo.read_s(0.0, 120.0) == pytest.approx(120.0 * 1.08, abs=_CHUNK_S)
+
+
+async def test_the_capture_reads_at_realtime_while_far_enough_ahead_of_its_reader(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Past the lead limit the engine keeps pace with its reader, and below it banks again."""
+    run = _live_run(tmp_path)
+    fifo = _VirtualFifo(run, monkeypatch)
+
+    class _Buffer:
+        @property
+        def seconds_ahead(self) -> float:
+            # the reader falls behind from 5 s on, and catches up again at 15 s
+            return _MAX_LEAD_S if 5.0 <= fifo.now < 15.0 else 0.0
+
+    run.current_item.streamdetails = cast("StreamDetails", SimpleNamespace(buffer=_Buffer()))
+    await fifo.read_until(25.0)
+    assert fifo.read_s(7.0, 15.0) == pytest.approx(8.0, abs=2 * _CHUNK_S)
+    # without the burst of a fresh start
+    assert fifo.read_s(15.0, 16.0) == pytest.approx(_PACE_RATE, abs=2 * _CHUNK_S)
+    assert fifo.read_s(17.0, 25.0) == pytest.approx(8.0 * _PACE_RATE, abs=2 * _CHUNK_S)
 
 
 @pytest.mark.parametrize("gap", ["stalled_loop", "full_cushion"])
