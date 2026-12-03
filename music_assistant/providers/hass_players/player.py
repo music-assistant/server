@@ -30,7 +30,12 @@ from music_assistant.models.player import (
     PlayerMedia,
     PlayerSource,
 )
-from music_assistant.models.player_protocol import AnnouncementFeature, PlayerProtocol
+from music_assistant.models.player_protocol import (
+    AnnouncementFeature,
+    PlayableFormat,
+    PlayerProtocol,
+    playable_formats_for,
+)
 from music_assistant.models.player_provider import PlayerProvider
 from music_assistant.providers.hass.constants import (
     OFF_STATES,
@@ -136,16 +141,6 @@ class HomeAssistantPlayer(PlayerProtocol):
         # Set dynamic features (PAUSE, NEXT_PREVIOUS, SEEK) via shared helper
         self._update_hass_features(hass_supported_features)
 
-        # Derive supported sample rates from ESPHome's reported formats when available
-        esphome_formats: list[ESPHomeSupportedAudioFormat] | None = self._entity_data.get(
-            "esphome_supported_audio_formats"
-        )
-        if esphome_formats:
-            rates = sorted(
-                {(fmt["sample_rate"], (fmt["sample_bytes"] or 2) * 8) for fmt in esphome_formats}
-            )
-            self._attr_supported_sample_rates = rates or [(48000, 16)]
-
         self._update_attributes(hass_state["attributes"])
 
     @property
@@ -156,12 +151,23 @@ class HomeAssistantPlayer(PlayerProtocol):
         return {AnnouncementFeature.SUPPORTS_VOLUME}
 
     @property
-    def playback_quality_codecs(self) -> dict[PlaybackQuality, ContentType]:
-        """Return the codec for each playback quality level the player can play."""
+    def playable_formats(self) -> list[PlayableFormat]:
+        """Return the codec of an ESPHome media player in the formats it reports, else the default."""
         if (codec := self._esphome_codec()) is not None:
             # New ESPHome mediaplayer (used in Voice PE) uses FLAC 48khz/16 bits
-            return {PlaybackQuality.from_codec(codec): codec}
-        return super().playback_quality_codecs
+            esphome_formats: list[ESPHomeSupportedAudioFormat] = self._entity_data[
+                "esphome_supported_audio_formats"
+            ]
+            rates = sorted(
+                {(fmt["sample_rate"], (fmt["sample_bytes"] or 2) * 8) for fmt in esphome_formats}
+            )
+            return playable_formats_for((codec,), rates)
+        return super().playable_formats
+
+    @property
+    def declares_supported_sample_rates(self) -> bool:
+        """Return True for an ESPHome media player, whose formats are the ones it reports."""
+        return self._esphome_codec() is not None
 
     @property
     def default_playback_quality(self) -> PlaybackQuality:

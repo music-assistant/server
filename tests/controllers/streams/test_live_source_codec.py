@@ -16,7 +16,7 @@ from music_assistant_models.enums import (
     StreamType,
 )
 from music_assistant_models.media_items import AudioFormat
-from music_assistant_models.player import PlayerMedia
+from music_assistant_models.player import DeviceInfo, PlayerMedia
 from music_assistant_models.streamdetails import StreamDetails
 
 from music_assistant.constants import (
@@ -475,6 +475,7 @@ def test_player_plays_live_sources_uncompressed_by_default(
 def test_sonos_plays_live_sources_as_wav_or_mp3() -> None:
     """A Sonos speaker plays a live source uncompressed by default, or compressed: never as FLAC."""
     protocol = SonosPlayer.__new__(SonosPlayer)
+    protocol._attr_device_info = DeviceInfo(model="Era 100", manufacturer="Sonos")
 
     assert protocol.live_source_codecs == {
         PlaybackQuality.LOSSLESS_UNCOMPRESSED: ContentType.WAV,

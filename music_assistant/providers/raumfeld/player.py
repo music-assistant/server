@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, cast
 from async_upnp_client.exceptions import UpnpActionError, UpnpError
 from music_assistant_models.config_entries import MULTI_VALUE_SPLITTER
 from music_assistant_models.enums import (
+    ContentType,
     IdentifierType,
     MediaType,
     PlaybackState,
@@ -33,7 +34,11 @@ from music_assistant.constants import (
     PlaybackMethod,
 )
 from music_assistant.helpers.upnp import create_didl_metadata
-from music_assistant.models.player_protocol import PlayerProtocol
+from music_assistant.models.player_protocol import (
+    PlayableFormat,
+    PlayerProtocol,
+    playable_formats_for,
+)
 
 from .constants import (
     CONF_RESTART_ON_JOIN,
@@ -561,10 +566,10 @@ class RaumfeldPlayer(PlayerProtocol):
         return self._queue_is_source() and self._attr_playback_state == PlaybackState.PLAYING
 
     @property
-    def supported_sample_rates(self) -> list[tuple[int, int]] | None:
-        """Return the rates a group this room leads plays, or ``None`` for its own setting."""
+    def playable_formats(self) -> list[PlayableFormat]:
+        """Return the formats of a group this room leads, or those its own setting narrows."""
         if not self.leads_group:
-            return None
+            return super().playable_formats
         # The host relays the leader's stream to every room of the zone as it is, without
         # converting it for a room that cannot play it (measured), so a group plays only
         # the rates each of its rooms plays.
@@ -572,7 +577,14 @@ class RaumfeldPlayer(PlayerProtocol):
         for pid in self._attr_group_members[1:]:
             if isinstance(member := self.provider.get_protocol(pid), RaumfeldPlayer):
                 rates &= set(member._configured_sample_rates())
-        return sorted(rates) or [(44100, 16)]
+        return playable_formats_for(
+            (ContentType.WAV, ContentType.FLAC, ContentType.MP3), sorted(rates) or [(44100, 16)]
+        )
+
+    @property
+    def declares_supported_sample_rates(self) -> bool:
+        """Return True for a room that leads a group, which plays the rates of all its rooms."""
+        return self.leads_group
 
     async def power(self, powered: bool) -> None:
         """Send POWER command: wake the room, or switch it off (manual standby)."""

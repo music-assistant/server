@@ -43,7 +43,7 @@ from music_assistant.helpers.audio import get_mime_type
 from music_assistant.helpers.config_entries import PLAYBACK_TARGET_TYPES
 from music_assistant.helpers.util import TaskManager
 from music_assistant.models.player import DeviceInfo, PlayerMedia
-from music_assistant.models.player_protocol import PlayerProtocol
+from music_assistant.models.player_protocol import PlayableFormat, PlayerProtocol
 
 from .constants import (
     CONFIG_ENTRY_UGP_NOTE,
@@ -99,8 +99,6 @@ class UniversalGroupPlayer(PlayerProtocol):
         self._attr_device_info = DeviceInfo(model="Universal Group", manufacturer=provider.name)
         self._attr_needs_poll = True
         self._attr_poll_interval = 30
-        # the group plays the one rate it shares with its members (see UGP_SAMPLE_RATE)
-        self._attr_supported_sample_rates = [(UGP_SAMPLE_RATE, 16)]
         # task that releases members after the idle grace window expires
         self._idle_grace_task: asyncio.Task[None] | None = None
         # whether a start is still handing the stream to the members
@@ -108,6 +106,20 @@ class UniversalGroupPlayer(PlayerProtocol):
         # unregister callbacks of the stream routes, which exist while the group is attached
         self._route_unregisters: list[Callable[[], None]] = []
         self._set_attributes()
+
+    @property
+    def playable_formats(self) -> list[PlayableFormat]:
+        """Return WAV, FLAC and MP3 in the one format the group shares with its members."""
+        # the group plays the one rate it shares with its members (see UGP_SAMPLE_RATE)
+        return [
+            PlayableFormat(codec, (UGP_SAMPLE_RATE,), (16,))
+            for codec in (ContentType.WAV, ContentType.FLAC, ContentType.MP3)
+        ]
+
+    @property
+    def declares_supported_sample_rates(self) -> bool:
+        """Return True: the playable formats hold the sample rates the group plays."""
+        return True
 
     @property
     def supported_features(self) -> set[PlayerFeature]:

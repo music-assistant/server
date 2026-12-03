@@ -13,19 +13,19 @@ from music_assistant.constants import (
     CONF_RADIO_PLAYBACK_QUALITY,
     PlaybackQuality,
 )
-from music_assistant.models.player_protocol import PlayerProtocol
+from music_assistant.models.player_protocol import PlayableFormat, PlayerProtocol
 
 
 class _LossyOnlyProtocol(PlayerProtocol):
     """A protocol that plays the uncompressed and the compressed level only."""
 
     @property
-    def playback_quality_codecs(self) -> dict[PlaybackQuality, ContentType]:
-        """Return the codecs of the levels it plays."""
-        return {
-            PlaybackQuality.LOSSLESS_UNCOMPRESSED: ContentType.WAV,
-            PlaybackQuality.COMPRESSED: ContentType.AAC,
-        }
+    def playable_formats(self) -> list[PlayableFormat]:
+        """Return the codecs it plays."""
+        return [
+            PlayableFormat(ContentType.WAV, (44100,), (16,)),
+            PlayableFormat(ContentType.AAC, (44100,), (16,)),
+        ]
 
     @property
     def default_playback_quality(self) -> PlaybackQuality:
@@ -37,33 +37,33 @@ class _NoLevelsProtocol(PlayerProtocol):
     """A protocol that picks its format with its own settings."""
 
     @property
-    def playback_quality_codecs(self) -> dict[PlaybackQuality, ContentType]:
-        """Return no levels."""
-        return {}
+    def playable_formats(self) -> list[PlayableFormat]:
+        """Return no formats."""
+        return []
 
 
 class _LosslessOnlyProtocol(PlayerProtocol):
     """A protocol without a compressed level."""
 
     @property
-    def playback_quality_codecs(self) -> dict[PlaybackQuality, ContentType]:
-        """Return the codecs of the levels it plays."""
-        return {
-            PlaybackQuality.LOSSLESS_UNCOMPRESSED: ContentType.WAV,
-            PlaybackQuality.LOSSLESS_COMPRESSED: ContentType.FLAC,
-        }
+    def playable_formats(self) -> list[PlayableFormat]:
+        """Return the codecs it plays."""
+        return [
+            PlayableFormat(ContentType.WAV, (44100,), (16,)),
+            PlayableFormat(ContentType.FLAC, (44100,), (16,)),
+        ]
 
 
 class _NoUncompressedProtocol(PlayerProtocol):
     """A protocol without an uncompressed level."""
 
     @property
-    def playback_quality_codecs(self) -> dict[PlaybackQuality, ContentType]:
-        """Return the codecs of the levels it plays."""
-        return {
-            PlaybackQuality.LOSSLESS_COMPRESSED: ContentType.FLAC,
-            PlaybackQuality.COMPRESSED: ContentType.MP3,
-        }
+    def playable_formats(self) -> list[PlayableFormat]:
+        """Return the codecs it plays."""
+        return [
+            PlayableFormat(ContentType.FLAC, (44100,), (16,)),
+            PlayableFormat(ContentType.MP3, (44100,), (16,)),
+        ]
 
 
 class _UncompressedLiveProtocol(PlayerProtocol):

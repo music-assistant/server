@@ -67,6 +67,7 @@ from music_assistant.models.player import Player
 from music_assistant.providers.universal_group.constants import UGP_STREAM_CODECS
 from music_assistant.providers.universal_group.player import UniversalGroupPlayer
 from tests.common import (
+    MockProtocol,
     MockProvider,
     attach_mock,
     make_player_state,
@@ -1715,8 +1716,8 @@ class TestMemberStream:
         ugp = _make_ugp(mass, members=["m1"])
         member = _make_member(mass, "m1")
         protocol = member.resolve_output_protocol()
-        assert protocol is not None
-        protocol._attr_supported_sample_rates = [(48000, 24)]
+        assert isinstance(protocol, MockProtocol)
+        protocol.declared_sample_rates = [(48000, 24)]
 
         output_format, headers = await _serve_member(
             mass, ugp, f"/ugp/{GROUP_PROTOCOL_ID}.{codec.value}?player_id=m1"

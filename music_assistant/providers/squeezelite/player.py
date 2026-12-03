@@ -30,7 +30,7 @@ from music_assistant.constants import (
 )
 from music_assistant.helpers.audio import get_mime_type
 from music_assistant.models.player import DeviceInfo, PlayerMedia
-from music_assistant.models.player_protocol import PlayerProtocol
+from music_assistant.models.player_protocol import PlayableFormat, PlayerProtocol
 from music_assistant.models.player_state import POSITION_JUMP_THRESHOLD
 from music_assistant.models.troubleshoot import PROBLEM_OUT_OF_SYNC, TroubleshootProblem
 from music_assistant.providers.sendspin.bridge_manager import evaluate_bridge_of
@@ -121,14 +121,25 @@ class SqueezelitePlayer(PlayerProtocol):
         # the lower rates only for a player that cannot play 44.1 kHz: every other player
         # keeps getting lower rate sources resampled to 44.1 kHz and up
         sample_rates = SAMPLE_RATES if max_sr >= 44100 else LOW_SAMPLE_RATES
-        self._attr_supported_sample_rates = [
-            (sr, bd) for sr in sample_rates if sr <= max_sr for bd in (16, 24)
-        ]
+        self._sample_rates = tuple(sr for sr in sample_rates if sr <= max_sr)
 
     @property
     def default_playback_quality(self) -> PlaybackQuality:
         """Return the playback quality level to use when the user picked none."""
         return PlaybackQuality.LOSSLESS_UNCOMPRESSED
+
+    @property
+    def playable_formats(self) -> list[PlayableFormat]:
+        """Return WAV, FLAC and MP3 in 16 and 24 bit, up to the highest sample rate of the player."""
+        return [
+            PlayableFormat(codec, self._sample_rates, (16, 24))
+            for codec in (ContentType.WAV, ContentType.FLAC, ContentType.MP3)
+        ]
+
+    @property
+    def declares_supported_sample_rates(self) -> bool:
+        """Return True: the playable formats hold the sample rates the player plays."""
+        return True
 
     @property
     def default_live_source_quality(self) -> PlaybackQuality:

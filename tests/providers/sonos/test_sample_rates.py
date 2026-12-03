@@ -23,7 +23,6 @@ def _make_player(model: str, config_value: Any = None) -> SonosPlayer:
     """Create a SonosPlayer for the given model, with an optional stored rate selection."""
     player = SonosPlayer.__new__(SonosPlayer)
     player._attr_device_info = DeviceInfo(model=model, manufacturer="Sonos")
-    player._attr_supported_sample_rates = None
     player._cache = {}
     config = MagicMock()
     config.get_value = lambda key, default=None: (
@@ -117,5 +116,4 @@ async def test_player_no_longer_declares_its_rates() -> None:
     """Declaring them would make the config controller skip the setting entirely."""
     player = _make_player(HI_RES_MODEL)
 
-    assert player.supported_sample_rates is None
     assert player.declares_supported_sample_rates is False

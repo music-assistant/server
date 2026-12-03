@@ -14,6 +14,7 @@ from music_assistant_models.config_entries import ConfigEntry, ConfigValueOption
 from music_assistant_models.constants import PLAYER_CONTROL_FAKE
 from music_assistant_models.enums import (
     ConfigEntryType,
+    ContentType,
     PlaybackState,
     PlayerFeature,
     PlayerType,
@@ -37,7 +38,11 @@ from music_assistant.constants import (
 from music_assistant.controllers.players.constants import PlayerLockPurpose
 from music_assistant.helpers.config_entries import PLAYBACK_TARGET_TYPES
 from music_assistant.models.player import DeviceInfo, PlayerMedia
-from music_assistant.models.player_protocol import PlayerProtocol
+from music_assistant.models.player_protocol import (
+    PlayableFormat,
+    PlayerProtocol,
+    playable_formats_for,
+)
 
 from .constants import (
     CONF_ALLOWED_MEMBERS,
@@ -210,13 +215,22 @@ class SyncGroupPlayer(PlayerProtocol):
         return {PlaybackMethod.PLAYER_QUEUE, PlaybackMethod.CONTINUOUS}
 
     @property
-    def supported_sample_rates(self) -> list[tuple[int, int]] | None:
-        """Return supported sample rates as defined by the sync leader."""
+    def playable_formats(self) -> list[PlayableFormat]:
+        """Return WAV, FLAC and MP3 in the sample rates of the sync leader."""
         # not cached: sync_leader can change during dynamic group reforms,
         # so we always re-resolve to stay in sync with the current leader
         if session := self._active_session_protocol():
-            return session.get_supported_sample_rates()
-        return [(44100, 16), (48000, 16)]
+            sample_rates = session.get_supported_sample_rates()
+        else:
+            sample_rates = [(44100, 16), (48000, 16)]
+        return playable_formats_for(
+            (ContentType.WAV, ContentType.FLAC, ContentType.MP3), sample_rates
+        )
+
+    @property
+    def declares_supported_sample_rates(self) -> bool:
+        """Return True: the group plays the sample rates of its sync leader."""
+        return True
 
     def resolve_output_protocol(self) -> PlayerProtocol:
         """Return the protocol of the sync leader that plays the stream, else the group itself."""

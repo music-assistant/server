@@ -169,7 +169,7 @@ def test_sample_rates_are_chosen_per_room() -> None:
 
 def test_a_room_plays_the_rates_chosen_for_it() -> None:
     """The player declares no rates of its own, so the room's sample rate setting applies."""
-    assert _host_room_player().supported_sample_rates is None
+    assert _host_room_player().declares_supported_sample_rates is False
 
 
 def test_continuous_stream_is_the_default_playback_method() -> None:

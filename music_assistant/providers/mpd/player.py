@@ -27,7 +27,7 @@ from music_assistant.constants import (
     PlaybackMethod,
     PlaybackQuality,
 )
-from music_assistant.models.player_protocol import PlayerProtocol
+from music_assistant.models.player_protocol import PlayableFormat, PlayerProtocol
 from music_assistant.models.setup_flow import SetupFlowError
 
 from .constants import (
@@ -132,13 +132,10 @@ class MPDPlayer(PlayerProtocol):
         return {PlaybackMethod.TRACK_BY_TRACK, PlaybackMethod.CONTINUOUS}
 
     @property
-    def playback_quality_codecs(self) -> dict[PlaybackQuality, ContentType]:
-        """Return the codec for each playback quality level the player can play."""
+    def playable_formats(self) -> list[PlayableFormat]:
+        """Return the codecs the player plays, WAV and MP3."""
         # FLAC does not work for infinite HTTP streams - MPD cannot probe the header.
-        return {
-            PlaybackQuality.LOSSLESS_UNCOMPRESSED: ContentType.WAV,
-            PlaybackQuality.COMPRESSED: ContentType.MP3,
-        }
+        return [fmt for fmt in super().playable_formats if fmt.codec != ContentType.FLAC]
 
     @property
     def default_playback_quality(self) -> PlaybackQuality:

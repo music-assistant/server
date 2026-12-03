@@ -49,6 +49,7 @@ def test_squeezelite_plays_live_sources_as_wav_by_default() -> None:
     """Squeezelite players default to the known-compatible low-latency WAV path."""
     player = SqueezelitePlayer.__new__(SqueezelitePlayer)
     player._config = MagicMock(get_value=MagicMock(return_value=None))
+    player._sample_rates = (44100, 48000)
 
     assert player.output_codec_for(MediaType.AUDIO_SOURCE) == ContentType.WAV
 
@@ -539,7 +540,9 @@ def test_the_sample_rates_go_up_to_the_max_sample_rate_of_the_player(
 
     player = SqueezelitePlayer(provider, "aa:bb:cc:dd:ee:ff", client)
 
-    assert player.supported_sample_rates == [(sr, bd) for sr in expected_rates for bd in (16, 24)]
+    assert player.get_supported_sample_rates() == [
+        (sr, bd) for sr in expected_rates for bd in (16, 24)
+    ]
 
 
 def _connected_player(device_model: str = "SqueezeLite") -> tuple[SqueezelitePlayer, MagicMock]:

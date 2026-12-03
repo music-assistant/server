@@ -15,7 +15,7 @@ from music_assistant_models.player import PlayerOptionValueType, PlayerSource
 
 from music_assistant.constants import PlaybackMethod
 from music_assistant.models.player import PlayerMedia
-from music_assistant.models.player_protocol import PlayerProtocol
+from music_assistant.models.player_protocol import PlayableFormat, PlayerProtocol
 
 if TYPE_CHECKING:
     from music_assistant.models.player import Player
@@ -97,6 +97,34 @@ class DemoPlayer(PlayerProtocol):
         # stream: override default_playback_method for another default.
         # This demo player takes no next track, so it plays a queue as one continuous stream.
         return {PlaybackMethod.CONTINUOUS}
+
+    @property
+    def playable_formats(self) -> list[PlayableFormat]:
+        """Return the codecs the player plays, with their sample rates and bit depths."""
+        # OPTIONAL
+        # The formats the player can be streamed in, in order of preference: each one a codec
+        # with the sample rates and bit depths the player plays it in. The codecs give the
+        # player its playback quality levels (WAV is lossless uncompressed, FLAC lossless
+        # compressed, MP3 compressed); a level without a codec is not offered. A codec can
+        # have more than one entry, for example when it plays 24 bit at some rates only.
+        # The default is WAV, FLAC and MP3 in every sample rate and bit depth the sample rates
+        # setting offers, which the user narrows in that setting (see
+        # declares_supported_sample_rates). A player that plays FLAC up to 96 kHz/24 bit and
+        # MP3 in 16 bit would return:
+        # [
+        #     PlayableFormat(ContentType.FLAC, (44100, 48000, 88200, 96000), (16, 24)),
+        #     PlayableFormat(ContentType.MP3, (44100, 48000), (16,)),
+        # ]
+        return super().playable_formats
+
+    @property
+    def declares_supported_sample_rates(self) -> bool:
+        """Return whether the playable formats hold the sample rates the player plays."""
+        # OPTIONAL
+        # Return True when playable_formats holds what the device plays, for example because
+        # the device reports its formats. Leave it False (the default) to let the user pick
+        # the sample rates in the sample rates setting of the player.
+        return False
 
     @property
     def source_list(self) -> list[PlayerSource]:
