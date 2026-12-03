@@ -10,8 +10,15 @@ from unittest.mock import AsyncMock, MagicMock, call
 
 import pytest
 from aiosonos.exceptions import FailedCommand
-from music_assistant_models.enums import CrossfadeMode, MediaType, PlaybackState, RepeatMode
+from music_assistant_models.enums import (
+    ContentType,
+    CrossfadeMode,
+    MediaType,
+    PlaybackState,
+    RepeatMode,
+)
 from music_assistant_models.errors import InvalidDataError
+from music_assistant_models.media_items import AudioFormat
 from music_assistant_models.player import PlayerMedia
 from music_assistant_models.player_queue import PlayerQueue
 from music_assistant_models.queue_item import QueueItem
@@ -104,6 +111,10 @@ def _make_player(items: list[QueueItem], current_index: int = 0) -> tuple[SonosP
     mass.streams.get_crossfade_mode.return_value = CrossfadeMode.DISABLED
     mass.streams.audio.fade_into_pending.return_value = False
     mass.streams._file_choices = {}
+    mass.streams._lossy_sources = {}
+    mass.streams.audio.item_output_format.return_value = AudioFormat(
+        content_type=ContentType.WAV, sample_rate=44100, bit_depth=16
+    )
     for name in (
         "serves_as_file",
         "_can_be_file",
@@ -111,6 +122,7 @@ def _make_player(items: list[QueueItem], current_index: int = 0) -> tuple[SonosP
         "_plays_again_with_its_mixes",
         "_fits_in_file",
         "_file_choice",
+        "_source_is_lossy",
     ):
         setattr(mass.streams, name, MethodType(getattr(StreamsController, name), mass.streams))
     player = SonosPlayer.__new__(SonosPlayer)

@@ -10,6 +10,7 @@ from music_assistant_models.enums import ContentType, MediaType, RepeatMode
 from music_assistant_models.media_items import AudioFormat
 from music_assistant_models.streamdetails import MultiPartPath
 
+from music_assistant.controllers.streams.file_stream import FileStream
 from music_assistant.helpers.audio import get_parts_from_position
 from tests.controllers.streams.test_file_stream_route import (
     BASE_URL,
@@ -18,6 +19,7 @@ from tests.controllers.streams.test_file_stream_route import (
     ITEM_ID,
     KIB_16,
     MP3_44K,
+    PCM_16,
     PLAYER_ID,
     QUEUE_ID,
     SESSION_ID,
@@ -365,6 +367,22 @@ async def test_a_fetch_before_its_source_is_open_keeps_an_episode_a_stream() -> 
     assert _is_stream(first)
     assert _is_stream(again)
     assert not episode.ctrl.serves_as_file(episode.player, episode.queue_item, ContentType.WAV)
+
+
+@pytest.mark.usefixtures("passthrough_encoder")
+async def test_an_item_that_is_fetched_in_another_codec_gets_a_file_in_that_codec() -> None:
+    """A url names the codec of its file, also when the item was fetched in another one before."""
+    book = await _item(MediaType.AUDIOBOOK)
+    as_wav, _ = await book.fetch(wanted=KIB_16)
+
+    # a url by position that was made for another item, or before this item was loaded
+    book.fmt = "mp3"
+    book.ctrl.audio.get_output_format.return_value = MP3_44K
+    as_mp3, _ = await book.fetch(method="HEAD")
+
+    assert as_wav.content_length == HEADER_SIZE + len(book.pcm)
+    assert as_mp3.headers["Content-Type"].startswith("audio/mpeg")
+    assert as_mp3.content_length == FileStream(PCM_16, MP3_44K, 12 * 44100, 60).size
 
 
 async def _no_audio() -> Any:

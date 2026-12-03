@@ -872,12 +872,13 @@ class StreamsController(CoreController):
             and media.media_type not in (MediaType.RADIO, MediaType.AUDIO_SOURCE)
         )
         if protocol_player is not None:
-            # a position-based url plays whatever the queue holds there once it is fetched,
-            # so it is not tied to the item there now. Neither is the flow stream, which is
-            # not the stream of the item it starts with
+            # the flow stream is not the stream of the item it starts with. A position-based
+            # url plays whatever the queue holds there once it is fetched, so it is not tied
+            # to the station there now. A podcast episode or audiobook there does set its
+            # codec: the player is told the codec of every item with its url
             source_is_lossy = (
-                queue_index is None
-                and not flow_mode
+                not flow_mode
+                and (queue_index is None or media.media_type != MediaType.RADIO)
                 and self._source_is_lossy(
                     media.media_type, media.source_id, media.queue_item_id, media.queue_session_id
                 )
@@ -974,7 +975,7 @@ class StreamsController(CoreController):
         self,
         player: PlayerProtocol,
         queue_item: QueueItem,
-        output_codec: ContentType,
+        output_codec: ContentType | None = None,
         requested_format: AudioFormat | None = None,
     ) -> bool:
         """
@@ -986,16 +987,21 @@ class StreamsController(CoreController):
 
         :param player: The player that fetches the stream.
         :param queue_item: The queue item the stream carries.
-        :param output_codec: The codec the stream is encoded in for the player.
+        :param output_codec: The codec the stream is encoded in for the player, None for
+            the codec the item is streamed in to it.
         :param requested_format: The format a request for the audio of the item is answered
             in, for the route that answers it. Whoever asks without one, before that request,
             gets the answer from what is known of the item then.
         """
-        if not (
-            player.fetches_files
-            and output_codec in FILE_CODECS
-            and queue_item.media_type in FILE_MEDIA_TYPES
-            and (queue := self.mass.player_queues.get(queue_item.queue_id))
+        if not (player.fetches_files and queue_item.media_type in FILE_MEDIA_TYPES):
+            return False
+        if output_codec is None:
+            source_is_lossy = self._source_is_lossy(
+                queue_item.media_type, queue_item.queue_id, queue_item.queue_item_id, None
+            )
+            output_codec = player.output_codec_for(queue_item.media_type, source_is_lossy)
+        if output_codec not in FILE_CODECS or not (
+            queue := self.mass.player_queues.get(queue_item.queue_id)
         ):
             return False
         if self._plays_again_with_its_mixes(queue, queue_item):
@@ -2736,6 +2742,11 @@ class StreamsController(CoreController):
         # kept under the id the url names: the protocol that renders it can change in between
         url_player_id = request.match_info["player_id"]
         file = self._file_streams.get(url_player_id, key)
+        if file is not None and file.output_format.content_type != output_format.content_type:
+            # a url names the codec of its file: the item was fetched in another one before,
+            # by a url that was made for another item at its position or before it was loaded
+            file.close()
+            file = None
         requested_again = file is not None
         if file is None:
             frames = declared_frames(queue_item, output_format.sample_rate)
@@ -3572,7 +3583,8 @@ class StreamsController(CoreController):
         :param media_type: The type of the media to stream.
         :param queue_id: The queue the item is on, if it is on one.
         :param queue_item_id: The queue item, if the media is one.
-        :param session_id: The playback session the item is streamed in.
+        :param session_id: The playback session the item is streamed in, None for the one
+            its queue plays in now.
         """
         if (
             media_type not in (MediaType.RADIO, MediaType.PODCAST_EPISODE, MediaType.AUDIOBOOK)
@@ -3581,11 +3593,9 @@ class StreamsController(CoreController):
         ):
             return False
         queue_data = self.mass.player_queues.queue_data_or_none(queue_id)
+        current_session_id = queue_data.session_id if queue_data is not None else None
         known = _session_choices(
-            self._lossy_sources,
-            queue_id,
-            session_id,
-            queue_data.session_id if queue_data is not None else None,
+            self._lossy_sources, queue_id, session_id or current_session_id, current_session_id
         )
         if (is_lossy := known.get(queue_item_id)) is not None:
             return is_lossy

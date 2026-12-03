@@ -18,7 +18,6 @@ from aiosonos.group import PlaybackActions
 from music_assistant_models.config_entries import PlayerConfig
 from music_assistant_models.constants import PLAYER_CONTROL_NATIVE, PLAYER_CONTROL_NONE
 from music_assistant_models.enums import (
-    ContentType,
     IdentifierType,
     MediaType,
     PlaybackState,
@@ -1904,7 +1903,7 @@ async def test_pause_pauses_a_speaker_only_in_a_track_it_gets_as_a_file(
     await player.pause()
 
     mass.player_queues.get_item.assert_called_once_with("pl0123456789ab", "xyz")
-    mass.streams.serves_as_file.assert_called_once_with(player, queue_item, ContentType.WAV)
+    mass.streams.serves_as_file.assert_called_once_with(player, queue_item)
     if served_as_file:
         group.pause.assert_awaited_once()
         group.stop.assert_not_awaited()
@@ -1945,7 +1944,7 @@ def _speaker_to_pause(
     mass.player_queues.get_item.side_effect = lambda _queue_id, item_id: MagicMock(
         queue_item_id=item_id
     )
-    mass.streams.serves_as_file.side_effect = lambda _player, queue_item, _codec: (
+    mass.streams.serves_as_file.side_effect = lambda _player, queue_item: (
         queue_item.queue_item_id in file_item_ids
     )
     return player, group

@@ -355,16 +355,18 @@ async def test_a_url_of_an_older_session_leaves_what_the_current_session_found(
 
 
 @FOLLOWS_ITS_SOURCE
-async def test_positional_episode_and_audiobook_url_takes_the_playback_quality(
+async def test_positional_episode_and_audiobook_url_follows_the_source_of_the_item_there(
     media_type: MediaType,
 ) -> None:
-    """A position-based url is not tied to the item that is at that position now."""
+    """A player that addresses its items by position is told the codec of each of them."""
     controller = _controller({CONF_PLAYBACK_QUALITY: "lossless_compressed"})
+
+    unloaded = await controller.resolve_stream_url("player-1", _media(media_type), queue_index=3)
     _loaded(controller, ContentType.MP3, ContentType.UNKNOWN)
+    loaded = await controller.resolve_stream_url("player-1", _media(media_type), queue_index=3)
 
-    url = await controller.resolve_stream_url("player-1", _media(media_type), queue_index=3)
-
-    assert url == "http://mass:8097/single/session-1/queue-1/pos/3/player-1.flac"
+    assert unloaded == "http://mass:8097/single/session-1/queue-1/pos/3/player-1.flac"
+    assert loaded == "http://mass:8097/single/session-1/queue-1/pos/3/player-1.mp3"
 
 
 @FOLLOWS_ITS_SOURCE
