@@ -1,4 +1,11 @@
 {
+  "config_entries": {
+    "playback_method": {
+      "disabled_reasons": {
+        "track_by_track": "This speaker does not stop at the end of a track, so Music Assistant cannot start the next one."
+      }
+    }
+  },
   "manifest": {
     "description": "Support for Samsung's Wireless Audio Multiroom (WAM) speakers."
   }

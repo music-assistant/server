@@ -5,10 +5,10 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from aiohttp import ClientError
-from music_assistant_models.enums import MediaType, PlaybackState
+from music_assistant_models.enums import MediaType, PlaybackState, PlayerFeature
 from music_assistant_models.player import PlayerMedia
 
-from music_assistant.constants import PlaybackQuality
+from music_assistant.constants import CONF_PLAYBACK_METHOD, PlaybackMethod, PlaybackQuality
 from music_assistant.controllers.players.power import _CONTINUES_PLAYBACK
 from music_assistant.helpers.upnp import AVTransport
 from music_assistant.providers.musiccast.constants import CONF_PLAYER_AUTO_ADVANCE
@@ -156,6 +156,8 @@ async def test_input_without_metadata_drops_the_previous_media(
 async def test_end_of_track_advances_the_queue_of_the_player(network: MusicCastNetwork) -> None:
     """A receiver that went idle at the end of a track advances the queue of its player."""
     player = network.player("A___main")
+    # a receiver is handed its next track, so plays from its own queue by default
+    player._attr_supported_features.add(PlayerFeature.ENQUEUE)
     _attach_to_new_player(player)
     queue = MagicMock(queue_id="pl_living", active=True)
     queue.current_item.duration = 200
@@ -178,6 +180,38 @@ async def test_end_of_track_advances_the_queue_of_the_player(network: MusicCastN
     )
     network.mass.call_later.assert_called_once()
     network.mass.player_queues.next.assert_awaited_once_with("pl_living")
+
+
+@pytest.mark.parametrize(
+    ("method", "advances"),
+    [
+        (PlaybackMethod.PLAYER_QUEUE, True),
+        (PlaybackMethod.TRACK_BY_TRACK, False),
+        (PlaybackMethod.CONTINUOUS, False),
+    ],
+)
+async def test_only_a_receiver_handed_its_next_track_advances_the_queue_itself(
+    network: MusicCastNetwork, method: PlaybackMethod, advances: bool
+) -> None:
+    """A receiver moves its queue on at the end of a track only when it was handed the next one."""
+    player = network.player("A___main")
+    player._attr_supported_features.add(PlayerFeature.ENQUEUE)
+    _attach_to_new_player(player)
+    network.config_values[CONF_PLAYBACK_METHOD] = method.value
+    queue = MagicMock(queue_id="pl_living", active=True)
+    queue.current_item.duration = 200
+    network.mass.player_queues.get.side_effect = {"pl_living": queue}.get
+    network.mass.config.get_protocol_value.return_value = True
+    player.upnp_update_helper = UpnpUpdateHelper(
+        last_poll=time.time(), controlled_by_mass=True, current_uri="http://ma:8097/x.flac"
+    )
+    player._last_playback_state = PlaybackState.PLAYING
+    player._last_playing_elapsed_time = 198
+    player._attr_playback_state = PlaybackState.IDLE
+
+    player._maybe_advance_on_track_end()
+
+    assert network.mass.call_later.called is advances
 
 
 async def test_end_of_track_advance_switches_no_member_of_a_group_on(

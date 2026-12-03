@@ -32,6 +32,7 @@ from music_assistant.constants import (
     ATTR_VOLUME_TARGET,
     CONF_PASSWORD,
     CONF_SYNC_ADJUST,
+    PlaybackMethod,
 )
 from music_assistant.controllers.streams.audio import overlay_active
 from music_assistant.helpers.util import get_primary_ip_address_from_zeroconf, is_valid_mac_address
@@ -317,6 +318,11 @@ class AirPlayPlayer(PlayerProtocol):
     def declares_supported_sample_rates(self) -> bool:
         """Return True: the playable formats hold the sample rates the player plays."""
         return True
+
+    @property
+    def playback_methods(self) -> set[PlaybackMethod]:
+        """Return the playback methods, without track by track: the audio is pushed to it."""
+        return super().playback_methods - {PlaybackMethod.TRACK_BY_TRACK}
 
     @property
     def needs_setup(self) -> bool:

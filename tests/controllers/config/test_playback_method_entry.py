@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import json
 from dataclasses import replace
 from functools import partial
-from typing import TYPE_CHECKING
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 import pytest
 from music_assistant_models.enums import PlayerFeature, PlayerType
@@ -17,6 +19,10 @@ from music_assistant.constants import (
     CONF_PLAYBACK_QUALITY,
     PlaybackMethod,
 )
+from music_assistant.providers.alexa import AlexaPlayer
+from music_assistant.providers.amplipi.player import AmpliPiZonePlayer
+from music_assistant.providers.samsung_wam.player import WamPlayer
+from music_assistant.providers.sonos.player import SonosPlayer
 from music_assistant.providers.sync_group.constants import SGP_PREFIX
 from music_assistant.providers.universal_group.constants import UGP_PREFIX
 from scripts.build_translations import build_translations_source
@@ -28,10 +34,20 @@ if TYPE_CHECKING:
     from music_assistant_models.config_entries import ConfigEntry
 
     from music_assistant.mass import MusicAssistant
+    from music_assistant.models.player_protocol import PlayerProtocol
 
 # PLAY_MEDIA is required for the audio/protocol config entries to be emitted.
 QUEUE_FEATURES = {PlayerFeature.PLAY_MEDIA, PlayerFeature.ENQUEUE}
 NO_QUEUE_FEATURES = {PlayerFeature.PLAY_MEDIA}
+
+
+class _OneStreamProtocol(MockProtocol):
+    """A protocol that gets a queue as one stream pushed to it, so leaves track by track out."""
+
+    @property
+    def playback_methods(self) -> set[PlaybackMethod]:
+        """Return the methods of the base without track by track."""
+        return super().playback_methods - {PlaybackMethod.TRACK_BY_TRACK}
 
 
 class _TrackByTrackProtocol(MockProtocol):
@@ -89,13 +105,13 @@ def _entry(entries: list[ConfigEntry], key: str) -> ConfigEntry | None:
         (
             QUEUE_FEATURES,
             MockProtocol,
-            [("track_by_track", True), ("player_queue", False), ("continuous", False)],
+            [("track_by_track", False), ("player_queue", False), ("continuous", False)],
             "player_queue",
         ),
         (
             NO_QUEUE_FEATURES,
             MockProtocol,
-            [("track_by_track", True), ("player_queue", True), ("continuous", False)],
+            [("track_by_track", False), ("player_queue", True), ("continuous", False)],
             "continuous",
         ),
         (
@@ -104,8 +120,14 @@ def _entry(entries: list[ConfigEntry], key: str) -> ConfigEntry | None:
             [("track_by_track", False), ("player_queue", True), ("continuous", False)],
             "track_by_track",
         ),
+        (
+            NO_QUEUE_FEATURES,
+            _OneStreamProtocol,
+            [("track_by_track", True), ("player_queue", True), ("continuous", False)],
+            "continuous",
+        ),
     ],
-    ids=["takes_a_next_track", "takes_no_next_track", "plays_track_by_track"],
+    ids=["takes_a_next_track", "takes_no_next_track", "plays_track_by_track", "gets_one_stream"],
 )
 async def test_entry_lists_every_method_with_the_protocol_default(
     mass_minimal: MusicAssistant,
@@ -209,9 +231,10 @@ async def test_continuous_stream_entries_depend_on_the_playback_method(
     ("owner", "reasons"),
     [
         (
-            "provider.dlna",
+            "provider.airplay",
             {
-                "track_by_track": "Not available for this kind of player.",
+                "track_by_track": "This player gets one stream from Music Assistant that "
+                "carries every track.",
                 "player_queue": "This player cannot be handed its next track.",
             },
         ),
@@ -219,9 +242,18 @@ async def test_continuous_stream_entries_depend_on_the_playback_method(
         (
             "provider.sendspin",
             {
-                "track_by_track": "Not available for this kind of player.",
+                "track_by_track": "This player gets one stream from Music Assistant that "
+                "carries every track.",
                 "player_queue": 'Only available with "Allow legacy clients" switched off in '
                 "the Sendspin settings.",
+            },
+        ),
+        (
+            "provider.alexa",
+            {
+                "track_by_track": "Music Assistant does not learn from this player when a track "
+                "has ended, so it cannot start the next one.",
+                "player_queue": "This player cannot be handed its next track.",
             },
         ),
     ],
@@ -231,7 +263,10 @@ async def test_disabled_methods_explain_why(
 ) -> None:
     """A method the protocol cannot do comes with the reason, the provider's own where it has one."""
     mass_minimal.translations._source = build_translations_source()
-    entry = _entry(await _protocol_entries(mass_minimal, NO_QUEUE_FEATURES), CONF_PLAYBACK_METHOD)
+    entry = _entry(
+        await _protocol_entries(mass_minimal, NO_QUEUE_FEATURES, protocol_class=_OneStreamProtocol),
+        CONF_PLAYBACK_METHOD,
+    )
     assert entry is not None
 
     token = TRANSLATION_RESOLVER.set(
@@ -252,3 +287,31 @@ async def test_disabled_methods_explain_why(
         "Track by track, queued on the player",
         "Continuous stream",
     ]
+
+
+@pytest.mark.parametrize(
+    ("domain", "protocol_class", "features"),
+    [
+        ("sonos", SonosPlayer, QUEUE_FEATURES),
+        ("samsung_wam", WamPlayer, NO_QUEUE_FEATURES),
+        ("amplipi", AmpliPiZonePlayer, NO_QUEUE_FEATURES),
+        ("alexa", AlexaPlayer, NO_QUEUE_FEATURES),
+    ],
+)
+def test_a_player_that_leaves_track_by_track_out_explains_why(
+    domain: str, protocol_class: type[PlayerProtocol], features: set[PlayerFeature]
+) -> None:
+    """The provider of a player that can not play track by track gives its own reason."""
+    strings_path = (
+        Path(__file__).parents[3] / "music_assistant" / "providers" / domain / "strings.json"
+    )
+    strings = json.loads(strings_path.read_text(encoding="utf-8"))
+    reasons = strings["config_entries"][CONF_PLAYBACK_METHOD]["disabled_reasons"]
+    # the protocol's __init__ depends on a full provider and server; its methods only read its
+    # features
+    protocol: Any = object.__new__(protocol_class)
+    protocol._cache = {}
+    protocol._attr_supported_features = set(features)
+
+    assert PlaybackMethod.TRACK_BY_TRACK not in protocol.playback_methods
+    assert set(reasons) == {PlaybackMethod.TRACK_BY_TRACK.value}
