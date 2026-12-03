@@ -38,7 +38,7 @@ from music_assistant_models.player import (
 )
 from music_assistant_models.unique_list import UniqueList
 
-from music_assistant.constants import PlaybackMethod, PlaybackQuality
+from music_assistant.constants import CONF_PLAYBACK_METHOD, PlaybackMethod, PlaybackQuality
 from music_assistant.helpers.upnp import AVTransport, search_xml
 from music_assistant.helpers.util import format_ip_for_url, is_valid_mac_address
 from music_assistant.models.player_protocol import PlayerProtocol
@@ -959,6 +959,9 @@ class MusicCastPlayer(PlayerProtocol):
             key=CONF_PLAYER_AUTO_ADVANCE,
             type=ConfigEntryType.BOOLEAN,
             default_value=True,
+            # the receiver advances by itself only while it plays from its own queue
+            depends_on=CONF_PLAYBACK_METHOD,
+            depends_on_value=PlaybackMethod.PLAYER_QUEUE.value,
         )
 
         return base_entries + zone_entries + [auto_advance_entry] + PLAYER_CONFIG_ENTRIES

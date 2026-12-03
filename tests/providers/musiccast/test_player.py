@@ -1,6 +1,7 @@
 """Tests for the MusicCast player state updates and polling."""
 
 import time
+from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -16,6 +17,9 @@ from music_assistant.providers.musiccast.player import MusicCastPlayer, UpnpUpda
 from tests.common import bare_player_controller
 
 from .conftest import MusicCastNetwork
+
+if TYPE_CHECKING:
+    from music_assistant.mass import MusicAssistant
 
 
 @pytest.mark.parametrize(
@@ -180,6 +184,26 @@ async def test_end_of_track_advances_the_queue_of_the_player(network: MusicCastN
     )
     network.mass.call_later.assert_called_once()
     network.mass.player_queues.next.assert_awaited_once_with("pl_living")
+
+
+async def test_the_auto_advance_setting_is_shown_only_with_the_player_queue(
+    mass_minimal: MusicAssistant, network: MusicCastNetwork
+) -> None:
+    """The receiver advances by itself only on its own queue, so its setting shows only then."""
+    player = network.player("A___main")
+    player._attr_supported_features |= {PlayerFeature.PLAY_MEDIA, PlayerFeature.ENQUEUE}
+
+    entries = {
+        entry.key: entry for entry in await mass_minimal.config._get_protocol_config_entries(player)
+    }
+
+    auto_advance = entries[CONF_PLAYER_AUTO_ADVANCE]
+    assert (auto_advance.depends_on, auto_advance.depends_on_value) == (
+        CONF_PLAYBACK_METHOD,
+        PlaybackMethod.PLAYER_QUEUE.value,
+    )
+    # the setting it depends on is in the same settings, with the player queue as default
+    assert entries[CONF_PLAYBACK_METHOD].default_value == PlaybackMethod.PLAYER_QUEUE.value
 
 
 @pytest.mark.parametrize(

@@ -24,7 +24,7 @@ from music_assistant_models.errors import PlayerUnavailableError
 from music_assistant_models.media_items import AudioFormat
 from music_assistant_models.player import PlayerMedia
 
-from music_assistant.constants import PlaybackQuality
+from music_assistant.constants import CONF_PLAYBACK_METHOD, PlaybackMethod, PlaybackQuality
 from music_assistant.controllers.streams.constants import STREAM_HEAD_START, PacingProfile
 from music_assistant.providers.squeezelite.constants import (
     CONF_ENTRY_DISPLAY,
@@ -71,6 +71,27 @@ def _player_with_mocked_mass() -> tuple[SqueezelitePlayer, MagicMock]:
     return player, mass
 
 
+def _player_set_to(method: PlaybackMethod | None) -> tuple[SqueezelitePlayer, MagicMock]:
+    """
+    Return a player that takes its next track, with the playback method the user picked.
+
+    :param method: The playback method the user picked, None for none.
+    """
+    player, mass = _player_with_mocked_mass()
+    player._cache = {}
+    player._attr_supported_features = {
+        PlayerFeature.PLAY_MEDIA,
+        PlayerFeature.ENQUEUE,
+        PlayerFeature.GAPLESS_PLAYBACK,
+    }
+    values = {CONF_PLAYBACK_METHOD: method.value if method else None}
+    player._config = MagicMock()
+    player._config.get_value = MagicMock(
+        side_effect=lambda key, default=None: values.get(key, default)
+    )
+    return player, mass
+
+
 @pytest.mark.parametrize(
     ("media_type", "expected"),
     [
@@ -84,7 +105,7 @@ async def test_live_streams_start_on_a_smaller_buffer(
     media_type: MediaType, expected: tuple[int, int]
 ) -> None:
     """Radio, AudioSource and announcement streams start on a smaller buffer, also when repeated."""
-    player, mass = _player_with_mocked_mass()
+    player, mass = _player_set_to(None)
     mass.player_queues.get.return_value = MagicMock(
         repeat_mode=RepeatMode.ONE, shuffle_enabled=False
     )
@@ -102,6 +123,37 @@ async def test_live_streams_start_on_a_smaller_buffer(
     for play_call in slimplayer.play_url.call_args_list:
         thresholds = (play_call.kwargs["stream_threshold"], play_call.kwargs["output_threshold"])
         assert thresholds == expected
+
+
+@pytest.mark.parametrize(
+    ("method", "handed_the_repeat"),
+    [
+        (PlaybackMethod.PLAYER_QUEUE, True),
+        (PlaybackMethod.CONTINUOUS, True),
+        (PlaybackMethod.TRACK_BY_TRACK, False),
+    ],
+)
+async def test_a_track_that_repeats_is_handed_again_unless_the_queue_starts_each_track(
+    method: PlaybackMethod, handed_the_repeat: bool
+) -> None:
+    """Track by track the queue starts the repeat itself, so the player gets no copy to play."""
+    player, mass = _player_set_to(method)
+    mass.player_queues.get.return_value = MagicMock(
+        repeat_mode=RepeatMode.ONE, shuffle_enabled=False
+    )
+    player.client = slimplayer = MagicMock()
+    slimplayer.play_url = AsyncMock()
+
+    await player._handle_play_url_for_slimplayer(
+        url="http://127.0.0.1:8097/stream.flac",
+        media=PlayerMedia(uri="fake://x", media_type=MediaType.TRACK, source_id="queue_1"),
+    )
+
+    assert mass.call_later.called is handed_the_repeat
+    if handed_the_repeat:
+        # the repeat-one re-enqueue is scheduled, not awaited here
+        mass.call_later.call_args.args[1].close()
+    slimplayer.play_url.assert_awaited_once()
 
 
 async def test_a_quiet_track_fills_the_stream_buffer_from_its_head_start() -> None:
