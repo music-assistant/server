@@ -125,6 +125,7 @@ from music_assistant.controllers.streams.constants import (
     HLS_RADIO_MIN_START_SEGMENTS,
     HLS_RADIO_SEGMENT_RETRIES,
     ICY_PLACEHOLDER_IMAGE_URLS,
+    LOUDNESS_ESTIMATE_WAIT_SECONDS,
     MIN_VOICE_OVER_DURATION,
     NEXT_ITEM_LEAD_SECONDS,
     NO_TRACK_MATCH_EXPIRATION,
@@ -139,6 +140,7 @@ from music_assistant.controllers.streams.constants import (
     VOICE_OVER_RAMP,
 )
 from music_assistant.controllers.streams.errors import RadioStreamRefusedError
+from music_assistant.controllers.streams.item_gain import ItemGains
 from music_assistant.controllers.streams.ogg_handler import get_chained_ogg_stream
 from music_assistant.controllers.streams.smart_fades import SmartFadesMixer
 from music_assistant.controllers.streams.smart_fades.fades import SmartFade, StandardCrossFade
@@ -221,13 +223,20 @@ from music_assistant.models.music_provider import (
 )
 
 if TYPE_CHECKING:
-    from music_assistant_models.media_items import MediaItemType, ProviderMapping
+    from music_assistant_models.media_items import (
+        MediaItemType,
+        PlayableMediaItemType,
+        ProviderMapping,
+    )
     from music_assistant_models.player_queue import PlayerQueue
     from music_assistant_models.queue_item import QueueItem
     from music_assistant_models.streamdetails import StreamDetails
 
     from music_assistant.controllers.players.audio_sources import AudioSourceSession
-    from music_assistant.controllers.streams.audio_analysis import AudioAnalysisController
+    from music_assistant.controllers.streams.audio_analysis import (
+        AudioAnalysisController,
+        RelatedLoudness,
+    )
     from music_assistant.mass import MusicAssistant
     from music_assistant.models.player_protocol import PlayerProtocol
     from music_assistant.models.provider import Provider
@@ -327,8 +336,6 @@ class CrossfadeHandover:
     crossfade_mode: CrossfadeMode = CrossfadeMode.DISABLED
     # Offset for the fade_in track's elapsed time calculation, to account for crossfade duration and trim
     elapsed_time_offset: float = 0.0
-    # Normalization mode the intro PCM was baked with, used to pin the next track's body to the same mode
-    normalization_mode: VolumeNormalizationMode | None = None
     # the running mix underneath the continuation: closing an unstarted generator
     # wrapper never runs its finally, so the source needs closing of its own
     source: AsyncGenerator[bytes] | None = None
@@ -350,16 +357,12 @@ class CrossfadeHandover:
 class ItemStreamMarks(Protocol):
     """Takes the two points that divide the stream of a queue item with a fade at either end."""
 
-    def lead_in_ended(
-        self, size: int, position_ms: int, normalization: VolumeNormalizationMode | None
-    ) -> None:
+    def lead_in_ended(self, size: int, position_ms: int) -> None:
         """
         Take the point where the fade into the item ends and its own audio goes on.
 
         :param size: The bytes the stream has yielded up to this point.
         :param position_ms: The position in the item its own audio goes on from.
-        :param normalization: The volume normalization the fade pins the item's own audio
-            to, if it pins one.
         """
 
     def source_read_out(self, size: int) -> None:
@@ -1007,6 +1010,8 @@ class StreamsAudio:
         """
         self.mass = mass
         self.logger = logging.getLogger(f"{MASS_LOGGER_NAME}.streams.audio")
+        # the gains of the items that play with Automatic normalization on an estimate
+        self.item_gains = ItemGains()
         self._crossfade_handover: dict[str, CrossfadeHandover] = {}
         # queue_id -> (item the fade is being built for, set once its data is stored).
         # The speaker asks for the next item's url before the outgoing stream is done,
@@ -2075,14 +2080,13 @@ class StreamsAudio:
                 analysis_tap.stop()
             streamdetails.seconds_streamed = bytes_received / pcm_format.pcm_sample_size
 
-    async def get_queue_item_stream(  # noqa: C901, PLR0912, PLR0913
+    async def get_queue_item_stream(  # noqa: C901, PLR0912
         self,
         queue_item: QueueItem,
         pcm_format: AudioFormat,
         seek_position: float = 0,
         playback_speed: float = 1.0,
         raise_on_error: bool = True,
-        normalization_override: VolumeNormalizationMode | None = None,
         session_id: str | None = None,
         prepared_buffer: AudioBuffer | None = None,
         exact_seek: bool = False,
@@ -2099,9 +2103,6 @@ class StreamsAudio:
         AudioSource items dispatch to ``get_audio_source_stream`` instead: they
         are realtime and bypass the buffering/normalization/filter machinery.
 
-        :param normalization_override: Force this volume normalization mode instead of
-            re-evaluating it from the (possibly just-updated) loudness measurement. Used by
-            the crossfade path to keep a track's replayed intro and its body on the same mode.
         :param session_id: Queue session this stream plays in, which owns processing-detail
             updates.
         :param prepared_buffer: Existing buffer that must be used without opening a new source.
@@ -2146,46 +2147,43 @@ class StreamsAudio:
         )
         buffer_user = BufferUser(claim.name)
         self._claim_item(claim, queue_item)
+        # the lookup of the loudness estimate, with the stream details it was started for
+        loudness_estimate: tuple[StreamDetails, asyncio.Task[RelatedLoudness | None]] | None = None
         try:
-            if normalization_override is not None:
-                # crossfade path pins the body to the intro's mode; skip hydration/re-eval that could flip it
-                streamdetails.volume_normalization_mode = normalization_override
-            else:
-                # hydrate loudness from audio analysis (just-in-time, so that a measurement
-                # completed during a previous play is picked up here). A live analyzer run
-                # may have already populated streamdetails.loudness in memory — don't clobber
-                # that, and don't clobber a value set upstream by the music provider.
-                if streamdetails.loudness is None:
-                    if analysis := await self.mass.streams.audio_analysis.get_audio_analysis(
-                        streamdetails.item_id,
-                        streamdetails.provider,
-                        media_type=streamdetails.media_type,
-                        # provider loudness wins; the builtin measurement is the per-field fallback
-                        priority=LOUDNESS_PROVIDER_PRIORITY,
-                    ):
-                        if analysis.loudness_integrated is not None:
-                            streamdetails.loudness = round(analysis.loudness_integrated, 2)
-                        if (
-                            analysis.loudness_album is not None
-                            and streamdetails.loudness_album is None
-                        ):
-                            streamdetails.loudness_album = round(analysis.loudness_album, 2)
+            # hydrate loudness from audio analysis (just-in-time, so that a measurement
+            # completed during a previous play is picked up here). A live analyzer run
+            # may have already populated streamdetails.loudness in memory — don't clobber
+            # that, and don't clobber a value set upstream by the music provider.
+            if streamdetails.loudness is None:
+                if analysis := await self.mass.streams.audio_analysis.get_audio_analysis(
+                    streamdetails.item_id,
+                    streamdetails.provider,
+                    media_type=streamdetails.media_type,
+                    # provider loudness wins; the builtin measurement is the per-field fallback
+                    priority=LOUDNESS_PROVIDER_PRIORITY,
+                ):
+                    if analysis.loudness_integrated is not None:
+                        streamdetails.loudness = round(analysis.loudness_integrated, 2)
+                    if analysis.loudness_album is not None and streamdetails.loudness_album is None:
+                        streamdetails.loudness_album = round(analysis.loudness_album, 2)
 
-                # re-evaluate normalization mode: the background loudness analyzer may have
-                # updated streamdetails.loudness since get_stream_details was called
-                if streamdetails.queue_id:
-                    volume_normalization_enabled = (
-                        self.mass.config.get_effective_player_queue_config_value(
-                            streamdetails.queue_id, CONF_VOLUME_NORMALIZATION, CONF_VALUE_ENABLED
-                        )
-                        != CONF_VALUE_DISABLED
-                    )
-                    streamdetails.volume_normalization_mode = get_normalization_mode(
-                        self._get_volume_normalization_preference(streamdetails),
-                        volume_normalization_enabled,
-                        streamdetails,
-                        self.mass.streams.source_normalizes_audio(streamdetails),
-                    )
+            # re-evaluate normalization mode: the background loudness analyzer may have
+            # updated streamdetails.loudness since get_stream_details was called
+            if streamdetails.queue_id:
+                streamdetails.volume_normalization_mode = self._resolve_normalization_mode(
+                    streamdetails, streamdetails.queue_id
+                )
+            if (
+                streamdetails.volume_normalization_mode == VolumeNormalizationMode.DYNAMIC
+                and self.item_gains.get(streamdetails) is None
+            ):
+                # looked up while the buffer gets ready, so it never delays the first audio
+                loudness_estimate = (
+                    streamdetails,
+                    asyncio.create_task(
+                        self._get_related_loudness(streamdetails, queue_item.media_item)
+                    ),
+                )
 
             # get or create the AudioBuffer (stores raw decoded PCM). This runs before the
             # filters are built because a source-capacity reselection can hand back another
@@ -2230,27 +2228,29 @@ class StreamsAudio:
                 return
             streamdetails = queue_item.streamdetails
             assert streamdetails  # for type checking
-            if normalization_override is not None:
-                # a capacity reselection hands back freshly resolved details, so the
-                # crossfade's intro/body normalization pin must be re-applied to them
-                streamdetails.volume_normalization_mode = normalization_override
+            if (
+                streamdetails.queue_id
+                and streamdetails.volume_normalization_mode == VolumeNormalizationMode.DYNAMIC
+            ):
+                # a measurement may have finished ahead in the buffer while it got ready
+                streamdetails.volume_normalization_mode = self._resolve_normalization_mode(
+                    streamdetails, streamdetails.queue_id
+                )
 
             # handle volume normalization
             gain_correct: float | None = None
             if streamdetails.volume_normalization_mode == VolumeNormalizationMode.DYNAMIC:
-                filter_rule = (
-                    f"loudnorm=I={streamdetails.target_loudness}"
-                    ":TP=-2.0:LRA=10.0:offset=0.0:print_format=json"
-                )
-                filter_params.append(filter_rule)
+                if (item_gain := self.item_gains.get(streamdetails)) is None:
+                    item_gain = self.item_gains.get_or_create(
+                        streamdetails,
+                        await self._estimate_start_gain(
+                            queue_item, streamdetails, loudness_estimate
+                        ),
+                    )
+                gain_correct = item_gain.start_gain
+                filter_params.append(f"volume={gain_correct}dB")
             elif streamdetails.volume_normalization_mode == VolumeNormalizationMode.FIXED_GAIN:
-                config_key = (
-                    CONF_VOLUME_NORMALIZATION_FIXED_GAIN_TRACKS
-                    if streamdetails.media_type == MediaType.TRACK
-                    else CONF_VOLUME_NORMALIZATION_FIXED_GAIN_RADIO
-                )
-                gain_value = self.mass.streams.get_config_value(config_key, return_type=float)
-                gain_correct = round(gain_value, 2)
+                gain_correct = self._fixed_normalization_gain(streamdetails)
                 filter_params.append(f"volume={gain_correct}dB")
             elif (
                 streamdetails.volume_normalization_mode == VolumeNormalizationMode.MEASUREMENT_ONLY
@@ -2447,6 +2447,8 @@ class StreamsAudio:
                 # this reader leave when the stream ends
                 await media_stream_gen.aclose()
         finally:
+            if loudness_estimate is not None and not loudness_estimate[1].done():
+                loudness_estimate[1].cancel()
             self._claim_item(claim, None)
             buffer_user.release()
 
@@ -2604,12 +2606,6 @@ class StreamsAudio:
 
         # a crossfade moves the position too, but only a seek of the request resumes the item
         resumed = handover is None and bool(streamdetails.seek_position)
-        # pin the body to DYNAMIC when the intro was baked DYNAMIC,
-        # else a late measurement flips it and causes a volume jump
-        norm_override: VolumeNormalizationMode | None = None
-        if handover and handover.normalization_mode == VolumeNormalizationMode.DYNAMIC:
-            norm_override = VolumeNormalizationMode.DYNAMIC
-
         exact_buffer_seek = handover is not None
         if handover:
             # reported media-time (TRIM + CF) is decoupled from the raw buffer seek below (X)
@@ -2646,7 +2642,6 @@ class StreamsAudio:
             marks.lead_in_ended(
                 bytes_written,
                 read_position_ms(int(discard_position * 1000), exact_buffer_seek),
-                norm_override,
             )
         # a repeat of this item loads its details again while this pass still streams
         start_position = streamdetails.seek_position
@@ -2661,7 +2656,6 @@ class StreamsAudio:
             pcm_format,
             seek_position=discard_position,
             playback_speed=playback_speed,
-            normalization_override=norm_override,
             session_id=session_id,
             exact_seek=exact_buffer_seek,
             consumer_connected=consumer_connected,
@@ -2867,7 +2861,6 @@ class StreamsAudio:
                             + crossfade_timing.crossfade_duration
                         )
                         * fade_in_playback_speed,
-                        normalization_mode=next_queue_item.streamdetails.volume_normalization_mode,
                         session_id=session_id,
                     )
 
@@ -2955,12 +2948,6 @@ class StreamsAudio:
                             # may await, or a cleanup landing in that window is
                             # overridden by the publish.
                             raise AudioError("the boundary was cleared during its mix")
-                        # starting the fade-in stream can settle the next item's
-                        # normalization mode: record what the intro was actually
-                        # rendered with, or the pinned body jumps in volume
-                        next_handover.normalization_mode = (
-                            next_queue_item.streamdetails.volume_normalization_mode
-                        )
                         next_handover.stream = _continue_mix(split_leftover, mix_stream)
                         next_handover.source = mix_stream
                         self._crossfade_handover[queue_item.queue_id] = next_handover
@@ -4275,6 +4262,107 @@ class StreamsAudio:
             return None
         return cast("MusicProvider", provider)
 
+    def _resolve_normalization_mode(
+        self, streamdetails: StreamDetails, queue_id: str
+    ) -> VolumeNormalizationMode:
+        """
+        Return the volume normalization mode to apply to a stream as things are now.
+
+        :param streamdetails: The stream details of the item.
+        :param queue_id: The queue the item plays in.
+        """
+        volume_normalization_enabled = (
+            self.mass.config.get_effective_player_queue_config_value(
+                queue_id, CONF_VOLUME_NORMALIZATION, CONF_VALUE_ENABLED
+            )
+            != CONF_VALUE_DISABLED
+        )
+        preference = self._get_volume_normalization_preference(streamdetails)
+        mode = get_normalization_mode(
+            preference,
+            volume_normalization_enabled,
+            streamdetails,
+            self.mass.streams.source_normalizes_audio(streamdetails),
+        )
+        if (
+            mode == VolumeNormalizationMode.MEASUREMENT_ONLY
+            and preference == VolumeNormalizationMode.FALLBACK_DYNAMIC
+            and self.item_gains.get(streamdetails) is not None
+        ):
+            # an item keeps the gain it started with, whatever was measured since
+            return VolumeNormalizationMode.DYNAMIC
+        return mode
+
+    async def _estimate_start_gain(
+        self,
+        queue_item: QueueItem,
+        streamdetails: StreamDetails,
+        loudness_estimate: tuple[StreamDetails, asyncio.Task[RelatedLoudness | None]] | None,
+    ) -> float:
+        """
+        Return the gain an item without a loudness value of its own starts at.
+
+        Waits at most LOUDNESS_ESTIMATE_WAIT_SECONDS for the estimate.
+
+        :param queue_item: The queue item.
+        :param streamdetails: The stream details of the item.
+        :param loudness_estimate: The lookup of its related loudness, if one was started, with
+            the stream details it was started for.
+        """
+        if loudness_estimate is not None and loudness_estimate[0] is streamdetails:
+            lookup = loudness_estimate[1]
+        else:
+            # none was started, or for stream details another copy of the item has replaced
+            if loudness_estimate is not None:
+                loudness_estimate[1].cancel()
+            lookup = asyncio.create_task(
+                self._get_related_loudness(streamdetails, queue_item.media_item)
+            )
+        related: RelatedLoudness | None = None
+        try:
+            related = await asyncio.wait_for(lookup, LOUDNESS_ESTIMATE_WAIT_SECONDS)
+        except TimeoutError:
+            self.logger.debug("Loudness estimate for %s is late", streamdetails.uri)
+        if related is None or streamdetails.target_loudness is None:
+            gain = self._fixed_normalization_gain(streamdetails)
+            self.logger.debug(
+                "No loudness estimate for %s, starting at the fixed gain of %s dB",
+                streamdetails.uri,
+                gain,
+            )
+            return gain
+        gain = round(streamdetails.target_loudness - related.loudness, 2)
+        self.logger.debug(
+            "Loudness of %s estimated at %.1f LUFS from its %s (%d items), starting at %s dB",
+            streamdetails.uri,
+            related.loudness,
+            related.basis,
+            related.sample_count,
+            gain,
+        )
+        return gain
+
+    async def _get_related_loudness(
+        self, streamdetails: StreamDetails, media_item: PlayableMediaItemType | None
+    ) -> RelatedLoudness | None:
+        """Return the loudness estimate of an item from related audio, or None on any failure."""
+        try:
+            return await self.mass.streams.audio_analysis.get_related_loudness(
+                streamdetails, media_item
+            )
+        except Exception as err:  # noqa: BLE001 - an estimate must never fail a stream start
+            self.logger.debug("Loudness estimate for %s failed: %s", streamdetails.uri, err)
+            return None
+
+    def _fixed_normalization_gain(self, streamdetails: StreamDetails) -> float:
+        """Return the configured fixed gain in dB for the media type of a stream."""
+        config_key = (
+            CONF_VOLUME_NORMALIZATION_FIXED_GAIN_RADIO
+            if streamdetails.media_type == MediaType.RADIO
+            else CONF_VOLUME_NORMALIZATION_FIXED_GAIN_TRACKS
+        )
+        return round(self.mass.streams.get_config_value(config_key, return_type=float), 2)
+
     def _get_volume_normalization_preference(
         self, streamdetails: StreamDetails
     ) -> VolumeNormalizationMode:
@@ -4610,17 +4698,8 @@ class StreamsAudio:
                 CONF_ENTRY_VOLUME_NORMALIZATION_TARGET.default_value,
             )
         streamdetails.target_loudness = conf_volume_normalization_target
-        volume_normalization_enabled = (
-            mass.config.get_effective_player_queue_config_value(
-                streamdetails.queue_id, CONF_VOLUME_NORMALIZATION, CONF_VALUE_ENABLED
-            )
-            != CONF_VALUE_DISABLED
-        )
-        streamdetails.volume_normalization_mode = get_normalization_mode(
-            self._get_volume_normalization_preference(streamdetails),
-            volume_normalization_enabled,
-            streamdetails,
-            self.mass.streams.source_normalizes_audio(streamdetails),
+        streamdetails.volume_normalization_mode = self._resolve_normalization_mode(
+            streamdetails, queue_item.queue_id
         )
 
         self.logger.debug(

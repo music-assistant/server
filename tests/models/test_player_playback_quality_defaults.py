@@ -157,7 +157,7 @@ DEFAULTS: list[Any] = [
         *[FLAC] * 4,
         id="snapcast_external_server",
     ),
-    pytest.param(SonosPlayer, {}, UNCOMPRESSED, WAV, WAV, MP3, WAV, id="sonos"),
+    pytest.param(SonosPlayer, {}, LOSSLESS, FLAC, FLAC, MP3, WAV, id="sonos"),
     pytest.param(SonosS1Player, {}, UNCOMPRESSED, WAV, WAV, MP3, WAV, id="sonos_s1"),
     pytest.param(
         SqueezelitePlayer,

@@ -23,6 +23,7 @@ from music_assistant.constants import (
 )
 from music_assistant.controllers.streams import StreamsController
 from music_assistant.controllers.streams.audio_buffer import AudioBuffer
+from music_assistant.models.player_protocol import Delivery
 from music_assistant.providers.sonos.player import SonosPlayer
 from tests.providers.sonos.test_cloud_queue import (
     QUEUE_ID,
@@ -141,7 +142,8 @@ def _join_group(player: SonosPlayer) -> MagicMock:
     """
     group_protocol = MagicMock()
     group_protocol.get_shared_stream_url.side_effect = lambda media, protocol: media.uri.replace(
-        ".mp3?", f".{protocol.output_codec.value}?"
+        ".mp3?",
+        f".{protocol.deliverable_codec(protocol.output_codec, (Delivery.STREAM,)).value}?",
     )
     group_protocol.plays_shared_stream.return_value = True
     cast("MagicMock", player.mass).players.get_player.return_value = MagicMock(
@@ -181,7 +183,11 @@ async def test_a_compressed_item_without_an_end_plays_over_the_stream_url(
 
 @pytest.mark.parametrize(
     ("playback_quality", "extension"),
-    [(None, "wav"), ("lossless_uncompressed", "wav"), ("lossless_compressed", "flac")],
+    [
+        (None, "flac/index.m3u8"),
+        ("lossless_uncompressed", "wav"),
+        ("lossless_compressed", "flac/index.m3u8"),
+    ],
 )
 async def test_a_lossless_radio_station_plays_out_of_the_cloud_queue(
     monkeypatch: pytest.MonkeyPatch, playback_quality: str | None, extension: str
@@ -278,13 +284,17 @@ async def test_a_lossless_radio_station_on_a_speaker_in_flow_mode_stays_lossless
     window = await player.build_cloud_queue_window(None)
     assert window.includes_end is True
     assert [x.uri for x in window.items] == [
-        f"{BASE_URL}/single/session-2/{QUEUE_ID}/pos/0/sonos_player.wav"
+        f"{BASE_URL}/single/session-2/{QUEUE_ID}/pos/0/sonos_player.flac/index.m3u8"
     ]
 
 
 @pytest.mark.parametrize(
     ("playback_quality", "extension"),
-    [(None, "wav"), ("lossless_uncompressed", "wav"), ("lossless_compressed", "flac")],
+    [
+        (None, "flac/index.m3u8"),
+        ("lossless_uncompressed", "wav"),
+        ("lossless_compressed", "flac/index.m3u8"),
+    ],
 )
 async def test_a_lossless_queue_in_flow_mode_plays_as_one_cloud_queue_item(
     monkeypatch: pytest.MonkeyPatch, playback_quality: str | None, extension: str
@@ -340,21 +350,22 @@ async def test_a_compressed_live_source_on_the_speaker_itself_plays_its_stream_a
 
 
 @pytest.mark.parametrize(
-    ("playback_quality", "live_source_quality"),
+    ("playback_quality", "live_source_quality", "extension"),
     [
-        (None, None),
-        ("compressed", None),
-        (None, "lossless_uncompressed"),
-        # FLAC is no level for a live source, so following the playback quality falls back
-        ("lossless_compressed", "same_as_playback_quality"),
+        (None, None, "wav"),
+        ("compressed", None, "wav"),
+        (None, "lossless_uncompressed", "wav"),
+        (None, "lossless_compressed", "flac/index.m3u8"),
+        ("lossless_compressed", "same_as_playback_quality", "flac/index.m3u8"),
     ],
 )
 async def test_a_lossless_live_source_on_the_speaker_itself_is_the_one_cloud_queue_item(
     monkeypatch: pytest.MonkeyPatch,
     playback_quality: str | None,
     live_source_quality: str | None,
+    extension: str,
 ) -> None:
-    """A live source goes out as WAV, the only item of a cloud queue under the speaker's id."""
+    """A live source goes out as WAV, or as FLAC in HLS, the only item of a cloud queue."""
     player, group = _make_speaker(
         monkeypatch, playback_quality, live_source_quality=live_source_quality
     )
@@ -375,18 +386,15 @@ async def test_a_lossless_live_source_on_the_speaker_itself_is_the_one_cloud_que
     assert window.wire_ids == [f"stream@{generation}"]
     assert (window.includes_beginning, window.includes_end) == (True, True)
     [item] = window.items
-    assert item.uri == f"{BASE_URL}/source/source-session/line_in/sonos_player.wav"
+    assert item.uri == f"{BASE_URL}/source/source-session/line_in/sonos_player.{extension}"
     assert (item.duration, item.stream_duration) == (None, None)
 
 
-@pytest.mark.parametrize(
-    ("playback_quality", "extension"),
-    [(None, "wav"), ("lossless_uncompressed", "wav"), ("lossless_compressed", "flac")],
-)
+@pytest.mark.parametrize("playback_quality", [None, "lossless_uncompressed", "lossless_compressed"])
 async def test_a_lossless_universal_group_stream_is_the_one_cloud_queue_item(
-    monkeypatch: pytest.MonkeyPatch, playback_quality: str | None, extension: str
+    monkeypatch: pytest.MonkeyPatch, playback_quality: str | None
 ) -> None:
-    """A member plays the stream of its group in its own lossless codec, as a live source."""
+    """A member plays the stream of its group as WAV: it takes FLAC only as HLS, which it is not."""
     player, group = _make_speaker(monkeypatch, playback_quality)
     _join_group(player)
 
@@ -405,7 +413,7 @@ async def test_a_lossless_universal_group_stream_is_the_one_cloud_queue_item(
     assert window.wire_ids == [f"stream@{generation}"]
     assert (window.includes_beginning, window.includes_end) == (True, True)
     [item] = window.items
-    assert item.uri == f"{GROUP_STREAM_URL}.{extension}?player_id=sonos_member"
+    assert item.uri == f"{GROUP_STREAM_URL}.wav?player_id=sonos_member"
     assert (item.duration, item.stream_duration) == (None, None)
 
 
@@ -469,7 +477,7 @@ async def test_a_lossless_track_keeps_its_codec(monkeypatch: pytest.MonkeyPatch)
 
     group.play_stream_url.assert_not_awaited()
     window = await player.build_cloud_queue_window(None)
-    assert window.items[0].uri.endswith(".flac")
+    assert window.items[0].uri.endswith(".flac/index.m3u8")
 
 
 async def test_an_announcement_at_the_compressed_level_plays_out_of_the_cloud_queue(
@@ -527,9 +535,15 @@ async def test_a_track_started_from_a_playing_radio_stream_loads_the_cloud_queue
         # a lossy source goes out as an MP3 file, whatever the playback quality of the speaker
         (None, ContentType.MP3, "mp3", "audio/mpeg", {"canSeek": True}),
         ("lossless_compressed", ContentType.MP3, "mp3", "audio/mpeg", {"canSeek": True}),
-        # a lossless one in the playback quality
-        (None, ContentType.FLAC, "wav", "audio/wav", {"canSeek": True}),
-        ("lossless_compressed", ContentType.FLAC, "flac", "audio/flac", None),
+        # a lossless one in the playback quality: FLAC as an HLS stream, WAV as a file
+        (
+            None,
+            ContentType.FLAC,
+            "flac/index.m3u8",
+            "application/vnd.apple.mpegurl",
+            {"canSeek": True},
+        ),
+        ("lossless_uncompressed", ContentType.FLAC, "wav", "audio/wav", {"canSeek": True}),
     ],
 )
 async def test_an_episode_or_audiobook_in_the_cloud_queue_follows_its_source(
@@ -569,6 +583,25 @@ async def test_an_episode_or_audiobook_in_the_cloud_queue_follows_its_source(
     assert window.items[0].uri.endswith(f"/pos/0/{player.protocol_id}.{extension}")
     assert item["track"]["contentType"] == content_type
     assert item.get("policies") == policies
+
+
+async def test_a_track_goes_out_as_an_hls_stream_by_default(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A speaker gets a track in FLAC as an HLS playlist, which it may seek in."""
+    player, _ = _make_speaker(monkeypatch)
+    _set_queue(player, MediaType.TRACK)
+    queue_item = cast("Any", player.mass.player_queues).items[0]
+    queue_item.media_item = MagicMock(media_type=MediaType.TRACK, uri="library://track/0")
+
+    await player.play_media(_media(MediaType.TRACK))
+    window = await player.build_cloud_queue_window(None)
+    item = _make_cloud_queue()._parse_sonos_queue_item(player, window.items[0], "item0@0")
+
+    assert window.items[0].uri.endswith(f"/pos/0/{player.protocol_id}.flac/index.m3u8")
+    assert item["track"]["contentType"] == "application/vnd.apple.mpegurl"
+    assert item.get("policies") == {"canSeek": True}
+    assert player.is_served_in_parts("item0")
 
 
 async def test_an_episode_that_is_up_next_is_told_as_an_mp3_file_before_its_source_is_open(

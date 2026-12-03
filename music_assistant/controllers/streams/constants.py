@@ -14,21 +14,27 @@ from music_assistant.constants import (
 )
 from music_assistant.helpers.util import get_total_system_memory, meets_memory_target
 
-# What the volume normalization preference falls back to.
+# What the volume normalization preference falls back to: Automatic.
 DEFAULT_VOLUME_NORMALIZATION_MODE: Final = VolumeNormalizationMode.FALLBACK_DYNAMIC
 
-# Modes that are only ever an outcome, never something to ask for: SOURCE is set by a
-# source that levels its own audio and UNKNOWN is what an unrecognised value
-# deserializes to. Neither is offered as a preference, and one that reaches the config
-# anyway is not honoured as one - it would otherwise be handed straight back as the
-# mode to apply, which for SOURCE also means claiming a source levelled the audio.
+# Modes that are only ever an outcome, never something to ask for: DYNAMIC is Automatic
+# playing an item at a gain from an estimate, SOURCE is set by a source that levels its
+# own audio and UNKNOWN is what an unrecognised value deserializes to. None is offered as
+# a preference, and one that reaches the config anyway is not honoured as one - it would
+# otherwise be handed straight back as the mode to apply, which for SOURCE also means
+# claiming a source levelled the audio.
 OUTCOME_ONLY_NORMALIZATION_MODES: Final = (
+    VolumeNormalizationMode.DYNAMIC,
     VolumeNormalizationMode.SOURCE,
     VolumeNormalizationMode.UNKNOWN,
 )
 
 # Ceiling of the limiter that catches peaks a positive normalization gain pushes past full scale.
 NORMALIZATION_LIMITER_CEILING_DB: Final = -2.0
+
+# Seconds the first audio of an item waits at most for its loudness estimate once its buffer is
+# ready. Without the estimate by then, the item starts at the fixed gain.
+LOUDNESS_ESTIMATE_WAIT_SECONDS: Final = 0.25
 
 
 class BufferMode(StrEnum):

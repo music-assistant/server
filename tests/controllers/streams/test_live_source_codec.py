@@ -472,17 +472,18 @@ def test_player_plays_live_sources_uncompressed_by_default(
     assert protocol.default_live_source_quality is PlaybackQuality.LOSSLESS_UNCOMPRESSED
 
 
-def test_sonos_plays_live_sources_as_wav_or_mp3() -> None:
-    """A Sonos speaker plays a live source uncompressed by default, or compressed: never as FLAC."""
+def test_sonos_plays_live_sources_uncompressed_by_default() -> None:
+    """A Sonos speaker plays a live source as WAV unless picked otherwise: FLAC goes as HLS."""
     protocol = SonosPlayer.__new__(SonosPlayer)
     protocol._attr_device_info = DeviceInfo(model="Era 100", manufacturer="Sonos")
 
     assert protocol.live_source_codecs == {
         PlaybackQuality.LOSSLESS_UNCOMPRESSED: ContentType.WAV,
+        PlaybackQuality.LOSSLESS_COMPRESSED: ContentType.FLAC,
         PlaybackQuality.COMPRESSED: ContentType.MP3,
     }
     assert protocol.default_live_source_quality is PlaybackQuality.LOSSLESS_UNCOMPRESSED
-    assert protocol.live_sources_can_follow_playback_quality is False
+    assert protocol.live_sources_can_follow_playback_quality is True
 
 
 @pytest.mark.parametrize(

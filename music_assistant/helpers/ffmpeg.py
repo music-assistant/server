@@ -617,24 +617,18 @@ async def get_ffmpeg_overlay_stream(
 def get_ffmpeg_resample_filter(
     input_format: AudioFormat,
     output_format: AudioFormat,
-    filter_params: Sequence[str | ComplexFilter],
 ) -> str | None:
     """
     Return the resampling and dithering filter required for a format conversion.
 
     :param input_format: Format entering FFmpeg.
     :param output_format: Requested FFmpeg output format.
-    :param filter_params: Filters that run before resampling.
     """
     if input_format.sample_rate == output_format.sample_rate and not (
         input_format.bit_depth > 16 and output_format.bit_depth == 16
     ):
         return None
-    libsoxr_support = get_global_cache_value(CACHE_ATTR_LIBSOXR_PRESENT)
-    # loudnorm and libsoxr cannot be combined due to https://trac.ffmpeg.org/ticket/11323
-    if libsoxr_support and not any(
-        "loudnorm" in value for value in filter_params if isinstance(value, str)
-    ):
+    if get_global_cache_value(CACHE_ATTR_LIBSOXR_PRESENT):
         resample_filter = "aresample=resampler=soxr:precision=30"
     else:
         resample_filter = "aresample=resampler=swr"
@@ -645,7 +639,7 @@ def get_ffmpeg_resample_filter(
     return resample_filter
 
 
-def get_ffmpeg_args(
+def get_ffmpeg_args(  # noqa: PLR0915
     input_format: AudioFormat,
     output_format: AudioFormat,
     filter_params: Sequence[str | ComplexFilter],
@@ -786,6 +780,26 @@ def get_ffmpeg_args(
             "-frame_size",
             "4096",
         ]
+    elif (
+        output_format.content_type == ContentType.MP4
+        and output_format.codec_type == ContentType.FLAC
+    ):
+        # FLAC in fragmented MP4, which the segments of an HLS stream are cut from. The caller
+        # gives the frame size and the length of a fragment
+        output_args += [
+            "-c:a",
+            "flac",
+            "-sample_fmt",
+            "s32" if output_format.bit_depth > 16 else "s16",
+            "-ar",
+            str(output_format.sample_rate),
+            "-compression_level",
+            "0",
+            "-f",
+            "mp4",
+            "-movflags",
+            "+frag_keyframe+empty_moov+default_base_moof",
+        ]
     else:
         raise RuntimeError("Invalid/unsupported output format specified")
 
@@ -798,11 +812,7 @@ def get_ffmpeg_args(
     if channel_filter := _get_channel_conform_filter(input_format.channels, output_format.channels):
         filter_params = [channel_filter, *filter_params]
 
-    if resample_filter := get_ffmpeg_resample_filter(
-        input_format,
-        output_format,
-        filter_params,
-    ):
+    if resample_filter := get_ffmpeg_resample_filter(input_format, output_format):
         filter_params.append(resample_filter)
 
     # a complex fragment brings its own inputs, which must follow the main input

@@ -789,7 +789,12 @@ def _start_request(
     ctrl._ended_item_streams = {}
     ctrl._active_output_streams = 0
     # bind the real helpers: the mocked self would silently swallow them otherwise
-    for helper in ("_requested_item_ids", "_ended_item_ids", "_release_abandoned_item_sources"):
+    for helper in (
+        "_requested_item_ids",
+        "_ended_item_ids",
+        "_release_abandoned_item_sources",
+        "_item_audio_input",
+    ):
         setattr(ctrl, helper, MethodType(getattr(StreamsController, helper), ctrl))
     ctrl.get_crossfade_mode.return_value = CrossfadeMode.DISABLED
     ctrl.serves_as_file.return_value = False

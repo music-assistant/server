@@ -19,7 +19,6 @@ from music_assistant_models.enums import (
     PlayerFeature,
     RepeatMode,
     StreamType,
-    VolumeNormalizationMode,
 )
 from music_assistant_models.errors import AudioError, QueueEmpty
 from music_assistant_models.media_items import AudioFormat
@@ -41,6 +40,7 @@ from music_assistant.controllers.streams.file_stream import (
 from music_assistant.controllers.streams.mixed_track import SMART_FADE_STRETCH, MixedTrack
 from music_assistant.controllers.streams.smart_fades.models import CrossfadeTimingInfo
 from music_assistant.helpers.ffmpeg import check_ffmpeg_version
+from music_assistant.models.player_protocol import PlayerProtocol
 from tests.controllers.streams.test_crossfade_transition import (
     STANDARD_CROSSFADE_DURATION,
     TEST_PCM_FORMAT,
@@ -78,6 +78,17 @@ TRIMMED = 0.2 - 1 / RATE
 TRACK_SECONDS = 12
 # the tracks whose parts are joined: long enough to seek in before a mix starts
 JOIN_SECONDS = 16
+
+
+def _protocol(**attributes: Any) -> MagicMock:
+    """
+    Return a player protocol with the given attributes, which picks its deliveries for real.
+
+    :param attributes: The attributes of the protocol.
+    """
+    protocol = MagicMock(**attributes)
+    protocol.deliveries_for = MethodType(PlayerProtocol.deliveries_for, protocol)
+    return protocol
 
 
 def _tone(seconds: float, seed: int, pcm_format: AudioFormat = PCM_F32) -> bytes:
@@ -138,8 +149,6 @@ class _Rig:
         self.items: dict[str, QueueItem] = {}
         # every read of the decoded audio of a track: the item and the position in it
         self.opened: list[tuple[str, int]] = []
-        # and the volume normalization it was pinned to
-        self.normalization: list[VolumeNormalizationMode | None] = []
         for item_id, pcm in tracks.items():
             duration = len(pcm) // self.buffer_format.pcm_sample_size
             item = QueueItem(
@@ -167,7 +176,7 @@ class _Rig:
             items=list(self.items.values()),
             session_id=SESSION_ID,
         )
-        self.player = MagicMock(
+        self.player = _protocol(
             protocol_id=PLAYER_ID,
             group_members=[],
             fetches_files=True,
@@ -211,17 +220,25 @@ class _Rig:
         ctrl._requested_item_ids.return_value = set()
         ctrl._release_abandoned_item_sources = AsyncMock()
         ctrl._file_streams = FileStreams()
-        ctrl._file_choices = {}
+        ctrl._delivery_choices = {}
         # bind the real methods: the mocked self would silently swallow them otherwise
         for name in (
             "serves_as_file",
-            "_can_be_file",
+            "item_delivery",
+            "_can_deliver",
+            "_can_be_served_in_parts",
             "_fades_into_next_item",
             "_plays_again_with_its_mixes",
             "_fits_in_file",
-            "_file_choice",
+            "_delivery_choice",
+            "_settle_delivery",
+            "_item_codec",
+            "_streams_as_hls",
+            "_goes_out_as_hls",
+            "_item_audio_input",
             "_select_item_crossfade_mode",
             "_serve_file",
+            "_declared_length",
             "_send_file_part",
             "_encode_file",
         ):
@@ -346,7 +363,6 @@ class _Rig:
         if position_ms is None:
             position_ms = int(seek_position * 1000)
         self.opened.append((queue_item.queue_item_id, position_ms))
-        self.normalization.append(kwargs.get("normalization_override"))
         assert queue_item.streamdetails is not None
         return cast(
             "AsyncGenerator[bytes]",
@@ -1251,7 +1267,7 @@ async def test_a_pass_that_is_replaced_before_its_first_step_tells_its_reader() 
     ) -> AsyncGenerator[bytes]:
         opened.append(start_ms)
         if start_ms is None:
-            marks.lead_in_ended(0, 0, None)
+            marks.lead_in_ended(0, 0)
         while True:
             await asyncio.sleep(0)
             yield second
@@ -1334,7 +1350,7 @@ async def test_a_pass_opens_its_stream_once_the_one_it_replaces_has_gone() -> No
         events.append(("opened", start_ms))
         try:
             if start_ms is None:
-                marks.lead_in_ended(0, 0, None)
+                marks.lead_in_ended(0, 0)
             while True:
                 await asyncio.sleep(0)
                 yield second
@@ -1377,7 +1393,7 @@ async def test_a_pass_waits_for_the_one_that_has_the_track_whatever_was_ended_in
         events.append(("opened", start_ms))
         try:
             if start_ms is None:
-                marks.lead_in_ended(0, 0, None)
+                marks.lead_in_ended(0, 0)
             while True:
                 await asyncio.sleep(0)
                 yield second
@@ -1416,11 +1432,8 @@ async def test_a_pass_waits_for_the_one_that_has_the_track_whatever_was_ended_in
 
 
 @bounded
-@pytest.mark.parametrize("pinned", [VolumeNormalizationMode.DYNAMIC, None])
-async def test_a_read_from_the_buffer_has_the_normalization_the_fade_pinned_the_track_to(
-    rig: _Rig, pinned: VolumeNormalizationMode | None
-) -> None:
-    """A part that is read beside or after the pass has the level of the pass."""
+async def test_a_read_from_the_buffer_has_the_audio_of_the_pass(rig: _Rig) -> None:
+    """A part that is read beside or after the pass has the audio the pass had there."""
     rig.ctrl.get_crossfade_mode.return_value = CrossfadeMode.DISABLED
     fade = _tone(1.5, 9, PCM_16)
 
@@ -1434,7 +1447,6 @@ async def test_a_read_from_the_buffer_has_the_normalization_the_fade_pinned_the_
         queue_item_id="b",
         crossfade_mode=CrossfadeMode.VOICE_OVER,
         elapsed_time_offset=2.0,
-        normalization_mode=pinned,
         session_id=SESSION_ID,
     )
 
@@ -1442,8 +1454,6 @@ async def test_a_read_from_the_buffer_has_the_normalization_the_fade_pinned_the_
     _, part = await asyncio.wait_for(rig.fetch("b", f"bytes={rig.offset(3.0)}-"), WAIT)
 
     assert part == body[rig.offset(3.0) :]
-    # the pass that played the track, and the read from its buffer
-    assert rig.normalization == [pinned, pinned]
 
 
 @bounded
@@ -2211,7 +2221,7 @@ async def test_the_held_tail_is_cut_at_exactly_the_fade_window(
     tail_start = len(audio_bytes) - STANDARD_CROSSFADE_DURATION * second
     assert build.await_args.kwargs["fade_out_data"] == audio_bytes[tail_start:]
     assert bytes(output[:tail_start]) == audio_bytes[:tail_start]
-    marks.lead_in_ended.assert_called_once_with(0, 0, None)
+    marks.lead_in_ended.assert_called_once_with(0, 0)
     marks.source_read_out.assert_called_once_with(tail_start)
     await audio._crossfade_handover.pop("queue-1").close()
 

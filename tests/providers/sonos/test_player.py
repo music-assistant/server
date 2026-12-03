@@ -881,7 +881,7 @@ def test_a_lost_connection_is_only_a_warning_on_a_stream(
     player.cloud_queue_id = "queue1"
     player.cloud_queue_item_generation = 3
     mass = cast("MagicMock", player.mass)
-    mass.streams.serves_as_file.return_value = served_as_file
+    mass.streams.serves_in_parts.return_value = served_as_file
     _scheduled_tasks(mass)
 
     with caplog.at_level(logging.DEBUG, logger="test.sonos.player"):
@@ -1873,7 +1873,7 @@ def test_a_speaker_stops_on_a_pause_it_could_not_resume(
     player._player.active_source = "pl0123456789ab"
     mass.player_queues.get.return_value = MagicMock() if queue_playing else None
 
-    with patch.object(SonosPlayer, "_plays_file", return_value=served_as_file):
+    with patch.object(SonosPlayer, "_pauses_in_place", return_value=served_as_file):
         assert player.stops_on_pause is stops
 
 
@@ -1898,12 +1898,12 @@ async def test_pause_pauses_a_speaker_only_in_a_track_it_gets_as_a_file(
     player._config = MagicMock()
     player._config.get_value.return_value = "lossless_uncompressed"
     queue_item = mass.player_queues.get_item.return_value
-    mass.streams.serves_as_file.return_value = served_as_file
+    mass.streams.pauses_in_place.return_value = served_as_file
 
     await player.pause()
 
     mass.player_queues.get_item.assert_called_once_with("pl0123456789ab", "xyz")
-    mass.streams.serves_as_file.assert_called_once_with(player, queue_item)
+    mass.streams.pauses_in_place.assert_called_once_with(player, queue_item)
     if served_as_file:
         group.pause.assert_awaited_once()
         group.stop.assert_not_awaited()
@@ -1944,7 +1944,7 @@ def _speaker_to_pause(
     mass.player_queues.get_item.side_effect = lambda _queue_id, item_id: MagicMock(
         queue_item_id=item_id
     )
-    mass.streams.serves_as_file.side_effect = lambda _player, queue_item: (
+    mass.streams.pauses_in_place.side_effect = lambda _player, queue_item: (
         queue_item.queue_item_id in file_item_ids
     )
     return player, group
@@ -2035,6 +2035,26 @@ def test_a_speaker_fetches_files() -> None:
     assert player.fetches_files is True
 
 
+@pytest.mark.parametrize(
+    ("connected", "flags", "expected"),
+    [
+        (True, {"canSeek": True}, True),
+        (True, {"canSeek": False}, False),
+        (True, {}, False),
+        (False, {"canSeek": True}, False),
+    ],
+)
+def test_a_speaker_seeks_in_a_file_when_it_reports_it_can_seek(
+    connected: bool, flags: dict[str, bool], expected: bool
+) -> None:
+    """Test a speaker seeks in the file it plays by itself only while it says it can seek."""
+    player, _ = _make_player()
+    player.connected = connected
+    cast("MagicMock", player.client.player.group).playback_actions = _actions(flags)
+
+    assert player.can_seek_in_file is expected
+
+
 def test_a_speaker_shows_the_titles_in_a_stream() -> None:
     """Test a radio station a speaker plays as one stream carries its titles by default."""
     player, _ = _make_player()
@@ -2042,11 +2062,11 @@ def test_a_speaker_shows_the_titles_in_a_stream() -> None:
     assert player.shows_stream_titles is True
 
 
-def test_a_speaker_defaults_to_lossless_uncompressed() -> None:
-    """Test a speaker the user picked no playback quality for is streamed lossless, uncompressed."""
+def test_a_speaker_defaults_to_lossless_compressed() -> None:
+    """Test a speaker the user picked no playback quality for gets FLAC, a track as HLS."""
     player, _ = _make_player()
 
-    assert player.default_playback_quality is PlaybackQuality.LOSSLESS_UNCOMPRESSED
+    assert player.default_playback_quality is PlaybackQuality.LOSSLESS_COMPRESSED
 
 
 def test_a_speaker_needs_no_content_length() -> None:

@@ -44,7 +44,7 @@ from music_assistant.helpers.audio import get_mime_type
 from music_assistant.helpers.config_entries import PLAYBACK_TARGET_TYPES
 from music_assistant.helpers.util import TaskManager
 from music_assistant.models.player import DeviceInfo, PlayerMedia
-from music_assistant.models.player_protocol import PlayableFormat, PlayerProtocol
+from music_assistant.models.player_protocol import Delivery, PlayableFormat, PlayerProtocol
 
 from .constants import (
     CONFIG_ENTRY_UGP_NOTE,
@@ -408,6 +408,9 @@ class UniversalGroupPlayer(PlayerProtocol):
         """
         Return the url of the stream of this group in the codec of a member's playback quality.
 
+        A member that takes that codec only in other ways than a stream without a length, as
+        a Sonos speaker takes FLAC only as HLS, gets the stream uncompressed.
+
         :param media: The media a member was asked to play.
         :param protocol: The protocol of the member that plays the media.
         :return: The url, or None for other media, such as the queue of the group itself.
@@ -415,7 +418,8 @@ class UniversalGroupPlayer(PlayerProtocol):
         route = f"/ugp/{self.protocol_id}."
         if not media.uri or route not in media.uri:
             return None
-        codec = protocol.output_codec
+        # the stream of the group is one response without a length
+        codec = protocol.deliverable_codec(protocol.output_codec, (Delivery.STREAM,))
         if codec not in UGP_STREAM_CODECS:
             # a codec the group has no route for, such as ALAC
             return media.uri

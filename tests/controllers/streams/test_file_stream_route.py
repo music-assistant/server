@@ -41,6 +41,7 @@ from music_assistant.controllers.streams.file_stream import (
     mp3_frame_offset,
 )
 from music_assistant.helpers.ffmpeg import check_ffmpeg_version, get_ffmpeg_stream
+from music_assistant.models.player_protocol import PlayerProtocol
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, AsyncIterator, Iterator
@@ -62,6 +63,17 @@ MP3_48K = AudioFormat(content_type=ContentType.MP3, sample_rate=48000, bit_depth
 MP3_BYTES_PER_SECOND = 40000
 # the 49 frames an encode of an MP3 at 44.1 kHz can start on every time: their bytes and time
 MP3_BLOCK_SIZE, MP3_BLOCK_MS = 51200, 1280
+
+
+def _protocol(**attributes: Any) -> MagicMock:
+    """
+    Return a player protocol with the given attributes, which picks its deliveries for real.
+
+    :param attributes: The attributes of the protocol.
+    """
+    protocol = MagicMock(**attributes)
+    protocol.deliveries_for = MethodType(PlayerProtocol.deliveries_for, protocol)
+    return protocol
 
 
 def _tone(seconds: float, pcm_format: AudioFormat = PCM_16) -> bytes:
@@ -203,7 +215,7 @@ class _Rig:
             items=[self.queue_item],
             session_id=SESSION_ID,
         )
-        self.player = MagicMock(
+        self.player = _protocol(
             protocol_id=PLAYER_ID,
             group_members=[],
             fetches_files=True,
@@ -221,21 +233,30 @@ class _Rig:
         ctrl._requested_item_ids.return_value = set()
         ctrl._release_abandoned_item_sources = AsyncMock()
         ctrl._file_streams = FileStreams()
-        ctrl._file_choices = {}
+        ctrl._delivery_choices = {}
         ctrl._lossy_sources = {}
         # bind the real methods: the mocked self would silently swallow them otherwise
         for name in (
             "resolve_stream_url",
             "serves_as_file",
             "stream_url_serves_as_file",
-            "_can_be_file",
+            "item_delivery",
+            "_can_deliver",
+            "_can_be_served_in_parts",
             "_fades_into_next_item",
             "_plays_again_with_its_mixes",
             "_fits_in_file",
-            "_file_choice",
+            "_delivery_choice",
+            "_settle_delivery",
+            "sent_in_parts",
             "_source_is_lossy",
+            "_item_codec",
+            "_streams_as_hls",
+            "_goes_out_as_hls",
+            "_item_audio_input",
             "_select_item_crossfade_mode",
             "_serve_file",
+            "_declared_length",
             "_send_file_part",
             "_encode_file",
             "_log_cut_off",
@@ -479,6 +500,21 @@ async def test_a_head_request_gets_the_length_without_opening_the_track(
     rig.ctrl.audio.claim_item.assert_not_called()
 
 
+@pytest.mark.usefixtures("passthrough_encoder")
+async def test_a_track_went_out_as_a_file_once_its_audio_was_asked_for(rig: _Rig) -> None:
+    """A request for the audio settles that the track went out as a file, for its session only."""
+    await rig.decode()
+
+    await rig.fetch(method="HEAD")
+    assert rig.ctrl.sent_in_parts(QUEUE_ID, ITEM_ID) is False
+
+    await rig.fetch()
+    assert rig.ctrl.sent_in_parts(QUEUE_ID, ITEM_ID) is True
+
+    rig.queue_data.session_id = "sess2"
+    assert rig.ctrl.sent_in_parts(QUEUE_ID, ITEM_ID) is False
+
+
 def _play(rig: _Rig, queue_item: QueueItem) -> None:
     """
     Let the queue of the rig play the given item, and run what the stream hands to the loop.
@@ -545,13 +581,13 @@ async def test_a_file_asked_under_a_group_id_outlives_a_change_of_its_leader(rig
     """
     await rig.decode()
     _play(rig, rig.queue_item)
-    old_leader = MagicMock(
+    old_leader = _protocol(
         protocol_id="old_leader",
         group_members=[],
         fetches_files=True,
         requires_complete_files=False,
     )
-    new_leader = MagicMock(
+    new_leader = _protocol(
         protocol_id="new_leader",
         group_members=[],
         fetches_files=True,

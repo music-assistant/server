@@ -116,6 +116,7 @@ class _Harness:
             "_ended_item_ids",
             "_release_abandoned_item_sources",
             "_select_item_crossfade_mode",
+            "_item_audio_input",
         ):
             setattr(self.ctrl, helper, MethodType(getattr(StreamsController, helper), self.ctrl))
         self.ctrl.get_crossfade_mode.return_value = CrossfadeMode.DISABLED
