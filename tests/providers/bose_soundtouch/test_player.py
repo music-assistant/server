@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+from types import SimpleNamespace
 from typing import cast
 from unittest.mock import AsyncMock, MagicMock
 
@@ -324,4 +325,43 @@ async def test_resume_after_remote_play_yields_to_own_command() -> None:
 
     await protocol._resume_after_remote_play()
 
+    mass.player_queues.resume.assert_not_awaited()
+
+
+async def test_slow_stream_start_is_not_a_remote_press(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A stream start that outlasts the settle time still counts as our own PLAY."""
+    clock = [1000.0]
+    monkeypatch.setattr(player_module, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    avt = _mock_avt(monkeypatch)
+    avt.set_url = AsyncMock()
+    avt.play = AsyncMock()
+    _, protocol, mass, _ = _streaming_protocol()
+    protocol._update_state_from_now_playing(_now_playing(PlayStatus.PAUSE_STATE))
+
+    async def _slow_resolve(*_args: object) -> str:
+        clock[0] += 10
+        return "http://music-assistant/stream"
+
+    mass.streams.resolve_stream_url = AsyncMock(side_effect=_slow_resolve)
+
+    await protocol.play_media(MagicMock())
+    protocol._update_state_from_now_playing(_now_playing(PlayStatus.PLAY_STATE))
+
+    mass.call_later.assert_not_called()
+
+
+async def test_resume_after_remote_play_publishes_settled_pause(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When the remote PLAY settled back on pause, that state is still published."""
+    _, protocol, mass, client = _streaming_protocol()
+    client.get_now_playing = AsyncMock(return_value=_now_playing(PlayStatus.PAUSE_STATE))
+    protocol._remote_play_at = time.monotonic()
+    update_state = MagicMock()
+    monkeypatch.setattr(protocol, "update_state", update_state)
+
+    await protocol._resume_after_remote_play()
+
+    update_state.assert_called()
+    assert protocol._attr_playback_state == PlaybackState.PAUSED
     mass.player_queues.resume.assert_not_awaited()

@@ -242,6 +242,9 @@ class BoseSoundTouchPlayer(PlayerProtocol):
             await self.avt.stop()
             await self.avt.set_url(media)
             await self.avt.play()
+            # a slow start can outlast COMMAND_SETTLE_TIME, so the PLAY it causes must
+            # still count as our own and not as a press on the remote
+            self._last_command_at = time.monotonic()
             self._attr_poll_interval = PLAYBACK_POLL_INTERVAL
 
     async def stop(self) -> None:
@@ -551,6 +554,8 @@ class BoseSoundTouchPlayer(PlayerProtocol):
             except (aiohttp.ClientError, TimeoutError, OSError) as err:
                 self.logger.debug("Failed to refresh state for %s: %s", self.name, err)
                 return
+        # publish the settled state, also when no restart follows (e.g. back on PAUSE)
+        self.update_state()
         if (
             self._attr_playback_state != PlaybackState.PLAYING
             or not self._streams_music_assistant()
