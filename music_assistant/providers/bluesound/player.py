@@ -48,8 +48,6 @@ class BluesoundPlayer(PlayerProtocol):
     """Holds the details of the (discovered) BluOS player."""
 
     _attr_trusts_reported_source = True
-    # BluOS never starts a next track by itself
-    _attr_end_of_item_advance_delay = 0
 
     def __init__(
         self,
@@ -143,11 +141,6 @@ class BluesoundPlayer(PlayerProtocol):
             for level, codec in codecs.items()
             if level != PlaybackQuality.LOSSLESS_COMPRESSED
         }
-
-    @property
-    def default_playback_quality(self) -> PlaybackQuality:
-        """Return lossless uncompressed (WAV), which plays a track as a file."""
-        return PlaybackQuality.LOSSLESS_UNCOMPRESSED
 
     async def setup(self) -> None:
         """Set up the player."""

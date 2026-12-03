@@ -16,6 +16,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from music_assistant.constants import (
+    CONF_BLUESOUND_PLAYBACK_METHOD_MIGRATED,
     CONF_CORE,
     CONF_CROSSFADE_OVERLAY_PLAYBACK_METHOD_MIGRATED,
     CONF_PLAYBACK_METHOD,
@@ -23,6 +24,7 @@ from music_assistant.constants import (
     PlaybackMethod,
 )
 from music_assistant.controllers.config.playback_method_migration import (
+    migrate_bluesound_playback_method,
     migrate_crossfade_overlay_playback_method,
 )
 from music_assistant.controllers.player_queues.constants import CACHE_CATEGORY_PLAYER_QUEUE_STATE
@@ -44,8 +46,9 @@ def _prepare(mass: MusicAssistant, protocols: dict[str, Any], *, crossfade_defau
     """
     mass.config.set(CONF_PLAYER_PROTOCOLS, protocols)
     mass.config.set(f"{CONF_CORE}/player_queues/values/crossfade_enabled", crossfade_default)
-    # the full boot of the fixture already ran (and marked) the step
+    # the full boot of the fixture already ran (and marked) the steps
     mass.config.remove(CONF_CROSSFADE_OVERLAY_PLAYBACK_METHOD_MIGRATED)
+    mass.config.remove(CONF_BLUESOUND_PLAYBACK_METHOD_MIGRATED)
 
 
 def _record(
@@ -575,3 +578,153 @@ async def test_a_failure_leaves_the_marker_for_a_retry(
 
     assert _method(mass, "cast_1") == CONTINUOUS
     assert mass.config.get(CONF_CROSSFADE_OVERLAY_PLAYBACK_METHOD_MIGRATED) is True
+
+
+@pytest.mark.parametrize(
+    ("crossfade_default", "crossfade_override", "expected"),
+    [
+        (True, None, CONTINUOUS),
+        (False, None, None),
+        (True, False, None),
+        (False, True, CONTINUOUS),
+    ],
+    ids=["global default on", "global default off", "pinned off", "pinned on"],
+)
+async def test_a_bluesound_player_with_crossfade_keeps_the_continuous_stream(
+    mass: MusicAssistant, crossfade_default: bool, crossfade_override: Any, expected: Any
+) -> None:
+    """A Bluesound player keeps the continuous stream where its queue has crossfade on."""
+    _prepare(
+        mass,
+        {
+            "blu_1": _record("player_blu", "bluesound--abc", values={"volume": 30}),
+            "sonos_1": _record("player_sonos", "sonos"),
+        },
+        crossfade_default=crossfade_default,
+    )
+    for player_id in ("player_blu", "player_sonos"):
+        await _cache_queue(mass, player_id, _queue_state(crossfade_override=crossfade_override))
+
+    await migrate_bluesound_playback_method(mass)
+
+    assert _method(mass, "blu_1") == expected
+    assert mass.config.get_protocol_value("blu_1", "volume") == 30
+    assert _method(mass, "sonos_1") is None
+    assert mass.config.get(CONF_BLUESOUND_PLAYBACK_METHOD_MIGRATED) is True
+
+
+async def test_a_bluesound_player_without_a_cached_queue_follows_the_global_default(
+    mass: MusicAssistant,
+) -> None:
+    """A Bluesound player whose queue is not cached follows the global crossfade setting."""
+    _prepare(mass, {"blu_1": _record("player_offline", "bluesound")}, crossfade_default=True)
+
+    await migrate_bluesound_playback_method(mass)
+
+    assert _method(mass, "blu_1") == CONTINUOUS
+
+
+async def test_crossfade_of_a_sync_group_keeps_the_continuous_stream_on_bluesound(
+    mass: MusicAssistant,
+) -> None:
+    """A Bluesound member of a sync group with crossfade on keeps the continuous stream."""
+    _prepare(
+        mass,
+        {
+            "blu_1": _record("player_blu", "bluesound"),
+            "group_1": _group("syncgroup_z", ["player_blu"]),
+        },
+        crossfade_default=False,
+    )
+    await _cache_queue(mass, "syncgroup_z", _queue_state(crossfade_override=True))
+
+    await migrate_bluesound_playback_method(mass)
+
+    assert _method(mass, "blu_1") == CONTINUOUS
+
+
+@pytest.mark.parametrize(
+    "stored", [PlaybackMethod.TRACK_BY_TRACK.value, CONTINUOUS, "something else"]
+)
+async def test_a_stored_bluesound_method_is_left_alone(mass: MusicAssistant, stored: str) -> None:
+    """A Bluesound player with a stored playback method keeps it."""
+    _prepare(
+        mass,
+        {"blu_1": _record("player_blu", "bluesound", values={CONF_PLAYBACK_METHOD: stored})},
+        crossfade_default=True,
+    )
+
+    await migrate_bluesound_playback_method(mass)
+
+    assert _method(mass, "blu_1") == stored
+
+
+@pytest.mark.parametrize(
+    "protocols",
+    [
+        "not a mapping",
+        {"blu_1": "not a mapping"},
+        {"blu_1": {"provider": "bluesound"}},
+        {"blu_1": _record(["player_a"], "bluesound")},
+    ],
+    ids=["protocols", "record", "no player", "player not a string"],
+)
+async def test_broken_bluesound_records_are_skipped(mass: MusicAssistant, protocols: Any) -> None:
+    """A record that can not be read is left as it is, and the marker is claimed."""
+    _prepare(mass, {}, crossfade_default=True)
+    mass.config.set(CONF_PLAYER_PROTOCOLS, protocols)
+
+    await migrate_bluesound_playback_method(mass)
+
+    assert mass.config.get(CONF_PLAYER_PROTOCOLS) == protocols
+    assert mass.config.get(CONF_BLUESOUND_PLAYBACK_METHOD_MIGRATED) is True
+
+
+async def test_broken_bluesound_values_are_replaced(mass: MusicAssistant) -> None:
+    """Values that can not be read hold nothing, so the playback method replaces them."""
+    _prepare(
+        mass,
+        {"blu_1": _record("player_blu", "bluesound", values="not a mapping")},
+        crossfade_default=True,
+    )
+
+    await migrate_bluesound_playback_method(mass)
+
+    record = mass.config.get_protocol_record("blu_1")
+    assert record is not None
+    assert record["values"] == {CONF_PLAYBACK_METHOD: CONTINUOUS}
+
+
+async def test_the_bluesound_step_runs_once_and_changes_nothing_a_second_time(
+    mass: MusicAssistant,
+) -> None:
+    """Run again, with or without its marker, the step stores nothing new."""
+    _prepare(mass, {"blu_1": _record("player_blu", "bluesound")}, crossfade_default=True)
+    await migrate_bluesound_playback_method(mass)
+    record_after_first_run = mass.config.get_protocol_record("blu_1")
+
+    mass.config.set(f"{CONF_CORE}/player_queues/values/crossfade_enabled", False)
+    await migrate_bluesound_playback_method(mass)
+    mass.config.remove(CONF_BLUESOUND_PLAYBACK_METHOD_MIGRATED)
+    await migrate_bluesound_playback_method(mass)
+
+    assert mass.config.get_protocol_record("blu_1") == record_after_first_run
+    assert _method(mass, "blu_1") == CONTINUOUS
+
+
+async def test_a_bluesound_failure_leaves_the_marker_for_a_retry(
+    mass: MusicAssistant, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A step that fails never stops the start, and runs again at the next one."""
+    _prepare(mass, {"blu_1": _record("player_blu", "bluesound")}, crossfade_default=True)
+    monkeypatch.setattr(mass.cache, "get_all", AsyncMock(side_effect=RuntimeError("broken")))
+
+    await migrate_bluesound_playback_method(mass)
+
+    assert mass.config.get(CONF_BLUESOUND_PLAYBACK_METHOD_MIGRATED) is None
+    assert _method(mass, "blu_1") is None
+
+    monkeypatch.undo()
+    await migrate_bluesound_playback_method(mass)
+
+    assert _method(mass, "blu_1") == CONTINUOUS
