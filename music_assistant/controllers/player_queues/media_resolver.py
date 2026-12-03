@@ -916,7 +916,7 @@ class MediaResolver:
         albums = await self.mass.music.artists.albums(library_artist.item_id, "library", limit=None)
         return await self._album_tracks_in_turn(albums)
 
-    async def _resolve_media_items(  # noqa: PLR0915
+    async def _resolve_media_items(  # noqa: PLR0913, PLR0915
         self,
         media_item: MediaItemType | ItemMapping | BrowseFolder,
         start_item: str | None = None,
@@ -928,6 +928,7 @@ class MediaResolver:
         artist_tracks: list[Track] | None = None,
         played_copy: tuple[str, str] | None = None,
         start_position: float | None = None,
+        find_album_copy: bool = True,
     ) -> list[ResolvedItem]:
         """
         Resolve/unwrap media items to enqueue, each with the origin it was played from.
@@ -956,6 +957,8 @@ class MediaResolver:
             names.
         :param start_position: Position in seconds to start an audiobook or episode at, or the
             episode a podcast resolves to, instead of its resume position.
+        :param find_album_copy: Play an album its own sources can not play from another
+            streaming service, see _resolve_album.
         """
         # resolve Itemmapping to full media item
         if isinstance(media_item, ItemMapping):
@@ -996,6 +999,7 @@ class MediaResolver:
                 sort_field,
                 sort_direction,
                 keep_preceding_items,
+                find_copy=find_album_copy,
             )
         if media_item.media_type == MediaType.GENRE:
             media_item = cast("Genre", media_item)
@@ -1094,7 +1098,11 @@ class MediaResolver:
             try:
                 # recursively resolve every child, so a folder of podcast episodes or
                 # radio stations plays just like a folder of tracks
-                resolved = await self._resolve_media_items(item, userid=userid, queue_id=queue_id)
+                # an album in the folder is not searched for on other services, which would
+                # cost a search per album
+                resolved = await self._resolve_media_items(
+                    item, userid=userid, queue_id=queue_id, find_album_copy=False
+                )
             except MediaNotFoundError:
                 # best-effort: skip child items/subfolders that are empty or unreachable
                 # so a single bad entry does not abort playback of the whole folder
@@ -1127,6 +1135,7 @@ class MediaResolver:
         sort_field: SortField | None,
         sort_direction: SortDirection | None,
         keep_preceding_items: bool,
+        find_copy: bool = True,
     ) -> list[ResolvedItem]:
         """
         Resolve an album to its tracks, each pinned to its copy on the one source it plays from.
@@ -1146,19 +1155,47 @@ class MediaResolver:
         :param sort_direction: Sort direction, the field's default when omitted.
         :param keep_preceding_items: Move the tracks before start_item behind the rest instead
             of dropping them, so the full album is returned with start_item first.
+        :param find_copy: Link an album its own sources give as unplayable to the same album on
+            another streaming service, and play it from there.
         """
         self.logger.info(
             "Fetching tracks to play for album %s",
             album.name,
         )
+        library_tracks_only = self._album_library_tracks_only()
         listing = await self.mass.music.albums.playback_listing(
             album.item_id,
             album.provider,
-            in_library_only=self._album_library_tracks_only(),
+            in_library_only=library_tracks_only,
             sort_field=sort_field,
             sort_direction=sort_direction,
         )
         tracks = [track for track in listing.tracks if track.available]
+        if (
+            find_copy
+            and not tracks
+            # only the full listing assembles the sources a linked copy is played from
+            and not library_tracks_only
+            and self._given_as_unplayable(album, listing)
+        ):
+            user = await self.mass.webserver.auth.get_user(userid) if userid else None
+            allowed, preferred, _ = playback_sources_for(self.mass, user)
+            if await self.mass.music.albums.link_playable_copy(album, allowed, preferred):
+                self.logger.info(
+                    "No source of album %s can play it, playing it from another service",
+                    album.name,
+                )
+                # the start track is an entry of the source that can not play it
+                return await self._resolve_album(
+                    album,
+                    None,
+                    userid,
+                    queue_id,
+                    sort_field,
+                    sort_direction,
+                    keep_preceding_items,
+                    find_copy=False,
+                )
         source, served = await self._album_source(listing, tracks, userid, queue_id)
         if source is not None:
             self.logger.debug("Playing album %s from %s", album.name, source)
@@ -1394,6 +1431,24 @@ class MediaResolver:
         if item.provider == "library":
             return None
         return (item.provider, item.item_id)
+
+    @staticmethod
+    def _given_as_unplayable(album: Album, listing: AlbumListing) -> bool:
+        """
+        Return whether an album's own sources give it, or every track it lists, as unplayable.
+
+        :param album: The album played.
+        :param listing: The album's playback listing.
+        """
+
+        # an item also counts as unavailable while its source is not loaded; only the mappings'
+        # own flags say whether the source gives it as unplayable
+        def _unplayable(item: Album | Track) -> bool:
+            return not any(mapping.available for mapping in item.provider_mappings)
+
+        return _unplayable(album) or (
+            bool(listing.tracks) and all(_unplayable(track) for track in listing.tracks)
+        )
 
     @staticmethod
     def _pinned_origin(copy: tuple[str, str] | None) -> QueueItemOrigin | None:
