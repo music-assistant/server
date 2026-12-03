@@ -324,6 +324,17 @@ class AudioAnalysisProvider(Provider):
             self, session_id, stream_metadata
         )
 
+    def running_loudness(self, session_id: str) -> tuple[float, float] | None:
+        """
+        Return the loudness of the audio measured so far in a session.
+
+        Only a provider that measures loudness reports it; the default reports nothing.
+
+        :param session_id: The analysis session ID.
+        :returns: The integrated loudness in LUFS and the seconds of audio it covers, or None.
+        """
+        return None
+
     async def cancel(self, session_id: str) -> None:
         """Cancel an in-progress analysis session."""
         self._sessions.pop(session_id, None)

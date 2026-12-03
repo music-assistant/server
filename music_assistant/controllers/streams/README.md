@@ -64,7 +64,7 @@ controllers/streams/
   audio_buffer.py      - AudioBuffer: in-memory PCM audio buffering with seek support
   file_stream.py       - FileStream: a track as a WAV or MP3 file with a declared length, for players that fetch files
   mixed_track.py       - MixedTrack: the stream of a track with the mixes it starts and ends with, kept so a file can be cut from it
-  item_gain.py         - ItemGains: the gain an item plays at with Automatic volume normalization when it has no loudness value of its own
+  item_gain.py         - ItemGain, GainStage, ItemGains: the gain an item plays at with Automatic volume normalization when it has no loudness value of its own, and the stage that applies it
   audio_analysis.py    - AudioAnalysisController: analysis storage (audio_analysis.db) and scheduling
   audio_analysis_codec.py - Packed on-disk format of an analysis record (JSON header plus binary array payload)
   audio_analysis_database.py - AudioAnalysisDatabaseMixin: connection, schema version and quarantine of audio_analysis.db
@@ -214,7 +214,8 @@ Every candidate carries a short reason ("pinned", "own account", "hi-res 96/24",
 ```
 Music Provider -> get_media_stream() -> FFmpeg (decode to raw PCM)
     -> AudioBuffer (raw PCM storage, analysis providers read it here)
-    -> buffer.get_stream() -> Optional: FFmpeg (volume normalization, limiter after a positive gain, speed, fade-in)
+    -> buffer.get_stream() -> Optional: gain stage (Automatic volume normalization of an item on an estimate)
+    -> Optional: FFmpeg (volume normalization, limiter after a positive gain, speed, fade-in)
     -> Optional: Smart Fades (crossfade mixing between tracks)
     -> FFmpeg (encode to output format with player-specific DSP)
     -> HTTP Response / Direct PCM stream
@@ -338,7 +339,9 @@ A provider can report what plays in a live source or on a radio station with `Au
 ### Volume Normalization
 - The method is set per media type (`volume_normalization_tracks`, which podcast episodes and audiobooks follow too, and `volume_normalization_radio`); a queue can switch normalization off. `get_normalization_mode()` resolves it per stream to the mode that is applied
 - Automatic (`fallback_dynamic`, the default) plays an item with a loudness value of its own (measured, from tags or from its provider) at the gain that value asks for, like Measured loudness (`MEASUREMENT_ONLY`). An item without one plays at a single gain chosen before its first sample (`DYNAMIC`): from a measurement that finished ahead in the buffer, else from `get_related_loudness()` for the copy of the item that supplies the audio (looked up while the buffer gets ready, and waited for at most `LOUDNESS_ESTIMATE_WAIT_SECONDS` after that, so a busy analysis database never holds up the first audio), else at the configured fixed gain of its media type
-- That gain is kept in `ItemGains` (`item_gain.py`), keyed on the item's stream details, and every stream of the item plays at it: a seek, a resume, another reader of the same item, the fade into a track and its own audio after the fade. A measurement that finishes while the item plays does not change it. It ends with the stream details: when they are replaced (expired, or another copy of the item chosen), the next stream chooses a gain again, from what is known by then
+- That gain is an `ItemGain` (`item_gain.py`): a function of the position in the item, kept in `ItemGains` keyed on the item's stream details. Every stream of the item gets the same gain at the same position: a seek, a resume, another reader of the same item, a part of a file read again, the fade into a track and its own audio after the fade. It ends with the stream details: when they are replaced (expired, or another copy of the item chosen), the next stream chooses a gain again, from what is known by then. A station's rolling buffer counts positions from its own start, so a new one plays on at the gain the station reached
+- The gain may get one slow correction while the item plays (`NORMALIZATION_CORRECTION_RATE_DB` per second), always from the first second no reader has had yet, so audio once sent never changes: either way once the whole item (or the first 10 minutes) is measured; for music down only, once a minute of it measures more than `NORMALIZATION_CORRECTION_MIN_DB` louder than the estimate (a running measurement reads low early on and would turn quiet intros up); for a station, an episode or an audiobook either way after 45 seconds beyond that margin. The running value comes from the loudness provider (`AudioAnalysisProvider.running_loudness()`), read from ebur128's frame log, of which only the latest value is kept. A correction stays at 0 dB or below for an item that started without the limiter
+- `GainStage` applies the gain to each whole second it reads from the buffer, before a seek trims it, and hands 32-bit float PCM on to the filters. It is checked for a correction before each second. An item with a loudness value of its own keeps the static `volume=` filter
 - Fixed gain and the fallback of Fallback fixed gain read `volume_normalization_fixed_gain_radio` for radio and `volume_normalization_fixed_gain_tracks` for everything else
 - A positive gain is followed by a limiter (`NORMALIZATION_LIMITER_CEILING_DB`), unless the player's DSP runs and owns the limiting
 

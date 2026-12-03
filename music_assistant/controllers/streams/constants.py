@@ -36,6 +36,18 @@ NORMALIZATION_LIMITER_CEILING_DB: Final = -2.0
 # ready. Without the estimate by then, the item starts at the fixed gain.
 LOUDNESS_ESTIMATE_WAIT_SECONDS: Final = 0.25
 
+# The one correction Automatic volume normalization may make to the gain of an item while it
+# plays: how fast it moves the gain, in dB per second of audio.
+NORMALIZATION_CORRECTION_RATE_DB: Final = 0.2
+# How far the running loudness measurement must be off the estimate before it corrects the gain.
+NORMALIZATION_CORRECTION_MIN_DB: Final = 1.5
+# Seconds of music measured before the running measurement may turn the gain down. It reads
+# too low in the first minute, so it never turns music up.
+NORMALIZATION_CORRECTION_MUSIC_SECONDS: Final = 60
+# Seconds of a station, an episode or an audiobook measured before the running measurement may
+# correct the gain, either way.
+NORMALIZATION_CORRECTION_SPOKEN_SECONDS: Final = 45
+
 
 class BufferMode(StrEnum):
     """Buffer mode determines buffer behavior."""
