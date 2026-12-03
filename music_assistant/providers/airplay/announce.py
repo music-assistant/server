@@ -38,6 +38,13 @@ from typing import TYPE_CHECKING, cast
 from music_assistant_models.enums import ContentType
 from music_assistant_models.errors import PlayerCommandFailed
 
+from music_assistant.helpers.announcements import (
+    announcement_volume_around_clip,
+    announcement_volume_levels,
+    restore_announcement_volume,
+    shared_announcement_instant,
+)
+
 from .constants import (
     AIRPLAY_ANNOUNCE_AT_MARGIN_MS,
     AIRPLAY_ANNOUNCE_DONE_TIMEOUT_MS,
@@ -362,22 +369,18 @@ def _resolve_announce_instant(
             player.mass.timeline_clock,
         )
     provider = cast("AirPlayProvider", player.provider)
-    plans = provider._announce_plans
-    now_ms = int(cli_clock_time(player.mass.timeline_clock) * 1000)
-    # prune settled plans so the registry cannot grow with announcement history
-    for key in [key for key, at_ms in plans.items() if at_ms <= now_ms]:
-        del plans[key]
-    plan_key = (group_entity, render_key)
-    if (at_unix_ms := plans.get(plan_key)) is not None:
-        return at_unix_ms
-    # the instant must clear EVERY session member's span: the sibling calls of
-    # a group fan-out reuse it for their own members
-    at_unix_ms = _shared_announce_instant(
-        (member.stream for member in session_members if member.stream is not None),
-        player.mass.timeline_clock,
+    return shared_announcement_instant(
+        provider._announce_plans,
+        group_entity,
+        render_key,
+        int(cli_clock_time(player.mass.timeline_clock) * 1000),
+        # the instant must clear EVERY session member's span: the sibling calls of
+        # a group fan-out reuse it for their own members
+        lambda: _shared_announce_instant(
+            (member.stream for member in session_members if member.stream is not None),
+            player.mass.timeline_clock,
+        ),
     )
-    plans[plan_key] = at_unix_ms
-    return at_unix_ms
 
 
 def _shared_announce_instant(streams: Iterable[AirPlayStream], clock: TimelineClock) -> int:
@@ -446,18 +449,13 @@ def _member_duck_db(member: AirPlayPlayer, volume_level: int | None) -> float:
     bed to ride up with the clip.
     """
     duck_db = float(AIRPLAY_ANNOUNCE_DUCK_DB)
-    if volume_level is None:
-        return duck_db
-    if (target := _volume_target(member)) is None:
-        return duck_db
-    if (prev_volume := target.volume_level) is None:
-        return duck_db
     # the levels are logical, and the volume limits configured on the target decide
     # what they land on: the device levels are what the rise is actually made of
-    scale = member.mass.players.scale_volume_to_device
-    bump_db = (
-        scale(target.player_id, volume_level) - scale(target.player_id, prev_volume)
-    ) * AIRPLAY_VOLUME_DB_PER_POINT
+    levels = announcement_volume_levels(member.mass, _volume_target(member), volume_level)
+    if levels is None:
+        return duck_db
+    prev_level, announce_level = levels
+    bump_db = (announce_level - prev_level) * AIRPLAY_VOLUME_DB_PER_POINT
     return min(0.0, max(-60.0, duck_db - bump_db))
 
 
@@ -484,43 +482,17 @@ async def _volume_around_clip(
     :param bumped: Mapping that tracks which players still need restoring.
     """
     clock = player.mass.timeline_clock
-    await _hold_until(lead_in_unix_ms + AIRPLAY_ANNOUNCE_VOLUME_BUMP_DELAY_MS, clock)
-    await _apply_announcement_volume(armed, volume_level, bumped)
-    await _hold_until(content_end_unix_ms + AIRPLAY_ANNOUNCE_VOLUME_RESTORE_PAD_MS, clock)
-    await _restore_announcement_volume(player, bumped)
-
-
-async def _apply_announcement_volume(
-    members: list[AirPlayPlayer], volume_level: int, bumped: dict[str, int]
-) -> None:
-    """
-    Put every member on the announcement volume.
-
-    :param members: The members playing the clip.
-    :param volume_level: The announcement volume level.
-    :param bumped: Mapping that is filled in-place with the previous level per player
-        id, so the caller restores exactly what was changed even if this call fails.
-    """
-    targets: list[Player] = []
-    for member in members:
-        if (target := _volume_target(member)) is None:
-            continue
-        prev_volume = target.volume_level
-        if prev_volume is None or prev_volume == volume_level or target.player_id in bumped:
-            continue
-        bumped[target.player_id] = prev_volume
-        targets.append(target)
-    # the command travels through the controller so it lands on the control that owns
-    # the output, on that control's own scale
-    results = await asyncio.gather(
-        *[target.mass.players.cmd_volume_set(target.player_id, volume_level) for target in targets],
-        return_exceptions=True,
+    await announcement_volume_around_clip(
+        player.mass,
+        # resolved when the volume is raised: a member can lose its player before that
+        (target for member in armed if (target := _volume_target(member)) is not None),
+        volume_level,
+        bumped,
+        lambda unix_ms: _hold_until(unix_ms, clock),
+        lead_in_unix_ms + AIRPLAY_ANNOUNCE_VOLUME_BUMP_DELAY_MS,
+        content_end_unix_ms + AIRPLAY_ANNOUNCE_VOLUME_RESTORE_PAD_MS,
+        player.logger,
     )
-    for target, result in zip(targets, results, strict=True):
-        if isinstance(result, BaseException):
-            target.logger.warning(
-                "Could not set the announcement volume on %s: %r", target.name, result
-            )
 
 
 async def _restore_announcement_volume(player: AirPlayPlayer, bumped: dict[str, int]) -> None:
@@ -533,15 +505,7 @@ async def _restore_announcement_volume(player: AirPlayPlayer, bumped: dict[str, 
     :param player: The player the announcement targets.
     :param bumped: The level each player carried before the announcement.
     """
-    for player_id in list(bumped):
-        try:
-            await player.mass.players.cmd_volume_set(player_id, bumped[player_id])
-        except Exception as err:  # noqa: BLE001 - a failing player must not stop restoring the others
-            player.logger.warning(
-                "Could not restore the volume of %s after the announcement: %r", player_id, err
-            )
-            continue
-        del bumped[player_id]
+    await restore_announcement_volume(player.mass, bumped, player.logger)
 
 
 async def _hold_until(unix_ms: float, clock: TimelineClock) -> None:
