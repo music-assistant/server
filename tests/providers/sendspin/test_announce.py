@@ -188,8 +188,16 @@ def _announce_on_group(mass: MagicMock, *players: MagicMock, group_id: str = "gr
     )
 
 
-def _announcement() -> PlayerMedia:
-    return PlayerMedia(uri="http://mass.local/announcement.mp3", custom_data=dict(ANNOUNCE_DATA))
+def _announcement(group_id: str | None = None) -> PlayerMedia:
+    """
+    Build the announcement a player is asked to play.
+
+    :param group_id: The group player that announces, for a call to one of its members.
+    """
+    custom_data: dict[str, Any] = dict(ANNOUNCE_DATA)
+    if group_id is not None:
+        custom_data["group_player_id"] = group_id
+    return PlayerMedia(uri="http://mass.local/announcement.mp3", custom_data=custom_data)
 
 
 def _record_timeline(
@@ -448,8 +456,8 @@ async def test_members_of_a_group_share_one_mix_and_keep_their_own_volume(
     events = _record_timeline(monkeypatch, mass)
 
     await asyncio.gather(
-        announce.play_announcement(near, _announcement(), 50),
-        announce.play_announcement(far, _announcement(), 50),
+        announce.play_announcement(near, _announcement("grp"), 50),
+        announce.play_announcement(far, _announcement("grp"), 50),
     )
 
     (overlay,) = session.overlays
@@ -483,13 +491,31 @@ async def test_sessions_of_one_group_start_at_one_instant(
     _record_timeline(monkeypatch, mass)
 
     await asyncio.gather(
-        announce.play_announcement(one, _announcement(), None),
-        announce.play_announcement(two, _announcement(), None),
+        announce.play_announcement(one, _announcement("grp"), None),
+        announce.play_announcement(two, _announcement("grp"), None),
     )
 
     # the session that needs the most lead decides for both
     assert quick.overlays[0].not_before_us == slow.earliest_us
     assert slow.overlays[0].not_before_us == slow.earliest_us
+
+
+async def test_call_that_names_no_group_is_not_the_announcement_of_the_group(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The same clip asked for on a member itself is another announcement than its group's."""
+    session = _FakeSession()
+    mass = _mass(_render())
+    one = _make_player("one", session, mass, _provider())
+    # its group player announces the very same audio
+    _announce_on_group(mass, one)
+    _record_timeline(monkeypatch, mass)
+
+    await announce.play_announcement(one, _announcement(), None)
+    await announce.play_announcement(one, _announcement("grp"), None)
+
+    # the call for the group played too: the one before it did not stand in for it
+    assert len(session.overlays) == 2
 
 
 async def test_group_is_mixed_into_all_of_its_sessions_or_none() -> None:
@@ -504,7 +530,7 @@ async def test_group_is_mixed_into_all_of_its_sessions_or_none() -> None:
 
     for member in (one, two):
         with pytest.raises(NativeAnnouncementUnavailable, match="not every player of its group"):
-            await asyncio.wait_for(announce.play_announcement(member, _announcement(), 50), 1)
+            await asyncio.wait_for(announce.play_announcement(member, _announcement("grp"), 50), 1)
 
     assert quick.overlays == []
     assert slow.overlays == []
@@ -522,10 +548,10 @@ async def test_group_is_asked_once_whether_its_sessions_take_the_mix() -> None:
     _announce_on_group(mass, one, two)
 
     with pytest.raises(NativeAnnouncementUnavailable):
-        await asyncio.wait_for(announce.play_announcement(one, _announcement(), 50), 1)
+        await asyncio.wait_for(announce.play_announcement(one, _announcement("grp"), 50), 1)
     slow.mixable = True
     with pytest.raises(NativeAnnouncementUnavailable):
-        await asyncio.wait_for(announce.play_announcement(two, _announcement(), 50), 1)
+        await asyncio.wait_for(announce.play_announcement(two, _announcement("grp"), 50), 1)
 
     assert slow.overlays == []
 
@@ -539,7 +565,7 @@ async def test_member_whose_session_plays_nothing_for_the_group_hands_back(
     provider = _provider()
     one, two = _make_group(session, mass, provider, "one", "two")
     _record_timeline(monkeypatch, mass)
-    await announce.play_announcement(one, _announcement(), 50)
+    await announce.play_announcement(one, _announcement("grp"), 50)
 
     # it moved to a session of its own since the first call came
     elsewhere = _FakeSession("elsewhere")
@@ -547,7 +573,7 @@ async def test_member_whose_session_plays_nothing_for_the_group_hands_back(
     two.session_players = MagicMock(return_value=[two])
 
     with pytest.raises(NativeAnnouncementUnavailable, match="not every player of its group"):
-        await announce.play_announcement(two, _announcement(), 50)
+        await announce.play_announcement(two, _announcement("grp"), 50)
     assert elsewhere.overlays == []
 
 
@@ -665,9 +691,9 @@ async def test_member_whose_call_comes_after_the_mix_failed_is_handed_back_too()
     one, late = _make_group(session, mass, _provider(), "one", "late")
 
     with pytest.raises(NativeAnnouncementUnavailable):
-        await announce.play_announcement(one, _announcement(), 50)
+        await announce.play_announcement(one, _announcement("grp"), 50)
     with pytest.raises(NativeAnnouncementUnavailable):
-        await announce.play_announcement(late, _announcement(), 50)
+        await announce.play_announcement(late, _announcement("grp"), 50)
 
     assert len(session.overlays) == 1
 
@@ -764,8 +790,8 @@ async def test_cancelled_call_leaves_the_announcement_to_the_other_players(
     mass = _mass(_render())
     one, two = _make_group(session, mass, _provider(), "one", "two")
     events = _record_timeline(monkeypatch, mass)
-    cancelled = asyncio.create_task(announce.play_announcement(one, _announcement(), 50))
-    waiting = asyncio.create_task(announce.play_announcement(two, _announcement(), 50))
+    cancelled = asyncio.create_task(announce.play_announcement(one, _announcement("grp"), 50))
+    waiting = asyncio.create_task(announce.play_announcement(two, _announcement("grp"), 50))
     for _ in range(20):
         await asyncio.sleep(0)
     (overlay,) = session.overlays
@@ -791,8 +817,8 @@ async def test_call_that_comes_after_the_announcement_played_does_not_play_it_ag
     one, late = _make_group(session, mass, _provider(), "one", "late")
     events = _record_timeline(monkeypatch, mass)
 
-    await announce.play_announcement(one, _announcement(), 50)
-    await announce.play_announcement(late, _announcement(), 50)
+    await announce.play_announcement(one, _announcement("grp"), 50)
+    await announce.play_announcement(late, _announcement("grp"), 50)
 
     assert len(session.overlays) == 1
     assert {player_id for kind, player_id, _ in events if kind == "volume"} == {"pl_one"}
@@ -807,13 +833,13 @@ async def test_call_that_comes_while_the_clip_plays_joins_it() -> None:
     one.player.volume_level = 20
     late.player.volume_level = 45
 
-    first = asyncio.create_task(announce.play_announcement(one, _announcement(), 50))
+    first = asyncio.create_task(announce.play_announcement(one, _announcement("grp"), 50))
     for _ in range(20):
         await asyncio.sleep(0)
     now_us = START_US + 1_000_000
     # no other announcement could start now, which is nothing to the one that plays
     session.mixable = False
-    joined = asyncio.create_task(announce.play_announcement(late, _announcement(), 50))
+    joined = asyncio.create_task(announce.play_announcement(late, _announcement("grp"), 50))
     await asyncio.sleep(0.25)
 
     (overlay,) = session.overlays
@@ -865,8 +891,8 @@ async def test_group_that_announces_the_same_clip_again_plays_it_again(
     one, two = _make_group(session, mass, _provider(), "one", "two")
     _record_timeline(monkeypatch, mass)
 
-    await announce.play_announcement(one, _announcement(), None)
-    await announce.play_announcement(two, _announcement(), None)
+    await announce.play_announcement(one, _announcement("grp"), None)
+    await announce.play_announcement(two, _announcement("grp"), None)
     assert len(session.overlays) == 1
 
     # the group announces again: the same audio, registered anew
@@ -874,8 +900,8 @@ async def test_group_that_announces_the_same_clip_again_plays_it_again(
     mass.streams.announcement_renderer.get_for_player = MagicMock(
         side_effect=lambda player_id: again if player_id == "grp" else None
     )
-    await announce.play_announcement(one, _announcement(), None)
-    await announce.play_announcement(two, _announcement(), None)
+    await announce.play_announcement(one, _announcement("grp"), None)
+    await announce.play_announcement(two, _announcement("grp"), None)
 
     assert len(session.overlays) == 2
     assert len(one.provider.group_announcements) == 1

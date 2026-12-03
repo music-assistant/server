@@ -20,6 +20,7 @@ from aiosendspin.server.push_stream import MAIN_CHANNEL
 from music_assistant_models.enums import ContentType, PlayerFeature
 from music_assistant_models.media_items.audio_format import AudioFormat
 
+from music_assistant.constants import PlaybackMethod
 from music_assistant.helpers.announcements import (
     ANNOUNCEMENT_DUCK_DB,
     ANNOUNCEMENT_DUCK_LEAD_S,
@@ -31,7 +32,7 @@ from music_assistant.providers.sendspin.announce_overlay import (
     DUCK_RAMP_S,
     AnnouncementOverlay,
 )
-from music_assistant.providers.sendspin.playback import SendspinPlaybackSession
+from music_assistant.providers.sendspin.playback import SendspinPlaybackSession, _PipelineConfig
 from music_assistant.providers.sendspin.player import SendspinPlayer
 from tests.providers.sendspin import test_per_track_playback as per_track
 from tests.providers.sendspin.test_dsp_channel_alignment import (
@@ -603,6 +604,79 @@ async def test_member_dsp_that_starts_over_first_takes_the_audio_before_the_cut(
         np.testing.assert_array_equal(dsp, main[: len(dsp)])
     finally:
         await harness.close()
+
+
+async def test_member_dsp_that_was_flushed_takes_the_audio_that_is_sent_again(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A player with DSP also gets an announcement that comes when its DSP was flushed."""
+    harness = _MixHarness(monkeypatch, dsp_ids={LEADER_ID})
+    session = harness.session
+    slices = 40
+    try:
+        await harness.start(source_limit=slices)
+        for _ in range(200):
+            if len(harness.timeline()[1]) == slices * SLICE_FRAMES:
+                break
+            harness.commit_permits.release()
+            await harness.settle()
+        assert harness.dsp_channel is not None
+        # As the producer leaves the member DSP when nothing follows the last item: all
+        # of its audio went out, and its processes are gone until more audio is queued.
+        await session._restart_member_pipelines()
+        assert not session._member_pipelines
+        overlay = _overlay()
+
+        assert session.mix_announcement(overlay)
+        started = asyncio.ensure_future(overlay.wait_started())
+        for _ in range(200):
+            harness.commit_permits.release()
+            await harness.settle()
+            # until the audio from the cut on went out again
+            if started.done() and len(harness.timeline()[1]) == slices * SLICE_FRAMES:
+                break
+
+        start_us = await asyncio.wait_for(started, 1)
+        assert start_us is not None
+        first_us, main = harness.timeline()
+        _, dsp = harness.timeline(harness.dsp_channel)
+        start = (start_us - first_us) * SAMPLE_RATE // 1_000_000
+        np.testing.assert_allclose(
+            main[start : start + OVERLAY_FRAMES],
+            _expected_mix(_music(start, OVERLAY_FRAMES)),
+            atol=1e-6,
+        )
+        assert len(dsp) == len(main)
+        np.testing.assert_array_equal(dsp, main)
+    finally:
+        await harness.close()
+
+
+async def test_dsp_channel_keeps_its_audio_for_a_cut_whatever_the_playback_method(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The audio a player with DSP was sent can be replaced, also in a continuous stream."""
+    media = per_track._media("item-1")
+    player = per_track._player()
+    # what a player has while legacy clients are allowed, which is the default
+    player.playback_methods = {PlaybackMethod.CONTINUOUS}
+    player._attr_current_media = media
+    player.mass.streams.get_stream.side_effect = lambda *_args, **_kwargs: per_track._chunks(3)
+    session, push_stream = per_track._session(monkeypatch, player)
+    monkeypatch.setattr(
+        session,
+        "_read_pipeline_config",
+        lambda _player_id: _PipelineConfig(requires_transform=True, filter_params=("volume=1.0",)),
+    )
+    monkeypatch.setattr(
+        session, "_create_member_ffmpeg", lambda _params: _FifoFFMpeg(None, yielding_writes=False)
+    )
+
+    await asyncio.wait_for(session._run_playback(media), 5)
+
+    dsp_channels = {channel_id for channel_id, _rate in push_stream.prepared} - {MAIN_CHANNEL}
+    assert len(dsp_channels) == 1
+    assert push_stream.pcm_cached_channels == dsp_channels
 
 
 async def test_member_dsp_settles_on_a_second_of_audio_in_the_format_it_runs_in(

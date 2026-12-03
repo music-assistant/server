@@ -314,9 +314,11 @@ clip as a stream.
   processes start over and take the queued audio again, in order with what the producer
   feeds them. A filter that starts over without the audio before it clicks, so they first
   take the last second of audio before the cut, and what they make of that is dropped. A
-  live source (radio, line-in, Spotify Connect) has nothing sent ahead to replace: the
-  clip starts with the audio that is sent next. A clip that runs past the last audio plays
-  out over silence.
+  cut needs the audio of every channel as it was sent, so the stream keeps that for the
+  channel of each player with DSP too, whatever the playback method: about as much as is
+  sent ahead (30 seconds), as for the main channel. A live source (radio, line-in,
+  Spotify Connect) has nothing sent ahead to replace: the clip starts with the audio that
+  is sent next. A clip that runs past the last audio plays out over silence.
 - **Audio that cannot be replaced.** A client that changes format with the next item only
   takes a cut from that item on, and audio in a format the session had before is not sent
   again, so the clip can only start with that item then. An announcement has to be heard
@@ -324,13 +326,14 @@ clip as a stream.
   session does not mix it in and the players controller plays the announcement.
 - **Which session.** One mix is heard on every player of a session. So an announcement is
   mixed in for a player that plays alone, and for the members of a group player that
-  announces: those calls share the overlay of their session, and sessions that play for
-  one group start at one planned instant. A group gets the mix on all its members or on
-  none: the first call finds out whether every session that plays for the group can take
-  it, and when one cannot, every call hands the announcement back, so the group plays it
-  itself and in step. A call that comes later, also after the clip started or ended, only
-  takes part in what its session has for the announcement. A player addressed alone while
-  it plays with others is not mixed in.
+  announces: those calls name the group player, share the overlay of their session, and
+  sessions that play for one group start at one planned instant. The same clip asked for
+  on a member itself is an announcement of its own. A group gets the mix on all its
+  members or on none: the first call finds out whether every session that plays for the
+  group can take it, and when one cannot, every call hands the announcement back, so the
+  group plays it itself and in step. A call that comes later, also after the clip started
+  or ended, only takes part in what its session has for the announcement. A player
+  addressed alone while it plays with others is not mixed in.
 - **Volume.** Each call sets the volume of its own player in the lead-in and puts it back
   in the tail. A client plays audio its output delay before its timestamp and changes its
   volume when the command arrives, so each command is sent that much earlier. The music

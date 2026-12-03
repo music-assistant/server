@@ -2044,11 +2044,9 @@ class SendspinPlaybackSession:
             if config.requires_transform:
                 ffmpeg_obj = self._create_member_ffmpeg(config.filter_params)
                 processor = _BufferedFfmpegProcessor(ffmpeg_obj, self._pcm_format)
-                if (
-                    self._push_stream is not None
-                    and PlaybackMethod.PLAYER_QUEUE in self.player.playback_methods
-                ):
-                    # a player switching format resumes from this cache where its sent audio ends
+                if self._push_stream is not None:
+                    # An announcement is cut into the audio a player was sent, and a player
+                    # switching format resumes where its sent audio ends, from this cache.
                     self._push_stream.enable_pcm_cache_for_channel(channel_id)
                 start_processor = processor
             pipeline = _MemberPipeline(
@@ -2580,10 +2578,6 @@ class SendspinPlaybackSession:
 
         :param pending_backlog: The chunks waiting for commit, in order.
         """
-        if not any(
-            pipeline.config.requires_transform for pipeline in self._member_pipelines.values()
-        ):
-            return
         await self._take_dsp_feed_lock()
         feeding = False
         try:
@@ -2591,7 +2585,12 @@ class SendspinPlaybackSession:
             # only when it queued that chunk after this.
             self._dsp_generation += 1
             queued = deque(pending_backlog)
-            await self._restart_member_pipelines()
+            if any(
+                pipeline.config.requires_transform for pipeline in self._member_pipelines.values()
+            ):
+                await self._restart_member_pipelines()
+            # Processes that were flushed at the end of the queue are only there again once
+            # the mappings are resolved, which the producer leaves to the next chunk it queues.
             await self._refresh_member_mappings()
             if pipelines := await self._live_transform_pipelines():
                 # A filter that starts over without the audio before it clicks. So the

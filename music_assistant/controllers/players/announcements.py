@@ -139,41 +139,63 @@ class AnnouncementsMixin(_PlayerControllerBase):
         player = await self._power_on_switched_off_player(player.player_id)
         announce_data: AnnounceData | None = None
         skip_native = False
-        if self._announces_in_place(player, volume_level):
-            # A player that plays the clip in place stays in its group, so it takes its own
-            # lock alone and announcements to several members of one group play together.
-            # A spoken message is rendered under the lock, which keeps announcements to one
-            # player in the order requested.
-            async with self.get_player_lock(player.player_id, PlayerLockPurpose.PLAYBACK):
-                announce_data = await self._build_announce_data(
-                    player_id, url, message, tts_engine, language, pre_announce, pre_announce_url
-                )
-                try:
-                    if await self._run_announcement(
-                        player, announce_data, volume_level, native_only=True
-                    ):
-                        return
-                except NativeAnnouncementUnavailable as err:
-                    self.logger.info(
-                        "Announcement to player %s - %s, using the default implementation",
-                        player.name,
-                        err,
+        renderer = self.mass.streams.announcement_renderer
+        # the audio of an announcement that was first tried in place
+        tried_render: AnnouncementRender | None = None
+        try:
+            if self._announces_in_place(player, volume_level):
+                # A player that plays the clip in place stays in its group, so it takes its
+                # own lock alone and announcements to several members of one group play
+                # together. A spoken message is rendered under the lock, which keeps
+                # announcements to one player in the order requested.
+                async with self.get_player_lock(player.player_id, PlayerLockPurpose.PLAYBACK):
+                    announce_data = await self._build_announce_data(
+                        player_id,
+                        url,
+                        message,
+                        tts_engine,
+                        language,
+                        pre_announce,
+                        pre_announce_url,
                     )
-                    skip_native = True
-            # it lost that route while the audio was prepared, so it is played below, with
-            # the group's lock taken before its own again
-        # A member's announcement detaches it from its (sync)group and joins it back
-        # afterwards, which takes the group's lock - so that one is taken before the
-        # member's own (see get_group_and_player_lock). A spoken message is rendered under
-        # the lock as well, which keeps announcements to one player in the order requested.
-        async with self.get_group_and_player_lock(player.player_id):
-            if announce_data is None:
-                announce_data = await self._build_announce_data(
-                    player_id, url, message, tts_engine, language, pre_announce, pre_announce_url
+                    # kept, so the path below plays the audio that is rendered already
+                    tried_render = renderer.acquire(announce_data)
+                    try:
+                        if await self._run_announcement(
+                            player, announce_data, volume_level, native_only=True
+                        ):
+                            return
+                    except NativeAnnouncementUnavailable as err:
+                        self.logger.info(
+                            "Announcement to player %s - %s, using the default implementation",
+                            player.name,
+                            err,
+                        )
+                        skip_native = True
+                # it lost that route while the audio was prepared, so it is played below,
+                # with the group's lock taken before its own again
+            # A member's announcement detaches it from its (sync)group and joins it back
+            # afterwards, which takes the group's lock - so that one is taken before the
+            # member's own (see get_group_and_player_lock). A spoken message is rendered
+            # under the lock as well, which keeps announcements to one player in the order
+            # requested.
+            async with self.get_group_and_player_lock(player.player_id):
+                if announce_data is None:
+                    announce_data = await self._build_announce_data(
+                        player_id,
+                        url,
+                        message,
+                        tts_engine,
+                        language,
+                        pre_announce,
+                        pre_announce_url,
+                    )
+                await self._run_announcement(
+                    player, announce_data, volume_level, skip_native=skip_native
                 )
-            await self._run_announcement(
-                player, announce_data, volume_level, skip_native=skip_native
-            )
+        finally:
+            if tried_render is not None:
+                await renderer.release(tried_render)
 
     @api_command("players/tts_engines", required_scope=Scope.PLAYERS_CONTROL)
     async def get_announcement_tts_engines(self) -> list[dict[str, str]]:
@@ -308,20 +330,22 @@ class AnnouncementsMixin(_PlayerControllerBase):
                 if self._members_announce_in_step(player, volume_level):
                     # forward the request to each individual player
                     members = list(self.iter_group_members(player))
-                    unavailable: set[str] = set()
+                    member_data = announce_data.copy()
+                    member_data["group_player_id"] = player.player_id
+                    skipped: set[str] = set()
                     async with TaskManager(self.mass) as tg:
                         for member in members:
                             tg.create_task(
                                 self._run_member_announcement(
-                                    member, announce_data.copy(), volume_level, unavailable
+                                    member, member_data.copy(), volume_level, skipped
                                 )
                             )
-                    if not members or len(unavailable) < len(members):
+                    if not members or len(skipped) < len(members):
                         return True
-                    # no member could play it after all, so the group plays it through
-                    # its own stream
+                    # no member played it after all, so the group plays it through its
+                    # own stream
                     self.logger.info(
-                        "Announcement to player %s - none of its members could play it, "
+                        "Announcement to player %s - none of its members played it, "
                         "using the default implementation",
                         player.name,
                     )
@@ -400,7 +424,7 @@ class AnnouncementsMixin(_PlayerControllerBase):
         member: Player,
         announce_data: AnnounceData,
         volume_level: int | None,
-        unavailable: set[str],
+        skipped: set[str],
     ) -> None:
         """
         Play a group's announcement on one of its members, under the member's own lock.
@@ -411,8 +435,9 @@ class AnnouncementsMixin(_PlayerControllerBase):
         :param member: The group member the announcement is played on.
         :param announce_data: The announcement to play.
         :param volume_level: Optional volume level override for the announcement.
-        :param unavailable: Set that is filled in-place with the id of the member when it
-            could not play the announcement natively after all.
+        :param skipped: Set that is filled in-place with the id of the member when it did
+            not play the announcement: it no longer announces natively, or could not after
+            all.
         """
         async with self.get_player_lock(member.player_id, PlayerLockPurpose.PLAYBACK):
             try:
@@ -422,8 +447,8 @@ class AnnouncementsMixin(_PlayerControllerBase):
                     return
                 reason = "the player no longer announces natively"
             except NativeAnnouncementUnavailable as err:
-                unavailable.add(member.player_id)
                 reason = str(err)
+            skipped.add(member.player_id)
             self.logger.warning("Announcement to player %s - %s, skipping it", member.name, reason)
 
     def _native_route_ignores_wanted_volume(

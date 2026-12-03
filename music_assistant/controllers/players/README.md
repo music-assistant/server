@@ -717,7 +717,8 @@ and still waits for another one, holds that off.
   long as it can set and restore that volume itself: the player has a volume control and a known
   level. And when a protocol turns out unable to play the announcement natively after all: it raises
   `NativeAnnouncementUnavailable` before anything of it is heard, and the announcement is played as
-  media instead, by the group when all its members report that.
+  media instead, from the audio that is rendered already, by the group when none of its members
+  played it.
   An announcement to a player plays on that player alone, also when it is a member of a group
   or leads others: played as media, it takes the player out of its group, or the members off the
   leader, for the clip and puts them back afterwards. An announcement to a group player plays on all

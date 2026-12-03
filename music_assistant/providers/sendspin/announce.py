@@ -10,12 +10,12 @@ announcement its own way.
 
 One mix serves every player of a session, so an announcement is only mixed in when it
 is meant for all of them: for a player that plays alone, and for the members of a group
-player that announces. A group announcement arrives as one call per member; the calls
-share the mix of their session, each sets the volume of its own player, and sessions
-that play for one group start the clip at one shared instant. It is mixed in for all
-members of the group or for none: the first call finds out whether every session that
-plays for the group can take the mix, and when one cannot, every call hands the
-announcement back and the group plays it itself.
+player that announces. A group announcement arrives as one call per member, which names
+the group player; the calls share the mix of their session, each sets the volume of its
+own player, and sessions that play for one group start the clip at one shared instant.
+It is mixed in for all members of the group or for none: the first call finds out
+whether every session that plays for the group can take the mix, and when one cannot,
+every call hands the announcement back and the group plays it itself.
 
 A client plays audio its output delay before its timestamp and changes its volume when
 the command arrives, so a volume command for a client is sent that much before the audio
@@ -116,7 +116,9 @@ async def play_announcement(
                 "Announcement for %s produced no audio; nothing to play", player.display_name
             )
             return
-        await _announce_over_session(player, render, volume_level)
+        await _announce_over_session(
+            player, render, volume_level, announce_data.get("group_player_id")
+        )
     finally:
         await renderer.release(render)
 
@@ -187,7 +189,10 @@ def volume_can_be_set(player: SendspinPlayer) -> bool:
 
 
 async def _announce_over_session(
-    player: SendspinPlayer, render: AnnouncementRender, volume_level: int | None
+    player: SendspinPlayer,
+    render: AnnouncementRender,
+    volume_level: int | None,
+    group_id: str | None,
 ) -> None:
     """
     Mix the clip into the session the player plays in and move its volume around it.
@@ -195,10 +200,12 @@ async def _announce_over_session(
     :param player: The player the announcement targets.
     :param render: The (finished) announcement render to play.
     :param volume_level: Optional volume level for the announcement.
+    :param group_id: The id of the group player whose announcement the player plays as
+        one of its members, None for an announcement on the player itself.
     :raises NativeAnnouncementUnavailable: If the announcement cannot be mixed in (any more).
     """
     provider = cast("SendspinProvider", player.provider)
-    session, shared = _session_announcement(player, render)
+    session, shared = _session_announcement(player, group_id)
     if shared.over:
         # the call for another player of the session had every player play it
         return
@@ -208,7 +215,7 @@ async def _announce_over_session(
     shared.volume_gains.append(_volume_gain(player, volume_level))
     if (placing := shared.placing) is None:
         placing = shared.placing = asyncio.create_task(
-            _place_overlay(player, session, render, shared)
+            _place_overlay(player, session, render, shared, group_id)
         )
     bumped: dict[str, int] = {}
     try:
@@ -240,7 +247,7 @@ async def _announce_over_session(
 
 
 def _session_announcement(
-    player: SendspinPlayer, render: AnnouncementRender
+    player: SendspinPlayer, group_id: str | None
 ) -> tuple[SendspinPlaybackSession, SessionAnnouncement]:
     """
     Return the session an announcement is mixed into, and what its players share for it.
@@ -251,10 +258,10 @@ def _session_announcement(
     with any other call: the same clip can be asked for again at any time.
 
     :param player: The player the announcement targets.
-    :param render: The render of the announcement.
+    :param group_id: The id of the group player whose announcement it is, if any.
     :raises NativeAnnouncementUnavailable: If the announcement cannot be mixed in.
     """
-    if (group_id := _announcing_group_id(player, render)) is None:
+    if group_id is None:
         session = announcement_session(player)
         if session is None or len(player.session_players()) > 1:
             raise NativeAnnouncementUnavailable(
@@ -336,6 +343,7 @@ async def _place_overlay(
     session: SendspinPlaybackSession,
     render: AnnouncementRender,
     shared: SessionAnnouncement,
+    group_id: str | None,
 ) -> tuple[AnnouncementOverlay, int]:
     """
     Have the session mix the clip into its audio, up to where its lead-in was sent.
@@ -344,6 +352,7 @@ async def _place_overlay(
     :param session: The session the clip is mixed into.
     :param render: The (finished) announcement render to play.
     :param shared: The announcement as the players of the session share it.
+    :param group_id: The id of the group player whose announcement it is, if any.
     :return: The clip in the session audio and the server-clock time its lead-in starts at.
     :raises NativeAnnouncementUnavailable: If the session cannot mix the clip in (any more).
     """
@@ -353,7 +362,7 @@ async def _place_overlay(
     # registered its player. A call that comes later leaves the mix as it is.
     overlay = AnnouncementOverlay(clip, pcm_format, shared.volume_gains)
     # after the clip was rendered, which must not eat into the lead of the shared instant
-    overlay.not_before_us = _shared_instant_us(player, render.key)
+    overlay.not_before_us = _shared_instant_us(player, group_id, render.key)
     if not session.mix_announcement(overlay):
         raise NativeAnnouncementUnavailable(
             "its playback ended, changed its audio format or plays another announcement"
@@ -369,16 +378,17 @@ async def _place_overlay(
     return overlay, start_us
 
 
-def _shared_instant_us(player: SendspinPlayer, render_key: str) -> int | None:
+def _shared_instant_us(player: SendspinPlayer, group_id: str | None, render_key: str) -> int | None:
     """
     Return the server-clock time the sessions of an announcing group start the clip at.
 
-    None for a player that is not announcing as a member of a group.
+    None for an announcement that is not that of a group.
 
     :param player: The player the announcement targets.
+    :param group_id: The id of the group player whose announcement it is, if any.
     :param render_key: Identity of the announcement audio.
     """
-    if (group_id := _announcing_group_id(player)) is None:
+    if group_id is None:
         return None
     provider = cast("SendspinProvider", player.provider)
 
@@ -403,22 +413,16 @@ def _shared_instant_us(player: SendspinPlayer, render_key: str) -> int | None:
     )
 
 
-def _announcing_group_id(
-    player: SendspinPlayer, render: AnnouncementRender | None = None
-) -> str | None:
+def _announcing_group_id(player: SendspinPlayer) -> str | None:
     """
-    Return the id of the group player whose announcement the player plays as a member.
+    Return the id of the group player that holds the player, when that group announces.
 
-    :param player: The player the announcement targets.
-    :param render: The render of the announcement, to tell it is the one of the group.
+    :param player: The player to look up.
     """
     target = player.player
     if target is None or (group_id := target.active_group) is None:
         return None
-    renderer = player.mass.streams.announcement_renderer
-    if (group_announcement := renderer.get_for_player(group_id)) is None:
-        return None
-    if render is not None and renderer.get(group_announcement) is not render:
+    if player.mass.streams.announcement_renderer.get_for_player(group_id) is None:
         return None
     return group_id
 
