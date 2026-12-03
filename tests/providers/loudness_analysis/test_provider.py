@@ -667,11 +667,16 @@ async def test_stored_measurement_is_not_measured_again_from_the_middle(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("session_end", ["finalize", "cancel"])
+@pytest.mark.parametrize(("session_end", "tag_written"), [("finalize", True), ("cancel", False)])
 async def test_replaygain_tag_waits_for_the_end_of_a_session_stored_at_the_cap(
-    monkeypatch: pytest.MonkeyPatch, session_end: str
+    monkeypatch: pytest.MonkeyPatch, session_end: str, tag_written: bool
 ) -> None:
-    """The tag is written once the session ends, never into a file that is still being read."""
+    """
+    The tag of a session stored at the cap is written only once its file was read to the end.
+
+    A cancelled session (stopped, or seeked away while another stream may read the same file)
+    keeps its stored measurement but writes no tag.
+    """
     provider = _make_loudness_provider(write_replaygain_tags=True)
     provider.available = True
     set_analysis = AsyncMock()
@@ -700,4 +705,8 @@ async def test_replaygain_tag_waits_for_the_end_of_a_session_stored_at_the_cap(
 
     await getattr(provider, session_end)("sess")
 
-    write_mock.assert_awaited_once_with("/books/long.m4b", -4.0)
+    if tag_written:
+        write_mock.assert_awaited_once_with("/books/long.m4b", -4.0)
+    else:
+        write_mock.assert_not_awaited()
+    assert not provider._held_tags

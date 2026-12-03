@@ -277,7 +277,7 @@ A provider can report what plays in a live source or on a radio station with `Au
 ### Loudness Measurement
 - Produced by the `loudness_analysis` provider (`providers/loudness_analysis/`): FFmpeg `ebur128` over up to 10 minutes of PCM
 - Stored as soon as 10 minutes are measured, or when an item played from its start ends cleanly. An episode or audiobook started anywhere else is stored only once 10 minutes are measured: any 10 minutes of spoken word or a station tell its loudness about as well as the whole
-- A ReplayGain tag (`write_replaygain_tags`) is written only when the session ends, as the file is still read until then
+- A ReplayGain tag (`write_replaygain_tags`) is written only once a play has read the file to its end. A long file whose play is stopped or seeked away after the measurement was stored keeps its measurement but gets no tag, as a stored measurement is not taken again
 - Result stored for future volume normalization (avoids dynamic mode overhead)
 
 ### Smart Fades Analysis

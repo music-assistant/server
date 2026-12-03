@@ -121,7 +121,7 @@ class LoudnessAnalysisProvider(AudioAnalysisProvider):
 
     async def finalize(self, session_id: str) -> None:
         """
-        Finalize the session and write a ReplayGain tag held back while it was read.
+        Finalize the session and write the ReplayGain tag held back for it.
 
         :param session_id: The analysis session ID.
         """
@@ -135,7 +135,8 @@ class LoudnessAnalysisProvider(AudioAnalysisProvider):
             with contextlib.suppress(OSError):
                 await data.ffmpeg.close()
         await super().cancel(session_id)
-        await self._write_held_tag(session_id)
+        # the file may still be read (a seek starts another stream of it): no tag then
+        self._held_tags.pop(session_id, None)
 
     async def post_analysis(
         self,
@@ -145,7 +146,8 @@ class LoudnessAnalysisProvider(AudioAnalysisProvider):
         """
         Write the ReplayGain track-gain tag back to the source file when configured.
 
-        For a session stored at the cap, the tag is written once the session ends.
+        For a session stored at the cap, the tag is written only once its file was read to the
+        end.
         """
         for session_id, (held_streamdetails, _) in self._held_tags.items():
             if held_streamdetails is streamdetails:
