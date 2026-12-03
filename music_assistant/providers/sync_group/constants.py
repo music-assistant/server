@@ -35,7 +35,7 @@ STUCK_MEMBER_TIMEOUT: Final[float] = 30.0
 
 CONF_ENTRY_SGP_NOTE = ConfigEntry(
     key="sgp_note",
-    type=ConfigEntryType.ALERT,
+    type=ConfigEntryType.LABEL,
     required=False,
 )
 
