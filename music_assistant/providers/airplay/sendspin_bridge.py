@@ -802,6 +802,15 @@ class SendspinAirPlayBridge:
             return
         # Captured before leaving, which is what moves the client to a solo group.
         group = client.group
+        handed_over = False
+        if rejoin and len(group.clients) > 1 and (protocol := self._led_session_protocol()):
+            member = next(c for c in group.clients if c is not client)
+            if not await self._hand_over_session(protocol):
+                return
+            # the rest of the group plays on without the bridge, in whichever group that is now
+            handed_over = member.group is not client.group
+            if handed_over:
+                group = member.group
         try:
             previous_group_id = await client.quiesce_to_solo_stopped()
         except Exception as err:  # noqa: BLE001 - library code, the speaker stays registered
@@ -811,7 +820,7 @@ class SendspinAirPlayBridge:
                 err,
             )
             return
-        if previous_group_id is None:
+        if previous_group_id is None and not handed_over:
             return
         # Whichever way this give-up goes, an older schedule must not outlive it.
         self._cancel_rejoin()
@@ -829,6 +838,49 @@ class SendspinAirPlayBridge:
             )
             return
         self._rejoin_task = self.mass.create_task(self._rejoin_attempts(group))
+
+    def _led_session_protocol(self) -> PlayerProtocol | None:
+        """Return the Sendspin protocol of the bridge while it leads a group with others in it."""
+        if not self.bridge_client_id or not (
+            protocol := self.mass.players.get_protocol(self.bridge_client_id)
+        ):
+            return None
+        return None if protocol.synced_to or len(protocol.group_members) < 2 else protocol
+
+    async def _hand_over_session(self, protocol: PlayerProtocol) -> bool:
+        """Hand the session the bridge leads to the rest of its group; False when it plays again."""
+        players = self.mass.players
+        if (player := self.airplay_player.player) is None:
+            return True
+        # Leaving the Sendspin group directly would end the session for every member, and
+        # leave their group reporting playback without a stream. The lost leader goes the
+        # way of a native AirPlay one: its group player hands the session over, else the
+        # controller moves it to a remaining member.
+        try:
+            async with players.get_group_and_player_lock(player.player_id):
+                if self._is_streaming:
+                    # a command that came first restarted the stream
+                    return False
+                if self._led_session_protocol() is not protocol:
+                    # a command that came first took the leadership away
+                    return True
+                group_player = (
+                    players.get_player(player.active_group) if player.active_group else None
+                )
+                if (
+                    group_player
+                    and group_player.own_protocol
+                    and await group_player.own_protocol.on_session_leader_lost(protocol)
+                ):
+                    return True
+                await players._handle_set_members(player, player_ids_to_remove=[player.player_id])
+        except Exception as err:  # noqa: BLE001 - the bridge still leaves its session
+            self.logger.warning(
+                "Could not hand the Sendspin session of %s over to its group: %s",
+                self.airplay_player.display_name,
+                err,
+            )
+        return True
 
     async def _rejoin_attempts(self, group: SendspinGroup) -> None:
         """

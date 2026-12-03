@@ -61,3 +61,20 @@ async def test_audio_player_leads_a_group_where_a_visualizer_comes_first() -> No
 
     assert badkamer._attr_group_members == ["badkamer", "hue"]
     badkamer.playback_session.sync_members.assert_awaited_once_with({"hue"})
+
+
+def test_a_member_reports_the_live_group_right_after_a_handover() -> None:
+    """
+    A member that inherited the session reports its group at once, leader first.
+
+    Its group_members only follows the group a moment later, while a group player
+    that just handed the session over checks straight away which members it reaches.
+    """
+    badkamer = MagicMock()
+    badkamer._attr_group_members = []
+    badkamer.provider.multi_channel_player_of.return_value = None
+    badkamer.api.group.clients = _clients("hue", "badkamer", "living")
+
+    live = SendspinPlayer.live_session_members.fget(badkamer)  # type: ignore[attr-defined]
+
+    assert live == ["badkamer", "hue", "living"]

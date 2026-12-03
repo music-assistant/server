@@ -3172,6 +3172,83 @@ async def test_leaving_a_shared_group_lines_up_a_rejoin() -> None:
     rejoin.assert_called_once_with(left_group)
 
 
+def _make_leading_bridge() -> tuple[SendspinAirPlayBridge, MagicMock, MagicMock, MagicMock]:
+    """Return a bridge that leads a shared Sendspin group, its client, a member and the players."""
+    bridge, players = _make_taken_over_bridge(
+        group_members=["ss_bridge_client", "ss_member_client"]
+    )
+    bridge._is_streaming = False
+    client = _make_grouped_client()
+    member = client.group.clients[0]
+    member.group = client.group
+    bridge._sendspin_client = client
+    players.get_player = MagicMock(return_value=MagicMock())
+    return bridge, client, member, players
+
+
+async def test_a_leading_bridge_hands_its_session_to_its_group_player() -> None:
+    """
+    A leader that gives up lets its group player hand the session over, so the rest plays on.
+
+    Leaving the Sendspin group directly would end the session for every member and leave
+    their group reporting playback without a stream.
+    """
+    bridge, client, _, players = _make_leading_bridge()
+    cast("MagicMock", bridge.airplay_player).player.active_group = "group_player"
+    left_group = client.group
+
+    async def _hand_over(_leader: Any) -> bool:
+        # the session protocol takes the leader out, the group keeps the others and the stream
+        client.group = MagicMock(clients=[client], has_active_stream=False)
+        return True
+
+    lost = AsyncMock(side_effect=_hand_over)
+    players.get_player.return_value.own_protocol.on_session_leader_lost = lost
+
+    with patch.object(bridge, "_rejoin_attempts", MagicMock()) as rejoin:
+        await bridge._leave_sendspin_session()
+
+    lost.assert_awaited_once_with(players.get_protocol.return_value)
+    players._handle_set_members.assert_not_called()
+    rejoin.assert_called_once_with(left_group)
+
+
+async def test_a_leading_bridge_hands_its_session_over_through_the_controller() -> None:
+    """
+    Without a group player, the controller moves the session to a remaining member.
+
+    The controller regroups the others under their new leader and leaves the bridge alone in
+    the group it led, so the bridge returns to the group they play in now.
+    """
+    bridge, client, member, players = _make_leading_bridge()
+    new_group = MagicMock()
+
+    def _transfer(*_args: Any, **_kwargs: Any) -> None:
+        member.group = new_group
+
+    players._handle_set_members.side_effect = _transfer
+    client.quiesce_to_solo_stopped = AsyncMock(return_value=None)
+
+    with patch.object(bridge, "_rejoin_attempts", MagicMock()) as rejoin:
+        await bridge._leave_sendspin_session()
+
+    players._handle_set_members.assert_awaited_once_with(
+        bridge.airplay_player.player, player_ids_to_remove=["own_player"]
+    )
+    rejoin.assert_called_once_with(new_group)
+
+
+async def test_a_leading_bridge_that_plays_again_keeps_its_session() -> None:
+    """A stream that restarted while the handover waited for its turn is left alone."""
+    bridge, client, _, players = _make_leading_bridge()
+    bridge._is_streaming = True
+
+    await bridge._leave_sendspin_session()
+
+    players._handle_set_members.assert_not_called()
+    client.quiesce_to_solo_stopped.assert_not_awaited()
+
+
 async def test_leaving_a_solo_group_has_nothing_to_rejoin() -> None:
     """
     A solo bridge is stopped by leaving, so there is no group to return to.

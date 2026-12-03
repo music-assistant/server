@@ -500,6 +500,18 @@ class SendspinBasePlayer(PlayerProtocol):
         return True
 
     @property
+    def live_session_members(self) -> list[str]:
+        """Return the id's of the players in the Sendspin group of this client, leader first."""
+        # group_members follows the group a moment later, and stays empty on a member:
+        # a group player that just handed the session over checks here who it reaches
+        members = _member_clients(cast("SendspinProvider", self.provider), self.api.group.clients)
+        leader_id = _group_leader_id(members)
+        return [
+            *([leader_id] if leader_id else []),
+            *(c.client_id for c in members if c.client_id != leader_id),
+        ]
+
+    @property
     def playable_formats(self) -> list[PlayableFormat]:
         """Return the codecs the client offers while connected, in the order it lists them."""
         codecs: list[ContentType] = []
