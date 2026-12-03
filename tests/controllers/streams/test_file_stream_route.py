@@ -233,6 +233,7 @@ class _Rig:
             "_plays_again_with_its_mixes",
             "_fits_in_file",
             "_file_choice",
+            "sent_as_file",
             "_source_is_lossy",
             "_select_item_crossfade_mode",
             "_serve_file",
@@ -477,6 +478,21 @@ async def test_a_head_request_gets_the_length_without_opening_the_track(
     assert body == b""
     assert rig.encodes == 0
     rig.ctrl.audio.claim_item.assert_not_called()
+
+
+@pytest.mark.usefixtures("passthrough_encoder")
+async def test_a_track_went_out_as_a_file_once_its_audio_was_asked_for(rig: _Rig) -> None:
+    """A request for the audio settles that the track went out as a file, for its session only."""
+    await rig.decode()
+
+    await rig.fetch(method="HEAD")
+    assert rig.ctrl.sent_as_file(QUEUE_ID, ITEM_ID) is False
+
+    await rig.fetch()
+    assert rig.ctrl.sent_as_file(QUEUE_ID, ITEM_ID) is True
+
+    rig.queue_data.session_id = "sess2"
+    assert rig.ctrl.sent_as_file(QUEUE_ID, ITEM_ID) is False
 
 
 def _play(rig: _Rig, queue_item: QueueItem) -> None:

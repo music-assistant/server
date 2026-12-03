@@ -188,6 +188,11 @@ class WiimPlayer(PlayerProtocol):
         return True
 
     @property
+    def can_seek_in_file(self) -> bool:
+        """Return True: the device seeks in a track it plays as a file by asking for that part."""
+        return True
+
+    @property
     def default_playback_quality(self) -> PlaybackQuality:
         """Return the playback quality level to use when the user picked none."""
         return PlaybackQuality.LOSSLESS_UNCOMPRESSED

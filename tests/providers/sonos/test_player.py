@@ -2035,6 +2035,26 @@ def test_a_speaker_fetches_files() -> None:
     assert player.fetches_files is True
 
 
+@pytest.mark.parametrize(
+    ("connected", "flags", "expected"),
+    [
+        (True, {"canSeek": True}, True),
+        (True, {"canSeek": False}, False),
+        (True, {}, False),
+        (False, {"canSeek": True}, False),
+    ],
+)
+def test_a_speaker_seeks_in_a_file_when_it_reports_it_can_seek(
+    connected: bool, flags: dict[str, bool], expected: bool
+) -> None:
+    """Test a speaker seeks in the file it plays by itself only while it says it can seek."""
+    player, _ = _make_player()
+    player.connected = connected
+    cast("MagicMock", player.client.player.group).playback_actions = _actions(flags)
+
+    assert player.can_seek_in_file is expected
+
+
 def test_a_speaker_shows_the_titles_in_a_stream() -> None:
     """Test a radio station a speaker plays as one stream carries its titles by default."""
     player, _ = _make_player()

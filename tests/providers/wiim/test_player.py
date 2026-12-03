@@ -512,6 +512,15 @@ def test_a_wiim_player_fetches_files(mock_provider: MagicMock, mock_wiim_device:
     assert player.fetches_files is True
 
 
+def test_a_wiim_player_seeks_in_a_file_by_itself(
+    mock_provider: MagicMock, mock_wiim_device: MagicMock
+) -> None:
+    """A WiiM player seeks in a track it plays as a file by asking for that part of it."""
+    player = _wiim_player(provider=mock_provider, protocol_id="uuid:test", device=mock_wiim_device)
+
+    assert player.can_seek_in_file is True
+
+
 class TestGroupMembers:
     """Group membership is published from the coordinator's resolved topology."""
 
