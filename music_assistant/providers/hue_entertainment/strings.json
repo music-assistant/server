@@ -4,11 +4,13 @@
       "label": "Where are your Hue lights connected?",
       "options": {
         "hue_bridge": "Hue Bridge",
-        "zha": "ZHA via Ziggurat (experimental)"
+        "zha": "ZHA via Ziggurat (experimental)",
+        "zigbee2mqtt": "Zigbee2MQTT (experimental)"
       },
       "option_descriptions": {
         "hue_bridge": "Sync the lights of the entertainment areas on your Hue Bridge.",
-        "zha": "Sync Hue lamps in Home Assistant's Zigbee integration (ZHA) directly, without a Hue Bridge."
+        "zha": "Sync Hue lamps in Home Assistant's Zigbee integration (ZHA) directly, without a Hue Bridge.",
+        "zigbee2mqtt": "Sync Hue lamps paired with Zigbee2MQTT directly, without a Hue Bridge. Requires the Hue entertainment extension in Zigbee2MQTT."
       },
       "disabled_reasons": {
         "zha": "Requires the Home Assistant plugin, with ZHA running on Ziggurat."
@@ -23,7 +25,14 @@
     },
     "zigbee_lights": {
       "label": "Lamps",
-      "description": "The Hue lamps in ZHA that support light sync."
+      "description": "The Hue lamps that support light sync."
+    },
+    "z2m_intro": {
+      "label": "Enter the address of the Hue entertainment extension in Zigbee2MQTT: the IP address or host name of the machine that runs Zigbee2MQTT. The extension listens on port 9999 unless you changed it."
+    },
+    "z2m_url": {
+      "label": "Extension address",
+      "description": "Host, host:port or ws:// URL of the Hue entertainment extension, for example 192.168.1.37 or ws://192.168.1.37:9999."
     },
     "bridge_host": {
       "label": "Bridge IP Address",
@@ -48,7 +57,7 @@
   "setup_flow": {
     "backend": {
       "title": "Choose your Hue lights",
-      "description": "Music Assistant can sync Hue lights through a Hue Bridge, or directly when they are connected to Home Assistant's Zigbee integration (ZHA)."
+      "description": "Music Assistant can sync Hue lights through a Hue Bridge, or directly when they are connected to Home Assistant's Zigbee integration (ZHA) or to Zigbee2MQTT."
     },
     "user": {
       "title": "Pair with your Hue Bridge",
@@ -64,7 +73,15 @@
     },
     "zigbee_check": {
       "title": "Checking the lamps",
-      "progress_text": "Connecting to Ziggurat and checking the chosen lamps..."
+      "progress_text": "Checking the chosen lamps on the Zigbee network..."
+    },
+    "z2m_extension": {
+      "title": "Connect to Zigbee2MQTT",
+      "description": "Music Assistant streams to Hue lamps on Zigbee2MQTT through the Hue entertainment extension installed in Zigbee2MQTT."
+    },
+    "z2m_check": {
+      "title": "Connecting to Zigbee2MQTT",
+      "progress_text": "Reading the Hue lamps from the Zigbee2MQTT extension..."
     },
     "abort": {
       "zha_unavailable": "The Home Assistant plugin is not connected, or ZHA does not run on Ziggurat.",
@@ -72,12 +89,15 @@
     }
   },
   "manifest": {
-    "description": "Sync Philips Hue lights to music, through a Hue bridge's Entertainment Mode or straight to Hue lamps on ZHA via Ziggurat."
+    "description": "Sync Philips Hue lights to music, through a Hue bridge's Entertainment Mode or straight to Hue lamps on ZHA via Ziggurat or on Zigbee2MQTT."
   },
   "errors": {
     "button_not_pressed": "The link button was not pressed in time. Press the round button on top of your Hue Bridge, then try again.",
     "zha_unavailable": "ZHA via Ziggurat is not available. Connect the Home Assistant plugin, with ZHA running on Ziggurat, or choose Hue Bridge.",
     "ziggurat_unreachable": "Could not reach Ziggurat. If Music Assistant does not run as a Home Assistant add-on, make sure it can reach port 9999 on Home Assistant.",
-    "lights_not_found": "One or more of the chosen lamps are no longer in ZHA. Choose the lamps again."
+    "lights_not_found": "One or more of the chosen lamps are no longer on the Zigbee network. Choose the lamps again.",
+    "z2m_unreachable": "Could not reach the Hue entertainment extension in Zigbee2MQTT. Check the address, that the extension is loaded (Zigbee2MQTT logs it at start), and that Music Assistant can reach its port.",
+    "no_z2m_lights": "Zigbee2MQTT lists no Hue lamps that support light sync.",
+    "invalid_z2m_url": "Enter a host name, an IP address or a ws:// URL."
   }
 }

@@ -1,6 +1,6 @@
 # Hue Lights Sync Plugin
 
-Syncs Philips Hue lights to music using the Entertainment API. Each entertainment area on a paired Hue bridge reacts to music in real time when joined to a playing group. Without a Hue bridge, Hue lamps on Home Assistant's ZHA (running on Ziggurat) can be synced too (experimental).
+Syncs Philips Hue lights to music using the Entertainment API. Each entertainment area on a paired Hue bridge reacts to music in real time when joined to a playing group. Without a Hue bridge, Hue lamps on Home Assistant's ZHA (running on Ziggurat) or on Zigbee2MQTT (with the Hue entertainment extension) can be synced too (experimental).
 
 ## Architecture
 
@@ -22,19 +22,19 @@ LightTarget (targets.py)   ← this provider
        │
        └─ ZigbeeTarget → ZigbeeEntertainmentSession (websocket, Zigbee frames via a proxy lamp)   ← hue-entertainment lib
                 ▼
-          Ziggurat (ZHA's Zigbee stack) → Hue lamps
+          Ziggurat (ZHA's Zigbee stack), or the Zigbee2MQTT extension → Hue lamps
 ```
 
 The bridge registers with the local Sendspin server as an **in-process external visualizer client** (`register_external_player`) — no WebSocket is involved. Its bridge visualizer and color roles subscribe directly to the playing group's visualizer/color roles and receive extracted features (spectrum, onset peaks, beat schedule, colour palette) through callbacks. Because in-process delivery follows the audio push, features arrive **ahead of the playhead** (audio is buffered seconds in advance); the analyzer queues them by playback timestamp and drains them at render time. A fixed-rate 30 Hz render loop samples the analyzer at the current server clock plus a configurable Hue-latency lead and sends one frame per tick to the light target.
 
-On the Hue bridge backend, entertainment areas are discovered at plugin (re)load from the Hue bridge REST API. Each area gets its own in-process Sendspin client and `EntertainmentSession`. A ZHA instance has one in-process Sendspin client for its chosen lamps.
+On the Hue bridge backend, entertainment areas are discovered at plugin (re)load from the Hue bridge REST API. Each area gets its own in-process Sendspin client and `EntertainmentSession`. A ZHA or Zigbee2MQTT instance has one in-process Sendspin client for its chosen lamps.
 
 ## Light targets
 
 The bridge (`bridge.py`) streams to a `LightTarget` and does not know which backend it talks to. The target owns the session: `start()` opens the stream (raising `TargetUnavailableError` when a retry will not help), `send()` queues a frame and `aclose()` restores the lights. The backend is chosen once in the setup flow and stored as `backend` in the setup data; an instance without it uses the Hue bridge.
 
 - `HueAreaTarget`: one per entertainment area of the paired bridge. Its client id derives from the area id.
-- `ZigbeeTarget`: one per plugin instance, for the Hue lamps chosen in the setup flow (stored as `"<ieee>/<zones>"`). Its client id derives from the instance id, so choosing other lamps keeps the player. The channels sit on an evenly spaced row on the x axis, the zones of a gradient lamp next to each other. Ziggurat's URL and the lamps' network addresses come from ZHA on every start, through the Home Assistant plugin's connection (`zigbee.py`).
+- `ZigbeeTarget`: one per plugin instance, for the Hue lamps chosen in the setup flow (stored as `"<ieee>/<zones>"`). Its client id derives from the instance id, so choosing other lamps keeps the player. The channels sit on an evenly spaced row on the x axis, the zones of a gradient lamp next to each other. Ziggurat's URL and the lamps' network addresses come from ZHA on every start, through the Home Assistant plugin's connection (`zigbee.py`). On Zigbee2MQTT the target streams to the extension's stored URL and reads the lamps' network addresses from the extension's `/devices` list on every start (`zigbee2mqtt.py`).
 
 Music Assistant runs one Zigbee stream at a time: a start takes it over from the target that has it, which restores its lamps and stays parked until its playback stops. A lost Zigbee stream is restarted in place while music plays; the Hue bridge path does not do this.
 
@@ -44,6 +44,12 @@ Music Assistant runs one Zigbee stream at a time: a start takes it over from the
 - ZHA running on Ziggurat. ZHA names Ziggurat by its add-on host name, which only resolves for add-ons; elsewhere Music Assistant connects to the same port (9999) on Home Assistant's host, so that port must be reachable.
 - Hue lamps that support Zigbee entertainment (the Hue colour lamps), within radio range of each other: one of them relays the frames to the others.
 - One streamer per lamp: while another app streams to one of the lamps, the player waits and starts once they are free.
+
+### Zigbee2MQTT requirements
+
+- The Hue entertainment extension (`zigbee2mqtt_extension/hue-entertainment-bridge.mjs`) loaded in Zigbee2MQTT: copy it to `<z2m data>/external_extensions/` and restart Zigbee2MQTT. It serves the subset of Ziggurat's websocket protocol the library uses (Hello, SendUnicast, ReceivedAps, DeviceJoined) on port 9999, and lists the Hue lamps with the entertainment cluster at `GET /devices`. It only sends unicasts to endpoint 11 of Philips/Signify devices.
+- Music Assistant able to reach that port on the machine that runs Zigbee2MQTT.
+- The same lamp requirements as ZHA. Tested on a Z-Stack coordinator (Sonoff ZBDongle-P), where the extension sends the frames as raw AF data requests; other adapters go through a generic path that is not tested.
 
 ## Effect Modes
 
@@ -65,7 +71,7 @@ blocking DTLS handshake in an executor, and enforces the bridge's single-active-
 constraint.
 
 Only the Sendspin-specific glue lives here: the visualizer client wiring (`bridge.py`) and
-the light targets (`targets.py`, `zigbee.py`). The audio-to-color analyzer is shared with the
+the light targets (`targets.py`, `zigbee.py`, `zigbee2mqtt.py`). The audio-to-color analyzer is shared with the
 other Sendspin light plugins in `sendspin_lights/analyzer.py`; this provider only caps its
 palette (`PALETTE_CEILING`) to stay inside the Hue gamut.
 
@@ -74,11 +80,13 @@ palette (`PALETTE_CEILING`) to stay inside the Hue gamut.
 ```
 hue_entertainment/
 ├── __init__.py                Provider entry point
-├── setup_flow.py              Backend choice, bridge pairing, ZHA lamp choice
+├── setup_flow.py              Backend choice, bridge pairing, Zigbee lamp choice
 ├── provider.py                mDNS discovery, lifecycle management
 ├── bridge.py                  Sendspin visualizer client → analyzer → LightTarget
-├── targets.py                 Hue bridge area and ZHA lamp targets
+├── targets.py                 Hue bridge area and Zigbee lamp targets
 ├── zigbee.py                  ZHA lookups through the Home Assistant plugin
+├── zigbee2mqtt.py             Zigbee2MQTT extension lookups (lamp list over HTTP)
+├── zigbee2mqtt_extension/     The Zigbee2MQTT external extension that stands in for Ziggurat
 ├── constants.py               MA config keys + Sendspin spectrum request config
 └── manifest.json              Plugin manifest (requires hue-entertainment)
 ```
@@ -89,7 +97,7 @@ imported from the `hue-entertainment` library.
 
 ## Configuration
 
-The setup flow asks for the backend (`backend`: `hue_bridge` or `zha`), then pairs the Hue bridge (`bridge_host`, auto-discovered via mDNS, plus the credentials it returns) or takes the ZHA lamps (`zigbee_lights`) and an optional player name (`zigbee_name`). These are stored as setup data. The settings:
+The setup flow asks for the backend (`backend`: `hue_bridge`, `zha` or `zigbee2mqtt`), then pairs the Hue bridge (`bridge_host`, auto-discovered via mDNS, plus the credentials it returns) or takes the Zigbee lamps (`zigbee_lights`) and an optional player name (`zigbee_name`). Zigbee2MQTT first asks for the extension's address (`z2m_url`, stored as a `ws://host:port` URL). These are stored as setup data. The settings:
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
@@ -103,7 +111,8 @@ The setup flow asks for the backend (`backend`: `hue_bridge` or `zha`), then pai
 2. Choose the backend: Hue Bridge, or ZHA via Ziggurat (greyed out unless the Home Assistant plugin is connected and ZHA runs on Ziggurat)
 3. Hue Bridge: create an Entertainment Area in the Philips Hue app first. Enter the bridge IP (filled in when mDNS found it), press the link button on the bridge and continue within 30 seconds. Each entertainment area appears as a Light player
 4. ZHA: tick the Hue lamps (only lamps that support Zigbee entertainment are listed) and optionally a name. The lamps appear together as one Light player
-5. Join a Hue light player to any playing group — the lights start reacting to music
+5. Zigbee2MQTT: enter the address of the machine that runs Zigbee2MQTT with the extension loaded, then choose the lamps as for ZHA
+6. Join a Hue light player to any playing group — the lights start reacting to music
 
 ## Status
 
