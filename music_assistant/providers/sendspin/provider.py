@@ -1599,7 +1599,7 @@ class SendspinProvider(AudioSourceMixin, PlayerProvider):
                 "sendspin/pair_web_player",
                 self.pair_web_player,
                 # Guests pair their own web player too, since party mode plays through Sendspin.
-                required_scope=Scope.PLAYERS_CONTROL,
+                required_scope=Scope.PLAYERS_READ,
             )
         )
         # Pairings bound to a user's access must not outlive it (guest access switched

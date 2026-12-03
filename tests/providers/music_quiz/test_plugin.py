@@ -755,7 +755,7 @@ async def test_api_command_scopes_lock_out_guests_from_host_commands() -> None:
     for command in GUEST_COMMANDS:
         assert registered[command] is None
     for command in LISTEN_IN_COMMANDS:
-        assert registered[command] == Scope.PLAYERS_CONTROL
+        assert registered[command] == Scope.PLAYERS_READ
 
 
 @pytest.mark.asyncio
