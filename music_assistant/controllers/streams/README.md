@@ -23,7 +23,7 @@ This document provides an overview of the Music Assistant Streams Controller arc
 The Streams Controller is a core controller that manages all audio streaming to players. It provides:
 - HTTP streaming endpoints for players on the local network
 - Audio buffering with configurable memory usage
-- Volume normalization (dynamic, measurement-based, and fixed gain)
+- Volume normalization (Automatic, measurement-based, and fixed gain)
 - Smart crossfading between tracks
 - Flow mode for continuous queue playback
 - Audio overlay: a looping sound effect (e.g. rain) mixed into queue playback
@@ -64,6 +64,7 @@ controllers/streams/
   audio_buffer.py      - AudioBuffer: in-memory PCM audio buffering with seek support
   file_stream.py       - FileStream: a track as a WAV or MP3 file with a declared length, for players that fetch files
   mixed_track.py       - MixedTrack: the stream of a track with the mixes it starts and ends with, kept so a file can be cut from it
+  item_gain.py         - ItemGains: the gain an item plays at with Automatic volume normalization when it has no loudness value of its own
   audio_analysis.py    - AudioAnalysisController: analysis storage (audio_analysis.db) and scheduling
   audio_analysis_codec.py - Packed on-disk format of an analysis record (JSON header plus binary array payload)
   audio_analysis_database.py - AudioAnalysisDatabaseMixin: connection, schema version and quarantine of audio_analysis.db
@@ -273,7 +274,7 @@ In a queue with crossfade or smart fades the stream of a track is more than the 
 - A pass that plays the track from its start takes the fade into it, which becomes the lead-in of the file. The track's own audio goes to the request that drives the pass, at the pace of that request. From the moment the track is read to its end the pass runs on by itself: the held tail and the mix are kept as the end of the file, and the rest of the mix goes to the next track as for any stream.
 - A later request gets the lead-in and the end from memory, and the audio between them from the track's buffer. When the end has not been made yet it runs a pass of its own from its position (`start_ms`), which takes no fade into the track and stores no duration. A pass ends with its request, unless it is making a lead-in or an end.
 - One pass runs at a time. While it runs for a player that is still there, a request of another player reads beside it: the track's own audio from the buffer, up to where a pass starts at the latest or as far as a pass has passed the track's own audio, and the end once it is kept. When that request gets further first, a pass that waits for no request takes the place of the running one: it reads the track on as its source delivers it and makes the end, and every request reads the track's own audio behind it from the buffer, the one that drove the pass as well. So no request waits for another player to read on, nor for a source that still delivers the track to have delivered all of it. A request that waits for a mix looks every half second whether its player is still there, and a pass that waits for no request makes no mix once every player has gone.
-- The track's own audio is read from a whole number of seconds after the lead-in, one to two seconds before the audio that is asked: a whole frame in every format, so the same samples as in the pass from the start, and with the volume normalization that the fade into the track pinned it to. The tail that is held back for a fade is cut at exactly the fade window, so every pass starts the fade at the same moment. A pass never starts inside that tail: a request into the last seconds of a track reads the track from before it, so the mix is the one a playthrough makes. A source that still delivers the track has its audio passed on before the tail is held back, so a pass can have handed out audio of the tail. A pass after it then starts just before that audio, and the end starts after it: what a request got as the track's own audio stays that for every request.
+- The track's own audio is read from a whole number of seconds after the lead-in, one to two seconds before the audio that is asked: a whole frame in every format, so the same samples as in the pass from the start, at the same volume normalization gain (see Volume Normalization). The tail that is held back for a fade is cut at exactly the fade window, so every pass starts the fade at the same moment. A pass never starts inside that tail: a request into the last seconds of a track reads the track from before it, so the mix is the one a playthrough makes. A source that still delivers the track has its audio passed on before the tail is held back, so a pass can have handed out audio of the tail. A pass after it then starts just before that audio, and the end starts after it: what a request got as the track's own audio stays that for every request.
 - The file declares the track from its start to its end, and four seconds more with smart fades, which can slow the end of a track down. Once the fade into the track is known the size is what the fade left of the track, and once the end is made it is the real size. The body ends where the mix has taken over.
 - Kept as PCM, for the track that plays and the one after it: the lead-in and the end, each at most the fade window (8 seconds by default, 45 with smart fades).
 - A track that comes around again while its file is still kept (a queue that repeats one track, or two) would get the file of its play before, with those mixes in it. Such a queue keeps the stream without a length.
@@ -299,7 +300,7 @@ A provider can report what plays in a live source or on a radio station with `Au
 - Produced by the `loudness_analysis` provider (`providers/loudness_analysis/`): FFmpeg `ebur128` over up to 10 minutes of PCM
 - Stored as soon as 10 minutes are measured, or when an item played from its start ends cleanly. An episode or audiobook started anywhere else is stored only once 10 minutes are measured: any 10 minutes of spoken word or a station tell its loudness about as well as the whole
 - A ReplayGain tag (`write_replaygain_tags`) is written only once a play has read the file to its end. A long file whose play is stopped or seeked away after the measurement was stored keeps its measurement but gets no tag, as a stored measurement is not taken again
-- Result stored for future volume normalization (avoids dynamic mode overhead)
+- Result stored for future volume normalization
 
 ### Related Loudness
 - `audio_analysis.db` also records which items a played item belongs to (`AA_TABLE_RELATIONS`), keyed like its analysis rows: every item to its provider and its media type (both per media type), a track also to its album and artists, a podcast episode to its podcast. `StreamsAudio.get_stream_details()` hands each played item to `AudioAnalysisController.record_related_items()`, which writes in a task of its own so a stream start never waits for it or fails on it. The relations come from the queue item's media item only, never from a provider call
@@ -308,6 +309,13 @@ A provider can report what plays in a live source or on a radio station with `Au
 - The analysis database has one connection, so a lookup that runs before the first audio of a stream must stay small, and nothing scans the analysis table for it. Every basis is the same query: a walk of at most `RELATED_LOUDNESS_MAX_RELATIONS` relation rows on the relations index, each probed into the analysis rows by their unique index, stopping at `RELATED_LOUDNESS_MAX_ROWS` values. An estimate is the mean of that sample
 - Only relations are stored, never sums or means: the estimate joins them with the analysis rows, so a replaced or deleted measurement needs no bookkeeping. `delete_audio_analysis()` removes the item's relations with its rows
 - Items measured before their relations were recorded get their provider and media type relations once, from `seed_related_loudness()` in the background after the database opens. It reads only the unique index of the analysis table and marks itself done in the analysis settings table (`RELATED_LOUDNESS_SEEDED_KEY`); a seed that fails is logged and runs again at the next start
+
+### Volume Normalization
+- The method is set per media type (`volume_normalization_tracks`, which podcast episodes and audiobooks follow too, and `volume_normalization_radio`); a queue can switch normalization off. `get_normalization_mode()` resolves it per stream to the mode that is applied
+- Automatic (`fallback_dynamic`, the default) plays an item with a loudness value of its own (measured, from tags or from its provider) at the gain that value asks for, like Measured loudness (`MEASUREMENT_ONLY`). An item without one plays at a single gain chosen before its first sample (`DYNAMIC`): from a measurement that finished ahead in the buffer, else from `get_related_loudness()` (looked up while the buffer gets ready), else at the configured fixed gain of its media type
+- That gain is kept in `ItemGains` (`item_gain.py`), keyed on the item's stream details, and every stream of the item plays at it: a seek, a resume, another reader of the same item, the fade into a track and its own audio after the fade. A measurement that finishes while the item plays does not change it. It ends with the stream details: when they are replaced (expired, or another copy of the item chosen), the next stream chooses a gain again, from what is known by then
+- Fixed gain and the fallback of Fallback fixed gain read `volume_normalization_fixed_gain_radio` for radio and `volume_normalization_fixed_gain_tracks` for everything else
+- A positive gain is followed by a limiter (`NORMALIZATION_LIMITER_CEILING_DB`), unless the player's DSP runs and owns the limiting
 
 ### Smart Fades Analysis
 - Produced by the `smart_fades` audio analysis provider (`providers/smart_fades/`), for music tracks only (`MediaType.TRACK`): live through `AudioAnalysisController.start_analysis()` while a track streams, and by the background scan for local files
@@ -410,8 +418,8 @@ Key configuration entries (in streams controller config):
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
 | `buffer_size` | String | Memory-dependent (`maximum` >=8GB, `balanced` >=4GB, `minimal` <4GB) | Audio buffer size preset |
-| `volume_normalization_radio` | String | `fallback_dynamic` | Normalization mode for radio |
-| `volume_normalization_tracks` | String | `fallback_dynamic` | Normalization mode for tracks |
+| `volume_normalization_radio` | String | `fallback_dynamic` (Automatic) | Normalization method for radio |
+| `volume_normalization_tracks` | String | `fallback_dynamic` (Automatic) | Normalization method for tracks, podcast episodes and audiobooks |
 | `allow_crossfade_same_album` | Boolean | `false` | Whether to crossfade consecutive album tracks |
 | `stream_source_mode` | String | `best_quality` | Which copy plays when a track has several: `best_quality`, `prefer_local` or `best_quality_per_track` |
 | `upgrade_below_quality` | String | `off` | A chosen copy below this quality (`lossy_high`, `lossless`, `hires`) gives way to a better one |
