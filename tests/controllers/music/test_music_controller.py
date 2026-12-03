@@ -98,6 +98,14 @@ async def test_reset_db_action_reports_its_outcome(music: MusicController) -> No
     assert result.open_url is None
 
 
+async def test_reset_db_action_is_destructive(music: MusicController) -> None:
+    """The reset-database action is flagged destructive so clients ask for confirmation."""
+    entries = await music.get_config_entries()
+
+    reset_entry = next(entry for entry in entries if entry.key == CONF_RESET_DB)
+    assert reset_entry.destructive is True
+
+
 def test_database_setup_mixin_applied() -> None:
     """The database setup/migration logic is provided to the controller via the mixin."""
     assert issubclass(MusicController, MusicDatabaseSetupMixin)
