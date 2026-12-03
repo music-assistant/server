@@ -514,7 +514,8 @@ class AnnouncementsMixin(_PlayerControllerBase):
             # The device's own announcement handler is built for exactly this and
             # overlays the clip on whatever the speaker is playing - including the
             # stream an audio protocol renders into it (e.g. Sonos audioClip while
-            # the Sonos plays through its AirPlay protocol), so it always wins.
+            # the Sonos plays through its AirPlay protocol), so it wins for an
+            # announcement on the player itself.
             yield own
         if announce_player := self._get_control_target(
             player,
