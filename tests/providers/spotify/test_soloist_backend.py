@@ -3692,6 +3692,23 @@ async def test_the_capture_reads_at_realtime_while_far_enough_ahead_of_its_reade
     assert fifo.read_s(17.0, 25.0) == pytest.approx(8.0 * _PACE_RATE, abs=2 * _CHUNK_S)
 
 
+async def test_the_lead_counts_what_the_item_before_still_holds_for_its_reader(
+    tmp_path: Path,
+) -> None:
+    """The item the capture moved on from adds what its reader has not reached yet."""
+    run = _live_run(tmp_path)
+    outgoing, upcoming = await _cross_fed_boundary(run)
+
+    def _ahead(seconds: float) -> StreamDetails:
+        return cast("StreamDetails", SimpleNamespace(buffer=SimpleNamespace(seconds_ahead=seconds)))
+
+    outgoing.streamdetails = _ahead(_MAX_LEAD_S - 20)
+    upcoming.streamdetails = _ahead(19)
+    assert run._pace_rate() == _PACE_RATE
+    upcoming.streamdetails = _ahead(20)
+    assert run._pace_rate() == 1.0
+
+
 @pytest.mark.parametrize("gap", ["stalled_loop", "full_cushion"])
 async def test_time_the_capture_could_not_read_is_not_made_up(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, gap: str

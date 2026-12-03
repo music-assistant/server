@@ -119,10 +119,11 @@ _CACHE_SIZE_MB: Final[int] = 512
 #   destabilizes it — large bursts audibly worsened track starts.
 _PACE_RATE: Final[float] = 1.1
 _PACE_BURST_S: Final[float] = 1.0
-# While the item's buffer holds this much beyond the furthest its reader asked for, the
-# capture is read at realtime: the surplus has banked what a boundary needs, and more
-# only takes the engine further ahead of the speaker. The speaker must ask for an item
-# before its audio has fully arrived, or the item after it is not taken up from the run.
+# While the buffers of the item and of the one before it hold this much beyond the
+# furthest their readers asked for, the capture is read at realtime: the surplus has
+# banked what a boundary needs, and more only takes the engine further ahead of the
+# speaker. The speaker must ask for an item before its audio has fully arrived, or the
+# item after it is not taken up from the run.
 _MAX_LEAD_S: Final[float] = 60.0
 
 _READ_CHUNK_SIZE: Final[int] = 32768
@@ -904,6 +905,8 @@ class _EngineRun:
     _options_reset: asyncio.Task[None] | None = None
     # the item to queue on the engine once the current one is in its last seconds
     _pending_feed: str | None = None
+    # the item the capture moved on from, whose stream may still be reading it
+    _previous: _Item | None = None
 
     def __init__(
         self,
@@ -1171,7 +1174,7 @@ class _EngineRun:
                 item.fed = landed_on == spotify_uri and not seek_position_ms
                 # the drain may have stopped mid-frame
                 item.align_skip = -self._raw_total % _FRAME_BYTES
-                self._item, self._next = item, None
+                self._previous, self._item, self._next = None, item, None
                 item.started.set()
                 if in_place or seek_position_ms:
                     await self._seek(client, seek_position_ms)
@@ -1855,11 +1858,13 @@ class _EngineRun:
 
     def _pace_rate(self) -> float:
         """Return how fast to read the capture, relative to realtime."""
-        streamdetails = self._item.streamdetails
-        buffer: AudioBuffer | None = streamdetails.buffer if streamdetails else None
-        if buffer is not None and buffer.seconds_ahead >= _MAX_LEAD_S:
-            return 1.0
-        return _PACE_RATE
+        seconds_ahead = 0
+        for item in (self._previous, self._item):
+            streamdetails = item.streamdetails if item is not None else None
+            buffer: AudioBuffer | None = streamdetails.buffer if streamdetails else None
+            if buffer is not None:
+                seconds_ahead += buffer.seconds_ahead
+        return 1.0 if seconds_ahead >= _MAX_LEAD_S else _PACE_RATE
 
     async def _route(self, raw: bytes) -> bool:
         """
@@ -1884,7 +1889,7 @@ class _EngineRun:
                 # nothing follows: whatever the engine renders now is not ours
                 await self._set_sink(running=False)
                 return True
-            self._item, self._next = upcoming, None
+            self._previous, self._item, self._next = item, upcoming, None
             if upcoming.abandoned:
                 # its stream already let go of it
                 await self._go_idle()
