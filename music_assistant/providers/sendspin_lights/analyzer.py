@@ -395,6 +395,9 @@ class AudioAnalyzer:
         if color_mode is not None:
             self._color_mode = color_mode
             self._mode = _MODES.get(color_mode, _MODES[DEFAULT_MODE])
+            # Switching to party mid-stream: start the no-beat fallback where the
+            # peak walker already is instead of racing to catch up.
+            self._party_peak_position = self._party_peak_target()
         if brightness is not None:
             self._brightness = max(0, min(100, brightness)) / 100.0
 
@@ -460,7 +463,7 @@ class AudioAnalyzer:
         self._party_hue_shift = self._rng.random()
         # The peak walker keeps counting onsets while beats drive the colours: start
         # the no-beat fallback from there instead of racing to catch up.
-        self._party_peak_position = self._peak_palette_position
+        self._party_peak_position = self._party_peak_target()
 
     def clear_beats(self) -> None:
         """Drop the entire beat schedule + pending peaks (seek / stream end)."""
@@ -505,7 +508,7 @@ class AudioAnalyzer:
         pulse = self._compute_pulse(now_us, prior, next_beat, segment)
         if self._mode.party:
             colors = self._party_beat_colors(prior, next_beat, now_us, segment)
-            self._party_peak_position = self._peak_palette_position
+            self._party_peak_position = self._party_peak_target()
         else:
             colors = self._per_channel_colors(palette, prior, next_beat, now_us, segment)
         return self._fill_per_channel(colors, base_brightness * pulse, channel_mults)
@@ -696,9 +699,13 @@ class AudioAnalyzer:
             blend = linear * linear * (3.0 - 2.0 * linear)  # smoothstep
         return [self._party_color(step + blend, i) for i in range(len(self._channels))]
 
+    def _party_peak_target(self) -> float:
+        """Party step reached by the onsets: one colour per ``party_beats_per_change`` onsets."""
+        return self._peak_palette_position / max(1, self._mode.party_beats_per_change)
+
     def _party_peak_colors(self) -> list[tuple[float, float, float]]:
-        """Without beats, hop on bass peaks, easing towards the new colour."""
-        target = self._peak_palette_position
+        """Without beats, move on bass peaks as calmly as on beats, easing into each colour."""
+        target = self._party_peak_target()
         self._party_peak_position += (target - self._party_peak_position) * _PARTY_PEAK_EASE
         return [self._party_color(self._party_peak_position, i) for i in range(len(self._channels))]
 

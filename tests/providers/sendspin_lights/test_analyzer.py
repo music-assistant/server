@@ -390,26 +390,33 @@ class TestPartyMode:
         peaks = [max(rgb) for frame in _frames(analyzer, 1_000_000, 200, 10_000) for rgb in frame]
         assert max(peaks) <= int(0.85 * 65535) + 1
 
-    def test_fallback_after_beats_does_not_race(self) -> None:
+    @pytest.mark.parametrize("seed", range(20))
+    def test_fallback_after_beats_does_not_race(self, seed: int) -> None:
         """Peaks counted while beats drive the colours don't make the fallback race."""
-        analyzer = _party()
+        analyzer = _party(seed=seed)
         # Onsets keep coming during the 40 beats (20 s), moving the peak walker far ahead.
         for i in range(200):
             analyzer.apply_peak(255, 1_000_000 + i * 100_000)
         _frames(analyzer, 1_000_000, 400)
         # Past the last beat the analyzer falls back to the peak path: no colour jumps.
-        frames = _frames(analyzer, 21_500_000, 20)
+        assert _max_colour_step(_frames(analyzer, 21_500_000, 20)) < 0.3
 
-        def normalised(rgb: tuple[int, int, int]) -> tuple[float, ...]:
-            peak = max(rgb) or 1
-            return tuple(v / peak for v in rgb)
+    @pytest.mark.parametrize("seed", range(20))
+    def test_fallback_is_as_calm_as_the_beats(self, seed: int) -> None:
+        """Without beats, frequent onsets fade between colours instead of flickering."""
+        analyzer = AudioAnalyzer(_make_channels(3), color_mode="party", seed=seed)
+        for i in range(100):
+            analyzer.apply_peak(255, 1_000_000 + i * 100_000)
+        assert _max_colour_step(_frames(analyzer, 1_000_000, 200)) < 0.3
 
-        for before, after in itertools.pairwise(frames):
-            for first, second in zip(before, after, strict=True):
-                step = max(
-                    abs(a - b) for a, b in zip(normalised(first), normalised(second), strict=True)
-                )
-                assert step < 0.3
+    def test_switching_to_party_without_beats_does_not_race(self) -> None:
+        """Picking Party mid-stream starts the fallback where the peak walker is."""
+        analyzer = AudioAnalyzer(_make_channels(3), color_mode="smooth", seed=1)
+        for i in range(360):
+            analyzer.apply_peak(255, 1_000_000 + i * 500_000)
+        _frames(analyzer, 1_000_000, 3600)
+        analyzer.update_settings(color_mode="party")
+        assert _max_colour_step(_frames(analyzer, 181_000_000, 20)) < 0.3
 
     def test_new_track_starts_fallback_from_the_peak_walker(self) -> None:
         """A track change leaves the no-beat fallback where the peak walker is."""
@@ -418,7 +425,21 @@ class TestPartyMode:
             analyzer.apply_peak(255, 1_000_000 + i * 100_000)
         _frames(analyzer, 1_000_000, 120)
         analyzer.clear_beat_schedule()
-        assert analyzer._party_peak_position == analyzer._peak_palette_position
+        assert analyzer._party_peak_position == analyzer._party_peak_target()
+
+
+def _max_colour_step(frames: list[list[tuple[int, int, int]]]) -> float:
+    """Largest change of any light's colour between two frames, ignoring brightness."""
+
+    def normalised(rgb: tuple[int, int, int]) -> tuple[float, ...]:
+        peak = max(rgb) or 1
+        return tuple(v / peak for v in rgb)
+
+    return max(
+        max(abs(a - b) for a, b in zip(normalised(x), normalised(y), strict=True))
+        for before, after in itertools.pairwise(frames)
+        for x, y in zip(before, after, strict=True)
+    )
 
 
 def _channel_sum(command: LightColor) -> int:
