@@ -613,6 +613,48 @@ async def test_a_bluesound_player_with_crossfade_keeps_the_continuous_stream(
     assert mass.config.get(CONF_BLUESOUND_PLAYBACK_METHOD_MIGRATED) is True
 
 
+@pytest.mark.parametrize(
+    ("queue_state", "expected"),
+    [
+        (_queue_state(overlay_enabled=True, overlay_source=OVERLAY_SOURCE), CONTINUOUS),
+        (_queue_state(overlay_enabled=False, overlay_source=OVERLAY_SOURCE), None),
+        (_queue_state(), None),
+    ],
+    ids=["overlay on", "overlay off", "no overlay"],
+)
+async def test_a_bluesound_player_with_the_overlay_keeps_the_continuous_stream(
+    mass: MusicAssistant, queue_state: dict[str, Any], expected: Any
+) -> None:
+    """A Bluesound player keeps the continuous stream where its queue has the overlay on."""
+    _prepare(mass, {"blu_1": _record("player_blu", "bluesound")}, crossfade_default=False)
+    await _cache_queue(mass, "player_blu", queue_state)
+
+    await migrate_bluesound_playback_method(mass)
+
+    assert _method(mass, "blu_1") == expected
+
+
+async def test_the_overlay_of_a_sync_group_keeps_the_continuous_stream_on_bluesound(
+    mass: MusicAssistant,
+) -> None:
+    """A Bluesound member of a sync group with the overlay on keeps the continuous stream."""
+    _prepare(
+        mass,
+        {
+            "blu_1": _record("player_blu", "bluesound"),
+            "group_1": _group("syncgroup_z", ["player_blu"]),
+        },
+        crossfade_default=False,
+    )
+    await _cache_queue(
+        mass, "syncgroup_z", _queue_state(overlay_enabled=True, overlay_source=OVERLAY_SOURCE)
+    )
+
+    await migrate_bluesound_playback_method(mass)
+
+    assert _method(mass, "blu_1") == CONTINUOUS
+
+
 async def test_a_bluesound_player_without_a_cached_queue_follows_the_global_default(
     mass: MusicAssistant,
 ) -> None:

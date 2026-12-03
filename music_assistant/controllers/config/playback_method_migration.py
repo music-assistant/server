@@ -10,9 +10,9 @@ player itself, and for the queue of every sync group that lists the player as a 
 that is offline at the upgrade is covered as well: only stored data is read.
 
 A Bluesound player played one continuous stream only, and now plays track by track by default,
-which has no crossfade. A second step stores the continuous stream for a Bluesound player whose
-queue (or the queue of a sync group it is a member of) has crossfade on, unless a playback method
-is stored for it already.
+which has no crossfade or audio overlay. A second step stores the continuous stream for a
+Bluesound player whose queue (or the queue of a sync group it is a member of) has crossfade or the
+audio overlay on, unless a playback method is stored for it already.
 
 Unlike the `settings.json` migrations in `migrations.py`, it needs the cached queues, so it runs
 from `MusicAssistant.start()` once the cache is set up - and before the providers load, so every
@@ -118,7 +118,7 @@ async def migrate_crossfade_overlay_playback_method(mass: MusicAssistant) -> Non
 
 async def migrate_bluesound_playback_method(mass: MusicAssistant) -> None:
     """
-    Store the continuous stream for the Bluesound players whose queue has crossfade on.
+    Store the continuous stream for the Bluesound players whose queue has crossfade or the overlay on.
 
     Runs at most once per install and never raises: an install where it fails is retried on
     the next startup.
@@ -154,7 +154,8 @@ async def migrate_bluesound_playback_method(mass: MusicAssistant) -> None:
                 continue
             queue_ids = (player_id, *groups_by_member.get(player_id, ()))
             if not any(
-                _crossfade_on(queue_states.get(queue_id), crossfade_default)
+                _plays_continuous_stream(record, queue_states.get(queue_id), crossfade_default)
+                or _crossfade_on(queue_states.get(queue_id), crossfade_default)
                 for queue_id in queue_ids
             ):
                 continue
@@ -164,14 +165,14 @@ async def migrate_bluesound_playback_method(mass: MusicAssistant) -> None:
         if changed:
             LOGGER.info(
                 "Stored the continuous stream as playback method of %s Bluesound player(s) "
-                "with crossfade on",
+                "with crossfade or the audio overlay on",
                 changed,
             )
         await mass.config.async_save()
     except Exception:
         # an escape here would abort the boot. The flag stays unset, so the next startup
         # retries the (idempotent) step
-        LOGGER.exception("Unable to keep the continuous stream for Bluesound crossfade users")
+        LOGGER.exception("Unable to keep the continuous stream for Bluesound players")
         return
     mass.config.set(CONF_BLUESOUND_PLAYBACK_METHOD_MIGRATED, True, immediate=True)
 
