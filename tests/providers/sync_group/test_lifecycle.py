@@ -196,6 +196,20 @@ async def test_a_new_group_still_leaves_out_a_player_that_can_not_group(
         assert group.static_group_members == kept
 
 
+async def test_a_new_group_leaves_out_a_group_player(scenario: Scenario) -> None:
+    """A group player is no member of a new sync group, wherever it is in the list."""
+    members = await _members(scenario)
+    await scenario.mass.config._create_provider_instance("universal_group", {})
+    universal_group = await scenario.mass.players.create_group_player(
+        "universal_group", "Group U", members, True
+    )
+    await scenario.settle()
+
+    for picked in ([*members, universal_group.player_id], [universal_group.player_id, *members]):
+        group = await _create_group(scenario, picked, dynamic=False)
+        assert group.static_group_members == members
+
+
 async def test_a_new_group_leaves_out_a_member_that_still_needs_setup(scenario: Scenario) -> None:
     """A device that answers but still has to be set up is no member of a new group."""
     members = await _members(scenario)

@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 import shortuuid
-from music_assistant_models.enums import ProtocolRole
+from music_assistant_models.enums import PlayerType, ProtocolRole
 from music_assistant_models.errors import PlayerCommandFailed
 
 from music_assistant.constants import CONF_DYNAMIC_GROUP_MEMBERS, CONF_GROUP_MEMBERS
@@ -46,6 +46,8 @@ class SyncGroupProvider(PlayerProvider):
             member = self.mass.players.get_player(member_id)
             if member is None or not member.available or member.offline_by_power_control:
                 continue
+            if member.type == PlayerType.GROUP:
+                continue  # a group player syncs with no player
             if reference is None:
                 # the first member that lists players to group with is the one the
                 # members after it are checked against
