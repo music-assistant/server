@@ -24,6 +24,7 @@ from music_assistant_models.player import DeviceInfo, PlayerMedia
 
 from music_assistant.constants import (
     CONF_PASSWORD,
+    PlaybackMethod,
     PlaybackQuality,
 )
 from music_assistant.models.player_protocol import PlayerProtocol
@@ -124,6 +125,11 @@ class MPDPlayer(PlayerProtocol):
         if self._attr_playback_state == PlaybackState.PLAYING:
             return ELAPSED_POLL_INTERVAL
         return HEALTHCHECK_POLL_INTERVAL
+
+    @property
+    def playback_methods(self) -> set[PlaybackMethod]:
+        """Return track by track and the continuous stream, as MPD gets no next item ahead."""
+        return {PlaybackMethod.TRACK_BY_TRACK, PlaybackMethod.CONTINUOUS}
 
     @property
     def playback_quality_codecs(self) -> dict[PlaybackQuality, ContentType]:
@@ -419,11 +425,10 @@ class MPDPlayer(PlayerProtocol):
         if self._idle_client is None:
             return
         try:
-            # MPD's idle command blocks until a subsystem changes, then yields
-            # the subsystem name. We act on player/mixer/playlist changes.
-            async for subsystem in self._idle_client.idle():
-                if subsystem in ("player", "mixer", "playlist"):
-                    await self._fetch_and_sync_state()
+            # MPD's idle command blocks until one of these subsystems changes, then
+            # yields the list of subsystems that changed.
+            async for _changed in self._idle_client.idle(("player", "mixer", "playlist")):
+                await self._fetch_and_sync_state()
         except (MPDError, OSError) as err:
             self._handle_connection_lost(err)
 
