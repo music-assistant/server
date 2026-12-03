@@ -155,7 +155,7 @@ def test_formats_of_a_hires_sonos_speaker(model: str) -> None:
 
     assert offered_formats(protocol) == {
         "levels": DEFAULT_LEVELS,
-        "default": UNCOMPRESSED,
+        "default": LOSSLESS,
         "declares_rates": False,
         "pairs": {
             **pairs_of_every_codec(EVERY_OPTION),

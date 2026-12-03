@@ -1,0 +1,466 @@
+"""Tests for the HLS stream a track is served as to a player that takes FLAC as HLS."""
+
+from __future__ import annotations
+
+import asyncio
+import struct
+from typing import TYPE_CHECKING
+
+import numpy as np
+import pytest
+from music_assistant_models.enums import ContentType
+from music_assistant_models.media_items import AudioFormat
+
+from music_assistant.controllers.streams import hls_stream
+from music_assistant.controllers.streams.hls_stream import (
+    END_FRAGMENT_SAMPLES,
+    HlsStream,
+    Mp4Splitter,
+    encode_silence,
+    fragment_samples,
+    patch_fragment,
+)
+from music_assistant.helpers.ffmpeg import check_ffmpeg_version, get_ffmpeg_stream
+
+if TYPE_CHECKING:
+    from collections.abc import AsyncGenerator, Callable
+
+PCM_16 = AudioFormat(content_type=ContentType.PCM_S16LE, sample_rate=44100, bit_depth=16)
+FLAC_16 = AudioFormat(content_type=ContentType.FLAC, sample_rate=44100, bit_depth=16)
+FLAC_24 = AudioFormat(content_type=ContentType.FLAC, sample_rate=48000, bit_depth=24)
+BYTES_PER_SECOND = 44100 * 4
+SEGMENT_FRAMES = 441000
+HEAD_START = 60
+
+
+def _tone(seconds: float) -> bytes:
+    """
+    Make 16 bit stereo audio at 44.1 kHz that differs from one moment to the next.
+
+    :param seconds: Length of the audio.
+    """
+    time = np.arange(round(seconds * 44100)) / 44100
+    signal = 0.3 * np.sin(2 * np.pi * 440 * time) + 0.1 * np.sin(2 * np.pi * 3001 * time)
+    return (np.stack([signal, signal[::-1]], axis=1) * 32767).astype("<i2").tobytes()
+
+
+async def _decode(mp4: bytes) -> bytes:
+    """
+    Decode fragmented MP4 to 16 bit PCM.
+
+    :param mp4: An init segment followed by fragments.
+    """
+
+    async def _mp4() -> AsyncGenerator[bytes]:
+        yield mp4
+
+    return b"".join(
+        [
+            chunk
+            async for chunk in get_ffmpeg_stream(
+                audio_input=_mp4(),
+                input_format=AudioFormat(content_type=ContentType.MP4),
+                output_format=PCM_16,
+            )
+        ]
+    )
+
+
+async def _close(hls: HlsStream) -> None:
+    """
+    Close an HLS stream, and wait until its encode has ended.
+
+    :param hls: The HLS stream.
+    """
+    hls.close()
+    await asyncio.gather(*hls._tasks)
+
+
+def _boxes(data: bytes, start: int = 0, end: int | None = None) -> list[tuple[bytes, int, int]]:
+    """
+    Return the type, offset and size of the MP4 boxes in a stretch of data.
+
+    :param data: The data.
+    :param start: Offset of the first box.
+    :param end: Offset where the stretch ends.
+    """
+    end = len(data) if end is None else end
+    boxes = []
+    while start < end:
+        size, box_type = struct.unpack_from(">I4s", data, start)
+        boxes.append((box_type, start, size))
+        start += size
+    return boxes
+
+
+def _place(fragment: bytes) -> tuple[int, int]:
+    """
+    Return the sequence number and the decode time a fragment carries.
+
+    :param fragment: A moof box with its mdat box.
+    """
+    (_, moof, moof_size), _ = _boxes(fragment)
+    children = {box_type: offset for box_type, offset, _ in _boxes(fragment, moof + 8, moof_size)}
+    sequence_number = struct.unpack_from(">I", fragment, children[b"mfhd"] + 12)[0]
+    traf = children[b"traf"]
+    traf_size = struct.unpack_from(">I", fragment, traf)[0]
+    (tfdt,) = [o for t, o, _ in _boxes(fragment, traf + 8, traf + traf_size) if t == b"tfdt"]
+    version = fragment[tfdt + 8]
+    decode_time = struct.unpack_from(">Q" if version == 1 else ">I", fragment, tfdt + 12)[0]
+    return sequence_number, decode_time
+
+
+class _Encodes:
+    """Opens real encodes of the audio of an item, as the streams controller does."""
+
+    def __init__(self, hls: HlsStream, pcm: bytes) -> None:
+        """
+        Initialize instance.
+
+        :param hls: The HLS stream the encodes are for.
+        :param pcm: The audio of the item.
+        """
+        self._hls = hls
+        self._pcm = pcm
+        # the segment every encode that was opened starts with
+        self.opened: list[int] = []
+        self.closed = 0
+
+    def __call__(self, index: int, wanted: Callable[[], bool]) -> AsyncGenerator[bytes]:
+        """
+        Open an encode from the start of a segment.
+
+        :param index: Number of the segment.
+        :param wanted: Reports whether the encode is still wanted.
+        """
+        self.opened.append(index)
+        start_ms, encoder_args = self._hls.encode_start(index)
+        audio = self._pcm[start_ms * BYTES_PER_SECOND // 1000 :]
+
+        async def _audio() -> AsyncGenerator[bytes]:
+            for start in range(0, len(audio), BYTES_PER_SECOND):
+                yield audio[start : start + BYTES_PER_SECOND]
+
+        return self._tracked(
+            get_ffmpeg_stream(
+                audio_input=_audio(),
+                input_format=PCM_16,
+                output_format=self._hls.encode_format,
+                extra_output_args=encoder_args,
+            )
+        )
+
+    async def _tracked(self, encoded: AsyncGenerator[bytes]) -> AsyncGenerator[bytes]:
+        try:
+            async for chunk in encoded:
+                yield chunk
+        finally:
+            self.closed += 1
+
+
+def _hls(seconds: float, *, read_out: bool = True, head_start: int = HEAD_START) -> HlsStream:
+    """
+    Build the HLS stream of an item that declares a length.
+
+    :param seconds: The length the stream declares.
+    :param read_out: What the stream is told of whether the source was read to its end.
+    :param head_start: Seconds of audio the stream may send ahead of playback.
+    """
+    return HlsStream(PCM_16, FLAC_16, round(seconds * 44100), head_start, lambda: read_out)
+
+
+def _connected() -> bool:
+    return True
+
+
+@pytest.fixture(autouse=True)
+async def _ffmpeg() -> None:
+    """Check ffmpeg before an encode is started."""
+    await check_ffmpeg_version()
+
+
+def test_the_playlist_lists_the_segments_of_the_declared_length() -> None:
+    """The playlist is a VOD playlist of ten second segments, the last one what is left."""
+    hls = _hls(34.5)
+
+    assert hls.segment_count == 4
+    assert hls.playlist() == (
+        "#EXTM3U\n"
+        "#EXT-X-VERSION:7\n"
+        "#EXT-X-TARGETDURATION:10\n"
+        "#EXT-X-MEDIA-SEQUENCE:0\n"
+        "#EXT-X-PLAYLIST-TYPE:VOD\n"
+        "#EXT-X-INDEPENDENT-SEGMENTS\n"
+        '#EXT-X-MAP:URI="init.mp4"\n'
+        "#EXTINF:10.000000,\n0.m4s\n"
+        "#EXTINF:10.000000,\n1.m4s\n"
+        "#EXTINF:10.000000,\n2.m4s\n"
+        "#EXTINF:4.500000,\n3.m4s\n"
+        "#EXT-X-ENDLIST\n"
+    )
+
+
+@pytest.mark.parametrize("output_format", [FLAC_16, FLAC_24])
+async def test_a_fragment_is_moved_to_its_place(output_format: AudioFormat) -> None:
+    """The sequence number and the decode time of a fragment are set, and nothing else."""
+    init, fragment = await encode_silence(output_format)
+
+    assert [box_type for box_type, _, _ in _boxes(init)] == [b"ftyp", b"moov"]
+    assert [box_type for box_type, _, _ in _boxes(fragment)] == [b"moof", b"mdat"]
+    patched = patch_fragment(fragment, 8, 7 * SEGMENT_FRAMES)
+
+    assert _place(patched) == (8, 7 * SEGMENT_FRAMES)
+    assert len(patched) == len(fragment)
+    mdat = _boxes(fragment)[1][1]
+    assert patched[mdat:] == fragment[mdat:]
+
+
+async def test_an_encode_is_cut_the_same_in_any_chunks() -> None:
+    """The splitter finds the same boxes however the encode comes in."""
+    hls = _hls(25)
+    encodes = _Encodes(hls, _tone(25))
+    encoded = b"".join([chunk async for chunk in encodes(0, _connected)])
+    whole = Mp4Splitter()
+    fragments = whole.feed(encoded)
+    in_chunks = Mp4Splitter()
+
+    pieces = [in_chunks.feed(encoded[start : start + 999]) for start in range(0, len(encoded), 999)]
+
+    assert len(fragments) == 3
+    assert [fragment for piece in pieces for fragment in piece] == fragments
+    assert in_chunks.init == whole.init == await hls.init_segment()
+
+
+async def test_the_segments_of_one_encode_play_as_the_item() -> None:
+    """Segments asked for one after the other come from one encode, and decode to the audio."""
+    pcm = _tone(25)
+    hls = _hls(25)
+    encodes = _Encodes(hls, pcm)
+
+    segments = [await hls.segment(index, encodes, _connected) for index in range(3)]
+
+    assert encodes.opened == [0]
+    assert all(segment is not None for segment in segments)
+    assert [_place(segment) for segment in segments if segment] == [
+        (1, 0),
+        (2, SEGMENT_FRAMES),
+        (3, 2 * SEGMENT_FRAMES),
+    ]
+    assert await _decode(await hls.init_segment() + b"".join(s for s in segments if s)) == pcm
+    await _close(hls)
+
+
+async def test_a_segment_of_a_new_encode_is_the_same_as_in_one_encode() -> None:
+    """An encode that starts with a segment drops its run-in exactly at the segment."""
+    pcm = _tone(35)
+    hls = _hls(35)
+
+    segment = await hls.segment(2, _Encodes(hls, pcm), _connected)
+
+    assert segment is not None
+    assert _place(segment) == (3, 2 * SEGMENT_FRAMES)
+    second = 20 * BYTES_PER_SECOND
+    assert (
+        await _decode(await hls.init_segment() + segment)
+        == pcm[second : second + 10 * BYTES_PER_SECOND]
+    )
+    await _close(hls)
+
+
+async def test_the_last_segment_ends_at_the_declared_length() -> None:
+    """Audio past the declared length is cut off exactly where the playlist says."""
+    pcm = _tone(30)
+    hls = _hls(24.5)
+
+    segment = await hls.segment(2, _Encodes(hls, pcm), _connected)
+
+    assert segment is not None
+    assert len(await _decode(await hls.init_segment() + segment)) == round(4.5 * BYTES_PER_SECOND)
+    await _close(hls)
+
+
+async def test_an_encode_runs_on_to_a_segment_a_little_ahead_and_a_seek_starts_a_new_one() -> None:
+    """A segment within reach of the encode comes from it, one further away from a new encode."""
+    hls = _hls(100)
+    encodes = _Encodes(hls, _tone(100))
+    first = await hls.segment(0, encodes, _connected)
+
+    ahead = await hls.segment(2, encodes, _connected)
+    again = await hls.segment(0, encodes, _connected)
+    far = await hls.segment(8, encodes, _connected)
+    back = await hls.segment(1, encodes, _connected)
+
+    assert first is again
+    assert ahead is not None
+    assert far is not None
+    assert _place(far) == (9, 8 * SEGMENT_FRAMES)
+    # the first encode ran on to 2 for the request ahead, and made 1 on the way
+    assert back is not None
+    assert _place(back) == (2, SEGMENT_FRAMES)
+    assert encodes.opened == [0, 8]
+    await _close(hls)
+
+
+async def test_listed_segments_past_the_audio_are_a_short_silence() -> None:
+    """Audio that ends early ends in a short segment, and every listed one after is silence."""
+    pcm = _tone(12)
+    hls = _hls(32)
+    encodes = _Encodes(hls, pcm)
+
+    segments = [await hls.segment(index, encodes, _connected) for index in range(4)]
+
+    assert encodes.opened == [0]
+    assert hls.audio_end == 2
+    init = await hls.init_segment()
+    assert [segment is not None for segment in segments] == [True] * 4
+    assert await _decode(init + b"".join(s for s in segments[:2] if s)) == pcm
+    for index in (2, 3):
+        segment = segments[index]
+        assert segment is not None
+        assert await _decode(init + segment) == bytes(END_FRAGMENT_SAMPLES * 4)
+    await _close(hls)
+
+
+async def test_the_silences_past_the_audio_follow_it_without_a_gap() -> None:
+    """Each fragment starts where the one before it ended, from the frame the audio ended at."""
+    pcm = _tone(12.37)
+    hls = _hls(42)
+    encodes = _Encodes(hls, pcm)
+
+    segments = [await hls.segment(index, encodes, _connected) for index in range(5)]
+
+    assert hls.audio_end == 2
+    expected_time = 0
+    for index, segment in enumerate(segments):
+        assert segment is not None
+        assert _place(segment) == (index + 1, expected_time)
+        expected_time += fragment_samples(segment)
+    assert expected_time == len(pcm) // 4 + 3 * END_FRAGMENT_SAMPLES
+    await _close(hls)
+
+
+async def test_audio_that_broke_off_is_no_end() -> None:
+    """An encode whose source was not read out ends nothing: the next request tries again."""
+    hls = _hls(32, read_out=False)
+    encodes = _Encodes(hls, _tone(12))
+
+    assert await hls.segment(2, encodes, _connected) is None
+    assert hls.audio_end is None
+    assert await hls.segment(2, encodes, _connected) is None
+    assert encodes.opened == [2, 2]
+
+
+async def test_a_player_that_left_gets_nothing_and_leaves_the_encode_alone() -> None:
+    """A request whose player hung up starts no encode in the place of the one that runs."""
+    hls = _hls(60)
+    encodes = _Encodes(hls, _tone(60))
+    await hls.segment(0, encodes, _connected)
+
+    assert await hls.segment(5, encodes, lambda: False) is None
+    assert await hls.segment(1, encodes, _connected) is not None
+    assert encodes.opened == [0]
+    await _close(hls)
+
+
+async def test_an_encode_nobody_asks_anything_of_ends(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A paused player, or one that moved on, does not keep its encode reading the item."""
+    monkeypatch.setattr(hls_stream, "RUN_IDLE_TIMEOUT", 0.05)
+    hls = _hls(60)
+    encodes = _Encodes(hls, _tone(60))
+    await hls.segment(0, encodes, _connected)
+    assert encodes.closed == 0
+
+    await asyncio.sleep(0.3)
+
+    assert encodes.closed == 1
+    assert not hls.in_use
+    # a kept segment is still there, and the next one comes from a new encode
+    assert await hls.segment(0, encodes, _connected) is not None
+    assert await hls.segment(1, encodes, _connected) is not None
+    assert encodes.opened == [0, 1]
+    await _close(hls)
+
+
+async def test_closing_the_stream_ends_its_encode() -> None:
+    """A stream that is released ends the encode that runs."""
+    hls = _hls(60)
+    encodes = _Encodes(hls, _tone(60))
+    await hls.segment(0, encodes, _connected)
+
+    await _close(hls)
+
+    assert encodes.closed == 1
+    assert not hls.in_use
+
+
+class _Clock:
+    """The clock of the HLS streams of a test, which moves only when the test moves it."""
+
+    def __init__(self) -> None:
+        """Initialize the clock."""
+        self.now = 1000.0
+
+    def monotonic(self) -> float:
+        """Return the time."""
+        return self.now
+
+
+@pytest.fixture
+def clock(monkeypatch: pytest.MonkeyPatch) -> _Clock:
+    """Return the clock the pacing of the HLS streams of a test reads."""
+    fake = _Clock()
+    monkeypatch.setattr(hls_stream, "time", fake)
+    return fake
+
+
+@pytest.mark.usefixtures("clock")
+def test_the_first_segment_is_answered_at_once() -> None:
+    """A player starts at once, also with the short head start of a just-in-time source."""
+    assert _hls(60).hold_seconds(0) == 0
+    assert _hls(60, head_start=12).hold_seconds(0) == 0
+    assert _hls(600).hold_seconds(42) == 0
+
+
+def test_new_audio_stays_within_the_allowance_however_a_player_seeks(clock: _Clock) -> None:
+    """Seeking from segment to segment pulls no more new audio than the allowance of a file."""
+    hls = _hls(600)
+
+    holds = [hls.hold_seconds(index) for index in (10, 20, 30, 40, 50, 60, 70)]
+
+    # six segments fill the head start, the seventh waits for 1.1 seconds a second
+    assert holds[:6] == [0] * 6
+    assert holds[6] == pytest.approx(10 / 1.1)
+    clock.now += 5
+    assert hls.hold_seconds(80) == pytest.approx(20 / 1.1 - 5)
+
+
+@pytest.mark.usefixtures("clock")
+def test_a_segment_sent_before_is_free() -> None:
+    """Asking a segment again (a resume, a new group leader) costs no allowance."""
+    hls = _hls(600)
+    for index in (10, 20, 30, 40, 50, 60):
+        hls.hold_seconds(index)
+
+    assert hls.hold_seconds(10) == 0
+    assert hls.hold_seconds(70) == pytest.approx(10 / 1.1)
+
+
+def test_a_segment_waits_until_it_is_close_to_where_the_player_plays(clock: _Clock) -> None:
+    """A player that reads every listed segment at once gets them as it plays on."""
+    hls = _hls(600, head_start=1000)
+
+    # the player plays somewhere in the first segment it asks for
+    assert [hls.hold_seconds(index) for index in range(6)] == [0, 0, 0, 0, 0, 10]
+    clock.now += 15
+    assert hls.hold_seconds(6) == 5
+    assert hls.hold_seconds(4) == 0
+
+
+def test_a_seek_moves_where_the_player_is_estimated_to_play(clock: _Clock) -> None:
+    """A request that does not follow the one before starts a new run of playback there."""
+    hls = _hls(600, head_start=1000)
+    for index in range(4):
+        hls.hold_seconds(index)
+    clock.now += 1
+
+    assert [hls.hold_seconds(index) for index in range(30, 36)] == [0, 0, 0, 0, 0, 10]

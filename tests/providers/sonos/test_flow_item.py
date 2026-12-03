@@ -98,8 +98,9 @@ async def test_the_flow_item_has_no_end_and_no_track_of_its_own(
     assert (body["includesBeginningOfQueue"], body["includesEndOfQueue"]) == (True, True)
     [item] = body["items"]
     assert item["id"] == player.wire_item_id("flow")
-    assert item["track"]["mediaUrl"] == f"{FLOW_URL}.wav"
-    assert item["track"]["contentType"] == "audio/wav"
+    # a speaker takes FLAC only as HLS: the flow stream is a live HLS stream
+    assert item["track"]["mediaUrl"] == f"{FLOW_URL}.flac/index.m3u8"
+    assert item["track"]["contentType"] == "application/vnd.apple.mpegurl"
     assert item["track"]["durationMillis"] == 0
     assert item["track"]["name"] == "Music Assistant"
     assert item["track"]["artist"] is None
@@ -114,8 +115,8 @@ async def test_the_flow_item_is_no_file_whatever_its_first_track_is(
     mass = cast("MagicMock", player.mass)
     mass.streams.audio.fade_into_pending.return_value = False
 
-    assert player.is_served_as_file("item0") is True
-    assert player.is_served_as_file("flow") is False
+    assert player.is_served_in_parts("item0") is True
+    assert player.is_served_in_parts("flow") is False
 
 
 @pytest.mark.parametrize("playback_quality", [None, "lossless_compressed"])
@@ -213,7 +214,7 @@ async def test_a_new_load_gives_the_stream_a_new_item_and_session(
     body = await _read_window(player, "load")
     assert [x["id"] for x in body["items"]] == [new_id]
     assert body["items"][0]["track"]["mediaUrl"] == (
-        f"{BASE_URL}/flow/session-3/{QUEUE_ID}/item1/sonos_player.wav"
+        f"{BASE_URL}/flow/session-3/{QUEUE_ID}/item1/sonos_player.flac/index.m3u8"
     )
 
 
@@ -389,8 +390,8 @@ def _speaker_reports(player: SonosPlayer, group: MagicMock, state: str, was_play
 async def test_a_speaker_that_plays_again_after_a_pause_has_its_queue_resume(
     monkeypatch: pytest.MonkeyPatch, plays_again_as: str
 ) -> None:
-    """A pause at the speaker ends the stream: its own play makes the queue resume, once."""
-    player, group, _ = await _play_flow(monkeypatch)
+    """A pause at the speaker ends a WAV stream: its own play makes the queue resume, once."""
+    player, group, _ = await _play_flow(monkeypatch, "lossless_uncompressed")
     resume = MagicMock()
     monkeypatch.setattr(player, "_resume_paused_flow", resume)
     mass = cast("MagicMock", player.mass)
@@ -446,7 +447,7 @@ async def test_a_stream_paused_at_the_speaker_is_no_lost_stream(
     monkeypatch: pytest.MonkeyPatch, report: str
 ) -> None:
     """What a speaker reports on its own play after a pause does not count as a lost stream."""
-    player, group, _ = await _play_flow(monkeypatch, "lossless_compressed")
+    player, group, _ = await _play_flow(monkeypatch, "lossless_uncompressed")
     monkeypatch.setattr(player, "_resume_paused_flow", MagicMock())
     _speaker_reports(player, group, "PAUSED", was_playing=True)
     _speaker_reports(player, group, "BUFFERING", was_playing=False)
@@ -457,6 +458,31 @@ async def test_a_stream_paused_at_the_speaker_is_no_lost_stream(
         await _read_window(player, "queueCompleted")
 
     cast("Any", player.mass.player_queues)._restart_lost_flow_stream.assert_not_called()
+
+
+async def test_a_speaker_plays_on_by_itself_after_a_pause_in_the_flow_as_hls(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The live HLS stream waits for the speaker: it is paused, not stopped, and not loaded anew."""
+    player, group, _ = await _play_flow(monkeypatch)
+    resume = MagicMock()
+    monkeypatch.setattr(player, "_resume_paused_flow", resume)
+    group.playback_actions.can_pause = True
+    mass = cast("MagicMock", player.mass)
+    mass.create_task.reset_mock()
+
+    for state, was_playing in (("PAUSED", True), ("BUFFERING", False), ("PLAYING", False)):
+        assert _speaker_reports(player, group, state, was_playing) is False
+        assert player._pauses_in_place(group)
+
+    resume.assert_not_called()
+    mass.create_task.assert_not_called()
+    monkeypatch.setattr(player, "_player", MagicMock(active_source=QUEUE_ID, stop_called=False))
+    assert player.stops_on_pause is False
+    # a flow stream without a length in one response can not be paused in
+    assert player._flow_media is not None
+    player._flow_media.uri = f"{FLOW_URL}.wav"
+    assert player.stops_on_pause is True
 
 
 @pytest.mark.parametrize("loaded_anew", [False, True])

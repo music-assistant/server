@@ -249,12 +249,12 @@ holds the player's playback lock, and gives up when the queue is not idle any mo
 another item or started another stream session.
 
 A seek in the item the queue plays goes to the player itself when that item went out to it as a
-file (`StreamsController.sent_as_file`) that holds the position, the player plays or holds the
-item, and the protocol that renders it (that of the leader for a sync group) can seek in it now
-(`PlayerProtocol.can_seek_in_file`). The playback session goes on and the queue follows the
-position the player reports, as after a seek made on the player itself; whether a paused player
-stays paused at the new position or plays on depends on the device. Every other seek starts a new
-playback at the position, which also starts a paused queue.
+file or an HLS stream with its length (`StreamsController.sent_in_parts`) that holds the position,
+the player plays or holds the item, and the protocol that renders it (that of the leader for a
+sync group) can seek in it now (`PlayerProtocol.can_seek_in_file`). The playback session goes on
+and the queue follows the position the player reports, as after a seek made on the player itself;
+whether a paused player stays paused at the new position or plays on depends on the device. Every
+other seek starts a new playback at the position, which also starts a paused queue.
 
 Data flow: player state → diff against the previous snapshot → updated `PlayerQueue` fields →
 signalled events + cache write.

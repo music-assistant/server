@@ -15,7 +15,7 @@ import asyncio
 import re
 import time
 from copy import copy
-from typing import TYPE_CHECKING, Final, NamedTuple
+from typing import TYPE_CHECKING, Final, NamedTuple, Protocol
 
 from music_assistant_models.enums import ContentType, MediaType
 
@@ -356,6 +356,11 @@ class FileStream:
         """Return whether the start that is kept in memory holds more than the header."""
         return len(self._head) > self.header_size
 
+    @property
+    def in_use(self) -> bool:
+        """Return whether an encode of the file runs for a player."""
+        return bool(self.readers)
+
     def head(self, part: range) -> bytes:
         """
         Return the start of a part, as far as it is known without an encode.
@@ -564,14 +569,30 @@ class FileKey(NamedTuple):
     start_position: int
 
 
-class FileStreams:
-    """The files of the tracks that players fetch."""
+class KeptItemStream(Protocol):
+    """The stream of a queue item that a player fetches in parts, kept between its requests."""
+
+    # the stream it is cut from, for a track that is mixed with its neighbours
+    mix: MixedTrack | None
+
+    @property
+    def in_use(self) -> bool:
+        """Return whether the stream is being sent to a player."""
+        ...
+
+    def close(self) -> None:
+        """Give up what the stream keeps."""
+        ...
+
+
+class FileStreams[StreamT: KeptItemStream = FileStream]:
+    """The files, or other streams in parts, of the tracks that players fetch."""
 
     def __init__(self) -> None:
         """Initialize instance."""
-        self._files: dict[str, dict[FileKey, FileStream]] = {}
+        self._files: dict[str, dict[FileKey, StreamT]] = {}
 
-    def get(self, player_id: str, key: FileKey) -> FileStream | None:
+    def get(self, player_id: str, key: FileKey) -> StreamT | None:
         """
         Return the file a player fetches a track as, if it exists.
 
@@ -591,7 +612,7 @@ class FileStreams:
             None,
         )
 
-    def add(self, player_id: str, key: FileKey, file: FileStream) -> None:
+    def add(self, player_id: str, key: FileKey, file: StreamT) -> None:
         """
         Add the file a player fetches a track as, in place of the oldest it has too many.
 
@@ -601,7 +622,7 @@ class FileStreams:
         """
         files = self._files.setdefault(player_id, {})
         # the track that plays has a request open, and keeps its file
-        unread = [known for known, other in files.items() if not other.readers]
+        unread = [known for known, other in files.items() if not other.in_use]
         files[key] = file
         for known in unread[: max(len(files) - MAX_FILES_PER_PLAYER, 0)]:
             files.pop(known).close()

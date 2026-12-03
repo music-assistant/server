@@ -3460,7 +3460,7 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
             or self._queue_data[queue_id].transitioning
             or self._parse_player_current_item_id(queue_id, queue_player)
             != current_item.queue_item_id
-            or not self.mass.streams.sent_as_file(queue_id, current_item.queue_item_id)
+            or not self.mass.streams.sent_in_parts(queue_id, current_item.queue_item_id)
         ):
             return None
         # a group renders through the protocol of its leader
@@ -3478,7 +3478,7 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
         self, queue: PlayerQueue, protocol: PlayerProtocol, position: int
     ) -> None:
         """
-        Let the player seek to a position in the file of the item the queue plays.
+        Let the player seek to a position in the item the queue plays, which it fetches in parts.
 
         The playback session goes on. Whether a paused player stays paused at the position or
         plays on depends on the device.
