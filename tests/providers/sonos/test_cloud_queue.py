@@ -27,7 +27,7 @@ from music_assistant.constants import CONF_PLAYBACK_QUALITY
 from music_assistant.controllers.player_queues import PlayerQueuesController
 from music_assistant.controllers.player_queues.state import PlayerQueueData
 from music_assistant.controllers.streams import StreamsController
-from music_assistant.models.player import Player
+from music_assistant.models.player import DeviceInfo, Player
 from music_assistant.providers.sonos.cloud_queue import SonosCloudQueue, _requested_max
 from music_assistant.providers.sonos.const import PLAYBACK_STATE_MAP
 from music_assistant.providers.sonos.player import SonosPlayer, SonosQueueWindow
@@ -129,6 +129,7 @@ def _make_player(items: list[QueueItem], current_index: int = 0) -> tuple[SonosP
     # a speaker as it comes: every setting at its default
     player._config = MagicMock()
     player._config.get_value = MagicMock(side_effect=lambda _key, default=None: default)
+    player._attr_device_info = DeviceInfo(model="Era 100", manufacturer="Sonos")
     player.mass = mass
     player.logger = logging.getLogger("test.sonos.cloud_queue")
     player._protocol_id = "sonos_player"

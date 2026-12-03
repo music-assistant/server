@@ -7,9 +7,11 @@ from unittest.mock import MagicMock
 
 import pytest
 from music_assistant_models.config_entries import MULTI_VALUE_SPLITTER
+from music_assistant_models.enums import ContentType
 
 from music_assistant.constants import CONF_SAMPLE_RATES
 from music_assistant.models.player import DeviceInfo
+from music_assistant.models.player_protocol import PlayableFormat
 from music_assistant.providers.sonos.player import SonosPlayer
 
 HI_RES_MODEL = "Era 300"
@@ -83,6 +85,32 @@ async def test_selection_narrows_the_output_format() -> None:
     player = _make_player(HI_RES_MODEL, config_value=[f"48000{MULTI_VALUE_SPLITTER}16"])
 
     assert player.get_supported_sample_rates() == [(48000, 16)]
+
+
+async def test_wav_plays_in_16_bit_only() -> None:
+    """A speaker passes on 16 bits of a WAV, so 24 bit is left to FLAC."""
+    entry = await _sample_rates_entry(_make_player(HI_RES_MODEL))
+    player = _make_player(HI_RES_MODEL, config_value=entry.default_value)
+
+    assert player.playable_formats == [
+        PlayableFormat(ContentType.WAV, (44100, 48000), (16,)),
+        PlayableFormat(ContentType.FLAC, (44100, 48000), (16, 24)),
+        PlayableFormat(ContentType.MP3, (44100, 48000), (16,)),
+    ]
+    assert player.get_supported_sample_rates(ContentType.WAV) == [(44100, 16), (48000, 16)]
+    assert player.get_supported_sample_rates(ContentType.FLAC) == [
+        (44100, 16),
+        (44100, 24),
+        (48000, 16),
+        (48000, 24),
+    ]
+
+
+async def test_non_hi_res_model_plays_every_codec_in_16_bit() -> None:
+    """The older models are kept at 16 bit in every codec."""
+    player = _make_player(NON_HI_RES_MODEL)
+
+    assert all(playable.bit_depths == (16,) for playable in player.playable_formats)
 
 
 async def test_player_no_longer_declares_its_rates() -> None:

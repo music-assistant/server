@@ -3764,7 +3764,7 @@ class StreamsController(CoreController):
             output_format = self.audio.item_output_format(output_codec, player, streamdetails)
         else:
             sample_rate, bit_depth = max(
-                player.get_supported_sample_rates(),
+                player.get_supported_sample_rates(output_codec),
                 key=lambda rate: rate[0] * pcm_container_bit_depth(rate[1]),
             )
             output_format = AudioFormat(

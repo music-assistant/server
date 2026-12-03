@@ -19,6 +19,7 @@ import time
 from abc import ABC
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from enum import Enum
 from typing import TYPE_CHECKING, Any, TypeVar, cast, final, overload
 
@@ -126,6 +127,15 @@ class NativeAnnouncementUnavailable(Exception):
     Only before anything of the announcement was heard: the players controller then plays
     it with its default implementation. Never sent to clients.
     """
+
+
+@dataclass(frozen=True)
+class PlayableFormat:
+    """A codec a player plays, with the sample rates and bit depths it plays it in."""
+
+    codec: ContentType
+    sample_rates: tuple[int, ...]
+    bit_depths: tuple[int, ...]
 
 
 class PlayerProtocol(ABC):
@@ -355,6 +365,28 @@ class PlayerProtocol(ABC):
             (level for level in PlaybackQuality if level in codecs),
             PlaybackQuality.LOSSLESS_COMPRESSED,
         )
+
+    @property
+    def playable_formats(self) -> list[PlayableFormat]:
+        """
+        Return the codecs the player plays, with the sample rates and bit depths of each.
+
+        Override this for a player that plays one codec in fewer sample rates or bit depths
+        than another; a codec can have more than one entry. The default is every codec of
+        `playback_quality_codecs` in every pair of `get_supported_sample_rates`.
+        """
+        bit_depths_of_rate: dict[int, set[int]] = {}
+        for sample_rate, bit_depth in self.get_supported_sample_rates():
+            bit_depths_of_rate.setdefault(sample_rate, set()).add(bit_depth)
+        # one entry for the sample rates that share their bit depths
+        rates_of_bit_depths: dict[tuple[int, ...], list[int]] = {}
+        for sample_rate, bit_depths in bit_depths_of_rate.items():
+            rates_of_bit_depths.setdefault(tuple(sorted(bit_depths)), []).append(sample_rate)
+        return [
+            PlayableFormat(codec, tuple(sample_rates), bit_depths)
+            for codec in dict.fromkeys(self.playback_quality_codecs.values())
+            for bit_depths, sample_rates in rates_of_bit_depths.items()
+        ]
 
     @property
     @final
@@ -1711,7 +1743,7 @@ class PlayerProtocol(ABC):
         return frozenset(identifiers)
 
     @final
-    def get_supported_sample_rates(self) -> list[tuple[int, int]]:
+    def get_supported_sample_rates(self, codec: ContentType | None = None) -> list[tuple[int, int]]:
         """
         Return the resolved (sample_rate, bit_depth) pairs the player can play.
 
@@ -1719,9 +1751,12 @@ class PlayerProtocol(ABC):
         1. The ``supported_sample_rates`` property (declarative or overridden)
         2. The user's ``CONF_SAMPLE_RATES`` selection
         3. A safe ``[(44100, 16)]`` fallback
+
+        :param codec: Return the pairs the player plays this codec in (see
+            ``playable_formats``); a codec it lists no format for gets every pair.
         """
         if (declared := self.supported_sample_rates) is not None:
-            return declared
+            return self._pairs_playable_in(codec, declared)
         config_rates: list[tuple[int, int]] = []
         if conf := self.config.get_value(CONF_SAMPLE_RATES):
             conf = cast("list[str]", conf)
@@ -1737,7 +1772,7 @@ class PlayerProtocol(ABC):
                         item,
                         self.protocol_id,
                     )
-        return config_rates or [(44100, 16)]
+        return self._pairs_playable_in(codec, config_rates or [(44100, 16)])
 
     @property
     @final
@@ -2004,6 +2039,48 @@ class PlayerProtocol(ABC):
         return self.output_codec
 
     @final
+    def _pairs_playable_in(
+        self, codec: ContentType | None, pairs: list[tuple[int, int]]
+    ) -> list[tuple[int, int]]:
+        """
+        Return the (sample_rate, bit_depth) pairs of a list as the player plays them in a codec.
+
+        :param codec: The codec, or None for the pairs as they are.
+        :param pairs: The pairs the player plays in any codec.
+        """
+        if codec is None:
+            return pairs
+        bit_depths_of_rate: dict[int, set[int]] = {}
+        for playable in self.playable_formats:
+            if playable.codec != codec:
+                continue
+            for sample_rate in playable.sample_rates:
+                bit_depths_of_rate.setdefault(sample_rate, set()).update(playable.bit_depths)
+        if not bit_depths_of_rate:
+            return pairs
+        # a pair with more bits than the codec takes at that sample rate plays in the
+        # highest bit depth the codec does take
+        playable_pairs = [
+            (
+                sample_rate,
+                max(
+                    (depth for depth in bit_depths_of_rate[sample_rate] if depth <= bit_depth),
+                    default=min(bit_depths_of_rate[sample_rate]),
+                ),
+            )
+            for sample_rate, bit_depth in pairs
+            if sample_rate in bit_depths_of_rate
+        ]
+        if not playable_pairs:
+            # none of the sample rates is one the codec plays in: all it does play in
+            playable_pairs = [
+                (sample_rate, bit_depth)
+                for sample_rate, bit_depths in bit_depths_of_rate.items()
+                for bit_depth in sorted(bit_depths)
+            ]
+        return list(dict.fromkeys(playable_pairs))
+
+    @final
     def _universal_group_protocol(self, media: PlayerMedia) -> PlayerProtocol | None:
         """Return the protocol of the group that handed over the stream of a universal group."""
         group = self.mass.players.get_player(media.source_id) if media.source_id else None
@@ -2016,6 +2093,7 @@ __all__ = [
     "EXTRA_ATTRIBUTES_TYPES",
     "AnnouncementFeature",
     "DeviceInfo",
+    "PlayableFormat",
     "PlayerMedia",
     "PlayerProtocol",
     "PlayerSource",

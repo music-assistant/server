@@ -72,7 +72,11 @@ from music_assistant.controllers.streams.constants import STREAM_HEAD_START, Pac
 from music_assistant.helpers.util import is_valid_mac_address
 from music_assistant.helpers.wake_on_lan import send_magic_packet
 from music_assistant.models.player import PlayerSource
-from music_assistant.models.player_protocol import AnnouncementFeature, PlayerProtocol
+from music_assistant.models.player_protocol import (
+    AnnouncementFeature,
+    PlayableFormat,
+    PlayerProtocol,
+)
 from music_assistant.providers.sonos.const import (
     AMP_MODEL,
     AUDIO_IN_SERVICE,
@@ -364,6 +368,18 @@ class SonosPlayer(PlayerProtocol):
     def default_playback_quality(self) -> PlaybackQuality:
         """Return the playback quality level to use when the user picked none."""
         return PlaybackQuality.LOSSLESS_UNCOMPRESSED
+
+    @property
+    def playable_formats(self) -> list[PlayableFormat]:
+        """Return the codecs a speaker plays, with the sample rates and bit depths of each."""
+        hi_res = self._attr_device_info.model not in NON_HIRES_MODELS
+        sample_rates = (44100, 48000)
+        return [
+            # a speaker hands on only 16 bits of a WAV to its stereo partner and group members
+            PlayableFormat(ContentType.WAV, sample_rates, (16,)),
+            PlayableFormat(ContentType.FLAC, sample_rates, (16, 24) if hi_res else (16,)),
+            PlayableFormat(ContentType.MP3, sample_rates, (16,)),
+        ]
 
     @property
     def live_source_codecs(self) -> dict[PlaybackQuality, ContentType]:

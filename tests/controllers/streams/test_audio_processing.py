@@ -65,6 +65,7 @@ from music_assistant.controllers.streams.audio_processing import (
 )
 from music_assistant.controllers.streams.controller import StreamsController
 from music_assistant.helpers.dsp import ComplexFilter
+from music_assistant.models.player_protocol import PlayableFormat
 from tests.common import MockProtocol, MockProvider, attach_mock, mock_player_mass
 
 
@@ -1496,6 +1497,34 @@ def _hires_capable_audio() -> tuple[StreamsAudio, MockProtocol]:
     _player, protocol = attach_mock(MockProvider("test", mass=mass), "protocol-1")
     protocol._attr_supported_sample_rates = [(96000, 24)]
     return StreamsAudio(cast("Any", mass)), protocol
+
+
+@pytest.mark.parametrize(("codec", "expected"), [("wav", 16), ("flac", 24)])
+@pytest.mark.asyncio
+async def test_output_format_takes_the_bit_depth_the_player_plays_the_codec_in(
+    codec: str, expected: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A 24 bit source goes out in the most bits the player takes in that codec."""
+    mass = mock_player_mass()
+    _player, protocol = attach_mock(MockProvider("test", mass=mass), "protocol-1")
+    protocol._attr_supported_sample_rates = [(48000, 16), (48000, 24)]
+    monkeypatch.setattr(
+        type(protocol),
+        "playable_formats",
+        property(
+            lambda _self: [
+                PlayableFormat(ContentType.WAV, (48000,), (16,)),
+                PlayableFormat(ContentType.FLAC, (48000,), (16, 24)),
+            ]
+        ),
+    )
+    audio = StreamsAudio(cast("Any", mass))
+
+    fmt = await audio.get_output_format(
+        codec, protocol, 48000, 24, MediaType.TRACK, source_bit_depth=24
+    )
+
+    assert (fmt.sample_rate, fmt.bit_depth) == (48000, expected)
 
 
 @pytest.mark.parametrize(
