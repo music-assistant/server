@@ -342,3 +342,5 @@ AA_DB_SCHEMA_VERSION: Final[int] = 1
 AA_TABLE_ANALYSIS: Final[str] = DB_TABLE_AUDIO_ANALYSIS
 AA_TABLE_FAILURES: Final[str] = DB_TABLE_AUDIO_ANALYSIS_FAILURES
 AA_TABLE_SETTINGS: Final[str] = DB_TABLE_SETTINGS
+# which album, artists or podcast a played item belongs to, for its loudness estimate
+AA_TABLE_RELATIONS: Final[str] = "audio_analysis_relations"
