@@ -288,6 +288,18 @@ player in this order:
    enabled.
 3. Else a new player is created for it.
 
+Some receivers (the AirPlay app of an Android TV) make up a new random id at every start, so the
+offline record of their own provider vetoes them by its id. A protocol whose name identifies its
+device on the network (`name_identifies_device`, set by AirPlay, as mDNS keeps a service name
+unique) is that device when it has the name the offline record has and shares a MAC address with
+it. The IP address the offline record had only counts while one of the two has no hardware MAC
+from ARP: the network hands that address to another device, and two MACs from ARP that differ are
+two devices. Then what the offline record, the outputs that ride on it and a player from before
+2.11 reported of it rule nothing out, and the takeover drops the values the player stored of it.
+Other providers keep the default: two MPD servers of one host with the same name stay two players.
+While an offline record with its name is waiting, a new protocol of that provider gets an ARP
+lookup also when its id looks like a hardware MAC, as the random ids mostly do.
+
 A group protocol and a protocol that only exists while connected match no device: without a record
 that names its player, each gets a player of its own.
 
@@ -1001,6 +1013,9 @@ example.
   - Rejects invalid MACs like `00:00:00:00:00:00` or `ff:ff:ff:ff:ff:ff`
   - Prevents false matches between unrelated devices
   - The controller will attempt ARP lookup to resolve real MACs automatically
+- Set `_attr_name_identifies_device` only where discovery keeps the name unique on the network
+  (an mDNS service name); it lets a device that comes back under a new id take its place by name
+  and host (see [Finding the Player of a Protocol](#finding-the-player-of-a-protocol))
 - `IP_ADDRESS` is only used as a last resort after strong identifiers were checked first
 - Read your own reported values through your own properties; read the final values of the player
   (`self.player.<field>`) only for what the device must display or follow (current media, position,
