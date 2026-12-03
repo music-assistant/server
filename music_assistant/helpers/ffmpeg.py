@@ -7,7 +7,7 @@ import logging
 import re
 import time
 from collections import deque
-from collections.abc import AsyncGenerator, Sequence
+from collections.abc import AsyncGenerator, Callable, Sequence
 from contextlib import suppress
 from copy import copy
 from dataclasses import dataclass
@@ -112,6 +112,7 @@ class FFMpeg(AsyncProcess):
         loglevel: str = "info",
         pass_fds: tuple[int, ...] = (),
         verify_ssl: bool = True,
+        log_line_handler: Callable[[str], bool] | None = None,
     ) -> None:
         """Initialize AsyncProcess."""
         ffmpeg_args = get_ffmpeg_args(
@@ -129,6 +130,8 @@ class FFMpeg(AsyncProcess):
         self.input_format = input_format
         self.collect_log_history = collect_log_history
         self.log_history: deque[str] = deque(maxlen=100)
+        # takes the log lines it returns True for: those are neither kept nor logged
+        self._log_line_handler = log_line_handler
         self.concat_error = False  # switch to True if concat demuxer fails on MultiPartFiles
         self._uses_concat_demuxer = "concat" in (extra_input_args or [])
         # Audio format details for the input and output stream as detected from ffmpeg's
@@ -210,6 +213,8 @@ class FFMpeg(AsyncProcess):
         decode_errors = 0
         decode_errors_reported = False
         async for line in self.iter_stderr():
+            if self._log_line_handler is not None and self._log_line_handler(line):
+                continue
             if self.collect_log_history:
                 self.log_history.append(line)
             # ffmpeg logging can be quite verbose, so we only log critical errors

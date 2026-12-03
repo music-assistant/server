@@ -1277,6 +1277,29 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
         except Exception as err:  # noqa: BLE001 - a failed seed only means the relations fill by playing
             self.logger.warning("Could not record the relations of measured items: %s", err)
 
+    def get_running_loudness(self, streamdetails: StreamDetails) -> tuple[float, float] | None:
+        """
+        Return the loudness of what the analysis of an item that plays has measured so far.
+
+        :param streamdetails: The stream details of the item.
+        :returns: The integrated loudness in LUFS and the seconds of audio it covers, or None
+            when no loudness measurement of the item runs.
+        """
+        if streamdetails.media_type == MediaType.RADIO:
+            radio = self._radio_analyses.get(streamdetails.uri)
+            session_key = radio.session_key if radio is not None else None
+        else:
+            session_key = streamdetails.uri
+        if session_key is None:
+            return None
+        for prov_id in self._active_sessions.get(session_key, ()):
+            provider = self.mass.get_provider(prov_id)
+            if isinstance(provider, AudioAnalysisProvider) and (
+                running := provider.running_loudness(session_key)
+            ):
+                return running
+        return None
+
     async def get_extra_data_for_album_tracks(
         self,
         track_item_ids: list[str],

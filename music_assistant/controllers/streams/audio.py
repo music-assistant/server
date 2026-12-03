@@ -138,9 +138,15 @@ from music_assistant.controllers.streams.constants import (
     STREAMDETAILS_INBAND_TITLE_KEY,
     UNPLAYABLE_TRACK_MATCH_TIMEOUT,
     VOICE_OVER_RAMP,
+    BufferMode,
 )
 from music_assistant.controllers.streams.errors import RadioStreamRefusedError
-from music_assistant.controllers.streams.item_gain import ItemGains
+from music_assistant.controllers.streams.item_gain import (
+    GainStage,
+    ItemGain,
+    ItemGains,
+    corrected_gain,
+)
 from music_assistant.controllers.streams.ogg_handler import get_chained_ogg_stream
 from music_assistant.controllers.streams.smart_fades import SmartFadesMixer
 from music_assistant.controllers.streams.smart_fades.fades import SmartFade, StandardCrossFade
@@ -2239,16 +2245,24 @@ class StreamsAudio:
 
             # handle volume normalization
             gain_correct: float | None = None
+            gain_stage: GainStage | None = None
             if streamdetails.volume_normalization_mode == VolumeNormalizationMode.DYNAMIC:
                 if (item_gain := self.item_gains.get(streamdetails)) is None:
-                    item_gain = self.item_gains.get_or_create(
-                        streamdetails,
-                        await self._estimate_start_gain(
-                            queue_item, streamdetails, loudness_estimate
-                        ),
+                    start_gain = await self._estimate_start_gain(
+                        queue_item, streamdetails, loudness_estimate
                     )
-                gain_correct = item_gain.start_gain
-                filter_params.append(f"volume={gain_correct}dB")
+                    item_gain = self.item_gains.get_or_create(streamdetails, start_gain)
+                if GainStage.supports(audio_buffer.pcm_format):
+                    if audio_buffer.mode == BufferMode.ROLLING:
+                        item_gain.follow_rolling_buffer(audio_buffer)
+                    gain_stage = GainStage(
+                        item_gain,
+                        audio_buffer.pcm_format,
+                        partial(self._correct_item_gain, streamdetails, item_gain),
+                    )
+                gain_correct = round(item_gain.gain_at(seek_position_ms / 1000), 2)
+                if gain_stage is None:
+                    filter_params.append(f"volume={gain_correct}dB")
             elif streamdetails.volume_normalization_mode == VolumeNormalizationMode.FIXED_GAIN:
                 gain_correct = self._fixed_normalization_gain(streamdetails)
                 filter_params.append(f"volume={gain_correct}dB")
@@ -2269,12 +2283,11 @@ class StreamsAudio:
                 gain_correct = round(gain_correct, 2)
                 filter_params.append(f"volume={gain_correct}dB")
             streamdetails.volume_normalization_gain_correct = gain_correct
-            # a positive gain can push peaks past full scale; a player's DSP chain owns its limiting
+            # a positive gain can push peaks past full scale, and the gain of a stage can still
+            # be corrected upwards; a player's DSP chain owns its limiting
             if (
-                gain_correct is not None
-                and gain_correct > 0
-                and not self._is_dsp_active_for_queue(streamdetails.queue_id)
-            ):
+                gain_stage is not None or (gain_correct is not None and gain_correct > 0)
+            ) and not self._is_dsp_active_for_queue(streamdetails.queue_id):
                 filter_params.append(
                     f"alimiter=limit={NORMALIZATION_LIMITER_CEILING_DB}dB"
                     ":level=false:asc=true:latency=true"
@@ -2325,6 +2338,7 @@ class StreamsAudio:
                 seek_position_ms=seek_position_ms,
                 filter_params=filter_params or None,
                 exact_seek=exact_seek,
+                gain_stage=gain_stage,
             )
 
             first_chunk_received = False
@@ -4292,6 +4306,32 @@ class StreamsAudio:
             # an item keeps the gain it started with, whatever was measured since
             return VolumeNormalizationMode.DYNAMIC
         return mode
+
+    def _correct_item_gain(self, streamdetails: StreamDetails, item_gain: ItemGain) -> None:
+        """
+        Make the one correction of the gain of an item once what is measured of it calls for one.
+
+        :param streamdetails: The stream details of the item.
+        :param item_gain: The gain of the item.
+        """
+        if item_gain.corrected or streamdetails.target_loudness is None:
+            return
+        gain = corrected_gain(
+            item_gain,
+            streamdetails.target_loudness,
+            streamdetails.loudness,
+            self.mass.streams.audio_analysis.get_running_loudness(streamdetails),
+            spoken=streamdetails.media_type != MediaType.TRACK,
+        )
+        if gain is None or not item_gain.correct(gain) or item_gain.correction is None:
+            return
+        self.logger.debug(
+            "Volume normalization gain of %s moves from %s dB to %s dB from %s s on",
+            streamdetails.uri,
+            item_gain.start_gain,
+            item_gain.correction.gain,
+            item_gain.correction.start,
+        )
 
     async def _estimate_start_gain(
         self,
