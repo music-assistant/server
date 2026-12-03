@@ -85,7 +85,9 @@ A role is a named set of scopes. The builtin roles are defined in code (`ROLE_SC
 - `USER` - Standard access, including adding and managing their own music sources
 - `GUEST` - Read-only access, without player or queue control (used for the join-code
   sessions of the party plugin, the music quiz and cast dashboards; the party and quiz
-  commands a guest may run check guest access themselves)
+  commands a guest may run check guest access themselves). A guest's browser player plays and
+  shows what is playing, but its Sendspin connection is forwarded without the controls that its
+  account may not use.
 - `SERVICE` - Standard access plus player config, reading user accounts and impersonation,
   but no music sources of its own (used by the Home Assistant integration)
 
