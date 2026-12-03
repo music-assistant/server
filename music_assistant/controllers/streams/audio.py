@@ -6624,7 +6624,7 @@ class StreamsAudio:
         :param source_bit_depth: Bit depth of the source.
         """
         content_type: ContentType = ContentType.try_parse(output_format_str)
-        player_supported_rates = player.get_supported_sample_rates()
+        player_supported_rates = player.get_supported_sample_rates(content_type)
         supported_sample_rates = [sr for sr, _ in player_supported_rates]
         if content_sample_rate in supported_sample_rates:
             output_sample_rate = content_sample_rate
