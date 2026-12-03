@@ -48,6 +48,7 @@ from music_assistant.controllers.music.constants import (
     MISSING_ALBUM_COPY_CACHE_EXPIRATION,
 )
 from music_assistant.controllers.music.helpers import (
+    copy_search_providers,
     fill_track_from_recording,
     metadata_for_update,
     provider_mappings_for_update,
@@ -897,7 +898,9 @@ class AlbumsController(MediaControllerBase[Album]):
             return False
         # resolve the album's tracklist at most once for all the services searched
         base_tracks_memo = _BaseTracksMemo()
-        for provider in self._playable_copy_providers(album, allowed, preferred):
+        for provider in copy_search_providers(
+            self.mass.music.providers, MediaType.ALBUM, album.provider_mappings, allowed, preferred
+        ):
             cache_key = f"{album.uri}.{provider.instance_id}"
             if await self.mass.cache.get(
                 cache_key,
@@ -918,17 +921,8 @@ class AlbumsController(MediaControllerBase[Album]):
                 )
                 continue
             if any(mapping.available for mapping in matches):
-                db_album = (
-                    album if album.provider == "library" else await self.add_item_to_library(album)
-                )
-                # a copy another library album holds never merges the two albums
-                added = await self.add_unclaimed_provider_mappings(db_album.item_id, matches)
-                # the row of an album the library already has may hold the copy already
-                if any(
-                    mapping.available
-                    and (mapping in added or mapping in db_album.provider_mappings)
-                    for mapping in matches
-                ):
+                stored = await self.store_found_copies(album, matches)
+                if any(mapping.available for mapping in stored):
                     self.logger.debug("Linked album %s to %s", album.name, provider.name)
                     return True
             await self.mass.cache.set(
@@ -1535,36 +1529,6 @@ class AlbumsController(MediaControllerBase[Album]):
                 provider.name,
             )
         return matches
-
-    def _playable_copy_providers(
-        self, album: Album, allowed: Sequence[str] | None, preferred: Sequence[str]
-    ) -> list[MusicProvider]:
-        """
-        Return the streaming services to search for a playable copy of an album, in turn.
-
-        One account per service the album is not on, the playback user's own accounts first.
-
-        :param album: The album to find a copy of.
-        :param allowed: The provider instances that may serve the playback, None for all.
-        :param preferred: The provider instances the playback user owns.
-        """
-        own_domains = {mapping.provider_domain for mapping in album.provider_mappings}
-        providers: dict[str, MusicProvider] = {}
-        for provider in sorted(
-            self.mass.music.providers, key=lambda provider: provider.instance_id not in preferred
-        ):
-            if (
-                provider.domain in own_domains
-                or provider.domain in providers
-                or (allowed is not None and provider.instance_id not in allowed)
-                or not provider.available
-                or not provider.is_streaming_provider
-                or ProviderFeature.SEARCH not in provider.supported_features
-                or MediaType.ALBUM not in provider.supported_media_types
-            ):
-                continue
-            providers[provider.domain] = provider
-        return list(providers.values())
 
     async def _match_provider_by_barcode(
         self,

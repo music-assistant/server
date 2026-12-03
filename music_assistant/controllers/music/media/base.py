@@ -1634,6 +1634,34 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
         )
 
     @final
+    async def store_found_copies(
+        self, item: ItemCls, copies: Iterable[ProviderMapping]
+    ) -> list[ProviderMapping]:
+        """
+        Store the copies of an item found on other music sources on its database row.
+
+        An item without a row is given one, which stays out of the user's library. A copy
+        another library item holds is left out, so the two items are never merged.
+
+        :param item: The item, as its own source lists it or as the library holds it.
+        :param copies: The copies found on other music sources.
+        :return: The copies the item's row holds.
+        """
+        copies = list(copies)
+        if item.provider == "library":
+            row = item
+        else:
+            # the row is no library change the user made, so creating it signals no event
+            token = SUPPRESS_MEDIA_ITEM_UPDATES.set(True)
+            try:
+                row = await self.add_item_to_library(item)
+            finally:
+                SUPPRESS_MEDIA_ITEM_UPDATES.reset(token)
+        added = await self.add_unclaimed_provider_mappings(row.item_id, copies)
+        # the row of an item the library already has may hold a copy already
+        return [copy for copy in copies if copy in added or copy in row.provider_mappings]
+
+    @final
     async def link_musicbrainz_mappings(
         self, db_item: ItemCls, urls: Iterable[str]
     ) -> list[ProviderMapping]:

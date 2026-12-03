@@ -49,7 +49,6 @@ from music_assistant_models.enums import (
     MediaType,
     PlayerFeature,
     PlayerType,
-    ProviderFeature,
     ProviderType,
     SpeakerChannel,
     StreamType,
@@ -101,7 +100,7 @@ from music_assistant.constants import (
     STREAM_START_TIMEOUT,
     VERBOSE_LOG_LEVEL,
 )
-from music_assistant.controllers.music.media.base import SUPPRESS_MEDIA_ITEM_UPDATES
+from music_assistant.controllers.music.helpers import copy_search_providers
 from music_assistant.controllers.streams.audio_analysis import (
     LOUDNESS_PROVIDER_PRIORITY,
 )
@@ -5212,25 +5211,6 @@ class StreamsAudio:
             self.logger.debug("Skipping %s - provider not available", mapping)
         return providers
 
-    def _is_match_candidate_provider(
-        self, provider: MusicProvider, known_domains: set[str], allowed: list[str] | None
-    ) -> bool:
-        """
-        Return whether a provider is eligible to search a track match on.
-
-        :param provider: Music provider to check.
-        :param known_domains: Provider domains the track already has mappings for.
-        :param allowed: Music sources the playback user may use, or None for all of them.
-        """
-        return (
-            provider.available
-            and provider.is_streaming_provider
-            and ProviderFeature.SEARCH in provider.supported_features
-            and provider.domain not in known_domains
-            and MediaType.TRACK in provider.supported_media_types
-            and (allowed is None or provider.instance_id in allowed)
-        )
-
     def _match_search_providers(
         self,
         track: Track,
@@ -5251,25 +5231,16 @@ class StreamsAudio:
         :param excluded: Provider instances not to search on.
         :param require_free_slot: Whether a provider has to be able to start a stream right now.
         """
-        known_domains = {mapping.provider_domain for mapping in track.provider_mappings}
-        eligible = [
+        # filtered ahead of the selection, so another instance of a service can stand in
+        providers = (
             provider
             for provider in self.mass.music.providers
-            if self._is_match_candidate_provider(provider, known_domains, allowed)
-            and (not excluded or provider.instance_id not in excluded)
+            if (not excluded or provider.instance_id not in excluded)
             and (not require_free_slot or provider.has_available_stream_slot)
-        ]
-        # mirror the playback user's provider steering for the search order
-        preferred_instances = set(preferred)
-        eligible.sort(key=lambda provider: provider.instance_id not in preferred_instances)
-        # one instance per domain: a found mapping widens to sibling instances anyway
-        candidates: list[MusicProvider] = []
-        for provider in eligible:
-            if provider.domain in known_domains:
-                continue
-            known_domains.add(provider.domain)
-            candidates.append(provider)
-        return candidates
+        )
+        return copy_search_providers(
+            providers, MediaType.TRACK, track.provider_mappings, allowed, preferred
+        )
 
     def _has_alternative_match_providers(
         self, media_item: Playlist | Album | Track, allowed: list[str] | None
@@ -5280,10 +5251,14 @@ class StreamsAudio:
         :param media_item: Item whose existing mappings define the known provider domains.
         :param allowed: Music sources the playback user may use, or None for all of them.
         """
-        known_domains = {mapping.provider_domain for mapping in media_item.provider_mappings}
-        return any(
-            self._is_match_candidate_provider(provider, known_domains, allowed)
-            for provider in self.mass.music.providers
+        return bool(
+            copy_search_providers(
+                self.mass.music.providers,
+                MediaType.TRACK,
+                media_item.provider_mappings,
+                allowed,
+                (),
+            )
         )
 
     async def _discover_alternative_provider_mappings(
@@ -5389,7 +5364,7 @@ class StreamsAudio:
         elif no_playable_copy:
             # the row is made from the track as its own service lists it, without the matches
             listed_track = replace(media_item, provider_mappings=set(media_item.provider_mappings))
-            self.mass.create_task(self._store_found_copies(listed_track, matches))
+            self.mass.create_task(self.mass.music.tracks.store_found_copies(listed_track, matches))
         media_item.provider_mappings.update(usable)
         self.logger.info(
             "Found %s on %s (searched because %s)",
@@ -5477,23 +5452,6 @@ class StreamsAudio:
                 category=CACHE_CATEGORY_NO_TRACK_MATCH,
             )
         )
-
-    async def _store_found_copies(self, track: Track, matches: list[ProviderMapping]) -> None:
-        """
-        Store the copies found for a track outside the library on a database row of the track.
-
-        The row stays out of the user's library.
-
-        :param track: The track as its own service lists it.
-        :param matches: The copies found on other providers.
-        """
-        # the row is no library change the user made, so it signals no media item update
-        token = SUPPRESS_MEDIA_ITEM_UPDATES.set(True)
-        try:
-            row = await self.mass.music.tracks.add_item_to_library(track)
-            await self.mass.music.tracks.add_unclaimed_provider_mappings(row.item_id, matches)
-        finally:
-            SUPPRESS_MEDIA_ITEM_UPDATES.reset(token)
 
     @staticmethod
     def _no_match_key(track: Track, provider: MusicProvider) -> str:

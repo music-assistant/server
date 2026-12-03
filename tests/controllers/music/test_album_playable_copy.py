@@ -6,10 +6,10 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import AsyncMock, PropertyMock, patch
+from unittest.mock import AsyncMock, Mock, PropertyMock, patch
 
 import pytest
-from music_assistant_models.enums import MediaType, ProviderFeature
+from music_assistant_models.enums import EventType, MediaType, ProviderFeature
 from music_assistant_models.media_items import Album, ItemMapping, ProviderMapping, UniqueList
 
 from music_assistant.constants import DB_TABLE_ALBUMS
@@ -132,9 +132,11 @@ def _searched(match: AsyncMock) -> list[str]:
 
 
 async def test_the_copy_found_goes_on_a_row_outside_the_library(
-    music_mass: MusicAssistant,
+    music_mass: MusicAssistant, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The first other service with the album links it; the row is not in the library."""
+    signal_event = Mock()
+    monkeypatch.setattr(music_mass, "signal_event", signal_event)
     albums = music_mass.music.albums
     with _album_matches({QOBUZ: "q-al"}) as match:
         assert await albums.link_playable_copy(_album(), None, [])
@@ -147,6 +149,9 @@ async def test_the_copy_found_goes_on_a_row_outside_the_library(
         (QOBUZ, "q-al"),
     }
     assert await albums.library_items() == []
+    assert not [
+        call for call in signal_event.call_args_list if call.args[0] == EventType.MEDIA_ITEM_ADDED
+    ]
 
 
 async def test_only_the_users_allowed_services_are_searched_their_own_first(
@@ -186,16 +191,25 @@ async def test_a_service_that_fails_is_skipped_and_asked_again_next_time(
     assert _searched(match) == [SPOTIFY, QOBUZ, SPOTIFY]
 
 
-async def test_a_library_album_gets_the_copy_on_its_own_row(music_mass: MusicAssistant) -> None:
-    """A library album is not given a second row."""
+async def test_a_library_album_gets_the_copy_on_its_own_row(
+    music_mass: MusicAssistant, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A library album is not given a second row; clients learn it became playable."""
     albums = music_mass.music.albums
     library_album = await albums.add_item_to_library(_album())
+    signal_event = Mock()
+    monkeypatch.setattr(music_mass, "signal_event", signal_event)
     with _album_matches({SPOTIFY: "s-al"}):
         assert await albums.link_playable_copy(library_album, None, [])
 
     assert await music_mass.music.database.get_count(DB_TABLE_ALBUMS) == 1
     row = await albums.get_library_item(library_album.item_id)
     assert (SPOTIFY, "s-al") in {(m.provider_instance, m.item_id) for m in row.provider_mappings}
+    assert [
+        call.args[1]
+        for call in signal_event.call_args_list
+        if call.args[0] == EventType.MEDIA_ITEM_UPDATED
+    ] == [library_album.uri]
 
 
 async def test_a_copy_another_library_album_holds_is_not_linked(
