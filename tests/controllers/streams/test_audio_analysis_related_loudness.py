@@ -20,6 +20,7 @@ from music_assistant_models.media_items import (
 from music_assistant_models.queue_item import QueueItem
 from music_assistant_models.streamdetails import StreamDetails
 
+import music_assistant.controllers.streams.audio_analysis as audio_analysis_mod
 from music_assistant.controllers.streams.audio import StreamsAudio
 from music_assistant.controllers.streams.audio_analysis import (
     LOUDNESS_ANALYSIS_DOMAIN,
@@ -33,7 +34,7 @@ from music_assistant.controllers.streams.constants import AA_TABLE_RELATIONS
 from music_assistant.models.audio_analysis import AudioAnalysisData
 from music_assistant.models.audio_analysis_provider import AudioAnalysisProvider
 from music_assistant.models.music_provider import MusicProvider
-from tests.common import set_music_source_access
+from tests.common import set_music_source_access, use_real_create_task, wait_for_cache_writes
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
@@ -67,6 +68,7 @@ async def ctrl(tmp_path: pathlib.Path) -> AsyncGenerator[AudioAnalysisController
     loudness_provider.domain = LOUDNESS_ANALYSIS_DOMAIN
     loudness_provider.available = True
     mass.get_providers = MagicMock(return_value=[loudness_provider])
+    use_real_create_task(mass)
     controller = AudioAnalysisController(streams)
     await controller.setup_database()
     yield controller
@@ -248,15 +250,22 @@ async def _store_unrelated(
         )
 
 
+async def _estimate_after_refresh(
+    ctrl: AudioAnalysisController, item_id: str = "new"
+) -> RelatedLoudness | None:
+    """Look an item up once the means are read, as a lookup a while after a start does."""
+    await ctrl.get_related_loudness(_streamdetails(item_id), _track(item_id))
+    await wait_for_cache_writes(ctrl.mass)
+    return await ctrl.get_related_loudness(_streamdetails(item_id), _track(item_id))
+
+
 @pytest.mark.asyncio
 async def test_provider_mean_from_twenty_measurements(ctrl: AudioAnalysisController) -> None:
     """Without related values the provider's mean is used once it has 20 values."""
     await _store_unrelated(ctrl, RELATED_LOUDNESS_MIN_MEASUREMENTS, -10.0, FS)
     await _store_unrelated(ctrl, 5, -20.0, SPOTIFY)
 
-    estimate = await ctrl.get_related_loudness(_streamdetails("new"), _track("new", "10"))
-
-    assert estimate == RelatedLoudness(
+    assert await _estimate_after_refresh(ctrl) == RelatedLoudness(
         -10.0, RelatedLoudnessBasis.PROVIDER, RELATED_LOUDNESS_MIN_MEASUREMENTS
     )
 
@@ -276,9 +285,9 @@ async def test_media_type_mean_below_twenty_for_the_provider(
         media_type=MediaType.PODCAST_EPISODE,
     )
 
-    estimate = await ctrl.get_related_loudness(_streamdetails("new"), _track("new"))
-
-    assert estimate == RelatedLoudness(-15.0, RelatedLoudnessBasis.MEDIA_TYPE, 20)
+    assert await _estimate_after_refresh(ctrl) == RelatedLoudness(
+        -15.0, RelatedLoudnessBasis.MEDIA_TYPE, 20
+    )
 
 
 @pytest.mark.asyncio
@@ -286,22 +295,79 @@ async def test_no_estimate_below_twenty_measurements(ctrl: AudioAnalysisControll
     """With fewer than 20 values of the media type there is no estimate."""
     await _store_unrelated(ctrl, RELATED_LOUDNESS_MIN_MEASUREMENTS - 1, -10.0, FS)
 
-    assert await ctrl.get_related_loudness(_streamdetails("new"), _track("new")) is None
+    assert await _estimate_after_refresh(ctrl) is None
 
 
 @pytest.mark.asyncio
-async def test_means_are_cached_for_a_while(ctrl: AudioAnalysisController) -> None:
-    """The means are read once per cache period, not per lookup."""
-    await _store_unrelated(ctrl, RELATED_LOUDNESS_MIN_MEASUREMENTS - 1, -10.0, FS)
-    assert await ctrl.get_related_loudness(_streamdetails("new"), _track("new")) is None
+async def test_means_are_read_in_the_background(ctrl: AudioAnalysisController) -> None:
+    """A lookup never waits for the means: the first one goes without, a later one has them."""
+    await _store_unrelated(ctrl, RELATED_LOUDNESS_MIN_MEASUREMENTS, -10.0, FS)
 
-    await _store_unrelated(ctrl, 1, -10.0, SPOTIFY)
     assert await ctrl.get_related_loudness(_streamdetails("new"), _track("new")) is None
+    assert MediaType.TRACK not in ctrl._loudness_means
+    await wait_for_cache_writes(ctrl.mass)
+
+    estimate = await ctrl.get_related_loudness(_streamdetails("new"), _track("new"))
+    assert estimate == RelatedLoudness(-10.0, RelatedLoudnessBasis.PROVIDER, 20)
+
+
+@pytest.mark.asyncio
+async def test_stale_means_are_served_while_they_refresh(ctrl: AudioAnalysisController) -> None:
+    """Means older than the cache time are used until the refresh has read the new ones."""
+    await _store_unrelated(ctrl, RELATED_LOUDNESS_MIN_MEASUREMENTS, -10.0, FS)
+    await _estimate_after_refresh(ctrl)
+    await _store_unrelated(ctrl, RELATED_LOUDNESS_MIN_MEASUREMENTS, -20.0, SPOTIFY)
+    spotify_item = _streamdetails("new", SPOTIFY)
+    cached = RelatedLoudness(-10.0, RelatedLoudnessBasis.MEDIA_TYPE, 20)
+    assert await ctrl.get_related_loudness(spotify_item, _track("new")) == cached
+    await wait_for_cache_writes(ctrl.mass)
+    assert await ctrl.get_related_loudness(spotify_item, _track("new")) == cached
 
     read_at, means = ctrl._loudness_means[MediaType.TRACK]
     ctrl._loudness_means[MediaType.TRACK] = (read_at - LOUDNESS_MEANS_CACHE_SECONDS, means)
-    estimate = await ctrl.get_related_loudness(_streamdetails("new"), _track("new"))
-    assert estimate == RelatedLoudness(-10.0, RelatedLoudnessBasis.MEDIA_TYPE, 20)
+    assert await ctrl.get_related_loudness(spotify_item, _track("new")) == cached
+    await wait_for_cache_writes(ctrl.mass)
+
+    assert await ctrl.get_related_loudness(spotify_item, _track("new")) == RelatedLoudness(
+        -20.0, RelatedLoudnessBasis.PROVIDER, 20
+    )
+
+
+@pytest.mark.asyncio
+async def test_one_refresh_of_the_means_at_a_time(
+    ctrl: AudioAnalysisController, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Lookups while the means are read start no second read."""
+    runs = 0
+    release = asyncio.Event()
+
+    async def _slow_refresh(_media_type: MediaType) -> None:
+        nonlocal runs
+        runs += 1
+        await release.wait()
+
+    monkeypatch.setattr(ctrl, "_refresh_loudness_means", _slow_refresh)
+    for _ in range(3):
+        assert await ctrl.get_related_loudness(_streamdetails("new"), _track("new")) is None
+    release.set()
+    await wait_for_cache_writes(ctrl.mass)
+
+    assert runs == 1
+
+
+@pytest.mark.asyncio
+async def test_related_estimate_reads_a_bounded_sample(
+    ctrl: AudioAnalysisController, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An artist with many measured tracks gives the mean of a bounded sample of them."""
+    monkeypatch.setattr(audio_analysis_mod, "RELATED_LOUDNESS_MAX_ROWS", 4)
+    for index in range(10):
+        await _play(ctrl, _track(f"t{index}", artists=("20",)), -10.0)
+    track = _track("new", artists=("20",))
+
+    estimate = await ctrl.get_related_loudness(_streamdetails("new"), track)
+
+    assert estimate == RelatedLoudness(-10.0, RelatedLoudnessBasis.ARTIST, 4)
 
 
 @pytest.mark.asyncio

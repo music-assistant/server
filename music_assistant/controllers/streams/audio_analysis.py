@@ -120,8 +120,11 @@ _CANDIDATE_KEYS_BATCH_SIZE = 5000
 _AUDIO_METADATA_BATCH_SIZE = 500
 # Values a provider or media type mean of the loudness needs before it is used as an estimate.
 RELATED_LOUDNESS_MIN_MEASUREMENTS = 20
-# Seconds the provider and media type means of the loudness are kept in memory.
-LOUDNESS_MEANS_CACHE_SECONDS = 300
+# Seconds before the provider and media type means of the loudness are read again; they
+# take a scan of the analysis table and barely move.
+LOUDNESS_MEANS_CACHE_SECONDS = 3600
+# Joined analysis rows the estimate from related items reads at most (about three per item).
+RELATED_LOUDNESS_MAX_ROWS = 200
 
 LOGGER = logging.getLogger(f"{MASS_LOGGER_NAME}.audio_analysis")
 
@@ -1207,8 +1210,11 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
 
         Meant for an item without a loudness value of its own. The first available basis
         wins: the other tracks of its album, the tracks of its artists, the other episodes
-        of its podcast, the items of the same provider, all items of its media type. The
-        last two need RELATED_LOUDNESS_MIN_MEASUREMENTS values.
+        of its podcast, the items of the same provider, all items of its media type. A
+        related estimate is the mean of a sample of at most RELATED_LOUDNESS_MAX_ROWS
+        stored values. The last two need RELATED_LOUDNESS_MIN_MEASUREMENTS values and come
+        from memory only: they are read in the background, so a lookup soon after a start
+        goes without them, and they are refreshed every LOUDNESS_MEANS_CACHE_SECONDS.
 
         :param streamdetails: The stream details of the item.
         :param media_item: The media item the stream details were made for.
@@ -1227,7 +1233,7 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
             keys = [(key[1], key[2]) for key in related_keys if key[0] == basis]
             if keys and (estimate := await self._get_related_items_loudness(item_key, basis, keys)):
                 return estimate
-        means = await self._get_loudness_means(item_key[0])
+        means = self._cached_loudness_means(item_key[0])
         count, mean = means.get(item_key[2], (0, 0.0))
         if count >= RELATED_LOUDNESS_MIN_MEASUREMENTS:
             return RelatedLoudness(mean, RelatedLoudnessBasis.PROVIDER, count)
@@ -2566,7 +2572,8 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
             f"AND a.aa_provider_domain IN ({','.join(f':{name}' for name in domain_params)}) "
             "AND json_valid(a.header)",
             {**params, **domain_params},
-            limit=0,
+            # a sample is enough, and the limit lets the query stop early for a big artist
+            limit=RELATED_LOUDNESS_MAX_ROWS,
         )
         values: dict[tuple[str, str, str], tuple[int, float]] = {}
         for row in rows:
@@ -2581,18 +2588,30 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
         loudness = sum(value for _, value in values.values()) / len(values)
         return RelatedLoudness(loudness, relation, len(values))
 
-    async def _get_loudness_means(self, media_type: MediaType) -> dict[str, tuple[int, float]]:
+    def _cached_loudness_means(self, media_type: MediaType) -> dict[str, tuple[int, float]]:
         """
-        Return the loudness means of a media type per stored provider key.
+        Return the loudness means of a media type per stored provider key, from memory.
 
-        :param media_type: The media type to take the means of.
+        Starts a background refresh when they are missing or older than the cache time;
+        until it ends the previous means, or none, are returned.
+
+        :param media_type: The media type to return the means of.
         :returns: Per provider key the number of items with a loudness, and their mean.
         """
-        now = time.monotonic()
-        if (cached := self._loudness_means.get(media_type)) and (
-            now - cached[0] < LOUDNESS_MEANS_CACHE_SECONDS
-        ):
-            return cached[1]
+        cached = self._loudness_means.get(media_type)
+        if cached is None or time.monotonic() - cached[0] >= LOUDNESS_MEANS_CACHE_SECONDS:
+            self.mass.create_task(
+                self._refresh_loudness_means(media_type),
+                task_id=f"audio_analysis_loudness_means_{media_type.value}",
+            )
+        return cached[1] if cached else {}
+
+    async def _refresh_loudness_means(self, media_type: MediaType) -> None:
+        """
+        Read the loudness means of a media type per stored provider key into memory.
+
+        :param media_type: The media type to read the means of.
+        """
         means: dict[str, tuple[int, float]] = {}
         if domains := self._loudness_domains():
             domain_params = {f"domain{i}": domain for i, domain in enumerate(domains)}
@@ -2614,8 +2633,7 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
                 limit=0,
             )
             means = {row["provider"]: (int(row["count"]), float(row["mean"])) for row in rows}
-        self._loudness_means[media_type] = (now, means)
-        return means
+        self._loudness_means[media_type] = (time.monotonic(), means)
 
     def _loudness_domains(self) -> list[str]:
         """Return the available AA domains that store loudness, the preferred one first."""
