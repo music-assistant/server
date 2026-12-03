@@ -77,6 +77,7 @@ from music_assistant.controllers.player_queues.helpers import (
 )
 from music_assistant.controllers.player_queues.managed_pool import gate_tracks
 from music_assistant.controllers.players.constants import SwitchedOffAction
+from music_assistant.controllers.streams.stream_sources import listed_as_unplayable
 from music_assistant.controllers.webserver.helpers.auth_middleware import (
     get_current_user,
     set_current_user,
@@ -85,6 +86,7 @@ from music_assistant.controllers.webserver.helpers.auth_middleware import (
 )
 from music_assistant.helpers.audio import get_probed_duration, store_probed_duration
 from music_assistant.helpers.provider_access import (
+    playback_sources,
     playback_sources_for,
     playback_user_or_stand_in,
     resolve_playback_user,
@@ -430,6 +432,22 @@ class QueueLoaderMixin(_PlayerQueuesBase):
                     queue_item.media_item.provider,
                 ):
                     queue_item.media_item = cast("Track", library_item)
+                elif (
+                    listed_as_unplayable(queue_item.media_item.provider_mappings)
+                    and (
+                        library_match := await self.mass.music.tracks.get_library_match(
+                            queue_item.media_item
+                        )
+                    )
+                    # only a copy the stream selection would play for the playback user
+                    and self.mass.streams.audio.get_stream_candidates(
+                        library_match.provider_mappings,
+                        (await playback_sources(self.mass, queue_item)).usable,
+                    )
+                ):
+                    # a track its own service can not play plays as the library's copy of the
+                    # same song, found without asking any music service
+                    replace_media_item(queue_item, library_match)
                 elif not queue_item.media_item.image or queue_item.media_item.provider.startswith(
                     "ytmusic"
                 ):
@@ -1299,7 +1317,7 @@ class QueueLoaderMixin(_PlayerQueuesBase):
                 origin=resolved.origin,
             )
             for resolved in media_items
-            if can_be_enqueued(resolved.item)
+            if resolved.look_up_when_played or can_be_enqueued(resolved.item)
         ]
 
         if not queue_items:

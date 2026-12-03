@@ -469,6 +469,18 @@ looked up it is on no music source: it still counts as enqueueable
 (`helpers.can_be_enqueued`), seeds no similar-tracks refill, and a queue that holds one can
 not be saved as a playlist.
 
+A playlist entry its own service lists but can not play (every copy flagged unavailable, as a
+region-blocked track or every catalogue track on a free iHeartRadio account) goes onto the queue
+only when it may play from elsewhere (`ResolvedItem.look_up_when_played`): the library has a copy
+of the same song the playback user can play, or a streaming service the streams controller would
+search for it at stream time has not recently found nothing for it (see its README). The enqueue
+check reads no music service, only the library and the remembered misses, and looks at the same
+service accounts that search would use. When the queue loads such an entry, a database row the
+track already has is used as for any track, else that library copy is swapped in; otherwise the
+streams controller searches for it when it selects the stream. An entry whose service is merely
+unreachable, or that every service it would be searched on had no match for, is left out. Radio
+seeds, autoplay and the managed pool leave all such entries out.
+
 ## Queue Item Origin
 
 Every queue item records where it was played from in `QueueItem.origin`: the container (album,
