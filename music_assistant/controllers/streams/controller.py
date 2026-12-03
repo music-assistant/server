@@ -822,6 +822,7 @@ class StreamsController(CoreController):
         """Handle logic after all core controllers have been set up."""
         # the music library migrations have moved any legacy analysis rows over by now
         await self._audio_analysis.setup_database()
+        self.mass.create_task(self._audio_analysis.seed_related_loudness())
         # the inbound half of a live announcement rides on the webserver: it is the only
         # one of the two servers that authenticates (and that browsers reach over https)
         self.live_announcements.setup()
