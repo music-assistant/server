@@ -281,6 +281,10 @@ STREAM_SLOT_PLAYBACK_WAIT_TIMEOUT: Final[float] = 15.0
 # when every known candidate is capacity-saturated.
 STREAM_SLOT_MATCH_TIMEOUT: Final[float] = 5.0
 
+# Maximum time spent searching other streaming providers for a track its own sources list
+# as unplayable, as nothing plays without a match.
+UNPLAYABLE_TRACK_MATCH_TIMEOUT: Final[float] = 10.0
+
 # Maximum seconds we wait for the buffer to catch up on a forward seek.
 # Beyond this, the stream is re-fetched at the seek position.
 SEEK_WAIT_THRESHOLD: Final[int] = 20
@@ -303,10 +307,10 @@ DEFAULT_PORT: Final[int] = 8097
 # Cache constants for resolved radio URLs
 CACHE_CATEGORY_RESOLVED_RADIO_URL: Final[int] = 100
 CACHE_PROVIDER: Final[str] = "audio"
-# A provider that found no match for a library track is not searched for it again until
+# A provider that found no match for a track is not searched for it again until
 # its cache entry expires.
 CACHE_CATEGORY_NO_TRACK_MATCH: Final[int] = 101
-NO_TRACK_MATCH_EXPIRATION: Final[int] = 24 * 3600
+NO_TRACK_MATCH_EXPIRATION: Final[int] = 7 * 24 * 3600
 
 # The codecs a radio station, podcast episode or audiobook is known to hold lossy audio
 # in. A container that can also hold lossless audio (Ogg, MP4) is none of them.
