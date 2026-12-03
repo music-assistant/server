@@ -333,6 +333,18 @@ class PlayerProtocol(ABC):
         return False
 
     @property
+    def can_seek_in_file(self) -> bool:
+        """
+        Return if the player can seek in the file it plays now, by itself.
+
+        A seek in a queue item that is served to such a player as a file (see
+        `fetches_files`) then goes to `seek`, with the position in that file, instead of
+        starting a new playback at the position. Override this for a player whose `seek`
+        moves within such a file, with what the device reports about what it plays now.
+        """
+        return False
+
+    @property
     def requires_complete_files(self) -> bool:
         """
         Return if the player needs every file to have the length it declared.
@@ -1100,7 +1112,8 @@ class PlayerProtocol(ABC):
 
         Seek to a specific position in the current track.
         Will only be called if the player reports PlayerFeature.SEEK is
-        supported and the player is NOT currently playing a MA queue.
+        supported and the player is NOT currently playing a MA queue, or
+        when it reports `can_seek_in_file` for the queue item it plays as a file.
 
         :param position: The position to seek to, in seconds.
         """

@@ -126,6 +126,11 @@ class DLNAPlayer(PlayerProtocol):
         return True
 
     @property
+    def can_seek_in_file(self) -> bool:
+        """Return whether the renderer offers a seek in what it plays now."""
+        return self.device is not None and self.device.can_seek_rel_time
+
+    @property
     def default_playback_quality(self) -> PlaybackQuality:
         """Return the playback quality level to use when the user picked none."""
         return PlaybackQuality.LOSSLESS_UNCOMPRESSED

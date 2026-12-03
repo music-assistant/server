@@ -362,6 +362,13 @@ class SonosPlayer(PlayerProtocol):
         return True
 
     @property
+    def can_seek_in_file(self) -> bool:
+        """Return whether the speaker reports it can seek in the item it plays now."""
+        if not self.connected or (group := self.client.player.group) is None:
+            return False
+        return bool(group.playback_actions.raw_data.get("canSeek", False))
+
+    @property
     def shows_stream_titles(self) -> bool:
         """Return True: a speaker shows the titles in a stream it plays from its stream url."""
         return True
@@ -823,7 +830,8 @@ class SonosPlayer(PlayerProtocol):
 
         Seek to a specific position in the current track.
         Will only be called if the player reports PlayerFeature.SEEK is
-        supported and the player is NOT currently playing a MA queue.
+        supported and the player is NOT currently playing a MA queue, or
+        when it reports `can_seek_in_file` for the queue item it plays as a file.
 
         :param position: The position to seek to, in seconds.
         """

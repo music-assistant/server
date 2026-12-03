@@ -1053,6 +1053,15 @@ class StreamsController(CoreController):
             return False
         return self.serves_as_file(player, queue_item, ContentType.try_parse(fmt))
 
+    def sent_as_file(self, queue_id: str, queue_item_id: str) -> bool:
+        """
+        Return whether a queue item went out as a file in the session its queue plays in now.
+
+        :param queue_id: The queue the item is on.
+        :param queue_item_id: The queue item.
+        """
+        return self._file_choice(queue_id, queue_item_id) is True
+
     def release_file_streams(self, queue_id: str, current_session_id: str | None) -> None:
         """
         Release the files that players fetched of tracks in sessions the queue has moved past.

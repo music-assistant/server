@@ -1440,10 +1440,13 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
             )
         if queue.current_index is None:
             raise InvalidCommand(f"Queue {queue_player.name} has no current index.")
-        # Publish the seek target before rebuilding the stream to prevent progress snapback.
+        # Publish the seek target before the player gets there to prevent progress snapback.
         queue.elapsed_time = position
         queue.elapsed_time_last_updated = time.time()
         self.signal_update(queue_id)
+        if (protocol := self._get_file_seek_protocol(queue_player, queue, position)) is not None:
+            await self._seek_in_file(queue, protocol, position)
+            return
         await self._play_index(queue_id, queue.current_index, position, fade_in=False)
 
     @api_command(
@@ -3432,6 +3435,68 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
             return
         target = self._clamp_skip_target(self._item_position(queue) + seconds, item.duration)
         await self.seek(queue_id, int(target))
+
+    def _get_file_seek_protocol(
+        self, queue_player: Player, queue: PlayerQueue, position: int
+    ) -> PlayerProtocol | None:
+        """
+        Return the protocol that seeks by itself to a position in the item the queue plays.
+
+        That is the protocol that renders the item, when the item went out to it as a file
+        that holds the position, and it plays or holds that item and can seek in it now.
+        None when the seek needs a new playback at the position.
+
+        :param queue_player: The player of the queue.
+        :param queue: The queue to seek in.
+        :param position: The position in the current item to seek to, in seconds.
+        """
+        queue_id = queue.queue_id
+        current_item = queue.current_item
+        if (
+            current_item is None
+            or current_item.streamdetails is None
+            # the file of an item starts where its playback started
+            or position < int(current_item.streamdetails.seek_position)
+            or self._queue_data[queue_id].transitioning
+            or self._parse_player_current_item_id(queue_id, queue_player)
+            != current_item.queue_item_id
+            or not self.mass.streams.sent_as_file(queue_id, current_item.queue_item_id)
+        ):
+            return None
+        # a group renders through the protocol of its leader
+        protocol = queue_player.resolve_output_protocol()
+        protocol = protocol.resolve_output_protocol() if protocol is not None else None
+        if (
+            protocol is None
+            or protocol.playback_state not in (PlaybackState.PLAYING, PlaybackState.PAUSED)
+            or not protocol.can_seek_in_file
+        ):
+            return None
+        return protocol
+
+    async def _seek_in_file(
+        self, queue: PlayerQueue, protocol: PlayerProtocol, position: int
+    ) -> None:
+        """
+        Let the player seek to a position in the file of the item the queue plays.
+
+        The playback session goes on, and a paused player stays paused at the position.
+
+        :param queue: The queue to seek in.
+        :param protocol: The protocol from `_get_file_seek_protocol`.
+        :param position: The position in the current item to seek to, in seconds.
+        """
+        current_item = queue.current_item
+        assert current_item is not None
+        assert current_item.streamdetails is not None
+        if queue.state == PlaybackState.PAUSED:
+            queue.resume_pos = position
+        prev_state = self._queue_data[queue.queue_id].prev_state
+        if prev_state is not None and prev_state["current_item_id"] == current_item.queue_item_id:
+            # a seek within the item must not keep its position from before
+            prev_state["last_playing_elapsed_time"] = position
+        self._repin_sleep_timer(queue.queue_id)
+        await protocol.seek(position - int(current_item.streamdetails.seek_position))
 
     def _sleep_timer_expires_at(self, queue: PlayerQueue) -> float | None:
         """Estimate when the sleep timer stops the queue, None while it does not play."""
