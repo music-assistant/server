@@ -480,9 +480,24 @@ async def test_guest_readable_commands_use_guest_scope() -> None:
     }
     assert scopes["party/url"] == Scope.PROVIDERS_READ
     assert scopes["party/config"] == Scope.PROVIDERS_READ
-    assert scopes["party/listen_in"] == Scope.PLAYERS_CONTROL
-    assert scopes["party/stop_listen_in"] == Scope.PLAYERS_CONTROL
-    assert scopes["party/can_listen_in"] == Scope.PLAYERS_CONTROL
+    assert scopes["party/listen_in"] == Scope.PLAYERS_READ
+    assert scopes["party/stop_listen_in"] == Scope.PLAYERS_READ
+    assert scopes["party/can_listen_in"] == Scope.PLAYERS_READ
+
+
+async def test_guest_queue_commands_use_the_queue_read_scope() -> None:
+    """The guest queue actions are open to guests, who can not control queues."""
+    plugin = _create_party_plugin()
+    plugin._unregister_handles = []
+
+    await plugin.loaded_in_mass()
+
+    scopes = {
+        call.args[0]: call.kwargs["required_scope"]
+        for call in cast("MagicMock", plugin.mass.register_api_command).call_args_list
+    }
+    for command in ("party/add_to_queue", "party/boost_queue_item", "party/skip"):
+        assert scopes[command] == Scope.QUEUES_READ
 
 
 @pytest.mark.parametrize("expiry", [8, 48])

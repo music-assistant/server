@@ -40,7 +40,11 @@ from music_assistant.controllers.webserver.helpers.auth_middleware import (
 )
 from music_assistant.helpers import guest_access
 from music_assistant.helpers.config_entries import PLAYBACK_TARGET_TYPES
-from music_assistant.helpers.shared_playback import SharedPlaybackMode, SharedPlaybackSession
+from music_assistant.helpers.shared_playback import (
+    SharedPlaybackMode,
+    SharedPlaybackSession,
+    check_listen_in_access,
+)
 from music_assistant.models.plugin import PluginProvider
 
 if TYPE_CHECKING:
@@ -437,37 +441,38 @@ class PartyPlugin(PluginProvider):
                 "party/config", self.get_party_config, required_scope=Scope.PROVIDERS_READ
             )
         )
-        # Guest action commands - these are called by the guest frontend
+        # Guest action commands - these are called by the guest frontend. Guests hold no
+        # control scope, the handlers check guest access and the feature toggles.
         self._unregister_handles.append(
             self.mass.register_api_command(
-                "party/add_to_queue", self.add_to_queue, required_scope=Scope.QUEUES_CONTROL
+                "party/add_to_queue", self.add_to_queue, required_scope=Scope.QUEUES_READ
             )
         )
         self._unregister_handles.append(
             self.mass.register_api_command(
-                "party/boost_queue_item", self.boost_queue_item, required_scope=Scope.QUEUES_CONTROL
+                "party/boost_queue_item", self.boost_queue_item, required_scope=Scope.QUEUES_READ
             )
         )
         self._unregister_handles.append(
             self.mass.register_api_command(
-                "party/skip", self.skip_current, required_scope=Scope.QUEUES_CONTROL
+                "party/skip", self.skip_current, required_scope=Scope.QUEUES_READ
             )
         )
         self._unregister_handles.append(
             self.mass.register_api_command(
-                "party/listen_in", self.listen_in, required_scope=Scope.PLAYERS_CONTROL
+                "party/listen_in", self.listen_in, required_scope=Scope.PLAYERS_READ
             )
         )
         self._unregister_handles.append(
             self.mass.register_api_command(
                 "party/stop_listen_in",
                 self.stop_listen_in,
-                required_scope=Scope.PLAYERS_CONTROL,
+                required_scope=Scope.PLAYERS_READ,
             )
         )
         self._unregister_handles.append(
             self.mass.register_api_command(
-                "party/can_listen_in", self.can_listen_in, required_scope=Scope.PLAYERS_CONTROL
+                "party/can_listen_in", self.can_listen_in, required_scope=Scope.PLAYERS_READ
             )
         )
 
@@ -908,7 +913,7 @@ class PartyPlugin(PluginProvider):
         """
         if not self.config.get_value(CONF_ENABLE_GUEST_ACCESS):
             raise InvalidDataError("Party guest access is disabled")
-        self.mass.players.check_player_access(web_player_id)
+        check_listen_in_access(self.mass, web_player_id)
 
         # hold the session lock across resolving and joining the session so a
         # guest can never be attached to a session that is being torn down
@@ -933,7 +938,7 @@ class PartyPlugin(PluginProvider):
         :returns: Result dict with success status.
         :raises InsufficientPermissions: if the current user may not use the web player.
         """
-        self.mass.players.check_player_access(web_player_id)
+        check_listen_in_access(self.mass, web_player_id)
         async with self._session_lock:
             if self._session is not None:
                 await self._session.remove_guest_listener(web_player_id)
