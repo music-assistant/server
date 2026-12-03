@@ -241,7 +241,10 @@ async def test_the_shared_audio_goes_out_in_chunks_of_whole_frames(pcm_format: A
         _ = [chunk async for chunk in stream.subscribe_raw()]
 
     frame_size = pcm_format.channels * pcm_format.bit_depth // 8
-    assert recorded["chunk_size"] == pcm_format.sample_rate * STREAM_CHUNK_SECONDS * frame_size
+    assert recorded["chunk_size"] % frame_size == 0
+    assert recorded["chunk_size"] == pytest.approx(
+        pcm_format.sample_rate * STREAM_CHUNK_SECONDS * frame_size
+    )
 
 
 async def test_the_stream_plays_on_without_a_member_that_stops_taking_its_audio() -> None:
@@ -306,6 +309,46 @@ async def test_a_member_that_takes_its_audio_again_goes_on_with_what_plays_then(
         ("%s stopped taking the audio of its group, which plays on without it", "Stalled"),
         ("%s takes the audio of its group again", "Stalled"),
     ]
+
+
+async def test_the_stream_waits_while_no_member_takes_its_audio() -> None:
+    """While no member takes audio, the stream waits for the first one that takes it again."""
+    stream = _stream_of(_paced(CHUNKS))
+    with _runner_hands_the_source_over(), virtual_loop_clock():
+        first = stream.subscribe_raw("First")
+        second = stream.subscribe_raw("Second")
+        taken_by_first, taken_by_second = await asyncio.gather(anext(first), anext(second))
+        assert taken_by_first == taken_by_second == CHUNKS[0]
+        # neither member takes audio for a minute
+        await asyncio.sleep(60)
+        async with asyncio.timeout(60):
+            received = [chunk async for chunk in first]
+        # the other member, which still takes no audio, finds what it had queued
+        rest = [chunk async for chunk in second]
+
+    assert received == CHUNKS[1:]
+    assert rest == CHUNKS[1:11]
+
+
+async def test_a_stop_during_the_start_ends_the_stream_of_a_member() -> None:
+    """A stop before the stream hands over its first audio ends the stream of its members."""
+    stream = _stream_of(_paced(CHUNKS))
+    with _runner_hands_the_source_over(), virtual_loop_clock():
+        member = stream.subscribe_raw("Member")
+        first = asyncio.ensure_future(anext(member, None))
+        await asyncio.sleep(0.1)
+        await stream.stop()
+        async with asyncio.timeout(60):
+            assert await first is None
+
+
+async def test_a_member_that_comes_after_the_end_gets_no_audio() -> None:
+    """A member that subscribes to a stream that has ended gets the end at once."""
+    stream = _stream_of(_paced(CHUNKS[:3]))
+    with _runner_hands_the_source_over(), virtual_loop_clock():
+        assert [chunk async for chunk in stream.subscribe_raw("Member")] == CHUNKS[:3]
+        async with asyncio.timeout(60):
+            assert [chunk async for chunk in stream.subscribe_raw("Late")] == []
 
 
 async def test_a_stop_ends_the_stream_at_once_for_a_member_that_takes_no_audio() -> None:

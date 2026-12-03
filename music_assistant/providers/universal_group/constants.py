@@ -23,10 +23,10 @@ EXTRA_FEATURES_FROM_MEMBERS: Final[set[PlayerFeature]] = {
 # them. Matches the SyncGroup grace window.
 IDLE_GRACE_SECONDS: Final[float] = 10.0
 
-# Longest the stream of a group waits for a member that does not take its audio, before it
-# plays on without that member. A speaker that is paused on the device itself, or that lost
-# its network, keeps its connection open without reading from it. Short enough for the head
-# start of a queue or a radio station to bridge for the other members, long enough not to
+# Longest the stream of a group waits for a member that does not take its audio while another
+# member does, before it plays on without that member. A speaker that is paused on the device
+# itself, or that lost its network, keeps its connection open without reading from it. Short
+# enough for the head start of a queue to bridge for the other members, long enough not to
 # leave a speaker behind over a hiccup.
 MEMBER_WAIT_SECONDS: Final[float] = 5.0
 

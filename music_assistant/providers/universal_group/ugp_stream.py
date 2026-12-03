@@ -99,12 +99,16 @@ class UGPStream:
         """
         Subscribe to the raw/unaltered audio stream.
 
-        The returned stream has the format `self.base_pcm_format`. A subscriber that stops
-        taking its audio misses what plays meanwhile, and goes on with what plays once it
-        takes audio again.
+        The returned stream has the format `self.base_pcm_format`. While other subscribers take
+        their audio, a subscriber that stops taking its own misses what plays meanwhile, and goes
+        on with what plays once it takes audio again. While no subscriber takes audio, the stream
+        waits.
 
         :param member: Name of the member that takes the stream, for the log.
         """
+        if self._done.is_set():
+            # a subscriber that comes after the end gets no audio
+            return
         # start the runner as soon as the (first) client connects
         if not self._task:
             self._task = asyncio.create_task(self._runner())
@@ -150,11 +154,11 @@ class UGPStream:
 
     async def _runner(self) -> None:
         """Run the stream for the given audio source."""
-        await asyncio.sleep(0.25)  # small delay to allow subscribers to connect
         pcm_format = self.base_pcm_format
         frame_size = pcm_format.channels * (pcm_format.bit_depth // 8)
         stopped = False
         try:
+            await asyncio.sleep(0.25)  # small delay to allow subscribers to connect
             async for chunk in get_ffmpeg_stream(
                 audio_input=self.audio_source,
                 input_format=self.input_format,
@@ -187,7 +191,9 @@ class UGPStream:
 
     async def _hand_over(self, subscriber: _Subscriber, chunk: bytes) -> None:
         """
-        Hand a chunk to a subscriber, without waiting for one that stopped taking its audio.
+        Hand a chunk to a subscriber, without waiting long for one that stopped taking its audio.
+
+        Such a subscriber is only waited for while no other subscriber takes audio.
 
         :param subscriber: The subscriber to hand the chunk to.
         :param chunk: The audio to hand over.
@@ -198,12 +204,20 @@ class UGPStream:
                 return
             subscriber.left_behind = False
             LOGGER.info("%s takes the audio of its group again", subscriber.name)
-        try:
-            async with asyncio.timeout(MEMBER_WAIT_SECONDS):
-                await subscriber.queue.put(chunk)
-        except TimeoutError:
-            subscriber.left_behind = True
-            LOGGER.info(
-                "%s stopped taking the audio of its group, which plays on without it",
-                subscriber.name,
-            )
+        while True:
+            try:
+                async with asyncio.timeout(MEMBER_WAIT_SECONDS):
+                    await subscriber.queue.put(chunk)
+            except TimeoutError:
+                if any(
+                    not other.queue.full() for other in self.subscribers if other is not subscriber
+                ):
+                    break
+                # no other subscriber takes audio either: the stream waits until one does
+            else:
+                return
+        subscriber.left_behind = True
+        LOGGER.info(
+            "%s stopped taking the audio of its group, which plays on without it",
+            subscriber.name,
+        )
