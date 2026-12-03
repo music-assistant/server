@@ -333,7 +333,7 @@ async def test_dropouts_sets_the_protocol_the_player_plays_through(mass: MusicAs
     await mass.config.submit_setup_flow(step.flow_id, _setting_entries(step))
 
     assert await _value(mass, PLAYER_ID, key) == "compressed"
-    assert await _value(mass, PLAYER_ID, CONF_PLAYBACK_QUALITY) == "lossless_compressed"
+    assert await _value(mass, PLAYER_ID, CONF_PLAYBACK_QUALITY) == "lossless_uncompressed"
 
 
 @pytest.mark.parametrize("already_compressed", [False, True])
@@ -443,7 +443,7 @@ async def test_not_listed_reports_the_player_without_its_name(mass: MusicAssista
     assert details.splitlines() == [
         "Device: Test Manufacturer Test Model",
         f"Plays through: {protocol.provider.manifest.name}",
-        "Playback quality: Lossless, compressed",
+        "Playback quality: Lossless, uncompressed",
         "Playback quality for radio: Follow the station",
         "Playback quality for live sources: Same as playback quality",
         "Playback method: Track by track, queued on the player",
@@ -584,7 +584,7 @@ async def test_describe_offers_the_suggested_player_settings(
 
     prompt = _sent_prompt(ai_query)
     assert "Device: Test Manufacturer Test Model" in prompt
-    assert f'- key "{CONF_PLAYBACK_QUALITY}" (Playback quality): "lossless_compressed"' in prompt
+    assert f'- key "{CONF_PLAYBACK_QUALITY}" (Playback quality): "lossless_uncompressed"' in prompt
     assert "<player> lost its connection" in prompt
     assert PLAYER_NAME not in prompt
     assert step.step_id == "ai_answer"
