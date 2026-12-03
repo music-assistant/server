@@ -147,6 +147,11 @@ class _Download:
             self.hang_up()
 
 
+def _run_as_task(target: Any, **_kwargs: Any) -> Any:
+    """Run a coroutine as a task, as the server does, and leave what a mock made alone."""
+    return asyncio.ensure_future(target) if asyncio.iscoroutine(target) else MagicMock()
+
+
 class _Rig:
     """A streams controller that serves one track from a decoded buffer to one player."""
 
@@ -234,6 +239,7 @@ class _Rig:
             "_send_file_part",
             "_encode_file",
             "_log_cut_off",
+            "_wait_for_source_length",
         ):
             setattr(ctrl, name, MethodType(getattr(StreamsController, name), ctrl))
         ctrl.get_crossfade_mode.return_value = CrossfadeMode.DISABLED
@@ -250,6 +256,9 @@ class _Rig:
             filter_params=list(filter_params)
         )
         ctrl.audio.get_queue_item_stream = MagicMock(side_effect=self._item_stream)
+        # a source that is asked to open has nothing more to tell, unless a test lets it
+        ctrl.audio.get_audio_buffer = AsyncMock(return_value=self.buffer)
+        ctrl.mass.create_task = MagicMock(side_effect=_run_as_task)
 
     @property
     def encodes(self) -> int:

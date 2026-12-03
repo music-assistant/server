@@ -285,19 +285,82 @@ async def test_a_setting_for_radio_does_not_apply_to_an_episode_or_audiobook(
     assert url.endswith("/player-1.mp3")
 
 
-@FOLLOWS_ITS_SOURCE
-async def test_episode_and_audiobook_url_without_loaded_stream_details_takes_the_playback_quality(
-    media_type: MediaType,
+# an item whose stream details are not loaded yet: an episode counts as lossy, an audiobook
+# takes the playback quality, and both follow their source once it is known
+NOT_LOADED_YET = pytest.mark.parametrize(
+    ("media_type", "source", "unloaded_extension", "loaded_extension"),
+    [
+        (MediaType.PODCAST_EPISODE, ContentType.FLAC, "mp3", "flac"),
+        (MediaType.AUDIOBOOK, ContentType.MP3, "flac", "mp3"),
+    ],
+    ids=["episode", "audiobook"],
+)
+
+
+@NOT_LOADED_YET
+async def test_episode_and_audiobook_url_without_loaded_stream_details(
+    media_type: MediaType, source: ContentType, unloaded_extension: str, loaded_extension: str
 ) -> None:
     """Nothing is known of a source before its stream details are loaded."""
     controller = _controller({CONF_PLAYBACK_QUALITY: "lossless_compressed"})
 
     before = await controller.resolve_stream_url("player-1", _media(media_type))
-    _loaded(controller, ContentType.MP3, ContentType.UNKNOWN)
+    _loaded(controller, source, ContentType.UNKNOWN)
     after = await controller.resolve_stream_url("player-1", _media(media_type))
 
-    assert before == "http://mass:8097/single/session-1/queue-1/item-1/player-1.flac"
-    assert after == "http://mass:8097/single/session-1/queue-1/item-1/player-1.mp3"
+    url = "http://mass:8097/single/session-1/queue-1/item-1/player-1"
+    assert before == f"{url}.{unloaded_extension}"
+    assert after == f"{url}.{loaded_extension}"
+
+
+@pytest.mark.parametrize("loaded", [False, True], ids=["not-loaded", "loaded-without-a-codec"])
+@pytest.mark.parametrize(
+    ("queue_index", "path"), [(None, "item-1"), (3, "pos/3")], ids=["by-id", "by-position"]
+)
+@pytest.mark.parametrize("playback_quality", ["lossless_uncompressed", "lossless_compressed"])
+async def test_episode_url_is_compressed_while_the_codec_of_its_source_is_not_known(
+    playback_quality: str, queue_index: int | None, path: str, loaded: bool
+) -> None:
+    """An episode that is up next counts as lossy until its source tells its codec."""
+    controller = _controller({CONF_PLAYBACK_QUALITY: playback_quality})
+    if loaded:
+        # as a podcast feed gives it before the source is opened
+        _loaded(controller, ContentType.UNKNOWN, ContentType.UNKNOWN)
+
+    url = await controller.resolve_stream_url(
+        "player-1", _media(MediaType.PODCAST_EPISODE), queue_index=queue_index
+    )
+
+    assert url == f"http://mass:8097/single/session-1/queue-1/{path}/player-1.mp3"
+
+
+@pytest.mark.parametrize(
+    ("media_type", "source_codec", "before_extension", "after_extension"),
+    [
+        (MediaType.PODCAST_EPISODE, ContentType.FLAC, "mp3", "flac"),
+        (MediaType.AUDIOBOOK, ContentType.MP3, "flac", "mp3"),
+        (MediaType.RADIO, ContentType.MP3, "flac", "mp3"),
+    ],
+    ids=["episode", "audiobook", "radio"],
+)
+async def test_a_codec_that_is_not_known_yet_decides_nothing_for_the_session(
+    media_type: MediaType,
+    source_codec: ContentType,
+    before_extension: str,
+    after_extension: str,
+) -> None:
+    """A url that is made before the source told its codec does not stand for the session."""
+    controller = _controller({CONF_PLAYBACK_QUALITY: "lossless_compressed"})
+    _loaded(controller, ContentType.UNKNOWN, ContentType.UNKNOWN)
+
+    before = await controller.resolve_stream_url("player-1", _media(media_type))
+    stored = dict(controller._lossy_sources["queue-1"][1])
+    _loaded(controller, ContentType.UNKNOWN, source_codec)
+    after = await controller.resolve_stream_url("player-1", _media(media_type))
+
+    assert before.endswith(f"/item-1/player-1.{before_extension}")
+    assert stored == {}
+    assert after.endswith(f"/item-1/player-1.{after_extension}")
 
 
 async def test_a_track_url_does_not_follow_its_source() -> None:
@@ -354,19 +417,20 @@ async def test_a_url_of_an_older_session_leaves_what_the_current_session_found(
     assert before == after == "http://mass:8097/single/session-2/queue-1/item-1/player-1.flac"
 
 
-@FOLLOWS_ITS_SOURCE
+@NOT_LOADED_YET
 async def test_positional_episode_and_audiobook_url_follows_the_source_of_the_item_there(
-    media_type: MediaType,
+    media_type: MediaType, source: ContentType, unloaded_extension: str, loaded_extension: str
 ) -> None:
     """A player that addresses its items by position is told the codec of each of them."""
     controller = _controller({CONF_PLAYBACK_QUALITY: "lossless_compressed"})
 
     unloaded = await controller.resolve_stream_url("player-1", _media(media_type), queue_index=3)
-    _loaded(controller, ContentType.MP3, ContentType.UNKNOWN)
+    _loaded(controller, source, ContentType.UNKNOWN)
     loaded = await controller.resolve_stream_url("player-1", _media(media_type), queue_index=3)
 
-    assert unloaded == "http://mass:8097/single/session-1/queue-1/pos/3/player-1.flac"
-    assert loaded == "http://mass:8097/single/session-1/queue-1/pos/3/player-1.mp3"
+    url = "http://mass:8097/single/session-1/queue-1/pos/3/player-1"
+    assert unloaded == f"{url}.{unloaded_extension}"
+    assert loaded == f"{url}.{loaded_extension}"
 
 
 @FOLLOWS_ITS_SOURCE

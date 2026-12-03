@@ -71,6 +71,8 @@ class LoudnessAnalysisProvider(AudioAnalysisProvider):
         """Initialize the provider."""
         super().__init__(mass, manifest, config, supported_features)
         self._data: dict[str, LoudnessSessionData] = {}
+        # sessions stored at the cap whose stream is still read, with the result once stored
+        self._held_tags: dict[str, tuple[StreamDetails, AudioAnalysisData | None]] = {}
 
     async def get_config_entries(self) -> tuple[ConfigEntry, ...]:
         """Return config entries for this provider."""
@@ -110,8 +112,21 @@ class LoudnessAnalysisProvider(AudioAnalysisProvider):
             ) from err
         data.chunks_received += 1
         if data.chunks_received >= MAX_DURATION_SECONDS:
-            # cap the analysis window for very long streams
-            await self._send_eof(data)
+            # the measurement is complete at the cap: store it now instead of when the
+            # stream ends, which for a long item or a station may never come cleanly.
+            # The tag waits for the end of the session, as the file is still being read
+            if (session := self._sessions.get(session_id)) is not None:
+                self._held_tags[session_id] = (session.streamdetails, None)
+            await super().finalize(session_id)
+
+    async def finalize(self, session_id: str) -> None:
+        """
+        Finalize the session and write the ReplayGain tag held back for it.
+
+        :param session_id: The analysis session ID.
+        """
+        await super().finalize(session_id)
+        await self._write_held_tag(session_id)
 
     async def cancel(self, session_id: str) -> None:
         """Cancel an in-progress loudness analysis session and release its decoder."""
@@ -120,13 +135,36 @@ class LoudnessAnalysisProvider(AudioAnalysisProvider):
             with contextlib.suppress(OSError):
                 await data.ffmpeg.close()
         await super().cancel(session_id)
+        # the file may still be read (a seek starts another stream of it): no tag then
+        self._held_tags.pop(session_id, None)
 
     async def post_analysis(
         self,
         streamdetails: StreamDetails,
         analysis: AudioAnalysisData,
     ) -> None:
-        """Write the ReplayGain track-gain tag back to the source file when configured."""
+        """
+        Write the ReplayGain track-gain tag back to the source file when configured.
+
+        For a session stored at the cap, the tag is written only once its file was read to the
+        end.
+        """
+        for session_id, (held_streamdetails, _) in self._held_tags.items():
+            if held_streamdetails is streamdetails:
+                self._held_tags[session_id] = (streamdetails, analysis)
+                return
+        await self._write_replaygain_tag(streamdetails, analysis)
+
+    async def _write_held_tag(self, session_id: str) -> None:
+        """Write the ReplayGain tag held back for a session stored at the cap."""
+        streamdetails, analysis = self._held_tags.pop(session_id, (None, None))
+        if streamdetails is not None and analysis is not None:
+            await self._write_replaygain_tag(streamdetails, analysis)
+
+    async def _write_replaygain_tag(
+        self, streamdetails: StreamDetails, analysis: AudioAnalysisData
+    ) -> None:
+        """Write the ReplayGain track-gain tag of an analysis to the source file when configured."""
         if not isinstance(streamdetails.path, str) or not streamdetails.path:
             return
         if not self.config.get_value(CONF_WRITE_REPLAYGAIN_TAGS):

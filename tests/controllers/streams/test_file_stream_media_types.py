@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
+import asyncio
 from typing import TYPE_CHECKING, Any
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from music_assistant_models.enums import ContentType, MediaType, RepeatMode
 from music_assistant_models.media_items import AudioFormat
 from music_assistant_models.streamdetails import MultiPartPath
 
+from music_assistant.controllers.streams.controller import StreamsController
 from music_assistant.controllers.streams.file_stream import FileStream
 from music_assistant.helpers.audio import get_parts_from_position
 from tests.controllers.streams.test_file_stream_route import (
@@ -33,7 +35,11 @@ from tests.controllers.streams.test_file_stream_route import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable
+
     from aiohttp import web
+
+    from music_assistant.controllers.streams.audio_buffer import AudioBuffer
 
 EPISODE_AND_BOOK = pytest.mark.parametrize(
     "media_type", [MediaType.PODCAST_EPISODE, MediaType.AUDIOBOOK], ids=["episode", "audiobook"]
@@ -54,6 +60,22 @@ async def _item(media_type: MediaType, *, seek_position: int = 0) -> _Rig:
     item.player.requires_content_length = False
     await item.decode()
     return item
+
+
+def _source_opens(episode: _Rig, opens: Callable[[], Awaitable[None]]) -> AsyncMock:
+    """
+    Let the source of an episode open when its audio is asked for, and return that call.
+
+    :param episode: The rig of the episode.
+    :param opens: What its source does while it opens.
+    """
+
+    async def _open(*_args: Any, **_kwargs: Any) -> AudioBuffer:
+        await opens()
+        return episode.buffer
+
+    opened = episode.ctrl.audio.get_audio_buffer = AsyncMock(side_effect=_open)
+    return opened
 
 
 def _is_stream(resp: web.StreamResponse) -> bool:
@@ -207,13 +229,180 @@ async def test_an_item_that_never_mixes_keeps_its_file_in_a_queue_with_crossfade
     assert not track.ctrl.serves_as_file(track.player, track.queue_item, ContentType.WAV)
 
 
-def test_an_episode_is_no_file_before_its_source_was_opened() -> None:
-    """The duration a feed lists is not that of the audio, which only the source tells."""
+def test_a_player_is_told_beforehand_that_an_episode_that_is_up_next_is_a_file() -> None:
+    """The request for its audio waits for its source, so the answer before counts on a length."""
     episode = _Rig(_tone(12), duration=12, media_type=MediaType.PODCAST_EPISODE)
-    book = _Rig(_tone(12), duration=12, media_type=MediaType.AUDIOBOOK)
+    episode.player.output_codec_for.return_value = ContentType.MP3
+    url = f"{BASE_URL}/single/{SESSION_ID}/{QUEUE_ID}/{ITEM_ID}/{PLAYER_ID}"
 
+    assert episode.ctrl.stream_url_serves_as_file(f"{url}.wav")
+    assert episode.ctrl.stream_url_serves_as_file(f"{url}.mp3")
+    # asked without a codec, as for the item of a window a speaker holds of its queue
+    assert episode.ctrl.serves_as_file(episode.player, episode.queue_item)
+
+
+@pytest.mark.usefixtures("passthrough_encoder")
+async def test_the_first_fetch_of_an_episode_waits_for_its_source() -> None:
+    """An episode that is fetched before its source is open is a file once it told its length."""
+    episode = _Rig(_tone(12), duration=8, media_type=MediaType.PODCAST_EPISODE)
+
+    async def _tells_its_length() -> None:
+        # a moment after the request, with more audio than the feed lists
+        await asyncio.sleep(0.05)
+        episode.queue_item.streamdetails.duration = 12  # type: ignore[union-attr]
+        episode.buffer.source_length_read = True
+        await episode.decode()
+
+    opened = _source_opens(episode, _tells_its_length)
+
+    resp, body = await episode.fetch()
+
+    opened.assert_awaited_once()
+    assert opened.await_args_list[0].kwargs["seek_position_ms"] == 0
+    assert resp.status == 200
+    assert resp.content_length == len(body) == HEADER_SIZE + len(episode.pcm)
+    assert resp.headers["Accept-Ranges"] == "bytes"
+    assert body[HEADER_SIZE:] == episode.pcm
+    assert episode.ctrl.serves_as_file(episode.player, episode.queue_item, ContentType.WAV)
+
+
+@pytest.mark.usefixtures("passthrough_encoder")
+async def test_the_wait_ends_once_the_source_told_its_length() -> None:
+    """The answer does not wait for the audio the buffer of the source still has to take in."""
+    episode = _Rig(_tone(12), duration=12, media_type=MediaType.PODCAST_EPISODE)
+    request, download = episode.request()
+    answered = asyncio.Event()
+
+    def _encode_the_answer(*args: Any, **kwargs: Any) -> Any:
+        answered.set()
+        return episode._item_stream(*args, **kwargs)
+
+    episode.ctrl.audio.get_queue_item_stream.side_effect = _encode_the_answer
+
+    async def _tells_its_length_ahead_of_its_audio() -> None:
+        episode.buffer.source_length_read = True
+        await answered.wait()
+        await episode.decode()
+
+    opened = _source_opens(episode, _tells_its_length_ahead_of_its_audio)
+
+    # far within the wait a source gets that tells nothing
+    async with asyncio.timeout(1):
+        resp = await StreamsController.serve_queue_item_stream(episode.ctrl, request)
+
+    opened.assert_awaited_once()
+    assert resp.headers["Accept-Ranges"] == "bytes"
+    # a second more than listed, for a source that was not read out when it was answered
+    assert resp.content_length == HEADER_SIZE + 13 * BYTES_PER_SECOND
+    assert bytes(download.body)[HEADER_SIZE:] == episode.pcm
+
+
+@pytest.mark.usefixtures("passthrough_encoder")
+async def test_an_episode_stays_a_stream_when_its_source_takes_too_long() -> None:
+    """The wait is short, and what the request then got stands while the episode plays."""
+    episode = _Rig(_tone(12), duration=12, media_type=MediaType.PODCAST_EPISODE)
+    episode.player.requires_content_length = False
+    episode.ctrl.audio.get_queue_item_stream.side_effect = None
+    episode.ctrl.audio.get_queue_item_stream.return_value = _no_audio()
+    in_time = asyncio.Event()
+
+    async def _tells_its_length_late() -> None:
+        await in_time.wait()
+        episode.buffer.source_length_read = True
+        await episode.decode()
+
+    opened = _source_opens(episode, _tells_its_length_late)
+
+    with patch("music_assistant.controllers.streams.controller.SOURCE_LENGTH_WAIT", 0.05):
+        first, _ = await episode.fetch()
+    in_time.set()
+    await asyncio.sleep(0.05)
+    again, _ = await episode.fetch(method="HEAD")
+
+    opened.assert_awaited_once()
+    assert _is_stream(first)
+    # the source went on opening, for the stream the request got
+    assert episode.buffer.eof
+    assert _is_stream(again)
     assert not episode.ctrl.serves_as_file(episode.player, episode.queue_item, ContentType.WAV)
-    assert book.ctrl.serves_as_file(book.player, book.queue_item, ContentType.WAV)
+
+
+@pytest.mark.usefixtures("passthrough_encoder")
+async def test_a_player_that_hangs_up_during_the_wait_leaves_nothing_behind() -> None:
+    """A request that is left while it waits ends without audio, and the episode is a file."""
+    episode = _Rig(_tone(12), duration=12, media_type=MediaType.PODCAST_EPISODE)
+    request, download = episode.request()
+
+    async def _tells_its_length_to_nobody() -> None:
+        download.hang_up()
+        episode.buffer.source_length_read = True
+        await episode.decode()
+
+    opened = _source_opens(episode, _tells_its_length_to_nobody)
+
+    await StreamsController.serve_queue_item_stream(episode.ctrl, request)
+
+    assert not opened.await_args_list[0].kwargs["consumer_connected"]()
+    assert download.body == b""
+    assert episode.encodes == 0
+    assert episode.ctrl._open_item_streams == {}
+    assert episode.ctrl._active_output_streams == 0
+    assert not episode.file.readers
+    episode.ctrl.audio.claim_item.return_value.assert_called_once_with()
+    # the player asks again and gets its file, without another wait
+    resp, body = await episode.fetch()
+    opened.assert_awaited_once()
+    assert resp.content_length == len(body) == HEADER_SIZE + len(episode.pcm)
+
+
+@pytest.mark.usefixtures("passthrough_encoder")
+@pytest.mark.parametrize(
+    "media_type",
+    [MediaType.PODCAST_EPISODE, MediaType.AUDIOBOOK, MediaType.TRACK],
+    ids=["episode", "audiobook", "track"],
+)
+async def test_a_fetch_of_an_item_whose_source_is_open_is_answered_at_once(
+    media_type: MediaType,
+) -> None:
+    """Nothing waits for a source that told its length already."""
+    item = await _item(media_type)
+
+    resp, body = await item.fetch()
+
+    item.ctrl.audio.get_audio_buffer.assert_not_awaited()
+    assert resp.content_length == len(body) == HEADER_SIZE + len(item.pcm)
+
+
+@pytest.mark.usefixtures("passthrough_encoder")
+async def test_a_fetch_of_an_episode_whose_source_has_no_length_to_tell_does_not_wait() -> None:
+    """A source that is open and told no length keeps its episode a stream, at once."""
+    episode = _Rig(_tone(12), duration=12, media_type=MediaType.PODCAST_EPISODE)
+    episode.player.requires_content_length = False
+    episode.ctrl.audio.get_queue_item_stream.side_effect = None
+    episode.ctrl.audio.get_queue_item_stream.return_value = _no_audio()
+    await episode.decode(finished=False)
+
+    resp, _ = await episode.fetch()
+
+    episode.ctrl.audio.get_audio_buffer.assert_not_awaited()
+    assert _is_stream(resp)
+
+
+@pytest.mark.usefixtures("passthrough_encoder")
+@pytest.mark.parametrize(
+    "media_type", [MediaType.AUDIOBOOK, MediaType.TRACK], ids=["audiobook", "track"]
+)
+async def test_only_an_episode_waits_for_its_source(media_type: MediaType) -> None:
+    """An audiobook and a track are a file by the duration they list, open source or not."""
+    item = _Rig(_tone(12), duration=12, media_type=media_type)
+    item.ctrl.audio.get_queue_item_stream.side_effect = None
+    item.ctrl.audio.get_queue_item_stream.return_value = _no_audio()
+
+    resp, _ = await item.fetch()
+
+    item.ctrl.audio.get_audio_buffer.assert_not_awaited()
+    assert resp.headers["Accept-Ranges"] == "bytes"
+    assert resp.content_length == HEADER_SIZE + 13 * BYTES_PER_SECOND
 
 
 @pytest.mark.usefixtures("passthrough_encoder")
@@ -350,23 +539,6 @@ async def test_a_probe_does_not_settle_how_an_item_goes_out() -> None:
     assert resp.status == 200
     assert resp.content_length == len(body) == HEADER_SIZE + len(episode.pcm)
     assert resp.headers["Accept-Ranges"] == "bytes"
-
-
-@pytest.mark.usefixtures("passthrough_encoder")
-async def test_a_fetch_before_its_source_is_open_keeps_an_episode_a_stream() -> None:
-    """The stream a player holds of an episode does not turn into a file while it plays."""
-    episode = _Rig(_tone(12), duration=12, media_type=MediaType.PODCAST_EPISODE)
-    episode.player.requires_content_length = False
-    episode.ctrl.audio.get_queue_item_stream.side_effect = None
-    episode.ctrl.audio.get_queue_item_stream.return_value = _no_audio()
-    first, _ = await episode.fetch()
-
-    await episode.decode()
-    again, _ = await episode.fetch(method="HEAD")
-
-    assert _is_stream(first)
-    assert _is_stream(again)
-    assert not episode.ctrl.serves_as_file(episode.player, episode.queue_item, ContentType.WAV)
 
 
 @pytest.mark.usefixtures("passthrough_encoder")
