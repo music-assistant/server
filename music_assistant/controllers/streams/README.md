@@ -234,7 +234,7 @@ The codec of an HTTP stream is part of its url, so `resolve_stream_url` picks it
 An HTTP stream declares no `Content-Length`: it ends when its audio does. Two traits of a player's protocol change that, and neither is a user setting:
 
 - A player that is built around files (`PlayerProtocol.fetches_files`: Sonos S1 and S2 speakers, DLNA renderers, MusicCast devices, WiiM devices, Raumfeld rooms and Cast devices) gets a track, a podcast episode or an audiobook as a file with its real length, see below.
-- A player that stops or loops the audio without a length (`PlayerProtocol.requires_content_length`: Bluesound, Samsung WAM and Yandex Station) gets one on every stream that is not a file. A single item declares an estimate from its duration (`get_content_length`). The flow stream, a live source and an item without a duration declare 12 hours of audio, and the stream of a universal group 4 GiB: a length they never reach. An announcement is rendered in full and sent with its real length.
+- A player that stops or loops the audio without a length (`PlayerProtocol.requires_content_length`: Bluesound, Samsung WAM and Yandex Station) gets one on every stream that is not a file. The flow stream, a live source and a single item declare 12 hours of audio, and the stream of a universal group 4 GiB: a length they never reach. A single item is closed when its audio ends. At the end of the queue the flow stream stays open until the player has played out what it received (at most `FLOW_STREAM_MAX_LEAD_OUT_SECONDS`), because such a player drops the audio it still holds when its stream closes. An announcement is rendered in full and sent with its real length.
 
 ### A Track as a File
 

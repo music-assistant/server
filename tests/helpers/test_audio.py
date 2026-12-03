@@ -7,8 +7,7 @@ import struct
 import wave
 from collections.abc import AsyncGenerator
 from io import BytesIO
-from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING
 from unittest.mock import patch
 
 import pytest
@@ -24,7 +23,6 @@ from music_assistant.helpers.audio import (
     calculate_content_length,
     create_streaming_wave_header,
     get_measured_duration,
-    get_output_format_key,
     parse_loudnorm,
     realtime_pcm_pacer,
     resolve_output_player_ids,
@@ -342,22 +340,6 @@ async def test_an_error_of_the_source_reaches_the_stream_consumer() -> None:
         await anext(stream)
 
 
-def test_the_content_length_key_moves_with_the_encoder_settings(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """
-    A measured content length must not outlive the encoder settings it was measured under.
-
-    The cached value is a byte count announced to the player as Content-Length, so an
-    entry from an older encoder leaves it waiting out a body that already ended.
-    """
-    fmt = AudioFormat(content_type=ContentType.FLAC, sample_rate=44100, bit_depth=16, channels=2)
-    before = get_output_format_key(fmt)
-    monkeypatch.setattr(audio_helper, "OUTPUT_ENCODING_REVISION", 99)
-
-    assert get_output_format_key(fmt) != before
-
-
 _CD_QUALITY = AudioFormat(content_type=ContentType.PCM_S16LE, sample_rate=44100, bit_depth=16)
 
 
@@ -527,85 +509,6 @@ def test_normalization_mode(
 ) -> None:
     """The mode follows the preference, the measurement and the kind of stream."""
     assert audio_helper.get_normalization_mode(preference, True, streamdetails) == expected
-
-
-_MP3_OUTPUT = AudioFormat(content_type=ContentType.MP3, sample_rate=44100, bit_depth=16)
-
-
-class _FakeCache:
-    """Cache stand-in holding entries by key, provider and category."""
-
-    def __init__(self) -> None:
-        self.entries: dict[tuple[str, str, int], Any] = {}
-
-    async def get(self, key: str, provider: str, category: int) -> Any:
-        return self.entries.get((key, provider, category))
-
-    async def set(self, key: str, data: Any, provider: str, category: int, **_kwargs: Any) -> None:
-        self.entries[(key, provider, category)] = data
-
-
-def _mass_with_cache() -> MusicAssistant:
-    """Build a server stand-in with an in-memory cache."""
-    return cast("MusicAssistant", SimpleNamespace(cache=_FakeCache()))
-
-
-async def test_content_length_comes_from_an_earlier_full_play() -> None:
-    """After a full play the measured size is used, exactly or scaled to another duration."""
-    mass = _mass_with_cache()
-    await audio_helper.store_content_length_in_cache(
-        mass, "qobuz://track/1", _MP3_OUTPUT, content_size=9_000_000, seconds_streamed=300
-    )
-
-    assert await audio_helper.get_content_length(mass, "qobuz://track/1", _MP3_OUTPUT, 300) == (
-        9_000_000
-    )
-    assert await audio_helper.get_content_length(mass, "qobuz://track/1", _MP3_OUTPUT, 150) == (
-        4_500_000
-    )
-
-
-async def test_content_length_is_estimated_without_an_earlier_play() -> None:
-    """Without a measurement the size is estimated from the format."""
-    mass = _mass_with_cache()
-
-    assert await audio_helper.get_content_length(
-        mass, "qobuz://track/1", _MP3_OUTPUT, 300
-    ) == audio_helper.calculate_content_length(_MP3_OUTPUT, 300)
-
-
-@pytest.mark.parametrize(
-    ("content_size", "seconds_streamed"), [(900_000, 5), (500, 300)], ids=["short", "tiny"]
-)
-async def test_an_unusable_measurement_is_not_remembered(
-    content_size: int, seconds_streamed: float
-) -> None:
-    """A play under ten seconds or a near empty body is no measurement to keep."""
-    mass = _mass_with_cache()
-
-    await audio_helper.store_content_length_in_cache(
-        mass, "qobuz://track/1", _MP3_OUTPUT, content_size, seconds_streamed
-    )
-
-    assert not cast("_FakeCache", mass.cache).entries
-
-
-@pytest.mark.parametrize(
-    ("content_size", "seconds_streamed"),
-    [(900_000, 10), (1000, 300)],
-    ids=["ten_seconds", "1000_bytes"],
-)
-async def test_a_measurement_at_the_limits_is_remembered(
-    content_size: int, seconds_streamed: float
-) -> None:
-    """A play of exactly ten seconds or a body of exactly 1000 bytes is still kept."""
-    mass = _mass_with_cache()
-
-    await audio_helper.store_content_length_in_cache(
-        mass, "qobuz://track/1", _MP3_OUTPUT, content_size, seconds_streamed
-    )
-
-    assert cast("_FakeCache", mass.cache).entries
 
 
 @pytest.mark.parametrize(
