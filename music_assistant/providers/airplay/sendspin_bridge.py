@@ -27,7 +27,7 @@ from typing import TYPE_CHECKING, Any, cast
 from aiosendspin.models.core import ClientHelloPayload
 from aiosendspin.models.core import DeviceInfo as SendspinDeviceInfo
 from aiosendspin.models.player import ClientHelloPlayerSupport, SupportedAudioFormat
-from aiosendspin.models.types import AudioCodec, PlayerCommand
+from aiosendspin.models.types import AudioCodec, PlaybackStateType, PlayerCommand
 from music_assistant_models.enums import IdentifierType, PlaybackState
 
 from music_assistant.controllers.players.constants import PlayerLockPurpose
@@ -879,6 +879,14 @@ class SendspinAirPlayBridge:
                     self.airplay_player.display_name,
                 )
                 return
+            if group.playback_state is PlaybackStateType.PLAYING and not group.has_active_stream:
+                # joining starts no stream, so AirPlay would never restart and the
+                # speaker would report the group's playback in silence
+                self.logger.debug(
+                    "Not re-joining %s yet: its group plays without a stream",
+                    self.airplay_player.display_name,
+                )
+                continue
             try:
                 await group.add_client(client)
             except Exception as err:  # noqa: BLE001 - a failed re-join attempt is retried

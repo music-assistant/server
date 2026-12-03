@@ -38,10 +38,11 @@ from collections.abc import Coroutine
 from contextlib import nullcontext
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch
 
 import pytest
 from aiosendspin.clock import ManualClock
+from aiosendspin.models.types import PlaybackStateType
 from aiosendspin.server.roles import AudioChunk
 from music_assistant_models.enums import IdentifierType, PlaybackState
 
@@ -3430,6 +3431,52 @@ async def test_a_rejoin_is_abandoned_when_the_group_is_gone() -> None:
         await bridge._rejoin_attempts(group)
 
     group.add_client.assert_not_awaited()
+
+
+async def test_a_rejoin_waits_for_the_group_to_stream_again() -> None:
+    """
+    A group that plays without a stream is not re-joined until its stream is back.
+
+    Joining it starts no stream, so AirPlay never restarts and the bridge never
+    fails again to be left out: the speaker would report the group's playback
+    in silence until a stop.
+    """
+    bridge, client, group = _make_rejoin_bridge()
+    group.playback_state = PlaybackStateType.PLAYING
+    type(group).has_active_stream = PropertyMock(side_effect=[False, True])
+
+    with patch(_NO_REJOIN_DELAYS, (0, 0)):
+        await bridge._rejoin_attempts(group)
+
+    group.add_client.assert_awaited_once_with(client)
+
+
+async def test_a_group_that_never_streams_again_leaves_the_speaker_idle() -> None:
+    """Running out of attempts on a group playing without a stream gives up the re-join."""
+    bridge, _, group = _make_rejoin_bridge()
+    group.playback_state = PlaybackStateType.PLAYING
+    group.has_active_stream = False
+    logger = MagicMock()
+    bridge.logger = logger
+
+    with patch(_NO_REJOIN_DELAYS, (0, 0)):
+        await bridge._rejoin_attempts(group)
+
+    group.add_client.assert_not_awaited()
+    logger.info.assert_not_called()
+    logger.warning.assert_called_once()
+
+
+async def test_a_rejoin_returns_the_speaker_to_a_stopped_group() -> None:
+    """A stopped group (Sendspin pauses by stopping) takes the speaker back for its next play."""
+    bridge, client, group = _make_rejoin_bridge()
+    group.playback_state = PlaybackStateType.STOPPED
+    group.has_active_stream = False
+
+    with patch(_NO_REJOIN_DELAYS, (0,)):
+        await bridge._rejoin_attempts(group)
+
+    group.add_client.assert_awaited_once_with(client)
 
 
 async def test_a_rejoin_that_keeps_failing_gives_up() -> None:
