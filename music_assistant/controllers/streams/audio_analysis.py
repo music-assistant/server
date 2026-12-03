@@ -1347,6 +1347,10 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
         )
         if provider is None:
             raise ProviderUnavailableError(f"{aa_domain} is not available")
+        if MediaType.TRACK not in provider.media_types:
+            return AudioAnalysisCoverage(
+                analyzed=0, pending=0, stale_version=0, analysis_version=provider.analysis_version
+            )
 
         analyzed = await self.get_audio_analysis_count(aa_domain)
         pending = await self._count_candidates_missing_analysis(
@@ -1431,7 +1435,7 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
 
     async def _run_background_scan(self) -> None:
         """Run the scan as decode-once-fan-out streaming over candidate tracks."""
-        providers = self.providers
+        providers = [p for p in self.providers if MediaType.TRACK in p.media_types]
         if not providers:
             return
 
