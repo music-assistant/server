@@ -486,16 +486,23 @@ class PlayerProtocol(ABC):
         """
         Return the playback methods the player can play a queue with.
 
-        A method left out is listed as unavailable in the settings. The default is the player
-        queue and the continuous stream for a player with `PlayerFeature.ENQUEUE`, else the
-        continuous stream only. A player that plays track by track gets each next item from the
-        queue once it went idle at the end of an item, so it must report its position while it
-        plays (see also `requests_next_item`).
+        A method left out is listed as unavailable in the settings. Every player is offered
+        track by track and the continuous stream, and the player queue with
+        `PlayerFeature.ENQUEUE`. A player that plays track by track gets each next item from the
+        queue once it went idle at the end of an item, so it must report the item it plays and
+        its position while it plays (see also `requests_next_item`). Override this to leave
+        track by track out for a player that gets a queue as one stream pushed to it, or that
+        cannot report the end of an item.
         """
-        # read for a provider that still overrides the deprecated requires_flow_mode
-        if self.requires_flow_mode:
-            return {PlaybackMethod.CONTINUOUS}
-        return {PlaybackMethod.PLAYER_QUEUE, PlaybackMethod.CONTINUOUS}
+        if type(self).requires_flow_mode is not PlayerProtocol.requires_flow_mode:
+            # read for a provider that still overrides the deprecated requires_flow_mode
+            if self.requires_flow_mode:
+                return {PlaybackMethod.CONTINUOUS}
+            return {PlaybackMethod.PLAYER_QUEUE, PlaybackMethod.CONTINUOUS}
+        methods = {PlaybackMethod.TRACK_BY_TRACK, PlaybackMethod.CONTINUOUS}
+        if PlayerFeature.ENQUEUE in self.supported_features:
+            methods.add(PlaybackMethod.PLAYER_QUEUE)
+        return methods
 
     @property
     def default_playback_method(self) -> PlaybackMethod:

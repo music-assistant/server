@@ -232,7 +232,10 @@ leader for a sync group; a sync group without a leader is left as it is):
 - **Track by track** (`PlaybackMethod.TRACK_BY_TRACK`): the player is handed no next item, so the
   queue starts it, after `TRACK_BY_TRACK_ADVANCE_DELAY`: a command given at that moment (a skip, a
   stop) gets the player first. A protocol whose player asks for each next item itself
-  (`PlayerProtocol.requests_next_item`, such as the MSX bridge) is left alone.
+  (`PlayerProtocol.requests_next_item`, such as the MSX bridge) is left alone. Every protocol
+  offers this method (`PlayerProtocol.playback_methods`) unless it leaves it out: one that gets a
+  queue as one stream pushed to it (AirPlay, Sendspin, Snapcast, a universal group), and one that
+  moves on by itself or cannot report the end of an item (Sonos S2, Samsung WAM, AmpliPi, Alexa).
 - **Continuous stream**: the stream has no item ends of its own.
 
 The step is for the end of an item only: all of the item's audio went out to the player in that

@@ -11,6 +11,7 @@ from music_assistant_models.errors import PlayerCommandFailed
 from music_assistant_models.player import DeviceInfo, PlayerMedia, PlayerSource
 from pyamplipi.models import MultiZoneUpdate, SourceUpdate, ZoneUpdate
 
+from music_assistant.constants import PlaybackMethod
 from music_assistant.models.player_protocol import PlayerProtocol
 
 from .constants import (
@@ -82,6 +83,11 @@ class AmpliPiZonePlayer(PlayerProtocol):
     def zone_id(self) -> int:
         """Return the AmpliPi zone id of this player."""
         return self._zone_id
+
+    @property
+    def playback_methods(self) -> set[PlaybackMethod]:
+        """Return the playback methods, without track by track: it reports no end of a track."""
+        return super().playback_methods - {PlaybackMethod.TRACK_BY_TRACK}
 
     async def volume_set(self, volume_level: int) -> None:
         """Handle VOLUME_SET command on the player."""

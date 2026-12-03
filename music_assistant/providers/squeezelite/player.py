@@ -26,6 +26,7 @@ from music_assistant.constants import (
     CONF_ENTRY_SYNC_ADJUST,
     CONF_SYNC_ADJUST,
     VERBOSE_LOG_LEVEL,
+    PlaybackMethod,
     PlaybackQuality,
 )
 from music_assistant.helpers.audio import get_mime_type
@@ -435,7 +436,12 @@ class SqueezelitePlayer(PlayerProtocol):
         # immediately set this track as the next
         # this prevents race conditions with super short audio clips (on single repeat)
         # https://github.com/music-assistant/hass-music-assistant/issues/2059
-        if queue and queue.repeat_mode == RepeatMode.ONE:
+        # Track by track the queue starts each next track itself, also the repeat.
+        if (
+            queue
+            and queue.repeat_mode == RepeatMode.ONE
+            and self.playback_method is not PlaybackMethod.TRACK_BY_TRACK
+        ):
             self.mass.call_later(
                 0.2,
                 self.client.play_url(

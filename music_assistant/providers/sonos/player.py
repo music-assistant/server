@@ -62,6 +62,7 @@ from music_assistant.constants import (
     EXTERNAL_PAUSE_IDLE_TIMEOUT,
     MASS_LOGO_ONLINE,
     VERBOSE_LOG_LEVEL,
+    PlaybackMethod,
     PlaybackQuality,
     create_sample_rates_config_entry,
 )
@@ -369,6 +370,11 @@ class SonosPlayer(PlayerProtocol):
     def default_playback_quality(self) -> PlaybackQuality:
         """Return the playback quality level to use when the user picked none."""
         return PlaybackQuality.LOSSLESS_UNCOMPRESSED
+
+    @property
+    def playback_methods(self) -> set[PlaybackMethod]:
+        """Return the playback methods, without track by track: a speaker moves on by itself."""
+        return super().playback_methods - {PlaybackMethod.TRACK_BY_TRACK}
 
     @property
     def playable_formats(self) -> list[PlayableFormat]:

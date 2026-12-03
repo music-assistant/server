@@ -3,6 +3,11 @@
     "host": {
       "label": "Host",
       "description": "The hostname or IP address of the AmpliPi controller (e.g. 'amplipi.local' or '192.168.1.50')."
+    },
+    "playback_method": {
+      "disabled_reasons": {
+        "track_by_track": "Music Assistant does not learn from this player when a track has ended, so it cannot start the next one."
+      }
     }
   },
   "errors": {
