@@ -131,6 +131,9 @@ LEGACY_FLOW_MODE_KEY = "flow_mode"
 # removed player flow mode sample rate config key, only referenced by its migration
 LEGACY_FLOW_MODE_SAMPLE_RATE_KEY = "flow_mode_sample_rate"
 
+# removed queue switch to order smart shuffle for Smart Fades, only referenced by its migration
+LEGACY_SMART_SHUFFLE_OPTIMIZE_SMART_FADES_KEY = "smart_shuffle_optimize_smart_fades"
+
 # domains of the removed builtin providers, whose stored configs nothing can load anymore
 RETIRED_BUILTIN_PROVIDER_DOMAINS = ("builtin_player", "universal_player", "sendspin_source")
 
@@ -816,6 +819,12 @@ async def migrate(data: dict[str, Any]) -> bool:  # noqa: C901, PLR0912, PLR0915
     # protocol: a continuous stream keeps the sample rate of its first track.
     # TODO: remove after 2.13 release
     if _migrate_drop_flow_mode_sample_rate(data):
+        changed = True
+
+    # Drop the stored value of the removed switch to order smart shuffle for Smart Fades from the
+    # global and every per-queue config: smart shuffle does so whenever Smart crossfade is active.
+    # TODO: remove after 2.13 release
+    if _migrate_drop_smart_shuffle_optimize_smart_fades(data):
         changed = True
 
     return changed
@@ -2037,6 +2046,27 @@ def _migrate_artist_catalogue_selection(data: dict[str, Any]) -> bool:
     queue_values[CONF_DEFAULT_ENQUEUE_SELECT_ARTIST] = "library_album_tracks"
     LOGGER.info("Moved the artist playback selection to the tracks of the library albums")
     return True
+
+
+def _migrate_drop_smart_shuffle_optimize_smart_fades(data: dict[str, Any]) -> bool:
+    """Drop the stored value of the removed Smart Fades ordering switch from every queue config."""
+    core_cfg = data.get(CONF_CORE)
+    all_queue_configs = data.get(CONF_PLAYER_QUEUES)
+    records = [
+        core_cfg.get(CONF_PLAYER_QUEUES) if isinstance(core_cfg, dict) else None,
+        *(all_queue_configs.values() if isinstance(all_queue_configs, dict) else ()),
+    ]
+    changed = False
+    for record in records:
+        values = record.get("values") if isinstance(record, dict) else None
+        if isinstance(values, dict) and LEGACY_SMART_SHUFFLE_OPTIMIZE_SMART_FADES_KEY in values:
+            del values[LEGACY_SMART_SHUFFLE_OPTIMIZE_SMART_FADES_KEY]
+            changed = True
+    if changed:
+        LOGGER.info(
+            "Dropped the removed Smart Fades ordering setting from the queue configuration(s)"
+        )
+    return changed
 
 
 def _migrate_remove_retired_builtin_providers(data: dict[str, Any]) -> bool:

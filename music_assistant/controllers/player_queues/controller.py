@@ -2711,12 +2711,6 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
         """Return the configured recency windows (a global setting; used for recency-aware gating)."""
         return self._smart_shuffle.windows()
 
-    def smart_fade_ordering_enabled(self, queue: PlayerQueue) -> bool:
-        """Return whether Smart Fades-aware ordering should run for the queue."""
-        if not queue.smart_fades_active:
-            return False
-        return self._smart_shuffle.is_smart_fade_ordering_enabled(queue)
-
     async def player_media_from_queue_item(self, queue_item: QueueItem) -> PlayerMedia:
         """
         Parse PlayerMedia from QueueItem.

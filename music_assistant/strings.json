@@ -571,6 +571,7 @@
     "crossfade": "Crossfade",
     "volume_normalization": "Volume normalization",
     "smart_shuffle": "Smart shuffle",
+    "avoid_repeats": "Avoid repeats",
     "protocol_settings": "Output Protocol(s)",
     "protocol_output_settings": "Enable {0} support",
     "protocol_output_settings_via": "Enable {0} support (over {1})",
