@@ -275,7 +275,7 @@ def test_smart_playlist_reads_need_only_library_query(command: str) -> None:
 @pytest.mark.parametrize("command", ["party/skip", "party/add_to_queue", "party/boost_queue_item"])
 def test_party_playback_commands_respect_a_denied_playback_capability(command: str) -> None:
     """Party commands that skip or start playback need control:playback like core ones."""
-    decision = resolve_command_policy(command, Scope.QUEUES_CONTROL, None)
+    decision = resolve_command_policy(command, Scope.QUEUES_READ, None)
     snapshot = policy_snapshot(
         PolicyProfile.CUSTOM,
         {
@@ -296,7 +296,7 @@ def test_party_playback_commands_respect_a_denied_playback_capability(command: s
 )
 def test_party_playback_command_capabilities(command: str, capabilities: set[Capability]) -> None:
     """Queue-changing party commands keep edit:queue on top of playback control."""
-    decision = resolve_command_policy(command, Scope.QUEUES_CONTROL, None)
+    decision = resolve_command_policy(command, Scope.QUEUES_READ, None)
     assert decision.required_capabilities == frozenset(str(c) for c in capabilities)
 
 

@@ -442,7 +442,7 @@ class PartyPlugin(PluginProvider):
             )
         )
         # Guest action commands - these are called by the guest frontend. Guests hold no
-        # control scope, the handlers check guest access, feature toggles and rate limits.
+        # control scope, the handlers check guest access and the feature toggles.
         self._unregister_handles.append(
             self.mass.register_api_command(
                 "party/add_to_queue", self.add_to_queue, required_scope=Scope.QUEUES_READ
