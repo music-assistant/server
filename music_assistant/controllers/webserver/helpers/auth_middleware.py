@@ -38,19 +38,18 @@ USER_CONTEXT_KEY = "authenticated_user"
 # identifies itself over Home Assistant Ingress
 INGRESS_CLIENT_KEY: Final = "ingress_client_key"
 
-# Scopes every role holds, apart from the guest role, which only reads players and queues
-_BASE_SCOPES: Final[frozenset[Scope]] = frozenset(
+# Scopes of the guest role, which only reads players and queues
+_GUEST_SCOPES: Final[frozenset[Scope]] = frozenset(
     {
         Scope.LIBRARY_READ,
         Scope.PLAYERS_READ,
-        Scope.PLAYERS_CONTROL,
         Scope.QUEUES_READ,
-        Scope.QUEUES_CONTROL,
         Scope.PROVIDERS_READ,
         Scope.CONFIG_PLAYERS_READ,
     }
 )
-_GUEST_SCOPES: Final[frozenset[Scope]] = _BASE_SCOPES - {
+# Scopes every other role holds
+_BASE_SCOPES: Final[frozenset[Scope]] = _GUEST_SCOPES | {
     Scope.PLAYERS_CONTROL,
     Scope.QUEUES_CONTROL,
 }
