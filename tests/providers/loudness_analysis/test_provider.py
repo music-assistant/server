@@ -664,3 +664,40 @@ async def test_stored_measurement_is_not_measured_again_from_the_middle(
     assert not controller._active_sessions
     assert not provider._data
     set_analysis.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("session_end", ["finalize", "cancel"])
+async def test_replaygain_tag_waits_for_the_end_of_a_session_stored_at_the_cap(
+    monkeypatch: pytest.MonkeyPatch, session_end: str
+) -> None:
+    """The tag is written once the session ends, never into a file that is still being read."""
+    provider = _make_loudness_provider(write_replaygain_tags=True)
+    provider.available = True
+    set_analysis = AsyncMock()
+    cast("MagicMock", provider.mass).streams.audio_analysis.set_audio_analysis = set_analysis
+    session_data, streamdetails = _make_session_data()
+    streamdetails.path = "/books/long.m4b"
+    session_data.chunks_received = MAX_DURATION_SECONDS - 1
+    provider._data["sess"] = session_data
+    provider._sessions["sess"] = AnalysisSessionData(
+        streamdetails=streamdetails, audio_format=MagicMock()
+    )
+    monkeypatch.setattr(
+        "music_assistant.providers.loudness_analysis.provider._parse_ebur128_metrics",
+        lambda _log: (-14.0, 7.2, -1.2),
+    )
+    write_mock = AsyncMock(return_value=True)
+    monkeypatch.setattr(
+        "music_assistant.providers.loudness_analysis.provider.write_replaygain_track_gain",
+        write_mock,
+    )
+
+    await provider.process_pcm_chunk("sess", b"\x00" * 16)
+
+    set_analysis.assert_awaited_once()
+    write_mock.assert_not_awaited()
+
+    await getattr(provider, session_end)("sess")
+
+    write_mock.assert_awaited_once_with("/books/long.m4b", -4.0)

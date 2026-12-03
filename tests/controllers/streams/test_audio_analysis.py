@@ -944,7 +944,9 @@ async def test_close_drains_sessions_and_workers() -> None:
     p.cancel.assert_called_once_with("track://test/a")
 
 
-async def _run_buffer_reader_worker(chunk_count: int, expected_duration: float | None) -> MagicMock:
+async def _run_buffer_reader_worker(
+    chunk_count: int, expected_duration: float | None, start_chunk: int = 0
+) -> MagicMock:
     """Run the reader worker against a buffer yielding chunk_count 1s chunks, then EOF."""
     controller = _make_controller()
     session_key = "track://test/worker"
@@ -952,7 +954,7 @@ async def _run_buffer_reader_worker(chunk_count: int, expected_duration: float |
     controller._process_chunk = AsyncMock()  # type: ignore[method-assign]
     controller._end_provider = MagicMock()  # type: ignore[method-assign]
     audio_buffer = MagicMock()
-    audio_buffer.first_buffered_chunk = 0
+    audio_buffer.first_buffered_chunk = start_chunk
     audio_buffer.read_chunk_for_analysis = AsyncMock(
         side_effect=[b"pcm"] * chunk_count + [AudioBufferEOF()]
     )
@@ -979,6 +981,21 @@ async def test_buffer_reader_worker_finalizes_when_duration_unknown() -> None:
     """Without an expected duration (e.g. radio), any clean EOF finalizes the session."""
     end_provider = await _run_buffer_reader_worker(1, expected_duration=None)
     end_provider.assert_called_once_with("track://test/worker", "prov-1", finalize=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("start_chunk", "chunk_count", "expected_duration"),
+    [(1800, 30, None), (100, 1900, 2000)],
+)
+async def test_buffer_reader_worker_cancels_a_session_that_started_mid_item(
+    start_chunk: int, chunk_count: int, expected_duration: float | None
+) -> None:
+    """A session that started past the item's start is never finalized at the end of the audio."""
+    end_provider = await _run_buffer_reader_worker(
+        chunk_count, expected_duration=expected_duration, start_chunk=start_chunk
+    )
+    end_provider.assert_called_once_with("track://test/worker", "prov-1", finalize=False)
 
 
 def _stub_controller(

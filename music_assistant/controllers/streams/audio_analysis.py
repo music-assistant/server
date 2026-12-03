@@ -2077,9 +2077,10 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
 
         Every provider reads at its own pace from the buffer's retained window, so a slow
         provider never holds back another. On clean end-of-stream a provider is finalized,
-        unless the source ended far short of the expected duration. A provider that falls
-        behind the played audio the buffer keeps (the chunk it needs has been evicted) is
-        dropped from the session, and so is every provider when the buffer is torn down.
+        unless the session started past the item's start or the source ended far short of
+        the expected duration. A provider that falls behind the played audio the buffer keeps
+        (the chunk it needs has been evicted) is dropped from the session, and so is every
+        provider when the buffer is torn down.
 
         :param session_key: Active-session key for this worker.
         :param audio_buffer: The shared playback buffer to read PCM from.
@@ -2088,14 +2089,21 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
         """
         start_chunk = audio_buffer.first_buffered_chunk
         try:
-            await asyncio.gather(
+            # the session stays tracked until every reader is done, whatever another one does
+            results = await asyncio.gather(
                 *[
                     self._provider_reader(
                         session_key, prov_id, audio_buffer, start_chunk, expected_duration
                     )
                     for prov_id in self._active_sessions.get(session_key, ())
-                ]
+                ],
+                return_exceptions=True,
             )
+            for result in results:
+                if isinstance(result, Exception):
+                    self.logger.warning(
+                        "Analysis reader failed for %s: %s", session_key, result, exc_info=result
+                    )
         finally:
             self._workers.pop(session_key, None)
             self._session_queues.pop(session_key, None)
@@ -2143,11 +2151,13 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
                 )
                 cursor += 1
         finally:
-            # one chunk equals one second of audio. A stream that started far into its item
-            # falls short here too, so only a provider that stores at a cap of its own
-            # keeps a measurement of it
+            # one chunk equals one second of audio
             received_seconds = cursor - start_chunk
-            if (
+            if completed and start_chunk > 0:
+                # only part of the item was heard: a provider that stores at a cap of its
+                # own keeps that, nothing is stored at the end of the audio
+                completed = False
+            elif (
                 completed
                 and expected_duration
                 and received_seconds < expected_duration * ANALYSIS_MIN_COMPLETENESS_RATIO
