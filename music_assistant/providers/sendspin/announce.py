@@ -320,19 +320,27 @@ def _member_sessions(player: SendspinPlayer, group_id: str) -> list[list[Sendspi
     """
     Return, for each member of a group player, the sessions an announcement can be mixed into.
 
+    Only a session that plays for members of the group alone: its mix is heard on every
+    player it plays for.
+
     :param player: A Sendspin player of one of the members.
     :param group_id: The id of the group player.
     """
     from .player import SendspinPlayer  # noqa: PLC0415 - player.py imports this module
 
     group_player = player.mass.players.get_player(group_id)
-    members = player.mass.players.iter_group_members(group_player) if group_player else ()
+    members = list(player.mass.players.iter_group_members(group_player)) if group_player else []
+    member_ids = {member.player_id for member in members}
     return [
         [
             session
             for protocol in member.attached_protocols.values()
             if isinstance(protocol, SendspinPlayer)
             and (session := announcement_session(protocol)) is not None
+            and all(
+                (heard_on := session_player.player) is not None and heard_on.player_id in member_ids
+                for session_player in protocol.session_players()
+            )
         ]
         for member in members
     ]

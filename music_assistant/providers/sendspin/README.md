@@ -331,9 +331,10 @@ clip as a stream.
   on a member itself is an announcement of its own. A group gets the mix on all its
   members or on none: the first call finds out whether every session that plays for the
   group can take it, and when one cannot, every call hands the announcement back, so the
-  group plays it itself and in step. A call that comes later, also after the clip started
-  or ended, only takes part in what its session has for the announcement. A player
-  addressed alone while it plays with others is not mixed in.
+  group plays it itself and in step. A session that also plays for a player outside the
+  group cannot: that player would hear it too. A call that comes later, also after the
+  clip started or ended, only takes part in what its session has for the announcement. A
+  player addressed alone while it plays with others is not mixed in.
 - **Volume.** Each call sets the volume of its own player in the lead-in and puts it back
   in the tail. A client plays audio its output delay before its timestamp and changes its
   volume when the command arrives, so each command is sent that much earlier. The music

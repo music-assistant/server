@@ -537,6 +537,33 @@ async def test_group_is_mixed_into_all_of_its_sessions_or_none() -> None:
     mass.players.cmd_volume_set.assert_not_awaited()
 
 
+async def test_group_is_not_mixed_into_a_session_that_plays_for_a_player_outside_it() -> None:
+    """An announcement is only heard on the players of the group it is meant for."""
+    mass = _mass(_render())
+    provider = _provider()
+    # group "x" plays on a and b in one session, and has an announcement of its own going
+    together = _FakeSession("a")
+    a, b = _make_group(together, mass, provider, "a", "b", group_id="x")
+    # group "y" holds a and c, and c plays in a session of its own
+    alone = _FakeSession("c")
+    c = _make_player("c", alone, mass, provider)
+    members = {"x": [a.player, b.player], "y": [a.player, c.player]}
+    mass.players.get_player = MagicMock(side_effect=lambda group_id: group_id)
+    mass.players.iter_group_members = MagicMock(side_effect=lambda group_id: members[group_id])
+    mass.streams.announcement_renderer.get_for_player = MagicMock(
+        side_effect=lambda player_id: dict(ANNOUNCE_DATA) if player_id in members else None
+    )
+    assert announce.offers_announcement(a)
+
+    # b, which is no member of "y", would hear what is mixed into the session of a
+    for member in (a, c):
+        with pytest.raises(NativeAnnouncementUnavailable, match="not every player of its group"):
+            await asyncio.wait_for(announce.play_announcement(member, _announcement("y"), 50), 1)
+
+    assert together.overlays == []
+    assert alone.overlays == []
+
+
 async def test_group_is_asked_once_whether_its_sessions_take_the_mix() -> None:
     """Every member gets the answer the first call found, also when a session changed since."""
     mass = _mass(_render())
