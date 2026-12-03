@@ -133,9 +133,10 @@ class DLNAPlayer(PlayerProtocol):
     @property
     def stops_on_pause(self) -> bool:
         """Return whether a pause stops the renderer, as its user set it to."""
+        # having the Stop action suffices: stop() gets through with stale transport actions too
         return (
             self.device is not None
-            and self.device.can_stop
+            and self.device.has_stop
             and self.get_config_value("replace_pause_with_stop", return_type=bool)
         )
 
