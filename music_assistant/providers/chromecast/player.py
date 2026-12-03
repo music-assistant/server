@@ -185,6 +185,15 @@ class ChromecastPlayer(PlayerProtocol):
         return True
 
     @property
+    def can_seek_in_file(self) -> bool:
+        """Return whether a Google receiver, not a group, reports it can seek in what it plays."""
+        # the Samsung Music Frame reports a seek just past what it holds as done but plays on,
+        # other brands are untested, and any member of a Cast group may be the one that fetches
+        if self.cast_info.is_audio_group or not is_google_device(self.cast_info):
+            return False
+        return bool(self.cc.media_controller.status.supports_seek)
+
+    @property
     def requires_complete_files(self) -> bool:
         """Return True: a Nest Hub or Home Mini stops with an error on a file that ends early."""
         return True
@@ -251,8 +260,19 @@ class ChromecastPlayer(PlayerProtocol):
         await asyncio.to_thread(self.cc.media_controller.queue_prev)
 
     async def seek(self, position: int) -> None:
-        """Handle SEEK command on the player."""
-        await asyncio.to_thread(self.cc.media_controller.seek, position)
+        """Handle SEEK command on the player, which keeps playing or stays paused."""
+        media_controller = self.cc.media_controller
+        # the library's seek asks the receiver to start playback, which unpauses it; a seek
+        # without a resume state keeps the state it has
+        await asyncio.to_thread(
+            media_controller.send_message,
+            data={
+                "type": "SEEK",
+                "currentTime": position,
+                "mediaSessionId": media_controller.status.media_session_id,
+            },
+            inc_session_id=True,
+        )
 
     async def power(self, powered: bool) -> None:
         """Send POWER command to given player (only for Cast Groups)."""
