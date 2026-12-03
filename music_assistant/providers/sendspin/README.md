@@ -346,10 +346,18 @@ clip as a stream.
   itself: a volume that goes through another control (an amplifier, a Home Assistant
   entity) is set at the time of the audio, and the music is not turned down further for
   it. A player without a volume to set gets the clip at the level it plays at.
+- **Bridged players.** A bridge takes the timed clear only when it can take back audio it
+  handed its player: the AirPlay bridge does (see the Sendspin Bridge section of the AirPlay
+  README), the squeezelite and Chromecast bridges do not. A group with an AirPlay speaker
+  gets the mix on all its members; the cut is no closer than the bridge needs (its replace
+  lead, how far ahead its speaker was sent audio already, next to its start lead). A
+  session with a bridge that takes no timed clear offers no mix, and its players announce
+  through the output they ride on. So does a bridged player that plays alone, when that
+  output mixes announcements itself (AirPlay): it needs no cut, so the clip starts sooner.
 - **The offer, and when it cannot be mixed in.** A player offers the announcement while
-  its session plays, for a player that plays alone or whose group player announces. Not
-  with a bridged player in the session, which takes no timed clear and announces through
-  the output it rides on. The offer is part of the features of the player, which are read
+  its session plays, for a player that plays alone or whose group player announces, with
+  the exceptions for bridged players above. The offer is part of the features of the
+  player, which are read
   all the time, also by the session while it resolves the channel of a player. So it only
   looks at what is at hand, and whether the mix can start is checked when the
   announcement is asked for: the lead of the players, the audio that can be replaced and

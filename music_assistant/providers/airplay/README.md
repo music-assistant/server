@@ -830,6 +830,16 @@ The bridge consists of:
   each speaker and the Apple TV of a home theater set, each with its own anchor and writer
 - **`SendspinBridgeManager`**: Manages bridges for all AirPlay players
 
+### Audio Sendspin Replaces
+
+A Sendspin group can replace audio it sent ahead from a timestamp on while the audio before it plays on: an announcement is mixed into the music, or the items coming up changed. Sendspin delivers the audio again from that timestamp, and the bridge takes that clear (`BridgePlayerRole.take_timed_clears`), which is what lets a group with AirPlay speakers have an announcement mixed into its music, in sync on every member.
+
+The bridge writes up to `MAX_DEVICE_BUFFER_SECONDS` ahead into each CLI, so the cut usually lies in audio the binary already holds. Each transport drops what is still in its own queue from the cut on and, when the cut lies before its write position, has the binary give back the rest with its `REPLACE` command: the tail to take back, and all the process was ever written (`AirPlayStream.audio_bytes_written`, counted where the bytes are handed to stdin), which tells the binary where the tail ends whichever of the command and the audio it reads first. The write position moves back to the cut and the writer goes on from there without waiting for the answer. Every device of a set gets its own command, with its own counts.
+
+Audio the binary sent to the receiver already cannot be given back. How far ahead of the audible position that is, is the delivery lead of the stream (`AirPlayStream.delivery_lead_ms`, also what a native announcement is timed on): the playback lead plus what libraop adds on the RAOP routes, the queue depth of a native realtime stream, the buffer of the receiver on a buffered one. The bridge reports it to Sendspin with a margin for the command as its replace lead, and a session cuts no closer. A cut that still comes late leaves the part that was sent playing as it was (the binary keeps the rest in place, and the bridge logs it). A binary that refuses the command, or does not answer it within `AIRPLAY_REPLACE_ANSWER_TIMEOUT` because it does not know it, plays the audio written since late, so that transport starts over mid-stream, as after a lost transport.
+
+A bridged player that plays alone keeps the announcement of its AirPlay protocol (above): the binary mixes the clip in at the point it sends audio, which needs no cut and starts sooner.
+
 ### Transport Loss
 
 The CLI accepts and discards audio once its process is gone, so a lost transport is only visible on the `AirPlayStream` itself. The bridge checks it on every chunk: the dead stream is released and a fresh one is cold-started and re-anchored on the group's live timeline, so the speaker rejoins where the rest of the group is playing. The fresh stream starts on the audio the bridge still holds, from where a late joiner starts: the chunks Sendspin delivers run up to its whole buffer ahead of what the group plays, so the chunk that exposed the loss would start it that far ahead. A speaker that comes back into a set that plays starts the same way.

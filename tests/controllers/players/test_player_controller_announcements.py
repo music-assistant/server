@@ -1436,6 +1436,26 @@ class TestNativeAnnouncementRouting:
         assert native_path.call_args.args[1] is audio
         generic_path.assert_not_awaited()
 
+    async def test_bridge_that_announces_itself_beats_the_output_it_rides_on(
+        self, mock_mass: MagicMock
+    ) -> None:
+        """
+        A bridge that plays the announcement itself announces, not the output it rides on.
+
+        E.g. an AirPlay speaker in a Sendspin group that announces: the clip is mixed
+        into the audio of the group, which every member plays in sync.
+        """
+        controller, player, _audio, native_path, generic_path = self._make_bridged_player(mock_mass)
+        bridge = cast("MockProtocol", player.attached_protocols["bridge"])
+        bridge._attr_supported_features.add(PlayerFeature.PLAY_ANNOUNCEMENT)
+        _refresh(player)
+
+        await controller.play_announcement("player_1", "http://test/announcement.mp3")
+
+        native_path.assert_awaited_once()
+        assert native_path.call_args.args[1] is bridge
+        generic_path.assert_not_awaited()
+
     async def test_bridge_on_an_output_that_does_not_announce_uses_the_default(
         self, mock_mass: MagicMock
     ) -> None:

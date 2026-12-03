@@ -1429,7 +1429,10 @@ class SendspinPlaybackSession:
                     ),
                     None,
                 )
-            if cut_us is not None and not await push_stream.clear_from(cut_us):
+            if cut_us is not None and (
+                cut_us < push_stream.now_us() + self._announcement_lead_us()
+                or not await push_stream.clear_from(cut_us)
+            ):
                 return False
             async with self._state_lock:
                 self._history = deque(
@@ -2722,7 +2725,12 @@ class SendspinPlaybackSession:
         """Return how far ahead of now the players need audio that replaces what they were sent."""
         return max(
             (
-                max(role.get_min_buffer_us(), role.get_required_lead_time_us())
+                max(
+                    role.get_min_buffer_us(),
+                    role.get_required_lead_time_us(),
+                    # closer than this, a bridged player plays on what it was handed
+                    role.get_replace_lead_us() if isinstance(role, BridgePlayerRole) else 0,
+                )
                 + role.get_output_delay_us()
                 for client in self.player.api.group.clients
                 for role in client.active_roles
