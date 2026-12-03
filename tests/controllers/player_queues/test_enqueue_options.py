@@ -299,6 +299,29 @@ async def test_add_under_shuffle_mixes_in_behind_the_play_next_picks() -> None:
     assert ctrl._queue_data["q1"].play_next_item_ids == {"n0", "n1"}
 
 
+async def test_turning_shuffle_on_forgets_the_play_next_picks() -> None:
+    """Shuffling scatters a play next batch, so a later add mixes into the whole queue again."""
+    ctrl = _controller()
+    ctrl.play_index = AsyncMock()  # type: ignore[method-assign]
+    queue = _playing_shuffled_queue(ctrl, ["e0", "e1", "e2"])
+    queue.shuffle_enabled = False
+    await ctrl._enqueue_with_option("q1", _items("q1", ["n0", "n1"]), QueueOption.NEXT)
+
+    await ctrl._apply_local_shuffle("q1", True)
+    await ctrl._enqueue_with_option("q1", _items("q1", ["a0"]), QueueOption.ADD)
+
+    assert not ctrl._queue_data["q1"].play_next_item_ids
+    # each reversing shuffle reaches everything behind the item after the playing one
+    assert [item.queue_item_id for item in ctrl._queue_data["q1"].items] == [
+        "e0",
+        "e2",
+        "n0",
+        "n1",
+        "e1",
+        "a0",
+    ]
+
+
 async def test_next_shuffle_single_item_keeps_tail_order() -> None:
     """A single-item NEXT inserts at the buffered index+1 without re-arranging the tail."""
     ctrl = _controller()

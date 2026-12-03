@@ -3696,6 +3696,9 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
         if not shuffle_enabled:
             # shuffle disabled, try to restore original sort order of the remaining items
             next_items.sort(key=lambda x: x.sort_index, reverse=False)
+        else:
+            # the reshuffle scatters what was picked to play next, so it no longer plays next
+            self._queue_data[queue_id].play_next_item_ids.clear()
         await self.load(
             queue_id=queue_id,
             queue_items=next_items,

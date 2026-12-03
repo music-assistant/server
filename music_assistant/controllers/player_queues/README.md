@@ -135,7 +135,8 @@ analogous to how the Player Controller pairs runtime state with the wire `Player
   play-next picks. *Next* puts its items right behind what the player holds, as a block in their
   own order, on every queue and whatever the queue's shuffle; only `shuffle=True` on the command
   shuffles that block. A chosen start item stays first when any option but *add* shuffles its
-  batch.
+  batch. Switching shuffle on reshuffles the play-next picks with the rest of the upcoming items,
+  so the queue stops keeping them in front.
 
 ## State and Persistence
 
