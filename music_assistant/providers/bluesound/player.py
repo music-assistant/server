@@ -125,11 +125,6 @@ class BluesoundPlayer(PlayerProtocol):
         return True
 
     @property
-    def playback_methods(self) -> set[PlaybackMethod]:
-        """Return track by track, and the continuous stream for gapless playback and crossfade."""
-        return {PlaybackMethod.TRACK_BY_TRACK, PlaybackMethod.CONTINUOUS}
-
-    @property
     def default_playback_method(self) -> PlaybackMethod:
         """Return track by track, which hands the player each track with its exact length."""
         return PlaybackMethod.TRACK_BY_TRACK
