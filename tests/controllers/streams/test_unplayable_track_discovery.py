@@ -10,13 +10,13 @@ not searched for the track again for a while.
 from __future__ import annotations
 
 import asyncio
-from typing import TYPE_CHECKING, Any, cast
-from unittest.mock import AsyncMock, MagicMock, Mock
+from functools import partial
+from typing import Any, cast
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from music_assistant_models.enums import (
     ContentType,
-    EventType,
     MediaType,
     ProviderFeature,
     ProviderType,
@@ -24,16 +24,15 @@ from music_assistant_models.enums import (
 )
 from music_assistant_models.errors import MediaNotFoundError
 from music_assistant_models.media_items import (
-    Artist,
     AudioFormat,
     ProviderMapping,
     Track,
-    UniqueList,
 )
 from music_assistant_models.player_queue import PlayerQueue
 from music_assistant_models.queue_item import QueueItem
 from music_assistant_models.streamdetails import StreamDetails
 
+import music_assistant.controllers.streams.audio as audio_mod
 from music_assistant.controllers.player_queues.controller import PlayerQueuesController
 from music_assistant.controllers.player_queues.state import PlayerQueueData
 from music_assistant.controllers.streams.audio import StreamsAudio
@@ -42,10 +41,17 @@ from music_assistant.controllers.streams.constants import (
     CONF_UPGRADE_BELOW_QUALITY,
     UNPLAYABLE_TRACK_MATCH_TIMEOUT,
 )
+from music_assistant.helpers.provider_access import PlaybackSources
 from music_assistant.models.music_provider import MusicProvider
-
-if TYPE_CHECKING:
-    from music_assistant.mass import MusicAssistant
+from tests.controllers.streams.stream_slot_rig import INSTANCE as SLOT_INSTANCE
+from tests.controllers.streams.stream_slot_rig import (
+    OTHER_QUEUE_ID,
+    PCM_FORMAT,
+    SingleStreamProvider,
+    SlotRig,
+    track_item,
+)
+from tests.controllers.streams.stream_slot_rig import source as slot_source
 
 QUEUE_ID = "q1"
 IHEART = "iheartradio--free"
@@ -55,6 +61,10 @@ IHEART_ID = "catalog-1"
 SPOTIFY_ID = "spotify-1"
 
 OGG = AudioFormat(content_type=ContentType.OGG, bit_rate=320)
+# seconds within which what happens at once has happened, on a loaded machine too
+SOON = 2.0
+# seconds a request may wait for a stream slot when the test decides what ends that wait
+LONG_WAIT = 30.0
 
 
 def _provider(instance: str, *, has_slot: bool = True) -> MagicMock:
@@ -110,7 +120,7 @@ def _mass(providers: list[MagicMock]) -> MagicMock:
     mass.music.providers = providers
     mass.music.tracks.match_provider = AsyncMock(return_value=[])
     mass.music.tracks.add_unclaimed_provider_mappings = AsyncMock()
-    mass.music.tracks.add_item_to_library = AsyncMock(side_effect=_library_row)
+    mass.music.tracks.store_found_copies = AsyncMock()
     stored: dict[tuple[str, int | None], Any] = {}
 
     async def _cache_get(key: str, **kwargs: Any) -> Any:
@@ -130,16 +140,6 @@ def _mass(providers: list[MagicMock]) -> MagicMock:
 
     mass.create_task.side_effect = _schedule
     return mass
-
-
-async def _library_row(track: Track, *_args: Any, **_kwargs: Any) -> Track:
-    """Return the database row a track is given, holding its own mappings."""
-    return Track(
-        item_id=LIBRARY_ID,
-        provider="library",
-        name=track.name,
-        provider_mappings=set(track.provider_mappings),
-    )
 
 
 def _unplayable_mapping(*, available: bool = False) -> ProviderMapping:
@@ -264,6 +264,97 @@ async def test_a_busy_service_is_not_searched_to_rescue_a_stream_limit() -> None
     mass.music.tracks.match_provider.assert_not_awaited()
 
 
+@pytest.mark.parametrize("busy_account", ["no-slot", "excluded"])
+async def test_another_account_stands_in_for_a_busy_account_of_a_service(busy_account: str) -> None:
+    """A rescue searches the service through an account that can stream when another can not."""
+    own_spotify = "spotify--own"
+    mass = _mass(
+        [
+            _provider(IHEART),
+            _provider(SPOTIFY, has_slot=busy_account != "no-slot"),
+            _provider(own_spotify),
+        ]
+    )
+    audio = StreamsAudio(mass)
+    excluded = {SPOTIFY} if busy_account == "excluded" else set()
+
+    await audio._discover_alternative_provider_mappings(
+        _queue_item(available=True), excluded, 5.0, None, [], "testing"
+    )
+
+    mass.music.tracks.match_provider.assert_awaited_once()
+    assert mass.music.tracks.match_provider.await_args.args[1].instance_id == own_spotify
+
+
+async def test_an_unplayable_track_waits_for_the_slot_of_the_service_its_copy_is_on(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The copy found on a service whose only stream is in use plays once that stream ends."""
+    monkeypatch.setattr(
+        audio_mod, "playback_sources", AsyncMock(return_value=PlaybackSources(None, []))
+    )
+    rig = SlotRig(SingleStreamProvider)
+    rig.provider._supported_features = {ProviderFeature.SEARCH, ProviderFeature.LIBRARY_TRACKS}
+    rig.mass.providers = [rig.provider]
+    rig.mass.music.providers = [rig.provider]
+    rig.mass.cache.get = AsyncMock(return_value=None)
+    rig.mass.cache.set = AsyncMock()
+    rig.mass.music.tracks.store_found_copies = AsyncMock()
+    found = ProviderMapping(
+        item_id="track-found",
+        provider_domain=rig.provider.domain,
+        provider_instance=SLOT_INSTANCE,
+        audio_format=PCM_FORMAT,
+    )
+    rig.mass.music.tracks.match_provider = AsyncMock(return_value=[found])
+    rig.provider.get_stream_details = AsyncMock(  # type: ignore[method-assign]
+        side_effect=lambda item_id, _media_type: (
+            track_item(
+                item_id.removeprefix("track-"), realtime=False, queue_id=OTHER_QUEUE_ID
+            ).streamdetails
+        )
+    )
+    rig.sources["found"] = partial(slot_source, 1)
+    slots = rig.provider._stream_slots
+    assert slots is not None
+    try:
+        # another queue's source that loads ahead holds the only stream until it is let go
+        (holder,) = rig.play("track 0", realtime=False)
+        let_go = asyncio.Event()
+        rig.sources["track 0"] = partial(slot_source, 0, 1, let_go)
+        holding = asyncio.create_task(rig.ask(holder))
+        async with asyncio.timeout(SOON):
+            while not rig.provider.stream_slot_holders:
+                await asyncio.sleep(0)
+        (unplayable,) = rig.play("song", queue_id=OTHER_QUEUE_ID, session_id="session-b")
+        _list_as_unplayable(unplayable)
+
+        asking = asyncio.create_task(rig.ask(unplayable, wait=LONG_WAIT))
+        async with asyncio.timeout(SOON):
+            while not asking.done() and not slots._waiters:
+                await asyncio.sleep(0)
+
+        # the request waits in line for the slot
+        assert not asking.done()
+        assert [queue_id for _, queue_id in slots._waiters] == [OTHER_QUEUE_ID]
+        rig.mass.music.tracks.match_provider.assert_awaited_once()
+        let_go.set()
+        await holding
+        buffer = await asyncio.wait_for(asking, SOON)
+
+        assert buffer is not None
+        assert unplayable.streamdetails is not None
+        assert (unplayable.streamdetails.provider, unplayable.streamdetails.item_id) == (
+            SLOT_INSTANCE,
+            "track-found",
+        )
+        # the audio is that of the found copy's source, which delivers one second
+        assert (await rig.delivered(unplayable)) is buffer
+        assert buffer.seconds_available == 1
+    finally:
+        await rig.close()
+
+
 async def test_a_copy_found_for_a_track_outside_the_library_is_stored_on_a_row() -> None:
     """The track is given a database row holding its own copy and the copy found."""
     mass = _mass([_provider(IHEART), _provider(SPOTIFY)])
@@ -277,11 +368,12 @@ async def test_a_copy_found_for_a_track_outside_the_library_is_stored_on_a_row()
 
     assert isinstance(queue_item.media_item, Track)
     assert found in queue_item.media_item.provider_mappings
-    mass.music.tracks.add_item_to_library.assert_awaited_once()
-    row_track = mass.music.tracks.add_item_to_library.await_args.args[0]
+    mass.music.tracks.store_found_copies.assert_awaited_once()
+    row_track, copies = mass.music.tracks.store_found_copies.await_args.args
     # the row is made from the track as its own service lists it
     assert row_track.provider_mappings == {_unplayable_mapping()}
-    mass.music.tracks.add_unclaimed_provider_mappings.assert_awaited_once_with(LIBRARY_ID, [found])
+    assert copies == [found]
+    mass.music.tracks.add_unclaimed_provider_mappings.assert_not_awaited()
 
 
 async def test_a_copy_found_for_a_library_track_is_stored_as_an_unclaimed_mapping() -> None:
@@ -296,7 +388,7 @@ async def test_a_copy_found_for_a_library_track_is_stored_as_an_unclaimed_mappin
 
     assert (streamdetails.provider, streamdetails.item_id) == (SPOTIFY, SPOTIFY_ID)
     mass.music.tracks.add_unclaimed_provider_mappings.assert_awaited_once_with(LIBRARY_ID, [found])
-    mass.music.tracks.add_item_to_library.assert_not_awaited()
+    mass.music.tracks.store_found_copies.assert_not_awaited()
 
 
 async def test_a_copy_found_to_rescue_a_stream_limit_is_not_stored_on_a_row() -> None:
@@ -311,7 +403,7 @@ async def test_a_copy_found_to_rescue_a_stream_limit_is_not_stored_on_a_row() ->
     await _background_tasks()
 
     assert found == {SPOTIFY}
-    mass.music.tracks.add_item_to_library.assert_not_awaited()
+    mass.music.tracks.store_found_copies.assert_not_awaited()
     mass.music.tracks.add_unclaimed_provider_mappings.assert_not_awaited()
 
 
@@ -362,49 +454,19 @@ async def test_a_replay_of_a_found_track_plays_without_a_search() -> None:
     mass.music.tracks.match_provider.assert_awaited_once()
 
 
-async def test_the_row_of_a_found_track_stays_out_of_the_library(
-    music_mass: MusicAssistant, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The row holds both copies, is found by the provider track and is not in the library."""
-    signal_event = Mock()
-    monkeypatch.setattr(music_mass, "signal_event", signal_event)
-    audio = StreamsAudio(music_mass)
-    track = Track(
+def _list_as_unplayable(item: QueueItem) -> None:
+    """
+    Make a queue item one of a track its own service lists as unplayable, without a source yet.
+
+    :param item: The queue item to change.
+    """
+    item.streamdetails = None
+    item.media_item = Track(
         item_id=IHEART_ID,
         provider=IHEART,
-        name="Song",
-        duration=200,
+        name=item.name,
         provider_mappings={_unplayable_mapping()},
-        artists=UniqueList(
-            [
-                Artist(
-                    item_id="artist-1",
-                    provider=IHEART,
-                    name="Artist",
-                    provider_mappings={
-                        ProviderMapping(
-                            item_id="artist-1",
-                            provider_domain="iheartradio",
-                            provider_instance=IHEART,
-                        )
-                    },
-                )
-            ]
-        ),
     )
-
-    await audio._store_found_copies(track, [_spotify_mapping()])
-
-    row = await music_mass.music.tracks.get_library_item_by_prov_id(IHEART_ID, IHEART)
-    assert row is not None
-    assert {(m.provider_instance, m.item_id) for m in row.provider_mappings} == {
-        (IHEART, IHEART_ID),
-        (SPOTIFY, SPOTIFY_ID),
-    }
-    assert await music_mass.music.tracks.library_items() == []
-    assert not [
-        call for call in signal_event.call_args_list if call.args[0] == EventType.MEDIA_ITEM_ADDED
-    ]
 
 
 def _load_controller(mass: MagicMock, item: QueueItem) -> PlayerQueuesController:

@@ -1502,14 +1502,9 @@ class MediaResolver:
         :param album: The album played.
         :param listing: The album's playback listing.
         """
-
-        # an item also counts as unavailable while its source is not loaded; only the mappings'
-        # own flags say whether the source gives it as unplayable
-        def _unplayable(item: Album | Track) -> bool:
-            return not any(mapping.available for mapping in item.provider_mappings)
-
-        return _unplayable(album) or (
-            bool(listing.tracks) and all(_unplayable(track) for track in listing.tracks)
+        return listed_as_unplayable(album.provider_mappings) or (
+            bool(listing.tracks)
+            and all(listed_as_unplayable(track.provider_mappings) for track in listing.tracks)
         )
 
     @staticmethod

@@ -533,11 +533,12 @@ another streaming service (`AlbumsController.link_playable_copy`) and then playe
 other streaming services the playback user may play from are searched in turn, their own accounts
 first and one account per service, with the strict match the library links albums with; the
 first service that has the album wins. Its copy is stored as a mapping on the album's database
-row, which is created outside the library for an album that has none, so the album's playback
-listing lists it from then on and playing the album again searches nothing. A service found not
-to have the album is not searched for it again for a week. A source that is merely not loaded does
-not count as unplayable, and only an album played on its own is searched for, never the albums of
-an artist, genre or folder, nor an album that plays only its library tracks.
+row (`store_found_copies`), which is created outside the library and without a media item event
+for an album that has none, so the album's playback listing lists it from then on and playing the
+album again searches nothing. A service found not to have the album is not searched for it again
+for a week. A source that is merely not loaded does not count as unplayable, and only an album
+played on its own is searched for, never the albums of an artist, genre or folder, nor an album
+that plays only its library tracks.
 
 Data flow: media item → `ResolvedItem`s with their origin → `QueueItem.origin` → the pinned copy
 first when the stream is selected.
