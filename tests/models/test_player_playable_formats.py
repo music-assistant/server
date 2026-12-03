@@ -7,8 +7,12 @@ from unittest.mock import MagicMock
 from music_assistant_models.config_entries import MULTI_VALUE_SPLITTER
 from music_assistant_models.enums import ContentType
 
-from music_assistant.constants import CONF_SAMPLE_RATES
-from music_assistant.models.player_protocol import PlayableFormat, PlayerProtocol
+from music_assistant.constants import CONF_SAMPLE_RATES, PlaybackQuality
+from music_assistant.models.player_protocol import (
+    PlayableFormat,
+    PlayerProtocol,
+    playable_formats_for,
+)
 
 ALL_FOUR = [(44100, 16), (44100, 24), (48000, 16), (48000, 24)]
 
@@ -25,21 +29,53 @@ class _WavAt16BitPlayer(PlayerProtocol):
         ]
 
 
+class _DeclaringPlayer(PlayerProtocol):
+    """A player that plays WAV, FLAC and MP3 in the pairs of its formats, without a setting."""
+
+    @property
+    def playable_formats(self) -> list[PlayableFormat]:
+        """Return the codecs the player plays, with the sample rates and bit depths of each."""
+        return playable_formats_for(
+            (ContentType.WAV, ContentType.FLAC, ContentType.MP3),
+            [(44100, 16), (48000, 16), (96000, 16), (96000, 24)],
+        )
+
+    @property
+    def declares_supported_sample_rates(self) -> bool:
+        """Return True: the formats are what the player plays."""
+        return True
+
+
+class _LevelsPlayer(PlayerProtocol):
+    """A player with two codecs of one level and a format in an unknown codec."""
+
+    @property
+    def playable_formats(self) -> list[PlayableFormat]:
+        """Return the codecs the player plays, with the sample rates and bit depths of each."""
+        return [
+            PlayableFormat(ContentType.FLAC, (44100,), (16,)),
+            PlayableFormat(ContentType.UNKNOWN, (48000,), (16,)),
+            PlayableFormat(ContentType.MP3, (44100,), (16,)),
+            PlayableFormat(ContentType.ALAC, (44100,), (16,)),
+        ]
+
+
 def test_formats_of_a_player_that_declares_nothing() -> None:
-    """Without rates of its own or a selection, every codec plays in the safe fallback."""
+    """Without a selection, every codec of the default formats plays in the safe fallback."""
     player = _player()
 
-    assert player.playable_formats == [
-        PlayableFormat(ContentType.WAV, (44100,), (16,)),
-        PlayableFormat(ContentType.FLAC, (44100,), (16,)),
-        PlayableFormat(ContentType.MP3, (44100,), (16,)),
+    assert [playable.codec for playable in player.playable_formats] == [
+        ContentType.WAV,
+        ContentType.FLAC,
+        ContentType.MP3,
     ]
+    for codec in (None, ContentType.WAV, ContentType.FLAC, ContentType.MP3):
+        assert player.get_supported_sample_rates(codec) == [(44100, 16)]
 
 
-def test_formats_follow_the_declared_sample_rates() -> None:
-    """Every codec plays in the pairs a player declares, grouped by their bit depths."""
-    declared = [(44100, 16), (48000, 16), (96000, 16), (96000, 24)]
-    player = _player(attr_supported=declared)
+def test_formats_are_grouped_by_their_bit_depths() -> None:
+    """Pairs given for codecs become a format per set of bit depths that rates share."""
+    player = _player(_DeclaringPlayer)
 
     assert player.playable_formats == [
         PlayableFormat(codec, sample_rates, bit_depths)
@@ -47,7 +83,12 @@ def test_formats_follow_the_declared_sample_rates() -> None:
         for sample_rates, bit_depths in (((44100, 48000), (16,)), ((96000,), (16, 24)))
     ]
     for codec in (None, ContentType.WAV, ContentType.FLAC, ContentType.MP3):
-        assert player.get_supported_sample_rates(codec) == declared
+        assert player.get_supported_sample_rates(codec) == [
+            (44100, 16),
+            (48000, 16),
+            (96000, 16),
+            (96000, 24),
+        ]
 
 
 def test_formats_follow_the_selection_of_the_user() -> None:
@@ -55,13 +96,27 @@ def test_formats_follow_the_selection_of_the_user() -> None:
     selection = [(44100, 16), (48000, 24)]
     player = _player(config_value=_stored(selection))
 
-    assert player.playable_formats == [
-        PlayableFormat(codec, sample_rates, bit_depths)
-        for codec in (ContentType.WAV, ContentType.FLAC, ContentType.MP3)
-        for sample_rates, bit_depths in (((44100,), (16,)), ((48000,), (24,)))
-    ]
     for codec in (None, ContentType.WAV, ContentType.FLAC, ContentType.MP3):
         assert player.get_supported_sample_rates(codec) == selection
+
+
+def test_levels_follow_the_codecs_of_the_formats() -> None:
+    """The first codec of a level gives the level its codec; an unknown codec gives none."""
+    player = _player(_LevelsPlayer)
+
+    assert player.playback_quality_codecs == {
+        PlaybackQuality.LOSSLESS_COMPRESSED: ContentType.FLAC,
+        PlaybackQuality.COMPRESSED: ContentType.MP3,
+    }
+
+
+def test_default_formats_have_the_three_levels() -> None:
+    """A player that declares nothing offers WAV, FLAC and MP3."""
+    assert _player().playback_quality_codecs == {
+        PlaybackQuality.LOSSLESS_UNCOMPRESSED: ContentType.WAV,
+        PlaybackQuality.LOSSLESS_COMPRESSED: ContentType.FLAC,
+        PlaybackQuality.COMPRESSED: ContentType.MP3,
+    }
 
 
 def test_codec_without_a_format_gets_every_pair() -> None:
@@ -103,13 +158,11 @@ def _stored(pairs: list[tuple[int, int]]) -> list[str]:
 def _player(
     cls: type[PlayerProtocol] = PlayerProtocol,
     *,
-    attr_supported: list[tuple[int, int]] | None = None,
     config_value: list[str] | None = None,
 ) -> PlayerProtocol:
     """Construct a protocol instance without invoking the real __init__."""
     player = object.__new__(cls)
     player._cache = {}
-    player._attr_supported_sample_rates = attr_supported
     config = MagicMock()
     config.get_value = MagicMock(
         side_effect=lambda key, default=None: config_value if key == CONF_SAMPLE_RATES else default

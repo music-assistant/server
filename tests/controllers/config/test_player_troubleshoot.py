@@ -49,6 +49,7 @@ from music_assistant.controllers.config.troubleshoot.player import (
     CONF_VIA,
 )
 from music_assistant.controllers.players.controller import PlayerController
+from music_assistant.models.player_protocol import PlayableFormat
 from music_assistant.models.troubleshoot import PROBLEM_OUT_OF_SYNC, TroubleshootProblem
 from scripts.build_translations import build_translations_source
 from tests.common import MockProtocol, use_player_registry
@@ -80,9 +81,11 @@ class _AirPlayLikeProtocol(MockProtocol):
     """A protocol that streams one lossless compressed level only."""
 
     @property
-    def playback_quality_codecs(self) -> dict[PlaybackQuality, ContentType]:
-        """Return its one level."""
-        return {PlaybackQuality.LOSSLESS_COMPRESSED: ContentType.ALAC}
+    def playable_formats(self) -> list[PlayableFormat]:
+        """Return the codec of its one level."""
+        return [
+            PlayableFormat(ContentType.ALAC, (44100,), (16,)),
+        ]
 
 
 class _UncompressedLiveProtocol(MockProtocol):

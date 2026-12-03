@@ -18,13 +18,12 @@ from music_assistant.constants import (
     CONF_ENTRY_ICY_METADATA_DEFAULT_FULL,
     MAIN_ZONE,
     PlaybackMethod,
-    PlaybackQuality,
     create_sample_rates_config_entry,
 )
 from music_assistant.helpers.player import served_duration
 from music_assistant.helpers.util import is_valid_mac_address
 from music_assistant.models.player import DeviceInfo, PlayerMedia, PlayerSource
-from music_assistant.models.player_protocol import PlayerProtocol
+from music_assistant.models.player_protocol import PlayableFormat, PlayerProtocol
 from music_assistant.providers.bluesound.const import (
     END_OF_TRACK_POLL_INTERVAL,
     IDLE_POLL_INTERVAL,
@@ -130,17 +129,13 @@ class BluesoundPlayer(PlayerProtocol):
         return PlaybackMethod.TRACK_BY_TRACK
 
     @property
-    def playback_quality_codecs(self) -> dict[PlaybackQuality, ContentType]:
-        """Return the playback quality levels, with FLAC only on the continuous stream."""
-        codecs = super().playback_quality_codecs
+    def playable_formats(self) -> list[PlayableFormat]:
+        """Return the codecs the player plays, with FLAC only on the continuous stream."""
+        formats = super().playable_formats
         if self.flow_mode:
-            return codecs
+            return formats
         # a track in FLAC has no exact length up front, which BluOS needs
-        return {
-            level: codec
-            for level, codec in codecs.items()
-            if level != PlaybackQuality.LOSSLESS_COMPRESSED
-        }
+        return [fmt for fmt in formats if fmt.codec != ContentType.FLAC]
 
     async def setup(self) -> None:
         """Set up the player."""

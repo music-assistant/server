@@ -102,6 +102,7 @@ def _entries_player() -> SendspinPlayer:
     player = object.__new__(SendspinPlayer)
     player._protocol_id = "p1"
     player._provider = MagicMock(is_virtual_player=lambda _client_id: False)
+    player.mass = MagicMock()
     return player
 
 

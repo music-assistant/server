@@ -193,16 +193,6 @@ class SendspinMultiChannelPlayer(SendspinPlayer):
         self._crossover = self._crossover_settings()
         self._refresh_speaker_state()
 
-    @property
-    def supported_sample_rates(self) -> list[tuple[int, int]] | None:
-        """Return the (sample_rate, bit_depth) tuples the connected speakers play."""
-        rates = {
-            (fmt.sample_rate, fmt.bit_depth)
-            for _, role in self._speaker_roles()
-            for fmt in self._codec_formats(role)
-        }
-        return sorted(rates) if rates else [(44100, 16)]
-
     def speaker_channel(self, client_id: str) -> SpeakerChannel | None:
         """
         Return the channel a speaker of this player plays.
@@ -591,6 +581,19 @@ class SendspinMultiChannelPlayer(SendspinPlayer):
         """Return whether a speaker of this player is connected."""
         client = self._sendspin_provider.server_api.get_client(client_id)
         return client is not None and client.connection is not None
+
+    def _played_sample_rates(self, player_role: PlayerRoleProtocol | None) -> list[tuple[int, int]]:
+        """
+        Return the (sample_rate, bit_depth) pairs the connected speakers play.
+
+        :param player_role: The player role of the client of this player, None while it has none.
+        """
+        rates = {
+            (fmt.sample_rate, fmt.bit_depth)
+            for _, role in self._speaker_roles()
+            for fmt in self._codec_formats(role)
+        }
+        return sorted(rates) if rates else [(44100, 16)]
 
     def _speaker_roles(self) -> list[tuple[str, PlayerRoleProtocol]]:
         """Return the player role of every connected speaker that plays with this player."""

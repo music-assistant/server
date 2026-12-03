@@ -107,7 +107,12 @@ from music_assistant.models.player import (
     Player,
     PlayerMedia,
 )
-from music_assistant.models.player_protocol import AnnouncementFeature, PlayerProtocol
+from music_assistant.models.player_protocol import (
+    AnnouncementFeature,
+    PlayableFormat,
+    PlayerProtocol,
+    playable_formats_for,
+)
 from music_assistant.models.setup_flow import FINISH_STEP_SILENT, AbortFlow, StepExpiredError
 from music_assistant.models.troubleshoot import PROBLEM_OUT_OF_SYNC, TroubleshootProblem
 
@@ -495,12 +500,15 @@ class SendspinBasePlayer(PlayerProtocol):
         return True
 
     @property
-    def playback_quality_codecs(self) -> dict[PlaybackQuality, ContentType]:
-        """Return the codec of each playback quality level the client offers, while connected."""
-        if (player_role := self._player_role) is None:
-            return {}
-        codecs = [_content_type(fmt.codec) for fmt in player_role.get_supported_formats() or []]
-        return {PlaybackQuality.from_codec(codec): codec for codec in codecs}
+    def playable_formats(self) -> list[PlayableFormat]:
+        """Return the codecs the client offers while connected, in the order it lists them."""
+        codecs: list[ContentType] = []
+        if (player_role := self._player_role) is not None:
+            codecs = [_content_type(fmt.codec) for fmt in player_role.get_supported_formats() or []]
+        # without a codec of its own the player still has the sample rates it plays
+        return playable_formats_for(
+            codecs or [ContentType.UNKNOWN], self._played_sample_rates(player_role)
+        )
 
     @property
     def default_playback_quality(self) -> PlaybackQuality:
@@ -971,6 +979,14 @@ class SendspinBasePlayer(PlayerProtocol):
             if isinstance(role, PlayerRoleProtocol):
                 return role
         return None
+
+    def _played_sample_rates(self, player_role: PlayerRoleProtocol | None) -> list[tuple[int, int]]:
+        """
+        Return the (sample_rate, bit_depth) pairs the player is streamed in.
+
+        :param player_role: The player role of this client, None while it has none.
+        """
+        return [(44100, 16)]
 
     def _on_group_changed(self, new_group: SendspinGroup) -> None:
         """
@@ -1480,16 +1496,9 @@ class SendspinPlayer(SendspinBasePlayer):
         return super().default_playback_quality
 
     @property
-    def supported_sample_rates(self) -> list[tuple[int, int]] | None:
-        """Return the (sample_rate, bit_depth) tuples of the Sendspin formats this player plays."""
-        # not cached: the player role / reported formats can change after the
-        # client (re)registers, so we always re-resolve from the live role state
-        if (player_role := self._player_role) is not None:
-            formats = self._codec_formats(player_role)
-            rates = sorted({(fmt.sample_rate, fmt.bit_depth) for fmt in formats})
-            if rates:
-                return rates
-        return [(44100, 16)]
+    def declares_supported_sample_rates(self) -> bool:
+        """Return True: the playable formats hold the Sendspin formats this player plays."""
+        return True
 
     @property
     def supports_static_delay(self) -> bool:
@@ -2840,6 +2849,19 @@ class SendspinPlayer(SendspinBasePlayer):
                     "a group's next session is predicted from their first choice"
                 )
             return None
+
+    def _played_sample_rates(self, player_role: PlayerRoleProtocol | None) -> list[tuple[int, int]]:
+        """
+        Return the (sample_rate, bit_depth) pairs of the client's formats in its streamed codec.
+
+        :param player_role: The player role of this client, None while it has none.
+        """
+        # not cached: the player role / reported formats can change after the
+        # client (re)registers, so we always re-resolve from the live role state
+        if player_role is None:
+            return [(44100, 16)]
+        formats = self._codec_formats(player_role)
+        return sorted({(fmt.sample_rate, fmt.bit_depth) for fmt in formats}) or [(44100, 16)]
 
     def _codec_formats(self, player_role: PlayerRoleProtocol) -> list[SupportedAudioFormat]:
         """

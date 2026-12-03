@@ -1479,7 +1479,7 @@ async def test_output_format_prefers_rendering_player_channels() -> None:
     _player, protocol = attach_mock(
         MockProvider("audio", mass=mass), "child-1", role=ProtocolRole.AUDIO, player=player
     )
-    protocol._attr_supported_sample_rates = [(48000, 24)]
+    protocol.declared_sample_rates = [(48000, 24)]
     mass.config.get_protocol_value.side_effect = lambda protocol_id, _key, default: {
         "child-1": "left",
         "native-1": "stereo",
@@ -1495,7 +1495,7 @@ def _hires_capable_audio() -> tuple[StreamsAudio, MockProtocol]:
     """Return a StreamsAudio and the protocol of a player that can take 96 kHz / 24 bit."""
     mass = mock_player_mass()
     _player, protocol = attach_mock(MockProvider("test", mass=mass), "protocol-1")
-    protocol._attr_supported_sample_rates = [(96000, 24)]
+    protocol.declared_sample_rates = [(96000, 24)]
     return StreamsAudio(cast("Any", mass)), protocol
 
 
@@ -1507,7 +1507,7 @@ async def test_output_format_takes_the_bit_depth_the_player_plays_the_codec_in(
     """A 24 bit source goes out in the most bits the player takes in that codec."""
     mass = mock_player_mass()
     _player, protocol = attach_mock(MockProvider("test", mass=mass), "protocol-1")
-    protocol._attr_supported_sample_rates = [(48000, 16), (48000, 24)]
+    protocol.declared_sample_rates = [(48000, 16), (48000, 24)]
     monkeypatch.setattr(
         type(protocol),
         "playable_formats",
@@ -1626,7 +1626,7 @@ async def test_single_stream_sends_no_more_bits_than_the_source_has(
         ContentType.from_bit_depth(content_bit_depth), 48000, content_bit_depth
     )
     audio, protocol = _hires_capable_audio()
-    protocol._attr_supported_sample_rates = [(48000, player_bit_depth)]
+    protocol.declared_sample_rates = [(48000, player_bit_depth)]
     picked: list[AudioFormat] = []
 
     async def _get_output_format(**kwargs: Any) -> AudioFormat:
@@ -1656,7 +1656,7 @@ async def test_processed_flow_stream_carries_the_bits_of_its_first_item(
     streamdetails = controller.mass.player_queues.get_item.return_value.streamdetails
     streamdetails.audio_format = _format(ContentType.FLAC, 48000, start_bit_depth)
     audio, protocol = _hires_capable_audio()
-    protocol._attr_supported_sample_rates = [(48000, 24)]
+    protocol.declared_sample_rates = [(48000, 24)]
     picked: list[AudioFormat] = []
 
     async def _get_output_format(**kwargs: Any) -> AudioFormat:

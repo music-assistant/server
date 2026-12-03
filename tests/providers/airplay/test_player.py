@@ -798,7 +798,7 @@ def test_hires_supported_sample_rates(
     )
     airplay_player.advertised_audio_formats = advertised_audio_formats
     _configure_player(airplay_player, {CONF_STREAMING_MODE: streaming_mode})
-    assert airplay_player.supported_sample_rates == expected
+    assert airplay_player.get_supported_sample_rates() == expected
 
 
 def test_hires_disabled_in_compatibility_mode(airplay_player: AirPlayPlayer) -> None:
@@ -810,7 +810,7 @@ def test_hires_disabled_in_compatibility_mode(airplay_player: AirPlayPlayer) -> 
     # the compat lanes keep reporting AirPlay 2, so the protocol alone cannot gate hi-res
     assert airplay_player.protocol == StreamingProtocol.AIRPLAY2
     assert airplay_player.hires_playback_enabled is False
-    assert airplay_player.supported_sample_rates == [(44100, 16)]
+    assert airplay_player.get_supported_sample_rates() == [(44100, 16)]
 
     session_format = AudioFormat(
         content_type=ContentType.PCM_F32LE, sample_rate=48000, bit_depth=32
@@ -943,13 +943,13 @@ async def test_hires_toggle_for_a_receiver_listing_no_24_bit(mass_minimal: Music
     """24-bit stays off for a receiver that lists none, until switched on by hand."""
     player = _make_hires_player(mass_minimal, "JBL", "MA9100HP", advertised_audio_formats=0)
     assert player.hires_playback_enabled is False
-    assert player.supported_sample_rates == [(44100, 16)]
+    assert player.get_supported_sample_rates() == [(44100, 16)]
 
     player = _make_hires_player(
         mass_minimal, "JBL", "MA9100HP", stored_toggle=True, advertised_audio_formats=0
     )
     assert player.hires_playback_enabled is True
-    assert player.supported_sample_rates == [(44100, 24), (48000, 24)]
+    assert player.get_supported_sample_rates() == [(44100, 24), (48000, 24)]
 
 
 async def test_hires_toggle_is_stored_with_the_protocol(mass_minimal: MusicAssistant) -> None:

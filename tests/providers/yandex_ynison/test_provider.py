@@ -2283,7 +2283,7 @@ class TestPlayerRateSnap:
         player, protocol = attach_mock(
             MockProvider("airplay", mass=registry), "ap_1", player_id="p1"
         )
-        protocol._attr_supported_sample_rates = rates
+        protocol.declared_sample_rates = rates
         player.update_state()
         provider._active_player_id = "p1"
         provider.mass.players.get_player = registry.players.get_player  # type: ignore[method-assign]
@@ -2324,7 +2324,7 @@ class TestPlayerRateSnap:
             player=player,
             role=ProtocolRole.AUDIO,
         )
-        airplay._attr_supported_sample_rates = [(44100, 16), (48000, 24)]
+        airplay.declared_sample_rates = [(44100, 16), (48000, 24)]
         player._active_output_protocol = "ap_2"
         provider._update_normalized_format(hint=self._hint(96000))
         assert provider._normalized_format.sample_rate == 48000
