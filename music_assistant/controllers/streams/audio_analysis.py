@@ -1852,27 +1852,35 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
 
     def _finalize_providers(self, session_key: str) -> None:
         """Finalize each provider in the session."""
-        provider_ids = self._active_sessions.pop(session_key, None)
-        if not provider_ids:
-            return
-        for provider_id in provider_ids:
-            provider = self.mass.get_provider(provider_id)
-            if provider and isinstance(provider, AudioAnalysisProvider) and provider.available:
-                # finalize runs the whole-track inference, long after the session was popped
-                # above, so track it: it is what keeps the models in use from here on.
-                task = self.mass.create_task(provider.finalize(session_key))
-                self._finalize_tasks.add(task)
-                task.add_done_callback(self._finalize_tasks.discard)
+        for provider_id in list(self._active_sessions.get(session_key, ())):
+            self._end_provider(session_key, provider_id, finalize=True)
+        self._active_sessions.pop(session_key, None)
 
     def _cancel_providers(self, session_key: str) -> None:
         """Cancel each provider in the session."""
-        provider_ids = self._active_sessions.pop(session_key, None)
-        if not provider_ids:
+        for provider_id in list(self._active_sessions.get(session_key, ())):
+            self._end_provider(session_key, provider_id, finalize=False)
+        self._active_sessions.pop(session_key, None)
+
+    def _end_provider(self, session_key: str, provider_id: str, finalize: bool) -> None:
+        """Take a provider out of a session, finalizing or cancelling its analysis."""
+        provider_ids = self._active_sessions.get(session_key)
+        if provider_ids is None or provider_id not in provider_ids:
             return
-        for provider_id in provider_ids:
-            provider = self.mass.get_provider(provider_id)
-            if provider and isinstance(provider, AudioAnalysisProvider) and provider.available:
-                self.mass.create_task(provider.cancel(session_key))
+        provider_ids.discard(provider_id)
+        if not provider_ids:
+            self._active_sessions.pop(session_key, None)
+        provider = self.mass.get_provider(provider_id)
+        if not (provider and isinstance(provider, AudioAnalysisProvider) and provider.available):
+            return
+        if finalize:
+            # finalize runs the whole-track inference, long after the provider left the
+            # session above, so track it: it is what keeps the models in use from here on.
+            task = self.mass.create_task(provider.finalize(session_key))
+            self._finalize_tasks.add(task)
+            task.add_done_callback(self._finalize_tasks.discard)
+        else:
+            self.mass.create_task(provider.cancel(session_key))
 
     def _evict_realtime_session(self, session_key: str) -> None:
         """Stop a realtime analysis worker and cancel its providers, freeing the session slot."""
@@ -1981,70 +1989,82 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
         provider_ids = self._active_sessions.get(session_key)
         if not provider_ids:
             return
+        await asyncio.gather(
+            *[
+                self._process_chunk(session_key, prov_id, pcm_data, max_interval)
+                for prov_id in provider_ids
+            ]
+        )
 
-        async def _process(prov_id: str) -> tuple[str, tuple[str, datetime | None] | None] | None:
-            try:
-                provider = self.mass.get_provider(prov_id)
-                if not (
-                    isinstance(provider, AudioAnalysisProvider)
-                    and provider.available
-                    and self._takes_part(session_key, provider)
-                ):
-                    return None
-                await asyncio.wait_for(
-                    provider.process_pcm_chunk(session_key, pcm_data),
-                    timeout=max_interval,
-                )
-            except TimeoutError:
-                sem = self.analysis_semaphore
-                contention = (
-                    f"{sem.in_flight}/{sem.capacity} permits in use, {sem.waiters} queued"
-                    if isinstance(sem, InstrumentedSemaphore)
-                    else "concurrency gauge unavailable"
-                )
-                self.logger.warning(
-                    "Provider %s timed out after %.1fs processing chunk for %s "
-                    "(%s, %d active sessions), removing from session",
-                    prov_id,
-                    max_interval,
-                    session_key,
-                    contention,
-                    len(self._active_sessions),
-                )
-                # a timeout tracks server load rather than the audio, so the track stays
-                # pending for the next run instead of being recorded against it
-                return prov_id, None
-            except AudioAnalysisError as err:
-                # the provider judged this track unanalyzable, so its own wording is what
-                # the user should see in the failures overview
-                self.logger.warning(
-                    "Provider %s failed analysis for %s: %s", prov_id, session_key, err.reason
-                )
-                return prov_id, (err.reason, err.retry_at)
-            except Exception as err:  # noqa: BLE001 - see the comment below
-                # process_pcm_chunk is implemented by the provider (torch/numpy/ffmpeg), so evict
-                # the provider that fails on a chunk rather than crashing the session.
-                self.logger.warning("Error processing PCM chunk on provider %s: %s", prov_id, err)
-                return prov_id, (
-                    f"audio processing failed ({str(err) or type(err).__name__})",
-                    None,
-                )
-            return None
+    async def _process_chunk(
+        self,
+        session_key: str,
+        prov_id: str,
+        pcm_data: bytes,
+        max_interval: float,
+    ) -> None:
+        """
+        Hand a single PCM chunk to one provider of the session.
 
-        results = await asyncio.gather(*[_process(prov_id) for prov_id in provider_ids])
-        evicted = dict(result for result in results if result is not None)
-        if evicted:
-            provider_ids.difference_update(evicted)
+        :param session_key: Active-session key for the dispatch.
+        :param prov_id: Instance id of the provider.
+        :param pcm_data: The 1-second PCM chunk to hand to the provider.
+        :param max_interval: Processing timeout; a provider exceeding it is evicted.
+        """
+        provider = self.mass.get_provider(prov_id)
+        if not (
+            isinstance(provider, AudioAnalysisProvider)
+            and provider.available
+            and self._takes_part(session_key, provider)
+        ):
+            return
+        failure: tuple[str, datetime | None] | None = None
+        try:
+            await asyncio.wait_for(
+                provider.process_pcm_chunk(session_key, pcm_data),
+                timeout=max_interval,
+            )
+            return
+        except TimeoutError:
+            sem = self.analysis_semaphore
+            contention = (
+                f"{sem.in_flight}/{sem.capacity} permits in use, {sem.waiters} queued"
+                if isinstance(sem, InstrumentedSemaphore)
+                else "concurrency gauge unavailable"
+            )
+            self.logger.warning(
+                "Provider %s timed out after %.1fs processing chunk for %s "
+                "(%s, %d active sessions), removing from session",
+                prov_id,
+                max_interval,
+                session_key,
+                contention,
+                len(self._active_sessions),
+            )
+            # a timeout tracks server load rather than the audio, so the track stays
+            # pending for the next run instead of being recorded against it
+        except AudioAnalysisError as err:
+            # the provider judged this track unanalyzable, so its own wording is what
+            # the user should see in the failures overview
+            self.logger.warning(
+                "Provider %s failed analysis for %s: %s", prov_id, session_key, err.reason
+            )
+            failure = (err.reason, err.retry_at)
+        except Exception as err:  # noqa: BLE001 - see the comment below
+            # process_pcm_chunk is implemented by the provider (torch/numpy/ffmpeg), so evict
+            # the provider that fails on a chunk rather than crashing the session.
+            self.logger.warning("Error processing PCM chunk on provider %s: %s", prov_id, err)
+            failure = (f"audio processing failed ({str(err) or type(err).__name__})", None)
+        if (provider_ids := self._active_sessions.get(session_key)) is not None:
+            provider_ids.discard(prov_id)
             if not provider_ids:
                 self._active_sessions.pop(session_key, None)
-            for prov_id, failure in evicted.items():
-                provider = self.mass.get_provider(prov_id)
-                if provider and isinstance(provider, AudioAnalysisProvider) and provider.available:
-                    if failure is None:
-                        self.mass.create_task(provider.cancel(session_key))
-                    else:
-                        reason, retry_at = failure
-                        await provider.abort(session_key, reason, retry_at)
+        if provider.available:
+            if failure is None:
+                self.mass.create_task(provider.cancel(session_key))
+            else:
+                reason, retry_at = failure
+                await provider.abort(session_key, reason, retry_at)
 
     async def _buffer_reader_worker(
         self,
@@ -2055,10 +2075,12 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
         """
         Read PCM straight from the shared playback buffer and distribute it to providers.
 
-        Reads at its own pace from the buffer's retained window. On clean end-of-stream the
-        providers are finalized, unless the source ended far short of the expected duration.
-        If the reader falls behind the played audio the buffer keeps (the chunk it needs has
-        been evicted) or the buffer is torn down first, the session is dropped.
+        Every provider reads at its own pace from the buffer's retained window, so a slow
+        provider never holds back another. On clean end-of-stream a provider is finalized,
+        unless the session started past the item's start or the source ended far short of
+        the expected duration. A provider that falls behind the played audio the buffer keeps
+        (the chunk it needs has been evicted) is dropped from the session, and so is every
+        provider when the buffer is torn down.
 
         :param session_key: Active-session key for this worker.
         :param audio_buffer: The shared playback buffer to read PCM from.
@@ -2066,10 +2088,47 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
             used to discard sessions of streams that ended prematurely.
         """
         start_chunk = audio_buffer.first_buffered_chunk
+        try:
+            # the session stays tracked until every reader is done, whatever another one does
+            results = await asyncio.gather(
+                *[
+                    self._provider_reader(
+                        session_key, prov_id, audio_buffer, start_chunk, expected_duration
+                    )
+                    for prov_id in self._active_sessions.get(session_key, ())
+                ],
+                return_exceptions=True,
+            )
+            for result in results:
+                if isinstance(result, Exception):
+                    self.logger.warning(
+                        "Analysis reader failed for %s: %s", session_key, result, exc_info=result
+                    )
+        finally:
+            self._workers.pop(session_key, None)
+            self._session_queues.pop(session_key, None)
+
+    async def _provider_reader(
+        self,
+        session_key: str,
+        prov_id: str,
+        audio_buffer: AudioBuffer,
+        start_chunk: int,
+        expected_duration: float | None,
+    ) -> None:
+        """
+        Feed one provider of a session from the playback buffer, then finalize or cancel it.
+
+        :param session_key: Active-session key of the session.
+        :param prov_id: Instance id of the provider.
+        :param audio_buffer: The shared playback buffer to read PCM from.
+        :param start_chunk: The chunk the session starts at.
+        :param expected_duration: Expected track duration in seconds (None when unknown).
+        """
         cursor = start_chunk
         completed = False
         try:
-            while session_key in self._active_sessions:
+            while prov_id in self._active_sessions.get(session_key, ()):
                 try:
                     chunk = await audio_buffer.read_chunk_for_analysis(cursor)
                 except AudioBufferEOF:
@@ -2077,8 +2136,9 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
                     break
                 except AudioBufferDiscarded:
                     self.logger.debug(
-                        "Analysis fell behind the playback buffer for %s (chunk %d evicted); "
-                        "dropping session",
+                        "Analysis by %s fell behind the playback buffer for %s "
+                        "(chunk %d evicted); dropping it",
+                        prov_id,
                         session_key,
                         cursor,
                     )
@@ -2086,16 +2146,18 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
                 except Exception as err:  # noqa: BLE001 - the source's own error ends only the analysis
                     self.logger.debug("Analysis read failed for %s: %s", session_key, err)
                     break
-                await self._distribute_chunk(
-                    session_key, chunk, max_interval=CHUNK_HANG_GUARD_SECONDS
+                await self._process_chunk(
+                    session_key, prov_id, chunk, max_interval=CHUNK_HANG_GUARD_SECONDS
                 )
                 cursor += 1
         finally:
-            self._workers.pop(session_key, None)
-            self._session_queues.pop(session_key, None)
             # one chunk equals one second of audio
             received_seconds = cursor - start_chunk
-            if (
+            if completed and start_chunk > 0:
+                # only part of the item was heard: a provider that stores at a cap of its
+                # own keeps that, nothing is stored at the end of the audio
+                completed = False
+            elif (
                 completed
                 and expected_duration
                 and received_seconds < expected_duration * ANALYSIS_MIN_COMPLETENESS_RATIO
@@ -2108,10 +2170,7 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
                     session_key,
                 )
                 completed = False
-            if completed:
-                self._finalize_providers(session_key)
-            else:
-                self._cancel_providers(session_key)
+            self._end_provider(session_key, prov_id, finalize=completed)
 
     async def _radio_reader_worker(self, uri: str, radio: _RadioAnalysis) -> None:
         """
