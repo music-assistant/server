@@ -109,6 +109,11 @@ class WamPlayer(PlayerProtocol):
         return True
 
     @property
+    def requires_complete_files(self) -> bool:
+        """Return True: the speaker drops the audio it holds when a body ends short."""
+        return True
+
+    @property
     def ip_address(self) -> str:
         """Return the IP address of the speaker."""
         return self._ip_address

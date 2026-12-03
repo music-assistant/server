@@ -17,3 +17,10 @@ def test_a_speaker_fetches_files() -> None:
     player = WamPlayer.__new__(WamPlayer)
 
     assert player.fetches_files is True
+
+
+def test_a_speaker_requires_complete_files() -> None:
+    """A file for a WAM speaker is filled up with silence to the length it declared."""
+    player = WamPlayer.__new__(WamPlayer)
+
+    assert player.requires_complete_files is True
