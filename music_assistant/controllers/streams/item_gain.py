@@ -59,9 +59,6 @@ class ItemGain:
         :param start_gain: Gain in dB from the first sample of the item.
         """
         self.start_gain = start_gain
-        # a stream of an item that starts at or below 0 dB may have no limiter, so a correction
-        # never raises such an item above 0 dB
-        self.may_exceed_zero = start_gain > 0
         self.correction: GainCorrection | None = None
         # the one correction is installed
         self.corrected = False
@@ -69,13 +66,6 @@ class ItemGain:
         self._furthest = -1
         # the rolling buffer positions are counted in, for an item that has no seekable positions
         self._rolling_buffer: weakref.ReferenceType[object] | None = None
-
-    @property
-    def max_gain(self) -> float:
-        """Return the highest gain in dB the item plays at anywhere."""
-        if self.correction is None:
-            return self.start_gain
-        return max(self.start_gain, self.correction.gain)
 
     def gain_at(self, position: float) -> float:
         """
@@ -98,12 +88,10 @@ class ItemGain:
 
         :param gain: Gain in dB to move to.
         :returns: Whether this call installed the correction; a gain that would change nothing
-            (also once kept at 0 dB) installs none.
+            installs none.
         """
         if self.corrected:
             return False
-        if not self.may_exceed_zero:
-            gain = min(gain, 0.0)
         if round(gain, 2) == self.start_gain:
             return False
         self.corrected = True

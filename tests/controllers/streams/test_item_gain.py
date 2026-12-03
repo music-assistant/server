@@ -67,29 +67,25 @@ def test_the_gain_moves_once_at_the_correction_rate() -> None:
     assert gain.gain_at(30) == -6.0
 
 
-def test_a_correction_up_stops_at_zero_for_an_item_that_started_at_or_below_zero() -> None:
-    """Only an item that started above 0 dB, and so with the limiter, is raised above it."""
-    limited = ItemGain(2.0)
-    limited.correct(5.0)
-    unlimited = ItemGain(-2.0)
-    unlimited.correct(3.0)
+def test_a_correction_goes_where_the_measurement_asks_also_past_zero() -> None:
+    """An item that started under 0 dB is raised above it when its measurement asks for that."""
+    gain = ItemGain(-6.0)
 
-    assert limited.gain_at(100) == 5.0
-    assert limited.max_gain == 5.0
-    assert unlimited.gain_at(100) == 0.0
-    assert unlimited.max_gain == 0.0
+    assert gain.correct(4.0) is True
+    assert gain.gain_at(10) == pytest.approx(-4.0)
+    assert gain.gain_at(100) == 4.0
 
 
 def test_a_correction_that_changes_nothing_leaves_the_one_correction() -> None:
-    """An item kept at 0 dB that is asked to go up can still be turned down later."""
-    gain = ItemGain(0.0)
+    """A measurement that confirms the estimate does not use up the one correction."""
+    gain = ItemGain(-4.0)
 
-    assert gain.correct(4.0) is False
+    assert gain.correct(-4.001) is False
     assert not gain.corrected
     assert gain.correction is None
-    assert gain.correct(-3.0) is True
-    assert gain.gain_at(100) == -3.0
-    assert gain.correct(-6.0) is False
+    assert gain.correct(-7.0) is True
+    assert gain.gain_at(100) == -7.0
+    assert gain.correct(-1.0) is False
 
 
 def test_the_ramp_of_the_last_chunk_ends_where_the_chunk_ends() -> None:

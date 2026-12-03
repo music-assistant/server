@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import gc
+import shutil
 import time
 from collections.abc import AsyncGenerator, Callable
 from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock
 
+import numpy as np
 import pytest
 from music_assistant_models.enums import ContentType, MediaType, VolumeNormalizationMode
 from music_assistant_models.media_items import AudioFormat
@@ -200,31 +202,50 @@ async def test_an_item_with_its_own_loudness_plays_at_its_measured_gain(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("related", "dsp", "may_exceed_zero"),
+    ("related", "dsp", "expected"),
     [
-        pytest.param(-10.0, False, False, id="lowered, limiter not added"),
-        # a DSP that owns the limiting can be switched off while the item plays
-        pytest.param(-10.0, True, False, id="lowered, a dsp runs"),
-        pytest.param(-21.0, False, True, id="raised, limited"),
+        pytest.param(-10.0, False, [LIMITER], id="lowered"),
+        pytest.param(-21.0, False, [LIMITER], id="raised"),
+        # a player's DSP owns the limiting
+        pytest.param(-10.0, True, [], id="lowered, a dsp runs"),
     ],
 )
-async def test_a_correction_may_raise_the_gain_above_zero_only_where_it_is_limited(
+async def test_an_item_on_an_estimate_always_plays_through_the_limiter(
     harness: _Harness,
     monkeypatch: pytest.MonkeyPatch,
     related: float,
     dsp: bool,
-    may_exceed_zero: bool,
+    expected: list[str],
 ) -> None:
-    """An item that started at or below 0 dB is never corrected above it, DSP or not."""
+    """Its gain can still be corrected upwards, so its streams carry the limiter from the start."""
     monkeypatch.setattr(harness.controller, "_is_dsp_active_for_queue", lambda _queue_id: dsp)
     harness.related.return_value = RelatedLoudness(related, RelatedLoudnessBasis.ALBUM, 3)
+
+    assert await harness.stream_filters(harness.item()) == expected
+    assert harness.gain_stage is not None
+
+
+@pytest.mark.asyncio
+async def test_an_item_that_starts_low_is_corrected_above_zero_through_the_limiter(
+    harness: _Harness,
+) -> None:
+    """An item that starts at -6 dB and measures quiet is raised past 0 dB, always limited."""
+    harness.related.return_value = RelatedLoudness(-8.0, RelatedLoudnessBasis.ALBUM, 3)
+    harness.mass.streams.audio_analysis.get_running_loudness.return_value = None
     queue_item = harness.item()
-
-    await harness.stream_filters(queue_item)
-
+    assert await harness.stream_filters(queue_item) == [LIMITER]
+    assert harness.gain_stage is not None
     item_gain = harness.controller.item_gains.get(queue_item.streamdetails)
     assert item_gain is not None
-    assert item_gain.may_exceed_zero is may_exceed_zero
+    assert item_gain.start_gain == -6.0
+
+    # the whole item measures -20 LUFS: -14 - (-20) = +6 dB
+    queue_item.streamdetails.loudness = -20.0
+    harness.gain_stage.apply(0, bytes(PCM_FORMAT.pcm_sample_size))
+
+    assert item_gain.gain_at(200) == 6.0
+    # a later stream of the item, a seek for instance, plays through the limiter as well
+    assert await harness.stream_filters(queue_item) == [LIMITER]
 
 
 @pytest.mark.asyncio
@@ -265,7 +286,7 @@ async def test_an_item_without_loudness_starts_at_the_estimate_of_related_audio(
     """Without a value of its own an item plays at one gain from the loudness of related audio."""
     queue_item = harness.item()
 
-    assert await harness.stream_filters(queue_item) == []
+    assert await harness.stream_filters(queue_item) == [LIMITER]
     assert queue_item.streamdetails.volume_normalization_mode == VolumeNormalizationMode.DYNAMIC
     assert queue_item.streamdetails.volume_normalization_gain_correct == -4.0
     assert harness.estimated_gain(queue_item) == -4.0
@@ -305,7 +326,7 @@ async def test_an_item_without_any_estimate_plays_at_the_fixed_gain(
 
     queue_item = harness.item(media_type)
 
-    assert await harness.stream_filters(queue_item) == []
+    assert await harness.stream_filters(queue_item) == [LIMITER]
     assert harness.estimated_gain(queue_item) == expected_gain
 
 
@@ -345,7 +366,7 @@ async def test_an_item_keeps_its_gain_when_it_is_measured_while_it_plays(
     )
 
     assert streamdetails.volume_normalization_mode == VolumeNormalizationMode.DYNAMIC
-    assert await harness.stream_filters(queue_item) == []
+    assert await harness.stream_filters(queue_item) == [LIMITER]
     assert harness.gain_stage is not None
     assert harness.estimated_gain(queue_item) == -4.0
     harness.related.assert_awaited_once()
@@ -477,3 +498,21 @@ def test_the_methods_on_offer() -> None:
         VolumeNormalizationMode.FIXED_GAIN,
         VolumeNormalizationMode.FALLBACK_DYNAMIC,
     }
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="ffmpeg not installed")
+async def test_the_limiter_leaves_audio_under_its_ceiling_untouched() -> None:
+    """An item on an estimate always plays through the limiter, which changes no sample there."""
+    rng = np.random.default_rng(3)
+    # full-scale noise at -6 dB: peaks at -6 dBFS, under the -2 dBFS ceiling
+    audio = (rng.uniform(-1, 1, 44100 * 5 * 2) * 10 ** (-6 / 20)).astype("<f4")
+    proc = await asyncio.create_subprocess_exec(
+        *("ffmpeg", "-hide_banner", "-loglevel", "error", "-f", "f32le", "-ar", "44100"),
+        *("-ac", "2", "-i", "-", "-af", LIMITER, "-f", "f32le", "-"),
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE,
+    )
+    limited, _ = await proc.communicate(audio.tobytes())
+
+    assert limited == audio.tobytes()

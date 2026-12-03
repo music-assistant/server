@@ -2245,8 +2245,6 @@ class StreamsAudio:
 
             # handle volume normalization
             gain_correct: float | None = None
-            # the highest gain of the item, which decides on the limiter
-            peak_gain: float | None = None
             gain_stage: GainStage | None = None
             if streamdetails.volume_normalization_mode == VolumeNormalizationMode.DYNAMIC:
                 if (item_gain := self.item_gains.get(streamdetails)) is None:
@@ -2263,7 +2261,6 @@ class StreamsAudio:
                         partial(self._correct_item_gain, streamdetails, item_gain),
                     )
                 gain_correct = round(item_gain.gain_at(seek_position_ms / 1000), 2)
-                peak_gain = item_gain.max_gain
                 if gain_stage is None:
                     filter_params.append(f"volume={gain_correct}dB")
             elif streamdetails.volume_normalization_mode == VolumeNormalizationMode.FIXED_GAIN:
@@ -2286,14 +2283,11 @@ class StreamsAudio:
                 gain_correct = round(gain_correct, 2)
                 filter_params.append(f"volume={gain_correct}dB")
             streamdetails.volume_normalization_gain_correct = gain_correct
-            # a positive gain can push peaks past full scale; a player's DSP chain owns its limiting
-            if peak_gain is None:
-                peak_gain = gain_correct
+            # a positive gain can push peaks past full scale, and the gain of a stage can still
+            # be corrected upwards; a player's DSP chain owns its limiting
             if (
-                peak_gain is not None
-                and peak_gain > 0
-                and not self._is_dsp_active_for_queue(streamdetails.queue_id)
-            ):
+                gain_stage is not None or (gain_correct is not None and gain_correct > 0)
+            ) and not self._is_dsp_active_for_queue(streamdetails.queue_id):
                 filter_params.append(
                     f"alimiter=limit={NORMALIZATION_LIMITER_CEILING_DB}dB"
                     ":level=false:asc=true:latency=true"
