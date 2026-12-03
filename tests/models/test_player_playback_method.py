@@ -302,7 +302,9 @@ _SHIPPING: list[Any] = [
         PLAYER_QUEUE,
         id="roku",
     ),
-    pytest.param(WamPlayer, NO_QUEUE_FEATURES, {CONTINUOUS}, CONTINUOUS, id="samsung_wam"),
+    pytest.param(
+        WamPlayer, NO_QUEUE_FEATURES, {TRACK_BY_TRACK, CONTINUOUS}, CONTINUOUS, id="samsung_wam"
+    ),
     pytest.param(
         SendspinPlayer,
         NO_QUEUE_FEATURES,

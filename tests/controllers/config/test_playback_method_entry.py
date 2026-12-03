@@ -21,7 +21,6 @@ from music_assistant.constants import (
 )
 from music_assistant.providers.alexa import AlexaPlayer
 from music_assistant.providers.amplipi.player import AmpliPiZonePlayer
-from music_assistant.providers.samsung_wam.player import WamPlayer
 from music_assistant.providers.sonos.player import SonosPlayer
 from music_assistant.providers.sync_group.constants import SGP_PREFIX
 from music_assistant.providers.universal_group.constants import UGP_PREFIX
@@ -293,7 +292,6 @@ async def test_disabled_methods_explain_why(
     ("domain", "protocol_class", "features"),
     [
         ("sonos", SonosPlayer, QUEUE_FEATURES),
-        ("samsung_wam", WamPlayer, NO_QUEUE_FEATURES),
         ("amplipi", AmpliPiZonePlayer, NO_QUEUE_FEATURES),
         ("alexa", AlexaPlayer, NO_QUEUE_FEATURES),
     ],

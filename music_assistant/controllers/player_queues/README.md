@@ -235,7 +235,7 @@ leader for a sync group; a sync group without a leader is left as it is):
   (`PlayerProtocol.requests_next_item`, such as the MSX bridge) is left alone. Every protocol
   offers this method (`PlayerProtocol.playback_methods`) unless it leaves it out: one that gets a
   queue as one stream pushed to it (AirPlay, Sendspin, Snapcast, a universal group), and one that
-  moves on by itself or cannot report the end of an item (Sonos S2, Samsung WAM, AmpliPi, Alexa).
+  moves on by itself or cannot report the end of an item (Sonos S2, AmpliPi, Alexa).
 - **Continuous stream**: the stream has no item ends of its own.
 
 The step is for the end of an item only: all of the item's audio went out to the player in that

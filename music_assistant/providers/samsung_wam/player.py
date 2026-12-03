@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING
 from music_assistant_models.enums import ContentType, IdentifierType, PlaybackState
 from music_assistant_models.player import DeviceInfo, PlayerMedia
 
-from music_assistant.constants import CONF_ENTRY_ENABLE_ICY_METADATA_HIDDEN, PlaybackMethod
+from music_assistant.constants import CONF_ENTRY_ENABLE_ICY_METADATA_HIDDEN
 from music_assistant.helpers.util import is_valid_mac_address
 from music_assistant.models.player_protocol import PlayableFormat, PlayerProtocol
 
@@ -104,9 +104,9 @@ class WamPlayer(PlayerProtocol):
         return True
 
     @property
-    def playback_methods(self) -> set[PlaybackMethod]:
-        """Return the playback methods, without track by track: it does not stop at a track end."""
-        return super().playback_methods - {PlaybackMethod.TRACK_BY_TRACK}
+    def fetches_files(self) -> bool:
+        """Return True: a track played on its own gets its exact length as a file."""
+        return True
 
     @property
     def ip_address(self) -> str:
