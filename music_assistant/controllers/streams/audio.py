@@ -378,6 +378,24 @@ def _snap_supported_rate_up(target: int, supported_sample_rates: list[int]) -> i
     return max(same_family) if same_family else max(supported_sample_rates)
 
 
+def _item_sample_rate(player: PlayerProtocol, streamdetails: StreamDetails) -> int:
+    """
+    Return the sample rate a single queue item is read in for a player.
+
+    :param player: The player the item is streamed to.
+    :param streamdetails: The stream details of the item.
+    """
+    supported_sample_rates = [sr for sr, _ in player.get_supported_sample_rates()]
+    # snap-down: pick the highest supported rate <= source. when the source rate
+    # is below every supported rate (e.g. 22 kHz content on a 44.1k-only player),
+    # fall back to the lowest supported rate instead of a hardcoded 48 kHz that
+    # the player may not actually support.
+    return max(
+        (r for r in supported_sample_rates if r <= streamdetails.audio_format.sample_rate),
+        default=min(supported_sample_rates),
+    )
+
+
 async def _continue_mix(head: bytes, mix: AsyncGenerator[bytes]) -> AsyncGenerator[bytes]:
     """
     Yield a boundary mix from where the outgoing stream stopped consuming it.
@@ -510,6 +528,8 @@ def _take_source_length(
     """
     Take the length ffmpeg read from the source where the item's own is missing or off.
 
+    A podcast episode takes it whenever it is longer than the listed one.
+
     :param streamdetails: The item's stream details.
     :param ffmpeg_proc: The process that has read the source's header.
     :param approximate_seek: Whether ffmpeg resumed the item by a seek by byte offset.
@@ -522,6 +542,13 @@ def _take_source_length(
         # an estimate is no precise length, so it is kept in whole seconds
         streamdetails.duration = int(probed) if ffmpeg_proc.duration_estimated else probed
         return ffmpeg_proc.duration_estimated
+    if streamdetails.media_type == MediaType.PODCAST_EPISODE:
+        # a feed lists an episode without the ads its host adds, so the audio that plays
+        # is longer than listed, and only the source tells by how much
+        length = int(probed) if ffmpeg_proc.duration_estimated else probed
+        if length > streamdetails.duration:
+            streamdetails.duration = length
+            return ffmpeg_proc.duration_estimated
     if (
         approximate_seek
         and probed
@@ -1805,44 +1832,36 @@ class StreamsAudio:
             is not the same as ``content_bit_depth`` once the internal PCM is widened for
             processing.
         """
-        content_type: ContentType = ContentType.try_parse(output_format_str)
-        player_supported_rates = player.get_supported_sample_rates()
-        supported_sample_rates = [sr for sr, _ in player_supported_rates]
-        if content_sample_rate in supported_sample_rates:
-            output_sample_rate = content_sample_rate
-        else:
-            output_sample_rate = max(supported_sample_rates)
-        # only consider bit depths that are actually paired with the chosen sample rate
-        bit_depths_for_rate = [
-            bd for (sr, bd) in player_supported_rates if sr == output_sample_rate
-        ]
-        output_bit_depth = min(content_bit_depth, max(bit_depths_for_rate, default=16))
-
-        if not content_type.is_lossless():
-            # no point in having a higher bit depth for lossy formats
-            output_bit_depth = 16
-            output_sample_rate = min(48000, output_sample_rate)
-        if media_type not in (MediaType.AUDIO_SOURCE, MediaType.FLOW_STREAM):
-            # content_bit_depth is the internal PCM depth (32 bit float once crossfade,
-            # normalization or DSP runs), so cap on the source instead: a 16 bit or lossy
-            # source stays 16 bit while a hi-res one keeps its own depth. Round up to a
-            # container width, which is what the encoders and content length headers assume.
-            source_container_bit_depth = (
-                16 if source_bit_depth <= 16 else 24 if source_bit_depth <= 24 else 32
-            )
-            output_bit_depth = min(output_bit_depth, source_container_bit_depth)
-        if output_format_str == "pcm":
-            content_type = ContentType.from_bit_depth(output_bit_depth)
-
-        output_channels_str = self._get_output_channels(player, player.protocol_id)
-        fmt = AudioFormat(
-            content_type=content_type,
-            sample_rate=output_sample_rate,
-            bit_depth=output_bit_depth,
-            channels=1 if output_channels_str != "stereo" else 2,
+        return self._output_format(
+            output_format_str,
+            player,
+            content_sample_rate,
+            content_bit_depth,
+            media_type,
+            source_bit_depth,
         )
-        fmt.bit_rate = get_bit_rate(fmt)
-        return fmt
+
+    def item_output_format(
+        self, output_codec: ContentType, player: PlayerProtocol, streamdetails: StreamDetails
+    ) -> AudioFormat:
+        """
+        Return the format a single queue item will be streamed to a player in.
+
+        For whoever needs it before the stream of the item is asked for.
+
+        :param output_codec: The codec the item is streamed in.
+        :param player: The player the audio is encoded for.
+        :param streamdetails: The stream details of the item.
+        """
+        return self._output_format(
+            output_codec.value,
+            player,
+            _item_sample_rate(player, streamdetails),
+            # the depth an item is processed in is never below that of its source
+            INTERNAL_PCM_FORMAT.bit_depth,
+            streamdetails.media_type,
+            bit_depth_of_source(streamdetails),
+        )
 
     async def select_pcm_format(
         self,
@@ -1869,15 +1888,7 @@ class StreamsAudio:
         """
         if streamdetails.media_type == MediaType.AUDIO_SOURCE:
             return self._select_audio_source_pcm_format(player, streamdetails)
-        supported_sample_rates = [sr for sr, _ in player.get_supported_sample_rates()]
-        # snap-down: pick the highest supported rate <= source. when the source rate
-        # is below every supported rate (e.g. 22 kHz content on a 44.1k-only player),
-        # fall back to the lowest supported rate instead of a hardcoded 48 kHz that
-        # the player may not actually support.
-        output_sample_rate = max(
-            (r for r in supported_sample_rates if r <= streamdetails.audio_format.sample_rate),
-            default=min(supported_sample_rates),
-        )
+        output_sample_rate = _item_sample_rate(player, streamdetails)
         content_type, bit_depth = self._pick_pcm_bit_depth(
             (player,),
             streamdetails,
@@ -5640,6 +5651,8 @@ class StreamsAudio:
                     duration_estimated = _take_source_length(
                         streamdetails, ffmpeg_proc, approximate_seek=approximate_seek
                     )
+                    if audio_buffer is not None and ffmpeg_proc.parsed_duration:
+                        audio_buffer.source_length_read = True
                     if (
                         audio_buffer is not None
                         # the length a provider reported for its own audio stands
@@ -6590,6 +6603,64 @@ class StreamsAudio:
             and self._resolve_player_dsp_config(protocol).enabled
             for output_player in output_players
         )
+
+    def _output_format(
+        self,
+        output_format_str: str,
+        player: PlayerProtocol,
+        content_sample_rate: int,
+        content_bit_depth: int,
+        media_type: MediaType,
+        source_bit_depth: int,
+    ) -> AudioFormat:
+        """
+        Return the format audio is encoded in for a player, see `get_output_format`.
+
+        :param output_format_str: The codec the player asked for.
+        :param player: The player the audio is encoded for.
+        :param content_sample_rate: Sample rate of the internal PCM being encoded.
+        :param content_bit_depth: Bit depth of the internal PCM being encoded.
+        :param media_type: Media type being streamed.
+        :param source_bit_depth: Bit depth of the source.
+        """
+        content_type: ContentType = ContentType.try_parse(output_format_str)
+        player_supported_rates = player.get_supported_sample_rates()
+        supported_sample_rates = [sr for sr, _ in player_supported_rates]
+        if content_sample_rate in supported_sample_rates:
+            output_sample_rate = content_sample_rate
+        else:
+            output_sample_rate = max(supported_sample_rates)
+        # only consider bit depths that are actually paired with the chosen sample rate
+        bit_depths_for_rate = [
+            bd for (sr, bd) in player_supported_rates if sr == output_sample_rate
+        ]
+        output_bit_depth = min(content_bit_depth, max(bit_depths_for_rate, default=16))
+
+        if not content_type.is_lossless():
+            # no point in having a higher bit depth for lossy formats
+            output_bit_depth = 16
+            output_sample_rate = min(48000, output_sample_rate)
+        if media_type not in (MediaType.AUDIO_SOURCE, MediaType.FLOW_STREAM):
+            # content_bit_depth is the internal PCM depth (32 bit float once crossfade,
+            # normalization or DSP runs), so cap on the source instead: a 16 bit or lossy
+            # source stays 16 bit while a hi-res one keeps its own depth. Round up to a
+            # container width, which is what the encoders and content length headers assume.
+            source_container_bit_depth = (
+                16 if source_bit_depth <= 16 else 24 if source_bit_depth <= 24 else 32
+            )
+            output_bit_depth = min(output_bit_depth, source_container_bit_depth)
+        if output_format_str == "pcm":
+            content_type = ContentType.from_bit_depth(output_bit_depth)
+
+        output_channels_str = self._get_output_channels(player, player.protocol_id)
+        fmt = AudioFormat(
+            content_type=content_type,
+            sample_rate=output_sample_rate,
+            bit_depth=output_bit_depth,
+            channels=1 if output_channels_str != "stereo" else 2,
+        )
+        fmt.bit_rate = get_bit_rate(fmt)
+        return fmt
 
     def _get_output_channels(self, player: PlayerProtocol | None, protocol_id: str) -> str:
         """

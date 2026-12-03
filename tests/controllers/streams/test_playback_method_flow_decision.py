@@ -37,6 +37,7 @@ def _controller(
     controller: Any = StreamsController.__new__(StreamsController)
     controller._base_url = "http://mass:8097"
     controller._boundary_mix_owners = {}
+    controller._lossy_sources = {}
     controller.mass = mass = MagicMock()
     controller.logger = MagicMock()
     player = MagicMock()

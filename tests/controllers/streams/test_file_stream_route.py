@@ -159,6 +159,7 @@ class _Rig:
         output_format: AudioFormat = WAV_16,
         filter_params: tuple[str, ...] = (),
         seek_position: int = 0,
+        media_type: MediaType = MediaType.TRACK,
     ) -> None:
         """
         Initialize the rig.
@@ -169,6 +170,7 @@ class _Rig:
         :param output_format: Format the player gets.
         :param filter_params: The filters of the player.
         :param seek_position: The position the queue item starts at.
+        :param media_type: The kind of media the queue item is.
         """
         self.pcm = pcm
         self.pcm_format = pcm_format
@@ -181,7 +183,7 @@ class _Rig:
             provider="local--1",
             item_id=ITEM_ID,
             audio_format=AudioFormat(content_type=ContentType.FLAC),
-            media_type=MediaType.TRACK,
+            media_type=media_type,
             stream_type=StreamType.LOCAL_FILE,
             path="/music/item1.flac",
             duration=duration,
@@ -202,6 +204,7 @@ class _Rig:
             fetches_files=True,
             requires_complete_files=False,
         )
+        self.player.get_supported_sample_rates.return_value = [(44100, 16), (48000, 24)]
         # the pacing arguments of every encode that was started
         self.pacing: list[list[str]] = []
 
@@ -213,10 +216,19 @@ class _Rig:
         ctrl._requested_item_ids.return_value = set()
         ctrl._release_abandoned_item_sources = AsyncMock()
         ctrl._file_streams = FileStreams()
+        ctrl._file_choices = {}
+        ctrl._lossy_sources = {}
         # bind the real methods: the mocked self would silently swallow them otherwise
         for name in (
+            "resolve_stream_url",
             "serves_as_file",
             "stream_url_serves_as_file",
+            "_can_be_file",
+            "_fades_into_next_item",
+            "_plays_again_with_its_mixes",
+            "_fits_in_file",
+            "_file_choice",
+            "_source_is_lossy",
             "_select_item_crossfade_mode",
             "_serve_file",
             "_send_file_part",
@@ -232,6 +244,7 @@ class _Rig:
         ctrl.mass.config.get_raw_core_config_value.return_value = 8
         ctrl.audio.select_pcm_format = AsyncMock(return_value=pcm_format)
         ctrl.audio.get_output_format = AsyncMock(return_value=output_format)
+        ctrl.audio.item_output_format.return_value = output_format
         ctrl.audio.fade_into_pending.return_value = False
         ctrl.audio.get_player_output_plan.return_value = MagicMock(
             filter_params=list(filter_params)
@@ -1772,6 +1785,33 @@ def test_what_is_served_as_a_file(rig: _Rig, change: Any, served_as_file: bool) 
     change(rig)
 
     assert rig.ctrl.serves_as_file(rig.player, rig.queue_item, ContentType.WAV) is served_as_file
+
+
+@pytest.mark.usefixtures("passthrough_encoder")
+@pytest.mark.parametrize(
+    "returns",
+    [
+        lambda rig: _repeat(rig, RepeatMode.ONE, crossfade=True),
+        lambda rig: _repeat(rig, RepeatMode.ALL, crossfade=True, items=2),
+    ],
+    ids=["repeat-one", "repeat-of-two"],
+)
+async def test_a_track_that_plays_again_in_its_session_gets_no_file_with_its_old_mixes(
+    rig: _Rig, returns: Any
+) -> None:
+    """What a request was answered with does not cover the next play of a track that repeats."""
+    rig.player.requires_content_length = False
+    await rig.decode()
+    first, _ = await rig.fetch()
+
+    # the queue starts to repeat with crossfade while the track plays as a file
+    returns(rig)
+    again, _ = await rig.fetch(method="HEAD")
+
+    assert first.headers["Accept-Ranges"] == "bytes"
+    assert again.content_length is None
+    assert again.headers["Accept-Ranges"] == "none"
+    assert not rig.ctrl.serves_as_file(rig.player, rig.queue_item, ContentType.WAV)
 
 
 @pytest.mark.parametrize(

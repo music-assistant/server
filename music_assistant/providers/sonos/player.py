@@ -1119,7 +1119,7 @@ class SonosPlayer(PlayerProtocol):
             return False
         if (queue_item := self.mass.player_queues.get_item(queue_id, queue_item_id)) is None:
             return False
-        return self.mass.streams.serves_as_file(self, queue_item, self.output_codec)
+        return self.mass.streams.serves_as_file(self, queue_item)
 
     def on_queue_position_served(self, queue_index: int, queue_item_id: str) -> None:
         """

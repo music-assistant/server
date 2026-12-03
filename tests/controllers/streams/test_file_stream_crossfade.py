@@ -192,6 +192,7 @@ class _Rig:
         audio.setup()
         audio.select_pcm_format = AsyncMock(return_value=pcm_format)  # type: ignore[method-assign]
         audio.get_output_format = AsyncMock(return_value=output_format)  # type: ignore[method-assign]
+        audio.item_output_format = MagicMock(return_value=output_format)  # type: ignore[method-assign]
         audio.get_player_output_plan = MagicMock(  # type: ignore[method-assign]
             return_value=MagicMock(filter_params=list(player_filters))
         )
@@ -210,9 +211,15 @@ class _Rig:
         ctrl._requested_item_ids.return_value = set()
         ctrl._release_abandoned_item_sources = AsyncMock()
         ctrl._file_streams = FileStreams()
+        ctrl._file_choices = {}
         # bind the real methods: the mocked self would silently swallow them otherwise
         for name in (
             "serves_as_file",
+            "_can_be_file",
+            "_fades_into_next_item",
+            "_plays_again_with_its_mixes",
+            "_fits_in_file",
+            "_file_choice",
             "_select_item_crossfade_mode",
             "_serve_file",
             "_send_file_part",

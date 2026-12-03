@@ -285,8 +285,8 @@ class PlayerProtocol(ABC):
         Return if the player is built around files rather than streams.
 
         Such a player wants to know the length of a track up front, and pauses, resumes and
-        seeks by asking for a part of it. It gets a track as a file where that is possible,
-        see `StreamsController.serves_as_file`.
+        seeks by asking for a part of it. It gets a track, a podcast episode or an audiobook
+        as a file where that is possible, see `StreamsController.serves_as_file`.
         """
         return False
 
@@ -399,22 +399,25 @@ class PlayerProtocol(ABC):
         return self.playback_quality_codecs.items() <= self.live_source_codecs.items()
 
     @final
-    def output_codec_for(
-        self, media_type: MediaType, station_is_lossy: bool = False
-    ) -> ContentType:
+    def output_codec_for(self, media_type: MediaType, source_is_lossy: bool = False) -> ContentType:
         """
         Return the codec the player is streamed a kind of media in.
 
-        A live source and a radio station follow a playback quality setting of their own,
-        anything else the playback quality of the player (see `output_codec`).
+        A live source and a radio station follow a playback quality setting of their own. A
+        podcast episode and an audiobook follow their source: one that is known to be lossy
+        is streamed in the compressed level, when the player has one. Anything else takes the
+        playback quality of the player (see `output_codec`).
 
         :param media_type: The type of the media to stream.
-        :param station_is_lossy: Whether the radio station is known to send lossy audio.
+        :param source_is_lossy: Whether the radio station, podcast episode or audiobook is
+            known to hold lossy audio.
         """
         if media_type == MediaType.AUDIO_SOURCE:
             return self._live_source_codec()
         if media_type == MediaType.RADIO:
-            return self._radio_codec(station_is_lossy)
+            return self._radio_codec(source_is_lossy)
+        if media_type in (MediaType.PODCAST_EPISODE, MediaType.AUDIOBOOK):
+            return self._codec_following_source(source_is_lossy)
         return self.output_codec
 
     @property
@@ -1983,11 +1986,19 @@ class PlayerProtocol(ABC):
             return codecs[PlaybackQuality(choice)]
         # following the station is the default, also for a stored value the protocol no
         # longer offers
-        if (
-            choice != SAME_AS_PLAYBACK_QUALITY
-            and station_is_lossy
-            and PlaybackQuality.COMPRESSED in codecs
-        ):
+        if choice != SAME_AS_PLAYBACK_QUALITY:
+            return self._codec_following_source(station_is_lossy)
+        return self.output_codec
+
+    @final
+    def _codec_following_source(self, source_is_lossy: bool) -> ContentType:
+        """
+        Return the codec the player is streamed media in that follows its source.
+
+        :param source_is_lossy: Whether the source is known to hold lossy audio.
+        """
+        codecs = self.playback_quality_codecs
+        if source_is_lossy and PlaybackQuality.COMPRESSED in codecs:
             return codecs[PlaybackQuality.COMPRESSED]
         return self.output_codec
 

@@ -100,7 +100,7 @@ from music_assistant.controllers.streams.constants import (
     FILE_HEAD_START,
     FLOW_STREAM_MAX_LEAD_OUT_SECONDS,
     ICY_WRITE_SIZE,
-    LOSSY_RADIO_CODECS,
+    LOSSY_SOURCE_CODECS,
     LOST_STREAM_GRACE,
     LOST_STREAM_POLL_SETTLE,
     OUTCOME_ONLY_NORMALIZATION_MODES,
@@ -113,15 +113,18 @@ from music_assistant.controllers.streams.constants import (
 from music_assistant.controllers.streams.errors import RadioStreamRefusedError
 from music_assistant.controllers.streams.file_stream import (
     FILE_CODECS,
+    FILE_MEDIA_TYPES,
     MAX_FILL_SECONDS,
     MAX_MIXED_FILES_PER_PLAYER,
     FileKey,
     FileStream,
     FileStreams,
     declared_frames,
+    fits_in_file,
     is_connected,
     parse_range,
     player_hangs_up,
+    source_length_is_known,
 )
 from music_assistant.controllers.streams.live_announcements import (
     LIVE_ANNOUNCEMENT_STREAM_PATH,
@@ -396,6 +399,10 @@ class StreamsController(CoreController):
         self._open_item_streams: dict[str, list[tuple[str, web.Request]]] = {}
         # The tracks that players fetch as a file
         self._file_streams = FileStreams()
+        # Per queue, the session and what it decided once for its items: whether the
+        # source of an item counts as lossy, and whether an item goes out as a file
+        self._lossy_sources: dict[str, tuple[str | None, dict[str, bool]]] = {}
+        self._file_choices: dict[str, tuple[str | None, dict[str, bool]]] = {}
         # Per queue, the session and the items whose GET requests ended in it since the
         # player last asked for another item, which that next request checks
         self._ended_item_streams: dict[str, tuple[str, set[str]]] = {}
@@ -857,11 +864,26 @@ class StreamsController(CoreController):
                 # that stream in the codec of the protocol that plays it
                 return url
             return media.uri
+        # Determine flow_mode based on the actual player's capabilities.
+        # This is done here (just-in-time) because the player's protocol determines this
+        flow_mode = (
+            protocol_player is not None
+            and protocol_player.flow_mode
+            and media.media_type not in (MediaType.RADIO, MediaType.AUDIO_SOURCE)
+        )
         if protocol_player is not None:
-            # a position-based url plays whatever the queue holds there once it is fetched,
-            # so it is not tied to the station of the item there now
-            station_is_lossy = queue_index is None and self._station_is_lossy(media)
-            output_codec = protocol_player.output_codec_for(media.media_type, station_is_lossy)
+            # the flow stream is not the stream of the item it starts with. A position-based
+            # url plays whatever the queue holds there once it is fetched, so it is not tied
+            # to the station there now. A podcast episode or audiobook there does set its
+            # codec: the player is told the codec of every item with its url
+            source_is_lossy = (
+                not flow_mode
+                and (queue_index is None or media.media_type != MediaType.RADIO)
+                and self._source_is_lossy(
+                    media.media_type, media.source_id, media.queue_item_id, media.queue_session_id
+                )
+            )
+            output_codec = protocol_player.output_codec_for(media.media_type, source_is_lossy)
         else:
             output_codec = ContentType.FLAC
         fmt = output_codec.value
@@ -881,13 +903,6 @@ class StreamsController(CoreController):
         if not session_id or not queue_item_id:
             raise InvalidDataError("Can not resolve stream URL: Invalid PlayerMedia data")
         queue_id = media.source_id
-        # Determine flow_mode based on the actual player's capabilities.
-        # This is done here (just-in-time) because the player's protocol determines this
-        flow_mode = (
-            protocol_player is not None
-            and protocol_player.flow_mode
-            and media.media_type not in (MediaType.RADIO, MediaType.AUDIO_SOURCE)
-        )
         if queue_index is not None and not flow_mode:
             return (
                 f"{self.base_url}/single/{session_id}/{queue_id}/pos/{queue_index}"
@@ -957,55 +972,53 @@ class StreamsController(CoreController):
         return self.mass.player_queues.restart_lost_flow_stream(queue_id, session_id)
 
     def serves_as_file(
-        self, player: PlayerProtocol, queue_item: QueueItem, output_codec: ContentType
+        self,
+        player: PlayerProtocol,
+        queue_item: QueueItem,
+        output_codec: ContentType | None = None,
+        requested_format: AudioFormat | None = None,
     ) -> bool:
         """
         Return whether the single item stream of a queue item is served to a player as a file.
 
         A file has a declared length and answers requests for a part of it, so the player
-        can pause, resume and seek by itself.
+        can pause, resume and seek by itself. What the first request for the audio of an
+        item is answered with stands for the rest of the playback session of its queue.
 
         :param player: The player that fetches the stream.
         :param queue_item: The queue item the stream carries.
-        :param output_codec: The codec the stream is encoded in for the player.
+        :param output_codec: The codec the stream is encoded in for the player, None for
+            the codec the item is streamed in to it.
+        :param requested_format: The format a request for the audio of the item is answered
+            in, for the route that answers it. Whoever asks without one, before that request,
+            gets the answer from what is known of the item then.
         """
-        if not (
-            player.fetches_files
-            and output_codec in FILE_CODECS
-            and queue_item.media_type == MediaType.TRACK
-            and queue_item.duration
-            and queue_item.extra_attributes.get("playback_speed", 1.0) == 1.0
-            and (queue := self.mass.player_queues.get(queue_item.queue_id))
-        ):
+        if not (player.fetches_files and queue_item.media_type in FILE_MEDIA_TYPES):
             return False
-        # an overlay is mixed into the stream as it plays, and is made only once
-        if overlay_mixed_in(queue, queue_item, flow_mode=False):
-            return False
-        # a track that comes around again while its file is kept would get that file again,
-        # with the mixes of the play before in it
-        returns_soon = queue.repeat_mode == RepeatMode.ONE or (
-            queue.repeat_mode == RepeatMode.ALL and queue.items <= MAX_MIXED_FILES_PER_PLAYER
-        )
-        if returns_soon and (
-            self.get_crossfade_mode(queue) != CrossfadeMode.DISABLED
-            or self.audio.fade_into_pending(queue.queue_id, queue_item.queue_item_id)
-        ):
-            return False
-        # a file with a mix ends where the mix takes over, short of the size it declared
-        if player.requires_complete_files and (
-            self.audio.fade_into_pending(queue.queue_id, queue_item.queue_item_id)
-            or (
-                PlayerFeature.GAPLESS_PLAYBACK in player.supported_features
-                and self.get_crossfade_mode(queue) != CrossfadeMode.DISABLED
+        if output_codec is None:
+            source_is_lossy = self._source_is_lossy(
+                queue_item.media_type, queue_item.queue_id, queue_item.queue_item_id, None
             )
+            output_codec = player.output_codec_for(queue_item.media_type, source_is_lossy)
+        if output_codec not in FILE_CODECS or not (
+            queue := self.mass.player_queues.get(queue_item.queue_id)
         ):
             return False
-        streamdetails = queue_item.streamdetails
-        return streamdetails is None or (
-            streamdetails.allow_seek
-            and not streamdetails.fade_in
-            and streamdetails.tail_overlap is None
-        )
+        if self._plays_again_with_its_mixes(queue, queue_item):
+            # asked every time: the item plays again within the session its answer stands for
+            choice = False
+        else:
+            stored = self._file_choice(queue.queue_id, queue_item.queue_item_id)
+            if stored is not None:
+                return stored
+            choice = self._can_be_file(player, queue, queue_item) and self._fits_in_file(
+                player, queue_item, output_codec, requested_format
+            )
+        if requested_format is not None:
+            session_id = self.mass.player_queues.queue_data(queue.queue_id).session_id
+            choices = _session_choices(self._file_choices, queue.queue_id, session_id, session_id)
+            choices[queue_item.queue_item_id] = choice
+        return choice
 
     def stream_url_serves_as_file(self, stream_url: str) -> bool:
         """
@@ -1270,7 +1283,13 @@ class StreamsController(CoreController):
                 "Content-Type": get_mime_type(output_format.output_format_str),
             }
 
-            if self.serves_as_file(player, queue_item, output_format.content_type):
+            if self.serves_as_file(
+                player,
+                queue_item,
+                output_format.content_type,
+                # a probe settles nothing: the source of the item may not be open yet
+                requested_format=output_format if request.method == "GET" else None,
+            ):
                 return await self._serve_file(
                     request,
                     queue,
@@ -2723,6 +2742,11 @@ class StreamsController(CoreController):
         # kept under the id the url names: the protocol that renders it can change in between
         url_player_id = request.match_info["player_id"]
         file = self._file_streams.get(url_player_id, key)
+        if file is not None and file.output_format.content_type != output_format.content_type:
+            # a url names the codec of its file: the item was fetched in another one before,
+            # by a url that was made for another item at its position or before it was loaded
+            file.close()
+            file = None
         requested_again = file is not None
         if file is None:
             frames = declared_frames(queue_item, output_format.sample_rate)
@@ -3541,15 +3565,41 @@ class StreamsController(CoreController):
         """Answer the CORS preflight a browser may send ahead of a probe."""
         return web.Response(status=204, headers=_INFO_CORS_HEADERS)
 
-    def _station_is_lossy(self, media: PlayerMedia) -> bool:
+    def _source_is_lossy(
+        self,
+        media_type: MediaType,
+        queue_id: str | None,
+        queue_item_id: str | None,
+        session_id: str | None,
+    ) -> bool:
         """
-        Return whether the media is a radio station of a queue that is known to send lossy audio.
+        Return whether an item of a queue follows its source and is known to hold lossy audio.
 
-        :param media: The media to stream.
+        A radio station, a podcast episode and an audiobook follow their source. What the
+        stream details of an item say when it is first asked about in a playback session
+        stands for the rest of that session, so the item keeps the codec, and with it the
+        stream url, a player got.
+
+        :param media_type: The type of the media to stream.
+        :param queue_id: The queue the item is on, if it is on one.
+        :param queue_item_id: The queue item, if the media is one.
+        :param session_id: The playback session the item is streamed in, None for the one
+            its queue plays in now.
         """
-        if media.media_type != MediaType.RADIO or not media.source_id or not media.queue_item_id:
+        if (
+            media_type not in (MediaType.RADIO, MediaType.PODCAST_EPISODE, MediaType.AUDIOBOOK)
+            or not queue_id
+            or not queue_item_id
+        ):
             return False
-        queue_item = self.mass.player_queues.get_item(media.source_id, media.queue_item_id)
+        queue_data = self.mass.player_queues.queue_data_or_none(queue_id)
+        current_session_id = queue_data.session_id if queue_data is not None else None
+        known = _session_choices(
+            self._lossy_sources, queue_id, session_id or current_session_id, current_session_id
+        )
+        if (is_lossy := known.get(queue_item_id)) is not None:
+            return is_lossy
+        queue_item = self.mass.player_queues.get_item(queue_id, queue_item_id)
         # the stream details of an item are loaded once it starts or is up next; an item
         # that starts has been probed by then, so the codec it really sends is known
         if queue_item is None or queue_item.streamdetails is None:
@@ -3560,7 +3610,132 @@ class StreamsController(CoreController):
             if audio_format.codec_type != ContentType.UNKNOWN
             else audio_format.content_type
         )
-        return codec in LOSSY_RADIO_CODECS
+        is_lossy = known[queue_item_id] = codec in LOSSY_SOURCE_CODECS
+        return is_lossy
+
+    def _can_be_file(
+        self, player: PlayerProtocol, queue: PlayerQueue, queue_item: QueueItem
+    ) -> bool:
+        """
+        Return whether the audio of a queue item can be cut into a file for a player.
+
+        :param player: The player that fetches the stream.
+        :param queue: The queue the item plays on.
+        :param queue_item: The queue item the stream carries.
+        """
+        if not queue_item.duration or queue_item.extra_attributes.get("playback_speed", 1.0) != 1.0:
+            return False
+        # an overlay is mixed into the stream as it plays, and is made only once
+        if overlay_mixed_in(queue, queue_item, flow_mode=False):
+            return False
+        # the duration a feed lists for an episode leaves out the ads its host adds: the
+        # length to declare is only known once its source told how long its audio is
+        if queue_item.media_type == MediaType.PODCAST_EPISODE and not source_length_is_known(
+            queue_item
+        ):
+            return False
+        # a file with a mix ends where the mix takes over, short of the size it declared
+        if player.requires_complete_files and (
+            self.audio.fade_into_pending(queue.queue_id, queue_item.queue_item_id)
+            or (
+                PlayerFeature.GAPLESS_PLAYBACK in player.supported_features
+                and self._fades_into_next_item(queue, queue_item)
+            )
+        ):
+            return False
+        streamdetails = queue_item.streamdetails
+        return streamdetails is None or (
+            streamdetails.allow_seek
+            and not streamdetails.fade_in
+            and streamdetails.tail_overlap is None
+        )
+
+    def _fades_into_next_item(self, queue: PlayerQueue, queue_item: QueueItem) -> bool:
+        """
+        Return whether a queue item mixes its end into the item after it, which only a track does.
+
+        :param queue: The queue the item plays on.
+        :param queue_item: The queue item.
+        """
+        return (
+            queue_item.media_type == MediaType.TRACK
+            and self.get_crossfade_mode(queue) != CrossfadeMode.DISABLED
+        )
+
+    def _plays_again_with_its_mixes(self, queue: PlayerQueue, queue_item: QueueItem) -> bool:
+        """
+        Return whether a queue item comes around again while the file of its play before is kept.
+
+        It would get that file again, with the mixes of the play before in it.
+
+        :param queue: The queue the item plays on.
+        :param queue_item: The queue item.
+        """
+        returns_soon = queue.repeat_mode == RepeatMode.ONE or (
+            queue.repeat_mode == RepeatMode.ALL and queue.items <= MAX_MIXED_FILES_PER_PLAYER
+        )
+        return returns_soon and (
+            self._fades_into_next_item(queue, queue_item)
+            or self.audio.fade_into_pending(queue.queue_id, queue_item.queue_item_id)
+        )
+
+    def _fits_in_file(
+        self,
+        player: PlayerProtocol,
+        queue_item: QueueItem,
+        output_codec: ContentType,
+        requested_format: AudioFormat | None,
+    ) -> bool:
+        """
+        Return whether a file in the format a queue item is sent in can hold its audio.
+
+        :param player: The player that fetches the stream.
+        :param queue_item: The queue item, with a known duration.
+        :param output_codec: The codec the stream is encoded in for the player.
+        :param requested_format: The format a request for the item is answered in. Without
+            one the format the item will be sent in is taken, and the largest format the
+            player takes for an item whose stream details are not loaded yet.
+        """
+        if output_codec != ContentType.WAV:
+            return True
+        assert queue_item.duration is not None
+        streamdetails = queue_item.streamdetails
+        if requested_format is not None:
+            output_format = requested_format
+        elif streamdetails is not None:
+            output_format = self.audio.item_output_format(output_codec, player, streamdetails)
+        else:
+            sample_rate, bit_depth = max(
+                player.get_supported_sample_rates(),
+                key=lambda rate: rate[0] * pcm_container_bit_depth(rate[1]),
+            )
+            output_format = AudioFormat(
+                content_type=output_codec,
+                sample_rate=sample_rate,
+                bit_depth=pcm_container_bit_depth(bit_depth),
+            )
+        if streamdetails is None:
+            # all that is known of the item is the duration it lists
+            frames = round((queue_item.duration + 1) * output_format.sample_rate)
+        else:
+            frames = declared_frames(queue_item, output_format.sample_rate)
+        return fits_in_file(frames, output_format)
+
+    def _file_choice(self, queue_id: str, queue_item_id: str) -> bool | None:
+        """
+        Return whether a request for a queue item was answered as a file, if one was answered.
+
+        :param queue_id: The queue the item is on.
+        :param queue_item_id: The queue item.
+        :return: The choice made in the playback session the queue plays in now, None when no
+            request for the item was answered in it.
+        """
+        record = self._file_choices.get(queue_id)
+        if record is None or queue_item_id not in record[1]:
+            return None
+        if record[0] != self.mass.player_queues.queue_data(queue_id).session_id:
+            return None
+        return record[1][queue_item_id]
 
     @staticmethod
     def _set_required(
@@ -3680,6 +3855,32 @@ def _is_valid_publish_ip(value: ConfigValueType) -> bool:
     except ValueError:
         return False
     return True
+
+
+def _session_choices(
+    choices: dict[str, tuple[str | None, dict[str, bool]]],
+    queue_id: str,
+    session_id: str | None,
+    current_session_id: str | None,
+) -> dict[str, bool]:
+    """
+    Return what a playback session decided once for the items of its queue, by item id.
+
+    Only the session a queue plays in now takes the place of the one before it: what is
+    decided for any other session is not kept.
+
+    :param choices: What the sessions decided, by queue.
+    :param queue_id: The queue.
+    :param session_id: The playback session.
+    :param current_session_id: The playback session the queue plays in now.
+    """
+    record = choices.get(queue_id)
+    if record is not None and record[0] == session_id:
+        return record[1]
+    if session_id != current_session_id:
+        return {}
+    choices[queue_id] = (session_id, {})
+    return choices[queue_id][1]
 
 
 def _request_queue_item_id(request: web.Request) -> str:

@@ -210,6 +210,8 @@ class AudioBuffer:
         # seconds of audio the whole item has, as an earlier stream measured or its source
         # reports, once the source has been opened and when that length can be trusted
         self.source_duration: float | None = None
+        # whether ffmpeg read a length from the source, be it one it estimated
+        self.source_length_read = False
 
     # -- Properties --
 

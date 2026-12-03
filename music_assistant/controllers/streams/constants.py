@@ -308,9 +308,9 @@ CACHE_PROVIDER: Final[str] = "audio"
 CACHE_CATEGORY_NO_TRACK_MATCH: Final[int] = 101
 NO_TRACK_MATCH_EXPIRATION: Final[int] = 24 * 3600
 
-# The codecs a radio station is known to send lossy audio in. A container that can also
-# hold lossless audio (Ogg, MP4) is none of them.
-LOSSY_RADIO_CODECS: Final[frozenset[ContentType]] = frozenset(
+# The codecs a radio station, podcast episode or audiobook is known to hold lossy audio
+# in. A container that can also hold lossless audio (Ogg, MP4) is none of them.
+LOSSY_SOURCE_CODECS: Final[frozenset[ContentType]] = frozenset(
     {
         ContentType.MP3,
         ContentType.MPEG,

@@ -196,7 +196,7 @@ def test_live_sources_follow_the_playback_quality_where_every_level_fits(
 
 
 @pytest.mark.parametrize(
-    ("protocol_class", "radio", "station_is_lossy", "codec"),
+    ("protocol_class", "radio", "source_is_lossy", "codec"),
     [
         # following the station, the default
         (PlayerProtocol, None, True, ContentType.MP3),
@@ -216,13 +216,39 @@ def test_live_sources_follow_the_playback_quality_where_every_level_fits(
 def test_radio_codec_follows_the_setting_for_radio(
     protocol_class: type[PlayerProtocol],
     radio: str | None,
-    station_is_lossy: bool,
+    source_is_lossy: bool,
     codec: ContentType,
 ) -> None:
     """A radio station is streamed in the codec the setting for radio picks for it."""
     protocol = _protocol(protocol_class, None, {CONF_RADIO_PLAYBACK_QUALITY: radio})
 
-    assert protocol.output_codec_for(MediaType.RADIO, station_is_lossy) == codec
+    assert protocol.output_codec_for(MediaType.RADIO, source_is_lossy) == codec
+
+
+@pytest.mark.parametrize("media_type", [MediaType.PODCAST_EPISODE, MediaType.AUDIOBOOK])
+@pytest.mark.parametrize(
+    ("protocol_class", "playback", "source_is_lossy", "codec"),
+    [
+        (PlayerProtocol, "lossless_compressed", True, ContentType.MP3),
+        (PlayerProtocol, "lossless_compressed", False, ContentType.FLAC),
+        (PlayerProtocol, "lossless_uncompressed", True, ContentType.MP3),
+        (PlayerProtocol, "lossless_uncompressed", False, ContentType.WAV),
+        (_LossyOnlyProtocol, "lossless_uncompressed", True, ContentType.AAC),
+        # a protocol without a compressed level plays every source in its playback quality
+        (_LosslessOnlyProtocol, "lossless_compressed", True, ContentType.FLAC),
+    ],
+)
+def test_episode_and_audiobook_codec_follows_the_source(
+    media_type: MediaType,
+    protocol_class: type[PlayerProtocol],
+    playback: str,
+    source_is_lossy: bool,
+    codec: ContentType,
+) -> None:
+    """A podcast episode or audiobook is streamed compressed when its source is lossy."""
+    protocol = _protocol(protocol_class, playback, {CONF_RADIO_PLAYBACK_QUALITY: "compressed"})
+
+    assert protocol.output_codec_for(media_type, source_is_lossy) == codec
 
 
 def test_other_media_takes_the_playback_quality() -> None:
@@ -236,7 +262,7 @@ def test_other_media_takes_the_playback_quality() -> None:
         },
     )
 
-    assert protocol.output_codec_for(MediaType.TRACK, station_is_lossy=True) == ContentType.FLAC
+    assert protocol.output_codec_for(MediaType.TRACK, source_is_lossy=True) == ContentType.FLAC
 
 
 def _protocol(
