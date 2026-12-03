@@ -2,13 +2,20 @@
 
 from __future__ import annotations
 
+from functools import partial
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import pytest
 from aiohttp import HttpVersion, HttpVersion10, HttpVersion11, web
 from aiohttp.test_utils import make_mocked_request
-from music_assistant_models.enums import ContentType, CrossfadeMode, MediaType, StreamType
+from music_assistant_models.enums import (
+    ContentType,
+    CrossfadeMode,
+    MediaType,
+    PlaybackState,
+    StreamType,
+)
 from music_assistant_models.media_items import AudioFormat
 from music_assistant_models.queue_item import QueueItem
 from music_assistant_models.streamdetails import StreamDetails
@@ -190,13 +197,31 @@ async def test_a_flow_stream_gets_the_placeholder_length() -> None:
 async def test_the_connection_closes_when_the_audio_ends_short_of_the_length(
     fixed_content_length: bool,
 ) -> None:
-    """A player given a length the track never reaches is not left waiting for the rest."""
-    ctrl = _controller(_queue_item(duration=180), fixed_content_length)
+    """
+    A player given a length the track never reaches is not left waiting for the rest.
+
+    The connection closes once the player played the item out, after the route's cleanup.
+    """
+    queue_item = _queue_item(duration=180)
+    ctrl = _controller(queue_item, fixed_content_length)
+    cleaned_up_before_close: list[bool] = []
+    if fixed_content_length:
+        queue = ctrl.mass.player_queues.queue_data.return_value.queue
+        queue.state = PlaybackState.PLAYING
+        queue.current_item = queue_item
+        ctrl._item_played_out = partial(StreamsController._item_played_out, ctrl)
+
+        async def _finish_item_stream(*args: Any) -> None:
+            cleaned_up_before_close.append(ctrl._ended_item_ids.return_value.add.called)
+            await StreamsController._finish_item_stream(ctrl, *args)
+
+        ctrl._finish_item_stream = _finish_item_stream
 
     resp = await _stream_item(ctrl)
 
     assert resp.content_length == (PLACEHOLDER_LENGTH if fixed_content_length else None)
     assert resp.keep_alive is not fixed_content_length
+    assert cleaned_up_before_close == ([True] if fixed_content_length else [])
 
 
 @pytest.mark.parametrize("serve", [_serve_item, _serve_flow], ids=["item", "flow"])
