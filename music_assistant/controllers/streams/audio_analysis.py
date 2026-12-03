@@ -50,6 +50,7 @@ from music_assistant.controllers.streams.constants import (
     AA_TABLE_ANALYSIS,
     AA_TABLE_FAILURES,
     AA_TABLE_RELATIONS,
+    AA_TABLE_SETTINGS,
 )
 from music_assistant.controllers.streams.stream_sources import rank_provider_mappings
 from music_assistant.helpers.api import api_command
@@ -118,13 +119,16 @@ _CANDIDATE_TRACKS_TABLE = "candidate_tracks"
 _CANDIDATE_KEYS_BATCH_SIZE = 5000
 # Item ids per audio-metadata lookup query, well below SQLite's bound-variable limit.
 _AUDIO_METADATA_BATCH_SIZE = 500
-# Values a provider or media type mean of the loudness needs before it is used as an estimate.
+# Items a provider or media type estimate of the loudness needs in its sample.
 RELATED_LOUDNESS_MIN_MEASUREMENTS = 20
-# Seconds before the provider and media type means of the loudness are read again; they
-# take a scan of the analysis table and barely move.
-LOUDNESS_MEANS_CACHE_SECONDS = 3600
 # Joined analysis rows the estimate from related items reads at most (about three per item).
 RELATED_LOUDNESS_MAX_ROWS = 200
+# Relation rows the estimate walks at most: many played items have no value, and a provider
+# or media type has a relation row for every item played from it.
+RELATED_LOUDNESS_MAX_RELATIONS = 2000
+# Key in the analysis settings table, set once the provider and media type relations of the
+# items measured before they were recorded have been written.
+RELATED_LOUDNESS_SEEDED_KEY = "related_loudness_seeded"
 
 LOGGER = logging.getLogger(f"{MASS_LOGGER_NAME}.audio_analysis")
 
@@ -365,9 +369,6 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
         self._live_sources: dict[str, _LiveSourceAnalysis] = {}
         # Radio sessions by station uri, from their start until their last buffer ends.
         self._radio_analyses: dict[str, _RadioAnalysis] = {}
-        # Per media type: monotonic time of the lookup, and per stored provider key the
-        # number of items with a loudness value and their mean.
-        self._loudness_means: dict[MediaType, tuple[float, dict[str, tuple[int, float]]]] = {}
 
     def setup(self) -> None:
         """Register the nightly background scan task."""
@@ -1154,7 +1155,7 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
         media_item: PlayableMediaItemType | None,
     ) -> None:
         """
-        Remember in the background which album, artists or podcast a streamed item belongs to.
+        Remember in the background which items a streamed item belongs to.
 
         Returns at once and never raises; see set_related_items.
 
@@ -1171,10 +1172,11 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
         media_item: PlayableMediaItemType | None,
     ) -> None:
         """
-        Remember which album, artists or podcast a streamed track or podcast episode belongs to.
+        Remember which items a streamed item belongs to.
 
+        Every item belongs to its provider and its media type; a track also to its album
+        and artists, a podcast episode to its podcast, when the media item carries them.
         Used for the loudness estimate of related items (see get_related_loudness).
-        Other media types, and relations the media item does not carry, are ignored.
 
         :param streamdetails: The stream details of the item.
         :param media_item: The media item the stream details were made for.
@@ -1194,11 +1196,10 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
                 "related_provider": related_provider,
             }
             for relation, related_item_id, related_provider in self._related_item_keys(
-                media_type, media_item
+                item_key, media_item
             )
         ]
-        if rows:
-            await self.database.upsert_many(AA_TABLE_RELATIONS, rows)
+        await self.database.upsert_many(AA_TABLE_RELATIONS, rows)
 
     async def get_related_loudness(
         self,
@@ -1210,11 +1211,9 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
 
         Meant for an item without a loudness value of its own. The first available basis
         wins: the other tracks of its album, the tracks of its artists, the other episodes
-        of its podcast, the items of the same provider, all items of its media type. A
-        related estimate is the mean of a sample of at most RELATED_LOUDNESS_MAX_ROWS
-        stored values. The last two need RELATED_LOUDNESS_MIN_MEASUREMENTS values and come
-        from memory only: they are read in the background, so a lookup soon after a start
-        goes without them, and they are refreshed every LOUDNESS_MEANS_CACHE_SECONDS.
+        of its podcast, the other items of its provider, all other items of its media type.
+        An estimate is the mean of a sample of at most RELATED_LOUDNESS_MAX_ROWS stored
+        values; the last two need RELATED_LOUDNESS_MIN_MEASUREMENTS items in it.
 
         :param streamdetails: The stream details of the item.
         :param media_item: The media item the stream details were made for.
@@ -1224,24 +1223,59 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
             return None
         if (item_key := self._stream_item_key(streamdetails)) is None:
             return None
-        related_keys = self._related_item_keys(item_key[0], media_item)
-        for basis in (
-            RelatedLoudnessBasis.ALBUM,
-            RelatedLoudnessBasis.ARTIST,
-            RelatedLoudnessBasis.PODCAST,
+        related_keys = self._related_item_keys(item_key, media_item)
+        for basis, min_items in (
+            (RelatedLoudnessBasis.ALBUM, 1),
+            (RelatedLoudnessBasis.ARTIST, 1),
+            (RelatedLoudnessBasis.PODCAST, 1),
+            (RelatedLoudnessBasis.PROVIDER, RELATED_LOUDNESS_MIN_MEASUREMENTS),
+            (RelatedLoudnessBasis.MEDIA_TYPE, RELATED_LOUDNESS_MIN_MEASUREMENTS),
         ):
             keys = [(key[1], key[2]) for key in related_keys if key[0] == basis]
-            if keys and (estimate := await self._get_related_items_loudness(item_key, basis, keys)):
+            if not keys:
+                continue
+            estimate = await self._get_related_items_loudness(item_key, basis, keys)
+            if estimate is not None and estimate.sample_count >= min_items:
                 return estimate
-        means = self._cached_loudness_means(item_key[0])
-        count, mean = means.get(item_key[2], (0, 0.0))
-        if count >= RELATED_LOUDNESS_MIN_MEASUREMENTS:
-            return RelatedLoudness(mean, RelatedLoudnessBasis.PROVIDER, count)
-        total = sum(count for count, _ in means.values())
-        if total >= RELATED_LOUDNESS_MIN_MEASUREMENTS:
-            loudness = sum(count * mean for count, mean in means.values()) / total
-            return RelatedLoudness(loudness, RelatedLoudnessBasis.MEDIA_TYPE, total)
         return None
+
+    async def seed_related_loudness(self) -> None:
+        """
+        Record the provider and media type relations of the items measured so far, once.
+
+        Never raises: a seed that fails is logged, and the relations then fill by playing.
+        """
+        if not self._database_ready:
+            return
+        try:
+            if await self.database.get_row(AA_TABLE_SETTINGS, {"key": RELATED_LOUDNESS_SEEDED_KEY}):
+                return
+            domain_params = {
+                f"domain{i}": domain for i, domain in enumerate(LOUDNESS_PROVIDER_PRIORITY)
+            }
+            # reads only the unique index of the analysis table, never its rows
+            await self.database.execute(
+                f"INSERT OR IGNORE INTO {AA_TABLE_RELATIONS}"
+                "(media_type, item_id, provider, relation, related_item_id, related_provider) "
+                "WITH items AS (SELECT DISTINCT media_type, item_id, provider "
+                f"FROM {AA_TABLE_ANALYSIS} WHERE aa_provider_domain IN "
+                f"({','.join(f':{name}' for name in domain_params)})) "
+                "SELECT media_type, item_id, provider, :provider_relation, media_type, provider "
+                "FROM items UNION ALL "
+                "SELECT media_type, item_id, provider, :media_type_relation, media_type, '' "
+                "FROM items",
+                {
+                    **domain_params,
+                    "provider_relation": RelatedLoudnessBasis.PROVIDER.value,
+                    "media_type_relation": RelatedLoudnessBasis.MEDIA_TYPE.value,
+                },
+            )
+            await self.database.insert_or_replace(
+                AA_TABLE_SETTINGS,
+                {"key": RELATED_LOUDNESS_SEEDED_KEY, "value": "1", "type": "str"},
+            )
+        except Exception as err:  # noqa: BLE001 - a failed seed only means the relations fill by playing
+            self.logger.warning("Could not record the relations of measured items: %s", err)
 
     async def get_extra_data_for_album_tracks(
         self,
@@ -2504,14 +2538,15 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
         return streamdetails.media_type, streamdetails.item_id, prov_key
 
     def _related_item_keys(
-        self, media_type: MediaType, media_item: PlayableMediaItemType | None
+        self, item_key: tuple[MediaType, str, str], media_item: PlayableMediaItemType | None
     ) -> list[tuple[RelatedLoudnessBasis, str, str]]:
         """
         Return the relation, item id and provider key of each item the given item belongs to.
 
-        :param media_type: The media type the item streams as.
-        :param media_item: The media item to read the relations from.
+        :param item_key: Media type, item id and provider key of the item as it streams.
+        :param media_item: The media item to read the album, artists or podcast from.
         """
+        media_type, _, provider = item_key
         related: list[tuple[RelatedLoudnessBasis, Any]] = []
         if media_type == MediaType.TRACK and isinstance(media_item, Track):
             if media_item.album is not None:
@@ -2529,6 +2564,9 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
                 prov_key = self._analysis_provider_key(item.provider)
             if prov_key is not None and item.item_id:
                 keys.append((relation, item.item_id, prov_key))
+        # both carry the media type, so a provider estimate never mixes media types
+        keys.append((RelatedLoudnessBasis.PROVIDER, media_type.value, provider))
+        keys.append((RelatedLoudnessBasis.MEDIA_TYPE, media_type.value, ""))
         return keys
 
     async def _get_related_items_loudness(
@@ -2558,21 +2596,23 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
             params[f"related_prov{index}"] = related_provider
             related_values.append(f"(:related_id{index}, :related_prov{index})")
         domain_params = {f"domain{i}": domain for i, domain in enumerate(domains)}
+        # both limits bound the work: the relation rows walked (many have no value) and
+        # the joined rows read; a sample is enough for a mean
         rows = await self.database.get_rows_from_query(
             "SELECT DISTINCT a.media_type, a.item_id, a.provider, a.aa_provider_domain, "
             "json_extract(a.header, '$.loudness_integrated') AS loudness "
-            f"FROM {AA_TABLE_RELATIONS} r JOIN {AA_TABLE_ANALYSIS} a "
+            f"FROM (SELECT media_type, item_id, provider FROM {AA_TABLE_RELATIONS} "
+            # a row value IN keeps the walk on the related index for several artists
+            "WHERE relation = :relation AND (related_item_id, related_provider) "
+            f"IN (VALUES {', '.join(related_values)}) "
+            "AND NOT (media_type = :media_type AND item_id = :item_id "
+            f"AND provider = :provider) LIMIT {RELATED_LOUDNESS_MAX_RELATIONS}) r "
+            f"JOIN {AA_TABLE_ANALYSIS} a "
             "ON a.media_type = r.media_type AND a.item_id = r.item_id "
             "AND a.provider = r.provider "
-            # a row value IN keeps the lookup on the related index for several artists
-            "WHERE r.relation = :relation AND (r.related_item_id, r.related_provider) "
-            f"IN (VALUES {', '.join(related_values)}) "
-            "AND NOT (r.media_type = :media_type AND r.item_id = :item_id "
-            "AND r.provider = :provider) "
-            f"AND a.aa_provider_domain IN ({','.join(f':{name}' for name in domain_params)}) "
+            f"WHERE a.aa_provider_domain IN ({','.join(f':{name}' for name in domain_params)}) "
             "AND json_valid(a.header)",
             {**params, **domain_params},
-            # a sample is enough, and the limit lets the query stop early for a big artist
             limit=RELATED_LOUDNESS_MAX_ROWS,
         )
         values: dict[tuple[str, str, str], tuple[int, float]] = {}
@@ -2587,53 +2627,6 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
             return None
         loudness = sum(value for _, value in values.values()) / len(values)
         return RelatedLoudness(loudness, relation, len(values))
-
-    def _cached_loudness_means(self, media_type: MediaType) -> dict[str, tuple[int, float]]:
-        """
-        Return the loudness means of a media type per stored provider key, from memory.
-
-        Starts a background refresh when they are missing or older than the cache time;
-        until it ends the previous means, or none, are returned.
-
-        :param media_type: The media type to return the means of.
-        :returns: Per provider key the number of items with a loudness, and their mean.
-        """
-        cached = self._loudness_means.get(media_type)
-        if cached is None or time.monotonic() - cached[0] >= LOUDNESS_MEANS_CACHE_SECONDS:
-            self.mass.create_task(
-                self._refresh_loudness_means(media_type),
-                task_id=f"audio_analysis_loudness_means_{media_type.value}",
-            )
-        return cached[1] if cached else {}
-
-    async def _refresh_loudness_means(self, media_type: MediaType) -> None:
-        """
-        Read the loudness means of a media type per stored provider key into memory.
-
-        :param media_type: The media type to read the means of.
-        """
-        means: dict[str, tuple[int, float]] = {}
-        if domains := self._loudness_domains():
-            domain_params = {f"domain{i}": domain for i, domain in enumerate(domains)}
-            priority_order = " ".join(
-                f"WHEN :{name} THEN {i}" for i, name in enumerate(domain_params)
-            )
-            # one value per item: the first loudness domain that has one
-            rows = await self.database.get_rows_from_query(
-                "SELECT provider, COUNT(*) AS count, AVG(loudness) AS mean FROM ("
-                "SELECT provider, json_extract(header, '$.loudness_integrated') AS loudness, "
-                "ROW_NUMBER() OVER (PARTITION BY item_id, provider "
-                f"ORDER BY CASE aa_provider_domain {priority_order} END) AS pick "
-                f"FROM {AA_TABLE_ANALYSIS} WHERE media_type = :media_type "
-                f"AND aa_provider_domain IN ({','.join(f':{name}' for name in domain_params)}) "
-                "AND json_valid(header) "
-                "AND json_extract(header, '$.loudness_integrated') IS NOT NULL"
-                ") WHERE pick = 1 GROUP BY provider",
-                {**domain_params, "media_type": media_type.value},
-                limit=0,
-            )
-            means = {row["provider"]: (int(row["count"]), float(row["mean"])) for row in rows}
-        self._loudness_means[media_type] = (time.monotonic(), means)
 
     def _loudness_domains(self) -> list[str]:
         """Return the available AA domains that store loudness, the preferred one first."""
