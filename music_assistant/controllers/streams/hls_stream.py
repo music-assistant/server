@@ -57,8 +57,7 @@ KEPT_SECONDS: Final[int] = 30
 # keeps the allowance of the stream for a seek. See the usage policy.
 LEAD_CAP_SECONDS: Final[int] = 30
 
-# Seconds between two looks at whether a player still waits for a segment that is held, or that
-# an encode makes.
+# Seconds between two looks at whether a player still waits for a segment that is held.
 _HOLD_CHECK_INTERVAL: Final[float] = 0.5
 
 # Seconds an encode waits for a request of the next segment before it ends. A player that
@@ -471,7 +470,7 @@ class HlsStream:
             run.encoded = open_encode(index, run.wanted)
         try:
             while run.next_segment <= index:
-                if (fragment := await run.next_fragment(connected)) is None:
+                if (fragment := await run.next_fragment()) is None:
                     break
                 self._keep(
                     run.next_segment,
@@ -485,9 +484,6 @@ class HlsStream:
             raise
         if (kept := self._kept.get(index)) is not None:
             return kept
-        if not connected():
-            # the player left while it waited: the encode goes on for the next request
-            return None
         # the encode ended before the segment
         await self._end_run()
         if self._closed or not self._source_read_out():
@@ -579,30 +575,17 @@ class _EncodeRun:
         self.ended = False
         self._splitter = Mp4Splitter()
         self._fragments: deque[bytes] = deque()
-        # the read of the encode, which goes on when the request that waits for it stops waiting
-        self._read: asyncio.Future[bytes | None] | None = None
 
     def wanted(self) -> bool:
         """Return whether the run is still wanted."""
         return not self.ended
 
-    async def next_fragment(self, connected: Callable[[], bool]) -> bytes | None:
-        """
-        Return the next fragment of the encode, or None at its end or once the player left.
-
-        :param connected: Reports whether the player that waits for the fragment is still there.
-        """
+    async def next_fragment(self) -> bytes | None:
+        """Return the next fragment of the encode, or None at its end."""
         assert self.encoded is not None
         while not self._fragments:
-            if self._read is None:
-                self._read = asyncio.ensure_future(anext(self.encoded, None))
-            await asyncio.wait({self._read}, timeout=_HOLD_CHECK_INTERVAL)
-            if not self._read.done():
-                if not connected():
-                    return None
-                continue
-            read, self._read = self._read, None
-            if (chunk := read.result()) is None:
+            chunk = await anext(self.encoded, None)
+            if chunk is None:
                 return None
             self._fragments.extend(self._splitter.feed(chunk))
         return self._fragments.popleft()
@@ -610,13 +593,6 @@ class _EncodeRun:
     async def end(self) -> None:
         """End the encode."""
         self.ended = True
-        if (read := self._read) is not None:
-            # the encode can only be closed once the read of it is over
-            read.cancel()
-            await asyncio.wait({read})
-            if not read.cancelled():
-                # taken here, so a failure that nobody waits for any more is not logged
-                read.exception()
         if self.encoded is not None:
             await self.encoded.aclose()
 

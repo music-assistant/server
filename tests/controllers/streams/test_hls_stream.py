@@ -120,14 +120,13 @@ class _Encodes:
         :param hls: The HLS stream the encodes are for.
         :param pcm: The audio of the item.
         :param source_at: The second up to where a source at playback pace delivered the audio,
-            and then delivers no more until `goes_on` is set: an encode that starts before it
-            waits there, one that starts at or past it gets the source opened there, which
-            delivers at once. None for a source that delivered it all.
+            and then delivers no more: an encode that starts before it waits there, one that
+            starts at or past it gets the source opened there, which delivers at once. None for
+            a source that delivered it all.
         """
         self._hls = hls
         self._pcm = pcm
         self._source_at = source_at
-        self.goes_on = asyncio.Event()
         # the segment every encode that was opened starts with
         self.opened: list[int] = []
         self.closed = 0
@@ -149,7 +148,7 @@ class _Encodes:
         async def _audio() -> AsyncGenerator[bytes]:
             for start in range(0, len(audio), BYTES_PER_SECOND):
                 if stands_still is not None and start >= stands_still:
-                    await self.goes_on.wait()
+                    await asyncio.Event().wait()
                 yield audio[start : start + BYTES_PER_SECOND]
 
         return self._tracked(
@@ -191,16 +190,6 @@ def _hls(
 
 def _connected() -> bool:
     return True
-
-
-async def _wait_for_the_encode(hls: HlsStream) -> None:
-    """
-    Wait until a request waits for the encode of a stream to make its segment.
-
-    :param hls: The HLS stream.
-    """
-    while not hls._lock.locked():
-        await asyncio.sleep(0)
 
 
 @pytest.fixture(autouse=True)
@@ -394,48 +383,6 @@ async def test_a_request_ahead_of_an_encode_at_playback_pace_starts_a_new_one() 
     assert following is not None
     assert encodes.opened == [0, 3]
     assert encodes.closed == 1
-    await _close(hls)
-
-
-async def test_a_seek_does_not_wait_for_a_segment_whose_player_left() -> None:
-    """A speaker that hangs up its request for the next segment to seek gets the seek at once."""
-    pcm = _tone(30)
-    hls = _hls(30, realtime=True)
-    encodes = _Encodes(hls, pcm, source_at=4)
-    await hls.segment(0, encodes, _connected)
-    there = True
-    waiting = asyncio.ensure_future(hls.segment(1, encodes, lambda: there))
-    await _wait_for_the_encode(hls)
-    there = False
-
-    seek = await asyncio.wait_for(hls.segment(5, encodes, _connected), 10)
-
-    assert seek is not None
-    assert _place(seek) == (6, 5 * 3 * 44100)
-    assert await waiting is None
-    assert encodes.opened == [0, 5]
-    await _close(hls)
-
-
-async def test_an_encode_goes_on_for_the_next_request_when_the_player_that_waited_left() -> None:
-    """A player that asks again for the segment it hung up on gets it from the same encode."""
-    pcm = _tone(30)
-    hls = _hls(30, realtime=True)
-    encodes = _Encodes(hls, pcm, source_at=4)
-    await hls.segment(0, encodes, _connected)
-    there = True
-    waiting = asyncio.ensure_future(hls.segment(1, encodes, lambda: there))
-    await _wait_for_the_encode(hls)
-    there = False
-    assert await asyncio.wait_for(waiting, 10) is None
-
-    encodes.goes_on.set()
-    again = await hls.segment(1, encodes, _connected)
-
-    assert again is not None
-    assert _place(again) == (2, 3 * 44100)
-    assert encodes.opened == [0]
-    assert encodes.closed == 0
     await _close(hls)
 
 
