@@ -383,9 +383,9 @@ class PlayerProtocol(ABC):
         Return if the player needs a Content-Length on a stream whose length is not known.
 
         Set this only for a player that stops or loops the audio without one. Every stream
-        that is not a file (see `fetches_files`) then declares a length it never reaches and
-        is closed when its audio ends. A file and an announcement are sent with their real
-        length.
+        that is not a file (see `fetches_files`) then declares a length it never reaches, and
+        is held open after its audio ends until the player played out what it received. A file
+        and an announcement are sent with their real length.
         """
         return False
 
@@ -496,7 +496,7 @@ class PlayerProtocol(ABC):
         if not codecs:
             return ContentType.FLAC
         conf_quality = self._config.get_value(CONF_PLAYBACK_QUALITY)
-        # a stored value is not checked against the options the protocol offers now
+        # a stored level the protocol does not offer now falls back to the default
         if isinstance(conf_quality, str) and conf_quality in codecs:
             return codecs[PlaybackQuality(conf_quality)]
         return codecs.get(self.default_playback_quality) or next(iter(codecs.values()))
@@ -578,7 +578,11 @@ class PlayerProtocol(ABC):
 
     @property
     def default_playback_method(self) -> PlaybackMethod:
-        """Return the playback method to use when the user picked none."""
+        """
+        Return the playback method to use when the user picked none.
+
+        The default is the player queue when the protocol offers it, else the continuous stream.
+        """
         if PlaybackMethod.PLAYER_QUEUE in self.playback_methods:
             return PlaybackMethod.PLAYER_QUEUE
         return PlaybackMethod.CONTINUOUS
@@ -607,7 +611,8 @@ class PlayerProtocol(ABC):
         """
         Return the seconds of silence a live stream in the given codec starts with for this player.
 
-        A live stream, such as that of a live source, has no audio ahead of itself when it
+        Applies to a live source that plays on the player (such as Spotify Connect or AirPlay
+        Receiver), never to a radio station. Such a source has no audio ahead of itself when it
         starts. A player that needs some gets this much silence first, and silence again
         whenever the stream falls under half of that ahead of real time. The default, 0, sends a
         live stream as it comes.
@@ -1173,7 +1178,8 @@ class PlayerProtocol(ABC):
         Seek to a specific position in the current track.
         Will only be called if the player reports PlayerFeature.SEEK is
         supported and the player is NOT currently playing a MA queue, or
-        when it reports `can_seek_in_file` for the queue item it plays as a file.
+        when it reports `can_seek_in_file` for the queue item it plays as a file or as an HLS
+        stream with its length.
 
         :param position: The position to seek to, in seconds.
         """
@@ -1322,8 +1328,9 @@ class PlayerProtocol(ABC):
 
         This will NOT be called if the end of the queue is reached (and repeat disabled).
         This will NOT be called if the player is using flow mode to playback the queue.
+        This will NOT be called if the player plays the queue track by track.
 
-         :param media: Details of the item that needs to be enqueued on the player.
+        :param media: Details of the item that needs to be enqueued on the player.
         """
         raise NotImplementedError(
             "enqueue_next_media needs to be implemented when PlayerFeature.ENQUEUE is set"
@@ -1719,10 +1726,12 @@ class PlayerProtocol(ABC):
 
     def on_queue_position_served(self, queue_index: int, queue_item_id: str) -> None:  # noqa: B027
         """
-        Handle callback when a stream request addressed by queue position was served.
+        Handle callback when a stream request addressed by queue position arrives.
+
+        Called for every such GET request, before it is answered.
 
         :param queue_index: The queue position the player fetched.
-        :param queue_item_id: The queue item whose audio went out for that position.
+        :param queue_item_id: The queue item that is served for that position.
         """
         # optional callback, for a player that fetches its queue items by position
 

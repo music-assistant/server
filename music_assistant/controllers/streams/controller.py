@@ -564,6 +564,8 @@ class StreamsController(CoreController):
         Combines the per-play on/off toggle with the crossfade_mode setting and smart fades
         availability: smart when enabled, selected and available; standard when enabled but smart
         is not selected/available; disabled otherwise.
+
+        :param queue: The queue to return the crossfade mode for.
         """
         if not queue.crossfade_enabled:
             return CrossfadeMode.DISABLED
@@ -669,7 +671,7 @@ class StreamsController(CoreController):
                 type=ConfigEntryType.STRING,
                 default_value=CONF_BUFFER_SIZE_DEFAULT,
                 # Only offer presets the host's RAM can sustain (Balanced >= 4GB,
-                # Maximum >= 7GB); see get_available_buffer_sizes.
+                # Maximum >= 8GB); see get_available_buffer_sizes.
                 options=[ConfigValueOption(size.value) for size in get_available_buffer_sizes()],
                 required=False,
                 category="playback",
@@ -930,7 +932,7 @@ class StreamsController(CoreController):
                 # that stream in the codec of the protocol that plays it
                 return url
             return media.uri
-        # Determine flow_mode based on the actual player's capabilities.
+        # Determine flow_mode from the playback method setting of the protocol that plays it.
         # This is done here (just-in-time) because the player's protocol determines this
         flow_mode = (
             protocol_player is not None
@@ -1214,9 +1216,9 @@ class StreamsController(CoreController):
 
     def release_file_streams(self, queue_id: str, current_session_id: str | None) -> None:
         """
-        Release the files and HLS streams of a queue in sessions it has moved past.
+        Release the files, HLS streams and live HLS streams of a queue in past sessions.
 
-        :param queue_id: The queue whose files and HLS streams to release.
+        :param queue_id: The queue whose files, HLS streams and live HLS streams to release.
         :param current_session_id: The session that owns playback now, if any.
         """
         self._file_streams.release(queue_id, current_session_id)
@@ -2677,6 +2679,14 @@ class StreamsController(CoreController):
     async def _open_audio_source_stream(
         self, session: AudioSourceSession, consumer_player_id: str
     ) -> AudioSourceStream:
+        """
+        Select a live source for a consumer and return its stream.
+
+        :param session: The session of the live source playing on a player.
+        :param consumer_player_id: The id of the output protocol that will consume the stream.
+        :raises AudioSourceRefusedError: When the plugin of the source refuses this consumer.
+        :raises AudioError: When the provider is not available or the session was superseded.
+        """
         prov = self.mass.get_provider(session.provider_instance_id)
         if not isinstance(prov, AudioSourceMixin):
             raise AudioError(
@@ -2732,6 +2742,15 @@ class StreamsController(CoreController):
         *,
         served: bool,
     ) -> None:
+        """
+        Unselect a live source for a consumer; take it off its player when it never streamed.
+
+        :param session: The session of the live source.
+        :param provider: The provider of the source.
+        :param playback_session_id: Playback session active when the stream was opened.
+        :param stream_session_id: The stream session the source was selected for.
+        :param served: Whether the consumer started to stream the source.
+        """
         try:
             await provider.on_source_unselected(
                 session.source_id, session.player_id, stream_session_id
@@ -4287,7 +4306,7 @@ class StreamsController(CoreController):
         Return whether a player is done with the audio of the single item stream of a queue item.
 
         True once the protocol has played everything the stream sent, and as soon as the queue
-        moved on: to another item, a newer session, or a stop.
+        moved on: to another item, a newer session, a pause or a stop.
 
         :param queue_data: The data of the queue the item belongs to.
         :param queue_item: The queue item the stream carried.

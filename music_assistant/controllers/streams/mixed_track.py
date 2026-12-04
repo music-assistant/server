@@ -4,9 +4,9 @@ The stream of a track that is mixed with its neighbours, as audio that can be re
 In a queue that fades its tracks into each other, the stream of a track is more than the
 track. It starts with the end of the mix that the track before it began (the lead-in), and
 it ends with the first part of the mix into the track after it. Each mix is made once,
-while it plays. A player that fetches a track as a file asks for parts of that stream
-again, so what the mixes yield is kept here, and the track's own audio between them is
-read from its buffer. Several players can read the stream beside each other.
+while it plays. A player that fetches a track as a file or an HLS stream asks for parts of
+that stream again, so what the mixes yield is kept here, and the track's own audio between
+them is read from its buffer. Several players can read the stream beside each other.
 """
 
 from __future__ import annotations

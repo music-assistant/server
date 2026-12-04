@@ -316,9 +316,9 @@ class FFMpeg(AsyncProcess):
             status = "aborted with error"
             raise
         finally:
-            LOGGER.log(
+            self.logger.log(
                 VERBOSE_LOG_LEVEL,
-                "fill_buffer_task: %s (%s chunks received) in in %.2fs",
+                "Reading audio data from source %s (%s chunks received) in %.2fs",
                 status,
                 chunk_count,
                 time.time() - start,
@@ -517,11 +517,22 @@ async def get_ffmpeg_stream(
     """
     Get the ffmpeg audio stream as async generator.
 
-    Takes care of resampling and/or recoding if needed,
-    according to player preferences.
+    Takes care of resampling and/or recoding if needed.
 
+    :param audio_input: The audio to process: a generator of chunks, or a path or URL ffmpeg
+        opens itself.
+    :param input_format: The format of the input audio.
+    :param output_format: The format to output the audio in.
+    :param filter_params: The ffmpeg filters to apply to the audio.
+    :param chunk_size: Read the output in chunks of exactly this many bytes (the last one may
+        be shorter); when omitted, as ffmpeg delivers it.
+    :param extra_input_args: Extra ffmpeg arguments for the input.
+    :param extra_output_args: Extra ffmpeg arguments for the output.
     :param pass_fds: Descriptors ffmpeg needs to open its input(s).
     :param verify_ssl: Whether the certificate of an https source must be verified.
+    :raises ProviderStreamLimitError: When the source had no free stream slot.
+    :raises AudioSourceRefusedError: When the live source refused the consumer.
+    :raises AudioError: When ffmpeg exits uncleanly or feeding it the input audio fails.
     """
     wave_header = b""
     if output_format.content_type == ContentType.WAV:

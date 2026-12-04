@@ -117,10 +117,9 @@ ICY_PLACEHOLDER_IMAGE_URLS: Final[frozenset[str]] = frozenset(
 )
 
 
-# Ceiling on how fast stream output is handed to a player, once it has had its opening
-# burst. Music Assistant serves audio for listening, not for collecting: barely above
-# playback speed the player's buffer still grows, while pulling a whole catalogue takes
-# about as long as listening to it would.
+# Ceiling on how fast stream output is handed to a player: a head start, then playback
+# speed. Music Assistant serves audio for listening, not for collecting: pulling a whole
+# catalogue takes as long as listening to it would.
 # Do not remove this pacing to "fix" slow buffering. See the usage policy.
 class PacingProfile(StrEnum):
     """The kind of source a stream to a player carries, which sets its head start."""
@@ -224,11 +223,12 @@ def output_pacing_args(
     ]
 
 
-# Longest time to keep the flow stream response open after the last audio byte of a queue.
+# Longest time to keep a stream response open after its last audio byte: the flow stream
+# at the end of a queue, and a single item stream to a player that requires a length.
 # Players buffer ahead of what they actually render; some of them drop that buffer the
-# moment the connection is closed, cutting off the end of the queue. Holding the (idle)
-# connection open until they played it out avoids that. The flow stream is paced slightly
-# faster than playback, so that buffer grows with the length of the session (about 2% of it).
+# moment the connection is closed, cutting off the end of the audio. Holding the (idle)
+# connection open until they played it out avoids that. What a player holds is about its
+# head start, as the stream goes out at playback speed after it.
 FLOW_STREAM_MAX_LEAD_OUT_SECONDS: Final[int] = 300
 
 # Write size for ICY-framed flow streams. Writes are sized independently of the
@@ -307,8 +307,9 @@ STREAM_SLOT_MATCH_TIMEOUT: Final[float] = 5.0
 # as unplayable, as nothing plays without a match.
 UNPLAYABLE_TRACK_MATCH_TIMEOUT: Final[float] = 10.0
 
-# Maximum seconds we wait for the buffer to catch up on a forward seek.
-# Beyond this, the stream is re-fetched at the seek position.
+# Seconds of audio a forward seek may lie beyond what the producer has made and still wait
+# on the same buffer (not for a realtime source). Beyond this, the stream is re-fetched at
+# the seek position.
 SEEK_WAIT_THRESHOLD: Final[int] = 20
 
 # Seconds of already-played audio a seekable buffer keeps within its window, so a skip

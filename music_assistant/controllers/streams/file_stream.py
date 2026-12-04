@@ -94,10 +94,12 @@ PRECISE_LENGTH_MARGIN: Final[float] = 0.1
 # lists far more than the audio that plays has, as a preview of a track does.
 MAX_FILL_SECONDS: Final[int] = 10
 
-# The track that plays and its neighbours.
+# The streams a player keeps of each kind (files, HLS streams, live HLS streams): the track
+# that plays and its neighbours.
 MAX_FILES_PER_PLAYER: Final[int] = 3
 
-# The track that plays and the one after it: the files that keep the audio of their mixes.
+# The track that plays and the one after it: the files and HLS streams that keep the audio of
+# their mixes.
 MAX_MIXED_FILES_PER_PLAYER: Final[int] = 2
 
 # Seconds a player gets to hang up, or to ask for another part, after the start of a file

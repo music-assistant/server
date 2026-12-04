@@ -1579,8 +1579,9 @@ class StreamsAudio:
         """
         Return audio stream for a concatenation of multiple files.
 
-        Arguments:
-        seek_position: The position to seek to in seconds
+        :param streamdetails: Stream details whose path is the list of parts to play.
+        :param seek_position: The position to seek to in seconds.
+        :raises InvalidDataError: When the path of the stream details is not a list of parts.
         """
         if not isinstance(streamdetails.path, list):
             raise InvalidDataError("Multi-file streamdetails requires a list of MultiPartPath")
@@ -2109,6 +2110,12 @@ class StreamsAudio:
         AudioSource items dispatch to ``get_audio_source_stream`` instead: they
         are realtime and bypass the buffering/normalization/filter machinery.
 
+        :param queue_item: The queue item to stream, with its stream details resolved.
+        :param pcm_format: The PCM format of the output.
+        :param seek_position: The position to start at in seconds.
+        :param playback_speed: The speed to play the item at (1.0 is normal speed).
+        :param raise_on_error: Raise when the item fails to stream, instead of logging it and
+            ending the stream.
         :param session_id: Queue session this stream plays in, which owns processing-detail
             updates.
         :param prepared_buffer: Existing buffer that must be used without opening a new source.
@@ -2723,12 +2730,11 @@ class StreamsAudio:
                     next_queue_item = await self.mass.player_queues.load_next_queue_item(
                         queue.queue_id, queue_item.queue_item_id
                     )
-                    # set index_in_buffer to prevent our next track is overwritten while
-                    # preloading
                     if next_queue_item.streamdetails is None:
                         raise InvalidDataError(
                             f"No streamdetails for next queue item {next_queue_item.queue_item_id}"
                         )
+                    # prevent our next track from being overwritten while preloading
                     self.mass.player_queues.fading_into(
                         queue.queue_id, next_queue_item.queue_item_id
                     )
@@ -3063,7 +3069,7 @@ class StreamsAudio:
         """
         Get a flow stream of all tracks in the queue as raw PCM audio.
 
-        yields chunks of exactly 1 second of audio in the given pcm_format. Every item
+        Yields audio in the given pcm_format, in chunks of varying size. Every item
         plays in that format; the stream ends before a radio station or a live source.
 
         :param queue: Queue being streamed.

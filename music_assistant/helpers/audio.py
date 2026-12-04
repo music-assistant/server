@@ -344,14 +344,11 @@ def get_parts_from_position(
     """
     Get the remaining parts list from a timestamp.
 
-    Arguments:
-    parts: The list of  parts
-    seek_position: The seeking position in seconds of the tracklist
-
-    Returns:
-        In a tuple, A list of  parts, starting with the one at the requested
-        seek position and the position in seconds to seek to in the first
-        track.
+    :param parts: The list of parts.
+    :param seek_position: The seeking position in seconds of the tracklist.
+    :return: The list of parts starting with the one at the requested seek position, and
+        the position in seconds to seek to in the first part.
+    :raises InvalidDataError: When a part is not a MultiPartPath.
     """
     skipped_duration = 0.0
     for i, part in enumerate(parts):
