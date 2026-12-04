@@ -51,7 +51,7 @@ def hold_loop_elsewhere(work, seconds):
     work(seconds)
 """
 MESSAGE = re.compile(
-    r"(?P<who>.+) held the event loop for (?P<ms>\d+) ms at (?P<location>.+), which can make"
+    r"(?P<who>.+) held the event loop for at least (?P<ms>\d+) ms at (?P<location>.+), which can make"
 )
 # where the requirement the fake provider and core module call holds the loop
 INSIDE_REQUIREMENT = f"inside {REQUIREMENT_MODULE}:5 in crunch"
@@ -139,7 +139,7 @@ async def test_names_the_provider_that_holds_the_loop(
     (record,) = _stall_records(caplog, location)
     assert record.levelno == logging.WARNING
     assert re.fullmatch(
-        rf"Fake Stall held the event loop for \d+ ms at {re.escape(location)}, which can make "
+        rf"Fake Stall held the event loop for at least \d+ ms at {re.escape(location)}, which can make "
         r"playback stutter\. Please report this to its maintainer\.",
         record.getMessage(),
     )
@@ -174,7 +174,7 @@ async def test_names_the_module_outside_providers(
     (record,) = _stall_records(caplog, location)
     assert record.levelno == logging.WARNING
     assert re.fullmatch(
-        rf"{re.escape(module)} held the event loop for \d+ ms at {re.escape(location)}, which "
+        rf"{re.escape(module)} held the event loop for at least \d+ ms at {re.escape(location)}, which "
         r"can make playback stutter\.",
         record.getMessage(),
     )

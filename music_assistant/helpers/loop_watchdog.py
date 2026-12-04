@@ -123,7 +123,7 @@ class LoopWatchdog:
         if site.provider_domain is None:
             LOGGER.log(
                 level,
-                "%s held the event loop for %s ms at %s, which can make playback stutter.",
+                "%s held the event loop for at least %s ms at %s, which can make playback stutter.",
                 site.module,
                 stall_ms,
                 site.location,
@@ -131,7 +131,7 @@ class LoopWatchdog:
         else:
             LOGGER.log(
                 level,
-                "%s held the event loop for %s ms at %s, which can make playback stutter. "
+                "%s held the event loop for at least %s ms at %s, which can make playback stutter. "
                 "Please report this to its maintainer.",
                 self._provider_name(site.provider_domain),
                 stall_ms,
