@@ -35,8 +35,8 @@ CACHE_ATTR_FFMPEG_VERSION: Final[str] = "ffmpeg_version"
 DEFAULT_MP3_BIT_RATE: Final[int] = 320
 # Maximum seconds to spend detecting the format of a source before it is decoded.
 AUDIO_PROBE_TIMEOUT: Final[int] = 5
-# A word of an ffmpeg log line: ffmpeg quotes a url or path it names, or sets it apart by spaces.
-_LOG_WORD_PATTERN: Final = re.compile(r"[^\s'\"]+")
+# A quoted name (taken whole, spaces and all) or a plain word of an ffmpeg log line
+_LOG_WORD_PATTERN: Final = re.compile(r"'[^'\n]*'|\"[^\"\n]*\"|[^\s'\"]+")
 
 # FFmpeg's mono->stereo rematrix spreads a source at 1/sqrt(2) per channel; this factor
 # restores its original level. _get_channel_conform_filter avoids the same loss on the
@@ -212,9 +212,9 @@ class FFMpeg(AsyncProcess):
             # ffmpeg logging can be quite verbose, so we only log critical errors
             # unless verbose logging is enabled
             if "critical" in line:
-                self.logger.error(_mask_sources(line))
+                self.logger.error(mask_sources_in_ffmpeg_log(line))
             elif self.logger.isEnabledFor(VERBOSE_LOG_LEVEL):
-                self.logger.log(VERBOSE_LOG_LEVEL, _mask_sources(line))
+                self.logger.log(VERBOSE_LOG_LEVEL, mask_sources_in_ffmpeg_log(line))
 
             if "Invalid data found when processing input" in line:
                 decode_errors += 1
@@ -232,7 +232,7 @@ class FFMpeg(AsyncProcess):
 
             # Log reconnection events for radio streams
             if "Opening" in line or "Reconnect" in line or "reconnect" in line:
-                self.logger.debug("FFmpeg: %s", _mask_sources(line))
+                self.logger.debug("FFmpeg: %s", mask_sources_in_ffmpeg_log(line))
 
             if self._uses_concat_demuxer and "Error during demuxing" in line:
                 # this can occur if using the concat demuxer for multipart files
@@ -495,6 +495,15 @@ def parse_ffmpeg_duration(line: str) -> float | None:
     return int(hours) * 3600 + int(minutes) * 60 + float(seconds)
 
 
+def mask_sources_in_ffmpeg_log(text: str) -> str:
+    """
+    Return ffmpeg log output with every url, file path and data uri in it masked.
+
+    :param text: One or more lines that ffmpeg logged.
+    """
+    return _LOG_WORD_PATTERN.sub(_mask_log_word, text)
+
+
 async def get_ffmpeg_stream(
     audio_input: AsyncGenerator[bytes] | str,
     input_format: AudioFormat,
@@ -553,7 +562,9 @@ async def get_ffmpeg_stream(
     if ffmpeg_proc.returncode not in (None, 0) or ffmpeg_proc.concat_error:
         # unclean exit of ffmpeg - raise error with log tail
         log_lines = -20 if ffmpeg_proc.concat_error else -5
-        log_tail = "\n" + "\n".join(list(ffmpeg_proc.log_history)[log_lines:])
+        log_tail = "\n" + mask_sources_in_ffmpeg_log(
+            "\n".join(list(ffmpeg_proc.log_history)[log_lines:])
+        )
         raise AudioError(log_tail)
     if feeder_exception := ffmpeg_proc.stdin_feeder_exception:
         _raise_feeder_error(feeder_exception)
@@ -605,7 +616,7 @@ async def get_ffmpeg_overlay_stream(
             await ffmpeg_proc.wait_with_timeout(5)
     if ffmpeg_proc.returncode not in (None, 0):
         # unclean exit of ffmpeg - raise error with log tail
-        log_tail = "\n" + "\n".join(list(ffmpeg_proc.log_history)[-5:])
+        log_tail = "\n" + mask_sources_in_ffmpeg_log("\n".join(list(ffmpeg_proc.log_history)[-5:]))
         raise AudioError(log_tail)
     if feeder_exception := ffmpeg_proc.stdin_feeder_exception:
         _raise_feeder_error(feeder_exception)
@@ -1159,9 +1170,12 @@ def _mask_source(word: str) -> str:
     return word
 
 
-def _mask_sources(line: str) -> str:
-    """Return the ffmpeg log line with every url, file path and data uri in it masked."""
-    return _LOG_WORD_PATTERN.sub(lambda word: _mask_source(word.group()), line)
+def _mask_log_word(match: re.Match[str]) -> str:
+    """Return a word or quoted name of an ffmpeg log line, masked if it is a source."""
+    word = match.group()
+    if word[0] in "'\"":
+        return f"{word[0]}{_mask_source(word[1:-1])}{word[0]}"
+    return _mask_source(word)
 
 
 def _sets_user_agent(input_args: Sequence[str]) -> bool:
