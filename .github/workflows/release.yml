@@ -48,6 +48,8 @@ on:
         required: false
       DISCORD_BETA_WEBHOOK_URL:
         required: false
+      ANTHROPIC_API_KEY:
+        required: false
 
 env:
   BASE_IMAGE_VERSION_STABLE: "1.7.3"
@@ -1839,12 +1841,28 @@ jobs:
           path: .release-workflow
           persist-credentials: false
 
+      - name: Set up Python
+        id: python
+        if: steps.checkout.outcome == 'success'
+        continue-on-error: true
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version-file: ".release-workflow/.python-version"
+          check-latest: true
+
+      # Without the SDK, the announcement uses its fixed texts instead of Claude's
+      - name: Install the Anthropic SDK
+        if: steps.python.outcome == 'success'
+        continue-on-error: true
+        run: python3 -m pip install anthropic==2.17.0
+
       - name: Post announcement
         id: announce
         if: steps.checkout.outcome == 'success'
         continue-on-error: true
         working-directory: .release-workflow
         env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           CHANNEL: ${{ inputs.channel }}
           DISCORD_ANNOUNCEMENTS_WEBHOOK_URL: ${{ secrets.DISCORD_ANNOUNCEMENTS_WEBHOOK_URL }}
           DISCORD_BETA_TESTERS_ROLE_ID: ${{ vars.DISCORD_BETA_TESTERS_ROLE_ID }}
