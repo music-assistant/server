@@ -886,6 +886,7 @@ def test_parse_capabilities_status(line: str, expected: int) -> None:
         ("play", AirPlayRemoteCommand.PLAY),
         ("pause", AirPlayRemoteCommand.PAUSE),
         ("play_pause", AirPlayRemoteCommand.PLAY_PAUSE),
+        ("stop", AirPlayRemoteCommand.STOP),
         ("next", AirPlayRemoteCommand.NEXT),
         ("previous", AirPlayRemoteCommand.PREVIOUS),
     ],
@@ -918,8 +919,13 @@ async def test_stdout_reader_dispatches_remote_events_once() -> None:
     player = _make_player()
     stream = AirPlayStream(player)
     process = MagicMock()
-    commands = [c for c in AirPlayRemoteCommand if c is not AirPlayRemoteCommand.SKIP]
+    commands = [
+        c
+        for c in AirPlayRemoteCommand
+        if c not in (AirPlayRemoteCommand.SEEK, AirPlayRemoteCommand.SKIP)
+    ]
     output = "".join(f"[EVENT] remote command={command}\n" for command in commands)
+    output += "[EVENT] remote command=seek position_ms=305525\n"
     output += "[EVENT] remote command=skip interval_ms=30000\n"
     process.read = AsyncMock(side_effect=[output.encode(), b""])
     stream._cli_proc = process
@@ -928,6 +934,7 @@ async def test_stdout_reader_dispatches_remote_events_once() -> None:
 
     assert player.provider.handle_remote_command.call_args_list == [
         *(call(player, command) for command in commands),
+        call(player, AirPlayRemoteCommand.SEEK, position_ms=305525),
         call(player, AirPlayRemoteCommand.SKIP, interval_ms=30000),
     ]
 
@@ -971,6 +978,85 @@ def test_a_repeated_remote_skip_is_dispatched_each_time() -> None:
     assert player.provider.handle_remote_command.call_args_list == [
         call(player, AirPlayRemoteCommand.SKIP, interval_ms=30000),
         call(player, AirPlayRemoteCommand.SKIP, interval_ms=30000),
+    ]
+
+
+@pytest.mark.parametrize("position_ms", [305525, 0])
+def test_parse_remote_seek(position_ms: int) -> None:
+    """A scrub on the receiver is dispatched with the position it goes to."""
+    player = _make_player()
+    stream = AirPlayStream(player)
+
+    stream._parse_remote_event(f"[EVENT] remote command=seek position_ms={position_ms}")
+
+    player.provider.handle_remote_command.assert_called_once_with(
+        player, AirPlayRemoteCommand.SEEK, position_ms=position_ms
+    )
+
+
+@pytest.mark.parametrize("arguments", ["", " position_ms=x"])
+def test_parse_remote_seek_without_a_position_is_ignored(
+    arguments: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A seek reported without a usable position is ignored with a warning."""
+    player = _make_player()
+    stream = AirPlayStream(player)
+
+    with caplog.at_level(logging.WARNING):
+        stream._parse_remote_event(f"[EVENT] remote command=seek{arguments}")
+
+    player.provider.handle_remote_command.assert_not_called()
+    assert "Ignoring a remote seek without a position" in caplog.text
+
+
+def test_a_repeated_remote_seek_is_dispatched_once() -> None:
+    """A seek the receiver repeats is honored once, a seek to another position again."""
+    player = _make_player()
+    stream = AirPlayStream(player)
+
+    for position_ms in (305525, 305525, 120000):
+        stream._parse_remote_event(f"[EVENT] remote command=seek position_ms={position_ms}")
+
+    assert player.provider.handle_remote_command.call_args_list == [
+        call(player, AirPlayRemoteCommand.SEEK, position_ms=305525),
+        call(player, AirPlayRemoteCommand.SEEK, position_ms=120000),
+    ]
+
+
+def test_a_stream_being_stopped_dispatches_no_remote_command() -> None:
+    """What the receiver reports while its stream is stopped, such as an echo of the stop, is dropped."""
+    player = _make_player()
+    stream = AirPlayStream(player)
+    stream._stopping = True
+
+    stream._parse_remote_event("[EVENT] remote command=stop")
+
+    player.provider.handle_remote_command.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_remote_controls_are_sent_when_they_change() -> None:
+    """The receiver is told the commands to offer once, and again only after they changed."""
+    player = _make_player()
+    player.provider.get_remote_controls.return_value = [
+        AirPlayRemoteCommand.PLAY,
+        AirPlayRemoteCommand.STOP,
+    ]
+    stream = AirPlayStream(player)
+
+    with patch.object(stream, "send_cli_command", new_callable=AsyncMock) as send_command:
+        await stream.send_remote_controls()
+        await stream.send_remote_controls()
+        player.provider.get_remote_controls.return_value = [
+            AirPlayRemoteCommand.PLAY,
+            AirPlayRemoteCommand.PAUSE,
+            AirPlayRemoteCommand.SEEK,
+        ]
+        await stream.send_remote_controls()
+
+    assert send_command.await_args_list == [
+        call("CONTROLS=play,stop"),
+        call("CONTROLS=play,pause,seek"),
     ]
 
 
@@ -3279,6 +3365,41 @@ async def test_wait_for_connection_pushes_metadata_immediately() -> None:
 
 
 @pytest.mark.asyncio
+async def test_wait_for_connection_tells_the_remote_controls_ahead_of_the_metadata() -> None:
+    """
+    The receiver learns which commands to offer before the first metadata push.
+
+    Also when they were written before the binary read its command pipe, where they were lost.
+    """
+    player = _make_player()
+    player.provider.get_remote_controls.return_value = [
+        AirPlayRemoteCommand.PLAY,
+        AirPlayRemoteCommand.STOP,
+    ]
+    stream = AirPlayStream(player)
+    stream._connected.set()
+    stream._remote_controls = "play,stop"
+    operation_order: list[str] = []
+
+    async def send_cli_command(command: str) -> bool:
+        operation_order.append(command)
+        return True
+
+    async def send_current_metadata(**_kwargs: Any) -> None:
+        operation_order.append("metadata")
+
+    with (
+        patch.object(stream, "_cli_proc", MagicMock()),
+        patch.object(stream.commands_pipe, "wait_for_reader", new=AsyncMock(return_value=True)),
+        patch.object(stream, "_send_current_metadata", side_effect=send_current_metadata),
+        patch.object(stream, "send_cli_command", side_effect=send_cli_command),
+    ):
+        await stream.wait_for_connection()
+
+    assert operation_order[:2] == ["CONTROLS=play,stop", "metadata"]
+
+
+@pytest.mark.asyncio
 async def test_deferred_volume_resend_reads_the_state_when_it_fires() -> None:
     """The repeated volume push must carry the volume at fire time, not at connect time."""
     player = _make_player()
@@ -3343,6 +3464,7 @@ async def test_wait_for_connection_skips_volume_when_another_control_owns_it() -
         patch.object(stream, "_cli_proc", MagicMock()),
         patch.object(stream.commands_pipe, "wait_for_reader", new=AsyncMock(return_value=True)),
         patch.object(stream, "_send_current_metadata", new_callable=AsyncMock),
+        patch.object(stream, "send_remote_controls", new_callable=AsyncMock),
         patch.object(stream, "send_cli_command", new_callable=AsyncMock) as send_command,
     ):
         await stream.wait_for_connection()
@@ -3402,6 +3524,7 @@ async def test_wait_for_connection_sends_the_native_level_read_before_connecting
         patch.object(stream.commands_pipe, "create", new_callable=AsyncMock),
         patch.object(stream.commands_pipe, "wait_for_reader", new=AsyncMock(return_value=True)),
         patch.object(stream, "_send_current_metadata", new_callable=AsyncMock),
+        patch.object(stream, "send_remote_controls", new_callable=AsyncMock),
         patch.object(stream, "send_cli_command", new_callable=AsyncMock) as send_command,
     ):
         await stream.connect()
@@ -5274,6 +5397,7 @@ async def test_wait_for_connection_sends_no_volume_to_the_apple_tv_of_a_set() ->
         patch.object(stream, "_cli_proc", MagicMock()),
         patch.object(stream.commands_pipe, "wait_for_reader", new=AsyncMock(return_value=True)),
         patch.object(stream, "_send_current_metadata", new_callable=AsyncMock),
+        patch.object(stream, "send_remote_controls", new_callable=AsyncMock),
         patch.object(stream, "send_cli_command", new_callable=AsyncMock) as send_command,
     ):
         await stream.wait_for_connection()
