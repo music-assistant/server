@@ -12,9 +12,10 @@ from pathlib import Path
 import pytest
 
 from scripts.release_announcement import (
-    BLOG_FEED_URL,
+    BETA_WEBSITE_URL,
     MAX_MESSAGE_LENGTH,
     REQUEST_TIMEOUT,
+    WEBSITE_URL,
     ReleaseKind,
     announcement_payload,
     blog_post_url,
@@ -30,11 +31,16 @@ ROLE_ID = "123456789012345678"
 ANNOUNCEMENTS_WEBHOOK_URL = "https://discord.com/api/webhooks/1/announcements-token"
 BETA_WEBHOOK_URL = "https://discord.com/api/webhooks/2/beta-token"
 RELEASE_URL = "https://github.com/music-assistant/server/releases/tag/"
-BLOG_URL = "https://www.music-assistant.io/blog/2026/12/16/music-assistant-2-11/"
+BLOG_PATH = "/blog/2026/12/16/music-assistant-2-11/"
+BLOG_URL = f"https://www.music-assistant.io{BLOG_PATH}"
+BETA_BLOG_URL = f"https://beta.music-assistant.io{BLOG_PATH}"
+WEBSITE_FEED_URL = f"{WEBSITE_URL}/blog/rss.xml"
+BETA_FEED_URL = f"{BETA_WEBSITE_URL}/blog/rss.xml"
+POST_2_11 = f"<item><title>Music Assistant 2.11: Party time</title><link>{BLOG_URL}</link></item>\n"
+# the feeds of both websites link their posts on the main website
 FEED = f"""<?xml version="1.0" encoding="UTF-8"?>
 <rss version="2.0"><channel><title>Music Assistant - News</title>
-<item><title>Music Assistant 2.11: Party time</title><link>{BLOG_URL}</link></item>
-<item><title>Community Day 2026: Save the date!</title>
+{POST_2_11}<item><title>Community Day 2026: Save the date!</title>
 <link>https://www.music-assistant.io/blog/2026/08/13/community-day-2026-save-the-date/</link></item>
 <item><title>Music Assistant 2.10: Turn up the fun</title>
 <link>https://www.music-assistant.io/blog/2026/08/26/music-assistant-2-10/</link></item>
@@ -84,7 +90,9 @@ FIXES_ONLY_NOTES = """## 📦 Beta Release
 
 - Fix HEOS groups after a reconnect (by @MarvinSchenkel in #7994)
 """
+FEED_WITHOUT_2_11 = FEED.replace(POST_2_11, "")
 WARNING = "⚠️ Back up before you update.\nThe add-on moves to a new slug."
+SNEAK_PEEK = f"Get a sneak peek of what's coming in our draft release blog: {BETA_BLOG_URL}"
 
 
 @pytest.fixture(autouse=True)
@@ -99,14 +107,26 @@ def clean_discord_env(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture
-def sent_requests(monkeypatch: pytest.MonkeyPatch) -> list[urllib.request.Request]:
-    """Answer every request without network: the blog feed for the feed URL, else Discord."""
+def feeds() -> dict[str, str]:
+    """Blog feeds by URL; a feed left out cannot be reached."""
+    return {WEBSITE_FEED_URL: FEED, BETA_FEED_URL: FEED}
+
+
+@pytest.fixture
+def sent_requests(
+    monkeypatch: pytest.MonkeyPatch, feeds: dict[str, str]
+) -> list[urllib.request.Request]:
+    """Answer every request without network: blog feeds from ``feeds``, anything else as Discord."""
     sent: list[urllib.request.Request] = []
 
     def urlopen(request: urllib.request.Request, timeout: float) -> io.BytesIO:
         assert timeout == REQUEST_TIMEOUT
         sent.append(request)
-        return io.BytesIO(FEED.encode() if request.full_url == BLOG_FEED_URL else b"{}")
+        if request.full_url in feeds:
+            return io.BytesIO(feeds[request.full_url].encode())
+        if request.full_url.endswith("/blog/rss.xml"):
+            raise urllib.error.URLError("unreachable")
+        return io.BytesIO(b"{}")
 
     monkeypatch.setattr(urllib.request, "urlopen", urlopen)
     return sent
@@ -229,6 +249,17 @@ def test_announcement_text(
     assert build_announcement(release, NOTES, role_id=role_id, blog_url=blog_url) == expected
 
 
+@pytest.mark.parametrize("version", ["2.11.0rc1", "2.11.0rc3"])
+def test_rc_links_the_draft_blog_before_the_release(version: str) -> None:
+    """Every rc links the draft release blog as a sneak peek, right before the release link."""
+    release = parse_release("rc", version)
+    assert release is not None
+
+    paragraphs = build_announcement(release, NOTES, blog_url=BETA_BLOG_URL).split("\n\n")
+
+    assert paragraphs[-2:] == [SNEAK_PEEK, f"{RELEASE_URL}{version}"]
+
+
 def test_announcement_without_role_pings_nobody() -> None:
     """Without a beta testers role the ping line is left out."""
     release = parse_release("rc", "2.11.0rc3")
@@ -251,16 +282,19 @@ def test_highlights_are_new_providers_then_features_without_credits() -> None:
 
 @pytest.mark.parametrize(("count", "more_line"), [(5, None), (8, "…and 3 more")])
 def test_beta_lists_at_most_five_highlights(count: int, more_line: str | None) -> None:
-    """A beta lists five highlights and counts the ones it leaves out."""
+    """A beta lists five highlights and counts the ones it leaves out in their own paragraph."""
     features = "\n".join(f"- Feature {index} (by @dev in #{index})" for index in range(count))
     notes = f"### 🚀 Features and enhancements\n\n{features}\n"
     release = parse_release("beta", "2.12.0b4")
     assert release is not None
 
-    highlight_block = build_announcement(release, notes).split("\n\n")[1]
+    paragraphs = build_announcement(release, notes).split("\n\n")
 
-    expected = ["Some things to test this round:", *(f"- Feature {index}" for index in range(5))]
-    assert highlight_block.splitlines() == [*expected, *([more_line] if more_line else [])]
+    bullets = "\n".join(f"- Feature {index}" for index in range(5))
+    assert paragraphs[1:-1] == [
+        f"Some things to test this round:\n{bullets}",
+        *([more_line] if more_line else []),
+    ]
 
 
 def test_beta_without_highlights_says_it_is_mostly_fixes() -> None:
@@ -288,24 +322,31 @@ def test_important_notes(notes: str, expected: str) -> None:
 
 
 @pytest.mark.parametrize(
-    ("feed", "line", "expected"),
+    ("feed", "line", "website", "expected"),
     [
-        (FEED, "2.11", BLOG_URL),
-        (FEED, "2.10", "https://www.music-assistant.io/blog/2026/08/26/music-assistant-2-10/"),
+        (FEED, "2.11", WEBSITE_URL, BLOG_URL),
+        (FEED, "2.11", BETA_WEBSITE_URL, BETA_BLOG_URL),
+        (
+            FEED,
+            "2.10",
+            WEBSITE_URL,
+            "https://www.music-assistant.io/blog/2026/08/26/music-assistant-2-10/",
+        ),
         # matched by title when the link has another slug
         (
             FEED.replace("music-assistant-2-11/", "party-time/"),
             "2.11",
+            WEBSITE_URL,
             "https://www.music-assistant.io/blog/2026/12/16/party-time/",
         ),
         # 2.1 never matches the 2.10 post
-        (FEED, "2.1", None),
-        (FEED, "2.12", None),
+        (FEED, "2.1", WEBSITE_URL, None),
+        (FEED, "2.12", WEBSITE_URL, None),
     ],
 )
-def test_blog_post_url(feed: str, line: str, expected: str | None) -> None:
-    """The blog post of a release line is found by its link or its title."""
-    assert blog_post_url(feed, line) == expected
+def test_blog_post_url(feed: str, line: str, website: str, expected: str | None) -> None:
+    """The blog post of a release line is found by its link or title, on the given website."""
+    assert blog_post_url(feed, line, website) == expected
 
 
 def test_long_announcement_drops_highlights_before_notes() -> None:
@@ -322,7 +363,7 @@ def test_long_announcement_drops_highlights_before_notes() -> None:
     message = build_announcement(release, notes, role_id=ROLE_ID)
 
     assert len(message) <= MAX_MESSAGE_LENGTH
-    assert f"- Feature 3\n…and 4 more\n\n⚠️ {long_notes}\n\n" in message
+    assert f"- Feature 3\n\n…and 4 more\n\n⚠️ {long_notes}\n\n" in message
     assert message.endswith(f"{RELEASE_URL}2.12.0b4")
 
 
@@ -418,12 +459,36 @@ def test_dry_run_prints_the_announcement_and_posts_nothing(
 
     assert _run(monkeypatch, tmp_path, *args) == 0
 
-    assert sent_requests == []
+    assert [request.full_url for request in sent_requests] == [BETA_FEED_URL]
     assert capsys.readouterr().out == (
         "Discord channel: #beta\n\n"
         "**Music Assistant 2.11 RC 3 is out** with more fixes. Keep testing! 🙏\n\n"
-        f"{WARNING}\n\n{RELEASE_URL}2.11.0rc3\n"
+        f"{WARNING}\n\n{SNEAK_PEEK}\n\n{RELEASE_URL}2.11.0rc3\n"
     )
+
+
+@pytest.mark.parametrize("version", ["2.11.0rc1", "2.11.0rc3"])
+@pytest.mark.parametrize("beta_feed", [FEED_WITHOUT_2_11, None])
+def test_rc_without_draft_blog_post_leaves_the_sneak_peek_out(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    feeds: dict[str, str],
+    sent_requests: list[urllib.request.Request],
+    version: str,
+    beta_feed: str | None,
+) -> None:
+    """An rc links no draft blog when the beta website has no post or cannot be reached."""
+    del feeds[BETA_FEED_URL]
+    if beta_feed is not None:
+        feeds[BETA_FEED_URL] = beta_feed
+
+    assert _run(monkeypatch, tmp_path, "--version", version, "--channel", "rc", "--dry-run") == 0
+
+    assert [request.full_url for request in sent_requests] == [BETA_FEED_URL]
+    output = capsys.readouterr().out
+    assert "sneak peek" not in output
+    assert output.endswith(f"{WARNING}\n\n{RELEASE_URL}{version}\n")
 
 
 def test_stable_major_links_the_release_blog(
@@ -437,8 +502,31 @@ def test_stable_major_links_the_release_blog(
 
     assert _run(monkeypatch, tmp_path, *args) == 0
 
-    assert [request.full_url for request in sent_requests] == [BLOG_FEED_URL]
+    assert [request.full_url for request in sent_requests] == [WEBSITE_FEED_URL]
     assert capsys.readouterr().out.endswith(f"Read all about it in our release blog: {BLOG_URL}\n")
+
+
+@pytest.mark.parametrize("website_feed", [FEED_WITHOUT_2_11, None])
+def test_stable_major_links_the_beta_blog_until_the_website_has_the_post(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    feeds: dict[str, str],
+    sent_requests: list[urllib.request.Request],
+    website_feed: str | None,
+) -> None:
+    """A stable X.Y.0 links the beta website's post when the main website lacks it."""
+    del feeds[WEBSITE_FEED_URL]
+    if website_feed is not None:
+        feeds[WEBSITE_FEED_URL] = website_feed
+    args = ("--version", "2.11.0", "--channel", "stable", "--dry-run")
+
+    assert _run(monkeypatch, tmp_path, *args) == 0
+
+    assert [request.full_url for request in sent_requests] == [WEBSITE_FEED_URL, BETA_FEED_URL]
+    assert capsys.readouterr().out.endswith(
+        f"Read all about it in our release blog: {BETA_BLOG_URL}\n"
+    )
 
 
 @pytest.mark.parametrize(

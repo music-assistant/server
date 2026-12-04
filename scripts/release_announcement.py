@@ -24,6 +24,7 @@ from enum import StrEnum
 from functools import partial
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from scripts.release_workflow import CHANNEL_PATTERNS, ReleaseWorkflowError, validate_version
 
@@ -64,9 +65,13 @@ MORE_HIGHLIGHTS_TEXT = "…and {count} more"
 NO_HIGHLIGHTS_TEXT = "Mostly fixes this round, keep testing! 🙏"
 BLOG_LINK_TEXT = "Read all about it in our release blog: {url}"
 NOTES_LINK_TEXT = "Read all about it in the release notes: {url}"
+DRAFT_BLOG_LINK_TEXT = "Get a sneak peek of what's coming in our draft release blog: {url}"
 
 RELEASE_URL = "https://github.com/music-assistant/server/releases/tag/{version}"
-BLOG_FEED_URL = "https://www.music-assistant.io/blog/rss.xml"
+WEBSITE_URL = "https://www.music-assistant.io"
+# the beta website has the release blog post before the release, from its rc phase on
+BETA_WEBSITE_URL = "https://beta.music-assistant.io"
+BLOG_FEED_PATH = "/blog/rss.xml"
 # Discord refuses requests without a bot-style user agent
 USER_AGENT = "DiscordBot (https://github.com/music-assistant/server, 1)"
 REQUEST_TIMEOUT = 15
@@ -157,12 +162,13 @@ def highlights(notes: str) -> list[str]:
     return found
 
 
-def blog_post_url(feed: str, line: str) -> str | None:
+def blog_post_url(feed: str, line: str, website: str) -> str | None:
     """
     Return the link of a release line's blog post, or ``None`` when the feed has none.
 
-    :param feed: RSS feed of the Music Assistant blog.
+    :param feed: RSS feed of the blog of a Music Assistant website.
     :param line: Release line, such as ``2.11``.
+    :param website: Website the link points to, such as ``https://beta.music-assistant.io``.
     """
     slug = f"/music-assistant-{line.replace('.', '-')}/"
     title = re.compile(rf"Music Assistant {re.escape(line)}(?!\d)")
@@ -170,7 +176,8 @@ def blog_post_url(feed: str, line: str) -> str | None:
     for item in ET.fromstring(feed).iter("item"):  # noqa: S314
         link = (item.findtext("link") or "").strip()
         if slug in link or title.match((item.findtext("title") or "").strip()):
-            return link
+            # the beta website's feed links its posts on the main website
+            return website + urlsplit(link).path
     return None
 
 
@@ -183,7 +190,8 @@ def build_announcement(
     :param release: The published release.
     :param notes: Published release notes.
     :param role_id: Discord role to ping; empty to ping nobody.
-    :param blog_url: Release blog post a stable X.Y.0 release links instead of its notes.
+    :param blog_url: Release blog post, which a stable X.Y.0 links instead of its notes and an
+        rc links as a sneak peek.
     """
     found = highlights(notes) if release.kind is ReleaseKind.BETA else []
     warning = important_notes(notes)
@@ -259,7 +267,11 @@ def main() -> int:
             role_id = os.environ.get(BETA_TESTERS_ROLE_ENV_VAR, "").strip()
         blog_url = None
         if release.kind is ReleaseKind.STABLE_MAJOR:
-            blog_url = _fetch_blog_post_url(release.line)
+            blog_url = _fetch_blog_post_url(release.line, WEBSITE_URL) or _fetch_blog_post_url(
+                release.line, BETA_WEBSITE_URL
+            )
+        elif release.kind in (ReleaseKind.FIRST_RC, ReleaseKind.RC):
+            blog_url = _fetch_blog_post_url(release.line, BETA_WEBSITE_URL)
         message = build_announcement(release, notes, role_id=role_id, blog_url=blog_url)
         if args.dry_run:
             print(f"Discord channel: #{discord_channel}\n\n{message}")
@@ -287,9 +299,10 @@ def _render_announcement(
     paragraphs += [text.format(**fields) for text in INTRO_TEXTS[release.kind]]
     if release.kind is ReleaseKind.BETA and found:
         bullets = [HIGHLIGHTS_TEXT, *(f"- {highlight}" for highlight in found[:shown])]
-        if len(found) > shown:
-            bullets.append(MORE_HIGHLIGHTS_TEXT.format(count=len(found) - shown))
         paragraphs.append("\n".join(bullets))
+        if len(found) > shown:
+            # its own paragraph, or Discord shows it as part of the last bullet
+            paragraphs.append(MORE_HIGHLIGHTS_TEXT.format(count=len(found) - shown))
     elif release.kind is ReleaseKind.BETA:
         paragraphs.append(NO_HIGHLIGHTS_TEXT)
     if warning:
@@ -300,6 +313,8 @@ def _render_announcement(
         )
         paragraphs.append(link_text)
     else:
+        if blog_url:
+            paragraphs.append(DRAFT_BLOG_LINK_TEXT.format(url=blog_url))
         paragraphs.append(url)
     return "\n\n".join(paragraphs)
 
@@ -311,14 +326,15 @@ def _webhook_url(discord_channel: str) -> str:
     return webhook_url
 
 
-def _fetch_blog_post_url(line: str) -> str | None:
-    request = urllib.request.Request(BLOG_FEED_URL, headers={"User-Agent": USER_AGENT})
+def _fetch_blog_post_url(line: str, website: str) -> str | None:
+    feed_url = f"{website}{BLOG_FEED_PATH}"
+    request = urllib.request.Request(feed_url, headers={"User-Agent": USER_AGENT})  # noqa: S310
     try:
         with urllib.request.urlopen(request, timeout=REQUEST_TIMEOUT) as response:  # noqa: S310
-            return blog_post_url(response.read().decode(), line)
+            return blog_post_url(response.read().decode(), line, website)
     except (OSError, http.client.HTTPException, ET.ParseError, ValueError) as err:
-        # the message then links the release notes instead
-        print(f"Unable to read the blog feed: {type(err).__name__}", file=sys.stderr)
+        # the message then leaves the blog post out
+        print(f"Unable to read the blog feed of {website}: {type(err).__name__}", file=sys.stderr)
         return None
 
 
