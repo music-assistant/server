@@ -448,6 +448,16 @@ class PlayerProtocol(ABC):
             (ContentType.WAV, ContentType.FLAC, ContentType.MP3), _SAMPLE_RATES_SETTING_PAIRS
         )
 
+    @property
+    def declares_supported_sample_rates(self) -> bool:
+        """
+        Return whether the playable formats hold the sample rates the player plays.
+
+        Otherwise the user's sample rates setting narrows them: an HTTP based player gets the
+        generic setting when it gives no sample rates setting of its own.
+        """
+        return False
+
     @final
     def deliveries_for(self, codec: ContentType) -> tuple[Delivery, ...]:
         """
@@ -644,6 +654,17 @@ class PlayerProtocol(ABC):
         itself, to read its state back from the device. It is called on the event loop
         and must return quickly.
         """
+
+    def on_queue_position_served(self, queue_index: int, queue_item_id: str) -> None:  # noqa: B027
+        """
+        Handle callback when a stream request addressed by queue position arrives.
+
+        Called for every such GET request, before it is answered.
+
+        :param queue_index: The queue position the player fetched.
+        :param queue_item_id: The queue item that is served for that position.
+        """
+        # optional callback, for a player that fetches its queue items by position
 
     def resolve_output_protocol(self) -> PlayerProtocol:
         """
@@ -1724,17 +1745,6 @@ class PlayerProtocol(ABC):
         # optional callback for group players that can follow a session that changed hands
         return False
 
-    def on_queue_position_served(self, queue_index: int, queue_item_id: str) -> None:  # noqa: B027
-        """
-        Handle callback when a stream request addressed by queue position arrives.
-
-        Called for every such GET request, before it is answered.
-
-        :param queue_index: The queue position the player fetched.
-        :param queue_item_id: The queue item that is served for that position.
-        """
-        # optional callback, for a player that fetches its queue items by position
-
     def on_sync_parent_updated(
         self, sync_parent: Player, changed_values: dict[str, tuple[Any, Any]]
     ) -> None:
@@ -1880,16 +1890,6 @@ class PlayerProtocol(ABC):
                         self.protocol_id,
                     )
         return self._pairs_playable_in(codec, config_rates or [(44100, 16)], playable_formats)
-
-    @property
-    def declares_supported_sample_rates(self) -> bool:
-        """
-        Return whether the playable formats hold the sample rates the player plays.
-
-        Otherwise the user's sample rates setting narrows them: an HTTP based player gets the
-        generic setting when it gives no sample rates setting of its own.
-        """
-        return False
 
     @property
     def corrected_elapsed_time(self) -> float | None:
