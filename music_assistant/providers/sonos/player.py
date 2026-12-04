@@ -49,6 +49,7 @@ from music_assistant_models.enums import (
     ContentType,
     EventType,
     IdentifierType,
+    ImageType,
     MediaType,
     PlaybackState,
     PlayerFeature,
@@ -56,6 +57,7 @@ from music_assistant_models.enums import (
     RepeatMode,
 )
 from music_assistant_models.errors import PlayerCommandFailed, PlayerUnavailableError
+from music_assistant_models.media_items import MediaItemImage
 from music_assistant_models.player import PlayerMedia, PlayerOptionValueType
 
 from music_assistant.constants import (
@@ -1836,6 +1838,8 @@ class SonosPlayer(PlayerProtocol):
             # the speaker drops the artwork of our own AirPlay session as soon as our stream
             # stops, while it still names it
             current_media.image_url = None
+        elif current_media and current_media.image_url:
+            current_media.image_url = self._proxied_artwork_url(current_media.image_url)
 
         self._attr_current_media = current_media
 
@@ -3745,6 +3749,24 @@ class SonosPlayer(PlayerProtocol):
         household_id = self.discovery_info.get("householdId")
         protocols = cast("list[SonosPlayer]", self.provider.protocols)
         return [x for x in protocols if x.discovery_info.get("householdId") == household_id]
+
+    def _proxied_artwork_url(self, url: str) -> str:
+        """Return the artwork URL a client outside the LAN can load."""
+        own_urls = tuple(
+            f"{base}/"
+            for base in (self.mass.webserver.base_url, self.mass.streams.base_url)
+            if base
+        )
+        if not url.startswith("http://") or url.startswith(own_urls):
+            return url
+        # e.g. the speaker's own getaa URL of what a Sonos app plays, only reachable on the LAN
+        image = MediaItemImage(
+            type=ImageType.THUMB,
+            path=url,
+            provider=self.provider.instance_id,
+            remotely_accessible=False,
+        )
+        return self.mass.metadata.get_image_url(image)
 
     def _household_line_ins(self) -> list[PlayerSource]:
         """
