@@ -38,18 +38,22 @@ USER_CONTEXT_KEY = "authenticated_user"
 # identifies itself over Home Assistant Ingress
 INGRESS_CLIENT_KEY: Final = "ingress_client_key"
 
+# Scopes of the guest role, which only reads players and queues
 _GUEST_SCOPES: Final[frozenset[Scope]] = frozenset(
     {
         Scope.LIBRARY_READ,
         Scope.PLAYERS_READ,
-        Scope.PLAYERS_CONTROL,
         Scope.QUEUES_READ,
-        Scope.QUEUES_CONTROL,
         Scope.PROVIDERS_READ,
         Scope.CONFIG_PLAYERS_READ,
     }
 )
-_MEMBER_SCOPES: Final[frozenset[Scope]] = _GUEST_SCOPES | {
+# Scopes every other role holds
+_BASE_SCOPES: Final[frozenset[Scope]] = _GUEST_SCOPES | {
+    Scope.PLAYERS_CONTROL,
+    Scope.QUEUES_CONTROL,
+}
+_MEMBER_SCOPES: Final[frozenset[Scope]] = _BASE_SCOPES | {
     Scope.LIBRARY_WRITE,
     Scope.CONFIG_PROVIDERS_READ,
     Scope.CONFIG_CORE_READ,
@@ -227,8 +231,8 @@ def custom_role_scopes(scopes: Iterable[Scope]) -> list[Scope]:
     """
     Return the sorted scopes a custom role holds when it is granted the given scopes.
 
-    A custom role always holds the scopes of a guest, and the scopes that a granted
-    scope is of no use without.
+    A custom role always reads the library, players, player settings, queues and providers,
+    controls players and queues, and holds the scopes that a granted scope is of no use without.
 
     :param scopes: The scopes to grant the custom role.
     :raises InvalidDataError: If a custom role can not be granted one of the scopes.
@@ -241,7 +245,7 @@ def custom_role_scopes(scopes: Iterable[Scope]) -> list[Scope]:
         )
     for scope in list(granted):
         granted |= _CUSTOM_ROLE_IMPLIED_SCOPES.get(scope, frozenset())
-    return sorted(granted | _GUEST_SCOPES)
+    return sorted(granted | _BASE_SCOPES)
 
 
 def set_custom_role_scopes(role_scopes: Mapping[str, Iterable[Scope]]) -> None:
@@ -391,7 +395,11 @@ def is_own_client_player(player: Player | None) -> bool:
 
     :param player: The player to check, or None.
     """
-    if player is None or not player.private or player.player_id != get_sendspin_player_id():
+    # a client announces the id of its own protocol, which is attached to its player
+    client_protocol = (
+        player.attached_protocols.get(get_sendspin_player_id() or "") if player else None
+    )
+    if client_protocol is None or not client_protocol.private:
         return False
     acting_user = get_impersonated_user()
     authenticated_user = current_user.get()
@@ -425,10 +433,13 @@ def has_player_access(user: User | None, player_id: str, player: Player | None =
 
     :param user: The user to check, or None for an unauthenticated caller.
     :param player_id: The id of the player (or queue) to check access to.
-    :param player: The resolved player, when available, to honor the private client exemption.
+    :param player: The player looked up for that id, when available. Its own id is checked
+        instead of the given one (which may be a legacy id), and it honors the private
+        client exemption.
     """
     allowed = player_access_filter(user)
-    return allowed is None or player_id in allowed or is_own_client_player(player)
+    checked_id = player.player_id if player else player_id
+    return allowed is None or checked_id in allowed or is_own_client_player(player)
 
 
 def set_current_user(user: User | None) -> None:
@@ -459,15 +470,26 @@ def set_impersonated_user(user: User | None) -> None:
 
 
 @contextmanager
-def system_auth_context() -> Iterator[None]:
-    """Run the enclosed block as the server itself, without the requesting user."""
-    current_user_token = current_user.set(None)
+def user_auth_context(user: User | None) -> Iterator[None]:
+    """
+    Run the enclosed block as the given user instead of the requesting one.
+
+    :param user: The user to run the block as; None for the server itself.
+    """
+    current_user_token = current_user.set(user)
     impersonated_user_token = impersonated_user.set(None)
     try:
         yield
     finally:
         impersonated_user.reset(impersonated_user_token)
         current_user.reset(current_user_token)
+
+
+@contextmanager
+def system_auth_context() -> Iterator[None]:
+    """Run the enclosed block as the server itself, without the requesting user."""
+    with user_auth_context(None):
+        yield
 
 
 def get_current_token() -> str | None:
@@ -583,7 +605,7 @@ def is_request_from_ingress(request: web.Request) -> bool:
                 expected_ip, expected_port = ingress_site_params
                 # Request must match the ingress site's bind address and port
                 return bool(server_ip == expected_ip and server_port == expected_port)
-    except Exception:  # noqa: S110
+    except TypeError, ValueError:
         pass
 
     return False

@@ -7,7 +7,7 @@ import logging
 from collections.abc import Awaitable, Callable, Coroutine, Iterable, Mapping, Sequence
 from contextlib import aclosing, suppress
 from copy import deepcopy
-from datetime import datetime
+from dataclasses import replace
 from itertools import zip_longest
 from typing import TYPE_CHECKING, Any, Final, NamedTuple, cast
 
@@ -34,10 +34,13 @@ from music_assistant_models.errors import (
     InvalidDataError,
     InvalidProviderID,
     InvalidProviderURI,
+    LoginFailed,
     MediaNotFoundError,
     MusicAssistantError,
     ProviderUnavailableError,
+    RateLimited,
     ResourceTemporarilyUnavailable,
+    RetriesExhausted,
     UnsupportedFeaturedException,
 )
 from music_assistant_models.helpers import get_global_cache_value
@@ -61,6 +64,7 @@ from music_assistant_models.media_items import (
     media_from_dict,
 )
 from music_assistant_models.media_items.media_item import MediaCollection
+from music_assistant_models.player import PlayerSource
 from music_assistant_models.playlog_update import PlaylogUpdate
 
 from music_assistant.constants import (
@@ -79,6 +83,7 @@ from music_assistant.controllers.music.bookmarks import BookmarksController
 from music_assistant.controllers.music.constants import (
     BROWSE_CACHE_EXPIRATION,
     CACHE_CATEGORY_SEARCH_RESULTS,
+    CONF_BOUND_ACCOUNT_ID,
     CONF_DELETED_PROVIDERS,
     CONF_KEEP_REMASTERS_APART,
     CONF_RESET_DB,
@@ -87,8 +92,12 @@ from music_assistant.controllers.music.constants import (
     DATABASE_CLEANUP_TASK_ID,
     DB_SCHEMA_VERSION,
     INITIAL_SYNC_DELAY,
+    LIVE_SOURCES_BROWSE_SCHEME,
     MUSIC_SYNC_COMPLETION_CHECK_TASK_ID,
+    NON_LIBRARY_MEDIA_TYPES,
+    PROVIDER_GROUP_BROWSE_PREFIX,
     PROVIDER_MAPPING_CORRECTION_TASK_ID,
+    RECOMMENDATIONS_BROWSE_SCHEME,
     SEARCH_CACHE_EXPIRATION_COMBINED,
     SEARCH_CACHE_EXPIRATION_LOCAL_PROVIDER,
     SEARCH_CACHE_EXPIRATION_STREAMING_PROVIDER,
@@ -98,6 +107,7 @@ from music_assistant.controllers.music.constants import (
     TRACK_RECONCILIATION_MAX_DURATION_DELTA,
     TRACK_RECONCILIATION_MAX_TITLE_ROWS,
     TRACK_RECONCILIATION_TASK_ID,
+    UNAVAILABLE_MAPPING_CHECK_TASK_ID,
 )
 from music_assistant.controllers.music.database import (
     PLAYLOG_CONFLICT_KEYS,
@@ -105,7 +115,9 @@ from music_assistant.controllers.music.database import (
 )
 from music_assistant.controllers.music.favorites import FavoritesStore
 from music_assistant.controllers.music.helpers import (
+    ResumePoint,
     filter_search_results,
+    select_resume_point,
     sibling_instance_mappings,
     sort_search_result,
 )
@@ -118,7 +130,10 @@ from music_assistant.controllers.music.listing_cache import (
 from music_assistant.controllers.music.media.albums import AlbumsController
 from music_assistant.controllers.music.media.artists import ArtistsController
 from music_assistant.controllers.music.media.audiobooks import AudiobooksController
-from music_assistant.controllers.music.media.base import SUPPRESS_MEDIA_ITEM_UPDATES
+from music_assistant.controllers.music.media.base import (
+    REFRESH_FETCH_ERRORS,
+    SUPPRESS_MEDIA_ITEM_UPDATES,
+)
 from music_assistant.controllers.music.media.genres import GenreController
 from music_assistant.controllers.music.media.playlists import PlaylistController
 from music_assistant.controllers.music.media.podcasts import PodcastsController
@@ -138,7 +153,6 @@ from music_assistant.controllers.tasks.context import (
 from music_assistant.controllers.webserver.helpers.auth_middleware import (
     get_current_user,
     has_player_access,
-    player_access_filter,
 )
 from music_assistant.helpers.api import api_command
 from music_assistant.helpers.collections import get_collection_item_media_type_from_item_id
@@ -153,7 +167,6 @@ from music_assistant.helpers.compare import (
 )
 from music_assistant.helpers.database import UNSET, DatabaseConnection
 from music_assistant.helpers.datetime import (
-    from_utc_timestamp,
     local_clock_time_to_utc,
     utc_timestamp,
 )
@@ -171,17 +184,20 @@ from music_assistant.helpers.provider_access import (
     visible_provider,
 )
 from music_assistant.helpers.tags import split_artists
-from music_assistant.helpers.throttle_retry import RequestPriority, request_priority
+from music_assistant.helpers.throttle_retry import (
+    RequestPriority,
+    is_rate_limit_error,
+    request_priority,
+)
 from music_assistant.helpers.uri import parse_uri
-from music_assistant.helpers.util import parse_optional_bool, parse_title_and_version
+from music_assistant.helpers.util import parse_title_and_version
 from music_assistant.models.core_controller import CoreController
-from music_assistant.models.media_capabilities import MediaCatalogMixin
+from music_assistant.models.media_capabilities import AudioSourceMixin, MediaCatalogMixin
 from music_assistant.models.music_provider import (
     LIBRARY_FEATURE_BY_MEDIA_TYPE,
     MusicProvider,
     NothingToSync,
 )
-from music_assistant.models.plugin import PluginProvider
 
 if TYPE_CHECKING:
     from music_assistant_models.api import SortOptionInfo
@@ -445,6 +461,7 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
                 type=ConfigEntryType.ACTION,
                 category="generic",
                 advanced=True,
+                destructive=True,
             ),
             # the three entries below hold state kept across restarts; they are declared so a
             # config save carries them over
@@ -503,6 +520,7 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         self._register_provider_mapping_correction_task()
         self._restore_track_reconciliation_state()
         self._register_track_reconciliation_task()
+        self._register_unavailable_mapping_check_task()
         self.genres.register_scheduled_scan_task()
 
     async def close(self) -> None:
@@ -533,6 +551,30 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         Sync tasks are unscheduled by MusicAssistant.unload_provider itself, which also
         decides whether their persisted state is kept (reload) or cleared (removal).
         """
+
+    async def check_provider_account(self, provider: MusicProvider) -> None:
+        """
+        Refuse a provider instance that signed in to another account than it is bound to.
+
+        Called while the instance loads, before it goes live. The first load binds the
+        instance to the account it reports. Nothing is checked when the provider does not
+        report an account.
+
+        :param provider: The provider instance that was just initialized.
+        :raises LoginFailed: When the instance signed in to another account.
+        """
+        if (account_id := provider.account_id) is None:
+            return
+        instance_id = provider.instance_id
+        bound = self.mass.config.get_provider_setup_value(instance_id, CONF_BOUND_ACCOUNT_ID)
+        if bound is None:
+            provider._update_setup_data(CONF_BOUND_ACCOUNT_ID, account_id)
+        elif bound != account_id:
+            msg = (
+                "This is a different account than the one this provider was set up with. "
+                "To use another account, remove this provider and add it again."
+            )
+            raise LoginFailed(msg, translation_key="provider_account_changed")
 
     @property
     def providers(self) -> list[MusicProvider]:
@@ -688,12 +730,22 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         else:
             include_library = "library" in providers
             requested_providers = set(providers)
-            search_providers = [
-                instance_id
-                for instance_id in all_search_providers
-                if (prov := self.get_visible_provider(instance_id))
-                and (prov.instance_id in requested_providers or prov.domain in requested_providers)
-            ]
+            # an account requested by its instance id is searched as is, also when
+            # another account represents its streaming service
+            requested_instances = requested_providers.intersection(
+                self.get_active_provider_instances()
+            )
+            search_providers = sorted(
+                requested_instances.union(
+                    instance_id
+                    for instance_id in all_search_providers
+                    if (prov := self.get_visible_provider(instance_id))
+                    and (
+                        prov.instance_id in requested_providers
+                        or prov.domain in requested_providers
+                    )
+                )
+            )
         # use cache to avoid repeated searches; the library results are narrowed to what
         # the calling user may see, so the entry is kept per user (and role)
         user = get_current_user()
@@ -710,7 +762,11 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         ):
             return cast("SearchResults", cache)
         # Check if the search query is a streaming provider public shareable URL
-        if (url_result := await self._search_shareable_url(search_query)) is not None:
+        if (
+            url_result := await self._search_shareable_url(
+                search_query, media_types, None if providers is None else search_providers
+            )
+        ) is not None:
             return url_result
         # handle normal global search by querying the library and all providers
         # the library (if included) is searched first: it is fast and its results are
@@ -932,6 +988,9 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
             media_types,
             limit=limit,
             strict_provider_instance=True,
+            # the caller resolves one item against many providers and pauses a rate
+            # limited one, so a rate limit must not arrive as a plain failure
+            raise_rate_limited=True,
         )
         if result is None:
             raise ResourceTemporarilyUnavailable(
@@ -1025,56 +1084,25 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
                 sort_direction=sort_direction,
                 random_seed=random_seed,
             )
-            if sort_field == SortField.NAME:
+            if sort_field == SortField.NAME and back_items:
                 # the folders come before the other items, as in a file browser
                 listed.sort(key=lambda item: not isinstance(item, BrowseFolder))
             listing = [*back_items, *listed]
             return listing[offset : offset + limit] if limit else listing[offset:]
 
         if not path or path == "root":
-            # root level; folder per provider that declares BROWSE
-            root_items: list[MediaItemType | BrowseFolder] = []
-            providers_with_browse = self.mass.get_providers_supporting_feature(
-                ProviderFeature.BROWSE
-            )
-            for prov in self._apply_user_provider_filter(providers_with_browse):
+            root_items = self._browse_provider_roots()
+            if await self._get_live_audio_sources(player_id):
                 root_items.append(
                     BrowseFolder(
                         item_id="root",
-                        provider=prov.domain,
-                        path=f"{prov.instance_id}://",
-                        uri=f"{prov.instance_id}://",
-                        name=prov.name,
+                        provider=LIVE_SOURCES_BROWSE_SCHEME,
+                        path=f"{LIVE_SOURCES_BROWSE_SCHEME}://",
+                        uri=f"{LIVE_SOURCES_BROWSE_SCHEME}://",
+                        name="Live sources",
+                        translation_key="live_sources",
                     )
                 )
-            # AudioSource providers surface at root like regular providers; a
-            # provider with a single user-initiable source is promoted to that
-            # source directly so it's playable in one tap.
-            audio_source_providers = self.mass.get_providers_supporting_feature(
-                ProviderFeature.AUDIO_SOURCE
-            )
-            for prov in self._apply_user_provider_filter(audio_source_providers):
-                if not isinstance(prov, PluginProvider):
-                    continue
-                initiable = [
-                    source
-                    for source in await self._get_plugin_audio_sources(prov, player_id)
-                    if source.can_initiate
-                ]
-                if not initiable:
-                    continue
-                if len(initiable) == 1:
-                    root_items.append(initiable[0])
-                else:
-                    root_items.append(
-                        BrowseFolder(
-                            item_id="root",
-                            provider=prov.domain,
-                            path=f"{prov.instance_id}://",
-                            uri=f"{prov.instance_id}://",
-                            name=prov.name,
-                        )
-                    )
             return _listed([], root_items)
 
         # provider level
@@ -1083,15 +1111,35 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         browse_prov = self.mass.get_provider(provider_instance)
         if browse_prov and not self._apply_user_provider_filter([browse_prov]):
             raise InsufficientPermissions(f"{browse_prov.name} is not a music source of this user")
+        is_recommendations = provider_instance == RECOMMENDATIONS_BROWSE_SCHEME
+        is_live_sources = provider_instance == LIVE_SOURCES_BROWSE_SCHEME
+        is_provider_group = not sub_path and provider_instance.startswith(
+            PROVIDER_GROUP_BROWSE_PREFIX
+        )
         # handle regular provider listing, always add back folder first
-        if not browse_prov or not sub_path:
+        has_listing = (
+            browse_prov is not None or is_recommendations or is_live_sources or is_provider_group
+        )
+        if not has_listing or not sub_path:
+            back_path = "root"
+            if browse_prov and browse_prov.browse_group_translation_key is not None:
+                back_path = f"{PROVIDER_GROUP_BROWSE_PREFIX}{browse_prov.domain}://"
             prepend_items.append(
-                BrowseFolder(item_id="root", provider="library", path="root", name="..")
+                BrowseFolder(item_id="root", provider="library", path=back_path, name="..")
             )
-            if not browse_prov:
+            if not has_listing:
                 return _listed(prepend_items, [])
         else:
-            back_path = f"{provider_instance}://" + "/".join(sub_path.split("/")[:-1])
+            if is_recommendations:
+                # a row id may carry slashes of its own, so only the provider ends a level
+                provider_level, _, row_id = sub_path.partition("/")
+                back_path = (
+                    f"{provider_instance}://{provider_level}"
+                    if row_id
+                    else f"{provider_instance}://"
+                )
+            else:
+                back_path = f"{provider_instance}://" + "/".join(sub_path.split("/")[:-1])
             prepend_items.append(
                 BrowseFolder(
                     item_id="back",
@@ -1100,14 +1148,40 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
                     name="..",
                 )
             )
+        if is_provider_group:
+            instances = self.mass.get_provider_instances(
+                provider_instance.removeprefix(PROVIDER_GROUP_BROWSE_PREFIX)
+            )
+            return _listed(
+                prepend_items,
+                [
+                    prov.get_browse_root_item()
+                    for prov in self._apply_user_provider_filter(instances)
+                    if prov.browse_group_translation_key is not None
+                    and ProviderFeature.BROWSE in prov.supported_features
+                ],
+            )
+        if is_recommendations:
+            return _listed(
+                prepend_items,
+                await self.recommendations.browse(sub_path, random_seed=random_seed),
+            )
+        if is_live_sources:
+            return _listed(
+                prepend_items,
+                [
+                    self._client_audio_source(source)
+                    for source in await self._get_live_audio_sources(player_id)
+                ],
+            )
         # AudioSource providers don't implement browse(); list their initiable sources directly
         if (
-            isinstance(browse_prov, PluginProvider)
+            isinstance(browse_prov, AudioSourceMixin)
             and ProviderFeature.AUDIO_SOURCE in browse_prov.supported_features
         ):
             initiable_items: list[MediaItemType | BrowseFolder] = [
-                source
-                for source in await self._get_plugin_audio_sources(browse_prov, player_id)
+                self._client_audio_source(source)
+                for source in await self._get_provider_audio_sources(browse_prov, player_id)
                 if source.can_initiate
             ]
             return _listed(prepend_items, initiable_items)
@@ -1376,14 +1450,19 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
             "WHERE p.media_type IN ('audiobook', 'podcast_episode') "
             "AND p.fully_played = 0 "
             "AND p.seconds_played > 0 "
-            f"AND (p.media_type != 'podcast_episode' OR p.timestamp >= {one_week_ago}) "
+            # an episode shows for a week, or as long as its podcast is in the library
+            f"AND (p.media_type != 'podcast_episode' OR p.timestamp >= {one_week_ago} "
+            f"OR EXISTS (SELECT 1 FROM {DB_TABLE_PROVIDER_MAPPINGS} pm "
+            "WHERE pm.media_type = 'podcast' AND pm.provider_instance = p.provider "
+            "AND pm.provider_item_id = p.podcast_item_id AND pm.in_library = 1)) "
         )
         query += (
             "AND ( "
             "CASE WHEN p.provider = 'library' THEN "
             f"EXISTS (SELECT 1 FROM {DB_TABLE_PROVIDER_MAPPINGS} m "
             "WHERE m.item_id = p.item_id AND m.media_type = p.media_type "
-            "AND m.available = 1 "
+            # a library row that only holds a dislike is not in the library
+            "AND m.available = 1 AND m.in_library = 1 "
         )
         if not all_users and (user := get_current_user()):
             filter_for_str = available_providers_str
@@ -1515,6 +1594,44 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         )
         return [item for sublist in results_per_provider for item in sublist]
 
+    @api_command("music/live_sources", required_scope=Scope.LIBRARY_READ)
+    async def live_sources(self, player_id: str | None = None) -> list[PlayerSource]:
+        """
+        Return the live sources the calling user can start, and the inputs a player can switch to.
+
+        Each entry carries its own name and the player it belongs to, None for a source that
+        belongs to no player. A live source is listed by its uri, which plays it on any player;
+        an input by its id in the source list of the player.
+
+        :param player_id: The player to start them on: only its own sources of a provider that
+            binds them to players are listed, and the inputs it can switch to come along. None
+            for the live sources of all players.
+        """
+        entries = [
+            self._live_source_entry(source, uri)
+            for source in await self._get_live_audio_sources(player_id)
+            if (uri := source.uri)
+        ]
+        if (
+            player_id is None
+            or (player := self.mass.players.get_player(player_id)) is None
+            or not has_player_access(get_current_user(), player.player_id, player)
+            # a player synced to another plays what that player plays
+            or player.synced_to
+        ):
+            return entries
+        listed = {entry.id for entry in entries}
+        inputs = [
+            entry
+            for entry in player.source_list
+            if entry.is_input and not entry.passive and entry.id not in listed
+        ]
+        entries += [
+            replace(entry, owner_player_id=entry.owner_player_id or player.player_id)
+            for entry in self._without_inaccessible_audio_sources(inputs)
+        ]
+        return entries
+
     @api_command("music/item", required_scope=Scope.LIBRARY_READ, allow_impersonation=True)
     async def get_item(
         self,
@@ -1524,9 +1641,6 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         allow_update_metadata: bool = True,
     ) -> MediaItemType | BrowseFolder:
         """Get single music item by id and media type."""
-        if provider_instance_id_or_domain == "database":
-            # backwards compatibility - to remove when 2.0 stable is released
-            provider_instance_id_or_domain = "library"
         provider = self.mass.get_provider(provider_instance_id_or_domain)
         if media_type in (
             MediaType.TRACK,
@@ -1548,16 +1662,6 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
                 # ICY name or reports no duration
                 return await builtin_prov.get_track(item_id)
             return await builtin_prov.parse_item(item_id, requested_media_type=media_type)
-        if provider_instance_id_or_domain == "musicbrainz":
-            # a release group listed in an artist's discography is resolved, on demand, to
-            # the album on one of the music providers
-            if media_type == MediaType.ALBUM:
-                return await self.albums.resolve_musicbrainz_release_group(
-                    item_id, allow_update_metadata=allow_update_metadata
-                )
-            raise MediaNotFoundError(
-                f"MusicBrainz {media_type.value} {item_id} can not be resolved"
-            )
         if media_type == MediaType.PODCAST_EPISODE:
             # special case for podcast episodes
             return await self.podcasts.episode(item_id, provider_instance_id_or_domain)
@@ -1569,16 +1673,8 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
                 name=item_id,
             )
         if media_type == MediaType.AUDIO_SOURCE:
-            # AudioSources are not library-backed; resolve them through the owning
-            # plugin provider's get_audio_sources() catalog. Returning the live
-            # MediaItem lets play_media create a queue item the standard way.
-            prov = self.mass.get_provider(provider_instance_id_or_domain)
-            if isinstance(prov, PluginProvider):
-                for source in await prov.get_audio_sources():
-                    if source.item_id == item_id:
-                        return source
-            raise MediaNotFoundError(
-                f"AudioSource {provider_instance_id_or_domain}/{item_id} not found"
+            return self._client_audio_source(
+                await self.get_audio_source(item_id, provider_instance_id_or_domain)
             )
         if media_type == MediaType.SOUND_EFFECT:
             # Sound effects are not library-backed; resolve them live from the
@@ -1600,6 +1696,32 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
             item_id=item_id,
             provider_instance_id_or_domain=provider_instance_id_or_domain,
             allow_update_metadata=allow_update_metadata,
+        )
+
+    async def get_audio_source(
+        self, item_id: str, provider_instance_id_or_domain: str
+    ) -> AudioSource:
+        """
+        Return a live audio source as its provider delivers it, with its plain name.
+
+        Only a source the calling user may use is returned: not one that belongs to a player
+        the user has no access to. A client gets the source from the item commands instead,
+        named for outside any player.
+
+        :param item_id: Id of the source at its provider.
+        :param provider_instance_id_or_domain: The provider that delivers it.
+        :raises MediaNotFoundError: When the provider delivers no such source, or none the
+            calling user may use.
+        """
+        # AudioSources are not library-backed; resolve them through the sources
+        # the owning provider lists for the calling user
+        prov = self.mass.get_provider(provider_instance_id_or_domain)
+        if isinstance(prov, AudioSourceMixin):
+            for source in await self._get_provider_audio_sources(prov, None):
+                if source.item_id == item_id:
+                    return source
+        raise MediaNotFoundError(
+            f"AudioSource {provider_instance_id_or_domain}/{item_id} not found"
         )
 
     @api_command(
@@ -1643,18 +1765,22 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
                 uri_media_type, _, _ = await parse_uri(item)
             except InvalidProviderURI, InvalidProviderID:
                 uri_media_type = None
-            if uri_media_type in (MediaType.AUDIO_SOURCE, MediaType.SOUND_EFFECT):
+            if uri_media_type in NON_LIBRARY_MEDIA_TYPES:
                 raise UnsupportedFeaturedException(
-                    f"{uri_media_type.value} items can not be favorites"
+                    f"{uri_media_type.value} items can not be favorites",
+                    translation_key="item_type_not_favorite",
+                    translation_owner=self.translation_owner,
                 )
             # a favorite URI always resolves to a media item, never a BrowseFolder
             item = cast("MediaItemType", await self.get_item_by_uri(item))
-        if item.media_type in (MediaType.AUDIO_SOURCE, MediaType.SOUND_EFFECT):
+        if item.media_type in NON_LIBRARY_MEDIA_TYPES:
             # AudioSources and SoundEffects are live provider content (existence
-            # depends on a loaded provider) and have no stable library identity,
-            # so they can not be persisted as favorites.
+            # depends on a loaded provider) and have no stable library identity, and
+            # a podcast episode is not stored either, so none can be persisted as favorites.
             raise UnsupportedFeaturedException(
-                f"{item.media_type.value} items can not be favorites"
+                f"{item.media_type.value} items can not be favorites",
+                translation_key="item_type_not_favorite",
+                translation_owner=self.translation_owner,
             )
         # make sure we have a full library item
         # a favorite must always be in the library
@@ -1784,11 +1910,16 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
                 uri_media_type, _, _ = await parse_uri(item)
             except InvalidProviderURI, InvalidProviderID:
                 uri_media_type = None
-            if uri_media_type in (MediaType.AUDIO_SOURCE, MediaType.SOUND_EFFECT):
+            if uri_media_type in NON_LIBRARY_MEDIA_TYPES:
                 raise UnsupportedFeaturedException(
-                    f"{uri_media_type.value} items can not be library items"
+                    f"{uri_media_type.value} items can not be library items",
+                    translation_key="item_type_not_library_item",
+                    translation_owner=self.translation_owner,
                 )
             full_item = await self.get_item_by_uri(item)
+        elif item.media_type in NON_LIBRARY_MEDIA_TYPES:
+            # refused below, so there is no need to ask its provider for it
+            full_item = item
         # A manual URL track or radio of the builtin provider is used as provided,
         # to preserve custom modifications (name, images, etc.) that are not stored yet.
         # Anything else is fetched fresh to ensure data validity
@@ -1804,12 +1935,14 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         if isinstance(full_item, Playlist):
             # who a Music Assistant playlist serves is only set through its own commands
             full_item.access = None
-        if full_item.media_type in (MediaType.AUDIO_SOURCE, MediaType.SOUND_EFFECT):
+        if full_item.media_type in NON_LIBRARY_MEDIA_TYPES:
             # AudioSources and SoundEffects are live provider content (existence
-            # depends on a loaded provider) and have no stable library identity,
-            # so they can not be persisted as library items.
+            # depends on a loaded provider) and have no stable library identity, and
+            # a podcast episode is not stored either, so none can be persisted as library items.
             raise UnsupportedFeaturedException(
-                f"{full_item.media_type.value} items can not be library items"
+                f"{full_item.media_type.value} items can not be library items",
+                translation_key="item_type_not_library_item",
+                translation_owner=self.translation_owner,
             )
         # add to provider(s) library first
         write_targets = {
@@ -1878,6 +2011,12 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
             await self.mass.streams.audio_analysis.delete_measured_loudness(
                 media_item.provider_mappings
             )
+
+        if isinstance(media_item, Artist) and library_id is not None:
+            # done before a page is picked below, as a page of the wrong artist would bring
+            # its name, images and biography back
+            media_item = await self.mass.metadata.follow_musicbrainz_relink(media_item)
+            library_id = media_item.item_id
 
         # cache in_library state before the provider fetch overwrites media_item
         in_library_cache: dict[tuple[str, str], bool] = {}
@@ -1976,7 +2115,7 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         return library_item
 
     @api_command("music/mark_played", required_scope=Scope.LIBRARY_WRITE)
-    async def mark_item_played(
+    async def mark_item_played(  # noqa: PLR0913
         self,
         media_item: MediaItemType | ItemMapping,
         fully_played: bool = True,
@@ -1988,6 +2127,7 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         skip_artist_ids: list[str] | None = None,
         playback_speed: float | None = None,
         provider_instance_id: str | None = None,
+        progress_timestamp: int | None = None,
     ) -> None:
         """
         Mark item as played in playlog.
@@ -2006,8 +2146,12 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         :param playback_speed: The current playback speed to persist (audiobooks/podcasts).
             If None, any previously stored speed for the item is preserved.
         :param provider_instance_id: The provider instance reporting the play, whose user it is.
+            A report equal to the stored progress keeps its timestamp.
+        :param progress_timestamp: When the progress was made (epoch seconds), as the reporting
+            provider recorded it. Defaults to now; a time in the future counts as now. A report
+            older than the stored progress of a user leaves that user's progress alone.
         """
-        timestamp = utc_timestamp()
+        timestamp = min(progress_timestamp or float("inf"), utc_timestamp())
         # we deliberately skip one-off items: sound effects and live inputs whoever owns
         # them, and everything the builtin provider plays (except playlists) is a one-off url
         if media_item.media_type in (MediaType.SOUND_EFFECT, MediaType.AUDIO_SOURCE):
@@ -2039,6 +2183,11 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
             "timestamp": timestamp,
             "queue_id": queue_id,
             "user_initiated": user_initiated,
+            # the podcast's id on the episode's provider, never a library id: episodes always
+            # come from their provider; the cleanup matches it against the provider mappings
+            "podcast_item_id": media_item.podcast.item_id
+            if isinstance(media_item, PodcastEpisode)
+            else None,
         }
         # try to figure out the user that triggered the action
         user: User | None = None
@@ -2064,19 +2213,13 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
             # the column default of 1.0 for a brand new row.
             if playback_speed is not None:
                 params["playback_speed"] = playback_speed
-            for user_id in user_ids:
-                params["userid"] = user_id
-                recorded_play = await self._record_completed_play(
-                    params, user_is_resolved=user is not None
-                )
-                await self._upsert_playlog(params)
-                play_history_written = recorded_play or play_history_written
-            await self.database.commit()
-            self._signal_playlog_updated(
+            play_history_written = await self._store_progress(
                 reference,
-                fully_played=fully_played,
-                seconds_played=seconds_played or 0,
-                userid=user.user_id if user else None,
+                params,
+                user_ids,
+                user,
+                provider_report=bool(provider_instance_id),
+                timestamp_reported=progress_timestamp is not None,
             )
 
         # Set seconds_played in accordance with fully_played, if the media_item has
@@ -2088,9 +2231,9 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
                 and not isinstance(
                     media_item, Album | Artist | Genre | Playlist | Podcast | MediaCollection
                 )
-                and isinstance(media_item.duration, int)  # for Radio duration can be None
+                and media_item.duration is not None  # for Radio duration can be None
             ):
-                seconds_played = media_item.duration
+                seconds_played = int(media_item.duration)
 
         # forward to provider(s) to sync resume state (e.g. for audiobooks)
         await self._forward_play_report(
@@ -2152,6 +2295,7 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         media_item: MediaItemType | ItemMapping,
         userid: str | None = None,
         provider_instance_id: str | None = None,
+        progress_timestamp: int | None = None,
     ) -> None:
         """
         Mark item as unplayed in playlog.
@@ -2160,6 +2304,8 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         :param all_users: If True, mark the item as unplayed for all users.
         :param userid: The user ID to mark the item as unplayed for (instead of the current user).
         :param provider_instance_id: The provider instance reporting the change, whose user it is.
+        :param progress_timestamp: When the progress was reset (epoch seconds), as the reporting
+            provider recorded it. A user's progress stored after it is kept.
         """
         # the playlog is keyed by the identity the caller referenced, not the resolved one
         reference = media_item
@@ -2189,12 +2335,29 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         else:
             # NOTE: if no user was found, we will alter the playlog for all users
             user_ids = [user.user_id for user in await self.mass.webserver.auth.list_users()]
+        reset_timestamp = min(progress_timestamp or float("inf"), utc_timestamp())
+        playlog_reset = False
         for user_id in user_ids:
             params["userid"] = user_id
+            if (
+                await self._timestamp_to_store(
+                    params,
+                    reset_timestamp,
+                    provider_report=False,
+                    timestamp_reported=progress_timestamp is not None,
+                )
+                is None
+            ):
+                continue
             await self.database.delete(DB_TABLE_MEDIA_PROGRESS, params)
-        self._signal_playlog_updated(
-            reference, fully_played=False, seconds_played=0, userid=user.user_id if user else None
-        )
+            playlog_reset = True
+        if playlog_reset:
+            self._signal_playlog_updated(
+                reference,
+                fully_played=False,
+                seconds_played=0,
+                userid=user.user_id if user else None,
+            )
 
         # forward to provider(s) to sync resume state (e.g. for audiobooks)
         await self._forward_play_report(
@@ -2212,8 +2375,17 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         artist_name: str | None = None,
         album_name: str | None = None,
         track_version: str | None = None,
+        library_only: bool = False,
     ) -> Track | None:
-        """Get a track by its name, optionally with artist and album."""
+        """
+        Get a track by its name, optionally with artist and album.
+
+        :param track_name: The name of the track.
+        :param artist_name: The name of (one of) the track's artists.
+        :param album_name: The name of the track's album.
+        :param track_version: The version of the track, taken from its name when omitted.
+        :param library_only: Look in the library only, without asking any music provider.
+        """
         if track_version is None:
             track_name, version = parse_title_and_version(track_name)
         else:
@@ -2222,6 +2394,7 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         search_result = await self.mass.music.search(
             search_query=search_query,
             media_types=[MediaType.TRACK],
+            providers=["library"] if library_only else None,
         )
         for allow_item_mapping in (False, True):
             for search_track in search_result.tracks:
@@ -2265,6 +2438,7 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
                     artist_name=artist_name,
                     album_name=None,
                     track_version=track_version,
+                    library_only=library_only,
                 )
         # try to handle case where multiple artists are given as single string
         if artist_name and (artists := split_artists(artist_name, True)) and len(artists) > 1:
@@ -2274,6 +2448,7 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
                     artist_name=single_artist.split(splitter)[0].strip(),
                     album_name=None,
                     track_version=track_version,
+                    library_only=library_only,
                 )
         # allow non-exact album match as fallback
         if album_name:
@@ -2282,6 +2457,7 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
                 artist_name=artist_name,
                 album_name=None,
                 track_version=track_version,
+                library_only=library_only,
             )
         # no match found
         return None
@@ -2308,10 +2484,6 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         :param pinned: The (provider instance, item id) of the copy the item plays from, whose
             resume point is asked for first.
         """
-        provider_fully_played = False
-        provider_position_ms = 0
-        provider_timestamp: datetime | None = None
-
         user: User | None = None
         if userid:
             # userid overridden by parameter
@@ -2347,22 +2519,18 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         )
 
         # Try to get position from providers
+        provider_point: ResumePoint | None = None
         for prov_mapping in preferred_providers:
             provider = exact_provider(self.mass, prov_mapping.provider_instance)
             if not isinstance(provider, MusicProvider):
                 continue
             with suppress(NotImplementedError):
-                (
-                    provider_fully_played,
-                    provider_position_ms,
-                    provider_timestamp,
-                ) = await provider.get_resume_position(prov_mapping.item_id, media_item.media_type)
+                provider_point = ResumePoint(
+                    *await provider.get_resume_position(prov_mapping.item_id, media_item.media_type)
+                )
                 break  # Use first provider that returns data
 
         # Get MA's internal position from playlog
-        ma_fully_played = False
-        ma_position_ms = 0
-        ma_timestamp = from_utc_timestamp(0)
         params = {
             "media_type": media_item.media_type.value,
             "item_id": media_item.item_id,
@@ -2372,18 +2540,12 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
             params["userid"] = userid
         elif user:
             params["userid"] = user.user_id
-        if db_entry := await self.database.get_row(DB_TABLE_MEDIA_PROGRESS, params):
-            ma_position_ms = db_entry["seconds_played"] * 1000 if db_entry["seconds_played"] else 0
-            # fully_played is a nullable column; treat an unknown (NULL) value as not played
-            ma_fully_played = parse_optional_bool(db_entry["fully_played"]) or False
-            ma_timestamp = from_utc_timestamp(db_entry["timestamp"])
+        db_entry = await self.database.get_row(DB_TABLE_MEDIA_PROGRESS, params)
+        playlog_point = ResumePoint.from_playlog_row(db_entry) if db_entry else None
 
-        if provider_timestamp is not None and provider_timestamp > ma_timestamp:
-            return provider_fully_played, provider_position_ms
-        # Return the higher position to ensure users never lose progress
-        if ma_position_ms >= provider_position_ms:
-            return ma_fully_played, ma_position_ms
-        return provider_fully_played, provider_position_ms
+        if point := select_resume_point(provider_point, playlog_point):
+            return point.fully_played, point.position_ms
+        return False, 0
 
     async def get_playback_speed(
         self, media_item: Audiobook | PodcastEpisode, userid: str | None = None
@@ -2860,24 +3022,20 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         :param media_item: The library item that holds the mapping.
         :param mapping: The provider mapping whose item the provider did not find.
         """
-        if media_item.provider != "library" or not mapping.available:
-            return
-        self.logger.debug(
-            "Marking %s/%s of %s unavailable: not found on the provider",
-            mapping.provider_instance,
-            mapping.item_id,
-            media_item.uri,
-        )
-        mapping.available = False
-        # the item or its mapping may be gone by now, e.g. removed while it was being played
-        with suppress(MediaNotFoundError):
-            await self.update_provider_mapping(
-                media_item.media_type,
-                media_item.item_id,
-                mapping.provider_instance,
-                mapping.item_id,
-                available=False,
-            )
+        await self._set_provider_mapping_available(media_item, mapping, False)
+
+    async def mark_provider_mapping_available(
+        self, media_item: MediaItemType, mapping: ProviderMapping
+    ) -> None:
+        """
+        Mark a library item's provider mapping available again after its provider found it.
+
+        Items that are not library items are left untouched.
+
+        :param media_item: The library item that holds the mapping.
+        :param mapping: The provider mapping whose item the provider found again.
+        """
+        await self._set_provider_mapping_available(media_item, mapping, True)
 
     def queue_provider_mapping_correction_task(self) -> BackgroundTask:
         """Queue the provider mapping correction as a managed background task."""
@@ -3075,34 +3233,111 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         page.extend(items)
         return page
 
-    async def _get_plugin_audio_sources(
-        self, provider: PluginProvider, player_id: str | None
+    def _browse_provider_roots(self) -> list[MediaItemType | BrowseFolder]:
+        """List visible provider entries and one folder per opted-in domain."""
+        providers = self.mass.get_providers_supporting_feature(ProviderFeature.BROWSE)
+        items: list[MediaItemType | BrowseFolder] = []
+        grouped_domains: set[str] = set()
+        for prov in self._apply_user_provider_filter(providers):
+            if (translation_key := prov.browse_group_translation_key) is None:
+                items.append(prov.get_browse_root_item())
+            elif prov.domain not in grouped_domains:
+                grouped_domains.add(prov.domain)
+                group_path = f"{PROVIDER_GROUP_BROWSE_PREFIX}{prov.domain}://"
+                name = self.mass.translations.get_translation(
+                    f"media.folder.{translation_key}.name", owner=prov.domain
+                )
+                items.append(
+                    BrowseFolder(
+                        item_id="root",
+                        provider=prov.domain,
+                        path=group_path,
+                        uri=group_path,
+                        name=name or prov.manifest.name,
+                        translation_key=translation_key,
+                    )
+                )
+        return items
+
+    async def _get_live_audio_sources(self, player_id: str | None) -> list[AudioSource]:
+        """
+        Return the live sources the calling user can start, scoped to a player when given.
+
+        :param player_id: The player to start them on, None for all players.
+        """
+        sources: list[AudioSource] = []
+        for provider in self.mass.players.get_audio_source_providers():
+            sources += [
+                source
+                for source in await self._get_provider_audio_sources(provider, player_id)
+                if source.can_initiate
+            ]
+        return sources
+
+    async def _get_provider_audio_sources(
+        self, provider: AudioSourceMixin, player_id: str | None
     ) -> list[AudioSource]:
         """
-        Return the AudioSources of a plugin to list, scoped to a player when given.
+        Return a provider's AudioSources the calling user may use, scoped to a player when given.
 
-        Player-bound plugins yield only the sources bound to the given player;
-        without a player scope all their sources bound to a player the calling
-        user may see are yielded. Player-unbound plugins always yield all sources.
+        Player-bound providers yield only the sources bound to the given player, or all
+        of them without a player scope. Player-unbound providers yield all sources.
         """
         # probing with the (possibly empty) scope tells bound and unbound apart:
-        # a player-bound plugin returns a list for any player id, unbound returns None
-        if provider.get_player_audio_sources(player_id or "") is None:
-            return await provider.get_audio_sources()
-        # bound sources honor the calling user's player access filter, so a
-        # restricted user cannot discover sources of players hidden from them
-        current_user = get_current_user()
-        if player_id is not None:
-            if not has_player_access(current_user, player_id):
-                return []
-            return provider.get_player_audio_sources(player_id) or []
-        player_filter = player_access_filter(current_user)
-        if player_filter is None:
-            return await provider.get_audio_sources()
-        sources: list[AudioSource] = []
-        for allowed_player_id in player_filter:
-            sources.extend(provider.get_player_audio_sources(allowed_player_id) or [])
-        return sources
+        # a player-bound provider returns a list for any player id, unbound returns None
+        sources = provider.get_player_audio_sources(player_id or "")
+        if sources is None or player_id is None:
+            sources = await provider.get_audio_sources()
+        return self._without_inaccessible_audio_sources(sources)
+
+    def _without_inaccessible_audio_sources[T: (AudioSource, PlayerSource)](
+        self, sources: list[T]
+    ) -> list[T]:
+        """
+        Return the sources without those of a player the calling user may not use.
+
+        :param sources: Live audio sources, or inputs a player offers from other players.
+        """
+        return [
+            source
+            for source in sources
+            if source.owner_player_id is None or self.mass.players.may_use_audio_source(source)
+        ]
+
+    def _client_audio_source(self, source: AudioSource) -> AudioSource:
+        """
+        Return a live audio source as a client gets it.
+
+        It carries its own name, and names the player it belongs to by its player id.
+
+        :param source: The source as its provider delivers it.
+        """
+        if source.owner_player_id is None:
+            return source
+        owner = self.mass.players.get_audio_source_owner(source)
+        return replace(source, owner_player_id=owner.player_id if owner else None)
+
+    def _live_source_entry(self, source: AudioSource, uri: str) -> PlayerSource:
+        """
+        Return the entry of a live source in the list of live sources.
+
+        :param source: The source as its provider delivers it.
+        :param uri: The uri of the source.
+        """
+        owner = self.mass.players.get_audio_source_owner(source)
+        return PlayerSource(
+            id=uri,
+            name=source.name,
+            # the source list of its player knows whether it is an input of that device
+            is_input=owner is not None
+            and any(entry.id == uri and entry.is_input for entry in owner.source_list),
+            owner_player_id=owner.player_id if owner else None,
+            can_play_pause=source.can_play_pause,
+            can_seek=source.can_seek,
+            can_next_previous=source.can_next_previous,
+            can_shuffle=source.can_shuffle,
+            can_repeat=source.can_repeat,
+        )
 
     async def _link_genres_if_unmapped(self, item: MediaItemType) -> None:
         """Link a library item to the genres it carries, if it has no genre links yet."""
@@ -3201,11 +3436,21 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
                     break
         return entries
 
-    async def _search_shareable_url(self, search_query: str) -> SearchResults | None:
+    async def _search_shareable_url(
+        self,
+        search_query: str,
+        media_types: list[MediaType] = MediaType.ALL,
+        search_providers: list[str] | None = None,
+    ) -> SearchResults | None:
         """
         Handle a search query that is a streaming provider public shareable URL.
 
         Returns None if the query is not such a URL and a regular search must be done.
+
+        :param search_query: The search query that may hold a shareable URL.
+        :param media_types: Only return the item when it is one of these media types.
+        :param search_providers: The provider instances a scoped search targets;
+            the URL is only resolved when one of them serves it. None for an unscoped search.
         """
         try:
             media_type, provider_instance_id_or_domain, item_id = await parse_uri(
@@ -3218,6 +3463,22 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
             return SearchResults()
         if provider_instance_id_or_domain not in PROVIDERS_WITH_SHAREABLE_URLS:
             return None
+        if media_type not in media_types:
+            return SearchResults()
+        if search_providers is not None:
+            # a scoped search only resolves the URL on the call that targets its service
+            matching = next(
+                (
+                    instance_id
+                    for instance_id in search_providers
+                    if (prov := self.mass.get_provider(instance_id))
+                    and prov.domain == provider_instance_id_or_domain
+                ),
+                None,
+            )
+            if matching is None:
+                return SearchResults()
+            provider_instance_id_or_domain = matching
         try:
             item = await self.get_item(
                 media_type=media_type,
@@ -3252,6 +3513,7 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         skip_item_ids: set[tuple[MediaType, str, str]] | None = None,
         strict_provider_instance: bool = False,
         soft_timeout: float | None = None,
+        raise_rate_limited: bool = False,
     ) -> SearchResults | None:
         """
         Perform search on given provider, returns None if the search failed or timed out.
@@ -3266,6 +3528,10 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         :param strict_provider_instance: Do not fall back to another provider instance.
         :param soft_timeout: Seconds to wait before returning None while the search
                              continues in the background; None waits for it to finish.
+        :param raise_rate_limited: Raise the rate limit error instead of returning None
+                                   when the provider asked us to wait. For a caller that
+                                   searches provider after provider and pauses a rate
+                                   limited one.
         """
         prov = visible_provider(
             self.mass, provider_instance_id_or_domain, get_current_user(), strict_provider_instance
@@ -3299,6 +3565,7 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         task = self.mass.create_task(
             self._execute_provider_search(prov, search_query, media_types, limit, cache_key),
             task_id=f"provider_search_{prov.instance_id}_{cache_key}",
+            log_exceptions=False,
         )
         try:
             async with asyncio.timeout(soft_timeout):
@@ -3310,6 +3577,12 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
                 prov.name,
             )
             return None
+        except RateLimited, RetriesExhausted:
+            # the search task raises nothing but a rate limit. For a plain search a
+            # limited provider simply contributes nothing
+            if not raise_rate_limited:
+                return None
+            raise
         if prov_search_results is None:
             return None
         return self._visible_search_results(
@@ -3327,9 +3600,10 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         """
         Execute the actual search on a provider and cache the result.
 
-        Returns None if the provider search failed or timed out. All errors are
-        handled here (and not raised) as this coroutine runs as a background task
-        that may outlive the request that started it.
+        Returns None if the provider search failed or timed out. Errors are handled
+        here (and not raised) as this coroutine runs as a background task that may
+        outlive the request that started it; a rate limit error is raised instead, so a
+        caller that searches provider after provider can pause the limited one.
         """
         try:
             async with asyncio.timeout(SEARCH_PROVIDER_HARD_TIMEOUT):
@@ -3338,6 +3612,9 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
             self.logger.warning("Search on provider %s timed out", prov.name)
             return None
         except MusicAssistantError as err:
+            if is_rate_limit_error(err):
+                self.logger.info("Search on provider %s is rate limited: %s", prov.name, str(err))
+                raise
             self.logger.warning("Search on provider %s failed: %s", prov.name, str(err))
             return None
         except Exception as err:
@@ -3369,7 +3646,7 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
                 provider=provider,
                 category=CACHE_CATEGORY_SEARCH_RESULTS,
             )
-        except Exception as err:
+        except Exception as err:  # noqa: BLE001 - a failed cache write must not break the search
             self.logger.warning("Failed to cache search results for %s: %s", provider, str(err))
 
     def _get_covered_media_types(
@@ -3615,6 +3892,98 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
             },
             allow_retry=True,
         )
+
+    def _register_unavailable_mapping_check_task(self) -> BackgroundTask:
+        """Register the recurring check of unavailable podcast and radio mappings."""
+        utc_hour, utc_minute = local_clock_time_to_utc(3, 0)
+        return self.mass.tasks.register_scheduled_task(
+            task_id=UNAVAILABLE_MAPPING_CHECK_TASK_ID,
+            name="Check unavailable podcasts and radio stations",
+            handler=self._check_unavailable_mappings,
+            schedule=TaskSchedule.daily(hour=utc_hour, minute=utc_minute),
+            translation_key="check_unavailable_mappings",
+            translation_owner=self.translation_owner,
+            metadata={
+                "task_domain": "music_unavailable_mapping_check",
+            },
+            allow_retry=True,
+        )
+
+    async def _check_unavailable_mappings(self) -> None:
+        """Mark unavailable podcast and radio mappings available again when found again."""
+        # podcasts and radio stations often come from providers without a library sync,
+        # which would otherwise be the only way back for such a mapping
+        for ctrl in (self.podcasts, self.radio):
+            rows = [
+                row
+                async for row in self.database.iter_items(
+                    DB_TABLE_PROVIDER_MAPPINGS,
+                    {"media_type": ctrl.media_type.value, "available": 0},
+                )
+            ]
+            for row in rows:
+                if exact_provider(self.mass, row["provider_instance"]) is None:
+                    continue
+                try:
+                    library_item = await ctrl.get_library_item(row["item_id"])
+                except MediaNotFoundError:
+                    continue  # removed in the meantime
+                for mapping in library_item.provider_mappings:
+                    if (mapping.provider_instance, mapping.item_id) == (
+                        row["provider_instance"],
+                        row["provider_item_id"],
+                    ) and await self._found_on_provider(ctrl, mapping):
+                        await self.mark_provider_mapping_available(library_item, mapping)
+
+    async def _found_on_provider(
+        self, ctrl: MediaControllerBase[Any], mapping: ProviderMapping
+    ) -> bool:
+        """Return whether the mapping's own provider finds its item and reports it available."""
+        try:
+            # a cached answer may predate the not found that marked the mapping
+            with request_priority(RequestPriority.LOW):
+                provider_item: MediaItemType = await ctrl.get_provider_item(
+                    mapping.item_id,
+                    mapping.provider_instance,
+                    force_refresh=True,
+                    allow_fallback=False,
+                    strict_provider_instance=True,
+                )
+        except NotImplementedError:
+            # some providers list radio stations they cannot look up one by one
+            return False
+        except REFRESH_FETCH_ERRORS as err:
+            self.logger.debug(
+                "%s/%s is still unavailable: %s", mapping.provider_instance, mapping.item_id, err
+            )
+            return False
+        return provider_item.available
+
+    async def _set_provider_mapping_available(
+        self, media_item: MediaItemType, mapping: ProviderMapping, available: bool
+    ) -> None:
+        """Store whether a library item's provider mapping is available."""
+        if media_item.provider != "library" or mapping.available is available:
+            return
+        self.logger.debug(
+            "Marking %s/%s of %s %s",
+            mapping.provider_instance,
+            mapping.item_id,
+            media_item.uri,
+            "available: found on the provider again"
+            if available
+            else "unavailable: not found on the provider",
+        )
+        mapping.available = available
+        # the item or its mapping may be gone by now, e.g. removed while it was being played
+        with suppress(MediaNotFoundError):
+            await self.update_provider_mapping(
+                media_item.media_type,
+                media_item.item_id,
+                mapping.provider_instance,
+                mapping.item_id,
+                available=available,
+            )
 
     async def _reconcile_duplicate_tracks(self) -> None:
         """Merge a small batch of library tracks that are held twice across providers."""
@@ -3956,6 +4325,75 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
             entry,
         )
 
+    async def _store_progress(
+        self,
+        reference: MediaItemType | ItemMapping,
+        entry: dict[str, Any],
+        user_ids: list[str],
+        user: User | None,
+        *,
+        provider_report: bool,
+        timestamp_reported: bool,
+    ) -> bool:
+        """Store a reported progress for each user; return whether a completed play was recorded."""
+        timestamp = entry["timestamp"]
+        play_history_written = False
+        playlog_written = False
+        for user_id in user_ids:
+            entry["userid"] = user_id
+            stored_timestamp = await self._timestamp_to_store(
+                entry,
+                timestamp,
+                provider_report=provider_report,
+                timestamp_reported=timestamp_reported,
+            )
+            if stored_timestamp is None:
+                continue
+            entry["timestamp"] = stored_timestamp
+            recorded_play = await self._record_completed_play(
+                entry, user_is_resolved=user is not None
+            )
+            await self._upsert_playlog(entry)
+            play_history_written = recorded_play or play_history_written
+            playlog_written = True
+        await self.database.commit()
+        if playlog_written:
+            self._signal_playlog_updated(
+                reference,
+                fully_played=entry["fully_played"],
+                seconds_played=entry["seconds_played"] or 0,
+                userid=user.user_id if user else None,
+            )
+        return play_history_written
+
+    async def _timestamp_to_store(
+        self,
+        entry: dict[str, Any],
+        timestamp: float,
+        *,
+        provider_report: bool,
+        timestamp_reported: bool,
+    ) -> float | None:
+        """Return the timestamp to store a reported progress with, None if the stored is newer."""
+        if not (provider_report or timestamp_reported) or not (
+            row := await self.database.get_row(
+                DB_TABLE_MEDIA_PROGRESS, {key: entry[key] for key in PLAYLOG_CONFLICT_KEYS}
+            )
+        ):
+            return timestamp
+        if (
+            provider_report
+            and bool(row["fully_played"]) == entry["fully_played"]
+            and row["seconds_played"] == entry["seconds_played"]
+        ):
+            # provider syncs repeat unchanged progress, which must not stamp it as just
+            # played: the timestamp orders the in progress items
+            return cast("float", row["timestamp"])
+        if timestamp_reported and row["timestamp"] > timestamp:
+            # the stored progress is newer than the one reported
+            return None
+        return timestamp
+
     async def _record_completed_play(
         self, progress: dict[str, Any], *, user_is_resolved: bool
     ) -> bool:
@@ -4276,13 +4714,13 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         if item.provider == "library" and not item.provider_mappings:
             # a genre has no source of its own: it expands to source-filtered tracks
             return True
-        # plugin providers (such as smart_playlist and radio_playlist) carry no access
-        # record, so their items stay reachable for everyone
-        plugin_instances = {
-            prov.instance_id for prov in self.mass.providers if prov.type == ProviderType.PLUGIN
+        # only music sources carry an access record: items of any other provider (a plugin
+        # such as smart_playlist, the audio sources of a player provider) stay reachable
+        non_music_instances = {
+            prov.instance_id for prov in self.mass.providers if prov.type != ProviderType.MUSIC
         }
         if item.provider != "library":
-            if item.provider in plugin_instances:
+            if item.provider in non_music_instances:
                 return True
             # the builtin provider addresses its items by domain, its mapping holds the instance
             source = next(
@@ -4299,7 +4737,7 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
                 return False
             return playback_instance_for(self.mass, source, allowed) is not None
         return any(
-            mapping.provider_instance in plugin_instances
+            mapping.provider_instance in non_music_instances
             or playback_instance_for(self.mass, mapping.provider_instance, allowed) is not None
             for mapping in item.provider_mappings
         )

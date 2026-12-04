@@ -263,17 +263,32 @@ async def test_the_next_batch_keeps_items_that_are_not_tracks_in_place() -> None
 
 
 @pytest.mark.usefixtures("ordered_batches")
-@pytest.mark.parametrize("option", [QueueOption.ADD, QueueOption.NEXT])
-async def test_a_shuffled_enqueue_remembers_the_end_of_its_first_batch(option: QueueOption) -> None:
-    """The remembered batch end is the 25th item behind what stays fixed, also for play next."""
+async def test_a_shuffled_enqueue_remembers_the_end_of_its_first_batch() -> None:
+    """The remembered batch end is the 25th item behind what stays fixed."""
     ctrl, queue_data = _controller(current_index=2)
 
-    await ctrl._enqueue_with_option(QUEUE_ID, [_item(index) for index in range(100, 110)], option)
+    await ctrl._enqueue_with_option(
+        QUEUE_ID, [_item(index) for index in range(100, 110)], QueueOption.ADD
+    )
 
-    # an add keeps the item after the playing one, and play next pins its first item there
+    # an add keeps the item after the playing one
     first_shuffled = 4
     marker = queue_data.items[first_shuffled + SMART_FADE_ORDERING_BATCH - 1]
     assert queue_data.fade_ordered_until == marker.queue_item_id
+
+
+async def test_a_play_next_leaves_the_remembered_batch_end_alone() -> None:
+    """A play next goes in as a block in its own order, so the ordered batch behind it stays."""
+    ctrl, queue_data = _controller(current_index=2)
+    queue_data.fade_ordered_until = "t20"
+    before = _ids(queue_data.items)
+
+    await ctrl._enqueue_with_option(
+        QUEUE_ID, [_item(index) for index in range(100, 103)], QueueOption.NEXT
+    )
+
+    assert queue_data.fade_ordered_until == "t20"
+    assert _ids(queue_data.items) == [*before[:3], "t100", "t101", "t102", *before[3:]]
 
 
 @pytest.mark.parametrize(
@@ -321,17 +336,17 @@ def test_a_track_change_asks_for_the_next_batch() -> None:
     def player_plays(queue_item_id: str) -> None:
         player: Any = SimpleNamespace(
             player_id=QUEUE_ID,
-            active_output_protocol=None,
-            current_media=SimpleNamespace(
-                source_id=QUEUE_ID, queue_item_id=queue_item_id, uri=None
+            resolve_output_protocol=lambda: SimpleNamespace(
+                current_media=SimpleNamespace(
+                    source_id=QUEUE_ID, queue_item_id=queue_item_id, uri=None
+                )
             ),
-            state=SimpleNamespace(
-                name="Q1",
-                available=True,
-                playback_state=PlaybackState.PLAYING,
-                corrected_elapsed_time=10,
-                group_members=[],
-            ),
+            name="Q1",
+            available=True,
+            playback_state=PlaybackState.PLAYING,
+            fake_paused=False,
+            corrected_elapsed_time=10,
+            group_members=[],
         )
         ctrl._update_queue_from_player(player)
 

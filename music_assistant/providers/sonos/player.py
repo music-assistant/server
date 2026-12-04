@@ -11,9 +11,12 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import logging
+import re
 import time
 from collections import deque
 from dataclasses import dataclass, field, replace
+from enum import Enum
 from typing import TYPE_CHECKING, Any, cast
 from urllib.parse import urlparse
 
@@ -26,48 +29,98 @@ from aiosonos.api.models import (
     MusicService,
     SonosCapability,
 )
+from aiosonos.api.models import PlayBackState as SonosPlayBackState
 from aiosonos.client import SonosLocalApiClient
+from aiosonos.const import LOCAL_API_PORT, SonosEvent
 from aiosonos.const import EventType as SonosEventType
-from aiosonos.const import SonosEvent
-from aiosonos.exceptions import CannotConnect, CommandTimeout, ConnectionFailed, FailedCommand
+from aiosonos.exceptions import (
+    CannotConnect,
+    CommandTimeout,
+    ConnectionFailed,
+    FailedCommand,
+    NotAPlayer,
+    SonosException,
+)
+from music_assistant_models.config_entries import ConfigEntry
 from music_assistant_models.constants import PLAYER_CONTROL_NATIVE
 from music_assistant_models.enums import (
+    ChannelLayout,
+    ConfigEntryType,
+    ContentType,
     EventType,
     IdentifierType,
+    ImageType,
     MediaType,
     PlaybackState,
     PlayerFeature,
+    PlayerType,
     RepeatMode,
 )
 from music_assistant_models.errors import PlayerCommandFailed, PlayerUnavailableError
-from music_assistant_models.player import OutputProtocol, PlayerMedia
+from music_assistant_models.media_items import MediaItemImage
+from music_assistant_models.player import PlayerMedia, PlayerOptionValueType
 
 from music_assistant.constants import (
-    CONF_ENTRY_HTTP_PROFILE_DEFAULT_2,
-    CONF_ENTRY_PREFER_WAV_FOR_LIVE_SOURCES_DEFAULT_ENABLED,
     EXTERNAL_PAUSE_IDLE_TIMEOUT,
+    MASS_LOGO_ONLINE,
     VERBOSE_LOG_LEVEL,
+    PlaybackMethod,
+    PlaybackQuality,
     create_sample_rates_config_entry,
 )
+from music_assistant.controllers.player_queues.constants import (
+    LOST_FLOW_RESTART_LIMIT,
+    LOST_FLOW_RESTART_WINDOW,
+)
+from music_assistant.controllers.streams.constants import STREAM_HEAD_START, PacingProfile
+from music_assistant.controllers.streams.hls_stream import is_hls_url, stream_url_codec
 from music_assistant.helpers.util import is_valid_mac_address
 from music_assistant.helpers.wake_on_lan import send_magic_packet
-from music_assistant.models.player import AnnouncementFeature, Player, PlayerSource
+from music_assistant.models.player import PlayerSource
+from music_assistant.models.player_protocol import (
+    AnnouncementFeature,
+    Delivery,
+    PlayableFormat,
+    PlayerProtocol,
+)
 from music_assistant.providers.sonos.const import (
+    AMP_MODEL,
+    AUDIO_IN_SERVICE,
+    CONF_SHOW_DEVICE_SETTINGS,
+    DEVICE_FEATURE_PORTABLE,
     DEVICE_FEATURE_WAKEABLE,
     NON_HIRES_MODELS,
+    OPTION_EVENT_VARIABLES,
+    OPTIONS_EVENT_READ_DELAY,
+    OPTIONS_EVENTS_POLL_INTERVAL,
+    OPTIONS_POLL_INTERVAL,
     PLAYBACK_STATE_MAP,
     PLAYER_SOURCE_MAP,
     PREVIOUS_ITEMS,
+    RENDERING_CONTROL_SERVICE,
     SOURCE_AIRPLAY,
     SOURCE_LINE_IN,
+    SOURCE_LINE_IN_OF,
+    SOURCE_MUSIC_ASSISTANT,
     SOURCE_RADIO,
     SOURCE_SPOTIFY,
     SOURCE_TV,
     UNSUPPORTED_MODELS_NATIVE_ANNOUNCEMENTS,
     UPCOMING_ITEMS,
+    UPNP_PORT,
 )
+from music_assistant.providers.sonos.helpers import get_channel_layout
+from music_assistant.providers.sonos.options import (
+    SONOS_OPTIONS,
+    SonosDevice,
+    SonosOption,
+    read_player_options,
+)
+from music_assistant.providers.sonos.upnp import UPNP_ERRORS, SonosSpeakerUpnp
 
 if TYPE_CHECKING:
+    from collections.abc import AsyncIterator, Callable, Iterable
+
     from aiosonos.api.models import (
         AudioClipStatusEvent,
         GroupCoordinatorChanged,
@@ -76,8 +129,10 @@ if TYPE_CHECKING:
     )
     from aiosonos.api.models import DiscoveryInfo as SonosDiscoveryInfo
     from aiosonos.group import SonosGroup
-    from music_assistant_models.config_entries import ConfigEntry
+    from music_assistant_models.player_queue import PlayerQueue
     from music_assistant_models.queue_item import QueueItem
+
+    from music_assistant.models.player import Player
 
     from .provider import SonosPlayerProvider
 
@@ -89,6 +144,20 @@ SUPPORTED_FEATURES = {
     PlayerFeature.SET_MEMBERS,
     PlayerFeature.GAPLESS_PLAYBACK,
 }
+
+
+class SonosRoute(Enum):
+    """The way a Sonos speaker gets the media it plays."""
+
+    # an item of the cloud queue, which the speaker reads its upcoming items from
+    CLOUD_QUEUE = "cloud_queue"
+    # the one stream of a queue in flow mode, as the only item of the cloud queue
+    FLOW_ITEM = "flow_item"
+    # a stream that is no item of our queue (a live source, or the stream of a universal group
+    # the speaker is a member of), as the only item of the cloud queue
+    STREAM_ITEM = "stream_item"
+    # one stream over the speaker's stream url, without a cloud queue
+    STREAM_URL = "stream_url"
 
 
 @dataclass
@@ -106,6 +175,13 @@ class SonosQueueWindow:
 # the whole batch until it gives up on the item.
 REPORTED_ERROR_HISTORY = 16
 
+# The reasons a speaker gives for running out of audio, and on how many items of one playback
+# session it does that before a warning names it.
+RAN_DRY_REASONS = ("ERROR_BUFFERING", "ERROR_LSE")
+RAN_DRY_WARNING_AT = 3
+# the reason a speaker gives for losing its connection to an item
+LOST_CONNECTION_REASON = "ERROR_LOST_CONNECTION"
+
 # seconds for a woken speaker's radio to come up, and for a queue load to start it playing
 WAKE_TIMEOUT = 15
 WAKE_PLAY_KICK_TIMEOUT = 2
@@ -115,6 +191,15 @@ MOVED_GROUP_TIMEOUT = 5
 # seconds a queue released on a session eviction still counts for a coordinator move:
 # the speaker may send the eviction just before the move
 EVICTED_QUEUE_GRACE = 5
+# seconds a speaker gets to answer for its grouping after a group change; a healthy one
+# answers within 50 ms, one that lost power never does
+GROUPS_REFRESH_TIMEOUT = 2
+# seconds between two reads of a speaker's grouping while a group change is waited for
+GROUPS_POLL_INTERVAL = 0.25
+# seconds the members of a native group get to rejoin it after AirPlay playback started on
+# its coordinator: Sonos drops them from the group, and a member it moves the old group to
+# goes offline for up to 11 seconds
+AIRPLAY_GROUP_RESTORE_TIMEOUT = 30
 # seconds past an announcement's own duration to wait for the speaker to report it done
 ANNOUNCEMENT_STATUS_MARGIN = 5
 # clip states after which the speaker no longer plays the clip
@@ -124,38 +209,69 @@ FINISHED_CLIP_STATES = (
     AudioClipStatus.INTERRUPTED,
     AudioClipStatus.ERROR,
 )
+# playback states in which a session holds its speaker
+RENDERING_STATES = (PlaybackState.PLAYING, PlaybackState.PAUSED)
 SESSION_EVICTED_ERROR = "ERROR_SESSION_EVICTED"
+# the id of the one cloud queue item a queue in flow mode plays as: no item of the queue
+FLOW_ITEM_ID = "flow"
+# the id of the one cloud queue item a stream that is no item of our queue plays as
+STREAM_ITEM_ID = "stream"
+REPEAT_ROUND_SUFFIX = re.compile(r"~r(\d+)")
 
 
-class SonosPlayer(Player):
+class SonosPlayer(PlayerProtocol):
     """Holds the details of the (discovered) Sonosplayer."""
 
     _attr_external_pause_idle_timeout = EXTERNAL_PAUSE_IDLE_TIMEOUT
     # the speaker names the service it plays itself, so its source list is trusted
     _attr_trusts_reported_source = True
+    # set up in setup(), with the client
+    upnp: SonosSpeakerUpnp
 
     def __init__(
         self,
         prov: SonosPlayerProvider,
-        player_id: str,
+        protocol_id: str,
         discovery_info: SonosDiscoveryInfo,
+        api_port: int = LOCAL_API_PORT,
+        upnp_port: int = UPNP_PORT,
     ) -> None:
-        """Initialize the SonosPlayer."""
-        super().__init__(prov, player_id)
+        """
+        Initialize the SonosPlayer.
+
+        :param prov: The Sonos provider.
+        :param protocol_id: The Sonos player ID.
+        :param discovery_info: The discovery info the speaker returned.
+        :param api_port: The port of the speaker's local API.
+        :param upnp_port: The port of the speaker's UPnP services.
+        """
+        super().__init__(prov, protocol_id)
         self.discovery_info = discovery_info
+        self._api_port = api_port
+        self._upnp_port = upnp_port
         self.connected: bool = False
         self._listen_task: asyncio.Task[None] | None = None
         self._connect_lock = asyncio.Lock()
         mac_address = self._extract_mac_from_player_id()
         self._wol_mac = mac_address if mac_address and is_valid_mac_address(mac_address) else None
-        self._wakeable = self._wol_mac is not None and _is_wakeable(discovery_info)
+        # a speaker on mains power can be wakeable too, but does not go to sleep
+        self._sleeps = (
+            self._wol_mac is not None
+            and _has_device_feature(discovery_info, DEVICE_FEATURE_WAKEABLE)
+            and _has_device_feature(discovery_info, DEVICE_FEATURE_PORTABLE)
+        )
         # a dropped connection confirmed as sleep, as opposed to a passing blip
         self._marked_asleep = False
         # the connection followed a sleep; the speaker then restores its session paused
         self._woken_from_sleep = False
-        # the MA queue the loaded cloud queue serves, and the version the speaker
-        # compares against to decide whether its cached copy is still valid
+        # the MA queue the loaded cloud queue serves, the playback session of it that was
+        # loaded, and the version the speaker compares against to decide whether its cached
+        # copy is still valid
         self.cloud_queue_id: str | None = None
+        # set when that queue is a group's whose stream this speaker renders as its leader:
+        # the cloud queue and its stream urls then name the group
+        self.group_queue_id: str | None = None
+        self._loaded_session_id: str | None = None
         self.cloud_queue_version: float = time.time()
         # advanced on every play_media: item ids are served suffixed with it, so a
         # reload of the item the speaker is already playing gets a fresh identity.
@@ -166,36 +282,173 @@ class SonosPlayer(Player):
         # speaker reports that id for the position, while the audio it fetches there is
         # whatever the queue holds at that position by then
         self._window_item_ids: dict[int, str] = {}
+        # the position and id of that window's last item, when it said the queue goes on: the
+        # speaker reads on from there as it nears the end of that item
+        self._window_open_end: tuple[int, str] | None = None
         # (position, queue item served) by the id the speaker held for that position when it
         # fetched it: kept across window rebuilds, which move the items to other positions
         self._served_bindings: dict[str, tuple[int, str]] = {}
-        # failures already logged, so the speaker's resends are not logged again
-        self.reported_playback_errors: deque[str] = deque(maxlen=REPORTED_ERROR_HISTORY)
+        # (report id, whether the speaker played on) of the failures already handled, so the
+        # speaker's resends are not handled again
+        self.reported_playback_errors: deque[tuple[str, bool]] = deque(
+            maxlen=REPORTED_ERROR_HISTORY
+        )
+        # the playback session and the items in it the speaker ran out of audio on
+        self._ran_dry: tuple[str | None, set[str]] = (None, set())
         self._announcement_media: PlayerMedia | None = None
         # the queue a session eviction released, and when (time.monotonic)
         self._evicted_cloud_queue: tuple[str, float] | None = None
-        # the MA queue the speaker plays as one stream (flow mode): no cloud queue is loaded
+        # the MA queue the speaker plays as one compressed stream over its stream url (flow
+        # mode, or an item without an end): no cloud queue is loaded
         self._flow_queue_id: str | None = None
-        # the playback session our queue was loaded into
+        # the stream of a queue in flow mode, served as the one item of the loaded cloud queue
+        self._flow_media: PlayerMedia | None = None
+        # a stream that is no item of our queue, as handed over: served as the one item of the
+        # loaded cloud queue, and loaded again when the speaker loses it
+        self._stream_media: PlayerMedia | None = None
+        # when that stream was loaded again (time.monotonic), and the load it was last done for
+        self._stream_restart_times: list[float] = []
+        self._stream_restarted_generation: int | None = None
+        # the speaker was paused in the one stream of its cloud queue, and whether it was asked
+        # to be loaded again since the speaker played again by itself
+        self._flow_paused = False
+        self._flow_resume_asked = False
+        # the playback session our queue, live source or group stream was loaded into
         self._queue_session_id: str | None = None
+        # the live source or stream of a universal group that load plays, as handed over
+        self._loaded_stream: PlayerMedia | None = None
         # hand-overs of a group the speakers moved outside MA, one per move
         self._hand_over_tasks: set[asyncio.Task[None]] = set()
+        # this speaker leaves the group it leads while that group plays on, led by one of its
+        # members: Music Assistant hands the queue of that group over itself
+        self._stepping_out = False
+        # the member the speaker names as the coordinator of the group it leaves, once it does
+        self._moved_to: asyncio.Future[str] | None = None
+        # the item this speaker took over from the leader of its group while it played
+        self._taken_over_item_id: str | None = None
+        # the members the running AirPlay group restore still has to bring back
+        self._airplay_rejoin_members: set[str] = set()
+        # the AirPlay session on the speaker is Music Assistant's own; the speaker keeps
+        # reporting it, paused, for a while after Music Assistant stopped streaming
+        self._own_airplay_session = False
+        # the other speakers of this speaker's set, as last reported to the players controller
+        self._reported_bonded_ids: set[str] = set()
+        # whether something is connected to the line-in, None until the speaker reported it
+        self._line_in_connected: bool | None = None
 
     @property
     def source_list(self) -> list[PlayerSource]:
-        """Return this player's sources; a service we did not map is listed only while it plays."""
+        """
+        Return this player's sources, with the line-in of the speakers of its household.
+
+        A service we did not map is listed only while it plays, and so is the line-in of
+        another speaker that has nothing connected to it.
+        """
         # the entry of such a service can outlive the source it stands for: once a paused
         # session is given up on, the speaker keeps reporting it and rebuilds the entry
         return [
-            x
-            for x in self._attr_source_list
-            if x.id in PLAYER_SOURCE_MAP or x.id == self._attr_active_source
+            *(
+                x
+                for x in self._attr_source_list
+                if x.id in PLAYER_SOURCE_MAP or x.id == self._attr_active_source
+            ),
+            *self._household_line_ins(),
         ]
 
     @property
     def announcement_features(self) -> set[AnnouncementFeature]:
         """Return SUPPORTS_VOLUME and COORDINATES_START: clips honour the level and start in step."""
         return {AnnouncementFeature.SUPPORTS_VOLUME, AnnouncementFeature.COORDINATES_START}
+
+    @property
+    def fetches_files(self) -> bool:
+        """Return True: a speaker pauses, resumes and seeks by asking for a part of a track."""
+        return True
+
+    @property
+    def can_seek_in_file(self) -> bool:
+        """Return whether the speaker reports it can seek in the item it plays now."""
+        if not self.connected or (group := self.client.player.group) is None:
+            return False
+        return bool(group.playback_actions.raw_data.get("canSeek", False))
+
+    @property
+    def shows_stream_titles(self) -> bool:
+        """Return True: a speaker shows the titles in a stream it plays from its stream url."""
+        return True
+
+    @property
+    def default_playback_quality(self) -> PlaybackQuality:
+        """Return lossless compressed: FLAC, which a speaker gets as an HLS stream."""
+        return PlaybackQuality.LOSSLESS_COMPRESSED
+
+    @property
+    def playback_methods(self) -> set[PlaybackMethod]:
+        """Return the playback methods, without track by track: a speaker moves on by itself."""
+        return super().playback_methods - {PlaybackMethod.TRACK_BY_TRACK}
+
+    @property
+    def playable_formats(self) -> list[PlayableFormat]:
+        """Return the codecs a speaker plays, with the sample rates and bit depths of each."""
+        hi_res = self._attr_device_info.model not in NON_HIRES_MODELS
+        sample_rates = (44100, 48000)
+        return [
+            # a speaker hands on only 16 bits of a WAV to its stereo partner and group members
+            PlayableFormat(ContentType.WAV, sample_rates, (16,)),
+            # FLAC has no size before it is encoded: a track goes out as an HLS stream, which
+            # the speaker pauses, resumes and seeks in as in a file
+            PlayableFormat(
+                ContentType.FLAC, sample_rates, (16, 24) if hi_res else (16,), (Delivery.HLS,)
+            ),
+            PlayableFormat(ContentType.MP3, sample_rates, (16,)),
+        ]
+
+    @property
+    def live_source_codecs(self) -> dict[PlaybackQuality, ContentType]:
+        """Return WAV, FLAC and MP3: FLAC goes out as a live HLS stream, seconds behind the source."""
+        return {
+            PlaybackQuality.LOSSLESS_UNCOMPRESSED: ContentType.WAV,
+            PlaybackQuality.LOSSLESS_COMPRESSED: ContentType.FLAC,
+            PlaybackQuality.COMPRESSED: ContentType.MP3,
+        }
+
+    @property
+    def default_live_source_quality(self) -> PlaybackQuality:
+        """Return the uncompressed level, which plays a live source with the shortest delay."""
+        return PlaybackQuality.LOSSLESS_UNCOMPRESSED
+
+    def live_stream_head_start(self, codec: ContentType) -> float:
+        """Return a second in a lossless codec: the speaker gives up on a stream without one."""
+        return STREAM_HEAD_START[PacingProfile.LOW_LATENCY] if codec.is_lossless() else 0
+
+    @property
+    def can_hand_over_session(self) -> bool:
+        """Return whether the sync group this speaker leads plays on when the speaker leaves it."""
+        if not self.connected or not self.group_queue_id or not self.client.player.is_coordinator:
+            return False
+        # the member that takes the group over asks for the rest of the track it plays,
+        # which only a track that is served in parts answers
+        return self._plays_item_in_parts(self.group_controller)
+
+    @property
+    def stops_on_pause(self) -> bool:
+        """Return whether a pause would stop the speaker, which can not resume what it plays."""
+        if not self.connected or self.client.player.is_passive:
+            return False
+        if (group := self.client.player.group) is None:
+            return False
+        active_source = self.player.active_source if self.player is not None else None
+        if (
+            active_source
+            and self.mass.player_queues.get(active_source)
+            and not self._pauses_in_place(group)
+        ):
+            # Sonos resumes a paused track by asking for the rest of it, which only a track
+            # served in parts or an HLS stream that waits for it answers: any other queue
+            # item starts over and is skipped, so we stop the player instead.
+            # https://github.com/music-assistant/support/issues/3758
+            return True
+        return not group.playback_actions.can_pause
 
     @property
     def group_controller(self) -> SonosGroup:
@@ -208,7 +461,7 @@ class SonosPlayer(Player):
     @property
     def synced_to(self) -> str | None:
         """
-        Return the id of the player this player is synced to (sync leader).
+        Return the protocol id of the speaker this speaker is synced to (sync leader).
 
         If this player is not synced to another player (or is the sync leader itself),
         this should return None.
@@ -225,7 +478,11 @@ class SonosPlayer(Player):
         assert self.device_info.ip_address is not None  # for type checking
         # connect the player first so we can fail early
         self.client = SonosLocalApiClient(
-            self.device_info.ip_address, self.mass.http_session_no_ssl
+            self.device_info.ip_address, self.mass.http_session_no_ssl, self._api_port
+        )
+        provider = cast("SonosPlayerProvider", self._provider)
+        self.upnp = SonosSpeakerUpnp(
+            provider.upnp, self.device_info.ip_address, self._upnp_port, self.logger
         )
         await self._connect(False)
 
@@ -242,7 +499,10 @@ class SonosPlayer(Player):
             _supported_features.add(PlayerFeature.VOLUME_MUTE)
         _supported_features.add(PlayerFeature.NEXT_PREVIOUS)
         _supported_features.add(PlayerFeature.ENQUEUE)
-        if self._wakeable:
+        _supported_features.add(PlayerFeature.OPTIONS)
+        # the speaker sends no event when its settings change; the first poll reads them
+        self._attr_needs_poll = True
+        if self._sleeps:
             _supported_features.add(PlayerFeature.POWER)
             self._attr_powered = True
         self._attr_supported_features = _supported_features
@@ -256,8 +516,8 @@ class SonosPlayer(Player):
         self._attr_can_group_with = {self._provider.instance_id}
 
         # Add identifiers for matching with other protocols (like AirPlay, DLNA)
-        # The player_id is the Sonos UUID (e.g., RINCON_xxxxxxxxxxxx)
-        self._attr_device_info.add_identifier(IdentifierType.UUID, self.player_id)
+        # The protocol_id is the Sonos UUID (e.g., RINCON_xxxxxxxxxxxx)
+        self._attr_device_info.add_identifier(IdentifierType.UUID, self.protocol_id)
         # Extract MAC address from Sonos player_id (RINCON_XXXXXXXXXXXX01400)
         # The middle part contains the MAC address (last 6 bytes in hex)
         mac_address = self._extract_mac_from_player_id()
@@ -265,37 +525,47 @@ class SonosPlayer(Player):
         if mac_address and is_valid_mac_address(mac_address):
             self._attr_device_info.add_identifier(IdentifierType.MAC_ADDRESS, mac_address)
 
-        if SonosCapability.LINE_IN in self.discovery_info["device"]["capabilities"]:
-            self._attr_source_list.append(PLAYER_SOURCE_MAP[SOURCE_LINE_IN])
         if SonosCapability.HT_PLAYBACK in self.discovery_info["device"]["capabilities"]:
             self._attr_source_list.append(PLAYER_SOURCE_MAP[SOURCE_TV])
         if SonosCapability.AIRPLAY in self.discovery_info["device"]["capabilities"]:
             self._attr_source_list.append(PLAYER_SOURCE_MAP[SOURCE_AIRPLAY])
 
         self.update_attributes()
-        await self.mass.players.register_or_update(self)
+        await self.mass.players.register(self)
+        if self.provider.get_protocol(self.protocol_id) is not self:
+            # the attach skipped it (e.g. a disabled player or during a teardown):
+            # release the connection setup opened, as only an attached protocol
+            # gets detached
+            await self.on_detach()
 
+    async def on_attach(self, player: Player) -> None:
+        """Handle logic when the protocol is attached to its player."""
         # register callback for state changed
-        self._on_unload_callbacks.append(
+        self._on_detach_callbacks.append(
             self.client.subscribe(
                 self.on_player_event,
                 (
+                    SonosEventType.GROUP_ADDED,
                     SonosEventType.GROUP_UPDATED,
                     SonosEventType.PLAYER_UPDATED,
                 ),
             )
         )
-        self._on_unload_callbacks.append(
+        self._on_detach_callbacks.append(
             self.client.subscribe(self._on_playback_error, SonosEventType.PLAYBACK_ERROR)
         )
-        self._on_unload_callbacks.append(
+        self._on_detach_callbacks.append(
             self.client.subscribe(
                 self._on_group_coordinator_changed, SonosEventType.GROUP_COORDINATOR_CHANGED
             )
         )
-        self._on_unload_callbacks.append(
+        self._on_detach_callbacks.append(
             self.client.subscribe(self._on_session_error, SonosEventType.SESSION_ERROR)
         )
+        if not self.connected and not self._marked_asleep:
+            # the object attaches again after a detach closed its connection
+            self.reconnect()
+        self._report_bonded_speakers()
 
     async def get_config_entries(self) -> list[ConfigEntry]:
         """Return all (provider/player specific) Config Entries for the player."""
@@ -304,22 +574,30 @@ class SonosPlayer(Player):
         # when the user selects fewer rates.
         hi_res = self._attr_device_info.model not in NON_HIRES_MODELS
         return [
-            CONF_ENTRY_HTTP_PROFILE_DEFAULT_2,
-            CONF_ENTRY_PREFER_WAV_FOR_LIVE_SOURCES_DEFAULT_ENABLED,
             create_sample_rates_config_entry(
                 supported_sample_rates=[44100, 48000],
                 supported_bit_depths=[16, 24] if hi_res else [16],
                 safe_max_sample_rate=48000,
                 safe_max_bit_depth=24 if hi_res else 16,
             ),
+            ConfigEntry(
+                key=CONF_SHOW_DEVICE_SETTINGS,
+                type=ConfigEntryType.BOOLEAN,
+                default_value=False,
+            ),
         ]
 
-    async def on_unload(self) -> None:
-        """Handle logic when the player is unloaded from the Player controller."""
-        await super().on_unload()
+    async def on_detach(self) -> None:
+        """Handle logic when the protocol is detached from its player."""
+        await super().on_detach()
+        # an offline or sleeping speaker would hold up the detach until the request times out;
+        # its subscription runs out on the speaker itself
+        if self.connected:
+            await self.upnp.unfollow()
         for task_id in (
-            f"sonos_reconnect_{self.player_id}",
-            f"restore_airplay_group_{self.player_id}",
+            f"sonos_reconnect_{self.protocol_id}",
+            f"restore_airplay_group_{self.protocol_id}",
+            f"sonos_options_{self.protocol_id}",
         ):
             # a timer that already fired lives on as a task under the same id,
             # so both are needed to cover the pending and the running case
@@ -356,6 +634,57 @@ class SonosPlayer(Player):
         self._mark_asleep()
         self.update_state()
 
+    async def on_power_cut(self) -> None:
+        """Let go of the speaker, whose power was cut: it reads unavailable and is not tried."""
+        if self.player is None:
+            return
+        task_id = f"sonos_reconnect_{self.protocol_id}"
+        # a timer that already fired lives on as a task under the same id
+        self.mass.cancel_timer(task_id)
+        self.mass.cancel_task(task_id)
+        try:
+            await self._disconnect()
+        finally:
+            # also when the close was ended before the speaker answered it. Not once it is
+            # detached, which lets go of the connection itself, nor when the speaker was
+            # connected to anew meanwhile
+            if self.player is not None and not self.connected:
+                self._attr_available = False
+                self.update_state()
+
+    async def on_power_restored(self) -> None:
+        """Connect to the speaker anew, now that its power is back and it has started up."""
+        if self.player is None:
+            return
+        listener = self._listen_task
+        not_a_player = False
+        try:
+            # from what a power cut leaves: a connection to the speaker as it was answers
+            # nothing, and a reconnect that still runs may hang on it
+            await self.on_power_cut()
+            if listener is not None:
+                # ended before the new connection is made, which its cleanup would take
+                # for its own
+                await asyncio.wait([listener])
+            # a connect to a speaker that is not up hangs on its stale ARP entry, so probe first
+            if await self._is_reachable() and self.player is not None:
+                with contextlib.suppress(ConnectionFailed, CannotConnect, ClientError):
+                    await self._connect()
+        except NotAPlayer:
+            # part of another player's set: connecting again fails the same way
+            not_a_player = True
+        finally:
+            if self.player is not None and not self.connected and not not_a_player:
+                # not up yet, or the wait for it was ended before it answered
+                self.reconnect(5)
+        if not self.connected:
+            return
+        if self.player is None:
+            # detached while it connected: nothing else lets go of this connection
+            await self._disconnect()  # type: ignore[unreachable]
+            return
+        self.on_player_event(None)
+
     async def volume_set(self, volume_level: int) -> None:
         """
         Handle VOLUME_SET command on the player.
@@ -376,6 +705,56 @@ class SonosPlayer(Player):
         """
         await self.client.player.set_volume(muted=muted)
 
+    async def set_option(self, option_key: str, option_value: PlayerOptionValueType) -> None:
+        """
+        Handle SET_OPTION command on the player.
+
+        :param option_key: The key of the PlayerOption.
+        :param option_value: The new value of the PlayerOption.
+        """
+        option = next((x for x in SONOS_OPTIONS if x.key == option_key), None)
+        if option is None or option.write is None:
+            msg = f"Option {option_key} can not be set on {self.display_name}"
+            raise PlayerCommandFailed(
+                msg,
+                translation_key="option_not_settable",
+                translation_owner=self.translation_owner,
+                translation_args=[option_key, self.display_name],
+            )
+        try:
+            await option.write(self._options_device, option_value)
+        except (SonosException, *UPNP_ERRORS) as err:
+            msg = f"Failed to set option {option_key} on {self.display_name}: {err}"
+            raise PlayerCommandFailed(
+                msg,
+                translation_key="option_set_failed",
+                translation_owner=self.translation_owner,
+                translation_args=[option_key, self.display_name],
+            ) from err
+        await self._update_options()
+
+    @property
+    def poll_interval(self) -> int:
+        """Return the poll interval of the player options."""
+        if self.upnp.follows and not any(option.polled for option in self._offered_options):
+            return OPTIONS_EVENTS_POLL_INTERVAL
+        return OPTIONS_POLL_INTERVAL
+
+    async def poll(self) -> None:
+        """Follow (renew) the speaker's events, and poll the options they do not cover."""
+        if not self.connected:
+            return
+        await self.upnp.follow(self._on_upnp_change, self._event_services)
+        if not self.upnp.follows:
+            await self._update_options()
+        elif polled := [option for option in self._offered_options if option.polled]:
+            await self._update_options(polled)
+
+    async def on_config_updated(self) -> None:
+        """Handle a (changed) player config: the device settings may be offered or not."""
+        if self.connected:
+            self._schedule_options_read()
+
     async def play(self) -> None:
         """Handle PLAY command on the player."""
         if self.client.player.is_passive:
@@ -392,21 +771,26 @@ class SonosPlayer(Player):
             self.logger.debug(
                 "Source %s on Sonos player %s can not be resumed: %s",
                 self._attr_active_source,
-                self.player_id,
+                self.protocol_id,
                 err,
             )
-            self.mark_external_source_ended()
+            if self.player is not None:
+                self.player.mark_external_source_ended()
             self.update_state()
 
     async def stop(self) -> None:
         """Handle STOP command on the player."""
-        self.mark_stop_called()
+        if self.player is not None:
+            self.player.mark_stop_called()
         if self.client.player.is_passive:
             self.logger.debug("Ignore STOP command: Player is synced to another player.")
             return
         await self.group_controller.stop()
         self._forget_queue()
         self._announcement_media = None
+        if self._attr_playback_state == PlaybackState.PAUSED:
+            # a paused speaker has no change of state to report for the stop
+            self.update_attributes()
         self.update_state()
 
     async def pause(self) -> None:
@@ -418,17 +802,7 @@ class SonosPlayer(Player):
         if self.client.player.is_passive:
             self.logger.debug("Ignore PAUSE command: Player is synced to another player.")
             return
-        active_source = self.state.active_source
-        if active_source and self.mass.player_queues.get(active_source):
-            # Sonos seems to be bugged when playing our queue tracks and we send pause,
-            # it can't resume the current track and simply aborts/skips it
-            # so we stop the player instead.
-            # https://github.com/music-assistant/support/issues/3758
-            # TODO: revisit this later once we implemented support for range requests
-            # as I have the feeling the pause issue is related to seek support (=range requests)
-            await self.stop()
-            return
-        if not self.group_controller.playback_actions.can_pause:
+        if self.stops_on_pause:
             await self.stop()
             return
         await self.group_controller.pause()
@@ -465,7 +839,8 @@ class SonosPlayer(Player):
 
         Seek to a specific position in the current track.
         Will only be called if the player reports PlayerFeature.SEEK is
-        supported and the player is NOT currently playing a MA queue.
+        supported and the player is NOT currently playing a MA queue, or
+        when it reports `can_seek_in_file` for the queue item it plays as a file.
 
         :param position: The position to seek to, in seconds.
         """
@@ -497,7 +872,42 @@ class SonosPlayer(Player):
             repeat_one=repeat_mode == RepeatMode.ONE,
         )
 
-    async def play_media(
+    @contextlib.asynccontextmanager
+    async def prepare_play_media(self) -> AsyncIterator[None]:
+        """Keep the native group members of this speaker grouped across a start over AirPlay."""
+        members: set[str] = set()
+        leave_session = False
+        to_remove: set[str] = set()
+        airplay = self._airplay_output()
+        if airplay is not None and self.connected and self.client.player.is_coordinator:
+            native_members = set(self.client.player.group_members) - {self.protocol_id}
+            # members a running restore still has to bring back belong to the group as well;
+            # this start takes them over, and a removal on purpose meanwhile drops them here
+            members = native_members | self._airplay_rejoin_members
+            self.mass.cancel_task(f"restore_airplay_group_{self.protocol_id}")
+            self._airplay_rejoin_members = members
+            # A new AirPlay session makes Sonos drop the coordinator's native members, and move
+            # a live group to one of them, which then hangs or restarts. So our session is left
+            # first, and the members are taken out to rejoin once AirPlay plays. A derived
+            # transport starts AirPlay only after this start returned: its members stay in until
+            # Sonos drops them. A session that already renders keeps its members.
+            if native_members and airplay.playback_state not in RENDERING_STATES:
+                leave_session = True
+                if self.player is not None and (
+                    self.player.active_output_protocol == airplay.protocol_id
+                ):
+                    to_remove = native_members
+        try:
+            if leave_session:
+                await self._leave_native_session()
+            if to_remove:
+                await self._remove_native_members(to_remove)
+            yield
+        finally:
+            if members:
+                self._start_airplay_group_restore(members)
+
+    async def play_media(  # noqa: PLR0915
         self,
         media: PlayerMedia,
     ) -> None:
@@ -529,9 +939,14 @@ class SonosPlayer(Player):
         # awaits in between, and an empty window served in that gap stops the current queue
         self._announcement_media = None
         self.cloud_queue_item_generation += 1
+        self._taken_over_item_id = None
         self.bump_cloud_queue_version()
         # a new load serves fresh positions; what the old one fetched says nothing about it
         self._served_bindings.clear()
+        if (reported := self._attr_current_media) is not None and reported.queue_item_id:
+            # the item reported last belongs to the replaced load: until the speaker reports
+            # on this one, it would move the queue back to the item that played before
+            self._attr_current_media = replace(reported, queue_item_id=None)
 
         if media.media_type == MediaType.ANNOUNCEMENT:
             # We cannot use play_stream_url for announcements because Sonos treats those
@@ -539,7 +954,7 @@ class SonosPlayer(Player):
             media.duration = await self.mass.streams.get_announcement_duration(media)
             media.queue_item_id = "announcement"
             self._announcement_media = media
-            cloud_queue_url = f"{self.mass.streams.base_url}/sonos_queue/{self.player_id}/v2.3/"
+            cloud_queue_url = f"{self.mass.streams.base_url}/sonos_queue/{self.protocol_id}/v2.3/"
             try:
                 await self.group_controller.play_cloud_queue(
                     cloud_queue_url,
@@ -552,18 +967,38 @@ class SonosPlayer(Player):
                 raise
             return
 
-        if not self.flow_mode and media.source_id and media.queue_item_id:
+        if (route := await self._route(media)) is SonosRoute.STREAM_ITEM:
+            await self._play_stream_item(media, woken)
+            return
+        if media.source_id and route is not SonosRoute.STREAM_URL:
             # Regular Queue item playback
             # create a sonos cloud queue and load it, into the session already playing if any
             previous_queue_id = self._playing_queue_id()
             self._queue_session_id = None
             self._flow_queue_id = None
+            self._stream_media = None
+            self._loaded_stream = None
             self.cloud_queue_id = media.source_id
-            cloud_queue_url = f"{self.mass.streams.base_url}/sonos_queue/{self.player_id}/v2.3/"
+            self.group_queue_id = None
+            if self._leads_group_queue(media.source_id):
+                self._claim_group_queue(media.source_id)
+            self._flow_media = (
+                await self._flow_item_media(media) if route is SonosRoute.FLOW_ITEM else None
+            )
+            self._flow_paused = self._flow_resume_asked = False
+            loaded_item_id = (self._flow_media or media).queue_item_id
+
+            def _load_starts(_sonos_session_id: str) -> None:
+                self._loaded_session_id = media.queue_session_id
+
+            cloud_queue_url = (
+                f"{self.mass.streams.base_url}/sonos_queue/{self._queue_url_id()}/v2.3/"
+            )
             try:
                 await self.group_controller.play_cloud_queue(
                     cloud_queue_url,
-                    item_id=self.wire_item_id(media.queue_item_id),
+                    item_id=self.wire_item_id(loaded_item_id),
+                    on_session=_load_starts,
                 )
             except (Exception, asyncio.CancelledError) as err:
                 self._settle_failed_load(err, media.source_id, previous_queue_id)
@@ -595,8 +1030,12 @@ class SonosPlayer(Player):
         # whatever the source turns out to be, it is not our queue any more
         self._forget_queue()
         self._announcement_media = None
-        if source == SOURCE_LINE_IN:
-            await self.group_controller.load_line_in(play_on_completion=True)
+        if device_id := _line_in_device_id(source):
+            # the speaker's own line-in is the one it loads by default
+            await self.group_controller.load_line_in(
+                device_id=None if device_id == self.protocol_id else device_id,
+                play_on_completion=True,
+            )
         elif source == SOURCE_TV:
             await self.client.player.load_home_theater_playback()
         else:
@@ -621,8 +1060,15 @@ class SonosPlayer(Player):
 
          :param media: Details of the item that needs to be enqueued on the player.
         """
+        if self._flow_queue_id or self._flow_media is not None:
+            # the speaker plays one stream and holds no cloud queue to read a next item from
+            return
+        if self._stepping_out:
+            # the cloud queue went to the speaker that leads the group now
+            return
         if media.source_id:
             self.cloud_queue_id = media.source_id
+            self._loaded_session_id = media.queue_session_id
         await self.refresh_cloud_queue()
 
     def wire_item_id(self, queue_item_id: str | None, generation: int | None = None) -> str | None:
@@ -691,13 +1137,42 @@ class SonosPlayer(Player):
             and self.served_item_id(wire_item_id) == self.current_media.queue_item_id
         )
 
+    @property
+    def reports_own_play_time(self) -> bool:
+        """
+        Return whether the speaker reports the time it played itself as its position in an item.
+
+        A speaker that took a playing group over does so until the queue is loaded on it
+        anew: where it is in an item is in its playback status.
+        """
+        return self._taken_over_item_id is not None
+
+    def is_served_in_parts(self, queue_item_id: str | None) -> bool:
+        """
+        Return whether an item of the loaded cloud queue is served to the speaker in parts.
+
+        That is as a file or as an HLS stream with its length: the speaker pauses, resumes and
+        seeks in such an item by itself.
+
+        :param queue_item_id: The MA queue item id.
+        """
+        if not queue_item_id or not (queue_id := self.cloud_queue_id):
+            return False
+        if (queue_item := self.mass.player_queues.get_item(queue_id, queue_item_id)) is None:
+            return False
+        return self.mass.streams.serves_in_parts(self, queue_item)
+
     def on_queue_position_served(self, queue_index: int, queue_item_id: str) -> None:
         """
         Bind the audio served for a queue position to the id the speaker holds for it.
 
+        An item the speaker asks for again while it is paused in it is loaded again where
+        the speaker paused it.
+
         :param queue_index: The queue position the speaker fetched.
         :param queue_item_id: The queue item whose audio went out for that position.
         """
+        served_before = (queue_index, queue_item_id) in self._served_bindings.values()
         # a position outside the window last served is one the speaker learnt of some other
         # way (a load that named its first item): it holds the served item's own id there
         held_id = (
@@ -706,13 +1181,60 @@ class SonosPlayer(Player):
             or queue_item_id
         )
         self._served_bindings[held_id] = (queue_index, queue_item_id)
+        if served_before:
+            self._resume_item_asked_again(queue_item_id)
 
-    def release_failed_item(self, wire_item_id: str) -> None:
+    def lost_connection_to_item_in_parts(self, reason: object, wire_item_id: str) -> bool:
+        """
+        Return whether the speaker reported losing its connection to an item served in parts.
+
+        It asks for the rest of such an item again by itself. An MP3 file that ends short of its
+        declared size, as one does whose end goes into a crossfade, gets this report too while
+        it plays to its end.
+
+        :param reason: The reason the speaker gave for the failure.
+        :param wire_item_id: The failed item's id as the speaker reports it.
+        """
+        return reason == LOST_CONNECTION_REASON and self.is_served_in_parts(
+            self.served_item_id(wire_item_id)
+        )
+
+    def note_failure(self, reason: object, wire_item_id: str) -> None:
+        """
+        Warn once per playback session about a speaker that keeps running out of audio.
+
+        :param reason: The reason the speaker gave for a failure.
+        :param wire_item_id: The failed item's id as the speaker reports it.
+        """
+        if reason not in RAN_DRY_REASONS:
+            return
+        if self._ran_dry[0] != self._loaded_session_id:
+            self._ran_dry = (self._loaded_session_id, set())
+        self._ran_dry[1].add(wire_item_id)
+        if len(self._ran_dry[1]) == RAN_DRY_WARNING_AT:
+            self.logger.warning(
+                "%s keeps running out of audio: a lower playback quality needs less of its "
+                "network connection",
+                self.display_name,
+            )
+
+    def release_failed_item(self, wire_item_id: str, playing_on: bool = False) -> None:
         """
         Hand the source of a queue item the speaker failed to play over to the next track.
 
+        A queue in flow mode has no next track on the speaker: its stream restarts instead.
+        Nothing is released while the speaker plays on in the item, or while the queue restarts
+        the load the item is from. A stream that is no item of our queue is loaded again once
+        the speaker gave up on it.
+
         :param wire_item_id: The failed item's id as the speaker reports it.
+        :param playing_on: Whether the speaker plays on in the item, as it does after a failure
+            it reports in an update.
         """
+        if self._plays_stream_item_as(wire_item_id):
+            if not playing_on and self.from_current_load(wire_item_id):
+                self._restart_stream_item()
+            return
         if not (queue_id := self.cloud_queue_id):
             return
         # only the current load's wire id (or a legacy bare id) names the source the item
@@ -723,6 +1245,23 @@ class SonosPlayer(Player):
                 "Ignoring the failure of %s: the item has been reloaded since", wire_item_id
             )
             return
+        if self._plays_flow_item_as(wire_item_id):
+            # a speaker that fails on the stream stops, as on its own play after a pause
+            self._restart_flow_stream()
+            return
+        if playing_on:
+            # its source still fills what the speaker plays: a final report follows once the
+            # speaker gave up on the item
+            return
+        queue_data = self.mass.player_queues.queue_data_or_none(queue_id)
+        if (
+            queue_data is not None
+            and self._loaded_session_id is not None
+            and queue_data.flow_restarted_session_id == self._loaded_session_id
+        ):
+            # a lost radio or live stream that the queue restarts: what its source holds now
+            # may be the restart's own
+            return
         # the speaker moves on to the next track by itself, while the failed track's
         # source may still be filling its buffer and holding the stream slot that
         # next track needs on a music service that allows a single stream
@@ -730,8 +1269,46 @@ class SonosPlayer(Player):
             self.mass.player_queues.release_failed_item_source(
                 queue_id, self.served_item_id(wire_item_id)
             ),
-            task_name=f"sonos_release_failed_item_{self.player_id}",
+            task_name=f"sonos_release_failed_item_{self.protocol_id}",
         )
+
+    @property
+    def plays_flow_item(self) -> bool:
+        """Return whether the loaded cloud queue is the one stream of a queue in flow mode."""
+        return self._flow_media is not None
+
+    def on_cloud_queue_read(self, reason: str | None, wire_item_id: str | None) -> None:
+        """
+        Act on why the speaker reads its cloud queue, for a stream without an end that it plays.
+
+        :param reason: The reason the speaker gives for the request.
+        :param wire_item_id: The item it asks about, as the speaker reports it.
+        """
+        if not wire_item_id or not self.from_current_load(wire_item_id):
+            return
+        if self._plays_stream_item_as(wire_item_id):
+            # the stream ended, was cut or stalled, and the speaker does not ask for it again;
+            # a skip at the speaker has no other item to go to and is left without effect
+            if reason == "queueCompleted":
+                self._restart_stream_item()
+            return
+        if not (queue_id := self.cloud_queue_id):
+            return
+        if not self._plays_flow_item_as(wire_item_id):
+            if reason == "queueCompleted":
+                self._restart_endless_item(queue_id, self.served_item_id(wire_item_id))
+            return
+        if reason == "queueCompleted":
+            # the stream ended, was cut or stalled, and the speaker does not ask for it
+            # again: it pauses once it played what it holds
+            self._restart_flow_stream()
+        elif reason in ("skipNext", "skipPrev"):
+            # the speaker finds no other item to skip to: the queue takes the step
+            queues = self.mass.player_queues
+            step = queues.next if reason == "skipNext" else queues.previous
+            self.mass.create_task(
+                step(queue_id), task_id=f"sonos_flow_item_skip_{self.protocol_id}"
+            )
 
     def bump_cloud_queue_version(self) -> None:
         """
@@ -775,7 +1352,8 @@ class SonosPlayer(Player):
         Return the requested item, the one before it and the items after it, as the queue is now.
 
         The items are addressed by queue position, each under an id the speaker reports back;
-        an item the speaker already holds an id for at another position gets an id of its own.
+        an item the speaker already holds an id for at another position gets an id of its own,
+        and so does every round of a queue (or track) that repeats.
 
         :param item_id: The id the speaker asked about, as it reports it; an omitted or empty
             one asks for the start of the queue.
@@ -785,9 +1363,12 @@ class SonosPlayer(Player):
         :param generation: The load generation to serve the ids under; the current one when
             omitted.
         """
-        if self._announcement_media is not None:
-            # an announcement is a queue of exactly one item
-            media = self._announcement_media
+        media = self._announcement_media or self._flow_media
+        if media is None and self._stream_media is not None:
+            media = await self._stream_item_media(self._stream_media)
+        if media is not None:
+            # an announcement is a queue of exactly one item, and so are a queue in flow mode
+            # and a stream that is no item of our queue
             return SonosQueueWindow(
                 items=[media],
                 wire_ids=[self.wire_item_id(media.queue_item_id, generation) or media.uri],
@@ -798,26 +1379,12 @@ class SonosPlayer(Player):
         if not queue_id or not (queue := self.mass.player_queues.get(queue_id)):
             # nothing to describe: both ends flagged, or the speaker holds what it cached
             return SonosQueueWindow(includes_beginning=True, includes_end=True)
-
-        if not item_id:
-            # an omitted or empty itemId asks for the start of the queue
-            center_index = 0
-        elif (binding := self._served_bindings.get(item_id)) is not None:
-            # the speaker names the item it cached for the position it plays, which a queue
-            # edit may have moved: centre on that position, whatever sits there now
-            center_index = binding[0]
-        elif (
-            found := self.mass.player_queues.index_by_id(queue_id, self.bare_item_id(item_id))
-        ) is not None:
-            center_index = found
-        else:
-            # an item the queue no longer holds: answer around the playing one (not
-            # index_in_buffer, which runs an item ahead with crossfade)
-            center_index = (
-                queue.current_index
-                if queue.current_index is not None
-                else (queue.index_in_buffer or 0)
-            )
+        loaded = self.cloud_queue_item_generation
+        center_index = self._window_center_index(queue_id, queue, item_id)
+        # the speaker discards a window without the id it asked about and plays on out of the
+        # one it holds: the position it asked about goes out under that id, whatever sits there
+        asked = (center_index, item_id) if item_id and self.from_current_load(item_id) else None
+        repeat_round = self._repeat_round(asked[1]) if asked else 0
 
         items: list[PlayerMedia] = []
         wire_ids: list[str] = []
@@ -827,12 +1394,18 @@ class SonosPlayer(Player):
             queue_item = self.mass.player_queues.get_item(queue_id, idx)
             if queue_item and queue_item.available:
                 items.append(await self._player_media_for_speaker(queue_item, idx))
-                wire_ids.append(self._wire_id_at(queue_item.queue_item_id, idx, generation))
+                wire_ids.append(
+                    self._wire_id_at(queue_item.queue_item_id, idx, generation, asked, repeat_round)
+                )
                 positions[idx] = wire_ids[-1]
 
         # get_next_item accounts for repeat mode, so this is the item that will really
         # play next rather than whatever sits at the next index
+        upcoming_positions: dict[int, str] = {}
         last_index: int | str = center_index
+        last_position = center_index
+        window_end: tuple[int, str] | None = None
+        ends_before_flow = False
         for _ in range(min(UPCOMING_ITEMS, max_upcoming)):
             next_item = self.mass.player_queues.get_next_item(queue_id, last_index)
             if next_item is None:
@@ -840,32 +1413,78 @@ class SonosPlayer(Player):
             next_index = self.mass.player_queues.index_by_id(queue_id, next_item.queue_item_id)
             if next_index is None:
                 break
-            items.append(await self._player_media_for_speaker(next_item, next_index))
-            wire_ids.append(self._wire_id_at(next_item.queue_item_id, next_index, generation))
-            positions[next_index] = wire_ids[-1]
+            if next_index <= last_position:
+                # repeat starts the queue (or the track) over
+                repeat_round += 1
+            next_media = await self._player_media_for_speaker(next_item, next_index)
+            if ends_before_flow := self._is_flow_url(next_media.uri):
+                # a flow stream is a load of its own, which the queue starts: it follows a
+                # radio station or live source, which do not end by themselves
+                break
+            items.append(next_media)
+            wire_ids.append(
+                self._wire_id_at(
+                    next_item.queue_item_id, next_index, generation, asked, repeat_round
+                )
+            )
+            # the speaker fetches ahead of the item it plays: a position this window lists
+            # again in a later round is fetched for the round it reaches first
+            upcoming_positions.setdefault(next_index, wire_ids[-1])
+            window_end = (next_index, wire_ids[-1])
             if next_item.queue_item_id in (x.queue_item_id for x in items[-3:-1]):
                 # a track or a pair that repeats itself gets one more round, not a window
                 # full: the speaker is never refused the track it plays or the one before
                 # it, so it would keep repeating them after repeat was switched off
                 break
             last_index = next_item.queue_item_id
+            last_position = next_index
 
         window = SonosQueueWindow(
             items=items,
             wire_ids=wire_ids,
             includes_beginning=offset == 0,
-            # check after the loop in case the window filled exactly up to the last item
-            includes_end=self.mass.player_queues.get_next_item(queue_id, last_index) is None,
+            # check after the loop in case the window filled exactly up to the last item;
+            # the cloud queue ends where a flow stream follows
+            includes_end=ends_before_flow
+            or self.mass.player_queues.get_next_item(queue_id, last_index) is None,
         )
-        self._window_item_ids = positions
+        if self.cloud_queue_item_generation == loaded:
+            # not once the queue was loaded anew or went to another speaker meanwhile
+            self._window_item_ids = positions | upcoming_positions
+            self._window_open_end = None if window.includes_end else window_end
         self.logger.log(
             VERBOSE_LOG_LEVEL,
             "Serving Sonos queue window for %s on player %s: %s",
             queue_id,
-            self.player_id,
+            self.protocol_id,
             [x.title for x in window.items],
         )
         return window
+
+    def has_received_next_item(self, queue_item: QueueItem) -> bool:
+        """
+        Return whether the speaker gets the item's position in time for a crossfade into it.
+
+        That is a position in the last cloud queue window the speaker read, or the one right
+        after a window that said the queue goes on. Only a window served for the current load
+        counts.
+
+        :param queue_item: The queue item that follows the one playing out.
+        """
+        # a refresh is only a nudge: after a load the speaker may not re-read its queue
+        # until it has fetched all audio of its window
+        index = self.mass.player_queues.index_by_id(queue_item.queue_id, queue_item.queue_item_id)
+        if index is None:
+            return False
+        if (wire_id := self._window_item_ids.get(index)) is not None:
+            # whichever item it read there: a held position gets the audio the queue has there now
+            return self.from_current_load(wire_id)
+        # at the end of a window that said the queue goes on, the speaker reads on as early as
+        # it fetches any next item, and gets whatever follows that window's last position then
+        if (open_end := self._window_open_end) is None or not self.from_current_load(open_end[1]):
+            return False
+        next_item = self.mass.player_queues.get_next_item(queue_item.queue_id, open_end[0])
+        return next_item is not None and next_item.queue_item_id == queue_item.queue_item_id
 
     async def set_members(
         self,
@@ -883,12 +1502,23 @@ class SonosPlayer(Player):
         """
         player_ids_to_add = player_ids_to_add or []
         player_ids_to_remove = player_ids_to_remove or []
+        # a member removed on purpose is not brought back by the AirPlay group restore
+        self._airplay_rejoin_members.difference_update(player_ids_to_remove)
+        if (
+            not player_ids_to_add
+            and player_ids_to_remove == [self.protocol_id]
+            and self.can_hand_over_session
+        ):
+            # a sync group changes its leader: its members play on, led by one of them
+            await self._step_out_of_group()
+            return
+        if self._taken_over_item_id is not None and self.client.player.is_coordinator:
+            # the members of the group it took over from a leader that stepped out, which
+            # it leads already
+            led = self.client.player.group_members
+            player_ids_to_add = [x for x in player_ids_to_add if x not in led]
         if player_ids_to_add or player_ids_to_remove:
-            await self.group_controller.modify_group_members(
-                player_ids_to_add=player_ids_to_add,
-                player_ids_to_remove=player_ids_to_remove,
-            )
-            await self._wait_for_group_members(player_ids_to_add, player_ids_to_remove)
+            await self._modify_group_members(player_ids_to_add, player_ids_to_remove)
 
     async def ungroup(self) -> None:
         """
@@ -900,9 +1530,10 @@ class SonosPlayer(Player):
 
         Will only be called if the PlayerFeature.SET_MEMBERS is supported.
         """
+        self._airplay_rejoin_members.clear()
         sonos_player = self.client.player
         if not sonos_player.is_coordinator and sonos_player.group:
-            coordinator = self.mass.players.get_player(sonos_player.group.coordinator_id)
+            coordinator = self.provider.get_protocol(sonos_player.group.coordinator_id)
             if (
                 not isinstance(coordinator, SonosPlayer)
                 or not coordinator.available
@@ -911,7 +1542,7 @@ class SonosPlayer(Player):
                 # leaving a group is handled by its coordinator, so it can't succeed while
                 # that coordinator is offline; creating a group is handled by this speaker
                 # itself and moves it into a group of its own
-                await self.client.create_group([self.player_id])
+                await self.client.create_group([self.protocol_id])
                 return
         await sonos_player.leave_group()
 
@@ -956,7 +1587,7 @@ class SonosPlayer(Player):
         # helpful for people who want to play announcements in a sequence. Its expected
         # duration (plus a margin) bounds the wait should the speaker report nothing
         unsubscribe = self.client.subscribe(
-            _check_clip, SonosEventType.AUDIO_CLIP_STATUS, self.player_id
+            _check_clip, SonosEventType.AUDIO_CLIP_STATUS, self.protocol_id
         )
         try:
             clip = await self.client.player.play_audio_clip(
@@ -1000,6 +1631,10 @@ class SonosPlayer(Player):
 
     def on_player_event(self, event: SonosEvent | None) -> None:
         """Handle incoming event from player."""
+        if self._stepping_out:
+            # the members follow what this speaker reports until one of them leads the
+            # group: it is read back once the speaker has left
+            return
         try:
             self.update_attributes()
         except Exception:
@@ -1017,6 +1652,11 @@ class SonosPlayer(Player):
             self._attr_available = self.connected
         if not self.connected:
             return
+        self._attr_channel_layout = self._channel_layout()
+        self._attr_type = (
+            PlayerType.PLAYER if self._attr_channel_layout is None else PlayerType.MULTI_CHANNEL
+        )
+        self._report_bonded_speakers()
         # guard against the race where a volume event arrives before aiosonos'
         # async_init has populated _volume_data (the accessors raise AttributeError
         # on None). The next event re-runs once the data is there.
@@ -1043,11 +1683,15 @@ class SonosPlayer(Player):
             else:
                 self._attr_group_members.clear()
             self._attr_can_group_with = {self._provider.instance_id}
+            if self._taken_over_item_id and not active_group.is_subscribed:
+                # the group this speaker took over is not read yet: what its former leader
+                # reported holds until then
+                return
         else:
             # player is group child (synced to another player)
             group_parent = cast(
                 "SonosPlayer | None",
-                self.mass.players.get_player(self.group_controller.coordinator_id),
+                self.provider.get_protocol(self.group_controller.coordinator_id),
             )
             if not group_parent or not group_parent.client or not group_parent.client.player:
                 # handle race condition where the group parent is not yet discovered
@@ -1060,22 +1704,34 @@ class SonosPlayer(Player):
             return
 
         # map playback state
+        was_playing = self._attr_playback_state == PlaybackState.PLAYING
         self._attr_playback_state = PLAYBACK_STATE_MAP[active_group.playback_state]
-        self._attr_elapsed_time = active_group.position
 
         # figure out the active source based on the container
         container_type = active_group.container_type
         active_service = self._active_service(active_group)
         container = active_group.playback_metadata.get("container")
+        # a Music Assistant session we did not start, such as another server's, is not our queue
+        foreign_session = active_service == MusicService.MUSIC_ASSISTANT and not (
+            group_parent or self
+        )._plays_own_session(active_group)
+        playing = self._attr_playback_state == PlaybackState.PLAYING
+        if container_type != ContainerType.AIRPLAY:
+            self._own_airplay_session = False
+        elif self._airplay_output() is not None:
+            self._own_airplay_session = True
+        elif playing and not was_playing:
+            # an AirPlay sender of its own, such as a phone, started playing on the speaker
+            self._own_airplay_session = False
         if container_type == ContainerType.LINEIN:
-            self._attr_active_source = SOURCE_LINE_IN
+            # Sonos names the speaker whose line-in plays; a member reads it from the group of
+            # its coordinator
+            self._attr_active_source = _playing_line_in(container)
         elif container_type in (ContainerType.HOME_THEATER_HDMI, ContainerType.HOME_THEATER_SPDIF):
             self._attr_active_source = SOURCE_TV
-        elif container_type == ContainerType.AIRPLAY and self.active_output_protocol not in (
-            "airplay",
-            "sendspin",
-        ):
-            self._attr_active_source = SOURCE_AIRPLAY
+        elif container_type == ContainerType.AIRPLAY:
+            own_tail = self._own_airplay_session and not playing
+            self._attr_active_source = None if own_tail else SOURCE_AIRPLAY
         elif (
             container_type == ContainerType.STATION
             and active_service != MusicService.MUSIC_ASSISTANT
@@ -1089,6 +1745,10 @@ class SonosPlayer(Player):
             # add spotify to source list if not yet there
             if SOURCE_SPOTIFY not in [x.id for x in self._attr_source_list]:
                 self._attr_source_list.append(PLAYER_SOURCE_MAP[SOURCE_SPOTIFY])
+        elif foreign_session:
+            self._attr_active_source = SOURCE_MUSIC_ASSISTANT
+            if SOURCE_MUSIC_ASSISTANT not in [x.id for x in self._attr_source_list]:
+                self._attr_source_list.append(PLAYER_SOURCE_MAP[SOURCE_MUSIC_ASSISTANT])
         elif active_service == MusicService.MUSIC_ASSISTANT:
             # setting active source to None is fine
             self._attr_active_source = None
@@ -1107,16 +1767,26 @@ class SonosPlayer(Player):
 
         self._reflect_source_play_modes(active_group)
 
-        # special case: Sonos reports PAUSED state when MA stopped playback
-        if (
-            active_service == MusicService.MUSIC_ASSISTANT
-            and self._attr_playback_state == PlaybackState.PAUSED
+        # special case: Sonos reports PAUSED state when MA stopped playback, and only
+        # plays on by itself from a pause in a stream that waits for it
+        if self._attr_playback_state == PlaybackState.PAUSED and (
+            self._own_airplay_session
+            or (
+                active_service == MusicService.MUSIC_ASSISTANT
+                and not (group_parent or self)._paused_in_place(active_group)
+            )
         ):
             self._attr_playback_state = PlaybackState.IDLE
+        if group_parent is None and self._awaits_flow_resume(active_group, was_playing):
+            # until the queue loaded the stream anew, where it was paused
+            self._attr_playback_state = PlaybackState.IDLE
 
+        # at a change of track the speaker reports the position in the next item before it
+        # names that item: until it does, the position of the item it names runs on
+        if not (group_parent or self)._reports_position_ahead_of_item(active_group):
+            self._attr_elapsed_time = active_group.position
+            self._attr_elapsed_time_last_updated = time.time()
         # parse current media
-        self._attr_elapsed_time = active_group.position
-        self._attr_elapsed_time_last_updated = time.time()
         current_media = None
         if (current_item := active_group.playback_metadata.get("currentItem")) and (
             (track := current_item.get("track")) and track.get("name")
@@ -1133,9 +1803,12 @@ class SonosPlayer(Player):
                 duration=int(track_duration_millis / 1000) if track_duration_millis else None,
                 image_url=track_image_url,
             )
-            if active_service == MusicService.MUSIC_ASSISTANT:
+            if active_service == MusicService.MUSIC_ASSISTANT and not foreign_session:
                 current_media.source_id = self._attr_active_source
-                current_media.queue_item_id = self._playing_item_id(current_item["id"])
+                # an item of a replaced load says nothing about the queue position; the
+                # coordinator made the load the group plays
+                if (group_parent or self).from_current_load(current_item["id"]):
+                    current_media.queue_item_id = self._playing_item_id(current_item["id"])
         # radio stream info
         if container and container.get("name") and active_group.playback_metadata.get("streamInfo"):
             images = container.get("images", [])
@@ -1161,57 +1834,14 @@ class SonosPlayer(Player):
             if not current_media.uri:
                 current_media.uri = container["id"]["objectId"]
 
+        if current_media and self._own_airplay_session:
+            # the speaker drops the artwork of our own AirPlay session as soon as our stream
+            # stops, while it still names it
+            current_media.image_url = None
+        elif current_media and current_media.image_url:
+            current_media.image_url = self._proxied_artwork_url(current_media.image_url)
+
         self._attr_current_media = current_media
-
-    async def on_protocol_playback(
-        self,
-        output_protocol: OutputProtocol,
-    ) -> None:
-        """Handle callback when playback starts on a protocol output."""
-        # Only handle AirPlay, directly or as the base of a derived transport (e.g. Sendspin bridge)
-        if not self._streams_over_airplay(output_protocol):
-            return
-
-        # Only if this player is a coordinator with group members
-        if not self.client.player.is_coordinator:
-            return
-
-        current_members = list(self.client.player.group_members)
-        if len(current_members) <= 1:
-            # No group members to worry about
-            return
-
-        # Workaround for Sonos AirPlay ungrouping bug: when AirPlay playback starts
-        # on a Sonos speaker that has native group members, Sonos dissolves the group.
-        # We capture the group state here and restore it after a delay.
-
-        self.logger.debug(
-            "AirPlay playback starting on %s with native group members %s - "
-            "scheduling restoration to work around Sonos ungrouping bug",
-            self.name,
-            current_members,
-        )
-        members_to_restore = [m for m in current_members if m != self.player_id]
-
-        async def _restore_airplay_group() -> None:
-            try:
-                self.logger.info(
-                    "Restoring AirPlay group for %s with members %s",
-                    self.name,
-                    members_to_restore,
-                )
-                # we call set_members on the PlayerController here so it
-                # can try to regroup via the preferred protocol (which may be AirPlay),
-                await self.set_members(player_ids_to_add=members_to_restore)
-            except Exception as err:
-                self.logger.warning("Failed to restore AirPlay group: %s", err)
-
-        # Schedule restoration after 6 seconds to let AirPlay settle
-        self.mass.call_later(
-            6,
-            _restore_airplay_group,
-            task_id=f"restore_airplay_group_{self.player_id}",
-        )
 
     def update_elapsed_time(self, elapsed_time: float | None = None) -> None:
         """Update the elapsed time of the current media."""
@@ -1226,7 +1856,7 @@ class SonosPlayer(Player):
         if self.mass.closing:
             return
         # use a task_id to prevent multiple reconnects
-        task_id = f"sonos_reconnect_{self.player_id}"
+        task_id = f"sonos_reconnect_{self.protocol_id}"
         self.mass.call_later(delay, self._connect, delay, task_id=task_id)
 
     async def _connect(self, retry_on_fail: int = 0) -> None:
@@ -1237,13 +1867,13 @@ class SonosPlayer(Player):
             # a cancelled listener can linger for a cycle, so a live task alone is not
             # proof of a connection
             if self.connected and self._listen_task and not self._listen_task.done():
-                self.logger.debug("Already connected to Sonos player: %s", self.player_id)
+                self.logger.debug("Already connected to Sonos player: %s", self.protocol_id)
                 return
             try:
                 await self.client.connect()
             except (ConnectionFailed, CannotConnect, ClientError) as err:
                 self.logger.warning("Failed to connect to Sonos player: %s", err)
-                if not retry_on_fail or not self.mass.players.get_player(self.player_id):
+                if not retry_on_fail or not self.provider.get_protocol(self.protocol_id):
                     raise
                 if self._sleeps_as_power_off:
                     # a portable that stopped answering has gone to sleep; power() wakes it
@@ -1256,42 +1886,70 @@ class SonosPlayer(Player):
                 return
             self.connected = True
             self._attr_available = True
+            self.upnp.reset_timeouts()
+            # a speaker that restarted lost its event subscription: the next poll makes it anew
+            self.mass.create_task(self.upnp.unfollow())
+            if self.upnp.player_ip != self.client.player_ip:
+                provider = cast("SonosPlayerProvider", self._provider)
+                self.upnp = SonosSpeakerUpnp(
+                    provider.upnp, self.client.player_ip, self._upnp_port, self.logger
+                )
             if self._marked_asleep:
                 self._attr_powered = True
                 self._marked_asleep = False
                 self._woken_from_sleep = True
             self.logger.debug("Connected to player API")
             init_ready = asyncio.Event()
-
-            async def _listener() -> None:
-                try:
-                    await self.client.start_listening(init_ready)
-                except Exception as err:
-                    if not isinstance(err, ConnectionFailed | asyncio.CancelledError):
-                        self.logger.exception("Error in Sonos player listener")
-                finally:
-                    self.logger.info("Disconnected from player API")
-                    if self.connected and not self.mass.closing:
-                        # we didn't explicitly disconnect, try to reconnect
-                        # this should simply try to reconnect once and if that fails
-                        # we rely on mdns to pick it up again later
-                        await self._disconnect()
-                        self._attr_available = False
-                        self.update_state()
-                        self.reconnect(5)
-
             self._listen_task = self.mass.create_task(
-                _listener(), task_name=f"sonos_listener_{self.player_id}"
+                self._listen(init_ready),
+                task_name=f"sonos_listener_{self.protocol_id}",
+                # the listener logs its own errors, so only an expected NotAPlayer ends it
+                # with one
+                log_exceptions=False,
             )
             listen_task = self._listen_task
         # wait for the initial state fetch outside the lock: a listener that dies mid-init
         # never sets init_ready, and the reconnect it schedules needs the lock again
         await self._wait_for_listener_init(init_ready, listen_task, retry_on_fail)
 
+    async def _listen(self, init_ready: asyncio.Event) -> None:
+        """
+        Listen to the speaker's events until the connection ends.
+
+        :param init_ready: Set once the initial state of the speaker is fetched.
+        :raises NotAPlayer: The speaker is part of another player's set.
+        """
+        reconnect = True
+        try:
+            await self.client.start_listening(init_ready)
+        except NotAPlayer:
+            # part of another player's set: connecting again fails the same way
+            reconnect = False
+            raise
+        except Exception as err:
+            if not isinstance(err, ConnectionFailed | asyncio.CancelledError):
+                self.logger.exception("Error in Sonos player listener")
+        finally:
+            self.logger.info("Disconnected from player API")
+            if self.connected and not self.mass.closing:
+                await self._disconnect()
+                self._attr_available = False
+                self.update_state()
+                if reconnect:
+                    # we didn't explicitly disconnect, try to reconnect
+                    # this should simply try to reconnect once and if that fails
+                    # we rely on mdns to pick it up again later
+                    self.reconnect(5)
+
     async def _wait_for_listener_init(
         self, init_ready: asyncio.Event, listen_task: asyncio.Task[None], retry_on_fail: int
     ) -> None:
-        """Wait for the listener's initial state fetch, raising when the listener dies first."""
+        """
+        Wait for the listener's initial state fetch, raising when the listener dies first.
+
+        :raises NotAPlayer: The speaker is part of another player's set, such as the second
+            speaker of a stereo pair.
+        """
         init_ready_wait = self.mass.create_task(init_ready.wait())
         try:
             await asyncio.wait({init_ready_wait, listen_task}, return_when=asyncio.FIRST_COMPLETED)
@@ -1299,10 +1957,12 @@ class SonosPlayer(Player):
             init_ready_wait.cancel()
         if init_ready.is_set():
             return
-        if retry_on_fail and self.mass.players.get_player(self.player_id):
-            # the listener's own cleanup schedules the retry
+        if retry_on_fail and self.provider.get_protocol(self.protocol_id):
+            # the listener's own cleanup schedules the retry, if it is worth one
             return
-        msg = f"Sonos player {self.player_id} disconnected during initialization"
+        if not listen_task.cancelled() and isinstance(err := listen_task.exception(), NotAPlayer):
+            raise err
+        msg = f"Sonos player {self.protocol_id} disconnected during initialization"
         raise ConnectionFailed(ConnectionError(msg))
 
     async def _disconnect(self) -> None:
@@ -1342,9 +2002,11 @@ class SonosPlayer(Player):
             None,
         )
         if source_index is None:
-            if self._attr_active_source in PLAYER_SOURCE_MAP:
+            if self._attr_active_source in PLAYER_SOURCE_MAP or _line_in_device_id(
+                self._attr_active_source
+            ):
                 # a mapped source this player does not offer itself, such as the line-in of
-                # the coordinator it is synced to
+                # the coordinator it is synced to, or a line-in, listed for the household
                 return
             # a service we did not map: the user can not start it from MA and its transport
             # is whatever the speaker reports for it
@@ -1401,13 +2063,18 @@ class SonosPlayer(Player):
                 error.get("itemId"),
             )
             return
-        self.logger.warning(
-            "Speaker %s could not play %s and reported %s (%s)",
+        reason = error.get("reason")
+        self.logger.log(
+            logging.DEBUG
+            if self.lost_connection_to_item_in_parts(reason, error.get("itemId", ""))
+            else logging.WARNING,
+            "Speaker %s reported %s (%s) for %s",
             self.display_name,
-            error.get("trackName") or error.get("itemId"),
             error["errorCode"],
-            error.get("reason", "no reason given"),
+            reason or "no reason given",
+            error.get("trackName") or error.get("itemId"),
         )
+        self.note_failure(reason, error.get("itemId", ""))
         if item_id := error.get("itemId"):
             self.release_failed_item(item_id)
 
@@ -1417,14 +2084,29 @@ class SonosPlayer(Player):
         # Arc switching to TV), Sonos elects a member that carries on with a copy of what
         # played; as when the leader of a group is removed in MA, the queue follows it
         data = cast("GroupCoordinatorChanged", event.data)
+        if self._stepping_out:
+            # the queue is handed over already; a move Music Assistant made itself waits
+            # for the member the speaker names
+            if (
+                (moved_to := self._moved_to) is not None
+                and not moved_to.done()
+                and data["groupStatus"] == GroupStatus.MOVED
+                and (new_coordinator_id := data.get("playerId"))
+            ):
+                moved_to.set_result(new_coordinator_id)
+            return
         if data["groupStatus"] != GroupStatus.MOVED or not (queue_id := self._moved_queue_id()):
-            # a group change Music Assistant made itself stops our queue first
+            # any other group change Music Assistant made itself stops our queue first
             return
         new_coordinator_id = data.get("playerId")
-        if not new_coordinator_id or new_coordinator_id == self.player_id:
+        if not new_coordinator_id or new_coordinator_id == self.protocol_id:
             return
-        new_coordinator = self.mass.players.get_player(new_coordinator_id)
-        if not isinstance(new_coordinator, SonosPlayer) or not new_coordinator.connected:
+        new_coordinator = self.provider.get_protocol(new_coordinator_id)
+        if (
+            not isinstance(new_coordinator, SonosPlayer)
+            or not new_coordinator.connected
+            or new_coordinator.player is None
+        ):
             self.logger.debug(
                 "The group of %s moved to %s, which Music Assistant does not control",
                 self.display_name,
@@ -1432,15 +2114,25 @@ class SonosPlayer(Player):
             )
             return
         generation = self.cloud_queue_item_generation
-        # one hand-over per move: a later move (after a new play here) is not the same one
-        task = self.mass.create_task(
-            self._hand_over_moved_group(
+        if self._sync_group_plays_on():
+            # the speaker asks for its part of the track within a fraction of a second,
+            # which is answered from what is kept for the queue
+            members = self._other_group_members()
+            item_id = self._playing_wire_id(self.group_controller)
+            self._stepping_out = True
+            self._hand_cloud_queue_to(new_coordinator, item_id)
+            hand_over = self._follow_moved_group(new_coordinator, queue_id, members)
+        else:
+            hand_over = self._hand_over_moved_group(
                 new_coordinator,
                 queue_id,
                 generation,
                 new_coordinator.cloud_queue_item_generation,
-            ),
-            task_id=f"sonos_hand_over_moved_group_{self.player_id}_{generation}",
+            )
+        # one hand-over per move: a later move (after a new play here) is not the same one
+        task = self.mass.create_task(
+            hand_over,
+            task_id=f"sonos_hand_over_moved_group_{self.protocol_id}_{generation}",
         )
         self._hand_over_tasks.add(task)
         task.add_done_callback(self._hand_over_tasks.discard)
@@ -1455,7 +2147,7 @@ class SonosPlayer(Player):
         """Hand the queue of this player's former group to the player that coordinates it now."""
         # only the player's own queue moves, as core hands over only the leader's own
         # queue; a group player's queue stops with the group instead
-        own_queue = queue_id == self.player_id
+        own_queue = self.player is not None and queue_id == self.player.player_id
         if not await self._wait_for_moved_group(new_coordinator, queue_id, own_queue):
             return
         if self.cloud_queue_item_generation != generation or self._playing_queue_id() not in (
@@ -1498,6 +2190,8 @@ class SonosPlayer(Player):
                     "Could not stop playback on %s: %s", new_coordinator.display_name, err
                 )
             return
+        target = new_coordinator.player
+        assert target is not None  # checked before the hand-over was started
         playing = PLAYBACK_STATE_MAP.get(group.playback_state) == PlaybackState.PLAYING
         self.logger.info(
             "The speakers moved the group of %s to %s outside Music Assistant, "
@@ -1505,21 +2199,17 @@ class SonosPlayer(Player):
             self.display_name,
             new_coordinator.display_name,
         )
-        await self.mass.player_queues.transfer_queue(
-            queue_id, new_coordinator.player_id, auto_play=False
-        )
+        await self.mass.player_queues.transfer_queue(queue_id, target.player_id, auto_play=False)
         if not playing:
             return
         # core's resume takes a queue that reads as playing at its own clock, and the new
         # coordinator's does (its speaker plays the moved copy): start it where ours stopped
-        queue = self.mass.player_queues.get(new_coordinator.player_id)
+        queue = self.mass.player_queues.get(target.player_id)
         if queue is None or (item := queue.current_item) is None:
             return
         # a radio stream cannot be started part way in
         position = 0 if item.media_type == MediaType.RADIO else int(queue.resume_pos)
-        await self.mass.player_queues.play_index(
-            new_coordinator.player_id, item.queue_item_id, position
-        )
+        await self.mass.player_queues.play_index(target.player_id, item.queue_item_id, position)
 
     async def _wait_for_moved_group(
         self, new_coordinator: SonosPlayer, queue_id: str, own_queue: bool
@@ -1547,6 +2237,15 @@ class SonosPlayer(Player):
             ),
         )
         unsubscribe_queue = self.mass.subscribe(_check, EventType.QUEUE_UPDATED, queue_id)
+        # the speaker is asked for its role as well: its own groups event can be seconds late
+        leads = new_coordinator.client.player
+        asked = asyncio.ensure_future(
+            self._poll_groups(
+                (new_coordinator,),
+                lambda: leads.is_coordinator,
+                time.monotonic() + MOVED_GROUP_TIMEOUT,
+            )
+        )
         try:
             _check()
             async with asyncio.timeout(MOVED_GROUP_TIMEOUT):
@@ -1559,6 +2258,7 @@ class SonosPlayer(Player):
             )
             return False
         finally:
+            asked.cancel()
             unsubscribe_speaker()
             unsubscribe_queue()
         return True
@@ -1604,9 +2304,152 @@ class SonosPlayer(Player):
         """Return the MA queue the speaker plays, as a cloud queue or as one stream."""
         return self.cloud_queue_id or self._flow_queue_id
 
-    def _wire_id_at(self, queue_item_id: str, index: int, generation: int | None) -> str:
-        """Return the id to serve a queue item under at a queue position."""
+    def _plays_own_session(self, group: SonosGroup) -> bool:
+        """
+        Return whether the Music Assistant session of the group this player coordinates is ours.
+
+        :param group: The group, as this player's connection reports it.
+        """
+        # the library forgets our session on a reconnect, the queue we loaded is kept until a
+        # stop or an eviction
+        return group.active_session_id is not None or self._playing_queue_id() is not None
+
+    def _plays_item_in_parts(self, group: SonosGroup) -> bool:
+        """
+        Return whether the item a group plays out of our cloud queue is served to it in parts.
+
+        :param group: The group, as this player's connection reports it.
+        """
+        wire_item_id = self._playing_wire_id(group)
+        return wire_item_id is not None and self.is_served_in_parts(
+            self.served_item_id(wire_item_id)
+        )
+
+    def _pauses_in_place(self, group: SonosGroup) -> bool:
+        """
+        Return whether the speaker resumes what a group plays out of our cloud queue by itself.
+
+        That is an item served in parts, and an HLS stream that waits for the speaker while it
+        pauses: the flow stream, or a track that has no length to declare.
+
+        :param group: The group, as this player's connection reports it.
+        """
+        if (wire_item_id := self._playing_wire_id(group)) is None:
+            return False
+        if self._plays_flow_item_as(wire_item_id):
+            assert self._flow_media is not None
+            return is_hls_url(self._flow_media.uri)
+        return self._item_pauses_in_place(self.served_item_id(wire_item_id))
+
+    def _item_pauses_in_place(self, queue_item_id: str | None) -> bool:
+        """
+        Return whether the speaker resumes an item of the loaded cloud queue by itself.
+
+        :param queue_item_id: The MA queue item id.
+        """
+        if not queue_item_id or not (queue_id := self.cloud_queue_id):
+            return False
+        if (queue_item := self.mass.player_queues.get_item(queue_id, queue_item_id)) is None:
+            return False
+        return self.mass.streams.pauses_in_place(self, queue_item)
+
+    def _playing_wire_id(self, group: SonosGroup) -> str | None:
+        """
+        Return the id of the item of our current load that a group plays, as the speaker reports it.
+
+        :param group: The group, as this player's connection reports it.
+        """
+        # the status names the item right after a load or a change of track, the metadata only
+        # seconds later; a status id without the generation of our current load is no item of
+        # ours (another source or server, or a replaced load), so the metadata decides then
+        wire_item_id = group.playback_item_id
+        if not wire_item_id or "@" not in wire_item_id or not self.from_current_load(wire_item_id):
+            current_item = group.playback_metadata.get("currentItem")
+            wire_item_id = current_item.get("id") if current_item else None
+        # while a load is in flight both still describe the load it replaces
+        if not wire_item_id or not self.from_current_load(wire_item_id):
+            return None
+        return wire_item_id
+
+    def _reports_position_ahead_of_item(self, group: SonosGroup) -> bool:
+        """
+        Return whether a group reports a position in an item of our cloud queue it does not name yet.
+
+        :param group: The group, as this player's connection reports it.
+        """
+        if self.cloud_queue_id is None:
+            return False
+        current_item = group.playback_metadata.get("currentItem")
+        named_item_id = current_item.get("id") if current_item else None
+        # the playback status names the item its position is in
+        position_item_id = group.playback_item_id
+        if not named_item_id or not position_item_id or named_item_id == position_item_id:
+            return False
+        # an item of a replaced load is not shown as the item that plays, so the position
+        # in the new load is not read as one in it
+        return self.from_current_load(named_item_id)
+
+    def _paused_in_place(self, group: SonosGroup) -> bool:
+        """
+        Return whether a group that reports PAUSED was paused in what it resumes by itself.
+
+        :param group: The group, as this player's connection reports it.
+        """
+        # a stop is reported as a pause too, also while the stop command still runs
+        if self.player is None or self.player.stop_called:
+            return False
+        return self._pauses_in_place(group)
+
+    def _window_center_index(self, queue_id: str, queue: PlayerQueue, item_id: str | None) -> int:
+        """
+        Return the queue position a cloud queue window centres on.
+
+        :param queue_id: The id of the queue the window describes.
+        :param queue: The queue the window describes.
+        :param item_id: The id the speaker asked about, as it reports it.
+        """
+        if not item_id:
+            # an omitted or empty itemId asks for the start of the queue
+            return 0
+        if (binding := self._served_bindings.get(item_id)) is not None:
+            # the speaker names the item it cached for the position it plays, which a queue
+            # edit may have moved: centre on that position, whatever sits there now
+            return binding[0]
+        if (
+            found := self.mass.player_queues.index_by_id(queue_id, self.bare_item_id(item_id))
+        ) is not None:
+            return found
+        # an item the queue no longer holds: answer around the playing one (not
+        # index_in_buffer, which runs an item ahead with crossfade)
+        if queue.current_index is not None:
+            return queue.current_index
+        return queue.index_in_buffer or 0
+
+    def _wire_id_at(
+        self,
+        queue_item_id: str,
+        index: int,
+        generation: int | None,
+        asked: tuple[int, str] | None,
+        repeat_round: int,
+    ) -> str:
+        """
+        Return the id to serve a queue item under at a queue position.
+
+        :param queue_item_id: The queue item served at the position.
+        :param index: The queue position.
+        :param generation: The load generation to serve under; the current one when omitted.
+        :param asked: The position the speaker asked about and the id it asked about there,
+            which that position is served under in the repeat round of that id.
+        :param repeat_round: How many times repeat started the queue over before this item.
+        """
+        if asked is not None and asked[0] == index and self._repeat_round(asked[1]) == repeat_round:
+            return asked[1]
         wire_id = self.wire_item_id(queue_item_id, generation) or queue_item_id
+        if repeat_round:
+            # the speaker keys what it fetched on the item id: a round that repeats the id of
+            # the round before is not fetched cleanly (skipped, or fetched twice at once)
+            wire_id = f"{wire_id}~r{repeat_round}"
         binding = self._served_bindings.get(wire_id)
         if binding is None or binding[0] == index:
             return wire_id
@@ -1614,6 +2457,12 @@ class SonosPlayer(Player):
         # moved the item since): the item itself gets an identity of its own where it sits now,
         # so a report on either cannot be read as the other
         return f"{wire_id}~{index}"
+
+    @staticmethod
+    def _repeat_round(wire_item_id: str) -> int:
+        """Return the repeat round an id the speaker reports was served in, 0 for the first."""
+        match = REPEAT_ROUND_SUFFIX.search(wire_item_id)
+        return int(match.group(1)) if match else 0
 
     def _playing_item_id(self, wire_item_id: str) -> str:
         """Return the queue item the speaker plays under a reported id, logging a stale one once."""
@@ -1635,10 +2484,37 @@ class SonosPlayer(Player):
             )
         return queue_item_id
 
+    def _leads_group_queue(self, queue_id: str) -> bool:
+        """Return whether a queue belongs to a group whose stream this speaker renders."""
+        # the queue's player plays through a protocol of its own (a sync group) that has
+        # this speaker render its stream; a speaker's own queue resolves to the speaker itself
+        if (player := self.mass.players.get_player(queue_id)) is None:
+            return False
+        owner = player.resolve_output_protocol()
+        return owner is not None and owner is not self and owner.resolve_output_protocol() is self
+
+    def _claim_group_queue(self, queue_id: str) -> None:
+        """Serve the queue of a group this speaker leads, as the only speaker that does."""
+        # a leader that dropped off the network could not be stopped, and still names the group
+        for speaker in self.provider.protocols:
+            if isinstance(speaker, SonosPlayer) and speaker.group_queue_id == queue_id:
+                speaker.group_queue_id = None
+        self.group_queue_id = queue_id
+
+    def _queue_url_id(self) -> str:
+        """Return the id the loaded cloud queue and its stream urls are served under."""
+        return self.group_queue_id or self.protocol_id
+
     def _forget_queue(self) -> None:
-        """Forget the MA queue the speaker played, on either path."""
+        """Forget the MA queue or other stream the speaker played, on either path."""
+        self._flow_media = None
+        self._stream_media = None
+        self._loaded_stream = None
+        self._flow_paused = self._flow_resume_asked = False
         self.cloud_queue_id = None
+        self.group_queue_id = None
         self._flow_queue_id = None
+        self._taken_over_item_id = None
 
     def _moved_queue_id(self) -> str | None:
         """Return the queue this player serves, or released on an eviction just before."""
@@ -1652,15 +2528,20 @@ class SonosPlayer(Player):
         return queue_id
 
     def _on_session_error(self, event: SonosEvent) -> None:
-        """Release our queue when another app or source took the speaker over."""
+        """Release what we play when another app or source took the speaker over."""
         error = cast("SessionError", event.data)
         if (
             error.get("errorCode") != SESSION_EVICTED_ERROR
-            or not (queue_id := self._playing_queue_id())
             or error.get("sessionId") != self._queue_session_id
         ):
             return
-        self._release_evicted_queue(queue_id)
+        if queue_id := self._playing_queue_id():
+            self._release_evicted_queue(queue_id)
+        elif (media := self._loaded_stream) is not None:
+            if media.media_type == MediaType.FLOW_STREAM:
+                self._leave_evicted_group_stream(media)
+            elif media.source_id and media.queue_session_id:
+                self._release_evicted_source(media.source_id, media.queue_session_id)
 
     def _bind_loaded_session(self, queue_id: str) -> bool:
         """Tie our queue to the playback session the speaker loaded it into."""
@@ -1672,6 +2553,18 @@ class SonosPlayer(Player):
             self._release_evicted_queue(queue_id)
             return False
         return True
+
+    def _bind_loaded_stream(self, media: PlayerMedia) -> None:
+        """Tie a live source or group stream to the playback session the speaker loaded it into."""
+        # a queue that plays as one stream carries a queue item, and is bound as a queue
+        if (
+            media.media_type in (MediaType.AUDIO_SOURCE, MediaType.FLOW_STREAM)
+            and not media.queue_item_id
+            and media.source_id
+            and media.queue_session_id
+        ):
+            self._queue_session_id = self.group_controller.active_session_id
+            self._loaded_stream = media
 
     def _settle_failed_load(
         self,
@@ -1713,17 +2606,385 @@ class SonosPlayer(Player):
         self._evicted_cloud_queue = (queue_id, time.monotonic())
         self.update_state()
 
+    def _release_evicted_source(self, player_id: str, playback_session_id: str) -> None:
+        """
+        Let go of our live source on a speaker another app or source took over.
+
+        :param player_id: The player the source is selected on.
+        :param playback_session_id: The playback session of the selection our load played.
+        """
+        session = self.mass.players.get_audio_source_session(player_id)
+        if session is None or session.playback_session_id != playback_session_id:
+            # given up already, or selected again since our load
+            return
+        # the speaker plays what took it over: it is not stopped, nor is the source loaded again
+        self.logger.info(
+            "Another app or source took over %s, releasing the live source", self.display_name
+        )
+        self._forget_queue()
+        self.mass.create_task(
+            self.mass.players.deselect_source(
+                player_id,
+                stop_playback=False,
+                provider_instance_id=session.provider_instance_id,
+                source_id=session.source_id,
+                playback_session_id=playback_session_id,
+            )
+        )
+
+    def _leave_evicted_group_stream(self, media: PlayerMedia) -> None:
+        """
+        Leave the stream of a universal group on a speaker another app or source took over.
+
+        :param media: The stream of the group, as handed over.
+        """
+        # the speaker plays what took it over: it is not stopped, nor is the stream loaded again
+        self.logger.info(
+            "Another app or source took over %s, leaving the stream of its group",
+            self.display_name,
+        )
+        self._forget_queue()
+        if (group_protocol := self._universal_group_protocol(media)) is not None:
+            group_protocol.leave_shared_stream(media)
+
+    def _plays_flow_item_as(self, wire_item_id: str) -> bool:
+        """Return whether an id the speaker reports is the flow stream of the loaded cloud queue."""
+        return self._flow_media is not None and self.bare_item_id(wire_item_id) == FLOW_ITEM_ID
+
+    def _plays_stream_item_as(self, wire_item_id: str) -> bool:
+        """Return whether an id the speaker reports is the stream item of the loaded cloud queue."""
+        return self._stream_media is not None and self.bare_item_id(wire_item_id) == STREAM_ITEM_ID
+
+    def _restart_flow_stream(self) -> None:
+        """Restart the flow stream of the loaded cloud queue where it plays now."""
+        # a flow that is not finished restarts, within the limit the queue keeps for a
+        # stream its player lost; a finished one ends by itself
+        flow_media, queue_id = self._flow_media, self.cloud_queue_id
+        if self._flow_paused:
+            # paused at the speaker: no stream was lost, and the queue resumes it by itself
+            return
+        if flow_media is not None and queue_id and flow_media.queue_session_id:
+            self.mass.player_queues.restart_lost_flow_stream(queue_id, flow_media.queue_session_id)
+
+    def _restart_endless_item(self, queue_id: str, queue_item_id: str) -> None:
+        """Restart a radio station or live source the speaker played its cloud queue out on."""
+        # such a stream never ends by itself: the speaker lost it (it stops reading an
+        # uncompressed stream after 4 GB) and pauses once it played what it holds
+        queue_item = self.mass.player_queues.get_item(queue_id, queue_item_id)
+        if (
+            queue_item is not None
+            and queue_item.media_type in (MediaType.RADIO, MediaType.AUDIO_SOURCE)
+            and self._loaded_session_id
+        ):
+            self.mass.player_queues.restart_lost_flow_stream(
+                queue_id, self._loaded_session_id, queue_item_id=queue_item_id
+            )
+
+    def _awaits_flow_resume(self, group: SonosGroup, was_playing: bool) -> bool:
+        """
+        Return whether the speaker waits for the one stream of its cloud queue to be loaded anew.
+
+        A speaker that was paused in a flow stream or in a stream that is no item of our queue,
+        in its app or at its own buttons, can not go on in it. Once it plays again by itself
+        the stream is loaded anew (the queue resumes a flow stream), which is no restart of a
+        lost stream. A flow stream as HLS waits for the speaker, which goes on in it by itself.
+
+        :param group: The group, as this player's connection reports it.
+        :param was_playing: Whether this player read as playing before this report.
+        """
+        wire_item_id = self._playing_wire_id(group)
+        if (
+            wire_item_id is None
+            or not (
+                self._plays_flow_item_as(wire_item_id) or self._plays_stream_item_as(wire_item_id)
+            )
+            or self._pauses_in_place(group)
+        ):
+            return False
+        state = PLAYBACK_STATE_MAP[group.playback_state]
+        if state == PlaybackState.PAUSED and was_playing:
+            self._flow_paused = True
+        elif state == PlaybackState.PLAYING and self._flow_paused and not self._flow_resume_asked:
+            self._flow_resume_asked = True
+            flow_media, queue_id = self._flow_media, self.cloud_queue_id
+            if (stream_media := self._stream_media) is not None:
+                self._reload_stream_item(stream_media)
+            elif flow_media is not None and queue_id and flow_media.queue_session_id:
+                # a task keeps the context it is created in: the resume starts no group
+                with self.mass.players.without_member_power_on():
+                    self.mass.create_task(
+                        self._resume_paused_flow(queue_id, flow_media.queue_session_id),
+                        task_id=f"sonos_resume_paused_flow_{self.protocol_id}",
+                    )
+        return self._flow_paused
+
+    async def _resume_paused_flow(self, queue_id: str, session_id: str) -> None:
+        """Resume the queue where its flow stream was paused, unless it was loaded anew meanwhile."""
+        async with self.mass.players.get_group_and_player_lock(queue_id):
+            # a command or a restart that held the lock went first
+            queue_data = self.mass.player_queues.queue_data_or_none(queue_id)
+            if queue_data is None or queue_data.session_id != session_id:
+                return
+            self.logger.debug("%s plays again after a pause, resuming its queue", self.display_name)
+            await self.mass.player_queues.resume(queue_id, fade_in=False)
+
+    def _resume_item_asked_again(self, queue_item_id: str) -> None:
+        """
+        Load a queue item again where the speaker is paused in it, when it asked for it again.
+
+        A speaker that is told at the speaker itself to play on after a pause, in an item it
+        can not ask a part of, asks for the item again and would go on to the next one.
+
+        :param queue_item_id: The queue item the speaker asked for again.
+        """
+        queue_id = self.cloud_queue_id
+        if (
+            not queue_id
+            or not self.connected
+            or not self.client.player.is_coordinator
+            # the one item of a flow stream or stream item is loaded anew on its own path
+            or self._flow_media is not None
+            or self._stream_media is not None
+            or (group := self.client.player.group) is None
+            or (queue := self.mass.player_queues.get(queue_id)) is None
+            or (queue_item := queue.current_item) is None
+            # an item fetched ahead, or the one before after a skip back, is not resumed
+            or queue_item.queue_item_id != queue_item_id
+            # a radio station or live source the speaker gave up on is restarted on its own path
+            or queue_item.media_type in (MediaType.RADIO, MediaType.AUDIO_SOURCE)
+            or not self._paused_in_item(group, queue_item_id)
+            or self._item_pauses_in_place(queue_item_id)
+        ):
+            return
+        seek_position = queue_item.streamdetails.seek_position if queue_item.streamdetails else 0
+        position = seek_position + group.position * queue.playback_speed
+        # a task keeps the context it is created in: the resume starts no group
+        with self.mass.players.without_member_power_on():
+            self.mass.create_task(
+                self._play_item_again_at(
+                    queue_id, queue_item_id, int(position), self.cloud_queue_item_generation
+                ),
+                task_id=f"sonos_play_item_again_{self.protocol_id}",
+            )
+
+    def _paused_in_item(self, group: SonosGroup, queue_item_id: str) -> bool:
+        """
+        Return whether a group reports it is paused or buffering in a queue item of our load.
+
+        :param group: The group, as this player's connection reports it.
+        :param queue_item_id: The MA queue item id.
+        """
+        wire_item_id = self._playing_wire_id(group)
+        return (
+            wire_item_id is not None
+            and self.served_item_id(wire_item_id) == queue_item_id
+            # a speaker that reads PLAYING asks for its own track ahead, to repeat it
+            and group.playback_state
+            in (
+                SonosPlayBackState.PLAYBACK_STATE_PAUSED,
+                SonosPlayBackState.PLAYBACK_STATE_BUFFERING,
+            )
+        )
+
+    async def _play_item_again_at(
+        self, queue_id: str, queue_item_id: str, position: int, generation: int
+    ) -> None:
+        """
+        Play a queue item from a position, unless the cloud queue was loaded anew or let go meanwhile.
+
+        :param queue_id: The queue the item is in.
+        :param queue_item_id: The queue item to play.
+        :param position: The position in the item to play from, in seconds.
+        :param generation: The load generation of the cloud queue the item was asked for in.
+        """
+        async with self.mass.players.get_group_and_player_lock(queue_id):
+            # a command that held the lock went first
+            if self.cloud_queue_item_generation != generation or self.cloud_queue_id != queue_id:
+                return
+            self.logger.debug(
+                "%s plays again after a pause, loading its track again at %s seconds",
+                self.display_name,
+                position,
+            )
+            await self.mass.player_queues.play_index(queue_id, queue_item_id, position)
+
+    def _restart_stream_item(self) -> None:
+        """Load the stream item again, for a stream the speaker lost or gave up on."""
+        media, generation = self._stream_media, self.cloud_queue_item_generation
+        if (
+            media is None
+            # paused at the speaker: no stream was lost, and its own play loads it again
+            or self._flow_paused
+            or self._stream_restarted_generation == generation
+            or not self._wants_stream_item(media)
+        ):
+            return
+        # bounded like the restarts of a queue's lost stream: a speaker that keeps losing it is
+        # left where it stopped
+        now = time.monotonic()
+        restart_times = [
+            t for t in self._stream_restart_times if now - t < LOST_FLOW_RESTART_WINDOW
+        ]
+        if len(restart_times) >= LOST_FLOW_RESTART_LIMIT:
+            self.logger.warning(
+                "Not loading the stream on %s again after it lost it: it did so %s times in "
+                "the last %s minutes already",
+                self.display_name,
+                len(restart_times),
+                LOST_FLOW_RESTART_WINDOW // 60,
+            )
+            return
+        self._stream_restart_times = [*restart_times, now]
+        self._stream_restarted_generation = generation
+        self.logger.info("Loading the stream on %s again: the speaker lost it", self.display_name)
+        self._reload_stream_item(media)
+
+    def _reload_stream_item(self, media: PlayerMedia) -> None:
+        """Load the stream item of the current load again, in a task of its own."""
+        self.mass.create_task(
+            self._load_stream_item_again(media, self.cloud_queue_item_generation),
+            task_id=f"sonos_reload_stream_item_{self.protocol_id}",
+        )
+
+    async def _load_stream_item_again(self, media: PlayerMedia, generation: int) -> None:
+        """Load the stream item again, unless it was loaded anew or is not wanted any more."""
+        assert media.source_id is not None  # the route of a stream item
+        async with self.mass.players.get_group_and_player_lock(media.source_id):
+            # a command that held or waited for the lock (a stop, another source or stream)
+            # went first
+            if (
+                self._stream_media is not media
+                or self.cloud_queue_item_generation != generation
+                or not self._wants_stream_item(media)
+            ):
+                return
+            await self.play_media(media)
+
+    def _wants_stream_item(self, media: PlayerMedia) -> bool:
+        """
+        Return whether the stream item is still wanted.
+
+        A live source is while it is selected on its player and not paused there, the stream of
+        a universal group while that group plays it with this speaker as one of its members.
+        """
+        if not media.source_id:
+            return False
+        if media.media_type == MediaType.FLOW_STREAM:
+            group_protocol = self._universal_group_protocol(media)
+            return group_protocol is not None and group_protocol.plays_shared_stream(media)
+        session = self.mass.players.get_audio_source_session(media.source_id)
+        return (
+            session is not None
+            and session.playback_session_id == media.queue_session_id
+            and not session.paused
+        )
+
+    async def _route(self, media: PlayerMedia) -> SonosRoute:
+        """Return the way the speaker gets media: out of its cloud queue or over its stream url."""
+        if not media.source_id or (
+            not media.queue_item_id
+            and media.media_type not in (MediaType.AUDIO_SOURCE, MediaType.FLOW_STREAM)
+        ):
+            return SonosRoute.STREAM_URL
+        stream_url = await self.mass.streams.resolve_stream_url(self.protocol_id, media)
+        is_flow = self._is_flow_url(stream_url)
+        if (
+            media.queue_item_id
+            and not is_flow
+            and media.media_type not in (MediaType.RADIO, MediaType.AUDIO_SOURCE)
+        ):
+            return SonosRoute.CLOUD_QUEUE
+        # a stream without an end goes by the codec it really gets: a radio station or live
+        # source has a playback quality setting of its own, and the stream of a universal group
+        # comes in the playback quality of the speaker
+        if not stream_url_codec(stream_url).is_lossless():
+            return SonosRoute.STREAM_URL
+        if not media.queue_item_id:
+            return SonosRoute.STREAM_ITEM
+        return SonosRoute.FLOW_ITEM if is_flow else SonosRoute.CLOUD_QUEUE
+
+    @staticmethod
+    def _is_flow_url(stream_url: str) -> bool:
+        """Return whether a stream url is the one stream of a queue in flow mode."""
+        return urlparse(stream_url).path.startswith("/flow/")
+
+    @staticmethod
+    def _compressed_stream_url(stream_url: str) -> str:
+        """Return the stream url, asking for MP3 where it asks for a lossless codec."""
+        parsed = urlparse(stream_url)
+        path, _, extension = parsed.path.rpartition(".")
+        if not path or not ContentType.try_parse(extension).is_lossless():
+            return stream_url
+        return parsed._replace(path=f"{path}.mp3").geturl()
+
+    async def _flow_item_media(self, media: PlayerMedia) -> PlayerMedia:
+        """Return the one cloud queue item a queue in flow mode plays as, from its first item."""
+        return replace(
+            media,
+            uri=await self.mass.streams.resolve_stream_url(self._queue_url_id(), media),
+            queue_item_id=FLOW_ITEM_ID,
+            # the stream runs on past its first item, so it shows no track and has no end
+            title="Music Assistant",
+            artist=None,
+            album=None,
+            image_url=MASS_LOGO_ONLINE,
+            duration=None,
+            stream_duration=None,
+        )
+
+    async def _stream_item_media(self, media: PlayerMedia) -> PlayerMedia:
+        """Return the one cloud queue item a stream that is no item of our queue plays as."""
+        return replace(
+            media,
+            uri=await self.mass.streams.resolve_stream_url(self.protocol_id, media),
+            queue_item_id=STREAM_ITEM_ID,
+            duration=None,
+            stream_duration=None,
+        )
+
+    async def _play_stream_item(self, media: PlayerMedia, woken: bool = False) -> None:
+        """
+        Play a stream that is no item of our queue as the one item of the cloud queue.
+
+        :param media: The stream to play, as handed over.
+        :param woken: Whether the speaker was just woken, and may ignore the load.
+        """
+        # no queue is loaded, so there is none to serve; a live source or group stream is let go
+        # on an eviction of the session it is loaded into
+        self._queue_session_id = None
+        self._forget_queue()
+        self._stream_media = media
+        cloud_queue_url = f"{self.mass.streams.base_url}/sonos_queue/{self.protocol_id}/v2.3/"
+        try:
+            await self.group_controller.play_cloud_queue(
+                cloud_queue_url, item_id=self.wire_item_id(STREAM_ITEM_ID)
+            )
+        except Exception:
+            # the speaker never got the queue, so describing one is worse than admitting
+            # there is none
+            self._stream_media = None
+            raise
+        self._bind_loaded_stream(media)
+        if woken:
+            await self._ensure_playing_after_wake()
+
     async def _play_stream(self, media: PlayerMedia) -> None:
-        """Play media as one stream: a queue in flow mode, or media that is no MA queue item."""
+        """
+        Play media as one stream over the speaker's stream url.
+
+        That is a compressed stream without an end (a queue in flow mode, a radio station or
+        a live source), or media that is no MA queue item.
+        """
         # this path loads no cloud queue, so the speaker must not be signalled about one
         previous_queue_id = self._playing_queue_id()
         self._queue_session_id = None
         self._forget_queue()
         flow_queue_id = media.source_id if media.source_id and media.queue_item_id else None
         self._flow_queue_id = flow_queue_id
-        # enforce AAC here because Sonos really does not support FLAC streams without duration
-        stream_url = await self.provider.mass.streams.resolve_stream_url(self.player_id, media)
-        stream_url = stream_url.replace(".flac", ".aac").replace(".wav", ".aac")
+        stream_url = await self.provider.mass.streams.resolve_stream_url(self.protocol_id, media)
+        # the speaker plays no lossless stream without an end from its stream url, and no
+        # stream that plays here has an end: a lossless one is asked for as MP3
+        stream_url = self._compressed_stream_url(stream_url)
         if media.source_id and media.queue_item_id:
             object_id = f"mass:{media.source_id}:{media.queue_item_id}"
         else:
@@ -1755,6 +3016,7 @@ class SonosPlayer(Player):
             raise
         if flow_queue_id and not self._bind_loaded_session(flow_queue_id):
             return
+        self._bind_loaded_stream(media)
         # same post-success sweep as the cloud-queue branch: a forced-flow queue
         # (overlay) streams through here and its replaced session's response must
         # die now that the speaker accepted the new stream
@@ -1766,26 +3028,473 @@ class SonosPlayer(Player):
     ) -> PlayerMedia:
         """Return the media for a queue item, with a position-based stream URL for this player."""
         media = await self.mass.player_queues.player_media_from_queue_item(queue_item)
+        # a start moves the queue to a new session before the speaker gets to load it, and the
+        # speaker acts on no load while an item it fetched waits for audio (the started track
+        # can hold the only stream slot). Under the session it loaded the stream server refuses
+        # such a fetch right away.
+        media.queue_session_id = self._loaded_session_id
         media.uri = await self.mass.streams.resolve_stream_url(
-            self.player_id, media, queue_index=queue_index
+            self._queue_url_id(), media, queue_index=queue_index
         )
         return media
 
-    def _streams_over_airplay(self, output_protocol: OutputProtocol) -> bool:
-        """Return whether the output protocol reaches this speaker over AirPlay."""
-        if output_protocol.protocol_domain == "airplay":
-            return True
-        derived_from = output_protocol.derived_from
-        if not derived_from or derived_from == "native":
+    def _airplay_output(self) -> PlayerProtocol | None:
+        """
+        Return the AirPlay protocol the active output reaches this speaker over, if any.
+
+        This is the active output itself, or the base of a derived transport (e.g. a
+        Sendspin bridge).
+        """
+        if self.player is None or not (output_id := self.player.active_output_protocol):
+            return None
+        if (output := self.player.get_linked_protocol(output_id)) is None:
+            return None
+        airplay_id = output_id if output.protocol_domain == "airplay" else output.derived_from
+        if not airplay_id or airplay_id == "native":
+            return None
+        airplay = self.mass.players.get_protocol(airplay_id)
+        return airplay if airplay is not None and airplay.provider.domain == "airplay" else None
+
+    async def _leave_native_session(self) -> None:
+        """Leave the session of the native group this speaker coordinates, if it is ours and live."""
+        group = self.group_controller
+        state = PLAYBACK_STATE_MAP.get(group.playback_state)
+        if not self._plays_own_session(group) or state not in RENDERING_STATES:
+            return
+        self.logger.debug("Leaving the native session of %s before AirPlay starts", self.name)
+        try:
+            await group.stop()
+        except (SonosException, ClientError, OSError) as err:
+            self.logger.debug("Could not leave the native session of %s: %s", self.name, err)
+            return
+        self._forget_queue()
+
+    async def _remove_native_members(self, members: set[str]) -> None:
+        """Take the members out of the native group this speaker coordinates."""
+        self.logger.debug(
+            "Taking native group members %s out of the group of %s before AirPlay starts",
+            sorted(members),
+            self.name,
+        )
+        try:
+            await self._modify_group_members([], sorted(members))
+        except (SonosException, ClientError, OSError) as err:
+            # the restore that follows the start brings back the members that Sonos drops
+            self.logger.debug(
+                "Could not take the native group members out of the group of %s: %s",
+                self.name,
+                err,
+            )
+
+    def _start_airplay_group_restore(self, members: set[str]) -> None:
+        """Start bringing the members back into the native group, replacing a running restore."""
+        self.mass.create_task(
+            self._restore_airplay_group(members),
+            task_id=f"restore_airplay_group_{self.protocol_id}",
+            abort_existing=True,
+        )
+
+    async def _restore_airplay_group(self, members: set[str]) -> None:
+        """
+        Add the native group members back that an AirPlay start on this speaker took out.
+
+        :param members: The members to keep in the group; each one is taken out once it is
+            back in the group, or no longer ours to restore.
+        """
+        changed = asyncio.Event()
+
+        def _on_change(_event: SonosEvent) -> None:
+            changed.set()
+
+        # a member's own connection reports when it is back online, ours when it left the group
+        speakers = [self, *(self.provider.get_protocol(member_id) for member_id in members)]
+        unsubscribers = [
+            speaker.client.subscribe(
+                _on_change,
+                (
+                    SonosEventType.GROUP_ADDED,
+                    SonosEventType.GROUP_UPDATED,
+                    SonosEventType.GROUP_REMOVED,
+                    SonosEventType.PLAYER_UPDATED,
+                ),
+            )
+            for speaker in speakers
+            if isinstance(speaker, SonosPlayer)
+        ]
+        try:
+            async with asyncio.timeout(AIRPLAY_GROUP_RESTORE_TIMEOUT):
+                # the speaker knows at once that its members left, but holds its groups
+                # event back for seconds
+                await self._refresh_groups()
+                while members:
+                    changed.clear()
+                    await self._rejoin_returned_members(members)
+                    await changed.wait()
+        except TimeoutError:
+            sonos_player = self.client.player
+            if sonos_player.is_coordinator and (
+                missing := sorted(members - set(sonos_player.group_members))
+            ):
+                self.logger.warning(
+                    "%s did not return to the group of %s within %s seconds of starting "
+                    "AirPlay playback",
+                    ", ".join(
+                        member.display_name
+                        if isinstance(member := self.provider.get_protocol(member_id), SonosPlayer)
+                        else member_id
+                        for member_id in missing
+                    ),
+                    self.display_name,
+                    AIRPLAY_GROUP_RESTORE_TIMEOUT,
+                )
+        finally:
+            for unsubscribe in unsubscribers:
+                unsubscribe()
+            members.clear()
+
+    async def _rejoin_returned_members(self, members: set[str]) -> None:
+        """
+        Add the members that are back online to the native group, taking the restored ones out.
+
+        :param members: The members still to restore.
+        """
+        sonos_player = self.client.player
+        if not sonos_player.is_coordinator:
+            # the speaker is still settling into a group of its own
+            return
+        # Music Assistant itself may have grouped a member on the AirPlay route in the
+        # meantime (a sync group re-adding it): it plays from there
+        members.difference_update(self._members_on_output_route())
+        returned = sorted(
+            member_id
+            for member_id in members
+            if member_id not in sonos_player.group_members
+            and isinstance(member := self.provider.get_protocol(member_id), SonosPlayer)
+            and member.connected
+        )
+        if not returned:
+            return
+        self.logger.info(
+            "Restoring AirPlay group for %s with members %s",
+            self.name,
+            returned,
+        )
+        try:
+            # the speaker's own command: through the controller, the members would join the
+            # AirPlay session on a stream of their own instead of rejoining the native group
+            await self.set_members(player_ids_to_add=returned)
+        except (SonosException, ClientError, OSError) as err:
+            # a member the old group moved to is refused as an invalid player for a moment
+            # after it reconnected; the next group or player event tries again
+            self.logger.debug("Could not restore the AirPlay group of %s yet: %s", self.name, err)
+            return
+        members.difference_update(x for x in returned if x in sonos_player.group_members)
+
+    def _members_on_output_route(self) -> set[str]:
+        """Return the speakers Music Assistant groups with this one on its active output protocol."""
+        if self.player is None or not (output_id := self.player.active_output_protocol):
+            return set()
+        if (output := self.player.attached_protocols.get(output_id)) is None:
+            return set()
+        return {
+            own.protocol_id
+            for protocol_id in output.group_members
+            if (peer := self.mass.players.get_player_by_protocol(protocol_id)) is not None
+            and (own := peer.own_protocol) is not None
+        }
+
+    async def _step_out_of_group(self) -> None:
+        """
+        Leave the native group this speaker leads, which plays on led by one of its members.
+
+        What is kept for the cloud queue of the sync group it played goes to that member.
+        """
+        item_id = self._playing_wire_id(self.group_controller)
+        members = self._other_group_members()
+        started = time.monotonic()
+        deadline = started + MOVED_GROUP_TIMEOUT
+        self._stepping_out = True
+        self._moved_to = moved_to = asyncio.get_running_loop().create_future()
+        # the group moves at once, while the answer of this speaker can take seconds
+        leave = asyncio.ensure_future(self.client.player.leave_group())
+        reports_later = False
+        try:
+            # Sonos chooses the member that coordinates the group from here on: this speaker
+            # is told which one, and the groups of every speaker show it
+            await self._poll_groups(
+                (self, *members),
+                lambda: self._moved_group_coordinator(members) is not None,
+                deadline,
+                moved_to,
+            )
+            if (new_coordinator := self._moved_group_coordinator(members)) is not None:
+                self.logger.debug(
+                    "%s leads the group that %s left, %s after %.2f s",
+                    new_coordinator.name,
+                    self.name,
+                    "named by that speaker" if moved_to.done() else "listed in the groups",
+                    time.monotonic() - started,
+                )
+                self._hand_cloud_queue_to(new_coordinator, item_id)
+                await self._read_moved_group(new_coordinator, members, deadline)
+                # it did leave: its answer is not waited for, and neither is its own report
+                leave.add_done_callback(self._log_failed_leave)
+                self.mass.create_task(
+                    self._report_once_alone(leave, members, deadline),
+                    task_id=f"sonos_report_once_alone_{self.protocol_id}",
+                )
+                reports_later = True
+                return
+            # no member is known to lead: its answer tells whether it left at all
+            await leave
+            await asyncio.gather(*(speaker._refresh_groups() for speaker in (self, *members)))
+        finally:
+            self._moved_to = None
+            if not reports_later:
+                leave.cancel()
+                self._stepping_out = False
+        self.logger.warning(
+            "%s left its group, but its queue could not be handed to the speaker that "
+            "leads the group now",
+            self.display_name,
+        )
+        self.on_player_event(None)
+
+    def _other_group_members(self) -> list[SonosPlayer]:
+        """Return the connected speakers that are in the native group of this speaker with it."""
+        return [
+            member
+            for member_id in self.client.player.group_members
+            if member_id != self.protocol_id
+            and isinstance(member := self.provider.get_protocol(member_id), SonosPlayer)
+            and member.connected
+        ]
+
+    def _sync_group_plays_on(self) -> bool:
+        """Return whether the sync group this speaker led can play on, led by another speaker."""
+        queue_id, group = self.group_queue_id, self.client.player.group
+        if queue_id is None or group is None:
             return False
-        base_player = self.mass.players.get_player(derived_from)
-        return base_player is not None and base_player.provider.domain == "airplay"
+        # the speaker asks for the rest of the track it plays, which only a track that is
+        # served in parts answers; it takes a paused group over paused and asks for nothing
+        playing = PLAYBACK_STATE_MAP.get(group.playback_state) == PlaybackState.PLAYING
+        return playing and self._plays_item_in_parts(group)
+
+    async def _follow_moved_group(
+        self, new_coordinator: SonosPlayer, queue_id: str, members: list[SonosPlayer]
+    ) -> None:
+        """
+        Let the sync group this speaker led play on, led by the speaker its group moved to.
+
+        :param new_coordinator: That speaker, which holds what is kept for the queue of the group.
+        :param queue_id: The queue of the sync group.
+        :param members: The speakers that were in the group with this one.
+        """
+        deadline = time.monotonic() + MOVED_GROUP_TIMEOUT
+        try:
+            await self._read_moved_group(new_coordinator, members, deadline)
+            if not await self._sync_group_follows(queue_id, new_coordinator):
+                # as any other group the speakers moved
+                await self._hand_over_moved_group(
+                    new_coordinator,
+                    queue_id,
+                    self.cloud_queue_item_generation,
+                    new_coordinator.cloud_queue_item_generation,
+                )
+        finally:
+            # only now: the sync group reads what its leader reports
+            await self._report_once_alone(None, members, deadline)
+
+    async def _sync_group_follows(self, queue_id: str, new_coordinator: SonosPlayer) -> bool:
+        """
+        Tell the sync group of a queue which speaker holds its session, now this speaker left it.
+
+        :param queue_id: The queue of the sync group.
+        :param new_coordinator: The speaker that holds the session.
+        :return: Whether the group follows that speaker.
+        """
+        group_player = self.mass.players.get_player(queue_id)
+        if group_player is None or (sync_group := group_player.own_protocol) is None:
+            return False
+        async with self.mass.players.get_player_lock(group_player.player_id):
+            return await sync_group.on_session_moved(self, new_coordinator)
+
+    async def _read_moved_group(
+        self, new_coordinator: SonosPlayer, members: list[SonosPlayer], deadline: float
+    ) -> None:
+        """
+        Let the member that leads the group this speaker left report for it, once it leads it.
+
+        :param new_coordinator: The member that coordinates the group now.
+        :param members: The speakers that were in the group with this one.
+        :param deadline: When to stop waiting for it to report the role (time.monotonic).
+        """
+        leads = new_coordinator.client.player
+        await self._poll_groups((new_coordinator,), lambda: leads.is_coordinator, deadline)
+        if leads.is_coordinator:
+            new_coordinator.on_player_event(None)
+        await asyncio.gather(*(member._refresh_groups() for member in members))
+
+    async def _report_once_alone(
+        self, leave: asyncio.Future[None] | None, members: list[SonosPlayer], deadline: float
+    ) -> None:
+        """
+        Report what this speaker does again, once it reports to have left the group it led.
+
+        :param leave: The leave that is under way, when Music Assistant asked for it.
+        :param members: The speakers that were in the group with this one.
+        :param deadline: When to stop waiting for it (time.monotonic).
+        """
+        member_ids = {member.protocol_id for member in members}
+
+        def _alone() -> bool:
+            return member_ids.isdisjoint(self.client.player.group_members)
+
+        try:
+            await self._poll_groups((self,), _alone, deadline, leave)
+            if not _alone():
+                # its answer came first, or the wait ran out
+                await self._refresh_groups()
+        finally:
+            self._stepping_out = False
+        self.on_player_event(None)
+
+    def _log_failed_leave(self, leave: asyncio.Future[None]) -> None:
+        """Log a leave that the speaker did not answer, or answered with an error."""
+        if not leave.cancelled() and (err := leave.exception()) is not None:
+            self.logger.debug("%s did not answer for leaving its group: %s", self.name, err)
+
+    def _moved_group_coordinator(self, members: list[SonosPlayer]) -> SonosPlayer | None:
+        """
+        Return the member that coordinates the group this speaker left, once a speaker reports it.
+
+        :param members: The speakers that were in the group with this one.
+        """
+        if (moved_to := self._moved_to) is not None and moved_to.done():
+            for member in members:
+                if member.protocol_id == moved_to.result():
+                    return member
+        # the connection of each speaker lists every group of the household
+        for speaker in (self, *members):
+            for group in speaker.client.groups:
+                if self.protocol_id in group.player_ids:
+                    continue
+                for member in members:
+                    # a group without players is what is left of one a speaker was in before
+                    if member.protocol_id == group.coordinator_id and (
+                        member.protocol_id in group.player_ids
+                    ):
+                        return member
+        return None
+
+    async def _poll_groups(
+        self,
+        speakers: Iterable[SonosPlayer],
+        reported: Callable[[], bool],
+        deadline: float,
+        or_when: asyncio.Future[Any] | None = None,
+    ) -> None:
+        """
+        Read the grouping of speakers back until it reports what is waited for.
+
+        :param speakers: The speakers to ask.
+        :param reported: Returns whether the speakers report what is waited for.
+        :param deadline: When to give up (time.monotonic).
+        :param or_when: Ends the wait as well once it is done.
+        """
+
+        async def _poll(speaker: SonosPlayer) -> None:
+            # asked too early a speaker answers with the group it was in, and its own groups
+            # event follows seconds later
+            while not reported():
+                await speaker._refresh_groups()
+                if not reported():
+                    await asyncio.sleep(GROUPS_POLL_INTERVAL)
+
+        if reported():
+            return
+        polls = [asyncio.ensure_future(_poll(speaker)) for speaker in speakers]
+        try:
+            await asyncio.wait(
+                polls if or_when is None else (*polls, or_when),
+                timeout=max(0, deadline - time.monotonic()),
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+        finally:
+            for poll in polls:
+                poll.cancel()
+
+    def _hand_cloud_queue_to(self, new_coordinator: SonosPlayer, item_id: str | None) -> None:
+        """
+        Move what is kept for the loaded cloud queue to the speaker that plays it on.
+
+        :param new_coordinator: The speaker that coordinates the former group of this speaker.
+        :param item_id: The id of the item that plays, as the speakers report it.
+        """
+        # without an await: a request of the speakers is answered from all of it or none of it
+        new_coordinator.cloud_queue_id = self.cloud_queue_id
+        new_coordinator.group_queue_id = self.group_queue_id
+        new_coordinator._loaded_session_id = self._loaded_session_id
+        new_coordinator.cloud_queue_version = self.cloud_queue_version
+        new_coordinator.cloud_queue_item_generation = self.cloud_queue_item_generation
+        new_coordinator._window_item_ids = self._window_item_ids
+        new_coordinator._window_open_end = self._window_open_end
+        new_coordinator._served_bindings = self._served_bindings
+        new_coordinator._taken_over_item_id = item_id
+        new_coordinator._announcement_media = None
+        new_coordinator._evicted_cloud_queue = None
+        new_coordinator._flow_queue_id = None
+        new_coordinator._flow_media = None
+        new_coordinator._stream_media = None
+        new_coordinator._loaded_stream = None
+        # it plays a copy of the playback session, which its own connection does not hold
+        new_coordinator._queue_session_id = None
+        # it reports what this speaker did until its own connection has read the group
+        new_coordinator._attr_playback_state = self._attr_playback_state
+        new_coordinator._attr_elapsed_time = self._attr_elapsed_time
+        new_coordinator._attr_elapsed_time_last_updated = self._attr_elapsed_time_last_updated
+        new_coordinator._attr_current_media = self._attr_current_media
+        new_coordinator._attr_active_source = self._attr_active_source
+        self._forget_queue()
+        self._loaded_session_id = None
+        self._queue_session_id = None
+        self._window_item_ids = {}
+        self._window_open_end = None
+        self._served_bindings = {}
+        # the ids of the load went with it: a late report on one is not about this speaker
+        self.cloud_queue_item_generation += 1
+
+    async def _modify_group_members(
+        self, player_ids_to_add: list[str], player_ids_to_remove: list[str]
+    ) -> None:
+        """Change the members of this speaker's native group, and wait for the result."""
+        await self.group_controller.modify_group_members(
+            player_ids_to_add=player_ids_to_add,
+            player_ids_to_remove=player_ids_to_remove,
+        )
+        await self._wait_for_group_members(player_ids_to_add, player_ids_to_remove)
+        members = [
+            member
+            for protocol_id in {*player_ids_to_add, *player_ids_to_remove} - {self.protocol_id}
+            if isinstance(member := self.provider.get_protocol(protocol_id), SonosPlayer)
+            and member.connected
+        ]
+        answered = await asyncio.gather(*(member._refresh_groups() for member in members))
+        # a coordinator that has not registered a member that just (re)joined answers its
+        # removal without doing it, while the member itself still reports the group
+        await asyncio.gather(
+            *(
+                member._leave_group_of(self)
+                for member, refreshed in zip(members, answered, strict=True)
+                if refreshed and member.protocol_id in player_ids_to_remove
+            )
+        )
 
     async def _wait_for_group_members(
         self, player_ids_to_add: list[str], player_ids_to_remove: list[str]
     ) -> None:
         """Wait until the Sonos group reports the requested members, or give up after a timeout."""
-        removed = set(player_ids_to_remove) - {self.player_id}
+        removed = set(player_ids_to_remove) - {self.protocol_id}
 
         def _reported() -> bool:
             members = set(self.client.player.group_members)
@@ -1802,6 +3511,52 @@ class SonosPlayer(Player):
                 player_ids_to_add,
             )
 
+    async def _refresh_groups(self) -> bool:
+        """
+        Update the grouping of this speaker from what the speaker reports right now.
+
+        :return: Whether the speaker answered.
+        """
+        # a speaker knows its new group at once, but holds its groups event back for seconds,
+        # and sends none at all when its group is back to what it last reported by then
+        try:
+            async with asyncio.timeout(GROUPS_REFRESH_TIMEOUT):
+                groups = await self.client.api.groups.get_groups(self.client.household_id)
+        except asyncio.CancelledError:
+            if (task := asyncio.current_task()) is not None and task.cancelling():
+                raise
+            # a reconnect cancels the replies it still waited on, the refresh among them
+            self.logger.debug("Could not refresh the groups of %s: connection closed", self.name)
+            return False
+        except (SonosException, ClientError, OSError, TimeoutError) as err:
+            self.logger.debug("Could not refresh the groups of %s: %s", self.name, err)
+            return False
+        self.client._handle_groups_event(groups)
+        return True
+
+    async def _leave_group_of(self, coordinator: SonosPlayer) -> None:
+        """Leave the group of the given coordinator, if this speaker still reports to be in it."""
+        group = self.client.player.group
+        if group is None or group.coordinator_id != coordinator.protocol_id:
+            return
+        try:
+            async with asyncio.timeout(GROUPS_REFRESH_TIMEOUT):
+                await self.client.create_group([self.protocol_id])
+                await self._refresh_groups()
+        except asyncio.CancelledError:
+            if (task := asyncio.current_task()) is not None and task.cancelling():
+                raise
+            # a reconnect cancels the replies it still waited on
+            self.logger.debug(
+                "Could not take %s out of the group of %s: connection closed",
+                self.name,
+                coordinator.name,
+            )
+        except (SonosException, ClientError, OSError, TimeoutError) as err:
+            self.logger.debug(
+                "Could not take %s out of the group of %s: %s", self.name, coordinator.name, err
+            )
+
     def _extract_mac_from_player_id(self) -> str | None:
         """
         Extract MAC address from Sonos player_id.
@@ -1812,8 +3567,7 @@ class SonosPlayer(Player):
         :return: MAC address string in XX:XX:XX:XX:XX:XX format, or None if not extractable.
         """
         # Remove RINCON_ prefix if present
-        player_id = self.player_id
-        player_id = player_id.removeprefix("RINCON_")  # Remove "RINCON_"
+        player_id = self.protocol_id.removeprefix("RINCON_")  # Remove "RINCON_"
 
         # Remove the 01400 suffix (or similar) - should be last 5 chars
         if len(player_id) >= 17:  # 12 hex chars for MAC + 5 chars suffix
@@ -1833,7 +3587,11 @@ class SonosPlayer(Player):
     @property
     def _sleeps_as_power_off(self) -> bool:
         """Return whether the player reports sleep as powered off, MA controlling power natively."""
-        return self._wakeable and self.power_control == PLAYER_CONTROL_NATIVE
+        return (
+            self._sleeps
+            and self.player is not None
+            and self.player.power_control == PLAYER_CONTROL_NATIVE
+        )
 
     def _mark_asleep(self) -> None:
         """Reflect the speaker having gone to sleep: off and idle, but still available."""
@@ -1868,8 +3626,10 @@ class SonosPlayer(Player):
         """Return whether the player API port answers a TCP connect."""
         try:
             async with asyncio.timeout(1):
-                # 1443 is the port aiosonos' websocket connects to
-                _, writer = await asyncio.open_connection(self.device_info.ip_address, 1443)
+                # the port aiosonos' websocket connects to
+                _, writer = await asyncio.open_connection(
+                    self.device_info.ip_address, self.client.port
+                )
         except OSError, TimeoutError:
             return False
         writer.close()
@@ -1887,12 +3647,178 @@ class SonosPlayer(Player):
         with contextlib.suppress(FailedCommand):
             await self.group_controller.play()
 
+    def _channel_layout(self) -> ChannelLayout | None:
+        """Return the channel layout of the speakers bonded into this player, None if no set."""
+        device = self.discovery_info["device"]
+        paired = self.client.player.is_stereo_pair
+        if SonosCapability.HT_PLAYBACK in device["capabilities"]:
+            front_channels = 2 if device.get("modelDisplayName") == AMP_MODEL else 3
+        else:
+            front_channels = 2 if paired else 1
+        return get_channel_layout(
+            front_channels,
+            paired=paired,
+            surrounds=self.client.player.has_surrounds,
+            subwoofer=self.client.player.has_subwoofer,
+        )
 
-def _is_wakeable(discovery_info: SonosDiscoveryInfo) -> bool:
-    """Return whether the discovered device features advertise Wake-on-LAN support."""
+    def _report_bonded_speakers(self) -> None:
+        """Report the speakers newly bonded into this player's set, whose players are removed."""
+        if self.player is None or not self.connected:
+            return
+        bonded = set(self.client.player.bonded_player_ids)
+        if added := bonded - self._reported_bonded_ids:
+            self.mass.create_task(
+                self.mass.players.remove_absorbed_players(self.protocol_id, sorted(added))
+            )
+        self._reported_bonded_ids = bonded
+
+    @property
+    def _options_device(self) -> SonosDevice:
+        model = self.discovery_info["device"].get("modelDisplayName", "")
+        return SonosDevice(self.client, self.upnp, model)
+
+    @property
+    def _offered_options(self) -> list[SonosOption]:
+        """Return the options to offer: those only seen by polling only when opted in."""
+        show_polled = bool(
+            self.mass.config.get_protocol_value(
+                self.protocol_id, CONF_SHOW_DEVICE_SETTINGS, default=False
+            )
+        )
+        return [option for option in SONOS_OPTIONS if show_polled or not option.polled]
+
+    async def _update_options(self, options_to_read: list[SonosOption] | None = None) -> None:
+        """
+        Read the offered options, or only some of them into the ones read before.
+
+        :param options_to_read: The options to read; all offered ones when omitted.
+        """
+        to_read = self._offered_options if options_to_read is None else options_to_read
+        previous = {option.key: option for option in self._attr_options}
+        try:
+            read = await read_player_options(self._options_device, self.logger, previous, to_read)
+        except SonosException as err:
+            # the options read last stay until the next poll
+            self.logger.debug("Could not read the player options: %s", err)
+            return
+        if options_to_read is None:
+            self._attr_options = read
+        else:
+            read_keys = {option.key for option in to_read}
+            kept = [option for option in self._attr_options if option.key not in read_keys]
+            order = {option.key: index for index, option in enumerate(SONOS_OPTIONS)}
+            self._attr_options = sorted([*kept, *read], key=lambda x: order[x.key])
+        self.update_state()
+
+    def _schedule_options_read(self) -> None:
+        # debounced: a slider moved in the Sonos app sends an event per step
+        self.mass.call_later(
+            OPTIONS_EVENT_READ_DELAY,
+            self._update_options,
+            task_id=f"sonos_options_{self.protocol_id}",
+        )
+
+    def _on_upnp_change(self, changes: dict[str, str]) -> None:
+        if (line_in_connected := changes.get("LineInConnected")) is not None:
+            self._on_line_in_connected(line_in_connected == "1")
+        if self.connected and not OPTION_EVENT_VARIABLES.isdisjoint(changes):
+            self._schedule_options_read()
+
+    def _on_line_in_connected(self, connected: bool) -> None:
+        if connected == self._line_in_connected:
+            return
+        self._line_in_connected = connected
+        # the other speakers list this line-in only while something is connected to it
+        for speaker in self._household_speakers():
+            if speaker is not self:
+                speaker.update_state()
+
+    @property
+    def _has_line_in(self) -> bool:
+        return SonosCapability.LINE_IN in self.discovery_info["device"]["capabilities"]
+
+    @property
+    def _event_services(self) -> tuple[str, ...]:
+        if self._has_line_in:
+            return (RENDERING_CONTROL_SERVICE, AUDIO_IN_SERVICE)
+        return (RENDERING_CONTROL_SERVICE,)
+
+    def _household_speakers(self) -> list[SonosPlayer]:
+        """Return the speakers of this speaker's household, itself included."""
+        household_id = self.discovery_info.get("householdId")
+        protocols = cast("list[SonosPlayer]", self.provider.protocols)
+        return [x for x in protocols if x.discovery_info.get("householdId") == household_id]
+
+    def _proxied_artwork_url(self, url: str) -> str:
+        """Return the artwork URL a client outside the LAN can load."""
+        own_urls = tuple(
+            f"{base}/"
+            for base in (self.mass.webserver.base_url, self.mass.streams.base_url)
+            if base
+        )
+        if not url.startswith("http://") or url.startswith(own_urls):
+            return url
+        # e.g. the speaker's own getaa URL of what a Sonos app plays, only reachable on the LAN
+        image = MediaItemImage(
+            type=ImageType.THUMB,
+            path=url,
+            provider=self.provider.instance_id,
+            remotely_accessible=False,
+        )
+        return self.mass.metadata.get_image_url(image)
+
+    def _household_line_ins(self) -> list[PlayerSource]:
+        """
+        Return the line-in of the speakers of the household, its own first.
+
+        The line-in of another speaker is listed while something is connected to it, which is
+        not known before that speaker reported it, or while it plays here.
+        """
+        others = (x for x in self._household_speakers() if x is not self)
+        return [
+            replace(
+                PLAYER_SOURCE_MAP[SOURCE_LINE_IN],
+                id=_line_in_source_id(speaker.protocol_id),
+                owner_player_id=None if speaker is self else speaker.protocol_id,
+            )
+            for speaker in (self, *sorted(others, key=lambda x: x.display_name))
+            if speaker._has_line_in
+            and (
+                speaker is self
+                or speaker._line_in_connected
+                or _line_in_source_id(speaker.protocol_id) == self._attr_active_source
+            )
+        ]
+
+
+def _line_in_source_id(device_id: str) -> str:
+    """Return the source id of the line-in of a speaker."""
+    return f"{SOURCE_LINE_IN_OF}{device_id}"
+
+
+def _line_in_device_id(source_id: str) -> str | None:
+    """Return the speaker whose line-in a source id names, None for another source."""
+    if source_id.startswith(SOURCE_LINE_IN_OF):
+        return source_id.removeprefix(SOURCE_LINE_IN_OF)
+    return None
+
+
+def _playing_line_in(container: Container | None) -> str:
+    """Return the source id of the line-in a group plays, by the speaker Sonos names for it."""
+    # aiosonos does not declare the field yet
+    device_id = cast("dict[str, Any]", container or {}).get("lineInSource")
+    # without it, the line-in of no speaker in particular
+    return _line_in_source_id(device_id) if device_id else SOURCE_LINE_IN
+
+
+def _has_device_feature(discovery_info: SonosDiscoveryInfo, feature: str) -> bool:
+    """
+    Return whether a discovered speaker advertises a device feature.
+
+    :param discovery_info: The discovery info of the speaker.
+    :param feature: Name of the feature, as the speaker advertises it.
+    """
     # deviceFeatures is not modeled in aiosonos
     features = cast("dict[str, Any]", discovery_info["device"]).get("deviceFeatures", [])
-    return any(
-        isinstance(feature, dict) and feature.get("name") == DEVICE_FEATURE_WAKEABLE
-        for feature in features
-    )
+    return any(isinstance(x, dict) and x.get("name") == feature for x in features)

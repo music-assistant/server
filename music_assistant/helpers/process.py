@@ -188,6 +188,7 @@ class AsyncProcess:
         self._stdin_lock = asyncio.Lock()
         self._close_called = False
         self._stdin_eof = False
+        self._stdin_bytes_written = 0
         # set by close() or kill() when a reader still held stdout: that reader then
         # stays in charge of the stream until EOF
         self._stdout_left_to_reader = False
@@ -208,6 +209,11 @@ class AsyncProcess:
         read this rather than :attr:`closed`.
         """
         return self._stdin_eof or self.closed
+
+    @property
+    def stdin_bytes_written(self) -> int:
+        """Return how many bytes were handed to stdin since the process was created."""
+        return self._stdin_bytes_written
 
     @property
     def returncode(self) -> int | None:
@@ -314,6 +320,8 @@ class AsyncProcess:
             if self._stdin_eof:
                 return
             self.proc.stdin.write(data)
+            # counted before the drain: the bytes reach the process also when that wait is cancelled
+            self._stdin_bytes_written += len(data)
             await self.proc.stdin.drain()
 
     @asynccontextmanager
@@ -404,13 +412,14 @@ class AsyncProcess:
         timeout: float | None = None,
     ) -> tuple[bytes, bytes]:
         """Communicate with the process and return stdout and stderr."""
-        if self.closed:
-            raise RuntimeError("communicate called while process already done")
+        # keyed on the close flag rather than the returncode (like the reads): a process
+        # that already exited still has its output sitting in the stream buffers
+        if self._close_called:
+            raise RuntimeError("communicate called on a closed process")
         # abort existing readers on stderr/stdout first before we send communicate
-        await self._stderr_lock.acquire()
-        await self._stdout_lock.acquire()
-        assert self.proc is not None  # for type checking
-        stdout, stderr = await asyncio.wait_for(self.proc.communicate(input), timeout)
+        async with self._stderr_lock, self._stdout_lock:
+            assert self.proc is not None  # for type checking
+            stdout, stderr = await asyncio.wait_for(self.proc.communicate(input), timeout)
         return (stdout, stderr)
 
     async def close(self) -> None:
@@ -467,8 +476,12 @@ class AsyncProcess:
         stderr_left_to_reader = False
         # if we have a stderr task active, allow it to finish
         if self._stderr_reader_task:
+            # a cancellation that cut the stdout drain short can leave the process blocked
+            # on its output, where this reader would wait in vain for it to exit: the
+            # reader is then stopped right away, and the reap below reads both pipes
+            release_timeout = STREAM_RELEASE_TIMEOUT if cancelled is None else 0
             with suppress(TimeoutError, asyncio.CancelledError):
-                await asyncio.wait_for(self._stderr_reader_task, STREAM_RELEASE_TIMEOUT)
+                await asyncio.wait_for(self._stderr_reader_task, release_timeout)
         elif self.proc.stderr and not self.proc.stderr.at_eof():
             stderr_left_to_reader = not await self._acquire_stream_lock(self._stderr_lock)
             if not stderr_left_to_reader:
@@ -578,7 +591,7 @@ class AsyncProcess:
             await asyncio.wait_for(asyncio.gather(*drains), 2)
         except TimeoutError:
             pass  # the escalation below takes over
-        except Exception as err:
+        except Exception as err:  # noqa: BLE001 - cleanup must not abort, the kill below still runs
             self.logger.warning("Failed to drain the pipes of PID %s: %s", pid, err)
 
         # Wait for process to actually terminate
@@ -742,7 +755,7 @@ class AsyncProcess:
             await task
         except asyncio.CancelledError:
             pass  # expected when we cancel the task
-        except Exception as err:
+        except Exception as err:  # noqa: BLE001 - the task can fail in any way, logged here
             # retrieving the failure is what keeps asyncio from reporting it as
             # unhandled once the task is collected, so log it here rather than
             # dropping the only trace of it

@@ -153,7 +153,7 @@ def parse_track(
         provider=provider.instance_id,
         name=name,
         version=version,
-        duration=int(track_obj["duration_ms"] / 1000),
+        duration=track_obj["duration_ms"] / 1000,
         provider_mappings={
             ProviderMapping(
                 item_id=track_obj["id"],
@@ -182,11 +182,10 @@ def parse_track(
     track.metadata.explicit = track_obj["explicit"]
     if "preview_url" in track_obj:
         track.metadata.preview = track_obj["preview_url"]
-    if "album" in track_obj:
-        track.album = parse_album(track_obj["album"], provider)
-        track.metadata.images = parse_images(
-            track_obj["album"].get("images", []), provider.instance_id
-        )
+    # Spotify can send a placeholder album without an id
+    if (album_obj := track_obj.get("album")) and album_obj.get("id"):
+        track.album = parse_album(album_obj, provider)
+        track.metadata.images = parse_images(album_obj.get("images", []), provider.instance_id)
     if track_obj.get("copyright"):
         track.metadata.copyright = track_obj["copyright"]
     if track_obj.get("explicit"):
@@ -292,7 +291,7 @@ def parse_podcast_episode(
         item_id=episode_obj["id"],
         provider=provider.instance_id,
         name=episode_obj["name"],
-        duration=episode_obj["duration_ms"] // 1000 if episode_obj.get("duration_ms") else 0,
+        duration=episode_obj["duration_ms"] / 1000 if episode_obj.get("duration_ms") else 0,
         podcast=podcast,
         position=0,
         provider_mappings={
@@ -358,9 +357,9 @@ def parse_audiobook(audiobook_obj: dict[str, Any], provider: SpotifyProvider) ->
 
     if "duration_ms" in audiobook_obj:
         provider.logger.debug(
-            f"Found duration_ms in audiobook object: {audiobook_obj['duration_ms']}"
+            "Found duration_ms in audiobook object: %s", audiobook_obj["duration_ms"]
         )
-        audiobook.duration = audiobook_obj["duration_ms"] // 1000
+        audiobook.duration = audiobook_obj["duration_ms"] / 1000
     else:
         provider.logger.debug(
             "No duration_ms found in main audiobook object - will calculate from chapters"

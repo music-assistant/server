@@ -1,9 +1,6 @@
 """Global constants and configurations for the Samsung WAM provider."""
 
-from music_assistant_models.config_entries import ConfigEntry
 from music_assistant_models.enums import PlayerFeature
-
-from music_assistant.constants import CONF_ENTRY_HTTP_PROFILE_DEFAULT_3
 
 # --- Global Provider Settings ---
 
@@ -12,6 +9,7 @@ MANUFACTURER_NAME = "Samsung"
 COMMAND_RETRY_ATTEMPTS = 3
 COMMAND_RETRY_BACKOFF = 1.0
 
+# no ENQUEUE, so a queue plays in flow mode by default: native gapless queueing is unsupported
 PLAYER_FEATURES_BASE = {
     PlayerFeature.PLAY_MEDIA,
     PlayerFeature.PAUSE,
@@ -22,9 +20,3 @@ PLAYER_FEATURES_BASE = {
     PlayerFeature.SELECT_SOURCE,
     PlayerFeature.PLAY_ANNOUNCEMENT,
 }
-
-# --- Configuration Entries ---
-
-CONF_ENTRY_HTTP_PROFILE_WAM = ConfigEntry.from_dict(
-    {**CONF_ENTRY_HTTP_PROFILE_DEFAULT_3.to_dict(), "hidden": True}
-)

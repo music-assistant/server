@@ -32,7 +32,8 @@ audio prefs, wire models) is shared infrastructure owned by the Spotify Connect 
   with a Premium account) → `soloist --pair` against a flow-private data dir, which the
   provider adopts into `<storage>/spotify/<instance_id>/soloist-data` on the next load.
   A fresh setup preselects Soloist; existing configs without a backend value keep using
-  librespot, and a reconfigure preselects that for them.
+  librespot, and a reconfigure preselects that for them. Consent and key are skipped when
+  another Soloist setup on the server has a key to take over (`find_reusable_api_key`).
 - **The pairing has to be the same account as the sign-in**, or the library and the audio
   come from different places. The engine records the paired account as its per-user state
   directory (`settings/Users/<username>-user`, the canonical username, i.e. the signed-in
@@ -107,8 +108,9 @@ audio prefs, wire models) is shared infrastructure owned by the Spotify Connect 
   frees the moment an item's audio has *fully arrived* — the
   buffer's fill closes the provider stream at EOF and the fill-complete hook starts
   fetching the next queue item right away, so the engine's ~1.1x delivery surplus
-  compounds across a listening session. A new request for the very item being
-  delivered is a seek of it: the running engine seeks to the target. A continuation the seek
+  carries over from one item to the next, up to the lead limit (see Pacing). A new
+  request for the very item being delivered is a seek of it: the running engine seeks
+  to the target. A continuation the seek
   replaced (an audiobook's next chapter) ends with `StreamSupersededError` instead of
   taking the run back.
 - **The Spotify app can see the run.** While a queue plays, the engine shows up in the
@@ -118,6 +120,16 @@ audio prefs, wire models) is shared infrastructure owned by the Spotify Connect 
   takes the device over: that fails the item being streamed and the queue moves on. A
   pause from the app or Web API stalls the stream, so the run stops the queue on it. Play
   in Music Assistant resumes at the same position; play in the Spotify app does not.
+- **A fresh run asks before it takes the account from another device.** With no run up,
+  `playing_elsewhere` asks Spotify where the account plays (`GET me/player`, within 2 s)
+  and names the device when it plays right now and is not "Music Assistant Playback". The
+  streams core then plays the item from another account or source the user may use. The
+  `playing_elsewhere` option decides what happens when none is left: take the account over
+  (the default), or leave it playing and refuse the item, naming that device. Taking over
+  with nothing else left needs no answer, so a home with one account and no other music
+  service sends no request. No answer, a rate limit or nothing playing (204) lets the run
+  start. While a run is up Music Assistant itself is the device, so nothing is asked.
+  Librespot never takes the account over and is never asked about it.
 - **The engine must not crossfade**: Music Assistant mixes the boundary itself from the
   tail it holds back, which is what keeps waveforms, beat grids and light sync aligned
   with what is heard — a fade baked into the bytes would shift every track's start
@@ -136,7 +148,16 @@ audio prefs, wire models) is shared infrastructure owned by the Spotify Connect 
   both ear-tested: the surplus is the lead a boundary's crossfade is built from, while
   a large burst window is unpaced and audibly destabilizes track starts. Do not add
   ffmpeg-side pacing on top of this. The pacing clock restarts after any gap instead
-  of making it up, since catching up would mean exactly that unpaced burst.
+  of making it up, since catching up would mean exactly that unpaced burst. While the
+  buffers of the item and of the one before it hold 60 s (`_MAX_LEAD_S`) or more beyond
+  the furthest their readers asked for, the capture is read at realtime. A lead past
+  90 s (`_EXCESS_LEAD_S`) comes from a reader that stalled or started over (a regroup,
+  an announcement): the capture is then read at 0.5x until the lead is back at 60 s.
+  It is not stopped for that, unlike for a full cushion: the streams core gives up on a
+  source that sends no audio for 20 s. The item before only counts while a stream still
+  reads it, since a skip leaves the rest of it unread for good. Without these limits an
+  item's audio can fully arrive before the speaker asks for it, nothing takes up the
+  item after it from the running engine, and that item starts on a fresh run.
 - **Backpressure is the cushion's**: the FIFO holds well under a second, so the reader
   drains it continuously into a small bounded cushion the item stream consumes. A full
   cushion — the item's buffer is at its memory-tiered capacity — suspends the capture

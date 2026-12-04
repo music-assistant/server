@@ -83,19 +83,21 @@ A role is a named set of scopes. The builtin roles are defined in code (`ROLE_SC
 [helpers/auth_middleware.py](helpers/auth_middleware.py)) and can not be changed:
 - `ADMIN` - Full access to all commands and settings
 - `USER` - Standard access, including adding and managing their own music sources
-- `GUEST` - Read-only library access plus player/queue control
+- `GUEST` - Read-only access, without player or queue control (used for the join-code
+  sessions of the party plugin, the music quiz and cast dashboards; the party and quiz
+  commands a guest may run check guest access themselves)
 - `SERVICE` - Standard access plus player config, reading user accounts and impersonation,
   but no music sources of its own (used by the Home Assistant integration)
 
 Admins can add custom roles (`auth/role/create`, `auth/role/update`, `auth/role/delete`),
 which are stored in the `roles` table and kept in memory for the scope checks. A custom role
-is a household member: it always holds the guest scopes and the scopes its granted scopes are
-of no use without. The scopes that reach into accounts, the private things of other members or
-the server itself (`users.manage`, `users.impersonate`, `library.manage`,
-`config.providers.write`, `config.core.write` and `system.manage`) stay with the builtin admin
-role. The live sessions of a user are closed when its role, or the
-scopes of its custom role, change, so its clients reconnect with the new scopes. The last
-enabled admin can not lose the admin role.
+is a household member: it always holds the read scopes of a guest plus player and queue
+control, and the scopes its granted scopes are of no use without. The scopes that reach
+into accounts, the private things of other members or the server itself (`users.manage`,
+`users.impersonate`, `library.manage`, `config.providers.write`, `config.core.write` and
+`system.manage`) stay with the builtin admin role. The live sessions of a user are closed
+when its role, or the scopes of its custom role, change, so its clients reconnect with the
+new scopes. The last enabled admin can not lose the admin role.
 
 ### 3. RemoteAccessManager ([remote_access/](remote_access/))
 
@@ -107,7 +109,7 @@ Manages WebRTC-based remote access for external connectivity:
 - **Remote ID**: Unique identifier (format: `MA-XXXX-XXXX`) for connecting to specific instances
 
 **How it works:**
-1. Remote access can be enabled regardless of Home Assistant Cloud subscription
+1. Remote access can be enabled regardless of Home Assistant Link subscription
 2. A unique Remote ID is generated and stored in config
 3. The gateway connects to the signaling server and registers with the Remote ID
 4. Remote clients (PWA or mobile apps) connect via WebRTC using the Remote ID
@@ -115,24 +117,24 @@ Manages WebRTC-based remote access for external connectivity:
 
 **Connection Modes:**
 
-- **Basic Mode** (default, no HA Cloud required):
+- **Basic Mode** (default, no HA Link required):
   - Uses public STUN servers (Home Assistant, Google, Cloudflare)
   - Works in most network configurations
   - May not work behind complex NAT setups or corporate firewalls
   - Free for all users
 
-- **Optimized Mode** (with HA Cloud subscription):
-  - Uses Home Assistant Cloud STUN/TURN servers
+- **Optimized Mode** (with HA Link subscription):
+  - Uses Home Assistant Link STUN/TURN servers
   - Reliable connections in all network configurations
   - TURN relay servers ensure connectivity even in restrictive networks
-  - Requires active Home Assistant Cloud subscription
+  - Requires active Home Assistant Link subscription
 
 **Key features:**
 - Automatic reconnection on signaling server disconnect
 - Multiple concurrent WebRTC sessions supported
 - No port forwarding required
 - End-to-end encryption via WebRTC (DTLS-SRTP)
-- Automatic mode switching when HA Cloud status changes
+- Automatic mode switching when HA Link status changes
 
 ### 4. WebSocket Client Handler ([websocket_client.py](websocket_client.py))
 
@@ -206,7 +208,8 @@ Manages individual WebSocket connections:
    External URL when the sign-in started there or over Remote Access (judged by the return URL,
    or for a native app by how its websocket connection came in), else on the base URL
    (`WebserverController.get_auth_callback_base`)
-4. **Token Exchange**: Code exchanged for HA access token
+4. **Token Exchange**: Code exchanged for HA access token. The server exchanges the code itself;
+   as add-on it reaches Home Assistant on its internal URL first, then the external and cloud URL
 5. **User Lookup/Creation**: User found or created with HA provider link
 6. **Token Generation**: A short-lived MA token is created and the callback answers with
    [oauth_callback.html](../../helpers/resources/oauth_callback.html), which carries the token and
@@ -310,7 +313,7 @@ Remote access enables users to connect to their Music Assistant instance from an
 1. **Initialization**:
    - Remote access is enabled by user in settings
    - Remote ID generated/retrieved from config
-   - HA Cloud status checked (determines mode)
+   - HA Link status checked (determines mode)
    - Gateway connects to signaling server with appropriate ICE servers
    - Remote ID registered with signaling server
 
@@ -372,6 +375,12 @@ only 64 KiB when it advertises nothing. On `http_proxy` that bounds the binary b
 therefore has to expect chunking well before the cap: pieces are 64 KiB by preference, sized
 down only when the cap cannot fit that much base64 plus the frame's JSON envelope.
 
+A client may split an oversized command on `ma-api` into the same frames, sent in order and one
+message at a time, and the gateway reassembles them before forwarding. A chunk frame out of
+sequence, one that does not decode, or a message of 4 MiB or more closes the session, since the
+local WebSocket would reject a message that large. Servers without this reassembly close the
+session on any chunk frame, so a client should only chunk what the channel could not carry whole.
+
 **Adding a new label** is not backwards compatible by itself: servers from before the routing
 table mistake an unknown label for the API channel, which breaks the entire remote session
 instead of just the new feature. A client must therefore feature-detect on `schema_version`
@@ -397,15 +406,15 @@ Most connections succeed with public STUN servers alone, but they may fail in:
 - Corporate firewalls that block UDP
 - Networks with restrictive firewall policies
 
-**Optimized Mode (HA Cloud):**
-- STUN/TURN servers provided by Home Assistant Cloud
+**Optimized Mode (HA Link):**
+- STUN/TURN servers provided by Home Assistant Link
 - Includes TURN relay servers for guaranteed connectivity
 
 ### Availability
 
 Remote access is available to all users:
 - **Basic Mode**: Always available, no subscription required
-- **Optimized Mode**: Requires active Home Assistant Cloud subscription
+- **Optimized Mode**: Requires active Home Assistant Link subscription
 
 ### API Endpoints
 
@@ -530,6 +539,11 @@ Remote Client → WebRTC Data Channel → Gateway → Local WebSocket API
    resolved for the caller must be one of that user's music sources
    (`mass.music.get_visible_provider` / `resolve_visible_provider`, which leave the other
    provider types unrestricted), never the plain `mass.get_provider` lookup
+5. Give an argument that takes a player or queue id one of the names in `PLAYER_ID_ARGUMENTS`
+   ([helpers/api.py](../../helpers/api.py)). A player keeps answering to its legacy ids, and
+   it is in those arguments that every API transport resolves them before the handler runs.
+   `source` and `source_id` are the exception: they also take source ids that are no queue,
+   so the players controller resolves them, not the dispatcher
 
 ### Testing Authentication
 
@@ -576,7 +590,8 @@ async def admin_command():
 ```
 
 A tuple of scopes (`required_scope=(Scope.CONFIG_PROVIDERS_OWN, Scope.LIBRARY_WRITE)`) means the
-caller needs one of them.
+caller needs one of them. `required_scope=Scope.ALL` (`*`) means administrators only: only the
+builtin admin role holds it, and a custom role can not be granted it.
 
 Scopes are granted to users through their role, see `ROLE_SCOPES` in
 [helpers/auth_middleware.py](helpers/auth_middleware.py) for the builtin role definitions.
@@ -596,7 +611,7 @@ When modifying the auth database schema:
 3. **Test Gateway**: Check logs for "Starting remote access in basic/optimized mode" message
 4. **Test Connection**: Use PWA with Remote ID to connect externally
 5. **Monitor Sessions**: Check `remote_access/info` command for status and mode
-6. **Test Mode Switching**: Enable/disable HA Cloud and verify automatic mode switching
+6. **Test Mode Switching**: Enable/disable HA Link and verify automatic mode switching
 
 ## File Structure
 

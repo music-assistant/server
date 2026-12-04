@@ -23,18 +23,22 @@ from music_assistant_models.media_items import MediaItemLink, MediaItemMetadata,
 from music_assistant_models.media_items.metadata import LifeSpan
 
 from music_assistant.constants import VARIOUS_ARTISTS_MBID, VARIOUS_ARTISTS_NAME
-from music_assistant.helpers.compare import compare_album_name, compare_strings
+from music_assistant.helpers.compare import (
+    compare_album_name,
+    compare_strings,
+    compare_track_title,
+)
 from music_assistant.helpers.external_ids import (
     external_id_lookup_values,
     is_valid_barcode,
     is_valid_isrc,
     normalize_external_id,
 )
-from music_assistant.helpers.uri import apple_storefront_from_url, canonical_provider_url
+from music_assistant.helpers.uri import canonical_mapping_url
 from music_assistant.helpers.util import parse_title_and_version
 from music_assistant.models.metadata_provider import MetadataProvider
 
-from .api_client import MusicBrainzAPIClient
+from .api_client import MusicBrainzAPIClient, url_relation_ids
 from .constants import (
     DISCOGRAPHY_MAX_PAGES,
     DISCOGRAPHY_PRIMARY_TYPES,
@@ -44,6 +48,7 @@ from .constants import (
     MAX_REF_ITEMS,
     MAX_REVERSE_URL_LOOKUPS,
     MIN_FIRST_RELEASE_CORRECTION_YEARS,
+    MUSICBRAINZ_WEB_URL,
     PRIMARY_TYPE_MAPPING,
     RECORDING_LENGTH_TOLERANCE_MS,
     RELEASE_BROWSE_MAX_PAGES,
@@ -184,9 +189,23 @@ class MusicbrainzProvider(MetadataProvider):
         """
         if not (found := await self._find_artist_mbid(artist, ref_albums, ref_tracks)):
             return None
-        mbid, by_name = found
+        mbid, by_name, url = found
         with suppress(InvalidDataError):
-            return IdentifiedArtist(await self.get_artist_details(mbid), by_name)
+            details = await self.get_artist_details(mbid)
+            if url and not _artist_names_match(details, artist.name):
+                # the id is still used, as a name differs for many legitimate reasons, but a
+                # streaming link MusicBrainz relates to the wrong artist looks just like this
+                self.logger.info(
+                    "MusicBrainz relates %s to the artist '%s' (%s/artist/%s), whose name differs "
+                    "from '%s'. The link may be wrong. If so, correct it on MusicBrainz, then "
+                    "refresh the artist.",
+                    url,
+                    details.name,
+                    MUSICBRAINZ_WEB_URL,
+                    details.id,
+                    artist.name,
+                )
+            return IdentifiedArtist(details, by_name)
         return None
 
     async def resolve_release(
@@ -379,18 +398,7 @@ class MusicbrainzProvider(MetadataProvider):
             details = await self.get_artist_details(artist.mbid)
         except InvalidDataError:
             return None
-        artist_entity_type: ArtistEntityType | None = None
-        if details.type:
-            entity_type = ArtistEntityType(details.type.lower())
-            if entity_type != ArtistEntityType.UNKNOWN:
-                artist_entity_type = entity_type
-        life_span: LifeSpan | None = None
-        if details.life_span:
-            life_span = LifeSpan(
-                begin=details.life_span.begin,
-                end=details.life_span.end,
-                ended=details.life_span.ended,
-            )
+        artist_entity_type, life_span = artist_type_and_life_span(details)
         links = self._links_from_relations(details.relations)
         genres = _genre_names(details.genres)
         if not artist_entity_type and not life_span and not links and not genres:
@@ -697,17 +705,22 @@ class MusicbrainzProvider(MetadataProvider):
         :return: The MusicBrainz id, or None when the URL is unknown or linked to several
             entities of that kind.
         """
-        entity = URL_RELATION_ENTITY[media_type]
-        result = await self._api_client.get_data("url", resource=resource_url, inc=f"{entity}-rels")
-        if not result:
-            return None
-        ids = {
-            target["id"]
-            for relation in result.get("relations", [])
-            if not relation.get("ended") and (target := relation.get(entity)) and target.get("id")
-        }
+        mbids = await self.get_mbids_by_url(resource_url, media_type)
         # a URL linked to several entities identifies none of them
-        return ids.pop() if len(ids) == 1 else None
+        return mbids[0] if len(mbids) == 1 else None
+
+    async def get_mbids_by_url(self, resource_url: str, media_type: MediaType) -> list[str]:
+        """
+        Get the MusicBrainz ids of all artists, releases or recordings a URL is linked to.
+
+        :param resource_url: Public URL of the item on a streaming service, in the exact
+            form MusicBrainz stores it (see :func:`canonical_provider_url`).
+        :param media_type: Kind of entity to look for: ARTIST, ALBUM or TRACK.
+        :return: The MusicBrainz ids, sorted; empty when MusicBrainz does not know the URL.
+        """
+        entity = URL_RELATION_ENTITY[media_type]
+        result = await self._api_client.get_url_data(resource=resource_url, inc=f"{entity}-rels")
+        return sorted(url_relation_ids(result, entity))
 
     async def get_release_group_by_track_name(
         self, artist_name: str, track_name: str
@@ -1006,22 +1019,22 @@ class MusicbrainzProvider(MetadataProvider):
 
     async def _find_artist_mbid(
         self, artist: Artist, ref_albums: Sequence[Album], ref_tracks: Sequence[Track]
-    ) -> tuple[str, bool] | None:
-        """Find the MusicBrainz id of an artist and whether only its name found it."""
+    ) -> tuple[str, bool, str | None] | None:
+        """Find an artist's MusicBrainz id, whether only its name found it and the link used."""
         if artist.mbid:
-            return artist.mbid, False
+            return artist.mbid, False, None
         if compare_strings(artist.name, VARIOUS_ARTISTS_NAME):
-            return VARIOUS_ARTISTS_MBID, True
+            return VARIOUS_ARTISTS_MBID, True, None
         for url in self._reverse_lookup_urls(artist):
             if mbid := await self.get_mbid_by_url(url, MediaType.ARTIST):
-                return mbid, False
+                return mbid, False, url
         # the artist credits of reference items MusicBrainz knows by id
         for ref_album in _first(ref_albums, _has_mb_release_id):
             if mb_artist := await self.get_artist_details_by_album(artist.name, ref_album):
-                return mb_artist.id, False
+                return mb_artist.id, False, None
         for ref_track in _first(ref_tracks, lambda track: bool(track.mbid)):
             if mb_artist := await self.get_artist_details_by_track(artist.name, ref_track):
-                return mb_artist.id, False
+                return mb_artist.id, False, None
         # the artist credits of reference items MusicBrainz knows by barcode or ISRC
         for ref_album in _first(ref_albums, _has_barcode):
             barcode = _external_ids(ref_album, ExternalID.BARCODE, is_valid_barcode)[0]
@@ -1030,12 +1043,12 @@ class MusicbrainzProvider(MetadataProvider):
                 releases = await self.get_releases_by_barcode(barcode)
             for release in releases:
                 if mb_artist := _matching_artist_credit(release.artist_credit or [], artist.name):
-                    return mb_artist.id, False
+                    return mb_artist.id, False, None
         for ref_track in _first(ref_tracks, _has_isrc):
             isrc = _external_ids(ref_track, ExternalID.ISRC, is_valid_isrc)[0]
             for recording in await self.get_recordings_by_isrc(isrc):
                 if mb_artist := _matching_artist_credit(recording.artist_credit, artist.name):
-                    return mb_artist.id, False
+                    return mb_artist.id, False, None
         # last resort: a name search on a reference track
         for ref_track in _first(ref_tracks, lambda track: track.album is not None):
             if ref_track.album and (
@@ -1043,7 +1056,7 @@ class MusicbrainzProvider(MetadataProvider):
                     artist.name, ref_track.album.name, ref_track.name, ref_track.version
                 )
             ):
-                return result[0].id, True
+                return result[0].id, True, None
         return None
 
     async def _release_by_barcode(self, barcode: str, album: Album) -> MusicBrainzRelease | None:
@@ -1179,10 +1192,7 @@ class MusicbrainzProvider(MetadataProvider):
             if domain == "qobuz" and not mapping.url:
                 # a performer without a Qobuz page has its name as id and no URL
                 continue
-            storefront = None
-            if domain == "apple_music" and mapping.url:
-                storefront = apple_storefront_from_url(mapping.url)
-            if url := canonical_provider_url(domain, item.media_type, mapping.item_id, storefront):
+            if url := canonical_mapping_url(mapping, item.media_type):
                 urls.append(url)
                 # the mapping's own URL is the same item in a form MusicBrainz may not store
                 mappings.remove(mapping)
@@ -1204,6 +1214,29 @@ def relation_urls(relations: Iterable[MusicBrainzRelation] | None) -> list[str]:
         if relation.url and not relation.ended and relation.url.resource not in urls:
             urls.append(relation.url.resource)
     return urls
+
+
+def artist_type_and_life_span(
+    details: MusicBrainzArtist,
+) -> tuple[ArtistEntityType | None, LifeSpan | None]:
+    """
+    Return the artist type and life span a MusicBrainz artist carries, None for what is unknown.
+
+    :param details: The artist as MusicBrainz returns it.
+    """
+    artist_entity_type: ArtistEntityType | None = None
+    if details.type:
+        entity_type = ArtistEntityType(details.type.lower())
+        if entity_type != ArtistEntityType.UNKNOWN:
+            artist_entity_type = entity_type
+    life_span: LifeSpan | None = None
+    if details.life_span:
+        life_span = LifeSpan(
+            begin=details.life_span.begin,
+            end=details.life_span.end,
+            ended=details.life_span.ended,
+        )
+    return artist_entity_type, life_span
 
 
 def is_digital_release(release: MusicBrainzBarcodeRelease) -> bool:
@@ -1247,6 +1280,24 @@ def release_matches_album(release: MusicBrainzRelease, album: Album) -> bool:
     )
 
 
+def recording_matches_track(recording: MusicBrainzRecording, track: Track) -> bool:
+    """
+    Return whether a MusicBrainz recording is the given track, by title and credited artist.
+
+    :param recording: The recording, with its artist credits.
+    :param track: The track as a music provider or the library has it.
+    """
+    if not compare_track_title(recording.title, track.name) and not compare_strings(
+        recording.title, track.name, strict=False
+    ):
+        return False
+    if not track.artists or not recording.artist_credit:
+        return True
+    return any(
+        _matching_artist_credit(recording.artist_credit, artist.name) for artist in track.artists
+    )
+
+
 def _matching_artist_credit(
     artist_credits: Sequence[MusicBrainzArtistCredit], artist_name: str
 ) -> MusicBrainzArtist | None:
@@ -1259,6 +1310,18 @@ def _matching_artist_credit(
                 if compare_strings(alias.name, artist_name, strict):
                     return artist_credit.artist
     return None
+
+
+def _artist_names_match(mb_artist: MusicBrainzArtist, artist_name: str) -> bool:
+    """Return whether a MusicBrainz artist goes by the given name, ignoring a leading 'The'."""
+    names = [mb_artist.name, *(alias.name for alias in mb_artist.aliases or [])]
+    wanted = _without_leading_the(artist_name)
+    return any(compare_strings(_without_leading_the(name), wanted, strict=False) for name in names)
+
+
+def _without_leading_the(name: str) -> str:
+    """Return a name without a leading 'The'."""
+    return re.sub(r"^the\s+", "", name.strip(), flags=re.IGNORECASE)
 
 
 def _credits_primary_artist(

@@ -3,6 +3,7 @@
 import asyncio
 import hashlib
 import logging
+import time
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -80,20 +81,23 @@ def _reset_image_caches() -> Iterator[None]:
 
 def _fake_image_provider(instance_id: str, resolved_path: str) -> LocalFileSystemProvider:
     """
-    Build a bare filesystem provider that resolves any image path to `resolved_path`.
+    Build a bare filesystem provider that resolves any image path to the file at `resolved_path`.
 
     A real provider instance is used rather than a mock so the image helpers resolve the
     path through the provider's own `resolve_image`.
 
     :param instance_id: Instance id to register the provider under.
-    :param resolved_path: Absolute path every image path resolves to.
+    :param resolved_path: Absolute path of the file every image path resolves to.
     """
     provider = LocalFileSystemProvider.__new__(LocalFileSystemProvider)
     provider.config = MagicMock(instance_id=instance_id)
     provider.manifest = MagicMock(domain="filesystem_local")
     provider.logger = MagicMock()
     provider.available = True
-    provider.resolve_image = AsyncMock(return_value=resolved_path)  # type: ignore[method-assign]
+    # the image data itself, like the provider's own resolve_image returns
+    provider.resolve_image = AsyncMock(  # type: ignore[method-assign]
+        side_effect=lambda _path: Path(resolved_path).read_bytes()
+    )
     return provider
 
 
@@ -527,6 +531,29 @@ def test_is_svg_data() -> None:
     assert not is_svg_data(b'<?xml version="1.0"?><rss></rss>')
 
 
+@pytest.mark.parametrize(
+    ("data", "expected"),
+    [
+        (b"\xef\xbb\xbf<?xml version='1.0'?>\n<!-- logo -->\n<svg viewBox='0 0 1 1'/>", True),
+        (b'<!DOCTYPE svg [\n<!ENTITY ns "http://www.w3.org/2000/svg">\n]>\n<svg>', True),
+        (b"<!DOCTYPE html><html><head><svg></svg>", False),
+        (b"<!-- icon --><html><svg></svg>", False),
+        (b"<svgfoo></svgfoo>", False),
+    ],
+)
+def test_is_svg_data_requires_an_svg_root(data: bytes, expected: bool) -> None:
+    """Only a document whose root element is <svg> counts as SVG data."""
+    assert is_svg_data(data) is expected
+
+
+@pytest.mark.parametrize("data", [b"<!---->" * 146, b"<!--" + b"a" * 5000])
+def test_is_svg_data_is_fast_on_adversarial_prologs(data: bytes) -> None:
+    """A prolog that never reaches an <svg> root is rejected without backtracking."""
+    start = time.perf_counter()
+    assert not is_svg_data(data)
+    assert time.perf_counter() - start < 0.5
+
+
 def test_detect_image_content_format() -> None:
     """Image format is sniffed from leading magic bytes (png/jpg/svg)."""
     assert detect_image_content_format(b"\x89PNG\r\n\x1a\n....") == "png"
@@ -602,6 +629,30 @@ async def test_serve_thumbnail_sets_csp_for_svg(
     jpg_resp = await metadata_controller._serve_thumbnail("p", "builtin", 256, "jpeg")
     assert "Content-Security-Policy" not in jpg_resp.headers
     assert "X-Content-Type-Options" not in jpg_resp.headers
+
+
+async def test_serve_thumbnail_svg_only_serves_svg_data(
+    metadata_controller: MetaDataController, tmp_path: Any
+) -> None:
+    """An svg request serves the source only when it really is an SVG image."""
+    mass = metadata_controller.mass
+    source_path = tmp_path / "source"
+    provider = _fake_image_provider("filesystem_local--svg12345", str(source_path))
+    mass._providers[provider.instance_id] = provider
+
+    svg_data = b'\xef\xbb\xbf<svg xmlns="http://www.w3.org/2000/svg"></svg>'
+    source_path.write_bytes(svg_data)
+    resp = await metadata_controller._serve_thumbnail("logo.svg", provider.instance_id, 0, "svg")
+    assert resp.status == 200
+    assert resp.body == svg_data
+
+    for path, not_svg in (
+        ("data.svg", b'{"not": "an image"}'),
+        ("page.svg", b"<!DOCTYPE html><html><svg></svg></html>"),
+    ):
+        source_path.write_bytes(not_svg)
+        resp = await metadata_controller._serve_thumbnail(path, provider.instance_id, 0, "svg")
+        assert resp.status == 404
 
 
 async def test_serve_thumbnail_logs_an_upstream_outage_without_a_trace(

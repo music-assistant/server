@@ -1,10 +1,11 @@
 """
-Generic LinkPlay player: a thin grouping/identity shell over linked protocol players.
+Generic LinkPlay player: the control protocol of a LinkPlay device without an audio path.
 
 Compatible LinkPlay speakers (e.g. Edifier) speak the LinkPlay HTTP API but have no
-Music Assistant native audio path. Their playback, transport state, current media and
-volume are delegated to their linked DLNA/AirPlay protocol players; this shell only
-adds device identity and native LinkPlay multiroom grouping/topology on top.
+Music Assistant native audio path. Their playback, transport state and current media come
+from the DLNA/AirPlay protocols attached to the same player; this protocol adds device
+identity, the volume and mute of the device, and native LinkPlay multiroom
+grouping/topology on top.
 """
 
 from __future__ import annotations
@@ -12,67 +13,59 @@ from __future__ import annotations
 import asyncio
 from typing import TYPE_CHECKING, Any
 
-from music_assistant_models.enums import (
-    IdentifierType,
-    PlaybackState,
-    PlayerFeature,
-    PlayerType,
-)
+from music_assistant_models.enums import IdentifierType, PlayerFeature, PlayerType, ProtocolRole
+from music_assistant_models.errors import PlayerCommandFailed
 from music_assistant_models.player import DeviceInfo
 from pywiim import WiiMClient, WiiMError
 
-from music_assistant.models.protocol_backed_player import ProtocolBackedPlayer
+from music_assistant.models.player_protocol import PlayerProtocol
 
 from .constants import BACKEND_GENERIC, PLAYER_ID_PREFIX
 from .grouping import NativeGroupRole
 
 if TYPE_CHECKING:
     from async_upnp_client.client import UpnpDevice
-    from music_assistant_models.player import PlayerMedia
     from pywiim.models import DeviceInfo as PywiimDeviceInfo
-
-    from music_assistant.models.player import Player
 
     from .grouping import NativeGroupCoordinator
     from .provider import WiimProvider
 
-# The device is polled for reachability and native group topology only; playback state
-# comes from the linked protocol players, so a slow interval is plenty.
+# The device is polled for reachability, its volume and its native group topology; playback
+# state comes from the audio protocols of the player, so a slow interval is plenty.
 POLL_INTERVAL = 30
 
 
-class LinkPlayPlayer(ProtocolBackedPlayer):
+class LinkPlayPlayer(PlayerProtocol):
     """
-    Generic LinkPlay player shell in Music Assistant.
+    Control protocol of a generic LinkPlay device in Music Assistant.
 
-    Playback/state/volume are delegated to the linked DLNA/AirPlay protocol players via
-    the protocol-linking system; this player natively owns only device identity and native
-    LinkPlay multiroom grouping, driven by the low-level public WiiMClient. Topology is
-    resolved by the provider's shared coordinator across both WiiM backends.
+    Playback/state come from the DLNA/AirPlay protocols attached to the same player; this
+    protocol owns device identity, the volume and mute of the device and native LinkPlay
+    multiroom grouping, driven by the low-level public WiiMClient. Topology is resolved by
+    the provider's shared coordinator across both WiiM backends.
     """
 
     _attr_type = PlayerType.PLAYER
+    _attr_role = ProtocolRole.CONTROL
     linkplay_backend = BACKEND_GENERIC
 
     def __init__(
         self,
         provider: WiimProvider,
-        player_id: str,
+        protocol_id: str,
         client: WiiMClient,
         upnp_device: UpnpDevice,
         description_url: str,
         mac_address: str | None = None,
         device_info: PywiimDeviceInfo | None = None,
     ) -> None:
-        """Initialize the LinkPlay player shell."""
-        # Health of the LinkPlay HTTP API, separate from playback availability (which the
-        # base derives from linked protocols): it gates the native grouping capability.
-        # A device info primed from the discovery probe means the API is reachable.
-        # Set before super().__init__ because the base reads supported_features and the
-        # follower-suppressed playback state (via the coordinator) during init.
+        """Initialize the LinkPlay control protocol."""
+        # Health of the LinkPlay HTTP API: the availability this protocol reports, which
+        # also gates the native grouping capability. A device info primed from the
+        # discovery probe means the API is reachable.
         self._linkplay_available = device_info is not None
         self._native_groups: NativeGroupCoordinator = provider.native_groups
-        super().__init__(provider, player_id)
+        super().__init__(provider, protocol_id)
         # Low-level LinkPlay HTTP client over MA's shared aiohttp session. Its close()
         # would close that shared session, so it is never closed here.
         self._client = client
@@ -83,9 +76,16 @@ class LinkPlayPlayer(ProtocolBackedPlayer):
         # join_slave so it can pick the correct (router vs WiFi-Direct) join mode.
         self._cached_device_info: PywiimDeviceInfo | None = device_info
         self._rebuild_lock = asyncio.Lock()
+        # the firmware lifts the mute on any volume command, so a level set while muted
+        # is held here and only sent at the unmute
+        self._volume_while_muted: int | None = None
 
-        self._attr_name = upnp_device.friendly_name or player_id
-        self._attr_supported_features = {PlayerFeature.SET_MEMBERS}
+        self._attr_name = upnp_device.friendly_name or protocol_id
+        self._attr_supported_features = {
+            PlayerFeature.SET_MEMBERS,
+            PlayerFeature.VOLUME_SET,
+            PlayerFeature.VOLUME_MUTE,
+        }
         self._attr_needs_poll = True
         self._attr_poll_interval = POLL_INTERVAL
         self._attr_device_info = DeviceInfo(
@@ -93,7 +93,7 @@ class LinkPlayPlayer(ProtocolBackedPlayer):
             manufacturer=upnp_device.manufacturer or "LinkPlay",
         )
         self._attr_device_info.add_identifier(
-            IdentifierType.UUID, player_id.removeprefix(PLAYER_ID_PREFIX).removeprefix("uuid:")
+            IdentifierType.UUID, protocol_id.removeprefix(PLAYER_ID_PREFIX).removeprefix("uuid:")
         )
         if client.host:
             self._attr_device_info.add_identifier(IdentifierType.IP_ADDRESS, client.host)
@@ -105,28 +105,35 @@ class LinkPlayPlayer(ProtocolBackedPlayer):
     async def setup(self) -> None:
         """Handle logic when the player is set up in the Player controller."""
         # The discovery probe already fetched and validated the device info and primed it on
-        # this shell, so only re-read reachability when it did not. The provider reads the
-        # live topology right after registration (a read taken here would be discarded, as
-        # setup runs before the player is registered); the regular poll refreshes both.
+        # this protocol, so only re-read reachability when it did not. The provider reads the
+        # live topology right after the attach (a read taken here would be discarded, as
+        # setup runs before the protocol is attached); the regular poll refreshes both.
         if self._cached_device_info is None:
             await self._refresh_reachability()
 
     async def poll(self) -> None:
-        """Poll the device for reachability and push its native group topology."""
+        """Poll the device for reachability, its volume and its native group topology."""
         await self._refresh_reachability()
+        if self._linkplay_available:
+            await self._refresh_volume()
         await self._native_groups.refresh_leader(self, force=True)
 
-    async def on_unload(self) -> None:
-        """Handle logic when the player is unloaded from the Player controller."""
-        await super().on_unload()
-        self._native_groups.unregister(self.player_id)
+    async def on_detach(self) -> None:
+        """Handle logic when the protocol is detached from its player."""
+        await super().on_detach()
+        self._native_groups.unregister(self.protocol_id)
         self._native_groups.schedule_reconcile()
 
     # --- Properties ---
 
     @property
+    def available(self) -> bool:
+        """Return whether the LinkPlay HTTP API of the device is reachable."""
+        return self._linkplay_available
+
+    @property
     def default_output_protocol_domain(self) -> str | None:
-        """Prefer a linked DLNA output for this device's default playback path."""
+        """Prefer the DLNA output of the player for this device's default playback path."""
         return "dlna"
 
     @property
@@ -153,49 +160,25 @@ class LinkPlayPlayer(ProtocolBackedPlayer):
     @property
     def grouping_locked(self) -> bool:
         """Withdraw ALL grouping only when this device cannot be safely regrouped."""
-        # grouping_locked is the broad, final lock: it suppresses native AND linked-protocol
+        # grouping_locked is the broad, final lock: it suppresses native AND audio-protocol
         # grouping, so it is reserved for a device that genuinely cannot be regrouped, not
         # for native capability merely being unavailable. Two cases qualify:
         #  - an unknown-leader follower belongs to an external group whose leader MA cannot
         #    see, so it can be neither detached nor regrouped; and
         #  - a device already in a native hardware group (leader or follower) whose LinkPlay
-        #    API has dropped: adding it to a linked-protocol group would first need a native
+        #    API has dropped: adding it to an audio-protocol group would first need a native
         #    auto-ungroup that cannot run, and core would proceed anyway, leaving it in both
-        #    groups. A standalone shell has nothing to leave, so it may still group via a
-        #    linked protocol while the API is down (native grouping stays gated separately by
+        #    groups. A standalone device has nothing to leave, so it may still group via an
+        #    audio protocol while the API is down (native grouping stays gated separately by
         #    supported_features and the coordinator's can_group_with).
-        if self._native_groups.is_unknown_leader_follower(self.player_id):
+        if self._native_groups.is_unknown_leader_follower(self.protocol_id):
             return True
-        role = self._native_groups.role_of(self.player_id)
+        role = self._native_groups.role_of(self.protocol_id)
         return not self._linkplay_available and role is not NativeGroupRole.STANDALONE
 
     @property
-    def playback_state(self) -> PlaybackState:
-        """Suppress delegated playback while natively grouped as a follower."""
-        if self._is_native_follower:
-            # a native follower plays its leader's stream at the hardware level; a known
-            # leader's state is mirrored by core through synced_to, an undiscovered one
-            # reports idle rather than the shell's stale linked-protocol playback.
-            return PlaybackState.IDLE
-        return super().playback_state
-
-    @property
-    def current_media(self) -> PlayerMedia | None:
-        """Suppress delegated media while natively grouped as a follower."""
-        if self._is_native_follower:
-            return None
-        return super().current_media
-
-    @property
-    def active_source(self) -> str | None:
-        """Suppress the delegated active source while natively grouped as a follower."""
-        if self._is_native_follower:
-            return None
-        return super().active_source
-
-    @property
     def prefer_native_grouping(self) -> bool:
-        """Group compatible LinkPlay speakers natively, not via a linked protocol."""
+        """Group compatible LinkPlay speakers natively, not via an audio protocol."""
         return self._linkplay_available
 
     @property
@@ -211,9 +194,9 @@ class LinkPlayPlayer(ProtocolBackedPlayer):
         """Return the ids of the reachable peers of either backend this player can group with."""
         return self._native_groups.can_group_with(self)
 
-    def is_native_group_compatible(self, other: Player) -> bool:
+    def is_native_group_compatible(self, other: PlayerProtocol) -> bool:
         """Only reachable coordinator-approved peers of either backend group natively."""
-        return other.player_id in self.can_group_with
+        return other.protocol_id in self.can_group_with
 
     def make_command_client(self) -> WiiMClient:
         """
@@ -235,17 +218,15 @@ class LinkPlayPlayer(ProtocolBackedPlayer):
     def on_native_group_update(self) -> None:
         """Re-publish state after the topology coordinator changed this player's role."""
         # role/membership are derived by the coordinator, not from this player's own
-        # attributes, so force a recalculation (e.g. synced_to) even when idle.
-        self._attr_group_members = self._native_groups.members_of(self.player_id)
-        if self._is_native_follower and self.active_output_protocol is not None:
-            # a native follower gets audio from its leader at the hardware level, not from a
-            # linked protocol. Clear any active output so the final state mirrors the leader
-            # (synced_to) or falls back to idle instead of a stale DLNA/AirPlay player, which
-            # the base otherwise prioritizes over synced_to. It is left cleared on leaving:
-            # normal playback reselects an output DLNA-first / by user preference.
-            self.set_active_output_protocol(None)
-        self.mark_state_dirty()
-        self.update_state()
+        # attributes, so force a recalculation (e.g. synced_to) even when idle. A native
+        # follower gets its audio from its leader at the hardware level: the player drops
+        # its active output once this control protocol reports a sync leader.
+        self._attr_group_members = self._native_groups.members_of(self.protocol_id)
+        self._attr_channel_layout = self._native_groups.channel_layout_of(self.protocol_id)
+        self._attr_type = (
+            PlayerType.PLAYER if self._attr_channel_layout is None else PlayerType.MULTI_CHANNEL
+        )
+        self.update_state(force_update=True)
 
     # --- Player commands ---
 
@@ -256,6 +237,28 @@ class LinkPlayPlayer(ProtocolBackedPlayer):
     ) -> None:
         """Handle SET_MEMBERS command on the player."""
         await self._native_groups.set_members(self, player_ids_to_add, player_ids_to_remove)
+
+    async def volume_set(self, volume_level: int) -> None:
+        """Handle VOLUME_SET command on the player."""
+        if self._attr_volume_muted:
+            self._volume_while_muted = volume_level
+        else:
+            await self._set_device_volume(volume_level)
+        self._attr_volume_level = volume_level
+        self.update_state()
+
+    async def volume_mute(self, muted: bool) -> None:
+        """Handle VOLUME MUTE command on the player."""
+        if not muted and self._volume_while_muted is not None:
+            # sent first, so the speaker never plays at the level it was muted at
+            await self._set_device_volume(self._volume_while_muted)
+            self._volume_while_muted = None
+        try:
+            await self._client.set_mute(muted)
+        except WiiMError as err:
+            raise PlayerCommandFailed(f"Failed to set the mute of {self.name}: {err}") from err
+        self._attr_volume_muted = muted
+        self.update_state()
 
     async def async_handle_address_change(
         self, new_ip: str, upnp_device: UpnpDevice, description_url: str
@@ -298,15 +301,6 @@ class LinkPlayPlayer(ProtocolBackedPlayer):
 
     # --- Internals ---
 
-    def _backing_protocol_player_ids(self) -> list[str]:
-        """Return the ids of the linked protocol players backing this shell's playback."""
-        return [linked.output_protocol_id for linked in self.linked_output_protocols]
-
-    @property
-    def _is_native_follower(self) -> bool:
-        """Whether the coordinator currently resolves this shell as a native follower."""
-        return self._native_groups.role_of(self.player_id) == NativeGroupRole.FOLLOWER
-
     async def _refresh_reachability(self) -> None:
         """Refresh the LinkPlay grouping API reachability and cached device info."""
         # Serialize with async_handle_address_change so an in-flight read against the old
@@ -327,6 +321,32 @@ class LinkPlayPlayer(ProtocolBackedPlayer):
                 health_changed = not was_available
                 self.update_state()
         if health_changed:
-            # this shell's native availability just flipped, which changes whether every peer
+            # this device's native availability just flipped, which changes whether every peer
             # can offer it as a native grouping candidate; make them re-publish.
             self._native_groups.schedule_republish()
+
+    async def _refresh_volume(self) -> None:
+        """Read the level and mute of the device, keeping a level set while muted."""
+        try:
+            status = await self._client.get_player_status()
+        except WiiMError as err:
+            self.logger.debug("Failed to read the volume of %s: %s", self.name, err)
+            return
+        if (muted := status.get("mute")) is not None:
+            if not muted:
+                # unmuted on the device itself, which then plays at the level it reports
+                self._volume_while_muted = None
+            self._attr_volume_muted = muted
+        if (level := status.get("volume")) is not None:
+            self._attr_volume_level = (
+                level if self._volume_while_muted is None else self._volume_while_muted
+            )
+        self.update_state()
+
+    async def _set_device_volume(self, volume_level: int) -> None:
+        """Set the level of the device itself."""
+        try:
+            # the level goes out as is: pywiim's set_volume truncates the fraction it takes
+            await self._client.send_command(f"setPlayerCmd:vol:{volume_level}")
+        except WiiMError as err:
+            raise PlayerCommandFailed(f"Failed to set the volume of {self.name}: {err}") from err

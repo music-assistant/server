@@ -25,6 +25,7 @@ from music_assistant_models.enums import (
 )
 from music_assistant_models.errors import (
     MusicAssistantError,
+    ResourceBusyError,
 )
 from music_assistant_models.media_items import (
     Album,
@@ -40,10 +41,17 @@ from music_assistant.constants import (
     ATTR_ANNOUNCEMENT_IN_PROGRESS,
     PLAYBACK_REPORT_INTERVAL_SECONDS,
     VERBOSE_LOG_LEVEL,
+    PlaybackMethod,
 )
 from music_assistant.controllers.music.favorites import without_disliked_tracks
 from music_assistant.controllers.player_queues.base import _PlayerQueuesBase
-from music_assistant.controllers.player_queues.constants import SLEEP_TIMER_NATURAL_END_MARGIN
+from music_assistant.controllers.player_queues.constants import (
+    END_OF_ITEM_MARGIN,
+    FLOW_STARTED_OVER_POSITION,
+    PLAYED_TO_END_MARGIN,
+    SLEEP_TIMER_NATURAL_END_MARGIN,
+    TRACK_BY_TRACK_ADVANCE_DELAY,
+)
 from music_assistant.controllers.player_queues.helpers import (
     CompareState,
     build_queue_item,
@@ -56,9 +64,10 @@ from music_assistant.controllers.webserver.helpers.auth_middleware import (
     set_current_user,
     set_impersonated_user,
 )
-from music_assistant.helpers.audio import resolve_output_player_ids
 from music_assistant.helpers.compare import compare_item_ids
+from music_assistant.helpers.provider_access import exact_provider
 from music_assistant.helpers.util import get_changed_keys, percentage
+from music_assistant.models.music_provider import MusicProvider
 from music_assistant.models.player import Player
 from music_assistant.models.plugin import PluginProvider
 
@@ -105,9 +114,11 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
         Returns True if the update was successful, False if the caller should return early.
         """
         queue_id = queue.queue_id
-        if queue.active and queue.state in (
-            PlaybackState.PLAYING,
-            PlaybackState.PAUSED,
+        if (
+            queue.active
+            and queue.state in (PlaybackState.PLAYING, PlaybackState.PAUSED)
+            # a player that stopped for its pause reports nothing of the queue anymore
+            and not player.fake_paused
         ):
             # NOTE: If the queue is not playing (yet) we will not update the current index
             # to ensure we keep the previously known current index
@@ -115,10 +126,10 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
                 # flow mode active, the player is playing one long stream
                 # so we need to calculate the current index and elapsed time
                 # (already returned in media-time)
-                current_index, elapsed_time = self._get_flow_queue_stream_index(queue, player)
+                current_index, elapsed_time = self._get_flow_position(queue, player)
             elif item_id := self._parse_player_current_item_id(queue_id, player):
                 # normal mode, the player itself will report the current item
-                elapsed_time = player.state.corrected_elapsed_time or 0
+                elapsed_time = player.corrected_elapsed_time or 0
                 current_index = self.index_by_id(queue_id, item_id)
             else:
                 # this may happen if the player is still transitioning between tracks
@@ -169,17 +180,24 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
         queue = queue_data.queue
 
         # basic properties
-        queue.display_name = player.state.name
-        queue.available = player.state.available
+        queue.display_name = player.name
+        queue.available = player.available
         queue.smart_fades_active = self.mass.streams.is_smart_fades_active(queue)
         queue.smart_shuffle_active = self.is_smart_shuffle_active(queue)
         queue.items = len(self._queue_data[queue_id].items)
 
+        was_paused = queue.state == PlaybackState.PAUSED
         queue.state = (
-            player.state.playback_state or PlaybackState.IDLE
-            if queue.active
-            else PlaybackState.IDLE
+            player.playback_state or PlaybackState.IDLE if queue.active else PlaybackState.IDLE
         )
+        if (
+            queue.state == PlaybackState.PAUSED
+            and not was_paused
+            and not queue_data.own_play_action
+        ):
+            # a paused queue hands its stream slot over instead of keeping one reserved; a play
+            # action of the queue still plays its track and keeps it
+            self._end_stream_slot_reservations(queue_id)
         # update current item/index from player report
         if not self._update_current_index_from_player(queue, player):
             return
@@ -213,6 +231,10 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
             else:
                 # same track, use the max of current and previous to handle timing issues
                 last_playing_elapsed_time = max(current_elapsed, prev_playing_elapsed)
+        elif current_item_id != prev_item_id:
+            # the item changed while not playing (e.g. a position correction into another
+            # track): the previous item's position is no resume position for this one
+            last_playing_elapsed_time = int(queue.elapsed_time)
         else:
             last_playing_elapsed_time = prev_playing_elapsed
         new_state = CompareState(
@@ -246,6 +268,8 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
             self._queue_data[queue_id].prev_state = new_state
         else:
             self._queue_data[queue_id].prev_state = None
+        if queue.state != PlaybackState.IDLE:
+            queue_data.played_session_id = queue_data.started_session_id
 
         # return early if nothing changed
         if len(changed_keys) == 0:
@@ -304,11 +328,19 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
             or int(queue.elapsed_time) % PLAYBACK_REPORT_INTERVAL_SECONDS == 0
         ):
             self._handle_playback_progress_report(queue, prev_state, new_state)
+            if prev_state["current_item_id"] not in (None, new_state["current_item_id"]):
+                # the report above was the previous item's, the streaming provider also
+                # learns at once that the next one started
+                self._handle_playback_progress_report(
+                    queue, new_state, new_state, record_play=False
+                )
 
         # stop at the point a sleep timer waits for, before the end of queue check below reads
         # a stopped queue as one that ran out of items
         self._handle_sleep_timer(queue, prev_state, new_state)
 
+        if "state" in changed_keys and queue.state == PlaybackState.PLAYING:
+            queue_data.halted_by_command = False
         # check if we need to clear the queue if we reached the end
         if "state" in changed_keys and queue.state == PlaybackState.IDLE:
             self._handle_end_of_queue(queue, prev_state, new_state)
@@ -316,6 +348,7 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
         # refill the queue (dynamic mode or autoplay) when running low on tracks, and keep the
         # Smart Fades ordering ahead of playback
         if "current_item_id" in changed_keys:
+            self.release_unneeded_audio(queue_id)
             running_low = (
                 queue.current_index is not None and (queue.items - queue.current_index) < 5
             )
@@ -333,10 +366,11 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
 
     def _get_output_player_ids(self, player: Player) -> set[str]:
         """Return destination player IDs represented in the processing chain."""
-        return resolve_output_player_ids(
-            self.mass,
-            [player.player_id, *player.state.group_members],
-        )
+        output_player_ids = {player.player_id}
+        for member_id in player.group_members:
+            member = self.mass.players.get_player_or_protocol_player(member_id)
+            output_player_ids.add(member.player_id if member else member_id)
+        return output_player_ids
 
     def _get_flow_queue_stream_index(
         self, queue: PlayerQueue, player: Player
@@ -349,7 +383,7 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
         playback_speed when we hit the active entry.
         """
         queue_data = self._queue_data[queue.queue_id]
-        elapsed_time_queue_total = player.state.corrected_elapsed_time or 0
+        elapsed_time_queue_total = player.corrected_elapsed_time or 0
         if queue.current_index is None and not queue_data.flow_mode_stream_log:
             return queue.current_index, queue.elapsed_time
 
@@ -417,19 +451,65 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
                 stream_pos_in_item = elapsed_time_queue_total - played_time
                 track_time = track_sec_skipped + stream_pos_in_item * entry_speed
                 break
-        if player.state.playback_state != PlaybackState.PLAYING:
+        if not self._position_is_reliable(player):
             # if the player is not playing, we can't be sure that the elapsed time is correct
             # so we just return the queue index and the elapsed time
             return queue.current_index, queue.elapsed_time
         return queue_index, track_time
 
+    def _get_flow_position(self, queue: PlayerQueue, player: Player) -> tuple[int | None, float]:
+        """Return the queue index and elapsed time the player's flow stream position maps to."""
+        if self._queue_data[queue.queue_id].session_id is None:
+            # without a session the queue has no flow stream a report could be a position in
+            return queue.current_index, queue.elapsed_time
+        current_index, elapsed_time = self._get_flow_queue_stream_index(queue, player)
+        if self._flow_started_over(queue, player, current_index):
+            return queue.current_index, queue.elapsed_time
+        return current_index, elapsed_time
+
+    def _flow_started_over(
+        self, queue: PlayerQueue, player: Player, reported_index: int | None
+    ) -> bool:
+        """Return whether the player plays its fully streamed flow again, sticky per session."""
+        queue_data = self._queue_data[queue.queue_id]
+        session_id = queue_data.session_id
+        if session_id is None or queue_data.flow_buffer_completed != session_id:
+            return False
+        if queue_data.flow_started_over == session_id:
+            return True
+        if (
+            (player.corrected_elapsed_time or 0) >= FLOW_STARTED_OVER_POSITION
+            or reported_index is None
+            or queue.current_index is None
+            or reported_index >= queue.current_index
+        ):
+            return False
+        # a player that treats the flow stream as a radio station plays it again from 0 s
+        # once it ran out, before its request for more of it fails
+        self.logger.debug(
+            "%s started the flow stream over after it ended, keeping the queue where it was",
+            queue.display_name,
+        )
+        queue_data.flow_started_over = session_id
+        return True
+
+    @staticmethod
+    def _position_is_reliable(player: Player) -> bool:
+        """Return if the player's elapsed time is its real position."""
+        playback_state = player.playback_state
+        if playback_state == PlaybackState.PLAYING:
+            return True
+        if playback_state != PlaybackState.PAUSED:
+            return False
+        protocol = player.resolve_output_protocol()
+        return protocol is not None and protocol.paused_position_reliable
+
     def _parse_player_current_item_id(self, queue_id: str, player: Player) -> str | None:
         """Parse QueueItem ID from Player's current url."""
-        protocol_player = player
-        if player.active_output_protocol and player.active_output_protocol != "native":
-            protocol_player = self.mass.players.get_player(player.active_output_protocol) or player
-        if not protocol_player.current_media:
-            # YES, we use player.current_media on purpose here because we need the raw metadata
+        protocol_player = player.resolve_output_protocol()
+        if protocol_player is None or not protocol_player.current_media:
+            # YES, we use the current_media of the protocol on purpose here because we need
+            # the raw metadata
             return None
         # prefer queue_id and queue_item_id within the current media
         if (
@@ -463,7 +543,9 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
         ):
             path_parts = protocol_player.current_media.uri[len(base_url) :].strip("/").split("/")
             # the path holds mode, session_id, queue_id, queue_item_id and player_id.fmt
-            if len(path_parts) >= 5:
+            # a stream of a superseded session, which a player can still report for a moment
+            # after a new load (e.g. after Next), says nothing about the current item
+            if len(path_parts) >= 5 and path_parts[1] == self._queue_data[queue_id].session_id:
                 current_item_id = path_parts[3]
                 if self.get_item(queue_id, current_item_id):
                     return current_item_id
@@ -472,10 +554,8 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
 
     def _reported_queue_id(self, player: Player) -> str | None:
         """Return the known queue the player's reported media names, if it names one."""
-        protocol_player = player
-        if player.active_output_protocol and player.active_output_protocol != "native":
-            protocol_player = self.mass.players.get_player(player.active_output_protocol) or player
-        if not (current_media := protocol_player.current_media):
+        protocol_player = player.resolve_output_protocol()
+        if protocol_player is None or not (current_media := protocol_player.current_media):
             return None
         candidates: list[str | None] = [current_media.source_id]
         uri = current_media.uri or ""
@@ -504,6 +584,10 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
             return
         sleep_timer_stopped_target = queue_data.sleep_timer_stopped_target
         queue_data.sleep_timer_stopped_target = None
+        if queue_data.halted_by_command and sleep_timer_stopped_target is None:
+            # a pause or a stop is not the end of the queue; the stop of a sleep timer is handled
+            # below, as it ends playback at the point the timer waited for
+            return
         # check if no more items in the queue (next_item should be None at end of queue)
         if queue.next_item is not None:
             if (
@@ -521,6 +605,8 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
                 queue.elapsed_time = 0
                 queue.elapsed_time_last_updated = time.time()
                 queue.resume_pos = 0
+            elif sleep_timer_stopped_target is None:
+                self._schedule_end_of_item_advance(queue, prev_state)
             return
         # check if we had a previous item playing
         if prev_state["current_item_id"] is None:
@@ -548,6 +634,29 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
             player = self.mass.players.get_player(queue.queue_id)
             return player is not None and player.offline_by_power_control
 
+        # the check belongs to the playback that went idle here, which is not the session that
+        # started last when a play started before its player was seen idle
+        session_id = queue_data.played_session_id
+
+        async def _still_at_its_end() -> bool:
+            # a command that holds the player (a play action that starts the queue, a stop) is
+            # done first; a player that stays busy keeps its queue as it is
+            try:
+                async with self.mass.players.get_group_and_player_lock(queue.queue_id):
+                    pass
+            except ResourceBusyError:
+                return False
+            if self._queue_data.get(queue.queue_id) is not queue_data:
+                # the queue was removed or re-registered
+                return False
+            if queue.state != PlaybackState.IDLE:
+                return False
+            if queue_data.started_session_id != session_id:
+                # a play started since, which has the queue also while its player does not
+                # report that it plays yet, and when a stop ended it before that
+                return False
+            return not _switched_off()
+
         async def _settle_or_resume_delayed() -> None:
             if sleep_timer_stopped_target is not None:
                 # the sleep timer ended playback here: nothing resumes or refills the queue
@@ -555,10 +664,7 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
                 return
             for _ in range(5):
                 await asyncio.sleep(1)
-                if self._queue_data.get(queue.queue_id) is not queue_data:
-                    # the queue was removed or re-registered while we waited
-                    return
-                if queue.state != PlaybackState.IDLE or _switched_off():
+                if not await _still_at_its_end():
                     return
                 if queue.next_item is not None:
                     return
@@ -573,7 +679,8 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
                             "Items added to queue while idle, resuming playback for %s",
                             queue.display_name,
                         )
-                        await self.play_index(queue.queue_id, next_index)
+                        with self.mass.players.without_member_power_on():
+                            await self.play_index(queue.queue_id, next_index)
                     return
             # If the queue was started from a dynamic source, fetch fresh tracks and continue.
             dynamic_source = find_dynamic_source(queue_data)
@@ -596,13 +703,15 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
                     dynamic_tracks = await without_disliked_tracks(
                         self.mass, queue_data.userid, dynamic_tracks
                     )
-                    if self._queue_data.get(queue.queue_id) is not queue_data or _switched_off():
-                        # the queue was removed or re-registered while tracks were fetched
+                    if not await _still_at_its_end():
                         return
                     if dynamic_tracks:
                         queue_items = [
                             build_queue_item(
-                                queue.queue_id, x, origin=origin_for(dynamic_source, x)
+                                queue.queue_id,
+                                x,
+                                userid=queue_data.userid,
+                                origin=origin_for(dynamic_source, x),
                             )
                             for x in dynamic_tracks
                             if x.available
@@ -624,7 +733,8 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
                                     queue.queue_id, next_item.queue_item_id
                                 )
                                 if next_index is not None:
-                                    await self.play_index(queue.queue_id, next_index)
+                                    with self.mass.players.without_member_power_on():
+                                        await self.play_index(queue.queue_id, next_index)
                                     return
                 except MusicAssistantError as err:
                     self.logger.warning(
@@ -633,10 +743,8 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
                         queue.display_name,
                         err,
                     )
-            if self._queue_data.get(queue.queue_id) is not queue_data:
-                # the queue was removed or re-registered while the source was fetched
-                return
-            self._finish_queue(queue, prev_item)
+            if await _still_at_its_end():
+                self._finish_queue(queue, prev_item)
 
         # all checks passed, we stopped playback at the last (or single) track of the queue
         # now determine if the item was fully played before settling/resuming
@@ -658,6 +766,8 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
                 self.mass.create_task(
                     _settle_or_resume_delayed(),
                     task_name=f"settle_or_resume_{queue.queue_id}",
+                    task_id=f"settle_or_resume_{queue.queue_id}",
+                    abort_existing=True,
                 )
             return
 
@@ -671,6 +781,8 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
             self.mass.create_task(
                 _settle_or_resume_delayed(),
                 task_name=f"settle_or_resume_{queue.queue_id}",
+                task_id=f"settle_or_resume_{queue.queue_id}",
+                abort_existing=True,
             )
             return
 
@@ -683,6 +795,8 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
             self.mass.create_task(
                 _settle_or_resume_delayed(),
                 task_name=f"settle_or_resume_{queue.queue_id}",
+                task_id=f"settle_or_resume_{queue.queue_id}",
+                abort_existing=True,
             )
 
     def _finish_queue(self, queue: PlayerQueue, prev_item: QueueItem | None) -> None:
@@ -703,6 +817,112 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
             return
         self.logger.info("End of queue reached for %s, marking it as ended", queue.display_name)
         self.mark_ended(queue.queue_id)
+
+    def _schedule_end_of_item_advance(self, queue: PlayerQueue, prev_state: CompareState) -> None:
+        """
+        Start the next item after a while when the player stopped at the end of the one it played.
+
+        For a player that plays track by track, and for one that plays from its own queue when
+        its protocol asks for it (see `end_of_item_advance_delay`).
+
+        :param queue: The queue whose player went idle while a next item is pending.
+        :param prev_state: The state of the queue while its player still played.
+        """
+        queue_id = queue.queue_id
+        queue_data = self._queue_data[queue_id]
+        item = prev_state["current_item"]
+        # the playback that went idle, which neither a stop nor a play replaced since
+        session_id = queue_data.played_session_id
+        if (
+            prev_state["state"] != PlaybackState.PLAYING
+            or item is None
+            or item.media_type in UNENDABLE_MEDIA_TYPES
+            or session_id is None
+            or session_id != queue_data.session_id
+            or (delay := self._end_of_item_advance_delay(queue)) is None
+            or not self.mass.streams.served_to_end(queue_id, session_id, item.queue_item_id)
+        ):
+            return
+        length = (item.streamdetails.duration if item.streamdetails else None) or item.duration
+        if length and prev_state["last_playing_elapsed_time"] < length - END_OF_ITEM_MARGIN:
+            # stopped before its end with all of its audio in hand
+            return
+        self.mass.create_task(
+            self._advance_past_ended_item(queue, item.queue_item_id, session_id, delay),
+            task_name=f"advance_past_ended_item_{queue_id}",
+            task_id=f"advance_past_ended_item_{queue_id}",
+            abort_existing=True,
+        )
+
+    async def _advance_past_ended_item(
+        self, queue: PlayerQueue, item_id: str, session_id: str, delay: float
+    ) -> None:
+        """
+        Play the item after the given one, when the player still stands at its end after a while.
+
+        :param queue: The queue the item belongs to.
+        :param item_id: The queue item the player stopped at the end of.
+        :param session_id: The playback session the item played in.
+        :param delay: Seconds the player gets to play on by itself.
+        """
+        queue_id = queue.queue_id
+        queue_data = self._queue_data[queue_id]
+        await asyncio.sleep(delay)
+        # a command that holds the player (a play action, a stop) is done first
+        try:
+            async with self.mass.players.get_group_and_player_lock(queue_id):
+                pass
+        except ResourceBusyError:
+            return
+        if (
+            self._queue_data.get(queue_id) is not queue_data
+            or queue.state != PlaybackState.IDLE
+            or queue_data.halted_by_command
+            or queue_data.session_id != session_id
+            or queue.current_item is None
+            or queue.current_item.queue_item_id != item_id
+            or self._end_of_item_advance_delay(queue) is None
+            or (next_item := self.get_next_item(queue_id, item_id)) is None
+            or (next_index := self.index_by_id(queue_id, next_item.queue_item_id)) is None
+        ):
+            return
+        self.logger.info(
+            "%s stopped at the end of %s, starting the next item",
+            queue.display_name,
+            queue.current_item.name,
+        )
+        with self.mass.players.without_member_power_on():
+            await self.play_index(queue_id, next_index)
+
+    def _end_of_item_advance_delay(self, queue: PlayerQueue) -> float | None:
+        """
+        Return the seconds the player of a queue gets to play on by itself after an item ended.
+
+        None when the queue leaves its player alone: the player moves on without the queue (see
+        `end_of_item_advance_delay` and `requests_next_item`), or does not play the queue by
+        itself right now.
+
+        :param queue: The queue.
+        """
+        player = self.mass.players.get_player(queue.queue_id)
+        if (
+            player is None
+            or not queue.active
+            or queue.flow_mode
+            or player.offline_by_power_control
+            # a member of a group plays the queue of that group
+            or player.synced_to is not None
+            or player.active_group is not None
+            # a group whose leader plays its stream moves on with the protocol of that leader
+            or (protocol := self.get_playback_protocol(queue.queue_id)) is None
+            or protocol.requests_next_item
+        ):
+            return None
+        if protocol.playback_method is PlaybackMethod.TRACK_BY_TRACK:
+            return TRACK_BY_TRACK_ADVANCE_DELAY
+        if protocol.playback_method is PlaybackMethod.PLAYER_QUEUE:
+            return protocol.end_of_item_advance_delay
+        return None
 
     def _handle_sleep_timer(
         self, queue: PlayerQueue, prev_state: CompareState, new_state: CompareState
@@ -728,8 +948,10 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
             self._clear_sleep_timer(queue_id)
             return
         if new_state["state"] == PlaybackState.IDLE:
-            if prev_state["state"] != PlaybackState.PLAYING:
-                # an idle paused player (a pause timeout) still stops at the target once resumed
+            if prev_state["state"] != PlaybackState.PLAYING or queue_data.halted_by_command:
+                # an idle paused player (a pause timeout), or a pause made with a stop on a
+                # player that cannot pause, still stops at the target once resumed
+                self._update_player_sleep_timer(queue)
                 return
             if (
                 prev_state["current_item_id"] == target.queue_item_id
@@ -788,9 +1010,20 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
         self._update_player_sleep_timer(queue)
 
     def _handle_playback_progress_report(
-        self, queue: PlayerQueue, prev_state: CompareState, new_state: CompareState
+        self,
+        queue: PlayerQueue,
+        prev_state: CompareState,
+        new_state: CompareState,
+        record_play: bool = True,
     ) -> None:
-        """Handle playback progress report."""
+        """
+        Handle playback progress report.
+
+        :param queue: The queue whose playback progressed.
+        :param prev_state: The queue state before this update.
+        :param new_state: The queue state after this update.
+        :param record_play: False to only report to the provider that streamed the item.
+        """
         queue_data = self._queue_data[queue.queue_id]
         # detect change in current index to report that a item has been played
         prev_item_id = prev_state["current_item_id"]
@@ -824,8 +1057,9 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
         assert media_item.uri is not None  # uri is set in __post_init__
 
         if item_to_report.streamdetails and item_to_report.streamdetails.stream_error:
-            #  Ignore items that had a stream error
-            return
+            # an item that had a stream error is not recorded as played, but the provider that
+            # streamed it still learns that its playback ended
+            record_play = False
 
         if item_to_report.queue_item_id not in queue_data.served_item_ids:
             # the player named an item it never received audio for (one from its own cached
@@ -837,15 +1071,27 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
         self._apply_probed_duration(item_to_report)
 
         if item_to_report.streamdetails and item_to_report.streamdetails.duration:
-            duration = int(item_to_report.streamdetails.duration)
+            duration = item_to_report.streamdetails.duration
         else:
-            duration = int(item_to_report.duration or 3 * 3600)
+            duration = item_to_report.duration or 3 * 3600
 
-        if seconds_played < 5:
+        # a short item can end before a position past the floor below was ever reported. It played
+        # to its end when no load started a session since it was served and the queue moved on itself
+        played_to_end = (
+            seconds_played >= duration - PLAYED_TO_END_MARGIN
+            and queue_data.served_item_ids[item_to_report.queue_item_id]
+            == queue_data.started_session_id
+            and (
+                new_state["state"] == PlaybackState.PLAYING
+                if not is_current_item
+                else new_state["state"] == PlaybackState.IDLE and not queue_data.halted_by_command
+            )
+        )
+        if seconds_played < 5 and not played_to_end:
             # ignore items that have been played less than 5 seconds
             # this also filters out a bounce effect where the previous item
             # gets reported with 0 elapsed seconds after a new item starts playing
-            return
+            record_play = False
 
         if (
             prev_state.get("state") != PlaybackState.PLAYING.value
@@ -858,12 +1104,14 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
             # started in MA on that queue. This triggers a progress report with the old position
             # overwriting the newest one.
             # We still want to report when transitioning to pause or idle.
-            return
+            record_play = False
 
         # determine if item is fully played
         # for podcasts and audiobooks we account for the last 60 seconds
         percentage_played = percentage(seconds_played, duration)
-        if not is_current_item and item_to_report.media_type in (
+        if played_to_end:
+            fully_played = True
+        elif not is_current_item and item_to_report.media_type in (
             MediaType.AUDIOBOOK,
             MediaType.PODCAST_EPISODE,
         ):
@@ -876,7 +1124,7 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
 
         is_playing = is_current_item and queue.state == PlaybackState.PLAYING
 
-        if self.logger.isEnabledFor(VERBOSE_LOG_LEVEL):
+        if record_play and self.logger.isEnabledFor(VERBOSE_LOG_LEVEL):
             self.logger.debug(
                 "%s %s '%s' (%s) - Fully played: %s - Progress: %s (%s/%ss)",
                 queue.display_name,
@@ -889,7 +1137,7 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
                 duration,
             )
         # add entry to playlog - this also handles resume of podcasts/audiobooks
-        if self._should_mark_played(
+        if record_play and self._should_mark_played(
             queue.queue_id, item_to_report.queue_item_id, fully_played, is_playing
         ):
             self.mass.create_task(
@@ -898,7 +1146,7 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
                     fully_played=fully_played,
                     seconds_played=seconds_played,
                     is_playing=is_playing,
-                    userid=queue_data.userid,
+                    userid=item_to_report.userid,
                     queue_id=queue.queue_id,
                     user_initiated=self._is_user_initiated_play(queue_data, media_item),
                     playback_speed=float(
@@ -910,11 +1158,14 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
             )
             if not is_playing and isinstance(media_item, Audiobook | PodcastEpisode):
                 # a later pass over the queue resumes from this, not from the enqueue-time bookmark
+                media_item.fully_played = fully_played
                 media_item.resume_position_ms = 0 if fully_played else seconds_played * 1000
             if fully_played and not is_playing:
                 if credit_album := self._claim_album_credit(queue_data, item_to_report):
                     self.mass.create_task(
-                        self._mark_album_played(credit_album, media_item, queue_data)
+                        self._mark_album_played(
+                            credit_album, media_item, queue_data, item_to_report.userid
+                        )
                     )
 
         album: Album | ItemMapping | None = getattr(media_item, "album", None)
@@ -950,17 +1201,24 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
             seconds_played=seconds_played,
             fully_played=fully_played,
             is_playing=is_playing,
-            userid=queue_data.userid,
+            userid=item_to_report.userid,
             player_id=queue.queue_id,
         )
-        # signal 'media item played' event for external clients (e.g. Home Assistant);
-        # scrobbler plugins receive the same report through their own hook
-        self.mass.signal_event(
-            EventType.MEDIA_ITEM_PLAYED,
-            object_id=media_item.uri,
-            data=report,
+        if record_play:
+            # signal 'media item played' event for external clients (e.g. Home Assistant);
+            # scrobbler plugins receive the same report through their own hook
+            self.mass.signal_event(
+                EventType.MEDIA_ITEM_PLAYED,
+                object_id=media_item.uri,
+                data=report,
+            )
+            self._report_to_scrobblers(report)
+        state = (
+            queue.state
+            if is_current_item and queue.state in (PlaybackState.PLAYING, PlaybackState.PAUSED)
+            else PlaybackState.IDLE
         )
-        self._report_to_scrobblers(report)
+        self._report_to_streaming_provider(item_to_report, report, state)
 
     def _report_to_scrobblers(self, report: MediaItemPlaybackProgressReport) -> None:
         """Hand a playback progress report to every loaded scrobbler plugin."""
@@ -977,6 +1235,18 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
                 continue
             # one task per plugin, so a slow or failing scrobbler never holds up the others
             self.mass.create_task(scrobbler.on_media_item_played(report))
+
+    def _report_to_streaming_provider(
+        self, item: QueueItem, report: MediaItemPlaybackProgressReport, state: PlaybackState
+    ) -> None:
+        """Hand a playback progress report to the music provider that streamed the item."""
+        if self.mass.closing or not (streamdetails := item.streamdetails):
+            return
+        # never another account of the same service, which did not stream the item
+        music_prov = exact_provider(self.mass, streamdetails.provider)
+        if not isinstance(music_prov, MusicProvider) or music_prov.unloading:
+            return
+        self.mass.create_task(music_prov.on_playback_progress(report, streamdetails.item_id, state))
 
     def _claim_album_credit(
         self, queue_data: PlayerQueueData, queue_item: QueueItem
@@ -1020,7 +1290,11 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
         )
 
     async def _mark_album_played(
-        self, album: Album | ItemMapping, track: MediaItemType, queue_data: PlayerQueueData
+        self,
+        album: Album | ItemMapping,
+        track: MediaItemType,
+        queue_data: PlayerQueueData,
+        userid: str | None,
     ) -> None:
         """Mark an album played, skipping artists already credited via its track."""
         self.logger.debug(
@@ -1029,7 +1303,7 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
         skip = await self.mass.music.resolve_library_artist_ids(getattr(track, "artists", []))
         await self.mass.music.mark_item_played(
             album,
-            userid=queue_data.userid,
+            userid=userid,
             queue_id=queue_data.queue.queue_id,
             user_initiated=True,
             skip_artist_ids=list(skip),

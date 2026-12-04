@@ -6,12 +6,15 @@ from enum import StrEnum
 
 from music_assistant_models.enums import AlbumType, MediaType
 
-from music_assistant.controllers.streams.constants import BUFFER_INACTIVITY_TIMEOUT
+from music_assistant.controllers.streams.constants import (
+    BUFFER_INACTIVITY_TIMEOUT,
+    FLOW_STREAM_MAX_LEAD_OUT_SECONDS,
+)
 
 CONF_DEFAULT_ENQUEUE_SELECT_ARTIST = "default_enqueue_select_artist"
 CONF_DEFAULT_ENQUEUE_SELECT_ALBUM = "default_enqueue_select_album"
 
-ENQUEUE_SELECT_ARTIST_DEFAULT_VALUE = "all_tracks"
+ENQUEUE_SELECT_ARTIST_DEFAULT_VALUE = "prefer_library"
 ENQUEUE_SELECT_ALBUM_DEFAULT_VALUE = "all_tracks"
 
 CONF_DEFAULT_ENQUEUE_ORDER_ARTIST = "default_enqueue_order_artist"
@@ -32,9 +35,8 @@ class ArtistOrder(StrEnum):
 
 ENQUEUE_ORDER_ARTIST_DEFAULT_VALUE = ArtistOrder.SHUFFLED_TRACKS.value
 # the album types an album order leaves out, as their songs are mostly on the artist's albums.
-# A local collection may hold only an artist's compilation, so a library one still plays
+# A local collection may hold only an artist's compilation, so a compilation still plays
 LIBRARY_ALBUM_SKIPPED_TYPES = frozenset({AlbumType.SINGLE})
-PROVIDER_ALBUM_SKIPPED_TYPES = frozenset({AlbumType.SINGLE, AlbumType.COMPILATION})
 
 CONF_DEFAULT_ENQUEUE_OPTION_ARTIST = "default_enqueue_option_artist"
 CONF_DEFAULT_ENQUEUE_OPTION_ALBUM = "default_enqueue_option_album"
@@ -68,11 +70,9 @@ PLAY_ACTION_PLAY_FROM_HERE = "play_from_here"
 PLAY_ACTION_PLAY_TRACK = "play_track"
 PLAY_ACTION_TRACK_DEFAULT_VALUE = PLAY_ACTION_PLAY_FROM_HERE
 
-CONF_AUTOPLAY_LABEL = "autoplay_label"
 CONF_AUTOPLAY_MODE = "autoplay_mode"
 CONF_AUTOPLAY_PLAYLIST = "autoplay_playlist"
 CONF_AUTOPLAY_ENABLED = "autoplay_enabled"
-CONF_CROSSFADE_LABEL = "crossfade_label"
 CONF_CROSSFADE_ENABLED = "crossfade_enabled"
 
 # global defaults the per-queue autoplay/crossfade toggles follow when not overridden
@@ -86,9 +86,7 @@ CONF_PAUSE_TIMEOUT = "pause_timeout"
 DEFAULT_PAUSE_TIMEOUT = 30
 PAUSE_TIMEOUT_RANGE = (30, BUFFER_INACTIVITY_TIMEOUT - 60)
 
-CONF_SMART_SHUFFLE_LABEL = "smart_shuffle_label"
 CONF_SMART_SHUFFLE_ENABLED = "smart_shuffle_enabled"
-CONF_SMART_SHUFFLE_OPTIMIZE_SMART_FADES = "smart_shuffle_optimize_smart_fades"
 CONF_SMART_SHUFFLE_SONG_RECENCY = "smart_shuffle_song_recency"
 CONF_SMART_SHUFFLE_ARTIST_RECENCY = "smart_shuffle_artist_recency"
 CONF_SMART_SHUFFLE_DUPLICATE_GAP = "smart_shuffle_duplicate_gap"
@@ -153,6 +151,9 @@ CACHE_CATEGORY_PLAYER_QUEUE_ITEMS = 1
 # The play action - and with it the UI's in-progress indication - is held until the player
 # reports PLAYING, capped by this timeout so a player that never reports state can't block.
 PLAYBACK_START_TIMEOUT = 5.0
+# Seconds a play request may spend resolving what to play (e.g. a big artist or playlist fetched
+# through a throttled provider) while it holds the playback lock; it fails when that runs out.
+PLAY_REQUEST_RESOLVE_TIMEOUT = 60
 
 # The queue's cached state/items are written through a debounced timer, so a burst of updates (or
 # the per-track updates during playback) collapses into a single write instead of hitting the cache
@@ -167,7 +168,7 @@ CACHE_FORMAT_VERSION = 1
 
 # Media types that may reach us without a duration, so one determined while streaming is applied.
 # Radio and audio sources would wrongly become seekable. Tracks always carry a duration and a
-# rounded value would affect crossfade and gapless timing.
+# value that ffmpeg estimated would affect crossfade and gapless timing.
 PROBED_DURATION_MEDIA_TYPES = (
     MediaType.PODCAST_EPISODE,
     MediaType.AUDIOBOOK,
@@ -181,3 +182,42 @@ SKIP_END_MARGIN = 1
 # are rounded and position reports lag, so an item that changed within this many seconds of the
 # point a sleep timer stops at ended there. One that changed earlier was skipped on the device.
 SLEEP_TIMER_NATURAL_END_MARGIN = 5
+
+# An item no command cut off counts as played to its end once its last reported position is
+# this close to its duration: the last report lags the end and is truncated to whole seconds.
+PLAYED_TO_END_MARGIN = 2
+
+# A player that got all of the audio of an item and stopped with its last reported position
+# this close to the length of the item stopped at its end: reports lag and lengths are rounded.
+END_OF_ITEM_MARGIN = 5
+
+# Seconds a player that plays track by track stands at the end of an item before the queue starts
+# the next one on it: a skip or stop given at that moment takes the player first, while a longer
+# wait only lengthens the gap between the tracks.
+TRACK_BY_TRACK_ADVANCE_DELAY = 1
+
+# A player that can replace its next item gets an edit of it about a second later. The next item
+# stays in place once it starts within this many seconds, where the edit would come too late.
+NEXT_ITEM_REPLACE_MARGIN = 5
+
+# A player counts as having played a fully streamed flow stream session once its position is
+# this close to the end of it: position reports are not exact down to the last audio frame.
+FLOW_PLAYED_OUT_MARGIN = 0.5
+
+# Seconds: a fully streamed flow session reported this close to its start, on an earlier item than
+# the queue's, is the player playing it again (Sonos reports 0 s, then fails about 3 s later).
+FLOW_STARTED_OVER_POSITION = 5
+
+# Longest wait, in seconds, for a player to go idle once its flow stream ran out of items. It
+# keeps playing the audio it buffered, which a held-open stream lets it do for up to the maximum
+# lead-out; the extra minute covers its idle report after the connection closes.
+FLOW_PLAYOUT_IDLE_TIMEOUT = FLOW_STREAM_MAX_LEAD_OUT_SECONDS + 60
+
+# A queue restarts a flow stream its player lost at most this many times within the window (in
+# seconds), so a player that keeps losing its stream does not restart playback over and over.
+LOST_FLOW_RESTART_LIMIT = 3
+LOST_FLOW_RESTART_WINDOW = 600
+
+# A queue stops once this many of its items in a row got no audio from their source, so it does
+# not run on through its items while a music service or the network is down.
+SOURCE_FAILURE_LIMIT = 3

@@ -2,7 +2,7 @@
 
 import asyncio
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, cast
 from unittest.mock import ANY, AsyncMock, MagicMock
 
 import pytest
@@ -50,10 +50,11 @@ def _create_provider_mock() -> MagicMock:
     provider.instance_id = "apple_music_test"
     provider.domain = "apple_music"
     provider.logger = MagicMock()
-    provider._storefront = "us"
+    provider.storefront = "us"
     provider.mass.cache.get = AsyncMock(return_value=None)
     provider.mass.cache.get_with_freshness = AsyncMock(return_value=(None, False, False))
     provider.mass.cache.set = AsyncMock()
+    provider.library_manager.mark_purchases_on_sale = AsyncMock()
     use_real_create_task(provider.mass)
     return provider
 
@@ -390,6 +391,32 @@ def test_parse_track_empty_artists_relationship_uses_artist_name() -> None:
     assert result.artists[0].name == "The Killers"
 
 
+@pytest.mark.parametrize(
+    ("attributes", "duration"),
+    [
+        # a fraction that is kept differs from one that is cut and from one that is rounded
+        ({"durationInMillis": 256013}, 256.013),
+        ({"durationInMillis": 275999}, 275.999),
+        ({"durationInMillis": 180000}, 180),
+        ({}, 0),
+    ],
+    ids=["fraction_below_half", "fraction_above_half", "whole", "missing"],
+)
+def test_parse_track_keeps_the_milliseconds_of_its_duration(
+    attributes: dict[str, Any], duration: float
+) -> None:
+    """A track is as long as Apple Music says, to the millisecond, and 0 when it does not say."""
+    provider = _create_provider_mock()
+    track_obj = {
+        "id": "track1",
+        "type": "songs",
+        "attributes": {"name": "Track 1", "artistName": "Artist 1", **attributes},
+        "relationships": {},
+    }
+
+    assert parse_track(provider, track_obj).duration == duration
+
+
 @pytest.mark.asyncio
 async def test_media_manager_get_playlist_applies_can_edit_hint() -> None:
     """Catalog playlist fetch should honor library editability hint when provided."""
@@ -430,8 +457,8 @@ def test_parse_station_returns_dynamic_radio() -> None:
 
 
 @pytest.mark.asyncio
-async def test_search_radio_returns_stations_without_live_ones() -> None:
-    """A radio search asks for stations and leaves out live broadcast stations."""
+async def test_search_radio_returns_stations_with_live_ones() -> None:
+    """A radio search asks for stations and includes live broadcast stations."""
     provider = _create_provider_mock()
     provider.api_client.get_data = AsyncMock(
         return_value={
@@ -453,7 +480,11 @@ async def test_search_radio_returns_stations_without_live_ones() -> None:
     result = await AppleMusicMediaManager(provider).search("chill", [MediaType.RADIO])
 
     assert provider.api_client.get_data.call_args.kwargs["types"] == "stations"
-    assert [(type(radio), radio.item_id) for radio in result.radio] == [(Radio, "ra.1")]
+    assert [(type(radio), radio.item_id) for radio in result.radio] == [
+        (Radio, "ra.1"),
+        (Radio, "ra.2"),
+    ]
+    assert [cast("Radio", radio).is_dynamic for radio in result.radio] == [True, False]
 
 
 def _create_playlist_tracks_manager(
@@ -1251,7 +1282,7 @@ def _library_song_obj(play_params: dict[str, Any] | None) -> dict[str, Any]:
 
 
 def test_parse_track_purchase_only_is_unavailable() -> None:
-    """A purchase with no catalog twin has playParams but Apple refuses to stream it."""
+    """Metadata cannot say whether a purchase is still sold, so the parser assumes not."""
     provider = _create_provider_mock()
     track_obj = _library_song_obj(
         {"id": "i.librarysong", "kind": "song", "isLibrary": True, "purchasedId": "397010985"}
@@ -1357,3 +1388,35 @@ def test_parse_album_library_album_is_available() -> None:
     result = parse_album(provider, album_obj)
 
     assert _availability(result) is True
+
+
+@pytest.mark.parametrize(
+    "path",
+    ["album/1440833098", "track/i.abc123", "artist/r.x_Y-1", "playlist/pl.u-1", "radio/ra.1"],
+)
+def test_accepts_stored_image_path_artwork_tokens(path: str) -> None:
+    """Artwork tokens of the item types the parser emits are accepted."""
+    assert AppleMusicProvider.accepts_stored_image_path(_create_provider_mock(), path)
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "",
+        "album/",
+        "album/Some Album",
+        "album/123/x",
+        "album/../x",
+        "album/123?x",
+        "album/123\n",
+        "/album/123",
+        "podcast/123",
+        "playlist/ra.123",
+        "@evil.com/x",
+        "//evil.com/x",
+        "http://evil/x",
+    ],
+)
+def test_accepts_stored_image_path_refuses_paths(path: str) -> None:
+    """Anything but an artwork token the provider can look up is refused."""
+    assert not AppleMusicProvider.accepts_stored_image_path(_create_provider_mock(), path)

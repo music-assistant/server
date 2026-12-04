@@ -12,7 +12,7 @@ import json
 import uuid
 from asyncio import IncompleteReadError
 from collections.abc import AsyncGenerator
-from datetime import UTC, datetime
+from datetime import datetime
 from math import ceil
 from typing import TYPE_CHECKING, NoReturn
 
@@ -30,10 +30,11 @@ from deezer_python_gql.generated.push_queue_state import (
     PushQueueStatePushQueueStatePushQueueStateOutput,
 )
 from music_assistant_models.enums import ContentType, MediaType, StreamType
-from music_assistant_models.errors import AudioError, MediaNotFoundError
+from music_assistant_models.errors import AudioError, MediaNotFoundError, RetriesExhausted
 from music_assistant_models.media_items import AudioFormat, MediaItemType
 from music_assistant_models.streamdetails import StreamDetails
 
+from music_assistant.controllers.cache import forget_cached
 from music_assistant.helpers.app_vars import app_var
 from music_assistant.helpers.datetime import utc, utc_timestamp
 
@@ -49,10 +50,9 @@ from .constants import (
 from .gw_client import DeezerGWAuthError, DeezerGWError
 from .helpers import (
     fetch_all_audiobook_chapter_edges,
-    fetch_all_bookmarks,
     parse_flac_streaminfo,
 )
-from .parsers import parse_date
+from .parsers import parse_audio_format, parse_bookmark_time
 
 if TYPE_CHECKING:
     from music_assistant_models.media_items import ItemMapping
@@ -90,14 +90,10 @@ class DeezerStreamingManager:
         """
         if media_type != MediaType.PODCAST_EPISODE:
             return (False, 0, None)
-        bookmarks = await fetch_all_bookmarks(self.provider.gql_client)
+        bookmarks = await self.provider.media_manager.get_podcast_bookmarks()
         if item_id in bookmarks:
             is_played, position_ms, bookmarked_at = bookmarks[item_id]
-            timestamp = parse_date(bookmarked_at)
-            if timestamp is not None and timestamp.tzinfo is None:
-                # the core compares against an aware timestamp; Deezer's times are UTC
-                timestamp = timestamp.replace(tzinfo=UTC)
-            return (is_played, position_ms, timestamp)
+            return (is_played, position_ms, parse_bookmark_time(bookmarked_at))
         return (False, 0, None)
 
     # -- Playback callbacks --
@@ -131,6 +127,7 @@ class DeezerStreamingManager:
             await self.provider.gql_client.bookmark_podcast_episode(
                 episode_id=prov_item_id, offset=position
             )
+        await forget_cached(self.provider.media_manager.get_podcast_bookmarks)
 
     async def on_stream_started(self, streamdetails: StreamDetails) -> None:
         """Handle callback when a track starts playing."""
@@ -152,6 +149,27 @@ class DeezerStreamingManager:
             return await self._get_audiobook_stream_details(item_id)
         return await self._get_track_stream_details(item_id)
 
+    # -- Audio stream (Blowfish decryption) --
+
+    async def get_audio_stream(
+        self, streamdetails: StreamDetails, seek_position: int = 0
+    ) -> AsyncGenerator[bytes]:
+        """Return the audio stream for the provider item."""
+        if streamdetails.media_type == MediaType.AUDIOBOOK and isinstance(streamdetails.data, dict):
+            async for chunk in self._stream_audiobook_chapters(streamdetails, seek_position):
+                yield chunk
+            return
+        async for chunk in self._stream_encrypted_track(streamdetails, seek_position):
+            yield chunk
+
+    async def on_streamed(self, streamdetails: StreamDetails) -> None:
+        """Handle callback when an item completed streaming."""
+        if not isinstance(streamdetails.data, dict) or "start_ts" not in streamdetails.data:
+            return
+        await self.provider.gw_client.log_listen(last_track=streamdetails)
+
+    # -- Stream details --
+
     async def _get_track_stream_details(self, item_id: str) -> StreamDetails:
         """Return stream details for a regular Deezer track."""
         try:
@@ -162,9 +180,7 @@ class DeezerStreamingManager:
         track_id = str(song_data["SNG_ID"])
         size_key = f"FILESIZE_{url_details['format']}"
         size = int(song_data.get(size_key) or song_data.get("FILESIZE_MP3_MISC") or 0)
-        audio_format = AudioFormat(
-            content_type=ContentType.try_parse(url_details["format"].split("_")[0])
-        )
+        audio_format = parse_audio_format(url_details["format"])
         if audio_format.content_type == ContentType.FLAC and (
             streaminfo := await self._get_flac_streaminfo(url, track_id, size)
         ):
@@ -213,7 +229,7 @@ class DeezerStreamingManager:
         ):
             sample_rate, bit_depth, channels = cached
             return sample_rate, bit_depth, channels
-        # Deezer serves CD and hi-res FLAC under the same format name, so the first
+        # Deezer's format names do not give the full format, so the first
         # (encrypted) chunk of the file is fetched and decrypted to read STREAMINFO
         try:
             blowfish_key = self._get_blowfish_key(track_id)
@@ -275,9 +291,7 @@ class DeezerStreamingManager:
             item_id=item_id,
             provider=self.instance_id,
             media_type=MediaType.AUDIOBOOK,
-            audio_format=AudioFormat(
-                content_type=ContentType.try_parse(first_url_details["format"].split("_")[0])
-            ),
+            audio_format=parse_audio_format(first_url_details["format"]),
             stream_type=StreamType.CUSTOM,
             duration=total_duration,
             data={
@@ -341,17 +355,6 @@ class DeezerStreamingManager:
 
     # -- Audio stream (Blowfish decryption) --
 
-    async def get_audio_stream(
-        self, streamdetails: StreamDetails, seek_position: int = 0
-    ) -> AsyncGenerator[bytes]:
-        """Return the audio stream for the provider item."""
-        if streamdetails.media_type == MediaType.AUDIOBOOK and isinstance(streamdetails.data, dict):
-            async for chunk in self._stream_audiobook_chapters(streamdetails, seek_position):
-                yield chunk
-            return
-        async for chunk in self._stream_encrypted_track(streamdetails, seek_position):
-            yield chunk
-
     async def _stream_audiobook_chapters(
         self, streamdetails: StreamDetails, seek_position: int = 0
     ) -> AsyncGenerator[bytes]:
@@ -377,6 +380,7 @@ class DeezerStreamingManager:
 
         prev_chapter: StreamDetails | None = None
         current_chapter: StreamDetails | None = None
+        first_chunk = True
         try:
             for i in range(start_chapter, len(chapter_ids)):
                 chapter_id = chapter_ids[i]
@@ -413,7 +417,13 @@ class DeezerStreamingManager:
                 self._start_listen(chapter_details)
                 seek = chapter_seek if i == start_chapter else 0
                 async for chunk in self._stream_encrypted_track(chapter_details, seek):
-                    yield chunk
+                    if first_chunk and chunk[:4] == b"fLaC":
+                        # ffmpeg keeps the max block size of the first chapter and drops
+                        # bigger blocks of later chapters, so allow the FLAC maximum
+                        yield chunk[:10] + b"\xff\xff" + chunk[12:]
+                    else:
+                        yield chunk
+                    first_chunk = False
                 prev_chapter = chapter_details
                 current_chapter = None
         finally:
@@ -458,12 +468,6 @@ class DeezerStreamingManager:
                     chunk_index += 1
                     del buffer[:2048]
         yield bytes(buffer)
-
-    async def on_streamed(self, streamdetails: StreamDetails) -> None:
-        """Handle callback when an item completed streaming."""
-        if not isinstance(streamdetails.data, dict) or "start_ts" not in streamdetails.data:
-            return
-        await self.provider.gw_client.log_listen(last_track=streamdetails)
 
     def _start_listen(self, streamdetails: StreamDetails) -> None:
         """Record when the given track or chapter started playing and report it to Deezer."""
@@ -549,7 +553,7 @@ class DeezerStreamingManager:
         self._synced_queue_item = queue_item_id if is_playing else None
         try:
             await self._push_queue_state(queue, position)
-        except GraphQLClientError as err:
+        except (GraphQLClientError, RetriesExhausted) as err:
             self.logger.debug("Deezer did not take the queue state: %s", err)
 
     async def _push_queue_state(self, queue: PlayerQueue, position: int) -> None:

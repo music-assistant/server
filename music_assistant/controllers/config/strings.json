@@ -1,0 +1,240 @@
+{
+  "config_entries": {
+    "troubleshoot_area": {
+      "label": "What is the problem about?",
+      "options": {
+        "player": "A player",
+        "provider": "A music source or plugin",
+        "other": "Something else"
+      },
+      "option_descriptions": {
+        "player": "A player that does not play properly, or that is not found.",
+        "provider": "A music service, a plugin or another provider that shows an error or does not do what you expect.",
+        "other": "A problem that is not about one player, music source or plugin."
+      }
+    },
+    "troubleshoot_player": {
+      "label": "Which player?",
+      "options": {
+        "not_listed": "My player is not listed"
+      },
+      "option_descriptions": {
+        "not_listed": "Music Assistant does not find the player, or it is gone."
+      }
+    },
+    "troubleshoot_provider": {
+      "label": "Which one?",
+      "options": {
+        "not_listed": "It is not listed"
+      },
+      "option_descriptions": {
+        "not_listed": "Report the problem to the Music Assistant team."
+      }
+    },
+    "troubleshoot_other": {
+      "label": "How do you want to go on?",
+      "options": {
+        "describe": "Troubleshoot with the help of AI",
+        "report": "Report the problem"
+      },
+      "option_descriptions": {
+        "describe": "Describe the problem in your own words, and your AI engine looks into it.",
+        "report": "Report the problem to the Music Assistant team."
+      }
+    },
+    "troubleshoot_player_provider": {
+      "label": "Which one?",
+      "options": {
+        "not_listed": "None of these"
+      },
+      "option_descriptions": {
+        "not_listed": "See how Music Assistant finds players instead."
+      }
+    },
+    "troubleshoot_via": {
+      "label": "Via {0}"
+    },
+    "troubleshoot_dropouts_hint": {
+      "label": "A lower playback quality needs far less of the network, and a network that cannot keep up is what usually makes playback stutter or stop. A wired connection is the most reliable fix. Saving reloads the player, so playback stops for a moment."
+    },
+    "troubleshoot_continuous_stream_hint": {
+      "label": "A continuous stream sends the whole queue to the player as one stream, so there is no end of a track for the player to stop at. Some players then no longer show the name of the track that plays. Saving reloads the player, so playback stops for a moment."
+    },
+    "troubleshoot_group_leader_note": {
+      "label": "Also applied to {0}, which fetches the audio for the group."
+    },
+    "troubleshoot_media_type": {
+      "label": "What is missing?",
+      "options": {
+        "artist": "Artists",
+        "album": "Albums",
+        "track": "Tracks",
+        "playlist": "Playlists",
+        "radio": "Radio stations",
+        "audiobook": "Audiobooks",
+        "podcast": "Podcasts"
+      }
+    },
+    "troubleshoot_library_sync_hint": {
+      "label": "Music Assistant only imports these into your library while this is on. Saving restarts the provider, and its next library sync imports them."
+    },
+    "troubleshoot_sync_failures": {
+      "label": "The last library sync ran into these problems:\n\n{0}"
+    },
+    "troubleshoot_sync_action": {
+      "label": "What do you want to do?",
+      "options": {
+        "retry": "Sync again now",
+        "not_listed": "Report the problem"
+      },
+      "option_descriptions": {
+        "retry": "Run the library sync again, for a problem that may have gone away.",
+        "not_listed": "Report the problem to the Music Assistant team."
+      }
+    },
+    "troubleshoot_description": {
+      "label": "What goes wrong?",
+      "description": "Describe in your own words what you do, what happens and what you expected instead."
+    },
+    "troubleshoot_ai_note": {
+      "label": "Your description goes to your AI engine **{0}**, together with the settings and recent errors of what the problem is about, but no passwords, addresses or names of your players. Whether that engine runs on your own hardware or in the cloud depends on how you set it up."
+    },
+    "troubleshoot_ai_answer": {
+      "label": "**{0}** answers:\n\n{1}"
+    },
+    "troubleshoot_ai_skipped_note": {
+      "label": "Some settings it suggests are set like that already, or can not be changed here."
+    },
+    "troubleshoot_ai_failed": {
+      "label": "Your AI engine gave no answer. Try again later, or report the problem."
+    },
+    "troubleshoot_ai_action": {
+      "label": "What do you want to do?",
+      "options": {
+        "apply": "Change the settings it suggests",
+        "report": "Report the problem",
+        "done": "That helps",
+        "retry": "Try again"
+      },
+      "option_descriptions": {
+        "apply": "Check the settings before they are saved.",
+        "report": "Report the problem to the Music Assistant team.",
+        "done": "Close the troubleshooter.",
+        "retry": "Ask your AI engine again."
+      }
+    },
+    "troubleshoot_ai_changes_hint": {
+      "label": "These are the settings your AI engine suggests. An AI engine can be wrong, so check them before you save. Saving can restart what they belong to, so playback can stop for a moment."
+    }
+  },
+  "setup_flow": {
+    "area": {
+      "title": "Troubleshoot",
+      "description": "Pick what the problem is about. The troubleshooter then suggests what helps, or helps you report the problem."
+    },
+    "pick_player": {
+      "title": "Which player has the problem?"
+    },
+    "pick_provider": {
+      "title": "Which one has the problem?"
+    },
+    "other": {
+      "title": "Something else"
+    },
+    "player_providers": {
+      "title": "Your player is not found",
+      "description": "These player providers could not start, which can keep a player from being found. Pick one to look into it."
+    },
+    "player_not_found": {
+      "title": "Your player is not found",
+      "description": "Music Assistant finds players on your network by itself. When a player does not show up, something in the network usually keeps it from being found. Go through the [checklist for players that are not found](https://www.music-assistant.io/faq/networking/#checklist-my-players-are-not-being-discovered).\n\nStill not found? Go on to report the problem."
+    },
+    "problem": {
+      "title": "Troubleshoot playback",
+      "description": "Pick what you notice on this player. The troubleshooter then suggests the setting that helps, which you can check before it is saved."
+    },
+    "dropouts": {
+      "title": "Lower the playback quality"
+    },
+    "pause_between_tracks": {
+      "title": "Play the queue as one stream"
+    },
+    "choose_fix": {
+      "title": "Choose how to fix it"
+    },
+    "change_settings": {
+      "title": "Change the setting"
+    },
+    "saved": {
+      "title": "Saved",
+      "description": "Play a track or two to check. Still not right? Open the troubleshooter again and pick \"My problem is not listed, or nothing helped\"."
+    },
+    "provider_problem": {
+      "title": "Troubleshoot {0}",
+      "description": "Pick what you notice. The troubleshooter then suggests what helps, which you can check before anything changes."
+    },
+    "library_media_type": {
+      "title": "Something is missing from your library"
+    },
+    "library_sync": {
+      "title": "Import them into your library"
+    },
+    "library_sync_failed": {
+      "title": "The library sync ran into problems"
+    },
+    "reloading": {
+      "title": "Starting it again",
+      "description": "This takes a moment."
+    },
+    "provider_saved": {
+      "title": "Saved",
+      "description": "Music Assistant restarts it with the new setting. Still not right? Open the troubleshooter again and pick \"My problem is not listed, or nothing helped\"."
+    },
+    "reconfigure": {
+      "title": "Sign in again",
+      "description": "It can not sign in with what it has, so it needs you to sign in again. Reconfigure it to do so."
+    },
+    "rate_limited": {
+      "title": "Too many requests for now",
+      "description": "The service asked Music Assistant to wait before it sends more requests. This clears by itself, as Music Assistant tries again later, so there is nothing for you to change."
+    },
+    "fixed": {
+      "title": "It works again",
+      "description": "It started again without a problem. Does the problem come back? Open the troubleshooter again to report it."
+    },
+    "sync_retried": {
+      "title": "Syncing again",
+      "description": "The library sync runs again now. It can take a while, and what was missing shows up as it goes."
+    },
+    "sync_running": {
+      "title": "Your library is syncing",
+      "description": "A library sync runs right now, and what is missing can show up as it goes. Look again once it is done."
+    },
+    "report_issue": {
+      "title": "Report the problem",
+      "description": "For a player, a wired connection or a stronger Wi-Fi signal is worth a try first, as playback problems often come from the network.\n\nProblem reports go on GitHub, which needs a free GitHub account. Download the diagnostics first, then drag the file into your report.\n\nMusic Assistant is an open source project of the Open Home Foundation. Many of the people who work on it are volunteers, so an answer to your report may take a while. Please be patient: a clear report with all the details helps to get it handled sooner."
+    },
+    "describe": {
+      "title": "Troubleshoot with the help of AI",
+      "description": "Describe in your own words what goes wrong. Your AI engine looks into it and suggests what can help."
+    },
+    "ai_thinking": {
+      "title": "Asking your AI engine",
+      "description": "This can take a minute."
+    },
+    "ai_answer": {
+      "title": "The answer of your AI engine",
+      "description": "An AI engine can be wrong. Check what it says before you change anything."
+    },
+    "ai_failed": {
+      "title": "No answer"
+    },
+    "ai_change_settings": {
+      "title": "Change the settings"
+    },
+    "ai_answered": {
+      "title": "Glad it helps",
+      "description": "Does the problem come back? Open the troubleshooter again."
+    }
+  }
+}

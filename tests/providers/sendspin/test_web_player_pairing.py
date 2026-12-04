@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-import asyncio
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
+from unittest.mock import AsyncMock
 
 import pytest
 from aiosendspin.models.types import PairMethod
@@ -12,7 +12,7 @@ from aiosendspin.noise.keys import PSK_SIZE, b64url_encode
 from aiosendspin.noise.pairing import PairingError
 from aiosendspin.noise.pairing_token import PSKPairingToken, encode_psk_token
 from aiosendspin.noise.trust_store import PskCategory
-from music_assistant_models.auth import User, UserRole
+from music_assistant_models.auth import Scope, User, UserRole
 from music_assistant_models.errors import InvalidCommand
 
 import music_assistant.providers.sendspin.provider as provider_module
@@ -20,6 +20,7 @@ from music_assistant.controllers.webserver.helpers.auth_middleware import set_cu
 from music_assistant.providers.sendspin.player import SendspinBasePlayer
 
 from .test_pin_session import _FakeServerApi, _make_provider, _offer
+from .test_server_start import _make_provider as _make_loadable_provider
 
 if TYPE_CHECKING:
     from aiosendspin.server.client import SendspinClient
@@ -66,7 +67,7 @@ def _make_web_provider(
     *,
     is_web_player: bool = True,
     registered: bool = True,
-    initialized: bool = True,
+    attached: bool = True,
     psk_category: PskCategory | None = PskCategory.SENTINEL,
     caller_has_access: bool = True,
 ) -> tuple[SendspinProvider, list[str]]:
@@ -77,18 +78,30 @@ def _make_web_provider(
     # the provider resolves its translation namespace through the manifest
     cast("Any", provider).manifest = SimpleNamespace(domain="sendspin")
     player = SendspinBasePlayer.__new__(SendspinBasePlayer)
+    player._provider = provider
     player.is_web_player = is_web_player
     security = None if psk_category is None else SimpleNamespace(psk_category=psk_category)
     player.api = cast("SendspinClient", SimpleNamespace(connection_security=security))
-    # initialized is a read-only property over a private Event, so seed it directly
-    player._Player__initialized = asyncio.Event()  # type: ignore[attr-defined]
-    if initialized:
-        player.set_initialized()
+    # a protocol that still waits for its player is not attached yet
+    player._player = cast("Any", SimpleNamespace(player_id="pl_web")) if attached else None
     cast("Any", provider.mass).players = SimpleNamespace(
-        get_player=lambda _client_id: player if registered else None
+        get_protocol=lambda _client_id: player if registered else None
     )
     monkeypatch.setattr(provider_module, "WEB_PLAYER_CONNECT_TIMEOUT", 0.3)
     return provider, refreshed
+
+
+async def test_pair_web_player_is_open_to_a_guest() -> None:
+    """Pairing the own web player takes the player read scope, which a guest holds."""
+    provider, mass, _server_api = _make_loadable_provider(AsyncMock())
+
+    await provider.loaded_in_mass()
+
+    scopes = {
+        call.args[0]: call.kwargs.get("required_scope")
+        for call in mass.register_api_command.call_args_list
+    }
+    assert scopes["sendspin/pair_web_player"] == Scope.PLAYERS_READ
 
 
 async def test_pair_web_player_pairs_with_the_token_psk(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -200,9 +213,9 @@ async def test_pair_web_player_refuses_an_unregistered_client(
 async def test_pair_web_player_waits_out_a_half_registered_player(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A player still registering is not paired, so the pairing refresh cannot be dropped."""
+    """A protocol still waiting for its player is not paired, so the pairing refresh cannot be dropped."""
     api = _WebPlayerServerApi()
-    provider, refreshed = _make_web_provider(api, monkeypatch, initialized=False)
+    provider, refreshed = _make_web_provider(api, monkeypatch, attached=False)
     with pytest.raises(InvalidCommand, match="did not register"):
         await provider.pair_web_player(_TOKEN)
     assert api.attempts == []

@@ -6,8 +6,11 @@ from io import BytesIO
 from typing import TYPE_CHECKING, Any, cast
 
 import podcastparser
-from aiohttp.client import ClientError
+import pytest
+from aiohttp.client import ClientConnectionError, ClientError, ClientResponseError
 from music_assistant_models.enums import LinkType
+from music_assistant_models.errors import MediaNotFoundError, ProviderUnavailableError
+from music_assistant_models.media_items import MediaItemLink
 
 from music_assistant.helpers.podcast_parsers import (
     _MAX_TRANSCRIPT_BYTES,
@@ -230,6 +233,20 @@ def test_podcast_with_categories_keeps_them() -> None:
         domain="podcastfeed",
     )
     assert mass_podcast.metadata.genres == {"News", "Tech"}
+
+
+def test_podcast_website_is_a_link_not_its_uri() -> None:
+    """The show's webpage is kept as a website link, while the uri names the podcast itself."""
+    mass_podcast = parse_podcast(
+        feed_url="https://example.com/feed.xml",
+        parsed_feed={"title": "My Show", "link": "https://example.com/show"},
+        instance_id="podcastfeed--test",
+        domain="podcastfeed",
+    )
+    assert mass_podcast.uri == "podcastfeed--test://podcast/https://example.com/feed.xml"
+    assert mass_podcast.metadata.links == {
+        MediaItemLink(type=LinkType.WEBSITE, url="https://example.com/show")
+    }
 
 
 # --- parent podcast reference ----------------------------------------------------------------
@@ -773,6 +790,34 @@ async def test_get_podcastparser_dict_releases_the_response() -> None:
     assert session.calls == 2
     assert session.released == 1
     assert session.headers[0] == {"User-Agent": "Mozilla/5.0"}
+
+
+def _status_error(status: int) -> ClientResponseError:
+    return ClientResponseError(cast("Any", None), (), status=status)
+
+
+@pytest.mark.parametrize("status", [404, 410])
+async def test_get_podcastparser_dict_gone_feed_is_not_found(status: int) -> None:
+    """A host answering that the feed is gone reports it as not found."""
+    session = _FakeFeedSession(errors=[_status_error(403), _status_error(status)])
+    with pytest.raises(MediaNotFoundError):
+        await get_podcastparser_dict(
+            session=cast("aiohttp.ClientSession", session), feed_url=FEED_URL
+        )
+
+
+@pytest.mark.parametrize(
+    "error", [_status_error(500), ClientConnectionError("connection refused"), TimeoutError()]
+)
+async def test_get_podcastparser_dict_outage_is_unavailable(
+    error: ClientError | TimeoutError,
+) -> None:
+    """A host that is down or failing reports the feed as unavailable, not as gone."""
+    session = _FakeFeedSession(errors=[error, error])
+    with pytest.raises(ProviderUnavailableError):
+        await get_podcastparser_dict(
+            session=cast("aiohttp.ClientSession", session), feed_url=FEED_URL
+        )
 
 
 async def test_get_cached_podcast_stores_and_reuses_the_feed() -> None:

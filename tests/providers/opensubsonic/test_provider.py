@@ -11,13 +11,25 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 from aiohttp import ClientConnectorCertificateError, ClientConnectorSSLError
-from libopensonic.errors import DataNotFoundError
+from libopensonic.errors import DataNotFoundError, SonicError
 from libopensonic.media import PodcastChannel
 from music_assistant_models.enums import ContentType, ImageType, MediaType, StreamType
-from music_assistant_models.errors import LoginFailed, MediaNotFoundError
+from music_assistant_models.errors import LoginFailed, MediaNotFoundError, MusicAssistantError
 
 from music_assistant.providers.opensubsonic.parsers import EP_CHAN_SEP
 from music_assistant.providers.opensubsonic.sonic_provider import CONF_BASE_URL, OpenSonicProvider
+
+
+async def test_resolve_image_translates_subsonic_error(provider: OpenSonicProvider) -> None:
+    """Artwork callers can handle a server error without depending on libopensonic."""
+    provider.conn = Mock()
+    error = SonicError("cover endpoint failed")
+    provider.conn.get_cover_art = AsyncMock(side_effect=error)
+
+    with pytest.raises(MusicAssistantError, match="could not retrieve cover art") as exc:
+        await provider.resolve_image("cover-id")
+
+    assert exc.value.__cause__ is error
 
 
 def _make_task_capturer() -> tuple[list[asyncio.Future[Any]], Mock]:
@@ -358,17 +370,18 @@ async def test_get_resume_position_returns_matching_bookmark(
     bookmark.entry.id = "ep-1"
     bookmark.position = 90000
     bookmark.created = "2026-07-25T10:00:00"
+    bookmark.changed = "2026-07-26T12:30:00"
 
     provider.conn = Mock()
     provider.conn.get_bookmarks = AsyncMock(return_value=[bookmark])
 
-    fully_played, position, created = await provider.get_resume_position(
+    fully_played, position, last_played = await provider.get_resume_position(
         f"pd-1{EP_CHAN_SEP}ep-1", MediaType.PODCAST_EPISODE
     )
 
     assert not fully_played
     assert position == 90000
-    assert isinstance(created, datetime)
+    assert last_played == datetime.fromisoformat(bookmark.changed)
 
 
 @pytest.mark.asyncio
@@ -533,6 +546,70 @@ async def test_get_artist_toptracks_avoids_per_track_lyrics_fetch(
     provider.conn.get_lyrics_by_song_id.assert_not_awaited()
 
 
+# ---------------------------------------------------------------------------
+# get_library_tracks / get_album_tracks
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_get_library_tracks_avoids_per_track_lyrics_fetch(
+    provider: OpenSonicProvider, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A library sync must not fetch lyrics per track (avoids N+1 requests)."""
+    songs = [_make_sonic_item(item_id=f"tr-{i}") for i in range(3)]
+    for song in songs:
+        song.album_id = "al-1"
+    first_page = Mock(song=songs)
+    last_page = Mock(song=[])
+
+    provider.conn = Mock()
+    provider.conn.search3 = AsyncMock(side_effect=[first_page, last_page])
+    provider.conn.get_lyrics = AsyncMock()
+    provider.conn.get_lyrics_by_song_id = AsyncMock()
+    get_album = AsyncMock(return_value=Mock(item_id="al-1"))
+    monkeypatch.setattr(provider, "get_album", get_album)
+    monkeypatch.setattr(
+        "music_assistant.providers.opensubsonic.sonic_provider.parse_track",
+        _parse_track_stub,
+    )
+
+    result = [track async for track in provider.get_library_tracks()]
+
+    assert len(result) == 3
+    assert provider.conn.search3.await_count == 2
+    get_album.assert_awaited_once_with(prov_album_id="al-1")
+    provider.conn.get_lyrics.assert_not_awaited()
+    provider.conn.get_lyrics_by_song_id.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_get_album_tracks_avoids_per_track_lyrics_fetch(
+    provider: OpenSonicProvider, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Listing an album's tracks must not fetch lyrics per track."""
+    sonic_album = Mock()
+    sonic_album.song = [_make_sonic_item(item_id=f"tr-{i}") for i in range(3)]
+
+    provider.conn = Mock()
+    provider.conn.get_album = AsyncMock(return_value=sonic_album)
+    provider.conn.get_lyrics = AsyncMock()
+    provider.conn.get_lyrics_by_song_id = AsyncMock()
+
+    tasks = _force_cache_miss(provider)
+    monkeypatch.setattr(
+        "music_assistant.providers.opensubsonic.sonic_provider.parse_track",
+        _parse_track_stub,
+    )
+
+    result = await provider.get_album_tracks("al-1")
+    await asyncio.gather(*tasks)
+
+    assert len(result) == 3
+    provider.conn.get_album.assert_awaited_once_with("al-1")
+    provider.conn.get_lyrics.assert_not_awaited()
+    provider.conn.get_lyrics_by_song_id.assert_not_awaited()
+
+
 async def test_podcast_episodes_positioned_by_publish_date(provider: OpenSonicProvider) -> None:
     """The newest episode gets the highest position, whatever order the server lists them in."""
     fixture = pathlib.Path(__file__).parent / "fixtures" / "podcasts" / "gonic-sample.podcast.json"
@@ -646,3 +723,14 @@ async def test_port_defaults_to_the_url_scheme(
         await provider.handle_async_init()
 
     assert connection.call_args.kwargs["port"] == expected_port
+
+
+@pytest.mark.parametrize("path", ["al-0a1b2c_5f3e", "mf-abc123", "12345", "a/b", ".hidden"])
+def test_accepts_stored_image_path_cover_ids(provider: OpenSonicProvider, path: str) -> None:
+    """Any cover art id is accepted as a stored image path, whatever its shape."""
+    assert provider.accepts_stored_image_path(path)
+
+
+def test_accepts_stored_image_path_refuses_empty(provider: OpenSonicProvider) -> None:
+    """An empty stored image path is not a cover art id."""
+    assert not provider.accepts_stored_image_path("")

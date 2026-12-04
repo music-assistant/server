@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+from unittest.mock import patch
+
 from music_assistant_models.enums import ImageType, MediaType
 
 from music_assistant.providers.iheartradio.parsers import (
+    parse_album,
     parse_live_station,
     parse_now_playing,
     parse_podcast,
     parse_podcast_episode,
+    parse_track,
     pick_stream_url,
 )
 
@@ -85,9 +89,34 @@ def test_parse_now_playing() -> None:
     assert parse_now_playing({}, None) is None
 
 
+def test_parse_now_playing_progress_keeps_its_fraction() -> None:
+    """The progress since the track started keeps its fraction of a second."""
+    with patch("music_assistant.providers.iheartradio.parsers.time") as mock_time:
+        # startTime is 1789223779063 ms
+        mock_time.time.return_value = 1789223779 + 30.5
+        metadata = parse_now_playing(NOW_PLAYING, None)
+    assert metadata is not None
+    assert metadata.elapsed_time == 30.5
+
+
 def test_pick_stream_url() -> None:
     """The secure HLS stream wins, then the secure Shoutcast one."""
     assert pick_stream_url(STATION["streams"]) == "https://example.com/kiis.m3u8"
     streams = {"shoutcast_stream": "http://x.aac", "secure_shoutcast_stream": "https://x.aac"}
     assert pick_stream_url(streams) == "https://x.aac"
     assert pick_stream_url({}) is None
+
+
+def test_only_an_explicit_label_is_kept() -> None:
+    """A false label from iHeartRadio is left unknown, as it sends false for anything unlabelled."""
+    album = {"albumId": 69539880, "title": "Brothers in Arms", "artistId": 98550}
+    track = {"id": 69539882, "title": "Money for Nothing", "artistId": 98550, "duration": 506}
+    labels = {}
+    for explicit in (False, True):
+        parsed_album = parse_album({**album, "explicitLyrics": explicit}, INSTANCE_ID, DOMAIN)
+        parsed_track = parse_track({**track, "explicitLyrics": explicit}, INSTANCE_ID, DOMAIN)
+        assert parsed_album is not None
+        assert parsed_track is not None
+        labels[explicit] = (parsed_album.metadata.explicit, parsed_track.metadata.explicit)
+
+    assert labels == {False: (None, None), True: (True, True)}

@@ -25,6 +25,7 @@ from music_assistant.controllers.streams.audio_buffer import (
     AudioBuffer,
     AudioBufferDiscarded,
     AudioBufferEOF,
+    BufferUser,
     _new_buffer,
     _queue_playback_position,
 )
@@ -293,6 +294,33 @@ async def test_duration_available_uses_exact_resident_byte_count() -> None:
 
     assert audio_buffer.seconds_available == 2
     assert audio_buffer.duration_available == 1.5
+
+
+async def test_seconds_ahead_counts_from_the_furthest_read() -> None:
+    """Only audio beyond what a reader asked for counts as ahead, wherever the buffer starts."""
+    audio_buffer = AudioBuffer(TEST_PCM_FORMAT)
+    # a realtime source seeded at a seek numbers its chunks from there
+    audio_buffer._discarded_chunks = 30
+    for _ in range(5):
+        await audio_buffer._put(ONE_SECOND_CHUNK)
+    assert audio_buffer.seconds_ahead == 5
+    await audio_buffer._get(chunk_number=32)
+    assert audio_buffer.seconds_ahead == 3
+    await audio_buffer._get(chunk_number=31)
+    assert audio_buffer.seconds_ahead == 3
+
+
+def test_has_readers_counts_who_reads_but_not_who_only_waits() -> None:
+    """A party waiting for the audio to arrive is no reader, and a released one no longer reads."""
+    audio_buffer = AudioBuffer(TEST_PCM_FORMAT)
+    reader = BufferUser("stream")
+    BufferUser("prefetch", reads=False).attach(audio_buffer)
+    read_by: list[bool] = [audio_buffer.has_readers]
+    reader.attach(audio_buffer)
+    read_by.append(audio_buffer.has_readers)
+    reader.release()
+    read_by.append(audio_buffer.has_readers)
+    assert read_by == [False, True, False]
 
 
 @pytest.mark.asyncio
@@ -737,6 +765,30 @@ async def test_get_buffer_still_starts_analysis_for_track() -> None:
 
 
 @pytest.mark.parametrize(
+    ("media_type", "analyzed"),
+    [
+        (MediaType.PODCAST_EPISODE, True),
+        (MediaType.AUDIOBOOK, True),
+        (MediaType.RADIO, True),
+        (MediaType.TRACK, False),
+    ],
+)
+async def test_get_buffer_analyses_a_start_in_the_middle_only_for_radio_and_spoken_word(
+    media_type: MediaType, analyzed: bool
+) -> None:
+    """Radio, episodes and audiobooks are analysed from any start; a track only from its start."""
+    mass, start_analysis, scheduled_tasks = _make_mass_for_get_buffer()
+    streamdetails = _make_stream_details(media_type, duration=3600, allow_seek=True)
+
+    buffer = await AudioBuffer.get_buffer(mass, streamdetails, 1_800_000, reason="test")
+    try:
+        await asyncio.gather(*scheduled_tasks)
+        assert start_analysis.await_count == int(analyzed)
+    finally:
+        await buffer.clear()
+
+
+@pytest.mark.parametrize(
     ("reason", "seek_position_ms", "slots", "expected"),
     [
         ("prepare", 264_000, 1, REALTIME_COLD_START_BANK),
@@ -833,10 +885,8 @@ async def test_get_buffer_releases_a_slot_limited_producer_before_replacing_it(
     await asyncio.sleep(0)
     await asyncio.sleep(0)
     streamdetails.buffer = stale_buffer
-    # the producer is still charging a source slot and the consumer is active right now,
-    # so the 30s inactivity heuristic must not be what decides this
+    # the producer is still charging a source slot
     assert stale_buffer.is_buffering
-    assert time.time() - stale_buffer._last_access_time < 30
 
     # a forward seek far past the buffered window can not be served by this buffer
     assert not stale_buffer.is_valid((SEEK_WAIT_THRESHOLD + 60) * 1000)
@@ -1572,10 +1622,16 @@ async def mass_minimal(mass_minimal: MusicAssistant) -> MusicAssistant:
         get_active_queue=lambda _queue_id: None,
         get_next_item=lambda _queue_id, _item_id: None,
         prepare_next_audio_buffer=lambda _queue_id, _item_id: None,
+        hint_next_item=lambda _queue_id, _item_id: None,
         track_fully_buffered=lambda _queue_id, _item_id: None,
+        register_audio_buffer=lambda _queue_item, _audio_buffer: None,
+        release_unneeded_audio=lambda _queue_id: None,
+        wants_audio=lambda _queue_item: True,
+        audio_in_scope=lambda _queue_item, _audio_buffer: True,
         queue_data_or_none=lambda _queue_id: None,
-        has_paused_stream_slot_holder=lambda _provider_instance, _queue_id: False,
+        has_stream_slot_to_take_over=lambda _provider_instance, _queue_id: False,
         refuse_held_stream_slot=lambda _provider_instance, _queue_id: None,
+        report_source_failure=lambda _queue_item, _session_id: False,
     )
     mass_minimal.streams = MagicMock()
     return mass_minimal
@@ -1585,6 +1641,7 @@ class _FakeAudioBuffer:
     """AudioBuffer test double that streams a fixed run of 1-second chunks."""
 
     has_error = False
+    is_realtime = False
     pcm_format = TEST_PCM_FORMAT
 
     @classmethod
@@ -1715,6 +1772,139 @@ async def test_prebuffer_trigger_follows_the_streamed_item(mass_minimal: MusicAs
     assert calls == [("player_a", "current")]
 
 
+class _LeadingSourceBuffer(_FakeAudioBuffer):
+    """AudioBuffer test double whose source delivers a fixed number of seconds ahead of its reader."""
+
+    first_buffered_chunk = 0
+
+    def __init__(self, duration: int, lead: int, is_realtime: bool) -> None:
+        self.duration = duration
+        self.lead = lead
+        self.is_realtime = is_realtime
+        self.read = 0
+
+    @property
+    def seconds_available(self) -> int:
+        """Return the seconds the source has delivered."""
+        return min(self.read + self.lead, self.duration)
+
+    @property
+    def eof(self) -> bool:
+        """Return whether the source has delivered the whole item."""
+        return self.seconds_available >= self.duration
+
+    async def get_stream(self, **_kwargs: Any) -> AsyncGenerator[bytes]:
+        while self.read < self.duration:
+            self.read += 1
+            yield ONE_SECOND_CHUNK
+
+
+async def _stream_ahead_of_the_player(
+    mass: MusicAssistant,
+    *,
+    lead: int,
+    is_realtime: bool = True,
+    next_item_id: Callable[[int], str] = lambda _read: "next",
+) -> tuple[list[tuple[str, int]], list[int]]:
+    """
+    Stream a 300s track whose source delivers its audio ahead of the player.
+
+    :param lead: Seconds the source is ahead of what the player read.
+    :param is_realtime: Whether the source hands its audio over at playback pace.
+    :param next_item_id: The id of the item that follows the streamed one, by seconds read.
+    :return: The item that followed and the seconds the source had delivered at each hint, and
+        the seconds read at each preparation of the next item.
+    """
+    streamdetails = _make_stream_details(MediaType.TRACK, duration=300, allow_seek=True)
+    streamdetails.is_realtime = is_realtime
+    streamdetails.loudness = -10.0  # skip the audio-analysis hydration call
+    current_item = QueueItem(
+        queue_id="player_a",
+        queue_item_id="current",
+        name="Current",
+        duration=300,
+        streamdetails=streamdetails,
+    )
+    buffer = _LeadingSourceBuffer(300, lead, is_realtime)
+    hints: list[tuple[str, int]] = []
+    preparations: list[int] = []
+
+    def _get_next_item(_queue_id: str, _item_id: str) -> SimpleNamespace:
+        return SimpleNamespace(queue_item_id=next_item_id(buffer.read), media_type=MediaType.TRACK)
+
+    def _hint_next_item(queue_id: str, queue_item_id: str) -> None:
+        assert (queue_id, queue_item_id) == ("player_a", "current")
+        assert not buffer.eof
+        hints.append((next_item_id(buffer.read), buffer.seconds_available))
+
+    queues = cast("Any", mass.player_queues)
+    queues.get_next_item = _get_next_item
+    queues.hint_next_item = _hint_next_item
+    queues.prepare_next_audio_buffer = lambda *_args: preparations.append(buffer.read)
+
+    async def _get_buffer(**_kwargs: Any) -> _LeadingSourceBuffer:
+        return buffer
+
+    controller = StreamsAudio(mass)
+    with patch.object(AudioBuffer, "get_buffer", _get_buffer):
+        async for _chunk in controller.get_queue_item_stream(current_item, TEST_PCM_FORMAT):
+            pass
+    return hints, preparations
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("lead", [0, 30, 80, 200, 260], ids=lambda lead: f"lead-{lead}s")
+async def test_a_realtime_source_hints_the_next_item_by_how_far_it_delivered(
+    mass_minimal: MusicAssistant, lead: int
+) -> None:
+    """
+    A realtime source hears which item follows 60s before its own end, however far it leads.
+
+    It can only line that item up while it still delivers the streamed one, so a hint timed by
+    the player's position misses it once the source leads by more than those 60s. A player that
+    starts the item after that point hints at its first read.
+    """
+    hints, preparations = await _stream_ahead_of_the_player(mass_minimal, lead=lead)
+
+    assert hints == [("next", max(240, lead + 1))]
+    # the preparation of the next item still follows the player
+    assert preparations == [240]
+
+
+@pytest.mark.asyncio
+async def test_a_source_that_fills_ahead_hints_nothing(mass_minimal: MusicAssistant) -> None:
+    """A source that is not realtime keeps the next item's preparation by the player's position."""
+    hints, preparations = await _stream_ahead_of_the_player(
+        mass_minimal, lead=80, is_realtime=False
+    )
+
+    assert hints == []
+    assert preparations == [240]
+
+
+@pytest.mark.asyncio
+async def test_a_realtime_source_is_hinted_again_when_another_item_comes_to_follow(
+    mass_minimal: MusicAssistant,
+) -> None:
+    """
+    A queue change after the hint hints the item that follows now, while the source delivers.
+
+    Once the source has delivered the whole item it can no longer line anything up.
+    """
+
+    def _next_item_id(read: int) -> str:
+        if read < 170:
+            return "next"
+        # the queue changes twice while the source still delivers, then once more after
+        return "moved" if read < 190 else "inserted" if read < 230 else "late"
+
+    hints, _preparations = await _stream_ahead_of_the_player(
+        mass_minimal, lead=80, next_item_id=_next_item_id
+    )
+
+    assert hints == [("next", 240), ("moved", 250), ("inserted", 270)]
+
+
 @pytest.mark.asyncio
 async def test_real_buffer_producer_error_reaches_queue_item_stream(
     mass_minimal: MusicAssistant,
@@ -1819,7 +2009,7 @@ def _make_unknown_format_details() -> StreamDetails:
 
 
 def _make_slot_limited_provider(
-    acquire_stream_slot: Callable[[float | None], Any],
+    acquire_stream_slot: Callable[..., Any],
 ) -> MagicMock:
     """Build a slot-limited music provider that hands out slots as given."""
     provider = MagicMock(spec=MusicProvider)
@@ -1946,15 +2136,23 @@ async def test_get_buffer_keeps_the_defaults_when_the_probe_fails() -> None:
 
 
 async def test_get_buffer_probes_while_holding_a_source_stream_slot() -> None:
-    """The probe opens the source, so it is charged a slot on the issuing provider."""
+    """
+    The probe opens the source, so it is charged a slot on the issuing provider.
+
+    It takes that slot for the queue the stream details are for.
+    """
     mass, _start_analysis, scheduled_tasks = _make_mass_for_get_buffer()
     slot_waits: list[float | None] = []
+    slot_queues: list[str | None] = []
     slot_held = False
 
     @asynccontextmanager
-    async def _acquire_stream_slot(wait_timeout: float | None) -> AsyncGenerator[None]:
+    async def _acquire_stream_slot(
+        wait_timeout: float | None, queue_id: str | None = None
+    ) -> AsyncGenerator[None]:
         nonlocal slot_held
         slot_waits.append(wait_timeout)
+        slot_queues.append(queue_id)
         slot_held = True
         try:
             yield
@@ -1969,12 +2167,14 @@ async def test_get_buffer_probes_while_holding_a_source_stream_slot() -> None:
         return PROBED_FLAC
 
     details = _make_unknown_format_details()
+    details.queue_id = "queue_a"
     with patch.object(audio_buffer_mod, "probe_audio_stream", _probe):
         buffer = await AudioBuffer.get_buffer(mass, details, reason="test", source_wait_timeout=7.0)
     try:
         mass.get_provider.assert_called_with(details.provider, return_unavailable=True)
         assert held_during_probe == [True]
         assert slot_waits == [7.0]
+        assert slot_queues == ["queue_a"]
         assert not slot_held
     finally:
         await asyncio.gather(*scheduled_tasks)
@@ -1997,7 +2197,7 @@ async def test_get_buffer_surfaces_a_saturated_provider_before_probing() -> None
     ):
         await AudioBuffer.get_buffer(mass, details, reason="test", source_wait_timeout=0)
 
-    provider.acquire_stream_slot.assert_called_once_with(0)
+    provider.acquire_stream_slot.assert_called_once_with(0, queue_id=details.queue_id)
     probe.assert_not_awaited()
     assert details.buffer is None
 
