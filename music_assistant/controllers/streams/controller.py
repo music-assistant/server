@@ -182,7 +182,7 @@ from music_assistant.models.music_provider import MusicProvider, ProviderStreamL
 from music_assistant.models.player_protocol import Delivery
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Coroutine, Iterator, Sequence
+    from collections.abc import Callable, Coroutine, Iterator
 
     from music_assistant_models.config_entries import CoreConfig
     from music_assistant_models.player import PlayerMedia
@@ -192,7 +192,6 @@ if TYPE_CHECKING:
 
     from music_assistant.controllers.player_queues.state import PlayerQueueData
     from music_assistant.controllers.players.audio_sources import AudioSourceSession
-    from music_assistant.helpers.dsp import ComplexFilter
     from music_assistant.helpers.json import SerializableType
     from music_assistant.mass import MusicAssistant
     from music_assistant.models.player_protocol import PlayerProtocol
@@ -1999,14 +1998,6 @@ class StreamsController(CoreController):
             overlay_enabled=mix_overlay,
             session_id=session_id,
         )
-        output_plan = self.audio.get_player_output_plan(
-            player.protocol_id,
-            flow_pcm_format,
-            output_format,
-            shared_player_ids=player.group_members,
-            queue_id=queue_id,
-            session_id=session_id,
-        )
 
         # all checks passed, start streaming!
         # this final ffmpeg process in the chain will convert the raw, lossless PCM audio into
@@ -2014,9 +2005,6 @@ class StreamsController(CoreController):
         # such as channels mixing, DSP, resampling and, only if needed, encoding to lossy formats
         self.logger.debug("Start serving Queue flow audio stream for %s", queue.display_name)
 
-        # Mark this player as actively streaming so audio analysis yields CPU to playback
-        # for the duration of the flow stream (see audio_analysis.playback_active).
-        self._active_output_streams += 1
         flow_stream = self.audio.get_queue_flow_stream(
             queue=queue,
             start_queue_item=start_queue_item,
@@ -2026,22 +2014,27 @@ class StreamsController(CoreController):
         )
         if mix_overlay:
             flow_stream = self.audio.get_overlay_mixed_stream(queue, flow_stream, flow_pcm_format)
-        audio_bytes = get_ffmpeg_stream(
-            audio_input=flow_stream,
-            input_format=flow_pcm_format,
-            output_format=output_format,
-            filter_params=output_plan.filter_params,
+        audio_bytes = self._player_encode(
+            flow_stream,
+            player,
+            flow_pcm_format,
+            output_format,
+            queue_id=queue_id,
+            session_id=session_id,
             # we need to slowly feed the music to avoid the player stopping and later
             # restarting (or completely failing) the audio stream by keeping the buffer short.
             # this is reported to be an issue especially with Chromecast players.
             # see for example: https://github.com/music-assistant/support/issues/3717
             # one continuous stream, so the player gains nothing from running far ahead
-            extra_input_args=output_pacing_args(),
+            pacing_args=output_pacing_args(),
             # without ICY framing, pass on whatever ffmpeg has encoded: an exact 1s read
             # holds back FLAC on quiet passages until the player gives up waiting.
             # with ICY framing the write loop counts bytes towards the metadata interval
             chunk_size=ICY_WRITE_SIZE if icy else None,
         )
+        # Mark this player as actively streaming so audio analysis yields CPU to playback
+        # for the duration of the flow stream (see audio_analysis.playback_active).
+        self._active_output_streams += 1
         bytes_sent = 0
 
         async def write(data: bytes) -> None:
@@ -3164,26 +3157,21 @@ class StreamsController(CoreController):
         audio_input = self._part_audio_input(
             file, queue_item, session_id, start_ms, lambda: is_connected(request)
         )
-        output_plan = self.audio.get_player_output_plan(
-            protocol_id=player.protocol_id,
-            input_format=file.pcm_format,
-            output_format=file.output_format,
-            shared_player_ids=player.group_members,
-            queue_id=queue_item.queue_id,
-            session_id=session_id,
-            queue_item_id=queue_item.queue_item_id,
-        )
         # the audio that is dropped comes on top of the burst, so it costs the player none
         burst = file.burst(offset) + run_in / file.byte_rate
         position = offset - run_in
         async with aclosing(
-            get_ffmpeg_stream(
-                audio_input=audio_input,
-                input_format=file.pcm_format,
-                output_format=file.encode_format,
-                filter_params=output_plan.filter_params,
-                extra_input_args=output_pacing_args(burst=burst),
-                extra_output_args=file.encoder_args,
+            self._player_encode(
+                audio_input,
+                player,
+                file.pcm_format,
+                file.output_format,
+                queue_id=queue_item.queue_id,
+                session_id=session_id,
+                queue_item_id=queue_item.queue_item_id,
+                pacing_args=output_pacing_args(burst=burst),
+                encode_format=file.encode_format,
+                encoder_args=file.encoder_args,
             )
         ) as encoded:
             async for chunk in encoded:
@@ -3477,24 +3465,21 @@ class StreamsController(CoreController):
         """
         start_ms, encoder_args = hls.encode_start(index)
         audio_input = self._part_audio_input(hls, queue_item, session_id, start_ms, wanted)
-        output_plan = self.audio.get_player_output_plan(
-            protocol_id=player.protocol_id,
-            input_format=hls.pcm_format,
-            output_format=hls.output_format,
-            shared_player_ids=player.group_members,
-            queue_id=queue_item.queue_id,
-            session_id=session_id,
-            queue_item_id=queue_item.queue_item_id,
-        )
         loaded = False
         async with aclosing(
-            get_ffmpeg_stream(
+            self._player_encode(
                 # a player fetches the segments one by one: the run counts while it plays
-                audio_input=self._count_as_output_stream(audio_input),
-                input_format=hls.pcm_format,
-                output_format=hls.encode_format,
-                filter_params=output_plan.filter_params,
-                extra_output_args=encoder_args,
+                self._count_as_output_stream(audio_input),
+                player,
+                hls.pcm_format,
+                hls.output_format,
+                queue_id=queue_item.queue_id,
+                session_id=session_id,
+                queue_item_id=queue_item.queue_item_id,
+                # the HLS stream paces the segments it hands out (HlsStream.hold_seconds)
+                pacing_args=[],
+                encode_format=hls.encode_format,
+                encoder_args=encoder_args,
             )
         ) as encoded:
             async for chunk in encoded:
@@ -3798,23 +3783,17 @@ class StreamsController(CoreController):
             audio_input = self._follow_single_item_stream(
                 audio_input, queue_item, session_id, loads_next=True, faded_in=fade_in_pending
             )
-            output_plan = self.audio.get_player_output_plan(
-                protocol_id=player.protocol_id,
-                input_format=pcm_format,
-                output_format=output_format,
-                shared_player_ids=player.group_members,
-                queue_id=queue.queue_id,
-                session_id=session_id,
-                queue_item_id=queue_item.queue_item_id,
-            )
             async with aclosing(
                 self._encode_live(
                     live,
                     self._count_as_output_stream(audio_input),
+                    player,
                     pcm_format,
                     output_format,
-                    output_plan.filter_params,
                     pacing_profile(queue_item.media_type, queue_item.streamdetails.is_realtime),
+                    queue_id=queue.queue_id,
+                    session_id=session_id,
+                    queue_item_id=queue_item.queue_item_id,
                 )
             ) as encoded:
                 async for chunk in encoded:
@@ -3862,25 +3841,18 @@ class StreamsController(CoreController):
         )
         if mix_overlay:
             flow_stream = self.audio.get_overlay_mixed_stream(queue, flow_stream, pcm_format)
-        output_plan = self.audio.get_player_output_plan(
-            player.protocol_id,
+        encode = self._encode_live(
+            live,
+            self._count_as_output_stream(flow_stream),
+            player,
             pcm_format,
             output_format,
-            shared_player_ids=player.group_members,
+            PacingProfile.BUFFERED,
             queue_id=queue.queue_id,
             session_id=session_id,
         )
         try:
-            async with aclosing(
-                self._encode_live(
-                    live,
-                    self._count_as_output_stream(flow_stream),
-                    pcm_format,
-                    output_format,
-                    output_plan.filter_params,
-                    PacingProfile.BUFFERED,
-                )
-            ) as encoded:
+            async with aclosing(encode) as encoded:
                 async for chunk in encoded:
                     yield chunk
         except AudioError as err:
@@ -3913,25 +3885,18 @@ class StreamsController(CoreController):
         audio_input = source_stream.stream(pcm_format)
         if head_start := player.live_stream_head_start(output_format.content_type):
             audio_input = audio_source_head_start(audio_input, pcm_format, head_start)
-        output_plan = self.audio.get_player_output_plan(
-            protocol_id=player.protocol_id,
-            input_format=pcm_format,
-            output_format=output_format,
-            shared_player_ids=player.group_members,
+        encode = self._encode_live(
+            live,
+            audio_input,
+            player,
+            pcm_format,
+            output_format,
+            PacingProfile.LOW_LATENCY,
             queue_id=session.player_id,
             session_id=session.playback_session_id,
         )
         try:
-            async with aclosing(
-                self._encode_live(
-                    live,
-                    audio_input,
-                    pcm_format,
-                    output_format,
-                    output_plan.filter_params,
-                    PacingProfile.LOW_LATENCY,
-                )
-            ) as encoded:
+            async with aclosing(encode) as encoded:
                 async for chunk in encoded:
                     yield chunk
         except AudioError as err:
@@ -3949,10 +3914,14 @@ class StreamsController(CoreController):
         self,
         live: LiveHlsStream,
         audio_input: AsyncGenerator[bytes],
+        player: PlayerProtocol,
         pcm_format: AudioFormat,
         output_format: AudioFormat,
-        filter_params: Sequence[str | ComplexFilter],
         profile: PacingProfile,
+        *,
+        queue_id: str,
+        session_id: str,
+        queue_item_id: str | None = None,
     ) -> AsyncGenerator[bytes]:
         """
         Return the encode of a live HLS stream, paced as a stream of its source is.
@@ -3962,18 +3931,25 @@ class StreamsController(CoreController):
 
         :param live: The live HLS stream.
         :param audio_input: The audio of the stream.
+        :param player: The protocol that renders the stream for the player that fetches it.
         :param pcm_format: PCM format of the audio.
         :param output_format: Format of the stream.
-        :param filter_params: The filters of the player.
         :param profile: The kind of source the stream carries.
+        :param queue_id: The queue, or player of a live source, the stream plays on.
+        :param session_id: The playback session the stream belongs to.
+        :param queue_item_id: The queue item, for the stream of a single item.
         """
-        return get_ffmpeg_stream(
-            audio_input=audio_input,
-            input_format=pcm_format,
-            output_format=encode_format_of(output_format),
-            filter_params=filter_params,
-            extra_input_args=output_pacing_args(profile, burst=live.head_start_seconds),
-            extra_output_args=encoder_args(output_format.sample_rate, LIVE_SEGMENT_SECONDS),
+        return self._player_encode(
+            audio_input,
+            player,
+            pcm_format,
+            output_format,
+            queue_id=queue_id,
+            session_id=session_id,
+            queue_item_id=queue_item_id,
+            pacing_args=output_pacing_args(profile, burst=live.head_start_seconds),
+            encode_format=encode_format_of(output_format),
+            encoder_args=encoder_args(output_format.sample_rate, LIVE_SEGMENT_SECONDS),
         )
 
     def _item_audio_input(  # noqa: PLR0913
@@ -4064,6 +4040,56 @@ class StreamsController(CoreController):
             seek_position_ms=int(queue_item.streamdetails.seek_position) * 1000 + start_ms,
             session_id=session_id,
             consumer_connected=wanted,
+        )
+
+    def _player_encode(  # noqa: PLR0913
+        self,
+        audio_input: AsyncGenerator[bytes],
+        player: PlayerProtocol,
+        pcm_format: AudioFormat,
+        output_format: AudioFormat,
+        *,
+        queue_id: str,
+        session_id: str,
+        queue_item_id: str | None = None,
+        pacing_args: list[str],
+        encode_format: AudioFormat | None = None,
+        encoder_args: list[str] | None = None,
+        chunk_size: int | None = None,
+    ) -> AsyncGenerator[bytes]:
+        """
+        Return audio encoded for a player, through the filters of its output plan.
+
+        :param audio_input: The audio to encode, as PCM.
+        :param player: The protocol that renders the audio for the player.
+        :param pcm_format: PCM format of the audio.
+        :param output_format: Format the player gets.
+        :param queue_id: The queue, or player of a live source, the audio plays on.
+        :param session_id: The playback session the audio belongs to.
+        :param queue_item_id: The queue item, for the stream of a single item.
+        :param pacing_args: The ffmpeg input arguments that pace the encode, see the usage
+            policy. Empty for a stream that is paced elsewhere.
+        :param encode_format: Format the encode writes, when the output is cut from it.
+        :param encoder_args: Extra ffmpeg output arguments of the encode.
+        :param chunk_size: Size of the chunks to yield, None for what the encode has written.
+        """
+        output_plan = self.audio.get_player_output_plan(
+            protocol_id=player.protocol_id,
+            input_format=pcm_format,
+            output_format=output_format,
+            shared_player_ids=player.group_members,
+            queue_id=queue_id,
+            session_id=session_id,
+            queue_item_id=queue_item_id,
+        )
+        return get_ffmpeg_stream(
+            audio_input=audio_input,
+            input_format=pcm_format,
+            output_format=encode_format or output_format,
+            filter_params=output_plan.filter_params,
+            chunk_size=chunk_size,
+            extra_input_args=pacing_args,
+            extra_output_args=encoder_args,
         )
 
     def _served_by(self, queue_item: QueueItem | None, provider_instance: str) -> bool:
