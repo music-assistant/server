@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any, cast
 import aiohttp.client_exceptions
 from music_assistant_models.config_entries import ConfigEntry
 from music_assistant_models.enums import ConfigEntryType, ExternalID, ImageType, ProviderFeature
+from music_assistant_models.errors import ResourceTemporarilyUnavailable
 from music_assistant_models.media_items import MediaItemImage, MediaItemMetadata, UniqueList
 
 from music_assistant.controllers.cache import use_cache
@@ -168,17 +169,19 @@ class FanartTvMetadataProvider(MetadataProvider):
                     return metadata
         return None
 
-    # None here only signals a failed or rate-limited request, so don't cache it
+    # None here only signals a failed request, so don't cache it
     @use_cache(86400 * 60, cache_none=False)  # Cache for 60 days
     async def _get_data(self, /, endpoint: str, **kwargs: str) -> dict[str, Any] | None:
         """
         Get data from the fanart.tv API.
 
-        Returns an empty dict when fanart.tv has nothing for the id, or None when the
-        request failed.
+        Returns an empty dict when fanart.tv has nothing for the id, or None when its
+        answer could not be read.
 
         :param endpoint: API endpoint path, e.g. ``music/<artist mbid>``.
         :param kwargs: Extra query parameters.
+        :raises ResourceTemporarilyUnavailable: When fanart.tv answers with an error or
+            a rate limit.
         """
         url = f"https://webservice.fanart.tv/v3/{endpoint}"
         headers = {
@@ -190,11 +193,14 @@ class FanartTvMetadataProvider(MetadataProvider):
             self.throttler,
             self.mass.http_session.get(url, params=kwargs, headers=headers) as response,
         ):
-            # an unknown id is a regular 200 answer (an empty object), anything else is a failure
+            # an id fanart.tv does not know is answered with an empty object or a 404
+            if response.status == 404:
+                return {}
+            # any other status is no answer about the artwork, so it is retried later
             if response.status != 200:
-                self.logger.warning("Failed to retrieve %s: HTTP %s", endpoint, response.status)
-                self.logger.debug(await response.text())
-                return None
+                raise ResourceTemporarilyUnavailable(
+                    f"fanart.tv request failed with status {response.status}"
+                )
             try:
                 result = await response.json()
             except (
@@ -213,5 +219,5 @@ class FanartTvMetadataProvider(MetadataProvider):
                 return None
             if "error" in result and "limit" in result["error"]:
                 self.logger.warning(result["error"])
-                return None
+                raise ResourceTemporarilyUnavailable(result["error"])
             return cast("dict[str, Any]", result)

@@ -5,6 +5,7 @@ from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from music_assistant_models.errors import ResourceTemporarilyUnavailable
 
 from music_assistant.providers.fanarttv import SUPPORTED_FEATURES, FanartTvMetadataProvider
 from tests.common import use_real_create_task, wait_for_cache_writes
@@ -93,9 +94,15 @@ async def test_answer_is_returned_and_cached(provider: FanartTvMetadataProvider)
     assert get.call_count == 1
 
 
-async def test_unknown_id_is_cached_as_empty_result(provider: FanartTvMetadataProvider) -> None:
-    """fanart.tv answers an id it does not know with an empty object, which is kept."""
-    get = _answer_with(provider, 200, {})
+@pytest.mark.parametrize(
+    ("status", "body"),
+    [(200, {}), (404, {"status": "error", "error message": "Not found"})],
+)
+async def test_unknown_id_is_cached_as_empty_result(
+    provider: FanartTvMetadataProvider, status: int, body: dict[str, Any]
+) -> None:
+    """An id fanart.tv does not know is an empty result, which is kept."""
+    get = _answer_with(provider, status, body)
 
     first, second = await _lookup_twice(provider)
 
@@ -111,30 +118,31 @@ async def test_unknown_id_is_cached_as_empty_result(provider: FanartTvMetadataPr
         (500, {"error": "Internal Server Error"}),
         (401, {"error": "invalid API key"}),
         (403, {"error": "forbidden"}),
-        (404, {}),
     ],
 )
-async def test_error_answer_is_a_failure_and_not_cached(
+async def test_error_answer_is_a_temporary_failure_and_not_cached(
     provider: FanartTvMetadataProvider, status: int, body: dict[str, Any]
 ) -> None:
-    """Any non-200 answer, JSON or not, returns None and is asked for again next time."""
+    """An error answer, JSON or not, is a temporary failure and is asked for again next time."""
     get = _answer_with(provider, status, body)
 
-    first, second = await _lookup_twice(provider)
+    for _ in range(2):
+        with pytest.raises(ResourceTemporarilyUnavailable):
+            await provider._get_data(f"music/{ARTIST_MBID}")
+        await wait_for_cache_writes(provider.mass)
 
-    assert first is None
-    assert second is None
     assert get.call_count == 2
 
 
-async def test_rate_limit_text_in_a_200_answer_is_a_failure(
+async def test_rate_limit_text_in_a_200_answer_is_a_temporary_failure(
     provider: FanartTvMetadataProvider,
 ) -> None:
-    """A rate limit message in an otherwise regular answer is still not cached."""
+    """A rate limit message in an otherwise regular answer is a temporary failure too."""
     get = _answer_with(provider, 200, {"error": "You have reached your limit"})
 
-    first, second = await _lookup_twice(provider)
+    for _ in range(2):
+        with pytest.raises(ResourceTemporarilyUnavailable):
+            await provider._get_data(f"music/{ARTIST_MBID}")
+        await wait_for_cache_writes(provider.mass)
 
-    assert first is None
-    assert second is None
     assert get.call_count == 2
