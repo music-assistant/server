@@ -34,6 +34,7 @@ from music_assistant.models.music_provider import (
     ProviderStreamHeldError,
     ProviderStreamLimitError,
 )
+from tests.common import virtual_loop_clock
 from tests.controllers.streams.stream_slot_rig import (
     INSTANCE,
     OTHER_QUEUE_ID,
@@ -55,8 +56,7 @@ if TYPE_CHECKING:
 
 # seconds another taker waits for a slot in these tests, far less than a reservation lasts
 BRIEF_WAIT = 0.3
-# seconds within which what happens at once has happened, on a loaded machine too, and still
-# less than a reservation lasts
+# seconds within which what happens at once has happened, still less than a reservation lasts
 SOON = 2.0
 # seconds a start may wait for a slot when the test decides what ends that wait
 LONG_WAIT = 30.0
@@ -69,14 +69,20 @@ THIRD_QUEUE_ID = "queue_c"
 async def rig(
     request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
 ) -> AsyncGenerator[SlotRig]:
-    """Build the rig with every music source open to the queue's playback."""
+    """
+    Build the rig with every music source open to the queue's playback.
+
+    The test runs on a clock that moves only while the event loop has nothing to do, so a wait
+    ends only once the test itself waits, however busy the machine is.
+    """
     monkeypatch.setattr(
         audio_mod, "playback_sources", AsyncMock(return_value=PlaybackSources(None, []))
     )
-    rig = SlotRig(getattr(request, "param", SingleStreamProvider))
-    rig.mass.providers = [rig.provider]
-    yield rig
-    await rig.close()
+    with virtual_loop_clock():
+        rig = SlotRig(getattr(request, "param", SingleStreamProvider))
+        rig.mass.providers = [rig.provider]
+        yield rig
+        await rig.close()
 
 
 async def _turns() -> None:
