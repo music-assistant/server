@@ -372,21 +372,24 @@ class AudioSourceStream:
         players = self._streams.mass.players
         self._serving = True
         try:
-            async for chunk in self._streams.audio.get_audio_source_stream(
-                streamdetails=self.streamdetails,
-                pcm_format=pcm_format,
-                raise_on_error=False,
-                display_name=players.get_audio_source_name(session.source, session.player_id),
-                source_session=session,
-                stream_session_id=self._stream_session_id,
-            ):
-                if (
-                    players.get_audio_source_session(session.player_id) is not session
-                    or session.playback_session_id != self._playback_session_id
-                    or session.stream_session_id != self._stream_session_id
-                ):
-                    break
-                yield chunk
+            async with aclosing(
+                self._streams.audio.get_audio_source_stream(
+                    streamdetails=self.streamdetails,
+                    pcm_format=pcm_format,
+                    raise_on_error=False,
+                    display_name=players.get_audio_source_name(session.source, session.player_id),
+                    source_session=session,
+                    stream_session_id=self._stream_session_id,
+                )
+            ) as source_pcm:
+                async for chunk in source_pcm:
+                    if (
+                        players.get_audio_source_session(session.player_id) is not session
+                        or session.playback_session_id != self._playback_session_id
+                        or session.stream_session_id != self._stream_session_id
+                    ):
+                        break
+                    yield chunk
         finally:
             await self.aclose()
 

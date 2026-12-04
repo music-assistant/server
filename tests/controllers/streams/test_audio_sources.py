@@ -34,7 +34,7 @@ from music_assistant_models.streamdetails import StreamDetails, StreamMetadata
 from music_assistant.constants import CONF_VOLUME_NORMALIZATION_TARGET
 from music_assistant.controllers.players import PlayerController
 from music_assistant.controllers.streams.audio import StreamsAudio
-from music_assistant.controllers.streams.controller import StreamsController
+from music_assistant.controllers.streams.controller import AudioSourceStream, StreamsController
 from music_assistant.mass import MusicAssistant
 from music_assistant.models.media_capabilities import AudioSourceMixin
 from music_assistant.models.player import Player
@@ -1036,6 +1036,64 @@ class TestAudioSourceLifecycleWrapper:
         await stream.aclose()
 
         assert events == ["inner closed"]
+
+
+class TestAudioSourceStreamClose:
+    """The raw PCM stream of a live source for one consumer, and when it releases the source."""
+
+    @staticmethod
+    def _source_stream(events: list[str]) -> tuple[AudioSourceStream, MagicMock]:
+        """
+        Return a source stream over an endless source that records when it is closed.
+
+        :param events: The list the source and the release record their order in.
+        """
+
+        async def _source_pcm() -> AsyncGenerator[bytes]:
+            try:
+                while True:
+                    yield b"audio"
+            finally:
+                events.append("source closed")
+
+        session = MagicMock(playback_session_id="playback-1", stream_session_id="stream-1")
+        streams = MagicMock()
+        streams.audio.get_audio_source_stream = lambda **_kwargs: _source_pcm()
+        streams.mass.players.get_audio_source_session.return_value = session
+        streams._count_as_output_stream = lambda chunks: chunks
+        streams._close_audio_source = AsyncMock(
+            side_effect=lambda *_args, **_kwargs: events.append("released")
+        )
+        source_stream = AudioSourceStream(
+            streams, session, MagicMock(), MagicMock(), "playback-1", "stream-1"
+        )
+        return source_stream, session
+
+    @pytest.mark.asyncio
+    async def test_a_consumer_that_stops_closes_the_source_before_it_is_released(self) -> None:
+        """The source's stream is closed before the provider hears the source is released."""
+        events: list[str] = []
+        source_stream, _session = self._source_stream(events)
+        stream = source_stream.stream(_audio_format())
+
+        assert await anext(stream) == b"audio"
+        await stream.aclose()
+
+        assert events == ["source closed", "released"]
+
+    @pytest.mark.asyncio
+    async def test_a_stream_claimed_again_closes_the_source_before_it_is_released(self) -> None:
+        """A stream that ends because its source was claimed again closes the source first."""
+        events: list[str] = []
+        source_stream, session = self._source_stream(events)
+        stream = source_stream.stream(_audio_format())
+
+        assert await anext(stream) == b"audio"
+        session.stream_session_id = "stream-2"
+        with pytest.raises(StopAsyncIteration):
+            await anext(stream)
+
+        assert events == ["source closed", "released"]
 
 
 class TestAudioSourceLibraryRejection:
