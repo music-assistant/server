@@ -35,6 +35,8 @@ CACHE_ATTR_FFMPEG_VERSION: Final[str] = "ffmpeg_version"
 DEFAULT_MP3_BIT_RATE: Final[int] = 320
 # Maximum seconds to spend detecting the format of a source before it is decoded.
 AUDIO_PROBE_TIMEOUT: Final[int] = 5
+# A word of an ffmpeg log line: ffmpeg quotes a url or path it names, or sets it apart by spaces.
+_LOG_WORD_PATTERN: Final = re.compile(r"[^\s'\"]+")
 
 # FFmpeg's mono->stereo rematrix spreads a source at 1/sqrt(2) per channel; this factor
 # restores its original level. _get_channel_conform_filter avoids the same loss on the
@@ -180,17 +182,7 @@ class FFMpeg(AsyncProcess):
         await super().start()
         if self.proc:
             self.logger = LOGGER.getChild(str(self.proc.pid))
-        clean_args = []
-        for arg in self._args[1:]:
-            if arg.startswith("http"):
-                clean_args.append("<URL>")
-            elif "/" in arg and "." in arg:
-                clean_args.append("<FILE>")
-            elif arg.startswith("data:application/"):
-                clean_args.append("<DATA>")
-            else:
-                clean_args.append(arg)
-        args_str = " ".join(clean_args)
+        args_str = " ".join(_mask_source(arg) for arg in self._args[1:])
         self.logger.log(VERBOSE_LOG_LEVEL, "started with args: %s", args_str)
         self._stderr_reader_task = asyncio.create_task(self._log_reader_task())
         if isinstance(self.audio_input, AsyncGenerator):
@@ -220,9 +212,9 @@ class FFMpeg(AsyncProcess):
             # ffmpeg logging can be quite verbose, so we only log critical errors
             # unless verbose logging is enabled
             if "critical" in line:
-                self.logger.error(line)
+                self.logger.error(_mask_sources(line))
             elif self.logger.isEnabledFor(VERBOSE_LOG_LEVEL):
-                self.logger.log(VERBOSE_LOG_LEVEL, line)
+                self.logger.log(VERBOSE_LOG_LEVEL, _mask_sources(line))
 
             if "Invalid data found when processing input" in line:
                 decode_errors += 1
@@ -240,7 +232,7 @@ class FFMpeg(AsyncProcess):
 
             # Log reconnection events for radio streams
             if "Opening" in line or "Reconnect" in line or "reconnect" in line:
-                self.logger.debug("FFmpeg: %s", line)
+                self.logger.debug("FFmpeg: %s", _mask_sources(line))
 
             if self._uses_concat_demuxer and "Error during demuxing" in line:
                 # this can occur if using the concat demuxer for multipart files
@@ -1154,6 +1146,22 @@ def _parse_ffprobe_stream_info(output: bytes) -> FFMpegStreamInfo | None:
     elif codec.is_lossless():
         info.bit_depth = _SAMPLE_FMT_BIT_DEPTH.get(stream.get("sample_fmt", ""))
     return info
+
+
+def _mask_source(word: str) -> str:
+    """Return a placeholder for a url, file path or data uri, any other word unchanged."""
+    if word.startswith("http"):
+        return "<URL>"
+    if "/" in word and "." in word:
+        return "<FILE>"
+    if word.startswith("data:application/"):
+        return "<DATA>"
+    return word
+
+
+def _mask_sources(line: str) -> str:
+    """Return the ffmpeg log line with every url, file path and data uri in it masked."""
+    return _LOG_WORD_PATTERN.sub(lambda word: _mask_source(word.group()), line)
 
 
 def _sets_user_agent(input_args: Sequence[str]) -> bool:

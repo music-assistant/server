@@ -1402,6 +1402,32 @@ async def test_abort_survives_send_signal_racing_process_exit() -> None:
     assert ffmpeg.closed
 
 
+# -- _log_reader_task (relayed ffmpeg lines) --
+
+
+async def test_log_reader_relays_opened_sources_masked_and_reconnects_as_is() -> None:
+    """An opened url or file is logged masked, a reconnect line unchanged."""
+    ffmpeg = FFMpeg(audio_input="-", input_format=_PCM_FORMAT, output_format=_PCM_FORMAT)
+
+    async def fake_stderr() -> AsyncGenerator[str]:
+        yield "[in#0/hls @ 0x76b2c20000] Opening 'https://example.com/live/seg1.ts?token=abc' for reading"
+        yield "[in#0/hls @ 0x761ec1c000] Opening '/media/music/live/seg0.ts' for reading"
+        yield "[http @ 0x7a5d018000] Will reconnect at 0 in 1 second(s)."
+
+    ffmpeg.iter_stderr = fake_stderr  # type: ignore[method-assign]
+
+    debug_lines: list[str] = []
+    ffmpeg.logger.debug = lambda msg, *args: debug_lines.append(msg % args if args else msg)  # type: ignore[method-assign]
+
+    await ffmpeg._log_reader_task()
+
+    assert debug_lines == [
+        "FFmpeg: [in#0/hls @ 0x76b2c20000] Opening '<URL>' for reading",
+        "FFmpeg: [in#0/hls @ 0x761ec1c000] Opening '<FILE>' for reading",
+        "FFmpeg: [http @ 0x7a5d018000] Will reconnect at 0 in 1 second(s).",
+    ]
+
+
 # -- _log_reader_task (concat-demuxer demux-error gating) --
 
 
