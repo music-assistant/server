@@ -2611,6 +2611,7 @@ class SendspinProvider(AudioSourceMixin, PlayerProvider):
             self._store_released_speakers()
         if client is None:
             return
+        client.assigned_multichannel_group_id = None
         if group_id is not None and not confirmed:
             self._send_group(client, None)
         await client.ungroup()
