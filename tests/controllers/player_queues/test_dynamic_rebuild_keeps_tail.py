@@ -50,6 +50,9 @@ if TYPE_CHECKING:
     from music_assistant.controllers.player_queues import PlayerQueuesController
     from music_assistant.controllers.streams.audio_buffer import AudioBuffer
 
+# the tests that build their queue without the rig run on the virtual clock as well
+pytestmark = pytest.mark.usefixtures("virtual_clock")
+
 UPCOMING = [_track(f"u{i}", artist=f"U{i}") for i in range(10)]
 FRESH = [_track(f"d{i}", artist=f"D{i}") for i in range(40)]
 
