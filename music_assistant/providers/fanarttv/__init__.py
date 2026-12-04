@@ -172,7 +172,7 @@ class FanartTvMetadataProvider(MetadataProvider):
     @use_cache(86400 * 60, cache_none=False)  # Cache for 60 days
     async def _get_data(self, /, endpoint: str, **kwargs: str) -> dict[str, Any] | None:
         """Get data from api."""
-        url = f"http://webservice.fanart.tv/v3/{endpoint}"
+        url = f"https://webservice.fanart.tv/v3/{endpoint}"
         headers = {
             "api-key": app_var("fanarttv_api_key"),
         }
@@ -180,9 +180,7 @@ class FanartTvMetadataProvider(MetadataProvider):
             headers["client_key"] = str(client_key)
         async with (
             self.throttler,
-            self.mass.http_session_no_ssl.get(
-                url, params=kwargs, headers=headers, ssl=False
-            ) as response,
+            self.mass.http_session.get(url, params=kwargs, headers=headers) as response,
         ):
             try:
                 result = await response.json()
