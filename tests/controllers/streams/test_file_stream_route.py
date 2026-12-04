@@ -260,6 +260,7 @@ class _Rig:
             "_declared_length",
             "_send_file_part",
             "_encode_file",
+            "_part_audio_input",
             "_log_cut_off",
             "_wait_for_source_length",
         ):

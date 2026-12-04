@@ -55,6 +55,7 @@ _HLS_METHODS = (
     "_serve_hls",
     "_hls_segment",
     "_encode_hls",
+    "_part_audio_input",
     "_serve_live_item",
     "_serve_live_part",
     "_encode_live_item",

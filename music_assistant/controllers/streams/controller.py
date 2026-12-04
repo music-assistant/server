@@ -3161,18 +3161,9 @@ class StreamsController(CoreController):
             return
         session_id = request.match_info["session_id"]
         start_ms, run_in = file.encode_start(offset)
-        if file.mix is not None:
-            audio_input = file.mix.read(
-                start_ms * file.pcm_format.pcm_sample_size // 1000, lambda: is_connected(request)
-            )
-        else:
-            audio_input = self.audio.get_queue_item_stream(
-                queue_item=queue_item,
-                pcm_format=file.pcm_format,
-                seek_position_ms=int(queue_item.streamdetails.seek_position) * 1000 + start_ms,
-                session_id=session_id,
-                consumer_connected=lambda: is_connected(request),
-            )
+        audio_input = self._part_audio_input(
+            file, queue_item, session_id, start_ms, lambda: is_connected(request)
+        )
         output_plan = self.audio.get_player_output_plan(
             protocol_id=player.protocol_id,
             input_format=file.pcm_format,
@@ -3484,18 +3475,8 @@ class StreamsController(CoreController):
         :param index: Number of the segment the encode starts with.
         :param wanted: Reports whether the encode is still wanted.
         """
-        assert queue_item.streamdetails is not None
         start_ms, encoder_args = hls.encode_start(index)
-        if hls.mix is not None:
-            audio_input = hls.mix.read(start_ms * hls.pcm_format.pcm_sample_size // 1000, wanted)
-        else:
-            audio_input = self.audio.get_queue_item_stream(
-                queue_item=queue_item,
-                pcm_format=hls.pcm_format,
-                seek_position_ms=int(queue_item.streamdetails.seek_position) * 1000 + start_ms,
-                session_id=session_id,
-                consumer_connected=wanted,
-            )
+        audio_input = self._part_audio_input(hls, queue_item, session_id, start_ms, wanted)
         output_plan = self.audio.get_player_output_plan(
             protocol_id=player.protocol_id,
             input_format=hls.pcm_format,
@@ -4056,6 +4037,34 @@ class StreamsController(CoreController):
         if mix_overlay:
             audio_input = self.audio.get_overlay_mixed_stream(queue, audio_input, pcm_format)
         return audio_input
+
+    def _part_audio_input(
+        self,
+        stream: FileStream | HlsStream,
+        queue_item: QueueItem,
+        session_id: str,
+        start_ms: int,
+        wanted: Callable[[], bool],
+    ) -> AsyncGenerator[bytes]:
+        """
+        Return the audio of a queue item served in parts, as PCM, from a point in its stream.
+
+        :param stream: The file or HLS stream the item is served as.
+        :param queue_item: The queue item, with its stream details resolved.
+        :param session_id: The playback session the stream belongs to.
+        :param start_ms: Milliseconds into the stream the audio starts at.
+        :param wanted: Reports whether the audio is still wanted.
+        """
+        assert queue_item.streamdetails is not None
+        if stream.mix is not None:
+            return stream.mix.read(start_ms * stream.pcm_format.pcm_sample_size // 1000, wanted)
+        return self.audio.get_queue_item_stream(
+            queue_item=queue_item,
+            pcm_format=stream.pcm_format,
+            seek_position_ms=int(queue_item.streamdetails.seek_position) * 1000 + start_ms,
+            session_id=session_id,
+            consumer_connected=wanted,
+        )
 
     def _served_by(self, queue_item: QueueItem | None, provider_instance: str) -> bool:
         """
