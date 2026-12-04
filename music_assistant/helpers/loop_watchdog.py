@@ -1,0 +1,251 @@
+"""Name the code that holds the event loop long enough to make playback stutter."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import os
+import sys
+import threading
+import time
+from collections import Counter
+from dataclasses import dataclass, field
+from pathlib import PurePath
+from typing import TYPE_CHECKING, Final
+
+from music_assistant.constants import MASS_LOGGER_NAME
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+    from types import FrameType
+
+    from music_assistant.helpers.json import SerializableType
+    from music_assistant.mass import MusicAssistant
+
+LOGGER = logging.getLogger(f"{MASS_LOGGER_NAME}.helpers.loop_watchdog")
+
+_CORE_PACKAGE: Final[str] = "music_assistant"
+_PROVIDERS_PACKAGE: Final[str] = f"{_CORE_PACKAGE}.providers"
+# Every callback of the event loop runs inside this code; the frames that call it are the loop's own.
+_CALLBACK_RUNNER: Final = asyncio.Handle._run.__code__
+_MAX_REPORTED_LOCATIONS: Final[int] = 10
+
+
+class LoopWatchdog:
+    """
+    Name the provider or module that holds the event loop longer than a threshold.
+
+    The first stall at a location is logged as a warning, a repeat at debug level. The diagnostics
+    report counts the stalls per provider or module.
+    """
+
+    def __init__(self, mass: MusicAssistant, interval: float = 0.1, threshold: float = 0.5) -> None:
+        """
+        Initialize the watchdog.
+
+        :param mass: The Music Assistant server, whose event loop it watches.
+        :param interval: Seconds between two checks of the event loop.
+        :param threshold: Seconds the event loop may be held before that counts as a stall.
+        """
+        self._mass = mass
+        self._interval = interval
+        self._threshold = threshold
+        self._stalls: dict[str, _ModuleStalls] = {}
+        # When the next heartbeat is due, by the monotonic clock. The heartbeat on the event
+        # loop sets it, the watchdog thread reads it.
+        self._due = 0.0
+        # The site of the stall that held up the heartbeat due at that time. The watchdog
+        # thread sets it, the heartbeat reads it.
+        self._sample: tuple[float, _StallSite] | None = None
+        self._timer: asyncio.TimerHandle | None = None
+        self._thread: threading.Thread | None = None
+        self._stopped = threading.Event()
+        self._unregister_diagnostics: Callable[[], None] | None = None
+
+    def start(self) -> None:
+        """Start watching the event loop; call this from the event loop."""
+        self._due = time.monotonic() + self._interval
+        self._timer = self._mass.loop.call_later(self._interval, self._beat)
+        self._stopped = threading.Event()
+        self._thread = threading.Thread(target=self._watch, name="loop_watchdog", daemon=True)
+        self._thread.start()
+        self._unregister_diagnostics = self._mass.diagnostics.register_section(
+            "core.loop_watchdog", self._get_diagnostics
+        )
+
+    def stop(self) -> None:
+        """Stop watching the event loop and end the watchdog thread."""
+        if self._thread is None:
+            return
+        self._stopped.set()
+        self._thread.join()
+        self._thread = None
+        if self._timer is not None:
+            self._timer.cancel()
+        if self._unregister_diagnostics is not None:
+            self._unregister_diagnostics()
+
+    def _beat(self) -> None:
+        """Note that the event loop is free, and record the stall that held up this heartbeat."""
+        due, now = self._due, time.monotonic()
+        self._due = now + self._interval
+        self._timer = self._mass.loop.call_later(self._interval, self._beat)
+        sample = self._sample
+        if now - due > self._threshold and sample is not None and sample[0] == due:
+            self._record(round((now - due) * 1000), sample[1])
+
+    def _watch(self) -> None:
+        """Sample the stack of the event loop thread while a heartbeat is overdue."""
+        # one interval before the threshold, so a stall that reaches it is sampled while the
+        # same code still holds the loop
+        sample_after = self._threshold - self._interval
+        sampled_due: float | None = None
+        while not self._stopped.wait(self._interval):
+            due = self._due
+            if due == sampled_due or time.monotonic() - due <= sample_after:
+                continue
+            sampled_due = due
+            if site := _find_stall_site(sys._current_frames().get(self._mass.loop_thread_id)):
+                self._sample = (due, site)
+
+    def _record(self, stall_ms: int, site: _StallSite) -> None:
+        """Count a stall of the event loop and log it, as a warning the first time at its location."""
+        stalls = self._stalls.setdefault(site.module, _ModuleStalls())
+        level = logging.DEBUG if site.location in stalls.locations else logging.WARNING
+        stalls.count += 1
+        stalls.longest_ms = max(stalls.longest_ms, stall_ms)
+        stalls.locations[site.location] += 1
+        if site.provider_domain is None:
+            LOGGER.log(
+                level,
+                "%s held the event loop for %s ms at %s, which can make playback stutter.",
+                site.module,
+                stall_ms,
+                site.location,
+            )
+        else:
+            LOGGER.log(
+                level,
+                "%s held the event loop for %s ms at %s, which can make playback stutter. "
+                "Please report this to its maintainer.",
+                self._provider_name(site.provider_domain),
+                stall_ms,
+                site.location,
+            )
+
+    def _provider_name(self, domain: str) -> str:
+        """Return the name of a provider for the log, its domain when it has no manifest."""
+        try:
+            return self._mass.get_provider_manifest(domain).name
+        except KeyError:
+            return domain
+
+    def _get_diagnostics(self) -> dict[str, SerializableType]:
+        """Return the stalls of the event loop per provider or module, most frequent first."""
+        return {
+            "threshold_ms": round(self._threshold * 1000),
+            "stalls": {
+                module: {
+                    "count": stalls.count,
+                    "longest_ms": stalls.longest_ms,
+                    "locations": dict(stalls.locations.most_common(_MAX_REPORTED_LOCATIONS)),
+                }
+                for module, stalls in sorted(
+                    self._stalls.items(), key=lambda item: item[1].count, reverse=True
+                )
+            },
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class _StallSite:
+    """Where the event loop was held, as found in a sample of its stack."""
+
+    # the provider package for code of a provider, otherwise the module of the code
+    module: str
+    provider_domain: str | None
+    # relative to the provider folder for code of a provider
+    file: str
+    line: int
+    function: str
+    # the innermost frame, when the code of a provider called other code that held the loop
+    inside: str | None = None
+
+    @property
+    def location(self) -> str:
+        """Return the file, line and function of the site, and of the code it called."""
+        location = f"{self.file}:{self.line} in {self.function}"
+        return f"{location}, inside {self.inside}" if self.inside else location
+
+
+@dataclass(slots=True)
+class _ModuleStalls:
+    """The stalls of the event loop put on one provider or module."""
+
+    count: int = 0
+    longest_ms: int = 0
+    # the number of stalls at each location
+    locations: Counter[str] = field(default_factory=Counter)
+
+
+def _find_stall_site(frame: FrameType | None) -> _StallSite | None:
+    """
+    Return where the event loop is held, from the current frame of its thread.
+
+    That is the innermost frame of a provider, so a provider is held to account for the
+    requirements it calls; the innermost frame is added when it is not the provider's code.
+    Without one it is the innermost frame of the server's own code, and without that the
+    innermost frame of the callback the loop runs.
+
+    :param frame: The current frame of the event loop thread, None when it has none.
+    :return: The site, None when the loop runs no callback, such as while it waits for events.
+    """
+    callback_frames: list[FrameType] = []
+    while frame is not None and frame.f_code is not _CALLBACK_RUNNER:
+        callback_frames.append(frame)
+        frame = frame.f_back
+    if frame is None or not callback_frames:
+        return None
+    for callback_frame in callback_frames:
+        module = _module_name(callback_frame)
+        if module.startswith(f"{_PROVIDERS_PACKAGE}."):
+            domain = module.split(".")[2]
+            package = f"{_PROVIDERS_PACKAGE}.{domain}"
+            filename = callback_frame.f_code.co_filename
+            # an update or removal of the provider can purge it while its code still runs
+            if (package_module := sys.modules.get(package)) is not None:
+                file = os.path.relpath(filename, package_module.__path__[0])
+            else:
+                file = PurePath(filename).name
+            innermost = callback_frames[0]
+            innermost_module = _module_name(innermost)
+            return _StallSite(
+                module=package,
+                provider_domain=domain,
+                file=file,
+                line=callback_frame.f_lineno,
+                function=callback_frame.f_code.co_name,
+                inside=None
+                if innermost_module == package or innermost_module.startswith(f"{package}.")
+                else f"{innermost_module}:{innermost.f_lineno} in {innermost.f_code.co_name}",
+            )
+    site_frame = next(
+        (
+            callback_frame
+            for callback_frame in callback_frames
+            if _module_name(callback_frame).partition(".")[0] == _CORE_PACKAGE
+        ),
+        callback_frames[0],
+    )
+    return _StallSite(
+        module=_module_name(site_frame),
+        provider_domain=None,
+        file=PurePath(site_frame.f_code.co_filename).name,
+        line=site_frame.f_lineno,
+        function=site_frame.f_code.co_name,
+    )
+
+
+def _module_name(frame: FrameType) -> str:
+    """Return the name of the module the code of a frame belongs to."""
+    return str(frame.f_globals.get("__name__") or "<unknown>")
