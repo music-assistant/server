@@ -23,11 +23,13 @@ from music_assistant_models.enums import (
     SleepTimerMode,
 )
 from music_assistant_models.media_items import (
+    Audiobook,
     AudioFormat,
     AudioSource,
     ItemMapping,
     PodcastEpisode,
     ProviderMapping,
+    Radio,
     Track,
 )
 from music_assistant_models.player import (
@@ -48,6 +50,7 @@ from music_assistant_models.unique_list import UniqueList
 
 from music_assistant.controllers.players.audio_sources import AudioSourceSession
 from music_assistant.models.player_state import (
+    DESCRIPTION_ALBUM_MAX_LENGTH,
     GroupSnapshot,
     PeerSnapshot,
     ProtocolSnapshot,
@@ -1800,22 +1803,82 @@ class TestCurrentMedia:
         assert media.album is None
 
     def test_description_stands_in_for_the_album_as_plain_text(self) -> None:
-        """An item without album or podcast shows its description, without the markup."""
-        track = Track(
-            item_id="t1",
+        """An audiobook shows its description as album, without the markup."""
+        book = Audiobook(
+            item_id="b1",
             provider="test",
-            name="Song",
+            name="Book",
             provider_mappings={
-                ProviderMapping(item_id="t1", provider_domain="test", provider_instance="test")
+                ProviderMapping(item_id="b1", provider_domain="test", provider_instance="test")
             },
         )
-        track.metadata.description = "<p>Recorded <b>live</b></p>"
-        queue = _queue(current_item=_queue_item(media_item=track))
+        book.metadata.description = "<p>Recorded <b>live</b></p>"
+        queue = _queue(current_item=_queue_item(media_item=book))
 
         media = _derive(queues={PLAYER_ID: queue}).current_media
 
         assert media is not None
         assert media.album == "Recorded **live**"
+
+    def test_track_description_does_not_stand_in_for_the_album(self) -> None:
+        """A track without an album shows no album, whatever its description holds."""
+        track = Track(
+            item_id="t1",
+            provider="test",
+            name="DJ Set",
+            provider_mappings={
+                ProviderMapping(item_id="t1", provider_domain="test", provider_instance="test")
+            },
+        )
+        track.metadata.description = "Tracklist:\n01. Artist - Track"
+        queue = _queue(current_item=_queue_item(media_item=track))
+
+        media = _derive(queues={PLAYER_ID: queue}).current_media
+
+        assert media is not None
+        assert media.album is None
+
+    def test_description_album_is_its_first_line_cut_to_length(self) -> None:
+        """A radio station shows the first line of its description, cut to length."""
+        radio = Radio(
+            item_id="r1",
+            provider="test",
+            name="Station",
+            provider_mappings={
+                ProviderMapping(item_id="r1", provider_domain="test", provider_instance="test")
+            },
+        )
+        radio.metadata.description = f"{'Hits ' * 40}\nSecond line"
+        queue = _queue(current_item=_queue_item(media_item=radio))
+
+        media = _derive(queues={PLAYER_ID: queue}).current_media
+
+        assert media is not None
+        assert media.album is not None
+        assert len(media.album) == DESCRIPTION_ALBUM_MAX_LENGTH
+        assert media.album.startswith("Hits Hits")
+        assert media.album.endswith("…")
+
+    def test_stream_description_album_is_its_first_line(self) -> None:
+        """A radio stream without an album shows the first line of its description."""
+        metadata = StreamMetadata(title="Live Track", description="Late night show\nTracklist")
+        item = _queue_item(
+            name="Live Radio",
+            duration=None,
+            streamdetails=StreamDetails(
+                provider="test",
+                item_id="radio_1",
+                audio_format=AudioFormat(),
+                media_type=MediaType.RADIO,
+                stream_metadata=metadata,
+            ),
+        )
+        queue = _queue(current_item=item)
+
+        media = _derive(queues={PLAYER_ID: queue}).current_media
+
+        assert media is not None
+        assert media.album == "Late night show"
 
     def test_queue_item_with_stream_metadata_is_described_by_the_stream(self) -> None:
         """A radio station shows the song its stream reports."""

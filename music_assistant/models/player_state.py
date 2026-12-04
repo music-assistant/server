@@ -61,6 +61,9 @@ POSITION_JUMP_THRESHOLD = 1.0
 # source it hears: a group in a group is as deep as it gets
 FOLLOW_DEPTH_LIMIT = 5
 
+# the longest line of a description that shows as the album of an item without one
+DESCRIPTION_ALBUM_MAX_LENGTH = 100
+
 
 @dataclass(slots=True, kw_only=True)
 class ProtocolSnapshot:
@@ -616,7 +619,9 @@ def queue_item_media(
             media_type=queue_item.media_type,
             title=stream_metadata.title or queue_item.name,
             artist=stream_metadata.artist,
-            album=stream_metadata.album or stream_metadata.description or queue_item.name,
+            album=stream_metadata.album
+            or _description_line(stream_metadata.description)
+            or queue_item.name,
             image_url=image_url,
             duration=stream_metadata.duration or queue_item.duration,
             source_id=queue.queue_id,
@@ -630,11 +635,13 @@ def queue_item_media(
         version = getattr(media_item, "version", None)
         album = getattr(media_item, "album", None)
         podcast = getattr(media_item, "podcast", None)
-        metadata = getattr(media_item, "metadata", None)
-        description = getattr(metadata, "description", None) if metadata else None
-        if description:
-            # descriptions may contain HTML markup; the OSD shows plain text
-            description = html_to_markdown(description)
+        description = None
+        # an audiobook or a radio station has no album, its description takes the album line
+        if media_item.media_type in (MediaType.AUDIOBOOK, MediaType.RADIO):
+            metadata = getattr(media_item, "metadata", None)
+            if metadata and metadata.description:
+                # descriptions may contain HTML markup; the OSD shows plain text
+                description = html_to_markdown(metadata.description)
         image_url = media_item_image_url or item_image_url
         return PlayerMedia(
             uri=str(media_item.uri),
@@ -642,7 +649,7 @@ def queue_item_media(
             title=f"{media_item.name} ({version})" if version else media_item.name,
             # a podcast episode has no artists, the podcast name takes the artist line
             artist=getattr(media_item, "artist_str", None) or (podcast.name if podcast else None),
-            album=album.name if album else None if podcast else description,
+            album=album.name if album else _description_line(description),
             album_artist=getattr(album, "artist_str", None),
             image_url=image_url,
             duration=media_item.duration,
@@ -1287,7 +1294,7 @@ def _session_media(
         media_type=MediaType.AUDIO_SOURCE,
         title=_session_title(session, inputs.source_names.get(source_uri) if source_uri else None),
         artist=metadata.artist if metadata else None,
-        album=(metadata.album or metadata.description) if metadata else None,
+        album=(metadata.album or _description_line(metadata.description)) if metadata else None,
         image_url=image_url,
         palette=_resolved_palette(inputs, image_url),
         duration=metadata.duration if metadata else None,
@@ -1523,3 +1530,13 @@ def _group_volume_muted(state: PlayerState, members: list[PlayerState]) -> bool 
     if any_muted and not any_unmuted:
         return True
     return None
+
+
+def _description_line(description: str | None) -> str | None:
+    """Return the first line of a description, cut to fit the album line of a player."""
+    if not description:
+        return None
+    line = next((line.strip() for line in description.splitlines() if line.strip()), None)
+    if line is None or len(line) <= DESCRIPTION_ALBUM_MAX_LENGTH:
+        return line
+    return f"{line[: DESCRIPTION_ALBUM_MAX_LENGTH - 1].rstrip()}…"
