@@ -60,6 +60,8 @@ const ENTERTAINMENT_CLUSTER = 0xfc01;
 const PROFILE_HA = 0x0104;
 const SEND_UNICAST_HEADER = 23; // <BH8sHHBBBBbBH
 const MAX_ASDU = 100;
+// Largest valid frame: 3-byte header + SendUnicast header + MAX_ASDU. Anything bigger is refused.
+const MAX_FRAME = 3 + 23 + MAX_ASDU;
 const CONFIRM_TIMEOUT_MS = 5000;
 
 // Z-Stack ZNP constants
@@ -111,12 +113,22 @@ export default class HueEntertainmentBridge {
             ({ WebSocketServer } = createRequire(`${process.cwd()}/`)("ws"));
         }
         this.server = http.createServer((req, res) => this.onHttp(req, res));
-        this.wss = new WebSocketServer({ server: this.server });
+        // Every emitter gets an "error" listener: an unhandled "error" event throws, and a
+        // throw here would take the whole Zigbee2MQTT process down.
+        this.wss = new WebSocketServer({ server: this.server, maxPayload: MAX_FRAME });
+        this.wss.on("error", (error) => this.log("error", `server error: ${error?.message ?? error}`));
         this.wss.on("connection", (ws, req) => this.onConnection(ws, req));
-        await new Promise((resolve, reject) => {
-            this.server.once("error", reject);
-            this.server.listen(PORT, HOST, resolve);
-        });
+        try {
+            await new Promise((resolve, reject) => {
+                this.server.once("error", reject);
+                this.server.listen(PORT, HOST, resolve);
+            });
+        } catch (error) {
+            // Clean up and fail start(): Zigbee2MQTT logs a failed extension start and runs on.
+            await this.closeServers();
+            throw new Error(`[hue-entertainment] cannot listen on ${HOST}:${PORT}: ${error?.message ?? error}`);
+        }
+        this.server.on("error", (error) => this.log("error", `server error: ${error?.message ?? error}`));
         this.adapter.on("zclPayload", this.onZclPayload);
         this.controller.on("deviceAnnounce", this.onAnnounce);
         const kind = this.isZStack() ? "Z-Stack (native)" : "generic (experimental)";
@@ -128,9 +140,17 @@ export default class HueEntertainmentBridge {
         this.controller?.removeListener("deviceAnnounce", this.onAnnounce);
         for (const ws of this.clients) ws.terminate();
         this.clients.clear();
-        await new Promise((resolve) => (this.wss ? this.wss.close(() => resolve()) : resolve()));
-        await new Promise((resolve) => (this.server ? this.server.close(() => resolve()) : resolve()));
+        await this.closeServers();
         this.log("info", "stopped");
+    }
+
+    async closeServers() {
+        const wss = this.wss;
+        const server = this.server;
+        this.wss = undefined;
+        this.server = undefined;
+        await new Promise((resolve) => (wss ? wss.close(() => resolve()) : resolve()));
+        await new Promise((resolve) => (server?.listening ? server.close(() => resolve()) : resolve()));
     }
 
     isZStack() {
@@ -175,6 +195,16 @@ export default class HueEntertainmentBridge {
     }
 
     onHttp(req, res) {
+        try {
+            this.handleHttp(req, res);
+        } catch (error) {
+            this.log("debug", `http request failed: ${error?.message ?? error}`);
+            if (!res.headersSent) res.writeHead(500);
+            res.end();
+        }
+    }
+
+    handleHttp(req, res) {
         if (!this.allowed(req)) {
             res.writeHead(403).end();
             return;
@@ -194,19 +224,30 @@ export default class HueEntertainmentBridge {
         }
         this.clients.add(ws);
         this.log("info", `client connected from ${req.socket.remoteAddress}`);
+        // A malformed or oversized frame from the client emits "error" (then "close").
+        ws.on("error", (error) => {
+            this.log("debug", `client error, closing: ${error?.message ?? error}`);
+            ws.terminate();
+        });
         ws.on("close", () => {
             this.clients.delete(ws);
             this.log("info", "client disconnected");
         });
         ws.on("message", (data, isBinary) => {
-            if (isBinary) this.onFrame(ws, Buffer.from(data));
+            if (!isBinary) return;
+            try {
+                this.onFrame(ws, Buffer.from(data));
+            } catch (error) {
+                this.log("debug", `frame dropped: ${error?.message ?? error}`);
+            }
         });
         const hello = Buffer.from([PROTOCOL_VERSION, this.controller ? 0x01 : 0x00]);
         ws.send(Buffer.concat([header(NTF_HELLO, FRAME_NOTIFICATION, 0), hello]));
     }
 
     reply(ws, command, frameType, rid, body) {
-        if (ws.readyState === 1) ws.send(Buffer.concat([header(command, frameType, rid), body]));
+        // send errors (socket gone meanwhile) go to the callback instead of being thrown
+        if (ws.readyState === 1) ws.send(Buffer.concat([header(command, frameType, rid), body]), () => {});
     }
 
     onFrame(ws, data) {
@@ -245,10 +286,12 @@ export default class HueEntertainmentBridge {
         }
         respond(STATUS_OK);
         const apsAck = Boolean(flags & FLAG_APS_ACK);
-        this.transmit(device, nwk, cluster, srcEp, radius, asdu, apsAck).then((status) => {
-            this.reply(ws, NTF_SEND_CONFIRM, FRAME_NOTIFICATION, rid, Buffer.from([status]));
-            if (apsAck) this.reply(ws, NTF_APS_ACK_CONFIRM, FRAME_NOTIFICATION, rid, Buffer.from([status]));
-        });
+        this.transmit(device, nwk, cluster, srcEp, radius, asdu, apsAck)
+            .then((status) => {
+                this.reply(ws, NTF_SEND_CONFIRM, FRAME_NOTIFICATION, rid, Buffer.from([status]));
+                if (apsAck) this.reply(ws, NTF_APS_ACK_CONFIRM, FRAME_NOTIFICATION, rid, Buffer.from([status]));
+            })
+            .catch((error) => this.log("debug", `confirm to client failed: ${error?.message ?? error}`));
     }
 
     async transmit(device, nwk, cluster, srcEp, radius, asdu, apsAck) {
@@ -328,10 +371,27 @@ export default class HueEntertainmentBridge {
     broadcast(command, body) {
         if (!this.clients.size) return;
         const frame = Buffer.concat([header(command, FRAME_NOTIFICATION, 0), body]);
-        for (const ws of this.clients) if (ws.readyState === 1) ws.send(frame);
+        for (const ws of this.clients) if (ws.readyState === 1) ws.send(frame, () => {});
     }
 
+    // Called from herdsman's event emitters: never let an error escape into herdsman.
     onZclPayload(payload) {
+        try {
+            this.forwardZclPayload(payload);
+        } catch (error) {
+            this.log("debug", `zclPayload not forwarded: ${error?.message ?? error}`);
+        }
+    }
+
+    onAnnounce(event) {
+        try {
+            this.forwardAnnounce(event);
+        } catch (error) {
+            this.log("debug", `deviceAnnounce not forwarded: ${error?.message ?? error}`);
+        }
+    }
+
+    forwardZclPayload(payload) {
         if (!this.clients.size || payload.wasBroadcast || payload.endpoint !== HUE_ENDPOINT) return;
         let nwk = payload.address;
         if (typeof nwk !== "number") {
@@ -359,7 +419,7 @@ export default class HueEntertainmentBridge {
         this.broadcast(NTF_RECEIVED_APS, Buffer.concat([meta, data]));
     }
 
-    onAnnounce({ device }) {
+    forwardAnnounce({ device } = {}) {
         if (!device || !this.isHue(device)) return;
         const body = Buffer.alloc(13);
         body.writeUInt16LE(device.networkAddress, 0);
