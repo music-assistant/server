@@ -135,12 +135,12 @@ from music_assistant.controllers.streams.constants import (
     STREAM_SLOT_PLAYBACK_WAIT_TIMEOUT,
     STREAM_SLOT_WAIT_TIMEOUT,
     STREAMDETAILS_INBAND_TITLE_HANDOFF_KEY,
-    STREAMDETAILS_INBAND_TITLE_KEY,
     UNPLAYABLE_TRACK_MATCH_TIMEOUT,
     VOICE_OVER_RAMP,
     BufferMode,
 )
 from music_assistant.controllers.streams.errors import RadioStreamRefusedError
+from music_assistant.controllers.streams.inband_titles import record_inband_title
 from music_assistant.controllers.streams.item_gain import (
     GainStage,
     ItemGain,
@@ -6570,8 +6570,8 @@ class StreamsAudio:
 
         When a provider opts into owning stream_metadata (and stream_title is only
         a derived view of it), writing either from the stream reader would fight the
-        provider. The cleaned in-band title is recorded on StreamDetails.data instead,
-        as the identity signal for the provider callback.
+        provider. The cleaned in-band title goes to StreamDetails.data instead, as the
+        identity signal for the provider callback, once playback reaches it.
 
         :param streamdetails: StreamDetails carrying the stream.
         :param cleaned_title: Cleaned in-band stream title.
@@ -6584,15 +6584,11 @@ class StreamsAudio:
             or not streamdetails.data.get(STREAMDETAILS_INBAND_TITLE_HANDOFF_KEY)
         ):
             return False
-        if streamdetails.data.get(STREAMDETAILS_INBAND_TITLE_KEY) != cleaned_title:
-            # occupancy approximates how far this detection leads audible playback
-            buffer = streamdetails.buffer
+        # the reader is ahead of the listener, the title waits until playback reaches it
+        if position := record_inband_title(streamdetails, cleaned_title):
             self.logger.debug(
-                "In-band stream title: %s (buffer occupancy: %ss)",
-                cleaned_title,
-                buffer.size_seconds if buffer is not None else "unknown",
+                "In-band stream title: %s (at %s of the stream)", cleaned_title, position
             )
-            streamdetails.data[STREAMDETAILS_INBAND_TITLE_KEY] = cleaned_title
         return True
 
     def _parse_icy_metadata(self, meta_data: bytes, streamdetails: StreamDetails) -> None:
