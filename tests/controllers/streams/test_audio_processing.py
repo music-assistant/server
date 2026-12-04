@@ -1840,6 +1840,7 @@ def test_flow_get_stream_continues_a_repeat_call_at_the_current_item(
     controller.mass.player_queues.queue_data.return_value.flow_mode_stream_log = [
         PlayLogEntry("item-1")
     ]
+    controller.mass.players.get_output_protocol.return_value.flow_mode = True
 
     controller.get_stream(
         PlayerMedia(
@@ -1850,7 +1851,7 @@ def test_flow_get_stream_continues_a_repeat_call_at_the_current_item(
             queue_session_id="session-1",
         ),
         _format(ContentType.PCM_F32LE, 48000, 32),
-        force_flow_mode=True,
+        player_id="protocol-1",
     )
 
     controller.mass.player_queues.get_item.assert_called_once_with("queue-1", "item-2")

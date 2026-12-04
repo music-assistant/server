@@ -309,10 +309,6 @@ def _log_not_found(
     return _handle
 
 
-class AbortFlowStream(Exception):
-    """Raised to end a flow response whose session rotated during its setup."""
-
-
 # the probe route answers any origin: a browser on the local network calls it cross-origin
 _INFO_CORS_HEADERS = {
     "Access-Control-Allow-Origin": "*",
@@ -2062,34 +2058,33 @@ class StreamsController(CoreController):
                 # rotated during the setup above: the sweep could not see this
                 # response yet, so it must end itself instead of streaming stale
                 client_disconnected = True
-                raise AbortFlowStream  # noqa: TRY301 - handled by except below
-            # aclosing guarantees the flow stream (and thus the ffmpeg process chain
-            # behind it) is torn down immediately when the player disconnects
-            # mid-stream, instead of lingering until garbage collection finalizes
-            # the abandoned generator.
-            async with aclosing(audio_bytes):
-                async for chunk in audio_bytes:
-                    try:
-                        for part in icy.frame(chunk) if icy else (chunk,):
-                            await write(part)
-                    except (BrokenPipeError, ConnectionResetError, ConnectionError) as err:
-                        # a superseded response is aborted under us and this is
-                        # its normal end
-                        client_disconnected = True
-                        if queue_data.session_id == session_id and not (
-                            player.player and player.player.stop_called
-                        ):
-                            self.logger.info(
-                                "Player %s disconnected from the flow stream of %s - "
-                                "error: %s, sent %d bytes",
-                                player.display_name,
-                                queue.display_name,
-                                err.__class__.__name__,
-                                bytes_sent,
-                            )
-                        break
-        except AbortFlowStream:
-            await audio_bytes.aclose()
+                await audio_bytes.aclose()
+            else:
+                # aclosing guarantees the flow stream (and thus the ffmpeg process chain
+                # behind it) is torn down immediately when the player disconnects
+                # mid-stream, instead of lingering until garbage collection finalizes
+                # the abandoned generator.
+                async with aclosing(audio_bytes):
+                    async for chunk in audio_bytes:
+                        try:
+                            for part in icy.frame(chunk) if icy else (chunk,):
+                                await write(part)
+                        except (BrokenPipeError, ConnectionResetError, ConnectionError) as err:
+                            # a superseded response is aborted under us and this is
+                            # its normal end
+                            client_disconnected = True
+                            if queue_data.session_id == session_id and not (
+                                player.player and player.player.stop_called
+                            ):
+                                self.logger.info(
+                                    "Player %s disconnected from the flow stream of %s - "
+                                    "error: %s, sent %d bytes",
+                                    player.display_name,
+                                    queue.display_name,
+                                    err.__class__.__name__,
+                                    bytes_sent,
+                                )
+                            break
         finally:
             self._active_output_streams -= 1
             if entries := self._open_item_streams.get(queue_id):
@@ -2201,7 +2196,6 @@ class StreamsController(CoreController):
         media: PlayerMedia,
         pcm_format: AudioFormat,
         player_id: str | None = None,
-        force_flow_mode: bool = False,
     ) -> AsyncGenerator[bytes]:
         """
         Get a stream of the given media as raw PCM audio.
@@ -2211,10 +2205,11 @@ class StreamsController(CoreController):
 
         :param media: The PlayerMedia to stream.
         :param pcm_format: The desired output PCM format.
-        :param player_id: The player ID requesting the stream. Used to determine
-            if flow mode should be used based on the player's capabilities.
-        :param force_flow_mode: Force flow mode regardless of player capabilities.
-            Used for multi-client streaming scenarios that require continuous streams.
+        :param player_id: The player (protocol) that plays the stream. Its playback method
+            setting decides whether a queue plays as one continuous (flow) stream, and it sets
+            the crossfade and processing of the stream.
+        :raises AudioError: If the media is a live source session that is no longer the one
+            playing.
         """
         # select audio source
         if media.media_type == MediaType.ANNOUNCEMENT:
@@ -2236,17 +2231,15 @@ class StreamsController(CoreController):
                 session, pcm_format, player_id or session.player_id
             )
         if media.source_id and media.queue_item_id:
-            # Queue stream request - determine flow_mode based on player capabilities
-            # or force it if explicitly requested (e.g., for multi-client streaming)
+            # Queue stream request - flow mode follows the playback method setting
+            # of the protocol
             protocol_player = (
                 self.mass.players.get_output_protocol(player_id) if player_id else None
             )
             queue_id = media.source_id
             queue = self.mass.player_queues.get(queue_id)
             queue_session_id = media.queue_session_id
-            flow_mode = force_flow_mode or (
-                protocol_player is not None and protocol_player.flow_mode
-            )
+            flow_mode = protocol_player is not None and protocol_player.flow_mode
             if media.media_type in (MediaType.RADIO, MediaType.AUDIO_SOURCE):
                 # flow_mode for live/infinite streams is pointless
                 flow_mode = False
@@ -4769,9 +4762,6 @@ class StreamsController(CoreController):
         :param delivery: FILE or HLS.
         """
         if not queue_item.duration or queue_item.extra_attributes.get("playback_speed", 1.0) != 1.0:
-            return False
-        # an overlay is mixed into the stream as it plays, and is made only once
-        if overlay_mixed_in(queue, queue_item, flow_mode=False):
             return False
         # the duration a feed lists for an episode leaves out the ads its host adds: the
         # length to declare is only known once its source told how long its audio is. The
