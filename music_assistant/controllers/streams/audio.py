@@ -6408,9 +6408,15 @@ class StreamsAudio:
         stream_type = streamdetails.stream_type
         if stream_type == StreamType.CUSTOM:
             if streamdetails.media_type == MediaType.AUDIO_SOURCE:
-                audio_source = self._open_audio_source_generator(
-                    streamdetails,
-                    seek_position=seek_position if streamdetails.can_seek else 0,
+                # -readrate paces what ffmpeg puts out, not what it is fed: unpaced, a
+                # producer that writes faster than realtime (librespot's pipe backend) fills
+                # the pipe into ffmpeg with seconds of audio that a skip has to play out.
+                audio_source = realtime_pcm_pacer(
+                    self._open_audio_source_generator(
+                        streamdetails,
+                        seek_position=seek_position if streamdetails.can_seek else 0,
+                    ),
+                    arriving_audio_format(streamdetails),
                 )
             else:
                 # Pin the exact instance: a domain fallback would stream from a sibling

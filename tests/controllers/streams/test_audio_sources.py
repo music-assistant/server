@@ -938,7 +938,7 @@ class TestAudioSourceSilenceKeepalive:
     async def test_custom_audio_source_path_applies_wrapper(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """CUSTOM AudioSources are wrapped using the format their bytes arrive in."""
+        """CUSTOM AudioSources are wrapped and paced using the format their bytes arrive in."""
         decoded_format = _audio_format()
         wrapped_formats: list[AudioFormat] = []
 
@@ -952,9 +952,22 @@ class TestAudioSourceSilenceKeepalive:
             async for chunk in inner:
                 yield chunk
 
+        paced_formats: list[AudioFormat] = []
+
+        async def _pacer(
+            inner: AsyncGenerator[bytes], pcm_format: AudioFormat
+        ) -> AsyncGenerator[bytes]:
+            paced_formats.append(pcm_format)
+            async for chunk in inner:
+                yield chunk
+
         monkeypatch.setattr(
             "music_assistant.controllers.streams.audio.audio_source_silence_keepalive",
             _keepalive,
+        )
+        monkeypatch.setattr(
+            "music_assistant.controllers.streams.audio.realtime_pcm_pacer",
+            _pacer,
         )
         provider = MagicMock()
         provider.available = True
@@ -978,6 +991,8 @@ class TestAudioSourceSilenceKeepalive:
         assert not isinstance(source, str)
         assert [chunk async for chunk in source] == [b"audio"]
         assert wrapped_formats == [decoded_format]
+        # ffmpeg's -readrate does not pace its input, so the source is paced before it
+        assert paced_formats == [decoded_format]
         assert seek_position == 0
         assert extra_input_args == []
 
