@@ -1,0 +1,77 @@
+# Provider proxy
+
+Sends catalog and metadata requests of providers through the Music Assistant provider proxy: a caching proxy, run by the Open Home Foundation, that holds the app-level API keys of the providers. Each install signs in with its own key and spends points of its own budget on cache misses. Requests that carry a user's own login, and everything else, go to the provider directly as before.
+
+The proxy's side of the contract is its `docs/INTERFACE.md`.
+
+## Switch
+
+The controller is active when `PROXY_BASE_URL` in `constants.py` holds the address of the hosted proxy, or when the `MASS_PROVIDER_PROXY_URL` environment variable names one (for developers). There is no config entry: the address decides, and a change takes a restart.
+
+While inactive, the shared http sessions get no middleware, no key is made, nothing is stored and no timer or request is started. `PROXY_BASE_URL` is empty and the routing table `ROUTES` in `routes.py` holds no routes yet, so for now the proxy routes nothing, active or not.
+
+## Package layout
+
+- `controller.py`: `ProviderProxyController`, reachable as `mass.provider_proxy`. Holds the middleware of the shared sessions, decides per answer of the proxy what happens, and keeps the circuit breakers, the budget wait, the counters and the diagnostics.
+- `routes.py`: the routing table, the match of a request against it, and the rewrite of a request to the proxy.
+- `client.py`: the install's account with the proxy: the stored key, its registration and the tokens.
+- `identity.py`: the key itself and the assertions signed with it.
+- `breaker.py`: the circuit breaker.
+- `constants.py`: the switch, timeouts, waits and breaker settings.
+
+## How a request goes through the proxy
+
+`mass.http_session` and `mass.http_session_no_ssl` carry one aiohttp client middleware. It never changes the provider's request. For a request the table names, it sends a separate request to `<proxy>/v1/<route key><path>?<query>` through `mass.http_session` (so the proxy's certificate is always checked) and hands that response to the provider. Path and query keep their exact encoding, minus the app's key parameters; the request carries only the proxy token, `Accept` and `Accept-Language`, so a header the table forgot can never leak a key. To go directly instead, the middleware sends the provider's own request, credentials included.
+
+A response that came through the proxy has the proxy's URL as `resp.url` and in `resp.request_info`. A provider that reads either needs a look before its route is added.
+
+A request goes through the proxy only when all of these hold:
+
+- it is a `GET` or `HEAD` without a body and without a `Range` header;
+- its host (with the port when that is not the default) is one of the route's `hosts`, over http or https;
+- its raw path lies below one of the route's `path_prefixes`; a prefix without a trailing slash matches at a segment boundary, as on the proxy. A route always names its paths, never a whole host: some providers serve audio on their API host;
+- it carries none of the route's `user_credential_headers` or `user_credential_params`;
+- it carries no `Authorization`, `Proxy-Authorization` or `Cookie` header, unless the route lists that header as the app's key in `app_key_headers`. A user's token therefore never reaches the proxy.
+
+## Answers of the proxy
+
+The proxy sets `X-Cache` on every answer that comes from the provider, and on none of its own.
+
+| Answer | What happens |
+| --- | --- |
+| `X-Cache` present (`HIT`, `MISS`, `STALE`, also a relayed 3xx, 4xx or 5xx) | Handed to the provider as if it came directly |
+| 404 without `X-Cache` | The proxy does not serve the route: direct, and the route goes direct for an hour |
+| 400 without `X-Cache` | The request carries something the proxy refuses, a mistake in the table: direct, and the route goes direct until a restart (one warning) |
+| 401, or a 400 naming the `authorization` header | A new token and one more try; refused again: direct |
+| 429 without `X-Cache` | The install's budget is used up: see below |
+| 502 | Direct; counts towards the route's breaker |
+| 503 | Direct |
+| Other 5xx without `X-Cache` | Direct; counts towards the proxy's breaker |
+| Any other answer without `X-Cache` | Direct |
+| No connection or a timeout | Direct; counts towards the proxy's breaker |
+
+The proxy's timeout (`PROXY_TIMEOUT`) bounds how long a slow proxy delays the direct call. The caller's own timeout covers both.
+
+A used-up budget is respected, not bypassed: going directly with a key all installs share would undo what the budget protects. The proxy's `Retry-After` starts a wait. Background work (`RequestPriority.LOW`) gets `RateLimited` with that wait, and during it is refused without a request. A user request still asks the proxy during the wait, because cache hits cost nothing; a 429 raises `RateLimited` for it too, unless the route says its direct call spends no shared key (`direct_spends_shared_key=False`: no key, or the user's own), in which case it goes directly.
+
+Two kinds of circuit breaker stop asking the proxy while it fails, so no request pays a timeout first: one for the proxy as a whole and one per route. Each opens after three failures in a row, then lets one request try after a pause of a minute, which doubles with each failed try up to 15 minutes. A success closes it. Real requests drive them: the proxy's health endpoints are not public.
+
+## Identity
+
+The install's Ed25519 key is made when the first routed request needs a token, never while inactive or while no request is routed. It is stored in `settings.json` at `core/provider_proxy/identity`, next to the (empty) config values of the controller, with the key encrypted like other secrets in the settings:
+
+```json
+{"private_key": "_encrypted_...", "registered_with": "<proxy base URL>", "revoked_by": null}
+```
+
+A missing or unreadable block counts as no identity, so a new key is made. That costs a new registration and the proxy's lower budget for new keys, nothing more, which is why the block needs no migration.
+
+- Registration happens once per key and proxy, a random part of ten minutes after the key is made, so a release does not register every install at once. Until then routed requests go directly. A failed registration is tried again after an hour (or the proxy's longer `Retry-After`) plus a random part of half an hour.
+- The token lives in memory only and is renewed a minute before it expires; concurrent requests share one token request.
+- `/token` answering "not registered" registers the same key again at once. "Not allowed" means the proxy revoked the key: that is stored, and requests go directly from then on, also after a restart, until another proxy address is used. Any other refusal pauses token requests for the proxy's `Retry-After`, or 15 minutes.
+
+The controller logs neither the key, the token nor the proxy's address, and the diagnostics report holds none of them.
+
+## Diagnostics
+
+The `core.provider_proxy` section of the diagnostics report shows whether the proxy is active, whether the default address is used, whether the key is registered or revoked, whether a token is held, the breakers and the budget wait, and per route whether it is refused or not served and its counters: the `X-Cache` answers (`hit`, `miss`, `stale`), `budget_limited`, and `fallback_<reason>` for each request that went directly. The counters start over at each restart.

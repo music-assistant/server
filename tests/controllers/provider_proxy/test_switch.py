@@ -1,0 +1,64 @@
+"""The switch: an inactive proxy does nothing, an active one with an empty table routes nothing."""
+
+from __future__ import annotations
+
+import json
+from typing import TYPE_CHECKING
+
+from aiohttp.test_utils import TestServer
+
+from music_assistant.controllers.provider_proxy import routes
+from music_assistant.controllers.provider_proxy.constants import PROXY_URL_ENV
+from music_assistant.testing import full_mass_context
+
+from .conftest import DIRECT_BODY, FakeProvider, FakeProxy, make_route
+
+if TYPE_CHECKING:
+    import pathlib
+
+    import pytest
+
+
+async def test_inactive_is_inert(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Without a proxy address the sessions get no middleware and nothing is stored."""
+    monkeypatch.delenv(PROXY_URL_ENV, raising=False)
+    provider = FakeProvider()
+    async with TestServer(provider.app) as provider_server:
+        # even a route for the provider leaves its requests alone
+        monkeypatch.setattr(routes, "ROUTES", (make_route(provider_server),))
+        async with full_mass_context(tmp_path) as mass:
+            assert mass.http_session._middlewares == ()
+            assert mass.http_session_no_ssl._middlewares == ()
+            async with mass.http_session.get(provider_server.make_url("/api/get")) as resp:
+                assert await resp.json() == DIRECT_BODY
+            assert mass.config.get("core/provider_proxy") is None
+            assert not [task_id for task_id in mass._tracked_timers if "provider_proxy" in task_id]
+            assert await mass.provider_proxy.get_diagnostics() == {"active": False}
+    settings = json.loads((tmp_path / "data" / "settings.json").read_text())
+    assert "provider_proxy" not in settings["core"]
+
+
+async def test_active_with_empty_table_routes_nothing(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With a proxy address but no routes, every request goes directly and no key is made."""
+    proxy, provider = FakeProxy(), FakeProvider()
+    async with TestServer(proxy.app) as proxy_server, TestServer(provider.app) as provider_server:
+        monkeypatch.setenv(PROXY_URL_ENV, str(proxy_server.make_url("/")))
+        async with full_mass_context(tmp_path) as mass:
+            middlewares = mass.provider_proxy.session_middlewares
+            assert middlewares
+            assert mass.http_session._middlewares == middlewares
+            assert mass.http_session_no_ssl._middlewares == middlewares
+            for session in (mass.http_session, mass.http_session_no_ssl):
+                async with session.get(provider_server.make_url("/api/get")) as resp:
+                    assert await resp.json() == DIRECT_BODY
+            assert mass.config.get("core/provider_proxy") is None
+            diagnostics = await mass.provider_proxy.get_diagnostics()
+            assert diagnostics["active"] is True
+            assert diagnostics["registered"] is False
+            assert diagnostics["routes"] == {}
+    assert proxy.registrations == []
+    assert proxy.token_requests == []
+    assert proxy.requests == []
+    assert len(provider.requests) == 2

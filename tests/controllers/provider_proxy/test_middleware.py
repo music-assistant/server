@@ -1,0 +1,405 @@
+"""The middleware: which requests go through the proxy, and what each answer of the proxy does."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+from typing import TYPE_CHECKING, Any
+
+import aiohttp
+import pytest
+from music_assistant_models.errors import RateLimited
+from yarl import URL
+
+from music_assistant.controllers.provider_proxy import controller, routes
+from music_assistant.helpers.throttle_retry import RequestPriority, request_priority
+
+from .conftest import DIRECT_BODY, PROXIED_BODY, Answer, make_route
+
+if TYPE_CHECKING:
+    from .conftest import ManualClock, Rig
+
+# the proxy's own refusals carry no X-Cache header
+SHARED_404 = Answer(404, {}, {"statusCode": 404, "message": "Unknown provider"})
+BUDGET_429 = Answer(
+    429,
+    {"Retry-After": "120"},
+    {"statusCode": 429, "error": "Too Many Requests", "message": "Request budget exhausted"},
+)
+
+
+@pytest.fixture
+async def registered(rig: Rig) -> Rig:
+    """Return the rig with the controller's key registered."""
+    await rig.register()
+    return rig
+
+
+# the response of the proxy is handed to the caller as its own
+
+
+async def test_served(registered: Rig) -> None:
+    """A served request returns the proxy's answer with the app's key and the rest stripped."""
+    rig = registered
+    url = URL(f"{rig.url('/api/get')}?q=a%2Fb+c&api_key=secret&n=1", encoded=True)
+    headers = {
+        "X-Api-Key": "secret",
+        "Accept": "application/json",
+        "Accept-Language": "nl-NL",
+        "X-Other": "kept-direct",
+    }
+    async with rig.mass.http_session.get(url, headers=headers) as resp:
+        assert resp.status == 200
+        assert await resp.json() == PROXIED_BODY
+    [seen] = rig.proxy.requests
+    assert seen.raw_path == "/v1/test/api/get?q=a%2Fb+c&n=1"
+    assert seen.headers["Authorization"] == "Bearer token-1"
+    assert seen.headers["Accept"] == "application/json"
+    assert seen.headers["Accept-Language"] == "nl-NL"
+    assert "X-Api-Key" not in seen.headers
+    assert "X-Other" not in seen.headers
+    assert rig.provider.requests == []
+    assert rig.counters() == {"miss": 1}
+
+
+async def test_served_releases_the_connection(registered: Rig) -> None:
+    """The handed-over response frees its connection, read or not, with or without a context."""
+    rig = registered
+    for _ in range(3):
+        async with asyncio.timeout(2), rig.mass.http_session.get(rig.url("/api/get")):
+            pass
+        async with asyncio.timeout(2):
+            resp = await rig.mass.http_session.get(rig.url("/api/get"))
+            await resp.read()
+            resp.release()
+    assert len(rig.proxy.requests) == 6
+
+
+async def test_relative_redirect_follows_against_the_provider(registered: Rig) -> None:
+    """A relayed redirect with a relative Location is followed against the provider's URL."""
+    rig = registered
+    rig.proxy.answers.append(Answer(302, {"X-Cache": "MISS", "Location": "/api/moved"}, None))
+    assert await rig.get_json("/api/get") == PROXIED_BODY
+    assert [seen.raw_path for seen in rig.proxy.requests] == [
+        "/v1/test/api/get",
+        "/v1/test/api/moved",
+    ]
+    assert rig.provider.requests == []
+
+
+async def test_raise_for_status_on_relayed_error(registered: Rig) -> None:
+    """raise_for_status applies to a relayed error, and its connection is freed."""
+    rig = registered
+    for _ in range(2):
+        rig.proxy.answers.append(Answer(404, {"X-Cache": "MISS"}, {"error": "not found"}))
+        with pytest.raises(aiohttp.ClientResponseError) as err:
+            async with (
+                asyncio.timeout(2),
+                rig.mass.http_session.get(rig.url("/api/get"), raise_for_status=True),
+            ):
+                pass
+        assert err.value.status == 404
+    assert rig.provider.requests == []
+
+
+async def test_head(registered: Rig) -> None:
+    """A HEAD request goes through the proxy as a HEAD."""
+    rig = registered
+    async with rig.mass.http_session.head(rig.url("/api/get")) as resp:
+        assert resp.status == 200
+    assert rig.proxy.requests[0].method == "HEAD"
+
+
+async def test_proxy_leg_uses_the_verified_session(registered: Rig) -> None:
+    """A request on the session without certificate checks reaches the proxy through the other."""
+    rig = registered
+    sent: dict[str, list[str]] = {"verified": [], "no_ssl": []}
+
+    def recorder(name: str) -> aiohttp.TraceConfig:
+        async def on_request_start(_session: Any, _ctx: Any, params: Any) -> None:
+            sent[name].append(params.url.path)
+
+        trace = aiohttp.TraceConfig()
+        trace.on_request_start.append(on_request_start)
+        trace.freeze()
+        return trace
+
+    rig.mass.http_session._trace_configs.append(recorder("verified"))
+    rig.mass.http_session_no_ssl._trace_configs.append(recorder("no_ssl"))
+    async with rig.mass.http_session_no_ssl.get(rig.url("/api/get")) as resp:
+        assert await resp.json() == PROXIED_BODY
+    assert sent == {"verified": ["/token", "/v1/test/api/get"], "no_ssl": ["/api/get"]}
+
+
+async def test_caller_timeout_ends_the_request(registered: Rig) -> None:
+    """The caller's own timeout covers the proxy, and raises instead of going directly."""
+    rig = registered
+    rig.proxy.answers.append(Answer(delay=0.5))
+    with pytest.raises(TimeoutError):
+        await rig.get_json("/api/get", timeout=aiohttp.ClientTimeout(total=0.1))
+    assert rig.provider.requests == []
+
+
+# requests that stay direct
+
+
+@pytest.mark.parametrize(
+    ("method", "path", "kwargs"),
+    [
+        ("GET", "/other", {}),
+        ("GET", "/api", {}),
+        ("POST", "/api/get", {}),
+        ("GET", "/api/get", {"data": b"body"}),
+        ("GET", "/api/get", {"headers": {"Range": "bytes=0-"}}),
+        ("GET", "/api/get", {"headers": {"client_key": "personal"}}),
+        ("GET", "/api/get?user_token=personal", {}),
+        ("GET", "/api/get", {"headers": {"Authorization": "Bearer user"}}),
+        ("GET", "/api/get", {"headers": {"Cookie": "session=user"}}),
+    ],
+)
+async def test_stays_direct(
+    registered: Rig, method: str, path: str, kwargs: dict[str, Any]
+) -> None:
+    """A request the table does not name, or one that carries a credential, stays direct."""
+    rig = registered
+    async with rig.mass.http_session.request(method, rig.url(path), **kwargs) as resp:
+        assert await resp.json() == DIRECT_BODY
+    assert rig.proxy.requests == []
+    assert rig.counters() == {}
+
+
+async def test_prefix_matches_whole_segments(
+    registered: Rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A prefix without a trailing slash matches itself and below, not a longer segment."""
+    rig = registered
+    monkeypatch.setattr(
+        routes, "ROUTES", (make_route(rig.provider_server, path_prefixes=("/api/get",)),)
+    )
+    assert await rig.get_json("/api/getx") == DIRECT_BODY
+    assert await rig.get_json("/api/get") == PROXIED_BODY
+    assert await rig.get_json("/api/get/1") == PROXIED_BODY
+    assert len(rig.proxy.requests) == 2
+
+
+async def test_app_key_in_authorization_is_replaced(
+    registered: Rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An Authorization header the route names as the app's key goes through, replaced."""
+    rig = registered
+    monkeypatch.setattr(
+        routes,
+        "ROUTES",
+        (make_route(rig.provider_server, app_key_headers=frozenset({"authorization"})),),
+    )
+    headers = {"Authorization": "Bearer app-key"}
+    assert await rig.get_json("/api/get", headers=headers) == PROXIED_BODY
+    assert rig.proxy.requests[0].headers["Authorization"] == "Bearer token-1"
+
+
+async def test_not_registered_goes_direct(rig: Rig) -> None:
+    """Until the key is registered, a routed request goes directly."""
+    assert await rig.get_json("/api/get") == DIRECT_BODY
+    assert rig.proxy.requests == []
+    assert rig.counters() == {"fallback_not_registered": 1}
+
+
+# answers of the proxy
+
+
+@pytest.mark.parametrize(
+    ("answer", "counter"),
+    [
+        (Answer(headers={"X-Cache": "HIT"}), "hit"),
+        (Answer(headers={"X-Cache": "STALE", "Age": "999999"}), "stale"),
+        (Answer(404, {"X-Cache": "MISS"}, {"error": "not found"}), "miss"),
+        (Answer(429, {"X-Cache": "MISS"}, {"error": "slow down"}), "miss"),
+        (Answer(500, {"X-Cache": "MISS"}, {"error": "Upstream request failed"}), "miss"),
+    ],
+)
+async def test_provider_answers_are_handed_over(
+    registered: Rig, answer: Answer, counter: str
+) -> None:
+    """Every answer that carries X-Cache is the provider's, and reaches the caller as it is."""
+    rig = registered
+    rig.proxy.answers.append(answer)
+    async with rig.mass.http_session.get(rig.url("/api/get")) as resp:
+        assert resp.status == answer.status
+        assert await resp.json() == answer.body
+    assert rig.provider.requests == []
+    assert rig.counters() == {counter: 1}
+
+
+async def test_shared_404_is_not_served_for_an_hour(registered: Rig, clock: ManualClock) -> None:
+    """The proxy's own 404 sends the request directly, and the next ones without asking."""
+    rig = registered
+    rig.proxy.answers.append(SHARED_404)
+    assert await rig.get_json("/api/get") == DIRECT_BODY
+    assert await rig.get_json("/api/get") == DIRECT_BODY
+    assert len(rig.proxy.requests) == 1
+    assert len(rig.provider.requests) == 2
+    assert rig.counters() == {"fallback_not_served": 2}
+    clock.now += 3601
+    assert await rig.get_json("/api/get") == PROXIED_BODY
+
+
+async def test_proxy_400_refuses_the_route(
+    registered: Rig, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The proxy's own 400 is a mistake in the table: the route goes direct until a restart."""
+    rig = registered
+    rig.proxy.answers.append(Answer(400, {}, {"message": "Remove: header 'x-api-key'"}))
+    with caplog.at_level(logging.WARNING):
+        assert await rig.get_json("/api/get") == DIRECT_BODY
+        assert await rig.get_json("/api/get") == DIRECT_BODY
+    assert len(rig.proxy.requests) == 1
+    assert rig.counters() == {"fallback_refused": 2}
+    assert len([rec for rec in caplog.records if "refused a request of test" in rec.message]) == 1
+
+
+@pytest.mark.parametrize(
+    "refusal",
+    [
+        Answer(401, {"WWW-Authenticate": 'Bearer error="invalid_token"'}, {"message": "expired"}),
+        Answer(400, {}, {"message": "Remove: header 'authorization'"}),
+    ],
+)
+async def test_refused_token_is_renewed_once(registered: Rig, refusal: Answer) -> None:
+    """A refused token is replaced by a new one, and the request tried once more."""
+    rig = registered
+    rig.proxy.answers.append(refusal)
+    assert await rig.get_json("/api/get") == PROXIED_BODY
+    assert [seen.headers["Authorization"] for seen in rig.proxy.requests] == [
+        "Bearer token-1",
+        "Bearer token-2",
+    ]
+    assert rig.provider.requests == []
+
+
+async def test_second_refused_token_goes_direct(registered: Rig) -> None:
+    """When the new token is refused too, the request goes directly."""
+    rig = registered
+    rig.proxy.answers.extend([Answer(401, {}, {}), Answer(401, {}, {})])
+    assert await rig.get_json("/api/get") == DIRECT_BODY
+    assert len(rig.proxy.requests) == 2
+    assert rig.counters() == {"fallback_unauthorized": 1}
+
+
+async def test_budget_429_background_waits(registered: Rig) -> None:
+    """Background work raises RateLimited, and during the wait is refused without a request."""
+    rig = registered
+    rig.proxy.answers.append(BUDGET_429)
+    with request_priority(RequestPriority.LOW):
+        with pytest.raises(RateLimited) as err:
+            await rig.get_json("/api/get")
+        assert err.value.backoff_time == 120
+        with pytest.raises(RateLimited) as err:
+            await rig.get_json("/api/get")
+        assert 0 < err.value.backoff_time <= 120
+    assert len(rig.proxy.requests) == 1
+    assert rig.provider.requests == []
+    assert rig.counters() == {"budget_limited": 2}
+
+
+async def test_budget_429_user_request_with_shared_key_waits(registered: Rig) -> None:
+    """A user request whose direct call spends a shared key raises RateLimited too."""
+    rig = registered
+    rig.proxy.answers.append(BUDGET_429)
+    with pytest.raises(RateLimited):
+        await rig.get_json("/api/get")
+    assert rig.provider.requests == []
+    # a user request keeps asking the proxy while the budget is used up: hits stay free
+    rig.proxy.answers.append(Answer(headers={"X-Cache": "HIT"}))
+    assert await rig.get_json("/api/get") == PROXIED_BODY
+    assert len(rig.proxy.requests) == 2
+
+
+async def test_budget_429_user_request_without_shared_key_goes_direct(
+    registered: Rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A user request whose direct call spends no shared key goes directly."""
+    rig = registered
+    route = make_route(rig.provider_server, direct_spends_shared_key=False)
+    monkeypatch.setattr(routes, "ROUTES", (route,))
+    rig.proxy.answers.append(BUDGET_429)
+    assert await rig.get_json("/api/get") == DIRECT_BODY
+    assert rig.counters() == {"fallback_budget": 1}
+    # background work of the same route still waits
+    with request_priority(RequestPriority.LOW), pytest.raises(RateLimited):
+        await rig.get_json("/api/get")
+    assert len(rig.proxy.requests) == 1
+
+
+async def test_budget_wait_ends(registered: Rig, clock: ManualClock) -> None:
+    """Background work goes to the proxy again once the wait is over."""
+    rig = registered
+    rig.proxy.answers.append(BUDGET_429)
+    with request_priority(RequestPriority.LOW):
+        with pytest.raises(RateLimited):
+            await rig.get_json("/api/get")
+        clock.now += 121
+        assert await rig.get_json("/api/get") == PROXIED_BODY
+
+
+async def test_502_opens_the_route_breaker(registered: Rig, clock: ManualClock) -> None:
+    """A 502 goes direct; three in a row stop asking the proxy for the route until a pause ends."""
+    rig = registered
+    rig.proxy.default_answer = Answer(502, {}, {"error": "Upstream request failed"})
+    for _ in range(4):
+        assert await rig.get_json("/api/get") == DIRECT_BODY
+    assert len(rig.proxy.requests) == 3
+    assert rig.counters() == {"fallback_proxy_error": 3, "fallback_breaker_open": 1}
+    # the global breaker stays closed: the proxy itself answers
+    assert not rig.controller._breaker.is_open
+    clock.now += 61
+    rig.proxy.default_answer = Answer()
+    assert await rig.get_json("/api/get") == PROXIED_BODY
+    assert not rig.controller._route_breakers["test"].is_open
+
+
+async def test_503_goes_direct_without_breaker(registered: Rig) -> None:
+    """A 503 goes direct each time, and opens no breaker."""
+    rig = registered
+    rig.proxy.default_answer = Answer(503, {"Retry-After": "1"}, {"error": "Not served; retry"})
+    for _ in range(4):
+        assert await rig.get_json("/api/get") == DIRECT_BODY
+    assert len(rig.proxy.requests) == 4
+    assert rig.counters() == {"fallback_proxy_error": 4}
+
+
+async def test_proxy_timeout_goes_direct(registered: Rig, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A proxy slower than its own timeout is passed by, within the caller's timeout."""
+    rig = registered
+    monkeypatch.setattr(controller, "PROXY_TIMEOUT", aiohttp.ClientTimeout(total=0.1))
+    rig.proxy.answers.append(Answer(delay=0.5))
+    assert await rig.get_json("/api/get", timeout=aiohttp.ClientTimeout(total=5)) == DIRECT_BODY
+    assert rig.counters() == {"fallback_unreachable": 1}
+
+
+async def test_unreachable_proxy_opens_the_breaker(registered: Rig, clock: ManualClock) -> None:
+    """An unreachable proxy is passed by; three failures stop asking it until a pause ends."""
+    rig = registered
+    # a valid token is held, so only the provider requests fail
+    assert await rig.get_json("/api/get") == PROXIED_BODY
+    await rig.proxy_server.close()
+    for _ in range(4):
+        assert await rig.get_json("/api/get") == DIRECT_BODY
+    assert rig.counters() == {
+        "miss": 1,
+        "fallback_unreachable": 3,
+        "fallback_breaker_open": 1,
+    }
+    assert rig.controller._breaker.is_open
+    # once the pause is over one request tries the proxy again, and a failure doubles the pause
+    clock.now += 61
+    assert await rig.get_json("/api/get") == DIRECT_BODY
+    assert rig.controller._breaker.seconds_left == 120
+
+
+async def test_unreachable_token_endpoint_counts_as_failure(rig: Rig) -> None:
+    """A token request that cannot reach the proxy counts towards its breaker."""
+    await rig.register()
+    await rig.proxy_server.close()
+    for _ in range(4):
+        assert await rig.get_json("/api/get") == DIRECT_BODY
+    assert rig.counters() == {"fallback_unreachable": 3, "fallback_breaker_open": 1}

@@ -94,6 +94,7 @@ from music_assistant.controllers.metadata import MetaDataController
 from music_assistant.controllers.music import MusicController
 from music_assistant.controllers.player_queues import PlayerQueuesController
 from music_assistant.controllers.players import PlayerController
+from music_assistant.controllers.provider_proxy import ProviderProxyController
 from music_assistant.controllers.statistics import StatisticsController
 from music_assistant.controllers.storage import StorageController
 from music_assistant.controllers.streams import StreamsController
@@ -289,6 +290,7 @@ class MusicAssistant:
     storage: StorageController
     community_catalog: CommunityCatalogController
     ai: AIController
+    provider_proxy: ProviderProxyController
     # the clock every audio timeline runs on (Sendspin, slimproto and AirPlay)
     timeline_clock: TimelineClock
 
@@ -398,6 +400,7 @@ class MusicAssistant:
             tg.create_task(setup_controller(self.storage))
             tg.create_task(setup_controller(self.community_catalog))
             tg.create_task(setup_controller(self.ai))
+            tg.create_task(setup_controller(self.provider_proxy))
 
         for controller_name in (
             "cache",
@@ -561,7 +564,9 @@ class MusicAssistant:
         NOTE: May only be called from the event loop.
         """
         if self._http_session is None:
-            self._http_session = create_clientsession(self, verify_ssl=True)
+            self._http_session = create_clientsession(
+                self, verify_ssl=True, middlewares=self.provider_proxy.session_middlewares
+            )
         return self._http_session
 
     @property
@@ -572,7 +577,9 @@ class MusicAssistant:
         NOTE: May only be called from the event loop thread.
         """
         if self._http_session_no_ssl is None:
-            self._http_session_no_ssl = create_clientsession(self, verify_ssl=False)
+            self._http_session_no_ssl = create_clientsession(
+                self, verify_ssl=False, middlewares=self.provider_proxy.session_middlewares
+            )
         return self._http_session_no_ssl
 
     @api_command("info")
@@ -1556,6 +1563,8 @@ class MusicAssistant:
 
     async def _load_core_controllers(self) -> None:
         """Instantiate the core controllers and register their manifests and icons."""
+        # first, as the shared http sessions take their middlewares from it
+        self.provider_proxy = ProviderProxyController(self)
         self.cache = CacheController(self)
         self.tasks = TasksController(self)
         self.webserver = WebserverController(self)

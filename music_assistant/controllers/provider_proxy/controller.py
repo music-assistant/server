@@ -1,0 +1,284 @@
+"""Sends the catalog and metadata requests the routing table names through the provider proxy."""
+
+from __future__ import annotations
+
+import math
+import os
+from collections import Counter, defaultdict
+from time import monotonic
+from typing import TYPE_CHECKING, NoReturn
+
+from aiohttp import ClientError, hdrs
+from music_assistant_models.errors import RateLimited
+
+from music_assistant.helpers.throttle_retry import (
+    MAX_RETRY_AFTER,
+    RequestPriority,
+    current_priority,
+    parse_retry_after,
+)
+from music_assistant.models.core_controller import CoreController
+
+from . import routes
+from .breaker import CircuitBreaker
+from .client import ProxyClient, ProxyUnavailableError
+from .constants import (
+    DEFAULT_RETRY_AFTER,
+    DOMAIN,
+    NOT_SERVED_WAIT,
+    PROXY_BASE_URL,
+    PROXY_TIMEOUT,
+    PROXY_URL_ENV,
+    X_CACHE,
+)
+
+if TYPE_CHECKING:
+    from aiohttp import ClientHandlerType, ClientMiddlewareType, ClientRequest, ClientResponse
+    from multidict import CIMultiDictProxy
+    from music_assistant_models.config_entries import CoreConfig
+    from yarl import URL
+
+    from music_assistant.helpers.json import SerializableType
+    from music_assistant.mass import MusicAssistant
+
+
+class ProviderProxyController(CoreController):
+    """
+    Sends the catalog and metadata requests the routing table names through the provider proxy.
+
+    It is active once the hosted proxy's address is set, or a developer names a proxy in the
+    MASS_PROVIDER_PROXY_URL environment variable; while inactive it does nothing at all.
+    """
+
+    domain: str = DOMAIN
+
+    def __init__(self, mass: MusicAssistant) -> None:
+        """Initialize the provider proxy controller."""
+        super().__init__(mass)
+        self.manifest.name = "Provider proxy"
+        self.manifest.description = (
+            "Sends catalog and metadata requests through the Music Assistant provider proxy."
+        )
+        self._base_url = (os.environ.get(PROXY_URL_ENV) or PROXY_BASE_URL).rstrip("/")
+        self._client = ProxyClient(mass, self._base_url, self.logger)
+        self._breaker = CircuitBreaker()
+        self._route_breakers: defaultdict[str, CircuitBreaker] = defaultdict(CircuitBreaker)
+        # monotonic time until which the proxy budget of this install is used up
+        self._budget_wait_until = 0.0
+        # by route key: until when the proxy does not serve it, and whether the proxy refused it
+        self._not_served_until: dict[str, float] = {}
+        self._refused_routes: set[str] = set()
+        self._counters: defaultdict[str, Counter[str]] = defaultdict(Counter)
+
+    @property
+    def session_middlewares(self) -> tuple[ClientMiddlewareType, ...]:
+        """Return the middlewares of the shared http sessions: none while the proxy is inactive."""
+        return (self._middleware,) if self._base_url else ()
+
+    async def setup(self, config: CoreConfig) -> None:
+        """Log whether the proxy is active."""
+        if self._base_url:
+            self.logger.info(
+                "Provider proxy active (%s)",
+                PROXY_URL_ENV if os.environ.get(PROXY_URL_ENV) else "default address",
+            )
+
+    async def get_diagnostics(self) -> dict[str, SerializableType]:
+        """Return the state of the provider proxy, without its address, key or token."""
+        if not self._base_url:
+            return {"active": False}
+        return {
+            "active": True,
+            "default_address": self._base_url == PROXY_BASE_URL.rstrip("/"),
+            "registered": self._client.registered,
+            "revoked": self._client.revoked,
+            "token_valid": self._client.token_valid,
+            "breaker_open_s": self._breaker.seconds_left if self._breaker.is_open else None,
+            "budget_wait_s": max(0, math.ceil(self._budget_wait_until - monotonic())),
+            "routes": {
+                route.key: {
+                    "refused": route.key in self._refused_routes,
+                    "not_served_s": max(
+                        0, math.ceil(self._not_served_until.get(route.key, 0) - monotonic())
+                    ),
+                    "breaker_open_s": (
+                        self._route_breakers[route.key].seconds_left
+                        if self._route_breakers[route.key].is_open
+                        else None
+                    ),
+                    "counters": dict(self._counters[route.key]),
+                }
+                for route in routes.ROUTES
+            },
+        }
+
+    async def _middleware(self, req: ClientRequest, handler: ClientHandlerType) -> ClientResponse:
+        """Send a request the routing table names through the proxy, any other directly."""
+        if (route := routes.match_route(routes.ROUTES, req)) is None:
+            return await handler(req)
+        try:
+            return await self._send_via_proxy(req, route)
+        except ProxyUnavailableError as err:
+            self._counters[route.key][f"fallback_{err.reason}"] += 1
+            # the provider's own request, untouched, with its own credentials
+            return await handler(req)
+
+    async def _send_via_proxy(self, req: ClientRequest, route: routes.Route) -> ClientResponse:
+        """
+        Return the provider's answer through the proxy.
+
+        :raises ProxyUnavailableError: The request goes directly to the provider instead.
+        :raises RateLimited: The proxy budget is used up and the request has to wait.
+        """
+        self._check_usable(route)
+        url = routes.proxied_url(self._base_url, route, req.url)
+        rejected_token: str | None = None
+        while True:
+            token = await self._get_token(rejected_token)
+            started = monotonic()
+            resp = await self._request(req.method, url, routes.proxied_headers(req.headers, token))
+            if X_CACHE in resp.headers and resp.status not in (502, 503):
+                if self._route_breakers[route.key].record_success():
+                    self.logger.info("The provider proxy serves %s again", route.key)
+                self._counters[route.key][resp.headers[X_CACHE].lower()] += 1
+                self.logger.debug(
+                    "%s %s through the proxy: %s %s in %d ms",
+                    route.key,
+                    req.url.path,
+                    resp.status,
+                    resp.headers[X_CACHE],
+                    (monotonic() - started) * 1000,
+                )
+                return resp
+            refusal = await self._read_refusal(resp)
+            # a token the proxy no longer accepts, or one of an issuer it no longer is
+            if resp.status == 401 or (resp.status == 400 and b"'authorization'" in refusal):
+                if rejected_token is None:
+                    rejected_token = token
+                    continue
+                self._record_failure()
+                raise ProxyUnavailableError("unauthorized")
+            self._handle_refusal(route, resp.status, resp.headers)
+
+    def _check_usable(self, route: routes.Route) -> None:
+        """
+        Check whether a request of the route may go to the proxy now.
+
+        :raises ProxyUnavailableError: The request goes directly to the provider instead.
+        :raises RateLimited: The proxy budget is used up and the request is background work.
+        """
+        budget_wait = self._budget_wait_until - monotonic()
+        if budget_wait > 0 and current_priority() is RequestPriority.LOW:
+            self._counters[route.key]["budget_limited"] += 1
+            raise RateLimited(
+                "The provider proxy budget is used up", backoff_time=math.ceil(budget_wait)
+            )
+        if route.key in self._refused_routes:
+            raise ProxyUnavailableError("refused")
+        if self._not_served_until.get(route.key, 0) > monotonic():
+            raise ProxyUnavailableError("not_served")
+        if not self._breaker.allows() or not self._route_breakers[route.key].allows():
+            raise ProxyUnavailableError("breaker_open")
+
+    async def _get_token(self, rejected_token: str | None) -> str:
+        """Return a proxy token; an unreachable proxy counts as a failure of the proxy."""
+        try:
+            return await self._client.get_token(rejected_token)
+        except ProxyUnavailableError as err:
+            if err.reason == "unreachable":
+                self._record_failure()
+            raise
+
+    async def _request(self, method: str, url: URL, headers: dict[str, str]) -> ClientResponse:
+        """Send a request to the proxy, through the session that verifies its certificate."""
+        try:
+            resp = await self.mass.http_session.request(
+                method,
+                url,
+                headers=headers,
+                allow_redirects=False,
+                timeout=PROXY_TIMEOUT,
+                middlewares=(),
+            )
+        except (ClientError, TimeoutError) as err:
+            self._record_failure()
+            raise ProxyUnavailableError("unreachable") from err
+        if self._breaker.record_success():
+            self.logger.info("The provider proxy works again")
+        return resp
+
+    async def _read_refusal(self, resp: ClientResponse) -> bytes:
+        """
+        Read an answer of the proxy itself, so its connection can be used again.
+
+        :raises ProxyUnavailableError: The connection broke while reading.
+        """
+        try:
+            return await resp.read()
+        except (ClientError, TimeoutError) as err:
+            self._record_failure()
+            raise ProxyUnavailableError("unreachable") from err
+        finally:
+            resp.release()
+
+    def _handle_refusal(
+        self, route: routes.Route, status: int, headers: CIMultiDictProxy[str]
+    ) -> NoReturn:
+        """
+        Act on an answer of the proxy itself rather than of the provider.
+
+        :raises ProxyUnavailableError: The request goes directly to the provider instead.
+        :raises RateLimited: The proxy budget is used up and the request has to wait.
+        """
+        if status == 429:
+            self._wait_for_budget(route, headers)
+        if status == 400:
+            # the request carries something the proxy refuses: a mistake in the routing table
+            self._refused_routes.add(route.key)
+            self.logger.warning(
+                "The provider proxy refused a request of %s, its requests go directly "
+                "to the provider until the server restarts",
+                route.key,
+            )
+            raise ProxyUnavailableError("refused")
+        if status == 404:
+            # this proxy does not serve the provider or the path
+            self._not_served_until[route.key] = monotonic() + NOT_SERVED_WAIT
+            self.logger.debug("The provider proxy does not serve %s", route.key)
+            raise ProxyUnavailableError("not_served")
+        if status == 502:
+            # the provider fails behind the proxy, or the proxy's own key for it does
+            if self._route_breakers[route.key].record_failure():
+                self.logger.warning(
+                    "The provider proxy fails for %s, its requests go directly to the provider",
+                    route.key,
+                )
+        elif status >= 500 and status != 503:
+            self._record_failure()
+        raise ProxyUnavailableError("proxy_error")
+
+    def _wait_for_budget(self, route: routes.Route, headers: CIMultiDictProxy[str]) -> NoReturn:
+        """
+        Wait out a used-up proxy budget: background work waits, a user request may go directly.
+
+        :raises ProxyUnavailableError: A user request whose direct call spends no shared key.
+        :raises RateLimited: Any other request.
+        """
+        retry_after = min(parse_retry_after(headers.get(hdrs.RETRY_AFTER)), MAX_RETRY_AFTER)
+        wait = retry_after or DEFAULT_RETRY_AFTER
+        if self._budget_wait_until <= monotonic():
+            self.logger.warning(
+                "The provider proxy budget of this server is used up for %s seconds", wait
+            )
+        self._budget_wait_until = monotonic() + wait
+        if not route.direct_spends_shared_key and current_priority() is not RequestPriority.LOW:
+            raise ProxyUnavailableError("budget")
+        self._counters[route.key]["budget_limited"] += 1
+        raise RateLimited("The provider proxy budget is used up", backoff_time=wait)
+
+    def _record_failure(self) -> None:
+        """Count a failure of the proxy as a whole."""
+        if self._breaker.record_failure():
+            self.logger.warning(
+                "The provider proxy keeps failing, requests go directly to the providers for now"
+            )
