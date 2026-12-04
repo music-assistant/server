@@ -553,6 +553,33 @@ def test_a_segment_sent_before_is_free() -> None:
     assert hls.hold_seconds(70) == pytest.approx(10 / 1.1)
 
 
+def test_a_segment_asked_again_while_it_is_held_waits_for_what_is_left_of_its_hold(
+    clock: _Clock,
+) -> None:
+    """A second request for a held segment, or one after a hang-up or a seek, goes out no sooner."""
+    hls = _hls(600)
+    for index in (10, 20, 30, 40, 50, 60):
+        hls.hold_seconds(index)
+
+    assert hls.hold_seconds(70) == pytest.approx(10 / 1.1)
+    assert hls.hold_seconds(70) == pytest.approx(10 / 1.1)
+    clock.now += 4
+    assert hls.hold_seconds(70) == pytest.approx(10 / 1.1 - 4)
+    hls.hold_seconds(10)
+    assert hls.hold_seconds(70) == pytest.approx(10 / 1.1 - 4)
+
+
+def test_a_segment_asked_again_after_its_hold_is_free(clock: _Clock) -> None:
+    """A held segment counts once against the allowance, and is free once its hold is over."""
+    hls = _hls(600)
+    for index in (10, 20, 30, 40, 50, 60, 70):
+        hls.hold_seconds(index)
+    clock.now += 10 / 1.1
+
+    assert hls.hold_seconds(70) == 0
+    assert hls.hold_seconds(80) == pytest.approx(10 / 1.1)
+
+
 def test_a_segment_waits_until_it_is_close_to_where_the_player_plays(clock: _Clock) -> None:
     """A player that reads every listed segment at once gets them as it plays on."""
     hls = _hls(600, head_start=1000)
