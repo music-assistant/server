@@ -1132,7 +1132,6 @@ def _new_buffer(
     # align chunk numbering with the actual stream start position so that
     # get_raw_stream(seek_position_ms) requests the correct chunk number
     audio_buffer._discarded_chunks = buffer_seek_seconds
-    # nothing has been read yet, so the source is not ahead of playback here
     # set the chunk number at which the buffer should signal ready,
     # accounting for seek position so we have enough data past the seek point
     seek_chunk = seek_position_ms // 1000

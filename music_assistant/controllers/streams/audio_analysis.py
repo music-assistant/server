@@ -121,7 +121,7 @@ _CANDIDATE_KEYS_BATCH_SIZE = 5000
 _AUDIO_METADATA_BATCH_SIZE = 500
 # Items a provider or media type estimate of the loudness needs in its sample.
 RELATED_LOUDNESS_MIN_MEASUREMENTS = 20
-# Joined analysis rows the estimate from related items reads at most (about three per item).
+# Joined analysis rows the estimate from related items reads at most (up to two per item).
 RELATED_LOUDNESS_MAX_ROWS = 200
 # Relation rows the estimate walks at most: many played items have no value, and a provider
 # or media type has a relation row for every item played from it.
