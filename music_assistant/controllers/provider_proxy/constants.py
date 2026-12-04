@@ -19,8 +19,11 @@ PROXY_URL_ENV: Final = "MASS_PROVIDER_PROXY_URL"
 IDENTITY_CONFIG_KEY: Final = f"{CONF_CORE}/{DOMAIN}/identity"
 REGISTRATION_TASK_ID: Final = "provider_proxy_register"
 
-# set on every answer that comes from the provider, absent on the proxy's own answers
+# set on every answer that comes from the provider; of the proxy's own answers only its 502
+# and 503 carry it
 X_CACHE: Final = "X-Cache"
+# in the body of the proxy's own 503, which did not ask the provider and asks to try again
+NOT_SERVED_MARKER: Final = b"Not served; retry"
 
 # the proxy gives up on a provider after 10 seconds
 PROXY_TIMEOUT: Final = ClientTimeout(total=15, connect=5)

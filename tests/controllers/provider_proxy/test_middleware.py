@@ -257,16 +257,18 @@ async def test_not_registered_goes_direct(rig: Rig) -> None:
         (Answer(404, {"X-Cache": "MISS"}, {"error": "not found"}), "miss"),
         (Answer(429, {"X-Cache": "MISS"}, {"error": "slow down"}), "miss"),
         (Answer(500, {"X-Cache": "MISS"}, {"error": "Upstream request failed"}), "miss"),
+        (Answer(503, {"X-Cache": "MISS", "Retry-After": "30"}, {"error": "busy"}), "miss"),
     ],
 )
 async def test_provider_answers_are_handed_over(
     registered: Rig, answer: Answer, counter: str
 ) -> None:
-    """Every answer that carries X-Cache is the provider's, and reaches the caller as it is."""
+    """An answer that carries X-Cache is the provider's, and reaches the caller as it is."""
     rig = registered
     rig.proxy.answers.append(answer)
     async with rig.mass.http_session.get(rig.url("/api/get")) as resp:
         assert resp.status == answer.status
+        assert all(resp.headers[name] == value for name, value in answer.headers.items())
         assert await resp.json() == answer.body
     assert rig.provider.requests == []
     assert rig.counters() == {counter: 1}
@@ -372,6 +374,21 @@ async def test_budget_429_user_request_without_shared_key_goes_direct(
     assert len(rig.proxy.requests) == 1
 
 
+async def test_budget_wait_outlasts_a_failing_proxy(registered: Rig) -> None:
+    """While the budget wait lasts, a failing proxy sends no request directly with a shared key."""
+    rig = registered
+    rig.proxy.answers.append(BUDGET_429)
+    with pytest.raises(RateLimited):
+        await rig.get_json("/api/get")
+    rig.proxy.default_answer = Answer(504, {}, {"message": "Gateway Timeout"})
+    with pytest.raises(RateLimited) as err:
+        await rig.get_json("/api/get")
+    assert 0 < err.value.backoff_time <= 120
+    assert len(rig.proxy.requests) == 2
+    assert rig.provider.requests == []
+    assert rig.counters() == {"budget_limited": 2}
+
+
 async def test_budget_wait_ends(registered: Rig, clock: ManualClock) -> None:
     """Background work goes to the proxy again once the wait is over."""
     rig = registered
@@ -401,8 +418,8 @@ async def test_502_opens_the_route_breaker(registered: Rig, clock: ManualClock) 
     assert not rig.controller._route_breakers["test"].is_open
 
 
-async def test_503_goes_direct_without_breaker(registered: Rig) -> None:
-    """A 503 goes direct each time, and opens no breaker."""
+async def test_proxy_503_goes_direct_without_breaker(registered: Rig) -> None:
+    """The proxy's own 503 goes direct each time, and opens no breaker."""
     rig = registered
     rig.proxy.default_answer = Answer(
         503, {"X-Cache": "MISS", "Retry-After": "1"}, {"error": "Not served; retry"}
@@ -418,13 +435,14 @@ async def test_503_goes_direct_without_breaker(registered: Rig) -> None:
     ("answer", "proxy_requests", "reason"),
     [
         (Answer(504, {}, {"message": "Gateway Timeout"}), 3, "proxy_error"),
+        (Answer(502, {}, {"message": "Bad Gateway"}), 3, "proxy_error"),
         (Answer(401, {}, {"message": "invalid token"}), 6, "unauthorized"),
     ],
 )
 async def test_proxy_failures_open_the_breaker(
     registered: Rig, answer: Answer, proxy_requests: int, reason: str
 ) -> None:
-    """The proxy's own 5xx, or a refused new token, three times in a row opens its breaker."""
+    """A 5xx without X-Cache, or a refused new token, three times in a row opens its breaker."""
     rig = registered
     rig.proxy.default_answer = answer
     for _ in range(4):

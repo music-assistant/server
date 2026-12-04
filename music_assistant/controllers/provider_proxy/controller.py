@@ -25,6 +25,7 @@ from .client import ProxyClient, ProxyUnavailableError
 from .constants import (
     DEFAULT_RETRY_AFTER,
     DOMAIN,
+    NOT_SERVED_MARKER,
     NOT_SERVED_WAIT,
     PROXY_BASE_URL,
     PROXY_TIMEOUT,
@@ -119,6 +120,10 @@ class ProviderProxyController(CoreController):
         try:
             return await self._send_via_proxy(req, route)
         except ProxyUnavailableError as err:
+            budget_wait = self._budget_wait_until - monotonic()
+            if budget_wait > 0 and route.direct_spends_shared_key:
+                # the direct call would spend the shared key the used-up budget protects
+                raise self._budget_limited(route, budget_wait) from err
             self._counters[route.key][f"fallback_{err.reason}"] += 1
             # the provider's own request, untouched, with its own credentials
             return await handler(req)
@@ -137,7 +142,7 @@ class ProviderProxyController(CoreController):
             token = await self._get_token(rejected_token)
             started = monotonic()
             resp = await self._request(req.method, url, routes.proxied_headers(req.headers, token))
-            if X_CACHE in resp.headers and resp.status not in (502, 503):
+            if await self._is_provider_answer(resp):
                 self._record_success()
                 if self._route_breakers[route.key].record_success():
                     self.logger.info("The provider proxy serves %s again", route.key)
@@ -171,10 +176,7 @@ class ProviderProxyController(CoreController):
         """
         budget_wait = self._budget_wait_until - monotonic()
         if budget_wait > 0 and current_priority() is RequestPriority.LOW:
-            self._counters[route.key]["budget_limited"] += 1
-            raise RateLimited(
-                "The provider proxy budget is used up", backoff_time=math.ceil(budget_wait)
-            )
+            raise self._budget_limited(route, budget_wait)
         if route.key in self._refused_routes:
             raise ProxyUnavailableError("refused")
         if self._not_served_until.get(route.key, 0) > monotonic():
@@ -206,9 +208,32 @@ class ProviderProxyController(CoreController):
             self._record_failure()
             raise ProxyUnavailableError("unreachable") from err
 
+    async def _is_provider_answer(self, resp: ClientResponse) -> bool:
+        """
+        Return whether an answer of the proxy is the provider's own, to hand to the caller.
+
+        :raises ProxyUnavailableError: The connection broke while reading.
+        """
+        if X_CACHE not in resp.headers or resp.status == 502:
+            # the proxy answers a failure of its own key for the provider with the same 502
+            return False
+        # the proxy's own 503 did not ask the provider; any other 503 is the provider's
+        return resp.status != 503 or NOT_SERVED_MARKER not in await self._read(resp)
+
     async def _read_refusal(self, resp: ClientResponse) -> bytes:
         """
         Read an answer of the proxy itself, so its connection can be used again.
+
+        :raises ProxyUnavailableError: The connection broke while reading.
+        """
+        try:
+            return await self._read(resp)
+        finally:
+            resp.release()
+
+    async def _read(self, resp: ClientResponse) -> bytes:
+        """
+        Read the body of an answer of the proxy; it stays readable for the caller.
 
         :raises ProxyUnavailableError: The connection broke while reading.
         """
@@ -217,8 +242,6 @@ class ProviderProxyController(CoreController):
         except (ClientError, TimeoutError) as err:
             self._record_failure()
             raise ProxyUnavailableError("unreachable") from err
-        finally:
-            resp.release()
 
     def _handle_refusal(
         self, route: routes.Route, status: int, headers: CIMultiDictProxy[str]
@@ -229,8 +252,8 @@ class ProviderProxyController(CoreController):
         :raises ProxyUnavailableError: The request goes directly to the provider instead.
         :raises RateLimited: The proxy budget is used up and the request has to wait.
         """
-        # only a 5xx of its own other than 502 and 503 means the proxy itself fails
-        if status >= 500 and status not in (502, 503):
+        # a 5xx without X-Cache comes from the proxy failing, or from what stands in front of it
+        if status >= 500 and X_CACHE not in headers:
             self._record_failure()
         else:
             self._record_success()
@@ -251,7 +274,11 @@ class ProviderProxyController(CoreController):
             self.logger.debug("The provider proxy does not serve %s", route.key)
             raise ProxyUnavailableError("not_served")
         # the provider fails behind the proxy, or the proxy's own key for it does
-        if status == 502 and self._route_breakers[route.key].record_failure():
+        if (
+            status == 502
+            and X_CACHE in headers
+            and self._route_breakers[route.key].record_failure()
+        ):
             self.logger.warning(
                 "The provider proxy fails for %s, its requests go directly to the provider",
                 route.key,
@@ -274,8 +301,12 @@ class ProviderProxyController(CoreController):
         self._budget_wait_until = monotonic() + wait
         if not route.direct_spends_shared_key and current_priority() is not RequestPriority.LOW:
             raise ProxyUnavailableError("budget")
+        raise self._budget_limited(route, wait)
+
+    def _budget_limited(self, route: routes.Route, wait: float) -> RateLimited:
+        """Count a request the used-up proxy budget holds back, and return the error for it."""
         self._counters[route.key]["budget_limited"] += 1
-        raise RateLimited("The provider proxy budget is used up", backoff_time=wait)
+        return RateLimited("The provider proxy budget is used up", backoff_time=math.ceil(wait))
 
     def _record_success(self) -> None:
         """Count an answer of the proxy as a whole."""

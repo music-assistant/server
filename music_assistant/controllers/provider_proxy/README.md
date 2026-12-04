@@ -41,20 +41,20 @@ The proxy sets `X-Cache` on every answer that comes from the provider. Of its ow
 
 | Answer | What happens |
 | --- | --- |
-| `X-Cache` present (`HIT`, `MISS`, `STALE`, also a relayed 3xx, 4xx or 5xx), other than a 502 or 503 | Handed to the provider as if it came directly |
+| `X-Cache` present (`HIT`, `MISS`, `STALE`, also a relayed 3xx, 4xx or 5xx), other than a 502 or the proxy's own 503 | Handed to the provider as if it came directly |
 | 404 without `X-Cache` | The proxy does not serve the route: direct, and the route goes direct for an hour |
 | 400 without `X-Cache` | The request carries something the proxy refuses, a mistake in the table: direct, and the route goes direct until a restart (one warning) |
 | 401, or a 400 naming the `authorization` header | A new token and one more try; refused again: direct, and counts towards the proxy's breaker |
 | 429 without `X-Cache` | The install's budget is used up: see below |
-| 502 | Direct; counts towards the route's breaker |
-| 503 | Direct |
-| Other 5xx without `X-Cache` | Direct; counts towards the proxy's breaker |
+| 502 with `X-Cache` | Direct; counts towards the route's breaker. The proxy answers a failure of its own key for the provider with the same 502 as a failure of the provider |
+| 503 with `X-Cache` and the proxy's own body (`Not served; retry`) | Direct |
+| 5xx without `X-Cache` | Direct; counts towards the proxy's breaker |
 | Any other answer without `X-Cache` | Direct |
 | No connection or a timeout | Direct; counts towards the proxy's breaker |
 
 The proxy's timeout (`PROXY_TIMEOUT`) bounds how long a slow proxy delays the direct call. The caller's own timeout covers both.
 
-A used-up budget is respected, not bypassed: going directly with a key all installs share would undo what the budget protects. The proxy's `Retry-After` starts a wait. Background work (`RequestPriority.LOW`) gets `RateLimited` with that wait, and during it is refused without a request. A user request still asks the proxy during the wait, because cache hits cost nothing; a 429 raises `RateLimited` for it too, unless the route says its direct call spends no shared key (`direct_spends_shared_key=False`: no key, or the user's own), in which case it goes directly.
+A used-up budget is respected, not bypassed: going directly with a key all installs share would undo what the budget protects. The proxy's `Retry-After` starts a wait. Background work (`RequestPriority.LOW`) gets `RateLimited` with that wait, and during it is refused without a request. A user request still asks the proxy during the wait, because cache hits cost nothing; a 429 raises `RateLimited` for it too, unless the route says its direct call spends no shared key (`direct_spends_shared_key=False`: no key, or the user's own), in which case it goes directly. The same holds when the proxy fails during the wait: a route whose direct call spends a shared key gets `RateLimited` instead of the direct call.
 
 Two kinds of circuit breaker stop asking the proxy while it fails, so no request pays a timeout first: one for the proxy as a whole and one per route. Each opens after three failures in a row, then lets one request try after a pause of a minute, which doubles with each failed try up to 15 minutes. A success closes it. Each request counts once, after its answer is known; requests that waited for the same failed token request count as one failure. Real requests drive them: the proxy's health endpoints are not public.
 
