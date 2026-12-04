@@ -246,6 +246,19 @@ async def test_unique_sinks_and_module_args(server: PulseCaptureServer) -> None:
         assert "format=s32le" in argument
         assert "rate=44100" in argument
         assert "channels=2" in argument
+        assert "use_system_clock_for_timing" not in argument
+    finally:
+        await server.release()
+
+
+async def test_realtime_sink_plays_on_the_system_clock(server: PulseCaptureServer) -> None:
+    """A realtime sink renders on the system clock rather than as fast as it is read."""
+    await server.acquire()
+    try:
+        await PipeSink.create(server, "soloist", realtime=True)
+
+        _module_name, argument = FakeVolumeController.instances[-1].load_module_calls[0]
+        assert argument.endswith(" use_system_clock_for_timing=yes")
     finally:
         await server.release()
 
@@ -347,6 +360,36 @@ async def test_unload_idempotent_and_fifo_cleanup(
 
         await sink.unload()
         assert controller.unload_module_calls == [1]
+    finally:
+        await server.release()
+
+
+async def test_discard_unread_audio_empties_the_fifo(server: PulseCaptureServer) -> None:
+    """Audio left unread in the FIFO is thrown away, without waiting for more."""
+    await server.acquire()
+    try:
+        sink = await PipeSink.create(server, "soloist")
+        os.mkfifo(sink.fifo_path)
+        # the pipe-sink module holds the FIFO open for writing, like this
+        writer = os.open(sink.fifo_path, os.O_RDWR | os.O_NONBLOCK)
+        try:
+            os.write(writer, b"\x01" * 5000)
+
+            assert await sink.discard_unread_audio() == 5000
+            assert await sink.discard_unread_audio() == 0
+        finally:
+            os.close(writer)
+    finally:
+        await server.release()
+
+
+async def test_discard_unread_audio_without_a_fifo(server: PulseCaptureServer) -> None:
+    """A sink whose FIFO is gone has nothing to throw away."""
+    await server.acquire()
+    try:
+        sink = await PipeSink.create(server, "soloist")
+
+        assert await sink.discard_unread_audio() == 0
     finally:
         await server.release()
 

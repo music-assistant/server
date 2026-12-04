@@ -89,6 +89,7 @@ class _FakeSink:
         self.fifo_path = Path(f"/fake/{name}.pcm")
         self.volumes: list[float] = []
         self.unloaded = 0
+        self.discards = 0
         # when set (and not yet signalled), set_volume blocks on this gate
         self.gate: asyncio.Event | None = None
         # when set, set_volume raises this instead of recording the change
@@ -105,6 +106,11 @@ class _FakeSink:
     async def unload(self) -> None:
         """Record the unload."""
         self.unloaded += 1
+
+    async def discard_unread_audio(self) -> int:
+        """Record the discard."""
+        self.discards += 1
+        return 0
 
 
 class _FakeProc:
@@ -263,14 +269,16 @@ async def test_start_wires_binary_capture_and_supervisors(
 
     server: Any = _FakeServer()
     sink: Any = _FakeSink()
+    create_sink = AsyncMock(return_value=sink)
     monkeypatch.setattr(soloist_backend, "SoloistBinaryManager", _FakeManager)
     monkeypatch.setattr(soloist_backend, "get_pulse_capture_server", lambda _mass: server)
-    monkeypatch.setattr(
-        soloist_backend, "PipeSink", SimpleNamespace(create=AsyncMock(return_value=sink))
-    )
+    monkeypatch.setattr(soloist_backend, "PipeSink", SimpleNamespace(create=create_sink))
 
     await backend.start()
 
+    # a Connect device plays at realtime whether or not a stream reads it
+    assert create_sink.await_args is not None
+    assert create_sink.await_args.kwargs == {"realtime": True}
     assert consents == [True]
     assert backend._binary == Path("/fake/bin/soloist")
     assert backend._sink_generation == server.generation
@@ -826,6 +834,21 @@ async def test_get_stream_source_named_pipe_with_readrate_pacing() -> None:
     assert source.extra_input_args == ["-readrate", "1", "-readrate_initial_burst", "0.5"]
 
 
+@pytest.mark.parametrize("sink_generation", [1, 0])
+async def test_discard_unread_audio_empties_a_current_sink_only(sink_generation: int) -> None:
+    """Unread audio is thrown away from the live sink, never from a stale one."""
+    backend, _events = _make_backend()
+    server: Any = _FakeServer()
+    sink: Any = _FakeSink()
+    backend._server = server
+    backend._sink = sink
+    backend._sink_generation = sink_generation
+
+    await backend.discard_unread_audio()
+
+    assert sink.discards == (1 if sink_generation == server.generation else 0)
+
+
 async def test_get_stream_source_stale_generation_raises_without_recovery() -> None:
     """A stale sink fails the (side-effect-free) stream request; recovery is not run."""
     backend, _events = _make_backend()
@@ -890,7 +913,7 @@ async def test_concurrent_ensure_fresh_sink_creates_single_sink(
     created: list[Any] = []
     gate = asyncio.Event()
 
-    async def _create(_server: Any, _prefix: str) -> Any:
+    async def _create(_server: Any, _prefix: str, **_options: Any) -> Any:
         await gate.wait()
         sink = _FakeSink("new")
         created.append(sink)

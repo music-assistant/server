@@ -12,7 +12,7 @@ import asyncio
 import contextlib
 import time
 from typing import TYPE_CHECKING, Any
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from music_assistant_models.enums import (
@@ -884,6 +884,27 @@ async def test_options_cached_before_claim_are_pushed_on_claim() -> None:
         shuffle_enabled=True,
         repeat_mode=RepeatMode.ALL,
     )
+
+
+async def test_claim_discards_unread_audio_before_resuming() -> None:
+    """A claimed stream does not open with audio the backend played before the claim."""
+    backend = FakeBackend()
+    provider, daemon, mass = _make_provider(backend, session_active=True)
+    _player_with_volume(mass, 25)
+
+    def _mark_playing() -> None:
+        daemon.playing = True
+
+    backend.on_acquire = _mark_playing
+
+    async def _record_discard() -> None:
+        backend.calls.append(("discard_unread_audio", None))
+
+    with patch.object(backend, "discard_unread_audio", side_effect=_record_discard):
+        await provider.on_source_selected(_PLAYER_ID, "proto1", "queue1", "sess1")
+
+    names = [name for name, _ in backend.calls]
+    assert names.index("discard_unread_audio") < names.index("resume")
 
 
 async def test_session_inactive_clears_cached_options() -> None:

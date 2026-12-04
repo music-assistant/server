@@ -68,7 +68,8 @@ a FIFO. The daemon is spawned with `PULSE_SERVER`/`PULSE_SINK` pointing at its s
 
 - `get_stream_source()` is a **pure read** (it also runs from queue preload): it returns
   the FIFO as a `NAMED_PIPE` source or raises when no usable sink exists. ffmpeg reads the
-  FIFO directly and is the single pacing owner (`-readrate` with a small initial burst).
+  FIFO directly (`-readrate` with a small initial burst, which a realtime sink never
+  fills).
 - A **generation watcher** detects a restarted pulse daemon and recreates the sink;
   recreation always respawns the soloist daemon (it holds the sink name in its spawn env).
 - Failed sink volume operations **fail closed**: sink and daemon are torn down and rebuilt
@@ -79,6 +80,13 @@ a FIFO. The daemon is spawned with `PULSE_SERVER`/`PULSE_SINK` pointing at its s
   daemon holds its stream open and nothing at all once the daemon drops it, and suspending
   the sink does not produce an EOF either. A reader that outlives the pause blocks until
   the stall timeout, so MA must end the stream itself.
+- The sink is **paced by the system clock** (`use_system_clock_for_timing=yes`), like a
+  real speaker: it plays at realtime whether or not a stream reads the FIFO, and drops
+  what does not fit. A sink paced by its reader would block the daemon once the FIFO
+  filled while no stream ran; the daemon then reported `buffering`, never `playing`, and
+  only `playing` starts the stream that would read it. What the FIFO holds when a player
+  claims the source is audio from before that stream, so the provider empties it with
+  `discard_unread_audio()` before the stream opens.
 
 ## Volume modes
 

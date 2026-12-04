@@ -351,6 +351,15 @@ class SoloistBackend(SpotifyConnectBackend):
             extra_input_args=["-readrate", "1", "-readrate_initial_burst", "0.5"],
         )
 
+    async def discard_unread_audio(self) -> None:
+        """Empty the capture sink's FIFO of the audio left from before this stream."""
+        sink = self._sink
+        server = self._server
+        if sink is None or server is None or self._sink_generation != server.generation:
+            return
+        if discarded := await sink.discard_unread_audio():
+            self.logger.debug("Discarded %d unread bytes from the capture sink", discarded)
+
     def get_audio_reader(self) -> AudioChunkReader | None:
         """Return None: the audio is delivered through the NAMED_PIPE stream source."""
         return None
@@ -511,7 +520,9 @@ class SoloistBackend(SpotifyConnectBackend):
             if self._sink is not None:
                 # sinks do not survive a daemon restart; this only cleans up the FIFO
                 await self._sink.unload()
-            self._sink = await PipeSink.create(self._server, self._sink_prefix)
+            # a Connect device plays on whether or not a stream reads it: a sink paced
+            # by reads would block the daemon once its FIFO fills while no stream runs
+            self._sink = await PipeSink.create(self._server, self._sink_prefix, realtime=True)
             self._sink_generation = self._server.generation
             # the daemon plays into the sink named in its spawn env (PULSE_SINK),
             # so a running process must respawn against the recreated sink

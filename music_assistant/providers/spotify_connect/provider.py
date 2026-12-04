@@ -512,6 +512,9 @@ class SpotifyConnectProvider(PluginProvider):
             except Exception as err:  # noqa: BLE001 - player code, stopping is best effort
                 self.logger.debug("Failed to stop previous player %s: %s", prev_player_id, err)
 
+        # what the backend played while no stream read it is not this stream's audio
+        await daemon.backend.discard_unread_audio()
+
         # Push the options the session reported before this claim existed, so the
         # queue mirrors the session's shuffle/repeat state from the start.
         if daemon.last_playback_options is not None:
