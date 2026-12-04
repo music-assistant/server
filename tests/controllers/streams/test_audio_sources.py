@@ -34,7 +34,9 @@ from music_assistant_models.streamdetails import StreamDetails, StreamMetadata
 from music_assistant.constants import CONF_VOLUME_NORMALIZATION_TARGET
 from music_assistant.controllers.players import PlayerController
 from music_assistant.controllers.streams.audio import StreamsAudio
+from music_assistant.controllers.streams.controller import StreamsController
 from music_assistant.mass import MusicAssistant
+from music_assistant.models.media_capabilities import AudioSourceMixin
 from music_assistant.models.player import Player
 from music_assistant.models.plugin import PluginProvider
 from tests.common import MockProtocol, MockProvider, attach_mock
@@ -980,6 +982,60 @@ class TestAudioSourceSilenceKeepalive:
         assert wrapped_formats == [decoded_format]
         assert seek_position == 0
         assert extra_input_args == []
+
+
+class TestAudioSourceLifecycleWrapper:
+    """The stream a direct consumer gets of an AudioSource, with its lifecycle hooks."""
+
+    @staticmethod
+    def _wrapped_stream(provider: MagicMock, events: list[str]) -> AsyncGenerator[bytes]:
+        """
+        Return the wrapped stream of an endless inner stream that records when it is closed.
+
+        :param provider: The provider the AudioSource belongs to.
+        :param events: The list the inner stream records its close in.
+        """
+
+        async def _inner() -> AsyncGenerator[bytes]:
+            try:
+                while True:
+                    yield b"audio"
+            finally:
+                events.append("inner closed")
+
+        controller = MagicMock()
+        controller.mass.get_provider.return_value = provider
+        queue_item = MagicMock(queue_id="queue_a")
+        queue_item.media_item.item_id = "main"
+        return StreamsController._wrap_with_audio_source_lifecycle(
+            controller, _inner(), queue_item, "player_a"
+        )
+
+    @pytest.mark.asyncio
+    async def test_inner_stream_is_closed_before_the_source_is_unselected(self) -> None:
+        """A consumer that stops closes the source's stream before the provider hears of it."""
+        events: list[str] = []
+        provider = MagicMock(spec=AudioSourceMixin)
+        provider.on_source_unselected = AsyncMock(
+            side_effect=lambda *_args: events.append("unselected")
+        )
+        stream = self._wrapped_stream(provider, events)
+
+        assert await anext(stream) == b"audio"
+        await stream.aclose()
+
+        assert events == ["inner closed", "unselected"]
+
+    @pytest.mark.asyncio
+    async def test_inner_stream_without_lifecycle_hooks_is_closed_at_once(self) -> None:
+        """A consumer that stops closes the stream of a provider without lifecycle hooks."""
+        events: list[str] = []
+        stream = self._wrapped_stream(MagicMock(), events)
+
+        assert await anext(stream) == b"audio"
+        await stream.aclose()
+
+        assert events == ["inner closed"]
 
 
 class TestAudioSourceLibraryRejection:
