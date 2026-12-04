@@ -27,7 +27,7 @@ The Streams Controller is a core controller that manages all audio streaming to 
 - Smart crossfading between tracks
 - Flow mode for continuous queue playback
 - Audio overlay: a looping sound effect (e.g. rain) mixed into queue playback
-- Announcement and plugin source streaming
+- Announcement and live source streaming
 - Ahead-of-time audio analysis (loudness, smart fades) by analysis providers reading the buffer
 
 ## Network Architecture
@@ -63,6 +63,8 @@ controllers/streams/
   stream_sources.py    - Ranking of the copies of a media item (local file, streaming accounts) in the order they are tried
   audio_buffer.py      - AudioBuffer: in-memory PCM audio buffering with seek support
   file_stream.py       - FileStream: a track as a WAV or MP3 file with a declared length, for players that fetch files
+  hls_stream.py        - HlsStream: a track as an HLS stream with its length, FLAC segments in fragmented MP4
+  live_hls_stream.py   - LiveHlsStream: a stream without a length as a live HLS stream
   mixed_track.py       - MixedTrack: the stream of a track with the mixes it starts and ends with, kept so a file can be cut from it
   item_gain.py         - ItemGain, GainStage, ItemGains: the gain an item plays at with Automatic volume normalization when it has no loudness value of its own, and the stage that applies it
   audio_analysis.py    - AudioAnalysisController: analysis storage (audio_analysis.db) and scheduling
@@ -106,11 +108,11 @@ Supporting modules in `helpers/`:
 2. **Raw PCM only**: The buffer stores decoded audio in original sample rate and bit depth. Filters (volume normalization, playback speed, etc.) are applied when reading via `get_stream()`
 3. **Pre-initialization**: Buffers are created and start filling before the player requests the stream, ensuring immediate playback start
 4. **Buffer reuse**: Existing valid buffers are reused for seek operations and reconnections
-5. **Smart seeking**: Forward seeks within 20 seconds of buffered data wait for the producer; larger seeks trigger a re-fetch at the seek position
+5. **Smart seeking**: Forward seeks within 20 seconds of buffered data wait for the producer, except on a realtime source, which never waits; larger seeks trigger a re-fetch at the seek position
 
 ### Buffer Modes
 
-- **SEEKABLE** (tracks): Maintains a deque of 1-second PCM chunks with seek support. Old chunks are discarded when the buffer reaches max size, keeping up to 60 seconds (a fifth of the window on the smallest setting) of played audio for skipping back
+- **SEEKABLE** (tracks): Maintains a deque of 1-second PCM chunks with seek support. Old chunks are discarded when the buffer reaches max size, keeping a fifth of the window, at most 60 seconds (`PLAYED_AUDIO_RETENTION`), of played audio for skipping back: 12 seconds on Minimal, 60 on Balanced and Maximum
 - **ROLLING** (radio/non-seekable): Short FIFO buffer (~15 seconds) where the consumer pops chunks sequentially
 
 ### Key Methods
@@ -180,8 +182,8 @@ their users and the streams that claim their items.
 
 - **Stream acquisition**: `get_media_stream`, `get_stream_details`, radio/HTTP/file stream helpers
 - **Queue streaming**: `get_queue_item_stream`, `get_queue_item_stream_with_smartfade`, `get_queue_flow_stream`
-- **Format selection**: `get_output_format`, `select_pcm_format`, `select_flow_format`
-- **DSP and output plans**: `get_player_output_plan`, `get_player_dsp_details`, `get_stream_dsp_details`
+- **Format selection**: `get_output_format`, `item_output_format`, `select_pcm_format`, `select_flow_pcm_format`
+- **Output plans**: `get_player_output_plan`
 - **Crossfade management**: `crossfade_allowed`, `fade_into_pending`, `fade_pending`, `clear_crossfade_handover`
 
 `AudioProcessingManager`, initialized as `self.audio_processing` on the
@@ -223,14 +225,24 @@ Music Provider -> get_media_stream() -> FFmpeg (decode to raw PCM)
 
 ### Stream Entry Points
 
-1. **HTTP endpoints** (`serve_queue_item_stream`, `serve_queue_flow_stream`): Used by players that consume HTTP streams (Chromecast, DLNA, Sonos, etc.)
-2. **Direct PCM** (`get_stream`): Used by player providers that consume raw PCM directly (AirPlay, Sendspin, etc.)
+| Route or call | Handler | Serves |
+|---------------|---------|--------|
+| `/flow/{session_id}/{queue_id}/{queue_item_id}/{player_id}.{fmt}` | `serve_queue_flow_stream` | The flow stream of a queue |
+| `/single/{session_id}/{queue_id}/{queue_item_id}/{player_id}.{fmt}`, `/single/{session_id}/{queue_id}/pos/{queue_index}/{player_id}.{fmt}` | `serve_queue_item_stream` | One queue item: a track, a radio station or a live source in the queue |
+| `/source/{session_id}/{source_player_id}/{player_id}.{fmt}` | `serve_audio_source_stream` | A live source that plays on the player |
+| `/announcement/{player_id}.{fmt}` | `serve_announcement_stream` | The announcement that waits for a player |
+| `/live_announcement/{session_id}.wav` | `LiveAnnouncementManager.serve_stream` | The speech of a live announcement, for the announcement renderer (see [Inbound Audio](#inbound-audio)) |
+| `GET /info` | `_handle_info_request` | The reachability probe (see [Network Architecture](#network-architecture)) |
+| `get_stream()` | | Raw PCM of the same media, for player providers that consume it directly (AirPlay, Sendspin, etc.) |
+| `open_audio_source_stream()` | | Selects a live source that plays on a player, so a raw PCM consumer can pick its format first |
+
+The flow, single and source routes also serve the parts of an HLS stream, under their url plus `/index.m3u8`, `/init.mp4` or `/<n>.m4s`.
 
 A stream is asked for under the id of a protocol (or a player), and `PlayersController.get_output_protocol` turns that id into the protocol that renders it: its output format, DSP and stream callbacks apply. That is the protocol of the id itself, unless that protocol has another one render its streams (`PlayerProtocol.resolve_output_protocol`): a sync group answers with the protocol of its current leader, and with itself while it has none.
 
 Whether a queue plays as one continuous stream (flow mode) or one stream per item is decided at every play start, in `resolve_stream_url` and `get_stream`. The playback method setting of the protocol decides: `PlayerProtocol.flow_mode` holds when it is "continuous", and `PlayerProtocol.playback_methods` and `default_playback_method` give what a protocol offers and what it plays without a choice. Only `get_stream`'s `force_flow_mode` overrides it. A radio station or a live source never plays in flow mode.
 
-A flow stream plays in one format from its first track to its end: the sample rate of that track, snapped to a rate the player takes, and its bit depth (`select_flow_pcm_format`). Later tracks are converted to it, whatever their rate or bit depth. The stream ends early only before a radio station or a live source in the queue, which the queue controller then plays as a stream of its own. Outside flow mode, every item stream gets a format of its own (`select_pcm_format`).
+A flow stream plays in one format from its first track to its end: the sample rate of that track, snapped to a rate the player takes, and its bit depth, or 32-bit float when anything processes the audio (`select_flow_pcm_format`). Later tracks are converted to it, whatever their rate or bit depth. The stream ends early only before a radio station or a live source in the queue, which the queue controller then plays as a stream of its own. Outside flow mode, every item stream gets a format of its own (`select_pcm_format`).
 
 Crossfade, the audio overlay and a declared tail overlap do not change that decision. A protocol mixes one item into the next in flow mode, and outside it only when it gets its next item ahead of time and plays gapless (`PlayerProtocol.mixes_item_boundaries`); any other protocol plays the tracks of a queue with crossfade on without it. The audio overlay plays on the flow stream, and on a radio station's own stream. The queue controller refuses to switch either on for a player whose playback method cannot play it, with an error that names the method to pick.
 
@@ -243,7 +255,7 @@ A protocol declares what it plays in one list, `PlayerProtocol.playable_formats`
 An HTTP stream declares no `Content-Length`: it ends when its audio does. Two traits of a player's protocol change that, and neither is a user setting:
 
 - A player that is built around files (`PlayerProtocol.fetches_files`: Sonos S1 and S2 speakers, DLNA renderers, MusicCast devices, WiiM devices, Raumfeld rooms, Bluesound players, Cast devices and Samsung WAM speakers) gets a track, a podcast episode or an audiobook as a file with its real length, see below. A player whose playable formats name HLS for a codec (a Sonos S2 speaker, a Bluesound player or a Cast device for FLAC) gets them in that codec as an HLS stream, which declares its length in its playlist. When it takes the codec only as HLS (a Sonos S2 speaker or a Cast device), everything without a length in that codec goes out as a live HLS stream: the flow stream, a radio station, a live source, and an item that can not declare its length, see below. A Bluesound player takes FLAC as a stream too and gets those as a plain stream: BluOS hands a live HLS playlist to an ffmpeg that can not play it.
-- A player that stops or loops the audio without a length (`PlayerProtocol.requires_content_length`: Bluesound, Samsung WAM and Yandex Station) gets one on every stream that is not a file. The flow stream, a live source and a single item declare 12 hours of audio, and the stream of a universal group 4 GiB: a length they never reach. Such a player drops the audio it still holds when its stream closes, so a stream stays open until the player has played out what it received (at most `FLOW_STREAM_MAX_LEAD_OUT_SECONDS`) and is then closed: a single item once its audio is sent, after the route released the item, and the flow stream at the end of the queue. A single item is played out once the player's position reaches what the stream sent, or the queue moved on to another item, another session or a stop. An announcement is rendered in full and sent with its real length.
+- A player that stops or loops the audio without a length (`PlayerProtocol.requires_content_length`: Bluesound, Samsung WAM and Yandex Station) gets one on every stream that is not a file. The flow stream, a live source and a single item declare 12 hours of audio, and the stream of a universal group 4 GiB: a length they never reach. Such a player drops the audio it still holds when its stream closes, so a stream stays open until the player has played out what it received (at most `FLOW_STREAM_MAX_LEAD_OUT_SECONDS`) and is then closed: a single item once its audio is sent, after the route released the item, and the flow stream at the end of the queue. A single item is played out once the player's position reaches what the stream sent, or the queue no longer plays it: it moved on to another item or another session, or it paused or stopped. An announcement is rendered in full and sent with its real length.
 
 ### A Track as a File
 
@@ -264,8 +276,8 @@ Whoever asks before that request settles nothing. A probe (`HEAD`) is answered f
 - A podcast episode does not go by its listed duration. A feed lists an episode without the ads its host adds to every download, so the audio that plays can be minutes longer. The stream of an episode takes the length ffmpeg reads from its source whenever that is longer than the listed one (`_take_source_length`), also when ffmpeg estimated it. Such an estimate is the size of the file divided by the bit rate of its first frames: exact for audio at a constant bit rate, and kept in whole seconds. An episode is only a file once its source told a length (`AudioBuffer.source_length_read`, or a length of its own in `AudioBuffer.source_duration`) or was read to its end. Until its source is open only the feed's duration is known, which is why the first request for its audio waits for the source, and a source without a size (a stream its provider pipes in, a server that sends no size) gives ffmpeg nothing to estimate from: such an episode keeps the stream without a length. Known limit: the estimate is wrong, either way, for audio at a variable bit rate in a file without a header that holds its length, and an episode in such a file is declared too short or too long.
 - A file starts where its item starts. After a seek by Music Assistant that starts a new playback, and for a podcast episode or audiobook that goes on where it was left, it holds the rest of the item from that position, and that is all a player can seek in by itself. A seek by Music Assistant to a position the file holds goes to the player's own seek when its protocol can seek in what it plays now (`PlayerProtocol.can_seek_in_file`, `StreamsController.sent_in_parts`): the player asks for the part at that position, as for a seek of its own, and the playback session and the file stay (see the player queues README). An audiobook of several parts is one file: a request for a part of it reads the book from the position that belongs to the byte offset, which its stream finds in the part that holds it, by the durations its provider lists for the parts (`get_parts_from_position`).
 - Audio that ends before the declared length ends the file in one of two ways. For most players the body just ends; from then on the file has its real size, and a request at or past it gets a `416` with that size. A player that takes that answer as an error instead of as the end of the track (`PlayerProtocol.requires_complete_files`: Cast devices, and Bluesound players and Samsung WAM speakers, which drop the audio they hold when a body ends short) gets a file that keeps its declared size: the rest of the body is silence, and so is every later part at or past the end of the audio (`FileStream.audio_end`), which is answered without an encode. `FileStream.silence` makes it from the offsets alone, so the same offset keeps giving the same bytes: zeros in a WAV file, and in an MP3 file the frames it has there, each a header as the encoder writes it for a frame of silence and no audio data. It starts where the encode really ended, so the size is exact whatever a resampler rounds. Only a source that was read out for a player that stayed ends a file either way: an encode also ends when its audio is taken away, its player hangs up or the session is replaced, and then nothing is filled and no size is set. A file that misses more than `MAX_FILL_SECONDS` of audio is not filled either and ends as it does for every other player: its item lists far more than the audio that plays has (a preview of a track), and ending early costs the player no more than the audio it still holds. A file with a mix (below) ends early on purpose and is never filled, so `item_delivery` gives such a player no file for a track that is mixed with its neighbours.
-- Pacing stays with ffmpeg, as for every stream, and only audio the file never sent before counts against it. A file keeps the parts it handed to players, and sends audio it has not sent before no further ahead than its allowance: its head start (`FILE_HEAD_START`: 60 seconds, 12 for a source that hands its audio over just-in-time) plus 1.1 seconds for every second since its first request, counted as the length of all the distinct parts it sent. An encode gets at once the audio from where it starts up to where the stretch the file sent there ends, plus the credit of the file: what is left of its allowance, at most its head start. After that it runs at playback speed, so a tenth of a second of credit builds per second of listening. So a request that a player drops before it gets any audio costs nothing, a player that seeks back or takes over a group gets what was sent at once, any number of times, and a seek forward right after a start gets little. However a player asks for the parts of a file, it can never pull the file faster than (its length - its head start) / 1.1.
-- One encode runs per file and address: a request for another part ends the one before it from the same address. A request from another address is another player (a speaker that leaves a group asks for its own part as it goes, and the new leader of a group asks a few seconds behind where the old one got) and runs beside it until that player hangs up, when its part starts in the stretch the running encodes read in: it gets audio that left before, and then runs along. A request for any other part takes the file over: it ends every encode that runs, and the encodes after it read in the stretch its part starts in. So audio that was not sent yet only leaves at the end of one stretch, within the allowance of the file, however many addresses ask. Behind a proxy every request has the same address. A player has three files at most, and they go when the queue stops.
+- Pacing of a file stays with ffmpeg, and only audio the file never sent before counts against it. A file keeps the parts it handed to players, and sends audio it has not sent before no further ahead than its allowance: its head start (`FILE_HEAD_START`: 60 seconds, 12 for a source that hands its audio over just-in-time) plus 1.1 seconds for every second since its first request, counted as the length of all the distinct parts it sent. An encode gets at once the audio from where it starts up to where the stretch the file sent there ends, plus the credit of the file: what is left of its allowance, at most its head start. After that it runs at playback speed, so a tenth of a second of credit builds per second of listening. So a request that a player drops before it gets any audio costs nothing, a player that seeks back or takes over a group gets what was sent at once, any number of times, and a seek forward right after a start gets little. However a player asks for the parts of a file, it can never pull the file faster than (its length - its head start) / 1.1.
+- One encode runs per file and address: a request for another part ends the one before it from the same address. A request from another address is another player (a speaker that leaves a group asks for its own part as it goes, and the new leader of a group asks a few seconds behind where the old one got) and runs beside it until that player hangs up, when its part starts in the stretch the running encodes read in: it gets audio that left before, and then runs along. A request for any other part takes the file over: it ends every encode that runs, and the encodes after it read in the stretch its part starts in. So audio that was not sent yet only leaves at the end of one stretch, within the allowance of the file, however many addresses ask. Behind a proxy every request has the same address. A player has three files at most, though one that is being read is never dropped, and they go when the queue stops.
 - A file is kept under the id its url names. The protocol that id resolves to (`PlayersController.get_output_protocol`) renders each part and gets the callbacks; for a sync group that is the protocol of its leader now. So a group that changes its leader goes on with the same file: its formats stay those it was made with, and the parts after the change get the DSP of the new leader.
 - A GET for a file the player asked for before, of the item the queue plays now, means the player resumed or seeked by itself: the stream calls `PlayerProtocol.on_file_requested_again`. A player that does not report its new position by itself (a DLNA renderer, a WiiM device, a Sonos S1 speaker, a Raumfeld room, a Bluesound player) reads its state back from the device then.
 - A stream without a length has no parts to ask for. A Sonos speaker that is told to play on at the speaker itself after a pause in such an item asks for the item again, and would go on to the next one. Its provider takes that second request (`on_queue_position_served`) as the sign to load the item again at the position the speaker reports, unless the item goes out as a live HLS stream that waits for the speaker (`StreamsController.pauses_in_place`): the speaker plays on in that by itself.
@@ -292,7 +304,7 @@ A player whose playable formats name HLS for a codec (`Delivery.HLS`, for FLAC o
 - The init segment is the same for every encode of a format. It comes from a short encode of silence, which also gives the fragment that stands in for the segments past the end of the audio.
 - Audio that ends before the declared length ends in a short segment, and every listed segment after it is a fragment of one frame of 64 samples of silence: a player that gets an error for such a segment cuts the end of the track off, and silence up to the declared length would put a gap into a crossfade. The first of them starts at the sample where the audio ended and each next one where the one before ended, so the timeline of the stream (`tfdt`) has no gap, which a player that plays the fragments as one stream (Cast) can stall on. A track that is mixed with its neighbours is cut from its `MixedTrack` as a file is, and ends where the mix takes over.
 - Pacing (see the usage policy): a request for a segment is held before it is answered (`HlsStream.hold_seconds`). A segment the stream never sent counts against the allowance of a file: its head start (`FILE_HEAD_START`) plus 1.1 seconds for every second since the first request for a segment; a segment sent before is free once its own hold is over. A segment also waits until it starts within 30 seconds of where the player is estimated to play: the end of the segment its current run of requests started at (a player that starts, resumes or seeks plays somewhere in it), plus the time since. So a player that asks for every listed segment at once keeps the allowance for a seek. The first segment of an item is answered at once, and the encode itself runs no further ahead than the segments that are asked for.
-- An HLS stream is kept under the id its url names, three per player at most, and they go when the queue stops, as files do.
+- An HLS stream is kept under the id its url names, three per player at most, though one that is being read is never dropped, and they go when the queue stops, as files do.
 
 ### A Stream without a Length as HLS
 
@@ -434,22 +446,36 @@ audio stream:
 
 ## Stream Types
 
-| Type | AudioBuffer | Description |
-|------|-------------|-------------|
-| Queue tracks | Yes (SEEKABLE) | Regular track playback with full buffering |
-| Radio streams | Yes (ROLLING) | Short rolling buffer, non-seekable |
-| Announcements | No (own in-memory render) | Short one-off audio (TTS), rendered once and shared by all consumers |
-| Plugin sources | No | Real-time audio (microphone, aux), streamed directly |
+| Stream | Route or entry point | AudioBuffer | Described in |
+|--------|----------------------|-------------|--------------|
+| A single item without a length | `/single/...`, `get_stream()` | The item's: SEEKABLE, or ROLLING when it has no duration or can not seek | [The Length of a Stream](#the-length-of-a-stream) |
+| A single item as a file | `/single/...` | The item's | [A Track as a File](#a-track-as-a-file) |
+| A single item as an HLS stream | `/single/.../index.m3u8` and its segments | The item's | [A Track as HLS](#a-track-as-hls) |
+| A single item as a live HLS stream | `/single/.../index.m3u8` and its segments | The item's | [A Stream without a Length as HLS](#a-stream-without-a-length-as-hls) |
+| The flow stream | `/flow/...` (also as live HLS), `get_stream()` | One per item it plays | [Stream Entry Points](#stream-entry-points) |
+| A radio station | `/single/...` (also as live HLS), `get_stream()` | ROLLING | [Buffer Modes](#buffer-modes) |
+| A live source in a queue | `/single/...` (also as live HLS), `get_stream()` | No | [Audio Analysis](#audio-analysis), [players README](../players/README.md#sleep-timer-announcements-and-audio-sources) |
+| A live source that plays on the player | `/source/...` (also as live HLS), `open_audio_source_stream()` and `get_stream()` | No | [A Stream without a Length as HLS](#a-stream-without-a-length-as-hls), [players README](../players/README.md#sleep-timer-announcements-and-audio-sources) |
+| An announcement | `/announcement/...`, `get_stream()` | No: rendered once in memory for all its readers | [players README](../players/README.md#sleep-timer-announcements-and-audio-sources) |
+| A live announcement | `/live_announcement/{session_id}.wav`, then played as an announcement | No: the speech is kept in memory | [Inbound Audio](#inbound-audio) |
 
 ## Configuration
 
-Key configuration entries (in streams controller config):
+The entries of the streams controller config (`StreamsController.get_config_entries`):
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
 | `buffer_size` | String | Memory-dependent (`maximum` >=8GB, `balanced` >=4GB, `minimal` <4GB) | Audio buffer size preset |
 | `volume_normalization_radio` | String | `fallback_dynamic` (Automatic) | Normalization method for radio |
 | `volume_normalization_tracks` | String | `fallback_dynamic` (Automatic) | Normalization method for tracks, podcast episodes and audiobooks |
+| `volume_normalization_fixed_gain_radio` | Float, -20 to 10 | `-6` | Fixed or fallback gain in dB for radio |
+| `volume_normalization_fixed_gain_tracks` | Float, -20 to 10 | `-6` | Fixed or fallback gain in dB for tracks, podcast episodes and audiobooks |
+| `volume_normalization_target` | Integer, -30 to -5 | `-14` | Target loudness in LUFS of volume normalization |
 | `allow_crossfade_same_album` | Boolean | `false` | Whether to crossfade consecutive album tracks |
 | `stream_source_mode` | String | `best_quality` | Which copy plays when a track has several: `best_quality`, `prefer_local` or `best_quality_per_track` |
 | `upgrade_below_quality` | String | `off` | A chosen copy below this quality (`lossy_high`, `lossless`, `hires`) gives way to a better one |
+| `publish_ip` | String | `auto` | The IP address players are told to reach the stream server on; `auto` picks the server's primary address |
+| `bind_port` | Integer | `8097` | Port of the stream server |
+| `bind_ip` | String | `0.0.0.0` | Interface the stream server listens on |
+| `smart_fades_log_level` | String | `GLOBAL` | Log level of smart fades; `GLOBAL` follows the level of the controller |
+| `background_scan_concurrency` | Integer, 1 to 16 | 2 with 4 or more CPU cores, else 1 | Tracks analyzed at once by the nightly background scan |
