@@ -878,6 +878,21 @@ async def test_the_own_item_report_starts_the_run_and_refines_the_duration(
     assert item.length_ms == 179_000
 
 
+async def test_a_fresh_run_starts_on_a_buffering_report_of_its_item(tmp_path: Path) -> None:
+    """An engine that restored the requested track only reports loading it, no track change."""
+    run = _make_run(tmp_path)
+    _swallow_tasks(run)
+    item = run.current_item
+    # the account's own track restored before the play command lands
+    await run._handle_event(_playback_event("buffering", uri=TRACK_A))
+    assert not item.started.is_set()
+    run._play_sent = True
+    await run._handle_event(_playback_event("paused", uri=TRACK_A))
+    assert not item.started.is_set()
+    await run._handle_event(_playback_event("buffering", uri=TRACK_A))
+    assert item.started.is_set()
+
+
 def test_a_seek_is_confirmed_only_near_its_target(tmp_path: Path) -> None:
     """A pre-seek position report cannot confirm the seek."""
     run = _make_run(tmp_path)
@@ -2622,6 +2637,40 @@ async def test_a_jump_elsewhere_consumes_the_fed_item_first(tmp_path: Path) -> N
     assert item.spotify_uri == TRACK_C
 
 
+async def test_an_engine_loading_the_item_it_moved_to_keeps_the_sink(tmp_path: Path) -> None:
+    """Spotify only starts playing the new track once the sink takes its audio."""
+    run = _live_run(tmp_path)
+    await run._handle_event(_playback_event("playing", uri=TRACK_A))
+    client = _client(run)
+    client.play.side_effect = lambda uri, **_: run._observe_engine_item(uri, announced=True)
+    await run.move_to(TRACK_B, 0, _streamdetails_for(uri=TRACK_B))
+    sink = _sink(run)
+    sink.suspend.reset_mock()
+    await run._handle_event(_playback_event("buffering", uri=TRACK_B))
+    assert run._sink_running is True
+    sink.suspend.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("hold", "resumes"), [("none", True), ("cushion_full", False), ("released", False)]
+)
+async def test_an_engine_loading_for_a_stream_with_room_resumes_the_sink(
+    tmp_path: Path, hold: str, resumes: bool
+) -> None:
+    """A loading engine gets the sink back only while a stream waits on it with room to spare."""
+    run = _live_run(tmp_path)
+    item = run.current_item
+    await run._handle_event(_playback_event("paused", uri=TRACK_A, position_ms=60_000))
+    assert run._sink_running is False
+    if hold == "cushion_full":
+        while not item.chunks.full():
+            item.chunks.put_nowait(b"\x01")
+    elif hold == "released":
+        item.streaming = False
+    await run._handle_event(_playback_event("buffering", uri=TRACK_A))
+    assert run._sink_running is resumes
+
+
 async def test_a_skip_to_the_fed_item_only_skips(tmp_path: Path) -> None:
     """The item queued on the engine is reached by skipping to it, not by playing it afresh."""
     run = _live_run(tmp_path)
@@ -3275,6 +3324,22 @@ async def test_room_made_by_a_release_does_not_wake_the_sink(tmp_path: Path) -> 
     sink.resume.assert_not_called()
 
 
+@pytest.mark.parametrize(
+    ("stalled_for", "stops"), [(0.0, False), (soloist_backend._STUCK_ENGINE_S, True)]
+)
+async def test_a_stream_letting_go_of_a_stalled_engine_drops_it(
+    tmp_path: Path, stalled_for: float, stops: bool
+) -> None:
+    """An engine that owed its item audio for long is not kept for the next request."""
+    run = _live_run(tmp_path)
+    run._stalled_for = stalled_for
+    await run.release(run.current_item)
+    assert run.stopped is stops
+    assert (_idle_watch(run) is not None) is not stops
+    for task in run._tasks:
+        task.cancel()
+
+
 async def test_the_engine_is_kept_at_unity_volume(tmp_path: Path) -> None:
     """A volume change from the Spotify app would scale the captured audio."""
     run = _live_run(tmp_path)
@@ -3337,6 +3402,22 @@ async def test_an_engine_that_stops_sending_audio_fails_the_run(
     assert run._error == "Spotify stopped sending audio"
 
 
+async def test_only_padding_from_a_loading_engine_still_fails_the_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A running sink pads a loading engine that never recovers: that is no audio either."""
+    _shorten_stall_timeout(monkeypatch)
+    run = _live_run(tmp_path)
+    run._reader = reader = asyncio.StreamReader()
+    await run._handle_event(_playback_event("buffering", uri=TRACK_A))
+    reader.feed_data(_silence(2.0))
+    async with asyncio.timeout(5):
+        await run._read_capture()
+    assert run._error == "Spotify stopped sending audio"
+    # it failed on the padding itself, not once the pipe ran dry
+    assert await asyncio.wait_for(reader.read(1), 0.1)
+
+
 @pytest.mark.parametrize("hold", ["paused", "cushion_full", "released", "moving"])
 async def test_a_sink_held_on_purpose_is_no_stall(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, hold: str
@@ -3353,8 +3434,12 @@ async def test_a_sink_held_on_purpose_is_no_stall(
     if hold == "cushion_full":
         while not item.chunks.full():
             item.chunks.put_nowait(b"\x01")
+        # a full cushion suspends the sink at the next hand-over
+        await run._set_sink(running=False)
     elif hold == "released":
         item.streaming = False
+        # a release holds the engine where it is
+        await run._set_sink(running=False)
     elif hold == "moving":
         run._moving = True
     reading = asyncio.ensure_future(run._read_capture())
