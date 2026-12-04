@@ -1228,6 +1228,19 @@ class TestSourceList:
         assert entry is not None
         assert entry.is_input is own_input
 
+    def test_playing_source_of_another_player_names_that_player(self) -> None:
+        """The entry of a playing source of another player names it, under its listed name."""
+        state = _derive(
+            session=_session(),
+            session_owner_id="den",
+            session_owner_name="Den",
+            source_names={SOURCE_URI: "Spotify Connect (Den)"},
+        )
+
+        entry = _source(state, SOURCE_URI)
+        assert entry is not None
+        assert (entry.name, entry.owner_player_id) == ("Spotify Connect (Den)", "den")
+
 
 class TestSupportedFeatures:
     """The features of a player."""
@@ -1581,19 +1594,62 @@ class TestCurrentMedia:
 
         assert state.current_media is media
 
-    def test_member_names_the_live_source_of_its_group_for_itself(self) -> None:
-        """A source that reports no title shows on a member by the name that holds there."""
-        group = _group(current_media=PlayerMedia(uri=SOURCE_URI, title="Spotify Connect (Den)"))
+    @pytest.mark.parametrize(
+        ("owner_names", "artist"),
+        [({}, None), ({"group_1": "Den"}, "Den")],
+        ids=["member_it_belongs_to", "other_member"],
+    )
+    def test_member_shows_the_player_of_the_live_source_of_its_group_for_itself(
+        self, owner_names: dict[str, str], artist: str | None
+    ) -> None:
+        """
+        A source that reports nothing shows on a member with its player, unless it is that one.
+
+        The group plays the source of Den, which it shows with Den below its name.
+        """
+        media = PlayerMedia(uri=SOURCE_URI, title="Spotify Connect", artist="Den")
+        group = _group(current_media=media)
 
         state = _derive(
             groups=(group,),
             peers={"group_1": _group_peer(group)},
             followed_sessions={"group_1": _session()},
-            followed_source_names={"group_1": "Spotify Connect"},
+            followed_owner_names=owner_names,
         )
 
         assert state.current_media is not None
-        assert state.current_media.title == "Spotify Connect"
+        assert (state.current_media.title, state.current_media.artist) == (
+            "Spotify Connect",
+            artist,
+        )
+
+    def test_member_shows_no_player_with_a_title_the_live_source_reports(self) -> None:
+        """A title the source reports shows on a member without the player it belongs to."""
+        media = PlayerMedia(uri=SOURCE_URI, title="Song")
+        group = _group(current_media=media)
+
+        state = _derive(
+            groups=(group,),
+            peers={"group_1": _group_peer(group)},
+            followed_sessions={"group_1": _session(stream_metadata=StreamMetadata(title="Song"))},
+            followed_owner_names={"group_1": "Den"},
+        )
+
+        assert state.current_media is media
+
+    def test_member_shows_the_title_the_live_source_of_its_group_reports_now(self) -> None:
+        """A member takes the title from the session, also before its group has refreshed."""
+        group = _group(current_media=PlayerMedia(uri=SOURCE_URI, title="Old song"))
+        session = _session(stream_metadata=StreamMetadata(title="New song"))
+
+        state = _derive(
+            groups=(group,),
+            peers={"group_1": _group_peer(group)},
+            followed_sessions={"group_1": session},
+        )
+
+        assert state.current_media is not None
+        assert state.current_media.title == "New song"
 
     def test_member_shares_group_media_that_is_not_of_its_session(self) -> None:
         """Media of the group that its session does not play stays the very object."""
@@ -1604,14 +1660,14 @@ class TestCurrentMedia:
             groups=(group,),
             peers={"group_1": _group_peer(group)},
             followed_sessions={"group_1": _session()},
-            followed_source_names={"group_1": "Spotify Connect"},
+            followed_owner_names={"group_1": "Den"},
         )
 
         assert state.current_media is media
 
     def test_member_of_a_loop_of_groups_keeps_the_media_of_its_group(self) -> None:
         """A chain of followed players that loops ends the search for the live source."""
-        media = PlayerMedia(uri=SOURCE_URI, title="Spotify Connect (Den)")
+        media = PlayerMedia(uri=SOURCE_URI, title="Spotify Connect", artist="Den")
         group = _group(current_media=media, active_group="group_2")
 
         state = _derive(
@@ -1621,7 +1677,6 @@ class TestCurrentMedia:
                 "group_2": _peer("group_2", active_group="group_1"),
             },
             followed_sessions={"group_1": _session(), "group_2": _session()},
-            followed_source_names={"group_1": "Spotify Connect", "group_2": "Spotify Connect"},
         )
 
         assert state.current_media is media
@@ -1691,6 +1746,33 @@ class TestCurrentMedia:
         assert media.artist is None
         assert media.image_url == "http://img/source.jpg"
         assert media.elapsed_time is None
+
+    def test_silent_live_source_of_another_player_shows_that_player(self) -> None:
+        """A source that reports nothing has its name as title and its player below it."""
+        state = _derive(session=_session(), session_owner_id="den", session_owner_name="Den")
+
+        assert state.current_media is not None
+        assert (state.current_media.title, state.current_media.artist) == ("Spotify Connect", "Den")
+
+    @pytest.mark.parametrize(
+        ("title", "artist", "expected"),
+        [
+            ("Song", None, ("Song", None)),
+            ("Song", "Artist", ("Song", "Artist")),
+            ("", "Artist", ("Spotify Connect", "Artist")),
+        ],
+        ids=["title", "title_and_artist", "artist"],
+    )
+    def test_live_source_that_reports_what_it_plays_shows_no_player(
+        self, title: str, artist: str | None, expected: tuple[str, str | None]
+    ) -> None:
+        """The player a source belongs to never shows as the artist of what the source reports."""
+        session = _session(stream_metadata=StreamMetadata(title=title, artist=artist))
+
+        state = _derive(session=session, session_owner_id="den", session_owner_name="Den")
+
+        assert state.current_media is not None
+        assert (state.current_media.title, state.current_media.artist) == expected
 
     def test_live_source_media_can_be_handed_back_to_the_player(self) -> None:
         """The media carries the owner and the token its stream url is resolved with."""

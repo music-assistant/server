@@ -2511,6 +2511,7 @@ class Player:
                 protocol_can_group_with |= self._collect_can_group_with(peers, protocol)
         groups = self._collect_groups(peers)
         session = self.mass.players.get_audio_source_session(self.player_id)
+        session_owner = self._shown_source_owner(session)
         followed_sessions = self._collect_followed_sessions(groups, synced_to)
         standing_sources = self._collect_standing_sources()
         input_sources = self._collect_input_sources()
@@ -2592,10 +2593,13 @@ class Player:
                 and not (session.stream_metadata and session.stream_metadata.image_url)
                 else None
             ),
+            session_owner_id=session_owner.player_id if session_owner else None,
+            session_owner_name=session_owner.name if session_owner else None,
             followed_sessions=followed_sessions,
-            followed_source_names={
-                holder_id: self.mass.players.get_audio_source_name(x.source, self.player_id)
+            followed_owner_names={
+                holder_id: owner.name
                 for holder_id, x in followed_sessions.items()
+                if (owner := self._shown_source_owner(x))
             },
             standing_sources=standing_sources,
             input_sources=input_sources,
@@ -2745,6 +2749,12 @@ class Player:
             for source in sources
             if source.uri
         }
+
+    def _shown_source_owner(self, session: AudioSourceSession | None) -> Player | None:
+        """Return the player the source of a live session is shown with on the player."""
+        if session is None:
+            return None
+        return self.mass.players.get_audio_source_shown_owner(session.source, self.player_id)
 
     def _name_inputs_of_other_players(self, sources: list[PlayerSource]) -> list[PlayerSource]:
         """

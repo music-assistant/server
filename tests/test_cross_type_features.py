@@ -872,6 +872,9 @@ def _set_players(mass: Mock, *players: Mock) -> None:
     mass.players.get_audio_source_owner.side_effect = lambda source: by_id.get(
         source.owner_player_id, by_protocol.get(source.owner_player_id)
     )
+    mass.players.get_audio_source_shown_owner.side_effect = partial(
+        PlayerController.get_audio_source_shown_owner, mass.players
+    )
     mass.players.get_audio_source_name.side_effect = partial(
         PlayerController.get_audio_source_name, mass.players
     )
