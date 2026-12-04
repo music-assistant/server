@@ -21,6 +21,7 @@ ARTIST_MBID = "7cf0ea9d-86b9-4dad-ba9e-2355a64899ea"
 RELEASEGROUP_MBID = "1b022e01-4da6-387b-8658-8678046e4cef"
 RECORDING_MBID = "b1a9c0e9-d987-4042-ae91-78d6a3267d69"
 OTHER_RELEASEGROUP_MBID = "2c2f3a8e-0e0d-4d06-a1a3-3d0b5d1c6f0a"
+OTHER_ARTIST_MBID = "a74b1b7f-71a5-4011-9441-d0b5e4122711"
 
 
 async def test_album_backfill_runs_with_images_disabled() -> None:
@@ -128,6 +129,25 @@ async def test_track_lookup_uses_the_release_of_its_album(
     provider._get_data.assert_awaited_once_with(f"lookup/track_mb/{RECORDING_MBID}")
 
 
+async def test_track_lookup_prefers_the_release_group_over_the_album_name() -> None:
+    """A record of the album's release group wins over an earlier one that only shares its name."""
+    provider = _provider(images_enabled=False)
+    track = _track("Nevermind", RELEASEGROUP_MBID)
+    same_name = _adb_track() | {
+        "strMusicBrainzAlbumID": OTHER_RELEASEGROUP_MBID,
+        "strMood": "Other",
+    }
+    own_release = _adb_track() | {"strMood": "Own"}
+    provider._get_data = AsyncMock(  # type: ignore[method-assign]
+        return_value={"lookup": [same_name, own_release]}
+    )
+
+    metadata = await provider.get_track_metadata(track)
+
+    assert metadata is not None
+    assert metadata.mood == "Own"
+
+
 async def test_track_lookup_falls_back_to_first_release() -> None:
     """Without a record for the track's own album, the first record is used."""
     provider = _provider()
@@ -145,19 +165,32 @@ async def test_track_lookup_falls_back_to_first_release() -> None:
     cast("AsyncMock", provider.mass.music.albums.set_release_group).assert_not_awaited()
 
 
-async def test_album_search_fetches_full_record_of_matching_artist() -> None:
+@pytest.mark.parametrize("artist_mbid", [None, ARTIST_MBID], ids=["by-name", "by-mbid"])
+async def test_album_search_fetches_full_record_of_matching_artist(
+    artist_mbid: str | None,
+) -> None:
     """A search result of another artist is skipped and the match is looked up in full."""
     provider = _provider(images_enabled=False)
     album = Album(
         item_id="1",
         provider="library",
         name="Nevermind/Live",
-        artists=UniqueList([_artist("Nirvana")]),
+        artists=UniqueList([_artist("Nirvana", artist_mbid)]),
         provider_mappings=_mappings("1"),
     )
     search_results = [
-        {"idAlbum": "1", "strArtist": "Someone Else", "strAlbum": "Nevermind/Live"},
-        {"idAlbum": "2", "strArtist": "Nirvana", "strAlbum": "Nevermind/Live"},
+        {
+            "idAlbum": "1",
+            "strArtist": "Someone Else",
+            "strAlbum": "Nevermind/Live",
+            "strMusicBrainzArtistID": OTHER_ARTIST_MBID,
+        },
+        {
+            "idAlbum": "2",
+            "strArtist": "Nirvana",
+            "strAlbum": "Nevermind/Live",
+            "strMusicBrainzArtistID": ARTIST_MBID,
+        },
     ]
     responses = {
         "search/album/Nevermind%2FLive": {"search": search_results},
@@ -251,12 +284,18 @@ def _mappings(item_id: str) -> set[ProviderMapping]:
     return {ProviderMapping(item_id=item_id, provider_domain="test", provider_instance="test")}
 
 
-def _artist(name: str) -> Artist:
-    """Return a library artist without a MusicBrainz id."""
+def _artist(name: str, mbid: str | None = None) -> Artist:
+    """
+    Return a library artist.
+
+    :param name: Name of the artist.
+    :param mbid: MusicBrainz id of the artist, if known.
+    """
     return Artist(
         item_id="artist",
         provider="library",
         name=name,
+        external_ids={(ExternalID.MB_ARTIST, mbid)} if mbid else set(),
         provider_mappings=_mappings("artist"),
     )
 

@@ -438,12 +438,13 @@ class AudioDbMetadataProvider(MetadataProvider):
         :param adb_tracks: TheAudioDB's records of the recording, one per release it is on.
         """
         if track.album:
-            mb_rgid = track.album.get_external_id(ExternalID.MB_RELEASEGROUP)
+            if mb_rgid := track.album.get_external_id(ExternalID.MB_RELEASEGROUP):
+                for adb_track in adb_tracks:
+                    # strMusicBrainzAlbumID holds the release group id
+                    if adb_track["strMusicBrainzAlbumID"] == mb_rgid:
+                        return adb_track
             for adb_track in adb_tracks:
-                # strMusicBrainzAlbumID holds the release group id
-                if (mb_rgid and mb_rgid == adb_track["strMusicBrainzAlbumID"]) or (
-                    compare_album_name(track.album.name, adb_track["strAlbum"])
-                ):
+                if compare_album_name(track.album.name, adb_track["strAlbum"]):
                     return adb_track
         return adb_tracks[0]
 
