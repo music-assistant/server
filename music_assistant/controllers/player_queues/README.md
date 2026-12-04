@@ -120,16 +120,23 @@ analogous to how the Player Controller pairs runtime state with the wire `Player
   starting an album, podcast, podcast episode, audiobook or audio source (`ORDERED_MEDIA_TYPES`)
   with *play* or *replace* switches shuffle off, because those are sequenced content rather than a
   pool of tracks. An artist counts as sequenced too when it plays its albums under an album
-  order. Top tracks, an artist without library albums, and authors or narrators keep the queue's shuffle. An explicit `shuffle` argument on `play_media` always wins, and the first item of
-  a batch decides for the whole batch — it is the only media type known before the items are
-  resolved. Switching shuffle off goes through `set_shuffle`, so the items that stay in the queue
-  are restored to their original order rather than left shuffled behind a queue that now reads
-  unshuffled. The options that only stage items for later (*add* / *next* / *replace next*) leave
-  the shuffle state alone, and clearing the queue switches shuffle off with it. A dynamic queue is
-  exempt: it is an always-on smart mix and forces shuffle on, though what is played *next* there
-  still plays as a block in its own order. *Replace next* is the only staging option that can take
-  that dynamic source away, so it is the one exception: it switches the imposed shuffle back off,
-  which `_enter_dynamic_mode` restores if the new media leaves the queue dynamic.
+  order. Top tracks, an artist without library albums, and authors or narrators keep the queue's shuffle. An explicit `shuffle` argument on `play_media` sets the queue's shuffle for every
+  enqueue option and always wins, and the first item of a batch decides for the whole batch — it
+  is the only media type known before the items are resolved. Switching shuffle on or off goes
+  through `set_shuffle`, so the items that stay in the queue are reshuffled or restored to their
+  original order rather than left contradicting the queue's flag. Clearing the queue switches
+  shuffle off with it. A dynamic queue is an always-on smart mix and forces shuffle on: *add* and
+  *next* keep it on, and the options that can take the dynamic source away (*play*, *replace*,
+  *replace next*) switch it off unless the command asks for shuffle, which `_enter_dynamic_mode`
+  turns back on if the new media leaves the queue dynamic.
+- **Shuffle only reorders the items it is meant to.** With the queue's shuffle on, *replace* and
+  *replace next* shuffle their items, *play* shuffles only its own items (the upcoming items stay
+  behind them in their order) and *add* mixes its items into the upcoming ones behind the
+  play-next picks. *Next* puts its items right behind what the player holds, as a block in their
+  own order, on every queue and whatever the queue's shuffle; only `shuffle=True` on the command
+  shuffles that block. A chosen start item stays first when any option but *add* shuffles its
+  batch. Switching shuffle on reshuffles the play-next picks with the rest of the upcoming items,
+  so the queue stops keeping them in front.
 
 ## State and Persistence
 
@@ -419,7 +426,7 @@ The item becomes one more source, and only that source is fetched: its share of 
 how often it was added, against all of the queue's sources) is mixed in at random places among the
 upcoming items, in its own order, so each add grows the upcoming list by that share and the top-ups
 only refill it once it runs low. A play next of anything else does not become a source: its tracks
-go right behind what the player holds, as a block in their own order. The queue remembers those
+go right behind what the player holds, as a block, as on any other queue. The queue remembers those
 play-next picks (runtime only), so what an add mixes in goes behind the ones still upcoming, and a
 linear queue that an add or a play next makes dynamic keeps them in front of its new pool.
 

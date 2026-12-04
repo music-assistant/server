@@ -4,11 +4,12 @@ Tests for the shuffle state a newly started media item ends up with.
 Shuffle is a queue setting the user owns: it survives everything they play, except media that
 carries an order of its own. Starting an album, podcast, episode, audiobook or audio source plays
 it in that order and switches shuffle off with it, while a playlist or artist keeps whatever the
-queue is set to (unless the artist plays its albums under an album order). An explicit ``shuffle`` argument
-always wins, and the options that only stage items leave the state alone. These drive the real
-``play_media`` path against a bare controller instance, mirroring ``test_user_initiated_plays``
-and ``test_enqueue_options``: resolution and playback are stubbed, but the enqueue/load path
-runs for real so the resulting item order is verified end-to-end.
+queue is set to (unless the artist plays its albums under an album order). An explicit
+``shuffle`` argument always wins and sets the state for every option; without one, the options
+that only stage items leave the state alone. These drive the real ``play_media`` path against a
+bare controller instance, mirroring ``test_user_initiated_plays`` and ``test_enqueue_options``:
+resolution and playback are stubbed, but the enqueue/load path runs for real so the resulting item
+order is verified end-to-end.
 """
 
 from __future__ import annotations
@@ -649,6 +650,19 @@ async def test_replace_next_over_a_dynamic_queue_drops_the_imposed_shuffle() -> 
     assert resolve_call.kwargs["keep_preceding_items"] is False
 
 
+async def test_replace_next_over_a_dynamic_queue_honours_an_explicit_shuffle() -> None:
+    """An explicit shuffle on a replace next over a dynamic queue keeps the queue shuffled."""
+    ctrl = _controller(shuffle_enabled=True, smart_shuffle_active=True, is_dynamic=True)
+    _load_dynamic_pool(ctrl)
+
+    await ctrl.play_media("q1", _album(), QueueOption.REPLACE_NEXT, shuffle=True)
+
+    assert _queue(ctrl).is_dynamic is False
+    assert _queue(ctrl).shuffle_enabled is True
+    # the item playing, then the album in the (reversed) shuffle order the request asked for
+    assert _played_order(ctrl) == ["p1", *ALBUM_TRACKS[::-1]]
+
+
 async def test_replace_next_that_leaves_the_queue_dynamic_keeps_the_smart_mix() -> None:
     """Staging another dynamic source keeps the queue an always-on smart mix, shuffle included."""
     ctrl = _controller(shuffle_enabled=True, smart_shuffle_active=True, is_dynamic=True)
@@ -681,23 +695,31 @@ async def test_playing_a_playlist_on_an_ended_queue_keeps_shuffle() -> None:
     assert _played_order(ctrl) == ALBUM_TRACKS[::-1]
 
 
-@pytest.mark.parametrize("option", STAGE_OPTIONS)
-async def test_staging_media_onto_an_ended_queue_keeps_shuffle(option: QueueOption) -> None:
+@pytest.mark.parametrize(
+    ("option", "expected_order"),
+    [
+        (QueueOption.ADD, ALBUM_TRACKS[::-1]),
+        (QueueOption.NEXT, ALBUM_TRACKS),
+        (QueueOption.REPLACE_NEXT, ALBUM_TRACKS[::-1]),
+    ],
+)
+async def test_staging_media_onto_an_ended_queue_keeps_shuffle(
+    option: QueueOption, expected_order: list[str]
+) -> None:
     """
     Staging media onto a finished queue keeps its shuffle, even though the queue restarts.
 
     This is deliberate, not an oversight: the shuffle is only reset for the options the user reaches
     for to start something now. Whether the queue happens to have played to its end does not change
-    what "queue this up" means, so it must not change the shuffle state either.
+    what "queue this up" means, so it must not change the shuffle state either. Add and replace next
+    shuffle the album into the queue; play next plays it as a block in its own order.
     """
     ctrl = _controller(shuffle_enabled=True, ended=True)
 
     await ctrl.play_media("q1", _album(), option)
 
     assert _queue(ctrl).shuffle_enabled is True
-    # the batch landed in shuffle order instead of the album's own track order
-    assert sorted(_played_order(ctrl)) == sorted(ALBUM_TRACKS)
-    assert _played_order(ctrl) != ALBUM_TRACKS
+    assert _played_order(ctrl) == expected_order
 
 
 @pytest.mark.parametrize("shuffle_enabled", [True, False])
@@ -719,19 +741,72 @@ async def test_enqueueing_leaves_shuffle_untouched(
     assert _queue(ctrl).shuffle_enabled is shuffle_enabled
 
 
+@pytest.mark.parametrize("shuffle", [True, False])
 @pytest.mark.parametrize("option", STAGE_OPTIONS)
-async def test_an_explicit_shuffle_is_ignored_by_the_staging_options(option: QueueOption) -> None:
-    """
-    Only the options that start the media right away act on an explicit shuffle request.
+async def test_an_explicit_shuffle_sets_the_queue_shuffle_for_the_staging_options(
+    option: QueueOption, shuffle: bool
+) -> None:
+    """An explicit shuffle request sets the queue's shuffle, also when the media is only staged."""
+    ctrl = _controller(shuffle_enabled=not shuffle)
 
-    Staging keeps (part of) the existing queue, whose items are already in the order its current
-    shuffle put them, so honouring a request here would leave them contradicting the toggle.
-    """
-    ctrl = _controller(shuffle_enabled=False)
+    await ctrl.play_media("q1", _playlist(), option, shuffle=shuffle)
 
-    await ctrl.play_media("q1", _playlist(), option, shuffle=True)
+    assert _queue(ctrl).shuffle_enabled is shuffle
+
+
+async def test_an_explicit_play_in_order_on_an_add_restores_the_queue_order() -> None:
+    """
+    An add asked to play in order puts the queue's items back in order and appends behind them.
+
+    The request goes through set_shuffle like the toggle, so the items that stay in the queue follow
+    the new state instead of contradicting it.
+    """
+    ctrl = _controller(shuffle_enabled=True, current_index=0)
+    _load_shuffled_queue(ctrl)
+
+    await ctrl.play_media("q1", _playlist(), QueueOption.ADD, shuffle=False)
 
     assert _queue(ctrl).shuffle_enabled is False
+    assert _played_order(ctrl) == ["e1", "e2", "e3", "e4", "e5", *ALBUM_TRACKS]
+
+
+@pytest.mark.parametrize("option", [QueueOption.ADD, QueueOption.NEXT])
+async def test_an_explicit_play_in_order_keeps_a_dynamic_queues_shuffle(
+    option: QueueOption,
+) -> None:
+    """An add or play next keeps a dynamic queue's sources, so its smart mix stays shuffled."""
+    ctrl = _controller(shuffle_enabled=True, smart_shuffle_active=True, is_dynamic=True)
+    _load_dynamic_pool(ctrl)
+    ctrl._queue_data["q1"].source_items = [_dynamic_playlist()]
+
+    await ctrl.play_media("q1", _playlist(), option, shuffle=False)
+
+    assert _queue(ctrl).is_dynamic is True
+    assert _queue(ctrl).shuffle_enabled is True
+
+
+@pytest.mark.parametrize(
+    ("shuffle", "keeps_preceding", "expected_order"),
+    [(None, False, ALBUM_TRACKS), (True, True, ["t1", "t4", "t3", "t2"])],
+    ids=["queue shuffle", "explicit shuffle"],
+)
+async def test_play_next_from_a_chosen_track_keeps_the_tracks_before_it_only_when_shuffled(
+    shuffle: bool | None, keeps_preceding: bool, expected_order: list[str]
+) -> None:
+    """
+    Play next from a chosen track plays from there onwards, unless the command asks for a shuffle.
+
+    Only a shuffle places the tracks before the chosen one behind it, so only then does the
+    resolver keep them; the queue's own shuffle does not reorder a play next.
+    """
+    ctrl = _controller(shuffle_enabled=True)
+
+    await ctrl.play_media("q1", _album(), QueueOption.NEXT, start_item="t1", shuffle=shuffle)
+
+    resolve_call = ctrl._media_resolver._resolve_media_items.call_args
+    assert resolve_call.kwargs["keep_preceding_items"] is keeps_preceding
+    # the chosen track comes first, and only an explicit request shuffles the rest
+    assert _played_order(ctrl) == expected_order
 
 
 def test_clear_command_resets_shuffle() -> None:
