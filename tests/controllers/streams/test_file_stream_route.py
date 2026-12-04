@@ -436,6 +436,33 @@ async def test_a_plain_request_gets_the_whole_file(rig: _Rig) -> None:
 
 
 @pytest.mark.usefixtures("passthrough_encoder")
+async def test_no_part_of_a_resumed_track_fades_in(rig: _Rig) -> None:
+    """A resumed track is a file without its fade-in, from the request that settles it."""
+    streamdetails = rig.queue_item.streamdetails
+    assert streamdetails is not None
+    streamdetails.fade_in = True
+    fade_in_per_encode: list[bool] = []
+
+    def _item_stream(queue_item: QueueItem, *args: Any, **kwargs: Any) -> AsyncGenerator[bytes]:
+        assert queue_item.streamdetails is not None
+        fade_in_per_encode.append(queue_item.streamdetails.fade_in)
+        return rig._item_stream(queue_item, *args, **kwargs)
+
+    rig.ctrl.audio.get_queue_item_stream.side_effect = _item_stream
+    await rig.decode()
+
+    await rig.fetch(method="HEAD")
+    # a probe settles nothing
+    assert streamdetails.fade_in
+    first, _ = await rig.fetch(f"bytes={100 * KIB_16}-")
+    second, _ = await rig.fetch()
+
+    assert (first.status, second.status) == (206, 200)
+    assert fade_in_per_encode
+    assert not any(fade_in_per_encode)
+
+
+@pytest.mark.usefixtures("passthrough_encoder")
 @pytest.mark.parametrize(
     ("byte_range", "first", "last"),
     [
@@ -1822,7 +1849,8 @@ def _repeat(rig: _Rig, repeat_mode: RepeatMode, *, crossfade: bool, items: int =
         (lambda rig: _complete_files(rig, crossfade=True), True),
         (lambda rig: _complete_files(rig, gapless=True, crossfade=True), False),
         (lambda rig: _complete_files(rig, fade_pending=True), False),
-        (lambda rig: setattr(rig.queue_item.streamdetails, "fade_in", True), False),
+        # the fade-in of a resume gives way to the file
+        (lambda rig: setattr(rig.queue_item.streamdetails, "fade_in", True), True),
         (lambda rig: setattr(rig.queue_item.streamdetails, "tail_overlap", Mock()), False),
         (lambda rig: setattr(rig.queue_item.streamdetails, "allow_seek", False), False),
         # the next track is asked about before its stream details are there
@@ -1855,7 +1883,7 @@ def _repeat(rig: _Rig, repeat_mode: RepeatMode, *, crossfade: bool, items: int =
     ],
 )
 def test_what_is_served_as_a_file(rig: _Rig, change: Any, served_as_file: bool) -> None:
-    """Only a track at normal speed, without a fade-in or a voice-over, is served as a file."""
+    """Only a track at normal speed, without a voice-over, is served as a file."""
     change(rig)
 
     assert rig.ctrl.serves_as_file(rig.player, rig.queue_item, ContentType.WAV) is served_as_file

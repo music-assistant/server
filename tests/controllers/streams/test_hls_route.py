@@ -276,9 +276,7 @@ async def test_a_track_goes_out_as_hls_where_the_player_takes_its_codec_as_hls()
     assert rig.ctrl.item_delivery(rig.player, rig.queue_item, ContentType.FLAC) == Delivery.HLS
 
 
-@pytest.mark.parametrize(
-    "change", ["no duration", "another speed", "a source that can not seek", "a fade-in"]
-)
+@pytest.mark.parametrize("change", ["no duration", "another speed", "a source that can not seek"])
 async def test_an_item_without_a_length_to_declare_goes_out_as_a_live_hls_stream(
     change: str,
 ) -> None:
@@ -290,10 +288,8 @@ async def test_an_item_without_a_length_to_declare_goes_out_as_a_live_hls_stream
         rig.queue_item.duration = None
     elif change == "another speed":
         rig.queue_item.extra_attributes["playback_speed"] = 1.5
-    elif change == "a source that can not seek":
-        streamdetails.allow_seek = False
     else:
-        streamdetails.fade_in = True
+        streamdetails.allow_seek = False
 
     assert (
         rig.ctrl.item_delivery(rig.player, rig.queue_item, ContentType.FLAC, FLAC_16)
@@ -304,6 +300,26 @@ async def test_an_item_without_a_length_to_declare_goes_out_as_a_live_hls_stream
     assert not rig.ctrl.serves_in_parts(rig.player, rig.queue_item)
     # the live stream waits for the player while it pauses
     assert rig.ctrl.pauses_in_place(rig.player, rig.queue_item)
+
+
+@pytest.mark.parametrize(
+    ("playback_speed", "delivery"), [(1.0, Delivery.HLS), (1.5, Delivery.STREAM)]
+)
+async def test_the_fade_in_of_a_resume_gives_way_to_hls_with_its_length(
+    playback_speed: float, delivery: Delivery
+) -> None:
+    """An item that can go out with its length does so without its fade-in; a live one keeps it."""
+    rig = await _hls_rig()
+    streamdetails = rig.queue_item.streamdetails
+    assert streamdetails is not None
+    streamdetails.fade_in = True
+    rig.queue_item.extra_attributes["playback_speed"] = playback_speed
+
+    assert rig.ctrl.item_delivery(rig.player, rig.queue_item, ContentType.FLAC) == delivery
+    # a probe settles nothing
+    assert streamdetails.fade_in
+    assert rig.ctrl.item_delivery(rig.player, rig.queue_item, ContentType.FLAC, FLAC_16) == delivery
+    assert streamdetails.fade_in is (delivery == Delivery.STREAM)
 
 
 @pytest.mark.parametrize("change", ["a radio station", "a player that does not take HLS"])

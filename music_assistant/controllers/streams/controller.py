@@ -1074,7 +1074,8 @@ class StreamsController(CoreController):
         out in the first of those the player takes its codec in (`PlayerProtocol.deliveries_for`)
         that it can, else as a stream without a length (`Delivery.STREAM`): a live HLS stream
         for a player that takes the codec only as HLS. What the first request for the audio of
-        an item is answered with stands for the rest of the playback session of its queue.
+        an item is answered with stands for the rest of the playback session of its queue. An
+        item that goes out as a file or an HLS stream plays without the fade-in of a resume.
 
         :param player: The player that fetches the stream.
         :param queue_item: The queue item the stream carries.
@@ -1117,6 +1118,9 @@ class StreamsController(CoreController):
             )
         if settles and requested_format is not None:
             self._settle_delivery(queue_item.queue_id, queue_item.queue_item_id, choice)
+            if choice != Delivery.STREAM and queue_item.streamdetails is not None:
+                # the player reads the item from many positions, each of which would fade in
+                queue_item.streamdetails.fade_in = False
         return choice
 
     def serves_as_file(
@@ -4787,9 +4791,7 @@ class StreamsController(CoreController):
             return False
         streamdetails = queue_item.streamdetails
         return streamdetails is None or (
-            streamdetails.allow_seek
-            and not streamdetails.fade_in
-            and streamdetails.tail_overlap is None
+            streamdetails.allow_seek and streamdetails.tail_overlap is None
         )
 
     def _fades_into_next_item(self, queue: PlayerQueue, queue_item: QueueItem) -> bool:
