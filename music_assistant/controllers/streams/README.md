@@ -198,8 +198,9 @@ the stream metadata, for the callback to read. The reader is ahead of the listen
 station can send many seconds of audio at once when the stream opens, and the buffers of
 the server and the player add more. So `inband_titles.py` keeps a title with the second of
 the stream it was read at, and the playback tracker hands it over once the queue plays that
-second, and calls the callback at once. A title waits at most a minute, and one read
-without a buffer is handed over at once.
+second, and calls the callback at once. Some players (Sonos) start their position at 0 again
+when a new title reaches them, so a position that jumps back counts on from the last one. A
+title waits at most a minute, and one read without a buffer is handed over at once.
 
 ## Stream Source Selection
 

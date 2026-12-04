@@ -10,7 +10,7 @@ is read shows the next song too early, so it waits for playback to reach its pos
 from __future__ import annotations
 
 import time
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING, Any, Final
 
 from music_assistant.controllers.streams.audio_buffer import AudioBuffer
 from music_assistant.controllers.streams.constants import STREAMDETAILS_INBAND_TITLE_KEY
@@ -25,6 +25,11 @@ STREAMDETAILS_PENDING_INBAND_TITLES_KEY: Final[str] = "pending_inband_stream_tit
 INBAND_TITLE_MAX_LEAD_SECONDS: Final[int] = 60
 # the most titles kept waiting, a station does not change the title that often
 MAX_PENDING_INBAND_TITLES: Final[int] = 10
+# StreamDetails.data key with the last position the player reported, and the seconds of
+# the stream it played before it last started its count anew, as (elapsed, offset)
+STREAMDETAILS_HEARD_POSITION_KEY: Final[str] = "inband_title_heard_position"
+# a position this far behind the last one is a count started anew, not a late report
+PLAYER_POSITION_RESET_SECONDS: Final[int] = 5
 
 
 def record_inband_title(streamdetails: StreamDetails, title: str) -> str | None:
@@ -66,13 +71,16 @@ def apply_heard_inband_title(streamdetails: StreamDetails, elapsed_time: float) 
     :returns: True when the in-band title changed.
     """
     data = streamdetails.data
-    if not data or not (pending := data.get(STREAMDETAILS_PENDING_INBAND_TITLES_KEY)):
+    if not data or STREAMDETAILS_PENDING_INBAND_TITLES_KEY not in data:
+        return False
+    stream_position = _heard_stream_position(data, elapsed_time)
+    if not (pending := data[STREAMDETAILS_PENDING_INBAND_TITLES_KEY]):
         return False
     now = time.monotonic()
     heard = [
         entry
         for entry in pending
-        if entry[0] <= elapsed_time or now - entry[1] >= INBAND_TITLE_MAX_LEAD_SECONDS
+        if entry[0] <= stream_position or now - entry[1] >= INBAND_TITLE_MAX_LEAD_SECONDS
     ]
     if not heard:
         return False
@@ -82,3 +90,19 @@ def apply_heard_inband_title(streamdetails: StreamDetails, elapsed_time: float) 
         return False
     data[STREAMDETAILS_INBAND_TITLE_KEY] = title
     return True
+
+
+def _heard_stream_position(data: dict[str, Any], elapsed_time: float) -> float:
+    """
+    Return the second of the stream the listener hears, from the position of the player.
+
+    :param data: The data of the stream details of the playing radio stream.
+    :param elapsed_time: The position the player reports.
+    """
+    # some players (Sonos) start their count at 0 again when a new title reaches them,
+    # so the seconds played before that are added to what they report
+    last_elapsed, offset = data.get(STREAMDETAILS_HEARD_POSITION_KEY, (0.0, 0.0))
+    if elapsed_time < last_elapsed - PLAYER_POSITION_RESET_SECONDS:
+        offset += last_elapsed - elapsed_time
+    data[STREAMDETAILS_HEARD_POSITION_KEY] = (elapsed_time, offset)
+    return float(elapsed_time + offset)
