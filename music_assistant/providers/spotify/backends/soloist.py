@@ -1863,10 +1863,7 @@ class _EngineRun:
                 self._pace_reset = False
                 pace_anchor = None
                 self._stalled_for = 0.0
-            if not (self._engine_buffering and not raw.strip(b"\x00")):
-                self._stalled_for = 0.0
-            # the sink only pads while the engine loads: its audio is still owed
-            elif self._stalled(len(raw) / _BYTES_PER_SECOND):
+            if (audio := self._without_padding(raw)) is None:
                 return
             if pace_anchor is None:
                 pace_anchor = loop.time()
@@ -1875,9 +1872,20 @@ class _EngineRun:
                 # a change of pace starts a fresh clock, without the burst of a start
                 pace_rate, pace_anchor, paced_bytes = rate, loop.time() + _PACE_BURST_S, 0
             paced_bytes += len(raw)
-            if not await self._route(raw):
+            if audio and not await self._route(audio):
                 return
             pace_anchor = await _keep_pace(pace_anchor, paced_bytes, pace_rate)
+
+    def _without_padding(self, raw: bytes) -> bytes | None:
+        """Return a capture read without the sink's padding, or None when the run failed on it."""
+        if not self._engine_buffering or raw.strip(b"\x00"):
+            self._stalled_for = 0.0
+            return raw
+        # The sink only pads while the engine loads: its audio is still owed. The padding
+        # is nobody's audio; dropped in whole frames, the item keeps its frame grid.
+        if self._stalled(len(raw) / _BYTES_PER_SECOND):
+            return None
+        return raw[len(raw) // _FRAME_BYTES * _FRAME_BYTES :]
 
     def _stalled(self, seconds: float) -> bool:
         """Count time the engine sent no audio it owed; return whether the run failed on it."""

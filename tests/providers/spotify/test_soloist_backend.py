@@ -674,6 +674,20 @@ async def test_a_full_cushion_pauses_the_engine(tmp_path: Path) -> None:
     sink.resume.assert_awaited()
 
 
+async def test_room_in_the_cushion_gives_a_loading_engine_the_sink_back(tmp_path: Path) -> None:
+    """Spotify only plays what it loaded once the sink takes it again."""
+    run = _make_run(tmp_path)
+    item = run.current_item
+    while not item.chunks.full():
+        item.chunks.put_nowait(b"\x01")
+    blocked = asyncio.ensure_future(run._hand_over(item, b"\x02"))
+    await asyncio.sleep(0.01)
+    run._engine_buffering = True
+    item.chunks.get_nowait()
+    assert await blocked is True
+    _sink(run).resume.assert_awaited()
+
+
 async def test_a_full_cushion_still_ends_the_stream(tmp_path: Path) -> None:
     """The end of delivery survives a cushion with no room left for the sentinel."""
     # no duration: this covers the cushion, not how much audio arrived
@@ -3416,6 +3430,25 @@ async def test_only_padding_from_a_loading_engine_still_fails_the_run(
     assert run._error == "Spotify stopped sending audio"
     # it failed on the padding itself, not once the pipe ran dry
     assert await asyncio.wait_for(reader.read(1), 0.1)
+
+
+async def test_padding_while_the_engine_loads_is_not_the_items_audio(tmp_path: Path) -> None:
+    """The zeros a running sink renders while Spotify loads more never reach the item."""
+    run = _live_run(tmp_path)
+    run._reader = reader = asyncio.StreamReader()
+    item = run.current_item
+    await run._handle_event(_playback_event("buffering", uri=TRACK_A))
+    # not a whole number of frames: what is left of the last one stays on the grid
+    reader.feed_data(_silence(0.5) + b"\x00" * 3)
+    reading = asyncio.ensure_future(run._read_capture())
+    await asyncio.sleep(0.05)
+    assert item.raw_read == 3
+    await run._handle_event(_playback_event("playing", uri=TRACK_A))
+    reader.feed_data(b"\x00" * 5 + _audio(0.25))
+    await asyncio.sleep(0.05)
+    assert _cushioned(item) == _audio(0.25)
+    run._stopped = True
+    await asyncio.wait_for(reading, 2)
 
 
 @pytest.mark.parametrize("hold", ["paused", "cushion_full", "released", "moving"])
