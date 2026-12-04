@@ -846,10 +846,10 @@ class AirPlayPlayer(PlayerProtocol):
 
     async def play_media(self, media: PlayerMedia) -> None:
         """Handle PLAY MEDIA on given player."""
+        # the player is being (re)purposed on purpose: drop any pending
+        # automatic re-join or solo resume left over from an unexpected stream loss
+        self.cancel_recovery()
         async with self._lock:
-            # the player is being (re)purposed on purpose: drop any pending
-            # automatic re-join or solo resume left over from an unexpected stream loss
-            self.cancel_recovery()
             if self._resume_task is not asyncio.current_task():
                 self._last_solo_resume_at = None
             if self.synced_to:
@@ -994,7 +994,7 @@ class AirPlayPlayer(PlayerProtocol):
         :param player_ids_to_remove: Protocol ids of the AirPlay players to remove.
         """
         async with self._lock:
-            self.cancel_recovery()
+            self.cancel_solo_resume()
             if self.synced_to:
                 # this should not happen, but guard anyways
                 raise RuntimeError("Player is synced, cannot set members")
