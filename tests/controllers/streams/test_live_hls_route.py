@@ -20,6 +20,7 @@ from music_assistant.controllers.streams.live_hls_stream import LiveHlsStream
 from music_assistant.helpers.ffmpeg import check_ffmpeg_version
 from music_assistant.models.media_capabilities import AudioSourceMixin, AudioSourceRefusedError
 from music_assistant.models.player_protocol import Delivery, PlayableFormat
+from music_assistant.providers.bluesound.player import BluesoundPlayer
 from tests.controllers.streams.test_file_stream_route import (
     BASE_URL,
     ITEM_ID,
@@ -32,6 +33,7 @@ from tests.controllers.streams.test_file_stream_route import (
     _tone,
 )
 from tests.controllers.streams.test_hls_route import FLAC_16, _bind_hls, _body, _decode
+from tests.models.test_player_offered_formats import EVERY_OPTION, _protocol
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
@@ -511,3 +513,35 @@ async def test_a_player_that_takes_flac_as_a_stream_too_gets_no_live_hls() -> No
     assert await rig.ctrl.resolve_stream_url(PLAYER_ID, media) == (
         f"{BASE_URL}/flow/{SESSION_ID}/{QUEUE_ID}/{ITEM_ID}/{PLAYER_ID}.flac"
     )
+
+
+async def test_a_bluesound_player_gets_a_track_as_hls_and_the_rest_as_a_stream() -> None:
+    """BluOS plays a VOD playlist itself, but can not play a live one."""
+    rig = await _live_rig(5, 5)
+    player = rig.rig.player
+    player.playable_formats = _protocol(BluesoundPlayer, {}, EVERY_OPTION).playable_formats
+    item_url = f"{BASE_URL}/single/{SESSION_ID}/{QUEUE_ID}/{ITEM_ID}/{PLAYER_ID}.flac"
+    track = PlayerMedia(
+        uri="library://track/1",
+        media_type=MediaType.TRACK,
+        queue_item_id=ITEM_ID,
+        queue_session_id=SESSION_ID,
+        source_id=QUEUE_ID,
+    )
+    radio = PlayerMedia(
+        uri="radio://1",
+        media_type=MediaType.RADIO,
+        queue_item_id=ITEM_ID,
+        queue_session_id=SESSION_ID,
+        source_id=QUEUE_ID,
+    )
+
+    assert not rig.ctrl._streams_as_hls(player, ContentType.FLAC)
+    assert rig.ctrl.item_delivery(player, rig.rig.queue_item, ContentType.FLAC) == Delivery.HLS
+    assert await rig.ctrl.resolve_stream_url(PLAYER_ID, track) == f"{item_url}/index.m3u8"
+    player.flow_mode = True
+    assert await rig.ctrl.resolve_stream_url(PLAYER_ID, track) == (
+        f"{BASE_URL}/flow/{SESSION_ID}/{QUEUE_ID}/{ITEM_ID}/{PLAYER_ID}.flac"
+    )
+    rig.rig.queue_item.media_item = MagicMock(media_type=MediaType.RADIO)
+    assert await rig.ctrl.resolve_stream_url(PLAYER_ID, radio) == item_url

@@ -133,10 +133,14 @@ class BluesoundPlayer(PlayerProtocol):
 
     @property
     def playable_formats(self) -> list[PlayableFormat]:
-        """Return the codecs the player plays, with FLAC as an HLS stream."""
-        # FLAC has no exact length up front, which BluOS needs: as HLS a track declares it
+        """Return the codecs the player plays, with FLAC as an HLS or a plain stream."""
+        # FLAC has no exact length up front, which BluOS needs: as HLS a track declares it.
+        # BluOS hands a live HLS playlist to an ffmpeg that can not play it, so a stream
+        # without a length goes out as a plain stream
         return [
-            replace(fmt, deliveries=(Delivery.HLS,)) if fmt.codec == ContentType.FLAC else fmt
+            replace(fmt, deliveries=(Delivery.HLS, Delivery.STREAM))
+            if fmt.codec == ContentType.FLAC
+            else fmt
             for fmt in super().playable_formats
         ]
 

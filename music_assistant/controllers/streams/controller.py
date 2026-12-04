@@ -3362,7 +3362,11 @@ class StreamsController(CoreController):
             hls.mix = mix
             self._hls_streams.add(url_player_id, key, hls)
         part = request.match_info["hls_part"]
-        headers = {**_HLS_HEADERS, "Content-Type": get_mime_type("mp4")}
+        headers = {
+            **_HLS_HEADERS,
+            "Content-Type": get_mime_type("mp4"),
+            "icy-name": sanitize_http_header_value(queue_item.name),
+        }
         if part == PLAYLIST_NAME:
             headers["Content-Type"] = get_mime_type("m3u8")
             body = hls.playlist().encode()
