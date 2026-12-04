@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any, cast
 
 import aiohttp
-from music_assistant_models.config_entries import ConfigEntry
+from music_assistant_models.config_entries import ConfigEntry, ConfigValueOption
 from music_assistant_models.enums import (
     ConfigEntryType,
     ExternalID,
@@ -97,6 +97,7 @@ from .constants import (
     CONF_AUDIOBOOKS_SUPPORTED,
     CONF_CLIENT_ID,
     CONF_PLAYBACK_BACKEND,
+    CONF_PLAYING_ELSEWHERE,
     CONF_REFRESH_TOKEN_DEV,
     CONF_REFRESH_TOKEN_GLOBAL,
     CONF_SPOTIFY_NORMALIZATION,
@@ -106,7 +107,12 @@ from .constants import (
     GLOBAL_SEARCH_LIMIT,
     GLOBAL_SEARCH_TIMEOUT,
     LIKED_SONGS_FAKE_PLAYLIST_ID_PREFIX,
+    PLAYING_ELSEWHERE_LEAVE_PLAYING,
+    PLAYING_ELSEWHERE_TAKE_OVER,
+    PLAYING_ELSEWHERE_TIMEOUT,
+    PLAYLIST_ITEM_TYPES,
     SOLOIST_DATA_DIR_NAME,
+    SOLOIST_DEVICE_NAME,
 )
 from .helpers import get_spotify_token
 from .parsers import (
@@ -182,6 +188,18 @@ class SpotifyProvider(MusicProvider):
                 options=AUDIO_QUALITY_OPTIONS,
                 # librespot streams Spotify's own file untouched, so there is
                 # nothing to choose there
+                hidden=not self._soloist_configured,
+            ),
+            ConfigEntry(
+                key=CONF_PLAYING_ELSEWHERE,
+                type=ConfigEntryType.STRING,
+                default_value=PLAYING_ELSEWHERE_TAKE_OVER,
+                required=False,
+                options=[
+                    ConfigValueOption(PLAYING_ELSEWHERE_TAKE_OVER),
+                    ConfigValueOption(PLAYING_ELSEWHERE_LEAVE_PLAYING),
+                ],
+                # librespot fetches each item on its own and never takes the account over
                 hidden=not self._soloist_configured,
             ),
             ConfigEntry(
@@ -482,6 +500,9 @@ class SpotifyProvider(MusicProvider):
         if subpath == "recently-played":
             return await self._get_recently_played()
 
+        if subpath == "recently-played-collections":
+            return await self._get_recently_played_collections()
+
         # For root path, add curated folders on top of standard library folders.
         # At the root the path always ends in "://", so curated paths can be appended directly.
         if not subpath:
@@ -510,6 +531,14 @@ class SpotifyProvider(MusicProvider):
                     translation_key="recently_played",
                     is_playable=True,
                 ),
+                BrowseFolder(
+                    item_id="recently-played-collections",
+                    provider=self.instance_id,
+                    path=f"{path}recently-played-collections",
+                    name="Recently Played Albums & Playlists",
+                    translation_key="recently_played_collections",
+                    is_playable=False,
+                ),
             ]
             standard = await super().browse(path)
             return [*curated, *standard]
@@ -525,7 +554,14 @@ class SpotifyProvider(MusicProvider):
                 name="Recently played on Spotify",
                 translation_key="recently_played",
                 icon="mdi-history",
-            )
+            ),
+            RecommendationFolder(
+                item_id="recently_played_collections",
+                provider=self.instance_id,
+                name="Recently played albums and playlists on Spotify",
+                translation_key="recently_played_collections",
+                icon="mdi-history",
+            ),
         ]
 
     async def get_recommendation_items(
@@ -538,6 +574,8 @@ class SpotifyProvider(MusicProvider):
         """
         if item_id == "recently_played":
             return UniqueList(await self._get_recently_played())
+        if item_id == "recently_played_collections":
+            return UniqueList(await self._get_recently_played_collections())
         return UniqueList()
 
     @use_cache(cache_checksum="global_session_v1")
@@ -586,7 +624,7 @@ class SpotifyProvider(MusicProvider):
     @use_cache()
     async def get_album(self, prov_album_id: str) -> Album:
         """Get full album details by id."""
-        album_obj = await self._get_data(f"albums/{prov_album_id}")
+        album_obj = await self._get_album_data(prov_album_id)
         return parse_album(album_obj, self)
 
     @use_cache()
@@ -835,18 +873,33 @@ class SpotifyProvider(MusicProvider):
     @use_cache(86400 * 365, allow_expired_cache=True)  # 1 year - album track listings are immutable
     async def get_album_tracks(self, prov_album_id: str) -> list[Track]:
         """Get all album tracks for given album id."""
-        # the result cache outlives the page cache, which would only add a request
-        return [
-            parse_track(item, self)
-            async for item in self._get_all_items(f"albums/{prov_album_id}/tracks", use_cache=False)
-            if item["id"]
-        ]
+        # the album carries its first page of tracks, and shares this request with a
+        # lookup of the album itself
+        album_obj = await self._get_album_data(prov_album_id)
+        first_page = album_obj["tracks"]
+        items = list(first_page["items"])
+        if first_page.get("next"):
+            # the result cache outlives the page cache, which would only add a request
+            items += [
+                item
+                async for item in self._get_all_items(
+                    f"albums/{prov_album_id}/tracks", use_cache=False, start=first_page["limit"]
+                )
+            ]
+        return [parse_track(item, self) for item in items if item and item["id"]]
 
     @use_cache(3600 * 3, allow_expired_cache=True)  # 3 hours
-    async def get_playlist_tracks(self, prov_playlist_id: str, page: int = 0) -> list[Track]:
-        """Get playlist tracks."""
+    async def get_playlist_tracks(
+        self, prov_playlist_id: str, page: int = 0
+    ) -> list[Track | PodcastEpisode]:
+        """Get playlist tracks and podcast episodes."""
         is_liked_songs = prov_playlist_id == self._get_liked_songs_playlist_id()
         uri = "me/tracks" if is_liked_songs else f"playlists/{prov_playlist_id}/items"
+        # Without additional_types Spotify returns an episode in a playlist as a track
+        # object carrying the episode id, which then 404s on the tracks endpoint.
+        page_kwargs: dict[str, Any] = (
+            {} if is_liked_songs else {"additional_types": PLAYLIST_ITEM_TYPES}
+        )
 
         # Liked songs are read with the same session as the library sync,
         # so both share their cached pages
@@ -882,18 +935,33 @@ class SpotifyProvider(MusicProvider):
                         limit=page_size,
                         offset=offset,
                         use_global_session=use_global,
+                        **page_kwargs,
                     )
-                break
             except MediaNotFoundError:
                 if use_global or not self.dev_session_active:
                     raise
                 # Development Mode exposes metadata but restricts items for non-owned playlists.
                 use_global = True
+                continue
+            entries = spotify_result.get("items") or []
+            # Development Mode can also list the entries of a non-owned playlist with the
+            # track of each entry left out
+            if (
+                self.dev_session_active
+                and not use_global
+                and entries
+                and not any(
+                    entry and (entry.get("item") or entry.get("track")) for entry in entries
+                )
+            ):
+                use_global = True
+                continue
+            break
 
         if use_global and not known_global:
             await self._set_playlist_requires_global_token(prov_playlist_id)
 
-        result: list[Track] = []
+        result: list[Track | PodcastEpisode] = []
         total = spotify_result.get("total", 0)
         items = spotify_result.get("items", [])
         # playlists/{id}/items is transitioning from item["track"] to item["item"]
@@ -903,12 +971,16 @@ class SpotifyProvider(MusicProvider):
             # so we need to break when we've reached the total.
             if (offset + index) > total:
                 break
-            track_data = item and (item.get("item") or item.get("track"))
-            if not (track_data and track_data.get("id")):
+            item_data = item and (item.get("item") or item.get("track"))
+            if not (item_data and item_data.get("id")):
                 continue
-            track = parse_track(track_data, self)
-            track.position = offset + index
-            result.append(track)
+            playlist_item: Track | PodcastEpisode
+            if item_data.get("type") == "episode":
+                playlist_item = parse_podcast_episode(item_data, self)
+            else:
+                playlist_item = parse_track(item_data, self)
+            playlist_item.position = offset + index
+            result.append(playlist_item)
         return result
 
     @use_cache(86400 * 14, allow_expired_cache=True)  # 14 days
@@ -1005,12 +1077,15 @@ class SpotifyProvider(MusicProvider):
         track_uris = []
         for pos in positions_to_remove:
             uri = f"playlists/{prov_playlist_id}/items"
-            spotify_result = await self._get_data(uri, limit=1, offset=pos - 1)
+            spotify_result = await self._get_data(
+                uri, limit=1, offset=pos - 1, additional_types=PLAYLIST_ITEM_TYPES
+            )
             for item in spotify_result["items"]:
-                track_data = item and (item.get("item") or item.get("track"))
-                if not (track_data and track_data.get("id")):
+                item_data = item and (item.get("item") or item.get("track"))
+                if not (item_data and item_data.get("id")):
                     continue
-                track_uris.append({"uri": f"spotify:track:{track_data['id']}"})
+                item_type = "episode" if item_data.get("type") == "episode" else "track"
+                track_uris.append({"uri": f"spotify:{item_type}:{item_data['id']}"})
         data = {"items": track_uris}
         await self._delete_data(f"playlists/{prov_playlist_id}/items", data=data)
 
@@ -1083,7 +1158,7 @@ class SpotifyProvider(MusicProvider):
 
             # Calculate total duration and convert to seconds for StreamDetails
             total_duration_ms = sum(chapter.get("duration_ms", 0) for chapter in chapters_data)
-            duration_seconds = total_duration_ms // 1000
+            duration_seconds = total_duration_ms / 1000
 
             # Create chapter URIs for streaming
             chapter_uris = []
@@ -1132,6 +1207,33 @@ class SpotifyProvider(MusicProvider):
         if MediaType.AUDIOBOOK in (playing.media_type, upcoming.media_type):
             return
         await self.backend.feed_next(playing.uri, _spotify_uri(upcoming))
+
+    async def playing_elsewhere(self, alternative_available: bool) -> str | None:
+        """
+        Return the device outside Music Assistant this account plays on, unless it is taken over.
+
+        :param alternative_available: Whether another source can still play the item.
+        """
+        backend = self._soloist_backend
+        # librespot never takes the account over, and while a run is up Music Assistant
+        # is the device the account plays on
+        if backend is None or backend.run_active:
+            return None
+        if not alternative_available and not self._leaves_playback_elsewhere:
+            return None
+        try:
+            async with asyncio.timeout(PLAYING_ELSEWHERE_TIMEOUT):
+                playback = await self._get_data("me/player")
+        except Exception as err:  # noqa: BLE001 - see the comment below
+            # not knowing where the account plays must not keep the item from playing
+            self.logger.debug("Could not ask Spotify where this account plays: %s", err)
+            return None
+        device = playback.get("device") or {}
+        if not playback.get("is_playing") or device.get("name") == SOLOIST_DEVICE_NAME:
+            return None
+        device_name = str(device.get("name") or "another device")
+        self.logger.debug("This Spotify account plays on %s", device_name)
+        return device_name
 
     async def get_audio_stream(
         self, streamdetails: StreamDetails, seek_position: int = 0
@@ -1552,6 +1654,14 @@ class SpotifyProvider(MusicProvider):
         return backend if isinstance(backend, SoloistBackend) else None
 
     @property
+    def _leaves_playback_elsewhere(self) -> bool:
+        """Return whether playback leaves this account to a device outside Music Assistant."""
+        # the default is stated here too: get_value answers with the argument, not the
+        # entry's default, if the key was never parsed into the config
+        setting = self.config.get_value(CONF_PLAYING_ELSEWHERE, PLAYING_ELSEWHERE_TAKE_OVER)
+        return setting == PLAYING_ELSEWHERE_LEAVE_PLAYING
+
+    @property
     def _instance_storage_dir(self) -> Path:
         """Return this instance's private storage directory."""
         return Path(self.mass.storage_path) / "spotify" / self.instance_id
@@ -1640,17 +1750,19 @@ class SpotifyProvider(MusicProvider):
         ]
 
     @use_cache(300)
-    async def _get_recently_played(self) -> list[Track]:
-        """Get the user's recently played tracks from Spotify without mutating the playlog."""
+    async def _get_recently_played_entries(self) -> list[dict[str, Any]]:
+        """Get the raw entries of the user's Spotify listening history, most recent first."""
         try:
             result = await self._get_data("me/player/recently-played", limit=50)
         except MediaNotFoundError:
             return []
+        return [entry for entry in result.get("items") or [] if isinstance(entry, dict)]
+
+    async def _get_recently_played(self) -> list[Track]:
+        """Get the user's recently played tracks from Spotify without mutating the playlog."""
         tracks: list[Track] = []
         seen_ids: set[str] = set()
-        for entry in result.get("items") or []:
-            if not isinstance(entry, dict):
-                continue
+        for entry in await self._get_recently_played_entries():
             track_obj = entry.get("track")
             if (
                 not isinstance(track_obj, dict)
@@ -1662,6 +1774,45 @@ class SpotifyProvider(MusicProvider):
             seen_ids.add(track_id)
             tracks.append(parse_track(track_obj, self))
         return tracks
+
+    async def _get_recently_played_collections(self) -> list[Album | Playlist]:
+        """
+        Get the albums and playlists the user recently played from on Spotify, most recent first.
+
+        Spotify only reports the album or playlist for tracks that were started from one, so
+        plays started from search, the queue or a radio are not represented.
+        """
+        collections: list[Album | Playlist] = []
+        seen_uris: set[str] = set()
+        for entry in await self._get_recently_played_entries():
+            context = entry.get("context")
+            if not isinstance(context, dict):
+                continue
+            context_type = context.get("type")
+            context_uri = context.get("uri")
+            if (
+                context_type not in ("album", "playlist")
+                or not isinstance(context_uri, str)
+                or context_uri in seen_uris
+            ):
+                continue
+            seen_uris.add(context_uri)
+            context_id = context_uri.rsplit(":", 1)[-1]
+            if context_type == "album":
+                # the history entry already carries the album of its track, which spares a request
+                track_obj = entry.get("track")
+                album_obj = track_obj.get("album") if isinstance(track_obj, dict) else None
+                if isinstance(album_obj, dict) and album_obj.get("id") == context_id:
+                    collections.append(parse_album(album_obj, self))
+                    continue
+            try:
+                if context_type == "album":
+                    collections.append(await self.get_album(context_id))
+                else:
+                    collections.append(await self.get_playlist(context_id))
+            except MediaNotFoundError:
+                continue
+        return collections
 
     async def _get_liked_songs_playlist(self) -> Playlist:
         if self._sp_user is None:
@@ -1820,7 +1971,7 @@ class SpotifyProvider(MusicProvider):
                     total_duration_seconds += duration_seconds
 
                 audiobook.metadata.chapters = chapters
-                audiobook.duration = int(total_duration_seconds)
+                audiobook.duration = total_duration_seconds
 
         except (MediaNotFoundError, ResourceTemporarilyUnavailable, ProviderUnavailableError) as e:
             self.logger.warning("Failed to get chapters for audiobook %s: %s", audiobook.item_id, e)
@@ -1908,6 +2059,7 @@ class SpotifyProvider(MusicProvider):
         key: str = "items",
         limit: int = 50,
         use_cache: bool = True,
+        start: int = 0,
         **kwargs: Any,
     ) -> AsyncGenerator[dict[str, Any]]:
         """
@@ -1918,8 +2070,9 @@ class SpotifyProvider(MusicProvider):
         :param limit: Number of items to request per page.
         :param use_cache: Serve pages from the page cache, at the cost of one extra request that
             checks the list for changes; when False, every page is requested from the API.
+        :param start: Offset of the first item to list.
         """
-        offset = 0
+        offset = start
         cache_checksum: str | None = None
         total = 0
         if use_cache:
@@ -1972,6 +2125,11 @@ class SpotifyProvider(MusicProvider):
             cache_key, result, provider=self.instance_id, checksum=cache_checksum
         )
         return result
+
+    @use_cache(120)  # short cache: the album and its track listing share one request
+    async def _get_album_data(self, prov_album_id: str) -> dict[str, Any]:
+        """Get the raw album object, including its first page of tracks."""
+        return await self._get_data(f"albums/{prov_album_id}")
 
     @use_cache(120, allow_bypass=False)  # short cache: repeated traversals reuse metadata
     async def _get_cached_paginated_meta(self, /, endpoint: str, **kwargs: Any) -> dict[str, Any]:

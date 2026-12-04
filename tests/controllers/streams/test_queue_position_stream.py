@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock, MagicMock, Mock
 
 import pytest
 from aiohttp import web
-from music_assistant_models.enums import MediaType
+from music_assistant_models.enums import ContentType, MediaType
 from music_assistant_models.player import PlayerMedia
 
 from music_assistant.controllers.streams.controller import StreamsController
@@ -133,12 +133,12 @@ def _url_controller() -> Any:
     """Return a streams controller with one gapless, non-flow HTTP output protocol."""
     controller: Any = StreamsController.__new__(StreamsController)
     controller._base_url = "http://mass:8097"
-    controller._flow_mode_owners = {}
     controller._boundary_mix_owners = {}
     controller.mass = mass = MagicMock()
     protocol = MagicMock()
     protocol.config.get_value.side_effect = lambda _key, default=None: default
     protocol.flow_mode = False
+    protocol.output_codec_for.return_value = ContentType.FLAC
     protocol.supports_feature.return_value = True
     mass.players.get_output_protocol.return_value = protocol
     mass.player_queues.get.return_value = SimpleNamespace(
@@ -173,7 +173,7 @@ async def test_a_queue_position_resolves_to_the_position_url() -> None:
 async def test_a_flow_mode_queue_ignores_the_queue_position() -> None:
     """A queue played as one stream has no per-item fetches, so its URL stays the flow URL."""
     controller = _url_controller()
-    controller.set_flow_mode_required("queue-1", "ai_radio", True)
+    controller.mass.players.get_output_protocol.return_value.flow_mode = True
 
     url = await controller.resolve_stream_url("player-1", _media(), queue_index=3)
 

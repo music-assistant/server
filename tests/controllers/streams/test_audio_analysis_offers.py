@@ -153,3 +153,38 @@ async def test_background_scan_feeds_only_providers_that_declared_tracks(
     assert tracks.process_pcm_chunk.await_count == len(chunks)
     radio_only.start_analysis.assert_not_awaited()
     radio_only.process_pcm_chunk.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_background_scan_skips_providers_without_tracks(
+    controller: AudioAnalysisController,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A provider that declared no tracks never makes the library a scan candidate."""
+    tracks = _aa_provider("tracks")
+    tracks.analysis_version = 1
+    live_only = _aa_provider("live_only", frozenset({MediaType.AUDIO_SOURCE}))
+    monkeypatch.setattr(
+        AudioAnalysisController, "providers", property(lambda _self: [tracks, live_only])
+    )
+    find_candidates = AsyncMock(return_value=[])
+    monkeypatch.setattr(controller, "_find_candidates_missing_analysis", find_candidates)
+
+    await controller._run_background_scan()
+
+    find_candidates.assert_awaited_once_with({"tracks": 1}, limit=0)
+
+
+@pytest.mark.asyncio
+async def test_coverage_is_zero_for_provider_without_tracks(
+    controller: AudioAnalysisController,
+    registry: dict[str, MagicMock],
+) -> None:
+    """A provider that declared no tracks reports no pending library tracks."""
+    live_only = _aa_provider("live_only", frozenset({MediaType.AUDIO_SOURCE}))
+    live_only.analysis_version = 1
+    registry[live_only.domain] = live_only
+
+    coverage = await controller.get_coverage(live_only.domain)
+
+    assert (coverage.analyzed, coverage.pending, coverage.stale_version) == (0, 0, 0)

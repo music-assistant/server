@@ -1,0 +1,23 @@
+"""Errors raised by the streams controller."""
+
+from __future__ import annotations
+
+from music_assistant_models.errors import AudioError
+
+
+class RadioStreamRefusedError(AudioError):
+    """Raised when a radio station refuses the connection to its stream."""
+
+    translation_key = "radio_stream_refused"
+
+    def __init__(self, url: str, reason: str) -> None:
+        """
+        Initialize the error.
+
+        :param url: The stream url of the station that refused the connection.
+        :param reason: The status and reason the station answered with, e.g. "403 Forbidden".
+        """
+        super().__init__(
+            f"Radio station refused the connection ({reason}): {url}",
+            translation_args=[reason],
+        )

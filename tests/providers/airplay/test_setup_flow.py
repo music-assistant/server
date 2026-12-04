@@ -771,3 +771,23 @@ async def test_ready_player_is_not_asked_for_a_password() -> None:
     # no password form for a ready player - only the skippable re-pair offer
     assert forms == ["streaming_repair_offer"]
     pairing_cls.assert_not_called()
+
+
+async def test_stored_password_of_an_unprotected_device_is_removed() -> None:
+    """Running the setup drops a password stored for a device that announces none."""
+
+    async def finish(_session: SetupSession, _values: dict[str, Any]) -> dict[str, str]:
+        return {"player_id": "test_player"}
+
+    session, mass = _make_session(finish)
+    # flags without the PIN/legacy/password bits: no pairing or password required
+    player = _streaming_player(flags="0x4")
+    player._store_device_password("hunter2")
+
+    with patch(_PAIRING_TARGET):
+        task = asyncio.create_task(player.run_setup_flow(session))
+        await _wait_for(lambda: session.finished)
+        await task
+
+    assert not [step for step in _published_steps(mass) if step.type == FlowStepType.FORM]
+    assert player.device_password is None

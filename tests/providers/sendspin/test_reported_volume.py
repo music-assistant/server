@@ -41,6 +41,7 @@ _CLIENT_CODE = (
     "_is_current_client_event",
     "_await_client_hello",
     "_handle_client_removed",
+    "_look_for_set_of",
 )
 
 
@@ -143,7 +144,9 @@ async def _connect(
     provider: Any = scenario.provider("sendspin")
     for name in _CLIENT_CODE:
         setattr(provider, name, getattr(SendspinProvider, name).__get__(provider))
-    provider.server_api = SimpleNamespace(get_client={CLIENT_ID: client}.get)
+    provider.server_api = SimpleNamespace(
+        get_client={CLIENT_ID: client}.get, allow_noncompliant_clients=True
+    )
     provider.is_virtual_player = lambda _client_id: False
     provider.sources = SendspinSources(provider)
     provider.is_held_unapproved = lambda _client_id: False

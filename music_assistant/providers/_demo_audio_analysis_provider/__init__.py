@@ -32,7 +32,8 @@ IMPORTANT NOTE:
 We strongly recommend developing on either macOS or Linux and start your development
 environment by running the setup.sh script in the scripts folder of the repository.
 This will create a virtual environment and install all dependencies needed for development.
-See also our general DEVELOPMENT.md guide in the repository for more information.
+See also our guide for more information:
+https://contributors.music-assistant.io/providers/other-providers/#audio-analysis-providers
 """
 
 from __future__ import annotations

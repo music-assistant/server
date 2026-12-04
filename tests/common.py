@@ -18,6 +18,7 @@ from music_assistant_models.auth import User, UserRole
 from music_assistant_models.config_entries import PlayerConfig
 from music_assistant_models.constants import PLAYER_CONTROL_NONE
 from music_assistant_models.enums import (
+    ContentType,
     EventType,
     IdentifierType,
     PlaybackState,
@@ -31,7 +32,7 @@ from music_assistant_models.player import DeviceInfo
 from music_assistant_models.player import Player as PlayerState
 from music_assistant_models.unique_list import UniqueList
 
-from music_assistant.constants import CONF_PROVIDERS
+from music_assistant.constants import CONF_ENTRY_ANNOUNCE_VOLUME_STRATEGY, CONF_PROVIDERS
 from music_assistant.controllers.config import ConfigController
 from music_assistant.controllers.players import PlayerController
 from music_assistant.controllers.players.constants import PlayerLockPurpose
@@ -41,7 +42,11 @@ from music_assistant.controllers.webserver.helpers.auth_middleware import (
 )
 from music_assistant.mass import MusicAssistant
 from music_assistant.models.player import Player
-from music_assistant.models.player_protocol import PlayerProtocol
+from music_assistant.models.player_protocol import (
+    PlayableFormat,
+    PlayerProtocol,
+    playable_formats_for,
+)
 from music_assistant.models.player_provider import PlayerProvider
 from music_assistant.models.player_state import (
     GroupSnapshot,
@@ -55,6 +60,19 @@ if TYPE_CHECKING:
     from music_assistant_models.config_entries import ProviderAccess
     from music_assistant_models.event import MassEvent
 
+
+# the codecs the formats a player offers are read for, None for those of any codec
+OFFERED_FORMAT_CODECS: tuple[ContentType | None, ...] = (
+    None,
+    ContentType.WAV,
+    ContentType.FLAC,
+    ContentType.MP3,
+    ContentType.AAC,
+    ContentType.ALAC,
+    ContentType.OPUS,
+    ContentType.PCM,
+    ContentType.PCM_S16LE,
+)
 
 # every value of a published state: its fields and its calculated properties
 _PLAYER_STATE_NAMES = [field.name for field in dataclasses.fields(PlayerState)] + [
@@ -183,6 +201,15 @@ async def wait_for_sync_completion(mass: MusicAssistant) -> AsyncGenerator[None]
                 await flag.wait()
         finally:
             release_cb()
+
+
+async def wait_for_cache_writes(mass: MusicAssistant) -> None:
+    """
+    Wait for the background tasks of the server, so what `@use_cache` fetched is kept.
+
+    :param mass: The server whose background tasks to wait for.
+    """
+    await asyncio.gather(*tuple(mass._tracked_tasks.values()))
 
 
 def scheduled_call(coro: CoroutineType[Any, Any, Any]) -> tuple[str, dict[str, Any]]:
@@ -324,7 +351,8 @@ def use_player_registry(mass: MagicMock | MusicAssistant) -> MagicMock:
     Give a mass a mocked players controller that looks players and protocols up for real.
 
     Its registries are empty: ``attach_mock()`` fills them. No player control or live
-    audio source exists.
+    audio source exists, and every player defaults to the regular announcement volume
+    strategy.
 
     :param mass: The (mocked) MusicAssistant instance.
     """
@@ -351,6 +379,9 @@ def use_player_registry(mass: MagicMock | MusicAssistant) -> MagicMock:
     players.is_live_audio_source = MagicMock(return_value=False)
     players.get_player_control = MagicMock(return_value=None)
     players.player_controls = MagicMock(return_value=[])
+    players.get_default_announcement_volume_strategy = MagicMock(
+        return_value=CONF_ENTRY_ANNOUNCE_VOLUME_STRATEGY.default_value
+    )
     players.scale_volume_from_device = MagicMock(side_effect=lambda _player_id, volume: volume)
     mass.players = players
     return players
@@ -566,6 +597,10 @@ class MockProvider:
 class MockProtocol(PlayerProtocol):
     """Mock protocol object of a player provider for testing."""
 
+    # the (sample_rate, bit_depth) pairs a test declares the protocol plays WAV, FLAC and MP3
+    # in, None for those of the sample rates setting
+    declared_sample_rates: list[tuple[int, int]] | None = None
+
     def __init__(
         self,
         provider: MockProvider,
@@ -604,6 +639,20 @@ class MockProtocol(PlayerProtocol):
         if identifiers:
             for conn_type, value in identifiers.items():
                 self._attr_device_info.add_identifier(conn_type, value)
+
+    @property
+    def playable_formats(self) -> list[PlayableFormat]:
+        """Return WAV, FLAC and MP3 in the declared sample rates, else the default formats."""
+        if self.declared_sample_rates is None:
+            return super().playable_formats
+        return playable_formats_for(
+            (ContentType.WAV, ContentType.FLAC, ContentType.MP3), self.declared_sample_rates
+        )
+
+    @property
+    def declares_supported_sample_rates(self) -> bool:
+        """Return whether the test declared the sample rates of the protocol."""
+        return self.declared_sample_rates is not None
 
     async def set_members(
         self,
@@ -793,7 +842,7 @@ def make_group_snapshot(
     :param state: The state the group player publishes.
     :param values: The values that differ from that group player.
     """
-    defaults: dict[str, Any] = {"powered": None, "is_active_session": False}
+    defaults: dict[str, Any] = {"powered": None, "is_active_session": False, "counts_in": False}
     return GroupSnapshot(
         player_id=player_id,
         state=state or make_player_state(player_id),
@@ -851,6 +900,8 @@ def make_state_inputs(**values: Any) -> StateInputs:
         "protocols": [],
         "active_output_protocol": None,
         "active_mass_source": None,
+        "fake_paused": False,
+        "fake_pause_ending": False,
         "sleep_timer_expires_at": None,
         "sleep_timer_mode": None,
         "extra_attributes": {},
@@ -869,6 +920,36 @@ def make_state_inputs(**values: Any) -> StateInputs:
         "source_names": {},
     }
     return StateInputs(**(defaults | values))
+
+
+def offered_formats(protocol: PlayerProtocol) -> dict[str, Any]:
+    """
+    Return what a player offers to be streamed in, as the streams and config controllers read it.
+
+    That is the codec of each playback quality level, the default level, whether the player
+    declares its sample rates itself, and the (sample rate, bit depth) pairs per codec.
+
+    :param protocol: The player protocol.
+    """
+    return {
+        "levels": list(protocol.playback_quality_codecs.items()),
+        "default": protocol.default_playback_quality,
+        "declares_rates": protocol.declares_supported_sample_rates,
+        "pairs": {
+            codec: protocol.get_supported_sample_rates(codec) for codec in OFFERED_FORMAT_CODECS
+        },
+    }
+
+
+def pairs_of_every_codec(
+    pairs: list[tuple[int, int]],
+) -> dict[ContentType | None, list[tuple[int, int]]]:
+    """
+    Return the same (sample rate, bit depth) pairs for every codec `offered_formats` reads.
+
+    :param pairs: The pairs.
+    """
+    return dict.fromkeys(OFFERED_FORMAT_CODECS, pairs)
 
 
 class MockMass:

@@ -11,7 +11,7 @@ import time
 from typing import TYPE_CHECKING, Any, cast
 from urllib.parse import parse_qs, quote, urlparse
 
-from aiohttp import ClientError
+from aiohttp import ClientError, ClientResponseError
 from music_assistant_models.enums import (
     ContentType,
     ImageType,
@@ -62,6 +62,7 @@ TOKEN_URL = "https://secure.soundcloud.com/oauth/token"  # noqa: S105 - endpoint
 # renew the access token this many seconds before it expires
 TOKEN_REFRESH_BUFFER = 300
 TOKEN_REFRESH_RETRY_DELAY = 60
+TOKEN_REFRESH_MAX_RETRY_DELAY = 900
 
 # Soundcloud documents no rate limit for its web api, so stay at a conservative pace
 API_RATE_LIMIT = 4
@@ -194,6 +195,8 @@ class SoundcloudMusicProvider(RecommendationPayloadMixin, MusicProvider):
     _me: dict[str, Any]
     _token_expires_at: int | None = None
     _token_lock: asyncio.Lock
+    _token_refresh_failures: int = 0
+    _token_retry_at: float = 0
 
     @property
     def account_id(self) -> str | None:
@@ -1041,27 +1044,34 @@ class SoundcloudMusicProvider(RecommendationPayloadMixin, MusicProvider):
         """Renew the access token from the timer."""
         try:
             async with self._token_lock:
-                await self._refresh_access_token()
+                # a request may have failed to renew it while this waited for the lock
+                if time.time() >= self._token_retry_at:
+                    await self._refresh_access_token()
+                    return
         except LoginFailed as err:
             self.unload_with_error(err)
             return
         except (ClientError, TimeoutError) as err:
             self.logger.warning("Refreshing the Soundcloud access token failed, retrying: %s", err)
-            self.mass.call_later(
-                TOKEN_REFRESH_RETRY_DELAY,
-                self._scheduled_token_refresh,
-                task_id=self._token_refresh_task_id,
-            )
+        self.mass.call_later(
+            max(self._token_retry_at - time.time(), 0),
+            self._scheduled_token_refresh,
+            task_id=self._token_refresh_task_id,
+        )
 
     async def _ensure_valid_token(self) -> None:
         """Renew the access token first when it is about to expire."""
         # the timer alone is not enough: it does not run while the host is asleep
-        if not self._token_expiring():
+        if not self._token_expiring() or time.time() < self._token_retry_at:
             return
         async with self._token_lock:
             # a concurrent request may have renewed it while this one waited for the lock
-            if self._token_expiring():
+            if not self._token_expiring() or time.time() < self._token_retry_at:
+                return
+            try:
                 await self._refresh_access_token()
+            except (ClientError, TimeoutError) as err:
+                self.logger.warning("Refreshing the Soundcloud access token failed: %s", err)
 
     def _token_expiring(self) -> bool:
         """Return True when the access token expires within the refresh buffer."""
@@ -1079,19 +1089,25 @@ class SoundcloudMusicProvider(RecommendationPayloadMixin, MusicProvider):
             raise LoginFailed(msg)
         # the web player refreshes with the client the token was issued to
         client_id = _token_claims(self._soundcloud.o_auth).get("client_id")
-        async with self.mass.http_session.post(
-            TOKEN_URL,
-            data={
-                "client_id": client_id or self._soundcloud.client_id,
-                "grant_type": "refresh_token",
-                "refresh_token": refresh_token,
-            },
-        ) as response:
-            if response.status in (400, 401, 403):
-                msg = f"Soundcloud did not accept the refresh token (status {response.status})"
-                raise LoginFailed(msg)
-            response.raise_for_status()
-            token_data = await response.json()
+        try:
+            async with self.mass.http_session.post(
+                TOKEN_URL,
+                data={
+                    "client_id": client_id or self._soundcloud.client_id,
+                    "grant_type": "refresh_token",
+                    "refresh_token": refresh_token,
+                },
+            ) as response:
+                if response.status in (400, 401, 403):
+                    msg = f"Soundcloud did not accept the refresh token (status {response.status})"
+                    raise LoginFailed(msg)
+                response.raise_for_status()
+                token_data = await response.json()
+        except (ClientError, TimeoutError) as err:
+            self._record_token_refresh_failure(err)
+            raise
+        self._token_refresh_failures = 0
+        self._token_retry_at = 0
         # the refresh token is single use, so store the rotated one before anything else
         if new_refresh_token := token_data.get("refresh_token"):
             self._update_setup_data(CONF_REFRESH_TOKEN, new_refresh_token)
@@ -1102,6 +1118,17 @@ class SoundcloudMusicProvider(RecommendationPayloadMixin, MusicProvider):
         self._token_expires_at = _token_claims(auth_token).get("exp")
         self.logger.debug("Refreshed the Soundcloud access token")
         self._schedule_token_refresh()
+
+    def _record_token_refresh_failure(self, err: ClientError | TimeoutError) -> None:
+        """Back off exponentially before the next refresh, at least as long as Retry-After asks."""
+        delay = min(
+            TOKEN_REFRESH_RETRY_DELAY * 2**self._token_refresh_failures,
+            TOKEN_REFRESH_MAX_RETRY_DELAY,
+        )
+        self._token_refresh_failures += 1
+        if isinstance(err, ClientResponseError) and err.headers:
+            delay = max(delay, parse_retry_after(err.headers.get("Retry-After")))
+        self._token_retry_at = time.time() + delay
 
 
 def _item_id(item_obj: Any) -> Any:

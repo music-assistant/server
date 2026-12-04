@@ -21,9 +21,10 @@ from music_assistant.providers.airplay.constants import (
     AIRPLAY_ANNOUNCE_DUCK_DB,
     AIRPLAY_ANNOUNCE_DUCK_LEAD_S,
     AIRPLAY_ANNOUNCE_DUCK_TAIL_S,
-    AIRPLAY_ANNOUNCE_FALLBACK_SPAN_MS,
     AIRPLAY_ANNOUNCE_VOLUME_BUMP_DELAY_MS,
     AIRPLAY_PCM_FORMAT,
+    AIRPLAY_RAOP_SEND_AHEAD_MS,
+    AIRPLAY_STANDARD_BUFFER_MS,
     AIRPLAY_VOLUME_ECHO_GRACE_S,
 )
 from music_assistant.providers.airplay.helpers import cli_clock_time
@@ -35,6 +36,8 @@ ANNOUNCE_DATA = {
     "announce_player_id": None,
 }
 HIRES_PCM_FORMAT = AudioFormat(content_type=ContentType.PCM_S32LE, sample_rate=48000, bit_depth=24)
+# how far ahead of the audible position a stream sends audio when it reported nothing
+UNREPORTED_SPAN_MS = AIRPLAY_STANDARD_BUFFER_MS + AIRPLAY_RAOP_SEND_AHEAD_MS
 CLOCK = TimelineClock()
 
 
@@ -66,8 +69,7 @@ def _make_stream(
     stream.running = True
     stream.connected = True
     stream.pcm_format = pcm_format
-    stream.warm_lead_ms = 0
-    stream.latency_lead_ms = 0
+    stream.delivery_lead_ms = UNREPORTED_SPAN_MS
     stream.announce = AsyncMock(return_value=True)
     stream.wait_announce_started = AsyncMock(return_value=ack)
     stream.wait_announce_done = AsyncMock(return_value=True)
@@ -121,6 +123,16 @@ def _make_playing_group(*streams: MagicMock) -> list[MagicMock]:
     return members
 
 
+def _make_playing_set(*streams: MagicMock) -> MagicMock:
+    """Build a playing set heard on one speaker per given stream; the first one carries it."""
+    speakers = _make_playing_group(*streams)
+    carrier = speakers[0]
+    carrier.endpoints = speakers
+    for speaker in speakers:
+        speaker.owner = carrier
+    return carrier
+
+
 def _make_announcement() -> MagicMock:
     """Build the announcement PlayerMedia handed down by the player controller."""
     return MagicMock(custom_data=dict(ANNOUNCE_DATA))
@@ -170,78 +182,97 @@ def _timeline(player: MagicMock) -> Iterator[list[tuple[str, float]]]:
         yield events
 
 
-def test_member_span_prefers_the_warm_lead() -> None:
-    """A splice-timeline member's span is its warm lead, not the device lead."""
-    stream = _make_stream()
-    stream.warm_lead_ms = 600
-    stream.latency_lead_ms = 1900
-
-    assert announce._member_span_ms(stream) == 600
-
-
-def test_member_span_uses_the_device_lead_without_a_warm_lead() -> None:
-    """Without a warm lead, the reported device lead bounds the delivery head."""
-    stream = _make_stream()
-    stream.latency_lead_ms = 1900
-
-    assert announce._member_span_ms(stream) == 1900
-
-
-def test_member_span_falls_back_when_nothing_was_reported() -> None:
-    """Both leads at 0 mean unreported: assume the binary's default playback lead."""
-    assert announce._member_span_ms(_make_stream()) == AIRPLAY_ANNOUNCE_FALLBACK_SPAN_MS
-
-
 def test_shared_instant_covers_the_slowest_member() -> None:
     """The shared instant sits past the LARGEST member span plus the fan-out margin."""
     fast = _make_stream()
-    fast.warm_lead_ms = 600
+    fast.delivery_lead_ms = 600
     slow = _make_stream()
-    slow.latency_lead_ms = 1900
+    slow.delivery_lead_ms = 1900
     unreported = _make_stream()
 
     before_ms = int(cli_clock_time(CLOCK) * 1000)
     at_unix_ms = announce._shared_announce_instant([fast, slow, unreported], CLOCK)
     after_ms = cli_clock_time(CLOCK) * 1000
 
-    # the unreported member's fallback span (2000) is the largest of the three
-    expected_lead = AIRPLAY_ANNOUNCE_FALLBACK_SPAN_MS + AIRPLAY_ANNOUNCE_AT_MARGIN_MS
+    # the span of the member that reported nothing is the largest of the three
+    expected_lead = UNREPORTED_SPAN_MS + AIRPLAY_ANNOUNCE_AT_MARGIN_MS
     assert before_ms + expected_lead <= at_unix_ms <= after_ms + expected_lead
 
 
 @pytest.mark.asyncio
-async def test_live_announcement_arms_every_member_at_one_shared_instant() -> None:
-    """A playing session arms every member with the same instant, duck and clip file."""
+async def test_live_announcement_arms_every_speaker_of_a_set_at_one_shared_instant() -> None:
+    """A playing set arms every speaker with the same instant, duck and clip file."""
     streams = [_make_stream(), _make_stream()]
-    members = _make_playing_group(*streams)
-    leader = members[0]
+    airplay_set = _make_playing_set(*streams)
 
-    await announce.play_announcement(leader, _make_announcement(), None)
+    await announce.play_announcement(airplay_set, _make_announcement(), None)
 
     arms = [stream.announce.call_args for stream in streams]
     for arm in arms:
         assert arm is not None
-    # one shared instant and the default duck for every member
+    # one shared instant and the default duck for every speaker
     assert len({arm.args[1] for arm in arms}) == 1
     assert {arm.args[2] for arm in arms} == {AIRPLAY_ANNOUNCE_DUCK_DB}
-    # both members share one stdin format, so they share one clip file
+    # both speakers share one stdin format, so they share one clip file
     assert len({arm.args[0] for arm in arms}) == 1
     assert arms[0].args[0].endswith(".pcm")
     for stream in streams:
         stream.wait_announce_done.assert_awaited_once()
-    leader.mass.streams.announcement_renderer.release.assert_awaited_once()
+    airplay_set.mass.streams.announcement_renderer.release.assert_awaited_once()
 
 
 @pytest.mark.asyncio
 async def test_live_announcement_renders_one_clip_per_distinct_format() -> None:
-    """Members on different stdin formats each get a clip in exactly their format."""
+    """Speakers on different stdin formats each get a clip in exactly their format."""
     streams = [_make_stream(), _make_stream(pcm_format=HIRES_PCM_FORMAT)]
-    members = _make_playing_group(*streams)
+    airplay_set = _make_playing_set(*streams)
 
-    await announce.play_announcement(members[0], _make_announcement(), None)
+    await announce.play_announcement(airplay_set, _make_announcement(), None)
 
     clip_paths = {stream.announce.call_args.args[0] for stream in streams}
     assert len(clip_paths) == 2
+
+
+@pytest.mark.asyncio
+async def test_ad_hoc_leader_announces_alone() -> None:
+    """
+    A session leader without a group entity above it, addressed individually, announces alone.
+
+    Its members play on untouched: their streams are not armed, nor waited for.
+    """
+    leader_stream, member_stream = _make_stream(), _make_stream()
+    leader, member = _make_playing_group(leader_stream, member_stream)
+    member.synced_to = leader.protocol_id
+
+    await announce.play_announcement(leader, _make_announcement(), None)
+
+    leader_stream.announce.assert_awaited_once()
+    leader_stream.wait_announce_done.assert_awaited_once()
+    member_stream.announce.assert_not_awaited()
+    member_stream.wait_announce_started.assert_not_awaited()
+    member_stream.wait_announce_done.assert_not_awaited()
+
+
+@pytest.mark.parametrize("target", ["leader", "member"])
+def test_ad_hoc_announcement_is_timed_on_the_player_alone(target: str) -> None:
+    """
+    A player of an ad-hoc session is timed on its own span, not on its session's.
+
+    Nothing else announces in its session at once, so a member that runs far ahead does
+    not delay the clip on the player that announces.
+    """
+    leader, member = _make_playing_group(_make_stream(), _make_stream())
+    member.synced_to = leader.protocol_id
+    player, other = (leader, member) if target == "leader" else (member, leader)
+    other.stream.delivery_lead_ms = 60_000
+
+    members = announce._live_members(player)
+    with patch("music_assistant.providers.airplay.announce.cli_clock_time", return_value=100.0):
+        at_unix_ms = announce._resolve_announce_instant(player, members, "clip")
+
+    assert members == [player]
+    assert at_unix_ms == 100_000 + UNREPORTED_SPAN_MS + AIRPLAY_ANNOUNCE_AT_MARGIN_MS
+    assert player.provider._announce_plans == {}
 
 
 @pytest.mark.asyncio
@@ -281,18 +312,18 @@ async def test_no_member_arming_fails_without_killing_the_music() -> None:
     the session every member is playing from is left exactly as it was.
     """
     streams = [_make_stream(ack=None), _make_stream(ack=None)]
-    members = _make_playing_group(*streams)
+    airplay_set = _make_playing_set(*streams)
     live_session = streams[0].session
     live_session.stop = AsyncMock()
 
     with pytest.raises(PlayerCommandFailed, match="may not support announcements"):
-        await announce.play_announcement(members[0], _make_announcement(), None)
+        await announce.play_announcement(airplay_set, _make_announcement(), None)
 
     for stream in streams:
         stream.announce.assert_awaited_once()
         stream.wait_announce_done.assert_not_awaited()
     live_session.stop.assert_not_awaited()
-    members[0].mass.streams.announcement_renderer.release.assert_awaited_once()
+    airplay_set.mass.streams.announcement_renderer.release.assert_awaited_once()
 
 
 @pytest.mark.asyncio
@@ -301,10 +332,10 @@ async def test_partial_success_warns_about_the_members_that_stayed_silent(
 ) -> None:
     """One member playing the clip is a success; the members that did not are named."""
     streams = [_make_stream(), _make_stream(ack=None)]
-    members = _make_playing_group(*streams)
+    airplay_set = _make_playing_set(*streams)
 
     with caplog.at_level(logging.WARNING):
-        await announce.play_announcement(members[0], _make_announcement(), None)
+        await announce.play_announcement(airplay_set, _make_announcement(), None)
 
     assert "member_1" in caplog.text
     streams[0].wait_announce_done.assert_awaited_once()
@@ -598,8 +629,8 @@ async def test_group_entity_fanout_arms_each_member_at_one_shared_instant() -> N
         member.mass.streams.announcement_renderer.acquire = MagicMock(return_value=render)
     # the second member reports a span past the fallback the others assume:
     # the shared instant must clear the LARGEST one for every sibling arm
-    largest_span_ms = AIRPLAY_ANNOUNCE_FALLBACK_SPAN_MS + 1000
-    streams[1].latency_lead_ms = largest_span_ms
+    largest_span_ms = UNREPORTED_SPAN_MS + 1000
+    streams[1].delivery_lead_ms = largest_span_ms
     announcement = _make_announcement()
 
     before_ms = int(cli_clock_time(CLOCK) * 1000)
@@ -819,15 +850,17 @@ def test_the_apple_tv_of_a_set_takes_no_announcement() -> None:
     """
     A set that leads its session announces on its speakers only, timed by them alone.
 
-    The Apple TV is not heard, and the clip is mixed in after its silenced feed.
+    The Apple TV is not heard, and the clip is mixed in after its silenced feed - also
+    under a group entity, whose members are timed on the heard members of the session.
     """
     speaker, apple_tv = _make_playing_group(_make_stream(), _make_stream())
     speaker.renders_audio = True
     apple_tv.renders_audio = False
     apple_tv.endpoints = [speaker]
     apple_tv.has_live_audio = True
+    apple_tv.player.active_group = "syncgroup_1"
     # the Apple TV runs far ahead: its span must not move the instant of the speakers
-    apple_tv.stream.latency_lead_ms = 60_000
+    apple_tv.stream.delivery_lead_ms = 60_000
 
     members = announce._live_members(apple_tv)
     with patch("music_assistant.providers.airplay.announce.cli_clock_time", return_value=100.0):

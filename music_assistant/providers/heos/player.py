@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, cast
 from music_assistant_models.config_entries import ConfigEntry
 from music_assistant_models.enums import (
     ConfigEntryType,
+    ContentType,
     IdentifierType,
     MediaType,
     PlaybackState,
@@ -21,9 +22,13 @@ from music_assistant_models.player import DeviceInfo, PlayerSource
 from pyheos import Heos, HeosError, const
 from pyheos import PlayState as HeosPlayState
 
-from music_assistant.constants import EXTERNAL_PAUSE_IDLE_TIMEOUT, VERBOSE_LOG_LEVEL
+from music_assistant.constants import (
+    EXTERNAL_PAUSE_IDLE_TIMEOUT,
+    VERBOSE_LOG_LEVEL,
+    PlaybackQuality,
+)
 from music_assistant.models.player import PlayerMedia
-from music_assistant.models.player_protocol import PlayerProtocol
+from music_assistant.models.player_protocol import PlayableFormat, PlayerProtocol
 from music_assistant.providers.heos.helpers import media_uri_from_now_playing_media
 
 from .constants import (
@@ -69,11 +74,6 @@ class HeosPlayer(PlayerProtocol):
     _device: PyHeosPlayer
 
     @property
-    def requires_flow_mode(self) -> bool:
-        """Return if the player requires flow mode."""
-        return True
-
-    @property
     def native_grouping_requires_own_stream(self) -> bool:
         """Return True: HEOS can not pass an AirPlay input on to its group members."""
         return True
@@ -83,6 +83,30 @@ class HeosPlayer(PlayerProtocol):
         """Return whether a source the device lists counts as a takeover: an input only."""
         # a local music source can be Music Assistant's own stream, which HEOS reports as one
         return self._device.now_playing_media.source_id == const.MUSIC_SOURCE_AUX_INPUT
+
+    @property
+    def default_playback_quality(self) -> PlaybackQuality:
+        """Return the playback quality level to use when the user picked none."""
+        return PlaybackQuality.LOSSLESS_UNCOMPRESSED
+
+    @property
+    def playable_formats(self) -> list[PlayableFormat]:
+        """Return WAV, FLAC and MP3 in the sample rates and bit depths of the model."""
+        # Gen 1 HEOS hardware is capped at 48kHz/16-bit; HS2 and newer models
+        # are hi-res capable up to 192kHz/24-bit
+        sample_rates: tuple[int, ...] = (44100, 48000)
+        bit_depths: tuple[int, ...] = (16,)
+        if self._device.model not in NON_HIRES_HEOS_MODELS:
+            sample_rates, bit_depths = (44100, 48000, 88200, 96000, 176400, 192000), (16, 24)
+        return [
+            PlayableFormat(codec, sample_rates, bit_depths)
+            for codec in (ContentType.WAV, ContentType.FLAC, ContentType.MP3)
+        ]
+
+    @property
+    def declares_supported_sample_rates(self) -> bool:
+        """Return True: the playable formats hold the sample rates the player plays."""
+        return True
 
     def __init__(self, provider: HeosPlayerProvider, device: PyHeosPlayer) -> None:
         """Initialize the Player."""
@@ -165,15 +189,6 @@ class HeosPlayer(PlayerProtocol):
         self._attr_available = self._device.available
         self._attr_name = self._device.name
 
-        # Gen 1 HEOS hardware is capped at 48kHz/16-bit; HS2 and newer models
-        # are hi-res capable up to 192kHz/24-bit
-        if self._device.model in NON_HIRES_HEOS_MODELS:
-            self._attr_supported_sample_rates = [(44100, 16), (48000, 16)]
-        else:
-            self._attr_supported_sample_rates = [
-                (sr, bd) for sr in (44100, 48000, 88200, 96000, 176400, 192000) for bd in (16, 24)
-            ]
-
     async def build_group_list(self) -> None:
         """Build group list based on group info from controller."""
         # Group IDs are the player ID of the leader
@@ -210,6 +225,129 @@ class HeosPlayer(PlayerProtocol):
             )
 
         self.update_state()
+
+    def set_dynamic_attributes(self, update_media: bool = False) -> None:
+        """Update all player dynamic attributes."""
+        self._update_player_volume()
+        self._update_player_state()
+
+        if update_media:
+            self._update_player_current_media()
+
+        self._update_player_playing_progress()
+
+    async def volume_set(self, volume_level: int) -> None:
+        """Handle VOLUME_SET command on the player."""
+        await self._device.set_volume(volume_level)
+
+    async def volume_mute(self, muted: bool) -> None:
+        """Handle VOLUME MUTE command on the player."""
+        if muted:
+            await self._device.mute()
+        else:
+            await self._device.unmute()
+
+    async def play(self) -> None:
+        """Handle PLAY command on the player."""
+        await self._device.play()
+
+    async def stop(self) -> None:
+        """Handle STOP command on the player."""
+        self._cancel_ma_playback_transition()
+        await self._device.stop()
+
+    async def pause(self) -> None:
+        """Handle PAUSE command on the player."""
+        await self._device.pause()
+
+    async def next_track(self) -> None:
+        """Handle NEXT_TRACK command on the player."""
+        await self._device.play_next()
+
+    async def previous_track(self) -> None:
+        """Handle PREVIOUS_TRACK command on the player."""
+        await self._device.play_previous()
+
+    async def play_media(self, media: PlayerMedia) -> None:
+        """Handle PLAY MEDIA command on given player."""
+        self.logger.debug(
+            "[%s] Received PLAY_MEDIA command with media_type=%s uri=%s",
+            self._device.name,
+            media.media_type,
+            media.uri,
+        )
+
+        url = await self.provider.mass.streams.resolve_stream_url(self.protocol_id, media)
+        self._cancel_ma_playback_transition()
+        self._ma_playback_starting = True
+        self._ma_stream_started = False
+        # Only a playing player stops while it restarts on the new stream
+        self._ma_awaiting_restart_stop = self._device.state == HeosPlayState.PLAY
+        self._update_player_playing_progress()
+        self._ma_controls_playback = True
+        try:
+            await self._device.play_url(url)
+        except HeosError as err:
+            self._cancel_ma_playback_transition()
+            self._ma_controls_playback = False
+            self._queue_cleanup_pending = False
+            raise PlayerCommandFailed("Failed to start playback.") from err
+
+        self._attr_current_media = media
+        self._attr_active_source = self.protocol_id
+        self._queue_cleanup_pending = True
+
+        self.mass.call_later(
+            self.get_config_value(
+                CONF_PLAYBACK_TRANSITION_TIMEOUT,
+                DEFAULT_PLAYBACK_TRANSITION_TIMEOUT,
+                return_type=int,
+            ),
+            self._finish_ma_playback_transition,
+            task_id=self._ma_playback_transition_timer_id,
+        )
+
+        self.update_state()
+
+    async def set_members(
+        self,
+        player_ids_to_add: list[str] | None = None,
+        player_ids_to_remove: list[str] | None = None,
+    ) -> None:
+        """Handle SET MEMBERS command on player."""
+        if player_ids_to_add is None and player_ids_to_remove is None:
+            return
+
+        members: list[str] = copy(self._attr_group_members)
+
+        #  Make sure we are always in the group
+        if self.protocol_id not in members:
+            members = [self.protocol_id, *members]
+
+        for added_player_id in player_ids_to_add or []:
+            members.append(added_player_id)
+
+        for removed_player_id in player_ids_to_remove or []:
+            members.remove(removed_player_id)
+
+        if len(members) <= 1:
+            await self._heos.remove_group(self._device.player_id)
+        else:
+            await self._heos.set_group([int(player) for player in members])
+        # group_members will be updated when group_changed event is handled
+
+    async def select_source(self, source: str) -> None:
+        """Handle SELECT SOURCE command on the player."""
+        self.logger.debug("[%s] Selecting source %s", self._device.name, source)
+        self._cancel_ma_playback_transition()
+        self._ma_controls_playback = False
+        self._queue_cleanup_pending = False
+        input_id, _, device_id = source.partition(INPUT_OF_DEVICE_SEPARATOR)
+        if device_id and device_id != self.protocol_id:
+            # an input of another device plays from that device
+            await self._device.play_input_source(input_id, int(device_id))
+        else:
+            await self._device.play_input_source(input_id)
 
     async def _player_event_received(self, event: str) -> None:
         """Handle player device events."""
@@ -333,7 +471,7 @@ class HeosPlayer(PlayerProtocol):
                 duration=int(now_playing.duration / 1000) if now_playing.duration else None,
                 source_id=str(now_playing.source_id),
                 elapsed_time=(
-                    int(now_playing.current_position / 1000)
+                    now_playing.current_position / 1000
                     if now_playing.current_position is not None
                     else None
                 ),
@@ -364,89 +502,6 @@ class HeosPlayer(PlayerProtocol):
             if now_playing.current_position_updated
             else None
         )
-
-    def set_dynamic_attributes(self, update_media: bool = False) -> None:
-        """Update all player dynamic attributes."""
-        self._update_player_volume()
-        self._update_player_state()
-
-        if update_media:
-            self._update_player_current_media()
-
-        self._update_player_playing_progress()
-
-    async def volume_set(self, volume_level: int) -> None:
-        """Handle VOLUME_SET command on the player."""
-        await self._device.set_volume(volume_level)
-
-    async def volume_mute(self, muted: bool) -> None:
-        """Handle VOLUME MUTE command on the player."""
-        if muted:
-            await self._device.mute()
-        else:
-            await self._device.unmute()
-
-    async def play(self) -> None:
-        """Handle PLAY command on the player."""
-        await self._device.play()
-
-    async def stop(self) -> None:
-        """Handle STOP command on the player."""
-        self._cancel_ma_playback_transition()
-        await self._device.stop()
-
-    async def pause(self) -> None:
-        """Handle PAUSE command on the player."""
-        await self._device.pause()
-
-    async def next_track(self) -> None:
-        """Handle NEXT_TRACK command on the player."""
-        await self._device.play_next()
-
-    async def previous_track(self) -> None:
-        """Handle PREVIOUS_TRACK command on the player."""
-        await self._device.play_previous()
-
-    async def play_media(self, media: PlayerMedia) -> None:
-        """Handle PLAY MEDIA command on given player."""
-        self.logger.debug(
-            "[%s] Received PLAY_MEDIA command with media_type=%s uri=%s",
-            self._device.name,
-            media.media_type,
-            media.uri,
-        )
-
-        url = await self.provider.mass.streams.resolve_stream_url(self.protocol_id, media)
-        self._cancel_ma_playback_transition()
-        self._ma_playback_starting = True
-        self._ma_stream_started = False
-        # Only a playing player stops while it restarts on the new stream
-        self._ma_awaiting_restart_stop = self._device.state == HeosPlayState.PLAY
-        self._update_player_playing_progress()
-        self._ma_controls_playback = True
-        try:
-            await self._device.play_url(url)
-        except HeosError as err:
-            self._cancel_ma_playback_transition()
-            self._ma_controls_playback = False
-            self._queue_cleanup_pending = False
-            raise PlayerCommandFailed("Failed to start playback.") from err
-
-        self._attr_current_media = media
-        self._attr_active_source = self.protocol_id
-        self._queue_cleanup_pending = True
-
-        self.mass.call_later(
-            self.get_config_value(
-                CONF_PLAYBACK_TRANSITION_TIMEOUT,
-                DEFAULT_PLAYBACK_TRANSITION_TIMEOUT,
-                return_type=int,
-            ),
-            self._finish_ma_playback_transition,
-            task_id=self._ma_playback_transition_timer_id,
-        )
-
-        self.update_state()
 
     def _schedule_queue_cleanup(self) -> None:
         """Debounce queue cleanup so rapid queue changes only trigger one follow-up."""
@@ -525,46 +580,6 @@ class HeosPlayer(PlayerProtocol):
                     self._device.name,
                     err,
                 )
-
-    async def set_members(
-        self,
-        player_ids_to_add: list[str] | None = None,
-        player_ids_to_remove: list[str] | None = None,
-    ) -> None:
-        """Handle SET MEMBERS command on player."""
-        if player_ids_to_add is None and player_ids_to_remove is None:
-            return
-
-        members: list[str] = copy(self._attr_group_members)
-
-        #  Make sure we are always in the group
-        if self.protocol_id not in members:
-            members = [self.protocol_id, *members]
-
-        for added_player_id in player_ids_to_add or []:
-            members.append(added_player_id)
-
-        for removed_player_id in player_ids_to_remove or []:
-            members.remove(removed_player_id)
-
-        if len(members) <= 1:
-            await self._heos.remove_group(self._device.player_id)
-        else:
-            await self._heos.set_group([int(player) for player in members])
-        # group_members will be updated when group_changed event is handled
-
-    async def select_source(self, source: str) -> None:
-        """Handle SELECT SOURCE command on the player."""
-        self.logger.debug("[%s] Selecting source %s", self._device.name, source)
-        self._cancel_ma_playback_transition()
-        self._ma_controls_playback = False
-        self._queue_cleanup_pending = False
-        input_id, _, device_id = source.partition(INPUT_OF_DEVICE_SEPARATOR)
-        if device_id and device_id != self.protocol_id:
-            # an input of another device plays from that device
-            await self._device.play_input_source(input_id, int(device_id))
-        else:
-            await self._device.play_input_source(input_id)
 
     def _end_queue_cleanup(self) -> None:
         """Stop cleaning up the device's queue: the MA playback of a detached protocol ended."""

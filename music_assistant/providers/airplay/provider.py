@@ -36,8 +36,8 @@ from music_assistant.helpers.json import SerializableType
 from music_assistant.helpers.process import AsyncProcess
 from music_assistant.helpers.util import (
     get_ip_addresses,
+    get_ip_addresses_from_zeroconf,
     get_ip_pton,
-    get_primary_ip_address_from_zeroconf,
     select_free_port,
 )
 from music_assistant.models.player_provider import PlayerProvider
@@ -78,7 +78,6 @@ from .helpers import (
     is_airplay_record_of,
     is_apple_device,
     parse_set_membership,
-    probe_audio_formats,
 )
 from .player import AirPlayPlayer, GenericAirPlayPlayer
 from .sendspin_bridge import SendspinBridgeManager
@@ -209,8 +208,19 @@ class AirPlayProvider(PlayerProvider):
             exit_task.cancel()
             await asyncio.gather(ready_task, exit_task, return_exceptions=True)
 
-    def handle_remote_command(self, player: AirPlayPlayer, command: AirPlayRemoteCommand) -> None:
-        """Dispatch a transport command received from an AirPlay receiver."""
+    def handle_remote_command(
+        self,
+        player: AirPlayPlayer,
+        command: AirPlayRemoteCommand,
+        interval_ms: int | None = None,
+    ) -> None:
+        """
+        Dispatch a transport command received from an AirPlay receiver.
+
+        :param player: The player whose receiver sent the command.
+        :param command: The command received.
+        :param interval_ms: The distance of a skip, in milliseconds; negative skips back.
+        """
         # a speaker of a set controls its set
         if (owner := player.owner) is None:
             return
@@ -238,6 +248,10 @@ class AirPlayProvider(PlayerProvider):
                 self.mass.create_task(self.mass.players.cmd_next_track(player_id))
             case AirPlayRemoteCommand.PREVIOUS:
                 self.mass.create_task(self.mass.players.cmd_previous_track(player_id))
+            case AirPlayRemoteCommand.SKIP if interval_ms:
+                self.mass.create_task(
+                    self.mass.players.cmd_skip(player_id, round(interval_ms / 1000))
+                )
 
     def get_set_carrier(self, set_id: str) -> AirPlayPlayer | None:
         """
@@ -352,11 +366,11 @@ class AirPlayProvider(PlayerProvider):
         self._pair_records: dict[str, dict[str, AsyncServiceInfo]] = {}
         self._pair_carriers: dict[str, str] = {}
         # Shared audible instants for in-flight announcements, keyed by
-        # (group-or-leader player id, render key) -> unix ms. The controller
+        # (group player id, render key) -> unix ms. The controller
         # forwards a group-entity announcement to every member concurrently;
         # each call arms its own member and reuses the instant the first call
-        # planned, so all rooms render the clip in sync (managed by
-        # announce.py, pruned as plans pass).
+        # planned, so all rooms render the clip in sync (see
+        # shared_announcement_instant, pruned as plans pass).
         self._announce_plans: dict[tuple[str, str], int] = {}
 
         # Initialize Sendspin bridge manager for protocol linking
@@ -637,9 +651,10 @@ class AirPlayProvider(PlayerProvider):
         )
 
         prefer_ipv6 = ":" in str(self.mass.streams.publish_ip)
-        address = get_primary_ip_address_from_zeroconf(discovery_info, prefer_ipv6=prefer_ipv6)
-        if not address:
+        addresses = get_ip_addresses_from_zeroconf(discovery_info, prefer_ipv6=prefer_ipv6)
+        if not addresses:
             return  # should not happen, but guard just in case
+        address = addresses[0]
 
         # if we reach this point, all preflights are ok and we can create the player
         self.logger.debug("Discovered AirPlay device %s on %s", display_name, address)
@@ -743,14 +758,13 @@ class AirPlayProvider(PlayerProvider):
             # not attached: the user disabled the player (e.g. a Mac, disabled by default)
             return
 
-        # A receiver only publishes its audio formats (and so whether it can do
-        # 24-bit) in its /info response, never in its mDNS records, so ask it
-        # directly. Off the discovery path: mdns callbacks are serialized per
-        # provider, so an unreachable device must not hold up the next player.
+        # Another device can answer for the host name of the record, and a receiver only
+        # publishes its audio formats (and so whether it can do 24-bit) in its /info
+        # response, never in its mDNS records: the /info answer at each address tells both.
+        # Off the discovery path: mdns callbacks are serialized per provider, so an
+        # unreachable device must not hold up the next player.
         if airplay_discovery_info and airplay_discovery_info.port:
-            self.mass.create_task(
-                self._learn_audio_formats(player, address, airplay_discovery_info.port)
-            )
+            self.mass.create_task(player.select_address(addresses, airplay_discovery_info.port))
 
         # Set up Sendspin bridge for protocol linking (if Sendspin provider is available)
         await self._bridge_manager.evaluate_bridge(player)
@@ -972,6 +986,8 @@ class AirPlayProvider(PlayerProvider):
         # whether the set needs a password depends on its speakers
         airplay_set.update_state()
         airplay_set.report_speakers()
+        if isinstance(airplay_set, AirPlayControlPlayer):
+            airplay_set.on_speakers_changed()
         self._bridge_manager.update_endpoints(airplay_set.protocol_id)
 
     @staticmethod
@@ -985,11 +1001,6 @@ class AirPlayProvider(PlayerProvider):
         if session := speaker.session:
             await session.remove_client(speaker, reason=reason)
         speaker.stream = None
-
-    async def _learn_audio_formats(self, player: AirPlayPlayer, host: str, port: int) -> None:
-        """Read the audio formats a receiver advertises, so 24-bit can be auto-enabled."""
-        if formats := await probe_audio_formats(self.mass, host, port):
-            player.advertised_audio_formats = formats
 
     async def _is_own_airplay_receiver(
         self, display_name: str, discovery_info: AsyncServiceInfo
@@ -1587,8 +1598,8 @@ class AirPlayProvider(PlayerProvider):
             elif "dmcp.device-volume=" in path and not player.ignore_volume_reports:
                 # This is a bit annoying as this can be either the device confirming a new volume
                 # we've sent or the device requesting a new volume itself.
-                # In case of a small rounding difference, we ignore this,
-                # to prevent an endless pingpong of volume changes
+                # The player hands a new level back exactly as reported, so it cannot start
+                # a pingpong of volume changes
                 airplay_volume = float(path.split("dmcp.device-volume=", 1)[-1])
                 if airplay_volume <= AIRPLAY_VOLUME_MUTE:
                     player._attr_volume_muted = True
@@ -1604,7 +1615,7 @@ class AirPlayProvider(PlayerProvider):
                                 player.stream.send_cli_command(f"VOLUME={player.volume_level or 0}")
                             )
                     volume = convert_airplay_volume(airplay_volume)
-                    player.update_volume_from_device(volume)
+                    player.update_volume_from_device(volume, airplay_volume)
             elif "dmcp.volume=" in path:
                 # volume change request from device (e.g. volume buttons)
                 volume = int(path.split("dmcp.volume=", 1)[-1])
@@ -1687,9 +1698,9 @@ class AirPlayProvider(PlayerProvider):
 
         Those releases marked a player whenever the binary reported an auth-shaped
         rejection, without separating a password challenge from a device that
-        refused the handshake outright. The refusals put players that have no
-        password at all into a setup flow only a password could leave, so the
-        verdicts are dropped and left to be earned again on the next connect.
+        refused the handshake or the pairing attempt. The refusals put players that
+        have no password at all into a setup flow only a password could leave, so
+        the verdicts are dropped and left to be earned again on the next connect.
         """
         if self.mass.config.get_raw_provider_config_value(
             self.instance_id, CONF_PASSWORD_MARKERS_REVIEWED, False

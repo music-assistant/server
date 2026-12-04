@@ -1,0 +1,622 @@
+"""
+A track, podcast episode or audiobook served to a player as an HLS stream.
+
+Some players take FLAC as an HLS playlist of segments in fragmented MP4. They learn the
+length of the item from the playlist, and pause, resume and seek by asking for a segment.
+The segments are cut from an encode that runs as long as a player asks for one segment
+after the other, and the last few are kept in memory for a player that asks one again. A
+track that is mixed with its neighbours is cut from its `MixedTrack`, as a file is.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import struct
+import time
+from collections import deque
+from copy import copy
+from typing import TYPE_CHECKING, Final
+from urllib.parse import urlparse
+
+from music_assistant_models.enums import ContentType
+from music_assistant_models.media_items import AudioFormat
+
+from music_assistant.controllers.streams.file_stream import ALLOWANCE_RATE, RUN_IN_SECONDS
+from music_assistant.helpers.ffmpeg import get_ffmpeg_stream
+
+if TYPE_CHECKING:
+    from collections.abc import AsyncGenerator, Callable, Coroutine, Iterator
+    from typing import Any
+
+    from music_assistant.controllers.streams.mixed_track import MixedTrack
+
+# The codecs an HLS stream can have.
+HLS_CODECS: Final = (ContentType.FLAC,)
+
+# The names of the parts of an HLS stream, under the url of the item.
+PLAYLIST_NAME: Final[str] = "index.m3u8"
+INIT_SEGMENT_NAME: Final[str] = "init.mp4"
+SEGMENT_SUFFIX: Final[str] = ".m4s"
+
+# Seconds of audio in a segment. A FLAC frame is a tenth of a second, so a segment is
+# exactly a hundred frames, and a fragment of the encode.
+SEGMENT_SECONDS: Final[int] = 10
+_FLAC_FRAMES_PER_SECOND: Final[int] = 10
+
+# The segments kept in memory, for a player that asks for the one it plays again (when it
+# resumes, or a new leader of a group takes over). An encode can also run on this far to a
+# segment a player asks for ahead.
+KEPT_SEGMENTS: Final[int] = 3
+
+# Seconds a segment may start ahead of where the player is estimated to play: the start of
+# its playback run plus the time since. A player that reads every listed segment at once
+# keeps the allowance of the stream for a seek. See the usage policy.
+LEAD_CAP_SECONDS: Final[int] = 30
+
+# Seconds between two looks at whether a player still waits for a segment that is held.
+_HOLD_CHECK_INTERVAL: Final[float] = 0.5
+
+# Seconds an encode waits for a request of the next segment before it ends. A player that
+# plays asks for one every segment; one that pauses asks for nothing, and gets a new encode
+# when it resumes, as it does for a file.
+RUN_IDLE_TIMEOUT: Final[int] = 30
+
+# Samples of silence in the fragment that stands in for a listed segment past the end of the
+# audio. A player that gets an error for such a segment cuts off the end of the track.
+END_FRAGMENT_SAMPLES: Final[int] = 64
+
+# The flags of a tfhd box with a default sample duration, and of a trun box whose samples each
+# have a duration of their own.
+_TFHD_DEFAULT_DURATION: Final[int] = 0x08
+_TRUN_SAMPLE_DURATION: Final[int] = 0x100
+
+
+def patch_fragment(fragment: bytes, sequence_number: int, decode_time: int) -> bytes:
+    """
+    Return a fragment of fragmented MP4 moved to its place in a stream.
+
+    :param fragment: A moof box with its mdat box.
+    :param sequence_number: The sequence number of the fragment, 1 for the first.
+    :param decode_time: The time of its first sample, in samples since the start of the stream.
+    """
+    data = bytearray(fragment)
+    for box_type, offset, size in _boxes(data):
+        if box_type != b"moof":
+            continue
+        for child_type, child, child_size in _boxes(data, offset + 8, offset + size):
+            if child_type == b"mfhd":
+                struct.pack_into(">I", data, child + 12, sequence_number)
+            elif child_type == b"traf":
+                for leaf_type, leaf, _ in _boxes(data, child + 8, child + child_size):
+                    if leaf_type != b"tfdt":
+                        continue
+                    # version 1 holds the time in 64 bits
+                    if data[leaf + 8] == 1:
+                        struct.pack_into(">Q", data, leaf + 12, decode_time)
+                    else:
+                        struct.pack_into(">I", data, leaf + 12, decode_time)
+    return bytes(data)
+
+
+def fragment_samples(fragment: bytes) -> int:
+    """
+    Return how many samples a fragment of fragmented MP4 holds, per channel.
+
+    :param fragment: A moof box with its mdat box.
+    """
+    samples = 0
+    for box_type, offset, size in _boxes(fragment):
+        if box_type != b"moof":
+            continue
+        for child_type, child, child_size in _boxes(fragment, offset + 8, offset + size):
+            if child_type != b"traf":
+                continue
+            default_duration = 0
+            for leaf_type, leaf, _ in _boxes(fragment, child + 8, child + child_size):
+                flags = int.from_bytes(fragment[leaf + 9 : leaf + 12])
+                if leaf_type == b"tfhd" and flags & _TFHD_DEFAULT_DURATION:
+                    # behind the track id: a base data offset and a sample description index,
+                    # each when its flag is set
+                    at = leaf + 16 + 8 * bool(flags & 0x01) + 4 * bool(flags & 0x02)
+                    default_duration = struct.unpack_from(">I", fragment, at)[0]
+                elif leaf_type == b"trun":
+                    samples += _trun_samples(fragment, leaf, flags, default_duration)
+    return samples
+
+
+def is_hls_url(stream_url: str) -> bool:
+    """
+    Return whether a stream url is the playlist of an HLS stream.
+
+    :param stream_url: A url from `StreamsController.resolve_stream_url`.
+    """
+    return urlparse(stream_url).path.endswith(f"/{PLAYLIST_NAME}")
+
+
+def stream_url_codec(stream_url: str) -> ContentType:
+    """
+    Return the codec a stream url names, also when it is the playlist of an HLS stream.
+
+    :param stream_url: A url from `StreamsController.resolve_stream_url`.
+    """
+    path = urlparse(stream_url).path.removesuffix(f"/{PLAYLIST_NAME}")
+    return ContentType.try_parse(path.rsplit(".", 1)[-1])
+
+
+def encode_format_of(output_format: AudioFormat) -> AudioFormat:
+    """
+    Return the format an encode of an HLS stream is asked for: FLAC in fragmented MP4.
+
+    :param output_format: The FLAC format of the stream.
+    """
+    encode_format = copy(output_format)
+    encode_format.content_type = ContentType.MP4
+    encode_format.codec_type = ContentType.FLAC
+    return encode_format
+
+
+def encoder_args(sample_rate: int, segment_seconds: int = SEGMENT_SECONDS) -> list[str]:
+    """
+    Return the encoder arguments that cut an encode into the segments of an HLS stream.
+
+    :param sample_rate: Sample rate of the stream.
+    :param segment_seconds: Seconds of audio in a segment.
+    """
+    return [
+        "-frame_size",
+        str(sample_rate // _FLAC_FRAMES_PER_SECOND),
+        "-frag_duration",
+        str(segment_seconds * 1_000_000),
+    ]
+
+
+async def encode_silence(output_format: AudioFormat) -> tuple[bytes, bytes]:
+    """
+    Return the init segment of an HLS stream in a format, and a fragment of a short silence.
+
+    The init segment only depends on the format, so every encode of the stream has the same.
+
+    :param output_format: The FLAC format of the stream.
+    """
+    pcm_format = AudioFormat(
+        content_type=ContentType.from_bit_depth(output_format.bit_depth),
+        sample_rate=output_format.sample_rate,
+        bit_depth=output_format.bit_depth,
+        channels=output_format.channels,
+    )
+
+    async def _silence() -> AsyncGenerator[bytes]:
+        yield bytes(END_FRAGMENT_SAMPLES * pcm_format.channels * pcm_format.bit_depth // 8)
+
+    splitter = Mp4Splitter()
+    fragments: list[bytes] = []
+    async for chunk in get_ffmpeg_stream(
+        audio_input=_silence(),
+        input_format=pcm_format,
+        output_format=encode_format_of(output_format),
+        extra_output_args=encoder_args(output_format.sample_rate),
+    ):
+        fragments += splitter.feed(chunk)
+    return bytes(splitter.init), fragments[0]
+
+
+class Mp4Splitter:
+    """Cuts fragmented MP4 that comes in chunks into its init segment and its fragments."""
+
+    def __init__(self) -> None:
+        """Initialize instance."""
+        self._data = bytearray()
+        # the ftyp and moov boxes in front of the fragments, complete once the moov came in
+        self.init = bytearray()
+        self.init_complete = False
+        self._moof: bytes | None = None
+
+    def feed(self, chunk: bytes) -> list[bytes]:
+        """
+        Take the next chunk, and return the fragments that are complete with it.
+
+        :param chunk: The next bytes of the encode.
+        """
+        self._data += chunk
+        fragments: list[bytes] = []
+        consumed = 0
+        for box_type, offset, size in _boxes(self._data):
+            consumed = offset + size
+            box = bytes(self._data[offset:consumed])
+            if box_type in (b"ftyp", b"moov"):
+                self.init += box
+                self.init_complete = box_type == b"moov"
+            elif box_type == b"moof":
+                self._moof = box
+            elif box_type == b"mdat" and self._moof is not None:
+                fragments.append(self._moof + box)
+                self._moof = None
+        del self._data[:consumed]
+        return fragments
+
+
+class HlsStream:
+    """
+    One queue item as the HLS stream a player fetches.
+
+    Its formats and its declared length are fixed when it is made, so every segment a player
+    asks for is cut from the same stream.
+    """
+
+    def __init__(
+        self,
+        pcm_format: AudioFormat,
+        output_format: AudioFormat,
+        frames: int,
+        head_start: int,
+        source_read_out: Callable[[], bool],
+    ) -> None:
+        """
+        Initialize the stream, on the first request for it.
+
+        :param pcm_format: PCM format the audio is read in.
+        :param output_format: The FLAC format of the stream.
+        :param frames: Length of the audio the stream declares, in frames.
+        :param head_start: Seconds of audio the stream may send ahead of playback.
+        :param source_read_out: Reports whether the source of the item was read to its end.
+        """
+        self.pcm_format = pcm_format
+        self.output_format = output_format
+        self.encode_format = encode_format_of(output_format)
+        self.frames = frames
+        self.segment_frames = output_format.sample_rate * SEGMENT_SECONDS
+        self.segment_count = max(-(-frames // self.segment_frames), 1)
+        # the stream it is cut from, for a track that is mixed with its neighbours
+        self.mix: MixedTrack | None = None
+        # the first listed segment past the end of the audio, once the audio ended before
+        # the declared length, and the frame the audio ended at
+        self.audio_end: int | None = None
+        self._audio_end_frame = 0
+        self._source_read_out = source_read_out
+        self._head_start = head_start
+        self._kept: dict[int, bytes] = {}
+        self._run: _EncodeRun | None = None
+        # one request makes segments at a time
+        self._lock = asyncio.Lock()
+        self._silence: tuple[bytes, bytes] | None = None
+        self._silence_lock = asyncio.Lock()
+        # the pacing: the first request for a segment, the segments sent, the segment asked
+        # for last and where the player started to play the segments it asks for now
+        self._first_request: float | None = None
+        self._sent: set[int] = set()
+        self._last_asked = -1
+        self._play_start_segment = 0
+        self._play_started = 0.0
+        self._requests = 0
+        self._idle: asyncio.TimerHandle | None = None
+        self._tasks: set[asyncio.Task[None]] = set()
+        self._closed = False
+
+    @property
+    def in_use(self) -> bool:
+        """Return whether an encode of the stream runs, or a player waits for a segment."""
+        return self._requests > 0 or self._run is not None
+
+    def playlist(self) -> str:
+        """Return the playlist of the stream, which lists the segments of its declared length."""
+        rate = self.output_format.sample_rate
+        lines = [
+            "#EXTM3U",
+            "#EXT-X-VERSION:7",
+            f"#EXT-X-TARGETDURATION:{SEGMENT_SECONDS}",
+            "#EXT-X-MEDIA-SEQUENCE:0",
+            "#EXT-X-PLAYLIST-TYPE:VOD",
+            "#EXT-X-INDEPENDENT-SEGMENTS",
+            f'#EXT-X-MAP:URI="{INIT_SEGMENT_NAME}"',
+        ]
+        for index in range(self.segment_count):
+            frames = min(self.segment_frames, self.frames - index * self.segment_frames)
+            lines += [f"#EXTINF:{frames / rate:.6f},", f"{index}{SEGMENT_SUFFIX}"]
+        lines.append("#EXT-X-ENDLIST")
+        return "\n".join(lines) + "\n"
+
+    async def init_segment(self) -> bytes:
+        """Return the init segment of the stream."""
+        return (await self._encoded_silence())[0]
+
+    def encode_start(self, index: int) -> tuple[int, list[str]]:
+        """
+        Return where an encode that starts with a segment reads from, and its encoder arguments.
+
+        An encode reads from a second before the segment, so filters and resamplers have
+        settled, and its encoder drops that second: its first fragment starts on the segment
+        exactly. It ends at the declared length.
+
+        :param index: Number of the segment.
+        :return: The millisecond of the stream the encode reads from, and the arguments of
+            its encoder.
+        """
+        start_seconds = index * SEGMENT_SECONDS
+        run_in = min(RUN_IN_SECONDS, start_seconds)
+        rate = self.output_format.sample_rate
+        seconds = (self.frames - index * self.segment_frames) / rate
+        args = [*encoder_args(rate), "-ss", str(run_in), "-t", f"{seconds:.6f}"]
+        return (start_seconds - run_in) * 1000, args
+
+    def hold_seconds(self, index: int) -> float:
+        """
+        Return how long a request for a segment is held before it is answered.
+
+        A segment the stream never sent counts against its allowance, as the audio of a file
+        does: it is sent no further ahead than the head start of the stream plus
+        `ALLOWANCE_RATE` seconds for every second since the first request for a segment. A
+        segment sent before is free. Every segment also waits until it starts within
+        `LEAD_CAP_SECONDS` of where the player is estimated to play. From here on the segment
+        counts as sent. See the usage policy.
+
+        :param index: Number of the segment, 0 for the first.
+        """
+        now = time.monotonic()
+        if self._first_request is None:
+            self._first_request = self._play_started = now
+            self._play_start_segment = index
+        elif index not in (self._last_asked, self._last_asked + 1):
+            # a request that does not follow the one before is a seek: playing goes on there
+            self._play_start_segment, self._play_started = index, now
+        self._last_asked = index
+        # a player that starts, resumes or seeks plays somewhere in the segment it asks first
+        play_position = (self._play_start_segment + 1) * SEGMENT_SECONDS + now - self._play_started
+        hold = max(index * SEGMENT_SECONDS - LEAD_CAP_SECONDS - play_position, 0.0)
+        if index in self._sent:
+            return hold
+        self._sent.add(index)
+        audio_sent = len(self._sent) * SEGMENT_SECONDS
+        allowed_at = (audio_sent - self._head_start) / ALLOWANCE_RATE
+        return max(hold, allowed_at - (now - self._first_request))
+
+    async def segment(
+        self,
+        index: int,
+        open_encode: Callable[[int, Callable[[], bool]], AsyncGenerator[bytes]],
+        connected: Callable[[], bool],
+    ) -> bytes | None:
+        """
+        Return a segment of the stream, once the pacing lets it go.
+
+        A segment that is not kept comes from the encode that runs, when it reaches it within
+        a few segments, or else from a new encode that starts at the segment.
+
+        :param index: Number of the segment, 0 for the first.
+        :param open_encode: Opens an encode of the stream from the start of a segment, for as
+            long as a callable reports it is wanted. It yields FLAC in fragmented MP4.
+        :param connected: Reports whether the player that asks is still there.
+        :return: The segment, or None when the player left before it got it, or the audio of
+            the item broke off before it.
+        """
+        self._requests += 1
+        if self._idle is not None:
+            self._idle.cancel()
+            self._idle = None
+        try:
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + self.hold_seconds(index)
+            while connected() and (left := deadline - loop.time()) > 0:
+                await asyncio.sleep(min(left, _HOLD_CHECK_INTERVAL))
+            if not connected():
+                return None
+            if (kept := self._kept.get(index)) is not None:
+                return kept
+            async with self._lock:
+                return await self._make_segment(index, open_encode, connected)
+        finally:
+            self._requests -= 1
+            if not self._requests and self._run is not None and not self._closed:
+                self._idle = asyncio.get_running_loop().call_later(
+                    RUN_IDLE_TIMEOUT, self._end_idle_run
+                )
+
+    def close(self) -> None:
+        """Give up what the stream keeps, and end the encode that runs."""
+        self._closed = True
+        if self._idle is not None:
+            self._idle.cancel()
+            self._idle = None
+        if self.mix is not None:
+            self.mix.close()
+        self._kept.clear()
+        if self._run is not None:
+            self._start_task(self._end_run_when_free())
+
+    async def _make_segment(
+        self,
+        index: int,
+        open_encode: Callable[[int, Callable[[], bool]], AsyncGenerator[bytes]],
+        connected: Callable[[], bool],
+    ) -> bytes | None:
+        """
+        Make a segment, from the encode that runs or a new one.
+
+        :param index: Number of the segment, 0 for the first.
+        :param open_encode: Opens an encode of the stream from the start of a segment.
+        :param connected: Reports whether the player that asks is still there.
+        """
+        if (kept := self._kept.get(index)) is not None:
+            return kept
+        if self.audio_end is not None and index >= self.audio_end:
+            return await self._end_segment(index)
+        if self._closed or not connected():
+            return None
+        run = self._run
+        if run is None or not run.next_segment <= index < run.next_segment + KEPT_SEGMENTS:
+            await self._end_run()
+            run = self._run = _EncodeRun(index)
+            run.encoded = open_encode(index, run.wanted)
+        try:
+            while run.next_segment <= index:
+                if (fragment := await run.next_fragment()) is None:
+                    break
+                self._keep(
+                    run.next_segment,
+                    patch_fragment(
+                        fragment, run.next_segment + 1, run.next_segment * self.segment_frames
+                    ),
+                )
+                run.next_segment += 1
+        except BaseException:
+            await self._end_run()
+            raise
+        if (kept := self._kept.get(index)) is not None:
+            return kept
+        # the encode ended before the segment
+        await self._end_run()
+        if self._closed or not self._source_read_out():
+            # it broke off: a player that asks again gets a new encode
+            return None
+        self.audio_end = run.next_segment
+        self._audio_end_frame = run.next_segment * self.segment_frames
+        if (last := self._kept.get(run.next_segment - 1)) is not None:
+            self._audio_end_frame = (run.next_segment - 1) * self.segment_frames + (
+                fragment_samples(last)
+            )
+        return await self._end_segment(index)
+
+    async def _end_segment(self, index: int) -> bytes:
+        """
+        Return a listed segment past the end of the audio: one short frame of silence.
+
+        The silences follow the audio without a gap in its timeline, which a player that
+        plays the fragments as one stream (Cast) can stall on.
+
+        :param index: Number of the segment.
+        """
+        assert self.audio_end is not None
+        fragment = (await self._encoded_silence())[1]
+        decode_time = self._audio_end_frame + (index - self.audio_end) * END_FRAGMENT_SAMPLES
+        return patch_fragment(fragment, index + 1, decode_time)
+
+    async def _encoded_silence(self) -> tuple[bytes, bytes]:
+        """Return the init segment of the stream and its fragment of a short silence."""
+        async with self._silence_lock:
+            if self._silence is None:
+                self._silence = await encode_silence(self.output_format)
+        return self._silence
+
+    def _keep(self, index: int, segment: bytes) -> None:
+        """
+        Keep a segment, in place of the oldest when too many are kept.
+
+        :param index: Number of the segment.
+        :param segment: The segment.
+        """
+        if self._closed:
+            return
+        self._kept[index] = segment
+        while len(self._kept) > KEPT_SEGMENTS:
+            del self._kept[next(iter(self._kept))]
+
+    async def _end_run(self) -> None:
+        """End the encode that runs, if one does."""
+        if (run := self._run) is None:
+            return
+        self._run = None
+        await run.end()
+
+    async def _end_run_when_free(self) -> None:
+        """End the encode that runs, once no request makes a segment with it."""
+        async with self._lock:
+            await self._end_run()
+
+    def _end_idle_run(self) -> None:
+        """End the encode that runs, as no player asked for a segment for a while."""
+        self._idle = None
+        if not self._requests:
+            self._start_task(self._end_run_when_free())
+
+    def _start_task(self, coro: Coroutine[Any, Any, None]) -> None:
+        """
+        Run a coroutine in a task the stream holds on to until it is done.
+
+        :param coro: The coroutine.
+        """
+        task = asyncio.get_running_loop().create_task(coro)
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+
+
+class _EncodeRun:
+    """One encode of an HLS stream, from the start of a segment on."""
+
+    def __init__(self, first_segment: int) -> None:
+        """
+        Initialize the run.
+
+        :param first_segment: Number of the segment the encode starts with.
+        """
+        # the segment its next fragment is
+        self.next_segment = first_segment
+        self.encoded: AsyncGenerator[bytes] | None = None
+        self.ended = False
+        self._splitter = Mp4Splitter()
+        self._fragments: deque[bytes] = deque()
+
+    def wanted(self) -> bool:
+        """Return whether the run is still wanted."""
+        return not self.ended
+
+    async def next_fragment(self) -> bytes | None:
+        """Return the next fragment of the encode, or None at its end."""
+        assert self.encoded is not None
+        while not self._fragments:
+            chunk = await anext(self.encoded, None)
+            if chunk is None:
+                return None
+            self._fragments.extend(self._splitter.feed(chunk))
+        return self._fragments.popleft()
+
+    async def end(self) -> None:
+        """End the encode."""
+        self.ended = True
+        if self.encoded is not None:
+            await self.encoded.aclose()
+
+
+def _boxes(
+    data: bytes | bytearray, start: int = 0, end: int | None = None
+) -> Iterator[tuple[bytes, int, int]]:
+    """
+    Yield the type, offset and size of each complete MP4 box in a stretch of data.
+
+    :param data: The data.
+    :param start: Offset of the first box.
+    :param end: Offset where the stretch ends, None for the end of the data.
+    """
+    end = len(data) if end is None else end
+    offset = start
+    while offset + 8 <= end:
+        size, box_type = struct.unpack_from(">I4s", data, offset)
+        if size == 1:
+            if offset + 16 > end:
+                return
+            size = struct.unpack_from(">Q", data, offset + 8)[0]
+        if size < 8 or offset + size > end:
+            return
+        yield box_type, offset, size
+        offset += size
+
+
+def _trun_samples(fragment: bytes, trun: int, flags: int, default_duration: int) -> int:
+    """
+    Return how many samples the run of a track fragment holds, per channel.
+
+    :param fragment: The fragment.
+    :param trun: Offset of the trun box in the fragment.
+    :param flags: The flags of the trun box.
+    :param default_duration: The duration of a sample the tfhd box gives, for a run whose
+        samples have none of their own.
+    """
+    sample_count = struct.unpack_from(">I", fragment, trun + 12)[0]
+    if not flags & _TRUN_SAMPLE_DURATION:
+        return int(sample_count * default_duration)
+    # behind the sample count: a data offset and the flags of the first sample, each when its
+    # flag is set, then the fields of every sample that its flags name
+    at = trun + 16 + 4 * bool(flags & 0x01) + 4 * bool(flags & 0x04)
+    sample_size = 4 * (flags & 0xF00).bit_count()
+    return sum(
+        struct.unpack_from(">I", fragment, at + index * sample_size)[0]
+        for index in range(sample_count)
+    )

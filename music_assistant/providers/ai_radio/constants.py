@@ -120,6 +120,9 @@ MIN_LOUDNESS_REFERENCE_SECONDS = 2
 # a clip is seconds of audio, so a measurement that takes this long is a wedged fetch
 LOUDNESS_MEASURE_TIMEOUT = 60
 
+# ebur128 reports its absolute gate as the loudness when no audio rises above it
+LOUDNESS_GATE_LUFS = -70.0
+
 # a track without a known duration still has to count for something in the minute
 # bookkeeping, so it is billed as an average length song
 FALLBACK_TRACK_SECONDS = 210

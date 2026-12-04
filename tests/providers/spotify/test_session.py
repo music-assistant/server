@@ -130,6 +130,14 @@ async def test_get_stores_the_etag() -> None:
     assert kwargs["headers"]["Accept-Language"].startswith("en-US")
 
 
+async def test_get_without_content_returns_an_empty_dict() -> None:
+    """A GET that Spotify answers with 204, such as a playback state with no device, is empty."""
+    session = _make_session()
+    _stub_response(session, status=204, payload=JSONDecodeError("Expecting value", "", 0))
+
+    assert await session.get("me/player") == {}
+
+
 async def test_get_uses_the_given_token() -> None:
     """A GET with a token of its own does not ask the session for one."""
     session = _make_session()

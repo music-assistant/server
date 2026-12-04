@@ -94,6 +94,8 @@ from music_assistant.controllers.music.constants import (
     INITIAL_SYNC_DELAY,
     LIVE_SOURCES_BROWSE_SCHEME,
     MUSIC_SYNC_COMPLETION_CHECK_TASK_ID,
+    NON_LIBRARY_MEDIA_TYPES,
+    PROVIDER_GROUP_BROWSE_PREFIX,
     PROVIDER_MAPPING_CORRECTION_TASK_ID,
     RECOMMENDATIONS_BROWSE_SCHEME,
     SEARCH_CACHE_EXPIRATION_COMBINED,
@@ -459,6 +461,7 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
                 type=ConfigEntryType.ACTION,
                 category="generic",
                 advanced=True,
+                destructive=True,
             ),
             # the three entries below hold state kept across restarts; they are declared so a
             # config save carries them over
@@ -727,12 +730,22 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         else:
             include_library = "library" in providers
             requested_providers = set(providers)
-            search_providers = [
-                instance_id
-                for instance_id in all_search_providers
-                if (prov := self.get_visible_provider(instance_id))
-                and (prov.instance_id in requested_providers or prov.domain in requested_providers)
-            ]
+            # an account requested by its instance id is searched as is, also when
+            # another account represents its streaming service
+            requested_instances = requested_providers.intersection(
+                self.get_active_provider_instances()
+            )
+            search_providers = sorted(
+                requested_instances.union(
+                    instance_id
+                    for instance_id in all_search_providers
+                    if (prov := self.get_visible_provider(instance_id))
+                    and (
+                        prov.instance_id in requested_providers
+                        or prov.domain in requested_providers
+                    )
+                )
+            )
         # use cache to avoid repeated searches; the library results are narrowed to what
         # the calling user may see, so the entry is kept per user (and role)
         user = get_current_user()
@@ -1071,28 +1084,14 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
                 sort_direction=sort_direction,
                 random_seed=random_seed,
             )
-            if sort_field == SortField.NAME:
+            if sort_field == SortField.NAME and back_items:
                 # the folders come before the other items, as in a file browser
                 listed.sort(key=lambda item: not isinstance(item, BrowseFolder))
             listing = [*back_items, *listed]
             return listing[offset : offset + limit] if limit else listing[offset:]
 
         if not path or path == "root":
-            # root level; folder per provider that declares BROWSE
-            root_items: list[MediaItemType | BrowseFolder] = []
-            providers_with_browse = self.mass.get_providers_supporting_feature(
-                ProviderFeature.BROWSE
-            )
-            for prov in self._apply_user_provider_filter(providers_with_browse):
-                root_items.append(
-                    BrowseFolder(
-                        item_id="root",
-                        provider=prov.domain,
-                        path=f"{prov.instance_id}://",
-                        uri=f"{prov.instance_id}://",
-                        name=prov.name,
-                    )
-                )
+            root_items = self._browse_provider_roots()
             if await self._get_live_audio_sources(player_id):
                 root_items.append(
                     BrowseFolder(
@@ -1114,12 +1113,21 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
             raise InsufficientPermissions(f"{browse_prov.name} is not a music source of this user")
         is_recommendations = provider_instance == RECOMMENDATIONS_BROWSE_SCHEME
         is_live_sources = provider_instance == LIVE_SOURCES_BROWSE_SCHEME
+        is_provider_group = not sub_path and provider_instance.startswith(
+            PROVIDER_GROUP_BROWSE_PREFIX
+        )
         # handle regular provider listing, always add back folder first
-        if not (browse_prov or is_recommendations or is_live_sources) or not sub_path:
+        has_listing = (
+            browse_prov is not None or is_recommendations or is_live_sources or is_provider_group
+        )
+        if not has_listing or not sub_path:
+            back_path = "root"
+            if browse_prov and browse_prov.browse_group_translation_key is not None:
+                back_path = f"{PROVIDER_GROUP_BROWSE_PREFIX}{browse_prov.domain}://"
             prepend_items.append(
-                BrowseFolder(item_id="root", provider="library", path="root", name="..")
+                BrowseFolder(item_id="root", provider="library", path=back_path, name="..")
             )
-            if not (browse_prov or is_recommendations or is_live_sources):
+            if not has_listing:
                 return _listed(prepend_items, [])
         else:
             if is_recommendations:
@@ -1139,6 +1147,19 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
                     path=back_path,
                     name="..",
                 )
+            )
+        if is_provider_group:
+            instances = self.mass.get_provider_instances(
+                provider_instance.removeprefix(PROVIDER_GROUP_BROWSE_PREFIX)
+            )
+            return _listed(
+                prepend_items,
+                [
+                    prov.get_browse_root_item()
+                    for prov in self._apply_user_provider_filter(instances)
+                    if prov.browse_group_translation_key is not None
+                    and ProviderFeature.BROWSE in prov.supported_features
+                ],
             )
         if is_recommendations:
             return _listed(
@@ -1751,18 +1772,22 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
                 uri_media_type, _, _ = await parse_uri(item)
             except InvalidProviderURI, InvalidProviderID:
                 uri_media_type = None
-            if uri_media_type in (MediaType.AUDIO_SOURCE, MediaType.SOUND_EFFECT):
+            if uri_media_type in NON_LIBRARY_MEDIA_TYPES:
                 raise UnsupportedFeaturedException(
-                    f"{uri_media_type.value} items can not be favorites"
+                    f"{uri_media_type.value} items can not be favorites",
+                    translation_key="item_type_not_favorite",
+                    translation_owner=self.translation_owner,
                 )
             # a favorite URI always resolves to a media item, never a BrowseFolder
             item = cast("MediaItemType", await self.get_item_by_uri(item))
-        if item.media_type in (MediaType.AUDIO_SOURCE, MediaType.SOUND_EFFECT):
+        if item.media_type in NON_LIBRARY_MEDIA_TYPES:
             # AudioSources and SoundEffects are live provider content (existence
-            # depends on a loaded provider) and have no stable library identity,
-            # so they can not be persisted as favorites.
+            # depends on a loaded provider) and have no stable library identity, and
+            # a podcast episode is not stored either, so none can be persisted as favorites.
             raise UnsupportedFeaturedException(
-                f"{item.media_type.value} items can not be favorites"
+                f"{item.media_type.value} items can not be favorites",
+                translation_key="item_type_not_favorite",
+                translation_owner=self.translation_owner,
             )
         # make sure we have a full library item
         # a favorite must always be in the library
@@ -1892,11 +1917,16 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
                 uri_media_type, _, _ = await parse_uri(item)
             except InvalidProviderURI, InvalidProviderID:
                 uri_media_type = None
-            if uri_media_type in (MediaType.AUDIO_SOURCE, MediaType.SOUND_EFFECT):
+            if uri_media_type in NON_LIBRARY_MEDIA_TYPES:
                 raise UnsupportedFeaturedException(
-                    f"{uri_media_type.value} items can not be library items"
+                    f"{uri_media_type.value} items can not be library items",
+                    translation_key="item_type_not_library_item",
+                    translation_owner=self.translation_owner,
                 )
             full_item = await self.get_item_by_uri(item)
+        elif item.media_type in NON_LIBRARY_MEDIA_TYPES:
+            # refused below, so there is no need to ask its provider for it
+            full_item = item
         # A manual URL track or radio of the builtin provider is used as provided,
         # to preserve custom modifications (name, images, etc.) that are not stored yet.
         # Anything else is fetched fresh to ensure data validity
@@ -1912,12 +1942,14 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         if isinstance(full_item, Playlist):
             # who a Music Assistant playlist serves is only set through its own commands
             full_item.access = None
-        if full_item.media_type in (MediaType.AUDIO_SOURCE, MediaType.SOUND_EFFECT):
+        if full_item.media_type in NON_LIBRARY_MEDIA_TYPES:
             # AudioSources and SoundEffects are live provider content (existence
-            # depends on a loaded provider) and have no stable library identity,
-            # so they can not be persisted as library items.
+            # depends on a loaded provider) and have no stable library identity, and
+            # a podcast episode is not stored either, so none can be persisted as library items.
             raise UnsupportedFeaturedException(
-                f"{full_item.media_type.value} items can not be library items"
+                f"{full_item.media_type.value} items can not be library items",
+                translation_key="item_type_not_library_item",
+                translation_owner=self.translation_owner,
             )
         # add to provider(s) library first
         write_targets = {
@@ -1986,6 +2018,12 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
             await self.mass.streams.audio_analysis.delete_measured_loudness(
                 media_item.provider_mappings
             )
+
+        if isinstance(media_item, Artist) and library_id is not None:
+            # done before a page is picked below, as a page of the wrong artist would bring
+            # its name, images and biography back
+            media_item = await self.mass.metadata.follow_musicbrainz_relink(media_item)
+            library_id = media_item.item_id
 
         # cache in_library state before the provider fetch overwrites media_item
         in_library_cache: dict[tuple[str, str], bool] = {}
@@ -2200,9 +2238,9 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
                 and not isinstance(
                     media_item, Album | Artist | Genre | Playlist | Podcast | MediaCollection
                 )
-                and isinstance(media_item.duration, int)  # for Radio duration can be None
+                and media_item.duration is not None  # for Radio duration can be None
             ):
-                seconds_played = media_item.duration
+                seconds_played = int(media_item.duration)
 
         # forward to provider(s) to sync resume state (e.g. for audiobooks)
         await self._forward_play_report(
@@ -3201,6 +3239,32 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
             return None
         page.extend(items)
         return page
+
+    def _browse_provider_roots(self) -> list[MediaItemType | BrowseFolder]:
+        """List visible provider entries and one folder per opted-in domain."""
+        providers = self.mass.get_providers_supporting_feature(ProviderFeature.BROWSE)
+        items: list[MediaItemType | BrowseFolder] = []
+        grouped_domains: set[str] = set()
+        for prov in self._apply_user_provider_filter(providers):
+            if (translation_key := prov.browse_group_translation_key) is None:
+                items.append(prov.get_browse_root_item())
+            elif prov.domain not in grouped_domains:
+                grouped_domains.add(prov.domain)
+                group_path = f"{PROVIDER_GROUP_BROWSE_PREFIX}{prov.domain}://"
+                name = self.mass.translations.get_translation(
+                    f"media.folder.{translation_key}.name", owner=prov.domain
+                )
+                items.append(
+                    BrowseFolder(
+                        item_id="root",
+                        provider=prov.domain,
+                        path=group_path,
+                        uri=group_path,
+                        name=name or prov.manifest.name,
+                        translation_key=translation_key,
+                    )
+                )
+        return items
 
     async def _get_live_audio_sources(self, player_id: str | None) -> list[AudioSource]:
         """

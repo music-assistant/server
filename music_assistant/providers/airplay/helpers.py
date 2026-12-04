@@ -18,7 +18,7 @@ from music_assistant_models.media_items import AudioFormat
 
 from music_assistant.constants import CONF_SYNC_ADJUST
 from music_assistant.helpers.process import check_output
-from music_assistant.helpers.util import format_ip_for_url
+from music_assistant.helpers.util import format_ip_for_url, is_valid_mac_address
 
 from .constants import AIRPLAY_BUFFER_DEPTH_DEFAULTS, AIRPLAY_DISCOVERY_TYPE
 
@@ -37,7 +37,7 @@ _COMPANION_PAIRING_WITH_PIN = 0x4000
 # of an unsigned download), and a wedged binary would otherwise block provider load or
 # a stream start indefinitely.
 _CLI_BINARY_CHECK_TIMEOUT = 15.0
-# Bound the /info capability probe: it runs in the discovery path, and a receiver
+# Bound the /info probe: it runs in the discovery path, and a receiver
 # that is slow to answer must not hold up player registration.
 _INFO_PROBE_TIMEOUT = 5.0
 
@@ -217,6 +217,11 @@ def is_apple_tv(manufacturer: str, model: str) -> bool:
     return manufacturer.lower().startswith("apple") and "apple tv" in model.lower()
 
 
+def is_homepod(manufacturer: str, model: str) -> bool:
+    """Check if a device identifies as a HomePod."""
+    return manufacturer.lower().startswith("apple") and "homepod" in model.lower()
+
+
 def default_hires_enabled(manufacturer: str, model: str) -> bool:
     """
     Return whether 24-bit playback should be enabled by default for a device.
@@ -227,7 +232,7 @@ def default_hires_enabled(manufacturer: str, model: str) -> bool:
     # HomePods are WiFi-only receivers on the realtime (UDP) stream, whose
     # 24-bit audio packets regularly exceed the network MTU; on a lossy WiFi
     # link that surfaces as intermittent crackling, so they default to 16-bit.
-    return not (manufacturer.lower().startswith("apple") and "homepod" in model.lower())
+    return not is_homepod(manufacturer, model)
 
 
 def default_buffer_depth(manufacturer: str, model: str, fv: str | None) -> int:
@@ -377,29 +382,48 @@ def supports_mrp_service(discovery_info: AsyncServiceInfo | None) -> bool:
     return match is None or int(match.group(1)) < 19
 
 
-async def probe_audio_formats(mass: MusicAssistant, host: str, port: int) -> int:
-    """
-    Return the audio formats an AirPlay 2 receiver advertises, as a bitmask.
+@dataclass(frozen=True)
+class ReceiverInfo:
+    """What an AirPlay receiver says about itself in its /info response."""
 
-    Zero when the device is unreachable or publishes no format tables.
+    # the device id it answers with, None when it does not say who it is
+    device_id: str | None = None
+    # the audio formats it advertises, as a bitmask; zero when it publishes no format tables
+    audio_formats: int = 0
+
+
+async def probe_receiver_info(mass: MusicAssistant, host: str, port: int) -> ReceiverInfo:
+    """
+    Return what the AirPlay receiver at an address says about itself.
+
+    The device id is None when the receiver does not say who it is: it does not answer,
+    refuses (as Apple devices do), answers with no valid plist or names no valid device id.
 
     :param mass: The MusicAssistant instance.
     :param host: Address of the receiver.
     :param port: Port of the receiver's _airplay._tcp service.
     """
-    # The tables live in the receiver's /info response, which is served
-    # unauthenticated, so this needs no pairing or credentials.
+    # The /info response is served unauthenticated, so this needs no pairing or credentials.
     url = f"http://{format_ip_for_url(host)}:{port}/info"
     try:
         async with mass.http_session.get(
             url, timeout=ClientTimeout(total=_INFO_PROBE_TIMEOUT)
         ) as resp:
             if resp.status != 200:
-                return 0
+                return ReceiverInfo()
             info = plistlib.loads(await resp.read())
     except ClientError, TimeoutError, plistlib.InvalidFileException, ValueError:
-        return 0
-    return _parse_format_tables(info) if isinstance(info, dict) else 0
+        return ReceiverInfo()
+    if not isinstance(info, dict):
+        return ReceiverInfo()
+    # the same id the device advertises as deviceid in its _airplay._tcp record
+    device_id = info.get("deviceID")
+    return ReceiverInfo(
+        device_id=device_id
+        if isinstance(device_id, str) and is_valid_mac_address(device_id)
+        else None,
+        audio_formats=_parse_format_tables(info),
+    )
 
 
 async def get_cli_binary() -> str:

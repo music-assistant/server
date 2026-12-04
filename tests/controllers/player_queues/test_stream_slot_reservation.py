@@ -54,8 +54,7 @@ if TYPE_CHECKING:
 
 # seconds another taker waits for a slot in these tests, far less than a reservation lasts
 BRIEF_WAIT = 0.3
-# seconds within which what happens at once has happened, on a loaded machine too, and still
-# less than a reservation lasts
+# seconds within which what happens at once has happened, still less than a reservation lasts
 SOON = 2.0
 # seconds a start may wait for a slot when the test decides what ends that wait
 LONG_WAIT = 30.0
@@ -65,15 +64,10 @@ THIRD_QUEUE_ID = "queue_c"
 
 
 @pytest.fixture
-async def rig(
-    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
-) -> AsyncGenerator[SlotRig]:
-    """Build the rig with every music source open to the queue's playback."""
-    monkeypatch.setattr(audio_mod, "playback_sources", AsyncMock(return_value=(None, [])))
-    rig = SlotRig(getattr(request, "param", SingleStreamProvider))
+def rig(rig: SlotRig) -> SlotRig:
+    """Return the shared rig with its provider listed among the server's providers."""
     rig.mass.providers = [rig.provider]
-    yield rig
-    await rig.close()
+    return rig
 
 
 async def _turns() -> None:
@@ -670,6 +664,7 @@ async def test_a_stream_kept_for_a_queue_is_free_at_once_when_the_queue_is_pause
         name="Queue A",
         available=True,
         playback_state=PlaybackState.PAUSED,
+        fake_paused=False,
         corrected_elapsed_time=1.0,
         group_members=[],
     )
@@ -1265,7 +1260,7 @@ async def test_a_track_another_queue_prepares_waits_while_a_stream_is_kept(rig: 
             reason="prepare_next",
             capacity_wait_timeout=BRIEF_WAIT,
             allow_provider_match=False,
-            stop_paused_queues=False,
+            take_over_slots=False,
         )
 
     assert not isinstance(refusal.value, ProviderStreamHeldError)

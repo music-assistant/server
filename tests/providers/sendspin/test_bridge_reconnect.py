@@ -67,6 +67,7 @@ _CLIENT_CODE = (
     "_is_current_client_event",
     "_await_client_hello",
     "_apply_hass_esphome_enrichment",
+    "_look_for_set_of",
 )
 
 
@@ -96,7 +97,9 @@ def _sendspin(scenario: Scenario) -> Any:
     for name in _CLIENT_CODE:
         setattr(provider, name, getattr(SendspinProvider, name).__get__(provider))
     provider.clients = {}
-    provider.server_api = SimpleNamespace(get_client=provider.clients.get)
+    provider.server_api = SimpleNamespace(
+        get_client=provider.clients.get, allow_noncompliant_clients=True
+    )
     provider.is_virtual_player = lambda _client_id: False
     provider.sources = SendspinSources(provider)
     provider.is_held_unapproved = lambda _client_id: False

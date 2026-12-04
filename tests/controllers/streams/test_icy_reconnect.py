@@ -13,7 +13,6 @@ from music_assistant_models.enums import ContentType, MediaType, StreamType
 from music_assistant_models.errors import (
     InvalidDataError,
     MediaNotFoundError,
-    ProviderPermissionDenied,
     RetriesExhausted,
 )
 from music_assistant_models.media_items import AudioFormat
@@ -21,6 +20,7 @@ from music_assistant_models.streamdetails import MultiPartPath, StreamDetails
 
 from music_assistant.constants import RADIO_STREAM_READ_TIMEOUT, STREAM_STALL_TIMEOUT
 from music_assistant.controllers.streams.audio import StreamsAudio
+from music_assistant.controllers.streams.errors import RadioStreamRefusedError
 
 _META_INT = 4
 
@@ -321,7 +321,7 @@ async def test_icy_failover_raises_when_all_mirrors_fail(monkeypatch: pytest.Mon
         MultiPartPath(path="http://a.test/stream"),
         MultiPartPath(path="http://b.test/stream"),
     ]
-    with pytest.raises(ProviderPermissionDenied):
+    with pytest.raises(RadioStreamRefusedError):
         async for _chunk in audio.get_reconnecting_icy_radio_stream(
             mirrors, _radio_streamdetails()
         ):
@@ -353,3 +353,87 @@ async def test_icy_failover_requires_at_least_one_url() -> None:
     with pytest.raises(InvalidDataError):
         async for _chunk in audio.get_reconnecting_icy_radio_stream([], _radio_streamdetails()):
             pass
+
+
+def _refused_connection(reason: str) -> _FakeConnCtx:
+    """Return a connection the radio server refuses with a 403 and the given reason."""
+    ctx = _FakeConnCtx([])
+    ctx._resp.raise_for_status.side_effect = aiohttp.ClientResponseError(
+        MagicMock(), (), status=403, message=reason
+    )
+    return ctx
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("reason", "shown"),
+    [("Too many clients connected", "403 Too many clients connected"), ("", "403")],
+    ids=["full_station", "no_reason_given"],
+)
+async def test_icy_stream_passes_the_refusal_on(
+    monkeypatch: pytest.MonkeyPatch, reason: str, shown: str
+) -> None:
+    """A station refusing the connection passes its answer on to the user."""
+    audio = StreamsAudio(MagicMock())
+    monkeypatch.setattr(
+        audio, "_connect_radio_stream", lambda *_a, **_k: _refused_connection(reason)
+    )
+
+    with pytest.raises(RadioStreamRefusedError) as exc_info:
+        async for _chunk in audio.get_icy_radio_stream(
+            "http://example.test/radio.mp3", _radio_streamdetails()
+        ):
+            pass
+
+    assert exc_info.value.translation_key == "radio_stream_refused"
+    assert exc_info.value.translation_args == [shown]
+
+
+@pytest.mark.asyncio
+async def test_icy_failover_when_a_mirror_is_full(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A full mirror fails over to the next mirror URL."""
+    audio = StreamsAudio(MagicMock())
+
+    def _connect(url: str, *_a: Any, **_k: Any) -> _FakeConnCtx:
+        if url == "http://primary.test/stream":
+            return _refused_connection("Too many clients connected")
+        return _FakeConnCtx([b"BBBB"])
+
+    monkeypatch.setattr(audio, "_connect_radio_stream", _connect)
+    monkeypatch.setattr(asyncio, "sleep", AsyncMock())
+
+    mirrors = [
+        MultiPartPath(path="http://primary.test/stream"),
+        MultiPartPath(path="http://backup.test/stream"),
+    ]
+    chunks: list[bytes] = []
+    async for chunk in audio.get_reconnecting_icy_radio_stream(mirrors, _radio_streamdetails()):
+        chunks.append(chunk)
+        break
+
+    assert chunks == [b"BBBB"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("reason", "shown"),
+    [
+        ("Too many clients connected", "403 Too many clients connected"),
+        ("Forbidden", "403 Forbidden"),
+    ],
+    ids=["full_station", "forbidden"],
+)
+async def test_radio_stream_passes_the_refusal_on(
+    monkeypatch: pytest.MonkeyPatch, reason: str, shown: str
+) -> None:
+    """An Ogg station refusing the connection passes its answer on to the user."""
+    audio = StreamsAudio(MagicMock())
+    monkeypatch.setattr(
+        audio, "_connect_radio_stream", lambda *_a, **_k: _refused_connection(reason)
+    )
+
+    with pytest.raises(RadioStreamRefusedError) as exc_info:
+        async for _chunk in audio.get_reconnecting_radio_stream("http://example.test/radio.ogg"):
+            pass
+
+    assert exc_info.value.translation_args == [shown]

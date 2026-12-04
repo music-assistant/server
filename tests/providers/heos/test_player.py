@@ -16,6 +16,7 @@ from music_assistant_models.player import PlayerSource
 from pyheos import PlayState as HeosPlayState
 from pyheos import const as heos_const
 
+from music_assistant.constants import PlaybackQuality
 from music_assistant.models.player import Player, PlayerMedia
 from music_assistant.providers.heos.player import HeosPlayer
 from tests.common import MockProvider, attach_mock, mock_player_mass
@@ -327,6 +328,17 @@ def test_media_and_player_position_agree() -> None:
     assert protocol._attr_current_media.elapsed_time == protocol._attr_elapsed_time == 113
 
 
+def test_media_position_keeps_its_fraction() -> None:
+    """The media position keeps the fraction of a second, like the player position."""
+    protocol = _make_player(_external_now_playing(113400))
+    protocol._attr_active_source = "9999"
+
+    protocol.set_dynamic_attributes(update_media=True)
+
+    assert protocol._attr_current_media is not None
+    assert protocol._attr_current_media.elapsed_time == protocol._attr_elapsed_time == 113.4
+
+
 def test_position_zero_is_reported_not_dropped() -> None:
     """Position 0 is a real position at the start of a track, not a missing one."""
     protocol = _make_player(_external_now_playing(0))
@@ -458,6 +470,13 @@ def test_group_members_need_the_stream_of_their_leader() -> None:
     assert player.native_grouping_requires_own_stream is True
 
 
+def test_a_player_defaults_to_lossless_uncompressed() -> None:
+    """A player the user picked no playback quality for is streamed lossless, uncompressed."""
+    player = HeosPlayer.__new__(HeosPlayer)
+
+    assert player.default_playback_quality is PlaybackQuality.LOSSLESS_UNCOMPRESSED
+
+
 @pytest.mark.parametrize(
     ("device_model", "expected_rates"),
     [
@@ -474,7 +493,7 @@ def test_sample_rates_follow_heos_generation(
 
     player.set_device_info()
 
-    assert player._attr_supported_sample_rates == expected_rates
+    assert player.get_supported_sample_rates() == expected_rates
 
 
 async def test_inputs_of_the_device_are_marked_as_inputs() -> None:

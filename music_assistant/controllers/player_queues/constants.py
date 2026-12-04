@@ -70,11 +70,9 @@ PLAY_ACTION_PLAY_FROM_HERE = "play_from_here"
 PLAY_ACTION_PLAY_TRACK = "play_track"
 PLAY_ACTION_TRACK_DEFAULT_VALUE = PLAY_ACTION_PLAY_FROM_HERE
 
-CONF_AUTOPLAY_LABEL = "autoplay_label"
 CONF_AUTOPLAY_MODE = "autoplay_mode"
 CONF_AUTOPLAY_PLAYLIST = "autoplay_playlist"
 CONF_AUTOPLAY_ENABLED = "autoplay_enabled"
-CONF_CROSSFADE_LABEL = "crossfade_label"
 CONF_CROSSFADE_ENABLED = "crossfade_enabled"
 
 # global defaults the per-queue autoplay/crossfade toggles follow when not overridden
@@ -88,9 +86,7 @@ CONF_PAUSE_TIMEOUT = "pause_timeout"
 DEFAULT_PAUSE_TIMEOUT = 30
 PAUSE_TIMEOUT_RANGE = (30, BUFFER_INACTIVITY_TIMEOUT - 60)
 
-CONF_SMART_SHUFFLE_LABEL = "smart_shuffle_label"
 CONF_SMART_SHUFFLE_ENABLED = "smart_shuffle_enabled"
-CONF_SMART_SHUFFLE_OPTIMIZE_SMART_FADES = "smart_shuffle_optimize_smart_fades"
 CONF_SMART_SHUFFLE_SONG_RECENCY = "smart_shuffle_song_recency"
 CONF_SMART_SHUFFLE_ARTIST_RECENCY = "smart_shuffle_artist_recency"
 CONF_SMART_SHUFFLE_DUPLICATE_GAP = "smart_shuffle_duplicate_gap"
@@ -172,7 +168,7 @@ CACHE_FORMAT_VERSION = 1
 
 # Media types that may reach us without a duration, so one determined while streaming is applied.
 # Radio and audio sources would wrongly become seekable. Tracks always carry a duration and a
-# rounded value would affect crossfade and gapless timing.
+# value that ffmpeg estimated would affect crossfade and gapless timing.
 PROBED_DURATION_MEDIA_TYPES = (
     MediaType.PODCAST_EPISODE,
     MediaType.AUDIOBOOK,
@@ -191,9 +187,26 @@ SLEEP_TIMER_NATURAL_END_MARGIN = 5
 # this close to its duration: the last report lags the end and is truncated to whole seconds.
 PLAYED_TO_END_MARGIN = 2
 
+# A player that got all of the audio of an item and stopped with its last reported position
+# this close to the length of the item stopped at its end: reports lag and lengths are rounded.
+END_OF_ITEM_MARGIN = 5
+
+# Seconds a player that plays track by track stands at the end of an item before the queue starts
+# the next one on it: a skip or stop given at that moment takes the player first, while a longer
+# wait only lengthens the gap between the tracks.
+TRACK_BY_TRACK_ADVANCE_DELAY = 1
+
+# A player that can replace its next item gets an edit of it about a second later. The next item
+# stays in place once it starts within this many seconds, where the edit would come too late.
+NEXT_ITEM_REPLACE_MARGIN = 5
+
 # A player counts as having played a fully streamed flow stream session once its position is
 # this close to the end of it: position reports are not exact down to the last audio frame.
 FLOW_PLAYED_OUT_MARGIN = 0.5
+
+# Seconds: a fully streamed flow session reported this close to its start, on an earlier item than
+# the queue's, is the player playing it again (Sonos reports 0 s, then fails about 3 s later).
+FLOW_STARTED_OVER_POSITION = 5
 
 # Longest wait, in seconds, for a player to go idle once its flow stream ran out of items. It
 # keeps playing the audio it buffered, which a held-open stream lets it do for up to the maximum

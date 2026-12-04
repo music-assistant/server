@@ -11,7 +11,7 @@ from rokuecp.models import Info
 
 from music_assistant.constants import (
     CONF_ENTRY_MANUAL_DISCOVERY_IPS,
-    CONF_FLOW_MODE,
+    CONF_PLAYBACK_METHOD,
     CONF_PLAYERS,
 )
 from music_assistant.controllers.players.protocol_linking import PLAYER_ID_PREFIX
@@ -217,10 +217,12 @@ async def test_a_new_roku_keeps_its_settings_on_its_own_record(
         player_id = protocol.player.player_id
         flow_mode_before = protocol.flow_mode
 
-        await scenario.mass.config.save_protocol_config(PROTOCOL_ID, {CONF_FLOW_MODE: True})
+        await scenario.mass.config.save_protocol_config(
+            PROTOCOL_ID, {CONF_PLAYBACK_METHOD: "continuous"}
+        )
         await scenario.mass.players.unregister(PROTOCOL_ID)
         await scenario.mass.players.register(protocol)
         await scenario.settle()
 
     assert (flow_mode_before, protocol.flow_mode) == (False, True)
-    assert scenario.mass.config.get_player_value(player_id, CONF_FLOW_MODE) is None
+    assert scenario.mass.config.get_player_value(player_id, CONF_PLAYBACK_METHOD) is None

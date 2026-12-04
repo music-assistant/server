@@ -20,7 +20,7 @@ in
 
   # https://devenv.sh/scripts/
   scripts.install-python-venv.exec = ''
-    uv sync --frozen --all-extras
+    "$DEVENV_ROOT/scripts/setup.sh"
   '';
 
   # https://devenv.sh/basics/

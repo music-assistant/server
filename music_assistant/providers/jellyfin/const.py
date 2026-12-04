@@ -1,5 +1,6 @@
 """Constants for the Jellyfin integration."""
 
+import re
 from typing import Final
 
 from aiojellyfin import ImageType as JellyImageType
@@ -7,6 +8,8 @@ from aiojellyfin import ItemFields
 from music_assistant_models.enums import ImageType
 
 DOMAIN: Final = "jellyfin"
+# every artwork path the provider stores, relative to the server: an image of a library item
+ARTWORK_PATH_PATTERN: Final = re.compile(r"/Items/[A-Za-z0-9-]+/Images/[A-Za-z]+(?:/[0-9]+)?")
 
 COLLECTION_TYPE_MUSIC: Final = "music"
 COLLECTION_TYPE_PLAYLISTS: Final = "playlists"

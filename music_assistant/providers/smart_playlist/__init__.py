@@ -653,7 +653,7 @@ class SmartPlaylistProvider(PluginProvider):
         # Override limit so count reflects all matching tracks, not just the playback limit.
         parsed_rules.limit = FETCH_LIMIT
         tracks = await self._evaluate_rules(parsed_rules)
-        duration = sum(t.duration or 0 for t in tracks)
+        duration = round(sum(t.duration or 0 for t in tracks))
         return {"count": len(tracks), "duration_seconds": duration}
 
     async def preview_tracks(
@@ -1453,9 +1453,9 @@ class SmartPlaylistProvider(PluginProvider):
         seen: set[Track] = set()
         pool: list[Track] = []
         unproductive_rounds = 0
-        # a single batch tops out around ~55 tracks (5 base + ~50 similar), so a larger static
-        # target needs several batches; each batch re-samples base tracks so the endless-mix
-        # base/similar ratio holds at any scale
+        # a single batch holds at most 5 base tracks plus what those 5 seeds' similar lists offer,
+        # so a larger static target needs several batches; each batch re-samples base tracks so
+        # the endless-mix base/similar ratio holds at any scale
         for _ in range(max_rounds):
             try:
                 batch = await provider.get_dynamic_tracks(

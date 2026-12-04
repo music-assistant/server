@@ -44,11 +44,17 @@ on:
     secrets:
       MUSIC_ASSISTANT_BOT_PRIVATE_KEY:
         required: true
+      DISCORD_ANNOUNCEMENTS_WEBHOOK_URL:
+        required: false
+      DISCORD_BETA_WEBHOOK_URL:
+        required: false
+      ANTHROPIC_API_KEY:
+        required: false
 
 env:
-  BASE_IMAGE_VERSION_STABLE: "1.6.3"
-  BASE_IMAGE_VERSION_BETA: "1.7.2"
-  BASE_IMAGE_VERSION_NIGHTLY: "1.7.2"
+  BASE_IMAGE_VERSION_STABLE: "1.7.3"
+  BASE_IMAGE_VERSION_BETA: "1.7.3"
+  BASE_IMAGE_VERSION_NIGHTLY: "1.7.3"
   EXPECTED_APP_SLUG: musicassistant-bot
   EXPECTED_APP_INSTALLATION_ID: "146062122"
 
@@ -169,7 +175,7 @@ jobs:
 
       - name: Create immutable-settings token
         id: immutable_token
-        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           client-id: ${{ vars.MUSIC_ASSISTANT_BOT_CLIENT_ID }}
           private-key: ${{ secrets.MUSIC_ASSISTANT_BOT_PRIVATE_KEY }}
@@ -435,7 +441,7 @@ jobs:
       - name: Create appvars token
         if: needs.resolve.outputs.assets_ready != 'true'
         id: appvars_token
-        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           client-id: ${{ vars.MUSIC_ASSISTANT_BOT_CLIENT_ID }}
           private-key: ${{ secrets.MUSIC_ASSISTANT_BOT_PRIVATE_KEY }}
@@ -1141,7 +1147,7 @@ jobs:
       - name: Create publication settings token
         if: steps.publication_state.outputs.already_published != 'true'
         id: immutable_token
-        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           client-id: ${{ vars.MUSIC_ASSISTANT_BOT_CLIENT_ID }}
           private-key: ${{ secrets.MUSIC_ASSISTANT_BOT_PRIVATE_KEY }}
@@ -1450,7 +1456,7 @@ jobs:
 
       - name: Create add-on repository token
         id: addon_token
-        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           client-id: ${{ vars.MUSIC_ASSISTANT_BOT_CLIENT_ID }}
           private-key: ${{ secrets.MUSIC_ASSISTANT_BOT_PRIVATE_KEY }}
@@ -1612,7 +1618,7 @@ jobs:
 
       - name: Create app repository token
         id: app_token
-        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           client-id: ${{ vars.MUSIC_ASSISTANT_BOT_CLIENT_ID }}
           private-key: ${{ secrets.MUSIC_ASSISTANT_BOT_PRIVATE_KEY }}
@@ -1695,7 +1701,7 @@ jobs:
       - name: Create docs repository token
         id: docs_token
         continue-on-error: true
-        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           client-id: ${{ vars.MUSIC_ASSISTANT_BOT_CLIENT_ID }}
           private-key: ${{ secrets.MUSIC_ASSISTANT_BOT_PRIVATE_KEY }}
@@ -1744,3 +1750,134 @@ jobs:
         if: steps.dispatch.outcome != 'success'
         run: |
           echo "::warning title=Docs site not notified::music-assistant.io was not told about this release; its daily check will merge the waiting docs pull requests instead. The failed step above says why."
+
+  notify_provider_repositories:
+    name: Notify the provider template and the unmaintained providers
+    runs-on: ubuntu-latest
+    needs: [resolve, publish_release]
+    # rc releases come from the stable branch; both repositories follow dev
+    if: >-
+      needs.resolve.outputs.is_current == 'true' &&
+      (inputs.channel == 'nightly' || inputs.channel == 'beta')
+    permissions: {}
+    steps:
+      # Both repositories move their server pin to the release once their checks pass there, so a
+      # failed dispatch only keeps them on the previous release until the next one and must never
+      # fail the release.
+      - name: Create provider repositories token
+        id: repositories_token
+        continue-on-error: true
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.MUSIC_ASSISTANT_BOT_CLIENT_ID }}
+          private-key: ${{ secrets.MUSIC_ASSISTANT_BOT_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: |
+            community-provider-template
+            unmaintained-providers
+          permission-contents: write
+
+      - name: Verify GitHub App identity
+        id: identity
+        if: steps.repositories_token.outcome == 'success'
+        continue-on-error: true
+        env:
+          APP_SLUG: ${{ steps.repositories_token.outputs.app-slug }}
+          INSTALLATION_ID: ${{ steps.repositories_token.outputs.installation-id }}
+        run: |
+          if [ "$APP_SLUG" != "$EXPECTED_APP_SLUG" ] || \
+             [ "$INSTALLATION_ID" != "$EXPECTED_APP_INSTALLATION_ID" ]; then
+            echo "Unexpected GitHub App installation: $APP_SLUG/$INSTALLATION_ID" >&2
+            exit 1
+          fi
+
+      - name: Dispatch server release
+        id: dispatch
+        if: steps.identity.outcome == 'success'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ steps.repositories_token.outputs.token }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          jq -n \
+            --arg server_version "$VERSION" \
+            '{
+              event_type: "server-release",
+              client_payload: {
+                server_version: $server_version
+              }
+            }' > "$RUNNER_TEMP/dispatch.json"
+          failed=0
+          for repo in community-provider-template unmaintained-providers; do
+            gh api --method POST "repos/music-assistant/$repo/dispatches" \
+              --input "$RUNNER_TEMP/dispatch.json" || failed=1
+          done
+          exit "$failed"
+
+      - name: Warn when a provider repository was not notified
+        if: steps.dispatch.outcome != 'success'
+        run: |
+          echo "::warning title=Provider repository not notified::The community provider template or the unmaintained providers were not told about this release, so their server pin stays on the previous one until the next release. The failed step above says which and why."
+
+  announce_release:
+    name: Announce on Discord
+    runs-on: ubuntu-latest
+    # After the add-on update, so users can update when they read it. A run that finds the
+    # release already published does not announce it again.
+    needs: [resolve, update_addon]
+    if: >-
+      inputs.channel != 'nightly' &&
+      needs.resolve.outputs.release_state != 'published'
+    permissions:
+      contents: read
+    steps:
+      # A failed announcement must never fail the release.
+      - name: Check out release workflow
+        id: checkout
+        continue-on-error: true
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: .release-workflow
+          persist-credentials: false
+
+      - name: Set up Python
+        id: python
+        if: steps.checkout.outcome == 'success'
+        continue-on-error: true
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version-file: ".release-workflow/.python-version"
+          check-latest: true
+
+      # Without the SDK, the announcement uses its fixed texts instead of Claude's
+      - name: Install the Anthropic SDK
+        if: steps.python.outcome == 'success'
+        continue-on-error: true
+        run: python3 -m pip install anthropic==2.17.0
+
+      - name: Post announcement
+        id: announce
+        if: steps.checkout.outcome == 'success'
+        continue-on-error: true
+        working-directory: .release-workflow
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          CHANNEL: ${{ inputs.channel }}
+          DISCORD_ANNOUNCEMENTS_WEBHOOK_URL: ${{ secrets.DISCORD_ANNOUNCEMENTS_WEBHOOK_URL }}
+          DISCORD_BETA_TESTERS_ROLE_ID: ${{ vars.DISCORD_BETA_TESTERS_ROLE_ID }}
+          DISCORD_BETA_WEBHOOK_URL: ${{ secrets.DISCORD_BETA_WEBHOOK_URL }}
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          gh release view "$VERSION" --repo "$GITHUB_REPOSITORY" --json body --jq .body \
+            > "$RUNNER_TEMP/release-notes.md"
+          python3 -m scripts.release_announcement \
+            --version "$VERSION" \
+            --channel "$CHANNEL" \
+            --notes-file "$RUNNER_TEMP/release-notes.md"
+
+      - name: Warn when the release was not announced
+        if: steps.announce.outcome != 'success'
+        run: |
+          echo "::warning title=Release not announced::Discord did not get the announcement of this release. The failed step above says why; to post it by hand, python3 -m scripts.release_announcement with --dry-run prints the message."

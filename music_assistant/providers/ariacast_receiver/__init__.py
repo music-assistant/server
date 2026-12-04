@@ -709,8 +709,8 @@ class AriaCastReceiver(PluginProvider):
             "artist": m.artist,
             "album": m.album,
             "artwork_url": m.image_url,
-            "duration_ms": int(m.duration * 1000) if m.duration else None,
-            "position_ms": int(m.elapsed_time * 1000) if m.elapsed_time is not None else None,
+            "duration_ms": round(m.duration * 1000) if m.duration else None,
+            "position_ms": round(m.elapsed_time * 1000) if m.elapsed_time is not None else None,
             "is_playing": self._is_playing,
         }
 
@@ -734,7 +734,7 @@ class AriaCastReceiver(PluginProvider):
         # of 0 (the start of a track) is applied instead of read as 'not reported'
         position = data.get("positionMs", data.get("position_ms"))
         if position is not None:
-            m.elapsed_time = int(position) // 1000
+            m.elapsed_time = int(position) / 1000
             m.elapsed_time_last_updated = time.time()
 
         artwork = data.get("artworkUrl") or data.get("artwork_url")
@@ -895,7 +895,7 @@ class AriaCastReceiver(PluginProvider):
         await self._forward_action("seek", position_ms=position_ms)
         # Show the new position right away; the sender's next metadata update
         # confirms or corrects it
-        self._stream_meta.elapsed_time = position_ms // 1000
+        self._stream_meta.elapsed_time = position_ms / 1000
         self._stream_meta.elapsed_time_last_updated = time.time()
         await self._broadcast_meta()
 

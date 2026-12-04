@@ -306,8 +306,8 @@ class CacheController(CoreController):
         :param checksum: Optional checksum to store with the cache object.
         :param persistent: If True, the entry survives cache clears.
         :param allow_expired_cache: If True, the entry survives the auto-cleanup task
-            after it expires, so it can still be served as fallback data by the
-            stale-while-revalidate path of `@use_cache`.
+            for 90 days after it expires, so it can still be served as fallback data by
+            the stale-while-revalidate path of `@use_cache`.
         """
         assert self.database is not None
         if not key:

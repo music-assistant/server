@@ -1,0 +1,439 @@
+"""Tests for the stream route when a player takes a track in FLAC as an HLS stream."""
+
+from __future__ import annotations
+
+import asyncio
+from types import MethodType
+from typing import TYPE_CHECKING
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import pytest
+from aiohttp import web
+from aiohttp.test_utils import make_mocked_request
+from music_assistant_models.enums import ContentType, CrossfadeMode, MediaType
+from music_assistant_models.media_items import AudioFormat
+from music_assistant_models.player import PlayerMedia
+
+from music_assistant.controllers.streams.controller import StreamsController
+from music_assistant.controllers.streams.file_stream import FileKey, FileStreams
+from music_assistant.controllers.streams.hls_stream import HlsStream, encode_silence
+from music_assistant.helpers.ffmpeg import check_ffmpeg_version, get_ffmpeg_stream
+from music_assistant.models.player_protocol import Delivery, PlayableFormat
+from tests.controllers.streams import test_file_stream_crossfade as crossfade
+from tests.controllers.streams.test_file_stream_route import (
+    BASE_URL,
+    HEADER_SIZE,
+    ITEM_ID,
+    PCM_16,
+    PLAYER_ID,
+    QUEUE_ID,
+    SESSION_ID,
+    _Download,
+    _Rig,
+    _tone,
+)
+
+if TYPE_CHECKING:
+    from collections.abc import AsyncGenerator
+
+FLAC_16 = AudioFormat(content_type=ContentType.FLAC, sample_rate=44100, bit_depth=16)
+# what a Sonos S2 speaker declares for FLAC
+FLAC_AS_HLS = PlayableFormat(ContentType.FLAC, (44100, 48000), (16, 24), (Delivery.HLS,))
+PLAYLIST_URL = f"{BASE_URL}/single/{SESSION_ID}/{QUEUE_ID}/{ITEM_ID}/{PLAYER_ID}.flac/index.m3u8"
+# the controller methods an HLS stream is served with, beside those of a file
+_HLS_METHODS = (
+    "_count_as_output_stream",
+    "serves_in_parts",
+    "pauses_in_place",
+    "release_file_streams",
+    "_serve_hls",
+    "_hls_segment",
+    "_encode_hls",
+    "_serve_live_item",
+    "_serve_live_part",
+    "_encode_live_item",
+    "_encode_live",
+)
+
+
+def _bind_hls(ctrl: MagicMock, player: MagicMock) -> None:
+    """
+    Let a rig of a streams controller serve HLS to a player that takes FLAC as HLS.
+
+    :param ctrl: The mocked streams controller of the rig.
+    :param player: The protocol of the player.
+    """
+    player.playable_formats = [FLAC_AS_HLS]
+    player.output_codec_for.return_value = ContentType.FLAC
+    player.flow_mode = False
+    player.requires_content_length = False
+    ctrl._hls_streams = FileStreams()
+    ctrl._live_hls_streams = FileStreams()
+    for name in _HLS_METHODS:
+        setattr(ctrl, name, MethodType(getattr(StreamsController, name), ctrl))
+
+
+async def _hls_rig(seconds: float = 25, *, duration: int = 25) -> _Rig:
+    """
+    Return a rig with a track whose source was read to its end, for a player that takes HLS.
+
+    :param seconds: Length of the audio of the track.
+    :param duration: The duration of the track as its provider gives it.
+    """
+    rig = _Rig(_tone(seconds), duration=duration, output_format=FLAC_16)
+    _bind_hls(rig.ctrl, rig.player)
+    await rig.decode()
+    return rig
+
+
+def _request(
+    part: str,
+    *,
+    item_id: str = ITEM_ID,
+    method: str = "GET",
+    queue_index: int | None = None,
+    connected: bool = True,
+) -> web.Request:
+    """
+    Build a request of the player for a part of the HLS stream of a track.
+
+    :param part: The playlist, the init segment or a segment.
+    :param item_id: The queue item id of the track.
+    :param method: The method of the request.
+    :param queue_index: The queue position the url names the item by, None for its id.
+    :param connected: Whether the player still holds the connection.
+    """
+    download = _Download()
+    item = f"pos/{queue_index}" if queue_index is not None else item_id
+    match_info = {
+        "session_id": SESSION_ID,
+        "queue_id": QUEUE_ID,
+        "player_id": PLAYER_ID,
+        "fmt": "flac",
+        "hls_part": part,
+    }
+    if queue_index is None:
+        match_info["queue_item_id"] = item_id
+    else:
+        match_info["queue_index"] = str(queue_index)
+    request = make_mocked_request(
+        method,
+        f"/single/{SESSION_ID}/{QUEUE_ID}/{item}/{PLAYER_ID}.flac/{part}",
+        match_info=match_info,
+        writer=download.writer,
+        protocol=download.protocol,
+        transport=download.transport,
+    )
+    if not connected:
+        download.hang_up()
+    return request
+
+
+async def _fetch(ctrl: MagicMock, part: str, **kwargs: object) -> web.StreamResponse:
+    """
+    Let the player fetch a part of the HLS stream of a track, and return the response.
+
+    :param ctrl: The mocked streams controller of a rig.
+    :param part: The playlist, the init segment or a segment.
+    :param kwargs: What else makes the request, see `_request`.
+    """
+    request = _request(part, **kwargs)  # type: ignore[arg-type]
+    return await StreamsController.serve_queue_item_stream(ctrl, request)
+
+
+async def _release(ctrl: MagicMock, current_session_id: str | None = None) -> None:
+    """
+    Release the HLS streams of the queue, and wait until their encodes have ended.
+
+    :param ctrl: The mocked streams controller of a rig.
+    :param current_session_id: The session the queue plays in now.
+    """
+    streams = [hls for files in ctrl._hls_streams._files.values() for hls in files.values()]
+    ctrl.release_file_streams(QUEUE_ID, current_session_id)
+    for hls in streams:
+        await asyncio.gather(*hls._tasks)
+
+
+def _body(resp: web.StreamResponse) -> bytes:
+    """
+    Return the body of a response that was answered in full.
+
+    :param resp: The response.
+    """
+    assert isinstance(resp, web.Response)
+    assert isinstance(resp.body, bytes)
+    return resp.body
+
+
+async def _decode(mp4: bytes) -> bytes:
+    """
+    Decode fragmented MP4 to 16 bit PCM.
+
+    :param mp4: An init segment followed by fragments.
+    """
+
+    async def _mp4() -> AsyncGenerator[bytes]:
+        yield mp4
+
+    return b"".join(
+        [
+            chunk
+            async for chunk in get_ffmpeg_stream(
+                audio_input=_mp4(),
+                input_format=AudioFormat(content_type=ContentType.MP4),
+                output_format=PCM_16,
+            )
+        ]
+    )
+
+
+def _hls_stream(rig: _Rig) -> HlsStream:
+    """
+    Return the HLS stream the player fetches the track as.
+
+    :param rig: The rig.
+    """
+    hls = rig.ctrl._hls_streams.get(PLAYER_ID, FileKey(SESSION_ID, QUEUE_ID, ITEM_ID, 0))
+    assert isinstance(hls, HlsStream)
+    return hls
+
+
+@pytest.fixture(autouse=True)
+async def _ffmpeg() -> None:
+    """Check ffmpeg before an encode is started."""
+    await check_ffmpeg_version()
+
+
+async def test_a_track_goes_out_as_hls_where_the_player_takes_its_codec_as_hls() -> None:
+    """The first request for its audio settles the choice for the session, as for a file."""
+    rig = await _hls_rig()
+
+    assert rig.ctrl.item_delivery(rig.player, rig.queue_item, ContentType.FLAC) == Delivery.HLS
+    assert rig.ctrl._delivery_choice(QUEUE_ID, ITEM_ID) is None
+    assert (
+        rig.ctrl.item_delivery(rig.player, rig.queue_item, ContentType.FLAC, FLAC_16)
+        == Delivery.HLS
+    )
+    assert rig.ctrl._delivery_choice(QUEUE_ID, ITEM_ID) == Delivery.HLS
+    assert rig.ctrl.serves_in_parts(rig.player, rig.queue_item)
+    assert not rig.ctrl.serves_as_file(rig.player, rig.queue_item, ContentType.FLAC)
+    # what comes to light later does not change what the player was handed
+    rig.queue_item.extra_attributes["playback_speed"] = 1.5
+    assert rig.ctrl.item_delivery(rig.player, rig.queue_item, ContentType.FLAC) == Delivery.HLS
+
+
+@pytest.mark.parametrize(
+    "change", ["no duration", "another speed", "a source that can not seek", "a fade-in"]
+)
+async def test_an_item_without_a_length_to_declare_goes_out_as_a_live_hls_stream(
+    change: str,
+) -> None:
+    """HLS with a length asks of an item what a file does, apart from the codec."""
+    rig = await _hls_rig()
+    streamdetails = rig.queue_item.streamdetails
+    assert streamdetails is not None
+    if change == "no duration":
+        rig.queue_item.duration = None
+    elif change == "another speed":
+        rig.queue_item.extra_attributes["playback_speed"] = 1.5
+    elif change == "a source that can not seek":
+        streamdetails.allow_seek = False
+    else:
+        streamdetails.fade_in = True
+
+    assert (
+        rig.ctrl.item_delivery(rig.player, rig.queue_item, ContentType.FLAC, FLAC_16)
+        == Delivery.STREAM
+    )
+    # live from here on
+    assert rig.ctrl._delivery_choice(QUEUE_ID, ITEM_ID) == Delivery.STREAM
+    assert not rig.ctrl.serves_in_parts(rig.player, rig.queue_item)
+    # the live stream waits for the player while it pauses
+    assert rig.ctrl.pauses_in_place(rig.player, rig.queue_item)
+
+
+@pytest.mark.parametrize("change", ["a radio station", "a player that does not take HLS"])
+async def test_an_item_that_is_no_hls_stream_with_its_length_settles_nothing(change: str) -> None:
+    """A radio station goes out live, and is paused in by a stop; FLAC without HLS is a stream."""
+    rig = await _hls_rig()
+    if change == "a radio station":
+        rig.queue_item.media_item = MagicMock(media_type=MediaType.RADIO)
+    else:
+        rig.player.playable_formats = [PlayableFormat(ContentType.FLAC, (44100,), (16,))]
+
+    assert rig.ctrl.item_delivery(rig.player, rig.queue_item, ContentType.FLAC) == Delivery.STREAM
+    assert rig.ctrl._delivery_choice(QUEUE_ID, ITEM_ID) is None
+    assert not rig.ctrl.pauses_in_place(rig.player, rig.queue_item)
+
+
+async def test_a_codec_without_declared_deliveries_goes_by_the_traits_of_the_player() -> None:
+    """A WAV of a player that fetches files is a file, also next to FLAC as HLS."""
+    rig = await _hls_rig()
+
+    assert rig.ctrl.item_delivery(rig.player, rig.queue_item, ContentType.WAV) == Delivery.FILE
+
+
+async def test_the_url_of_an_hls_item_is_its_playlist() -> None:
+    """A Sonos speaker goes by the extension of a url: it ends in .m3u8."""
+    rig = await _hls_rig()
+    media = PlayerMedia(
+        uri="library://track/1",
+        media_type=MediaType.TRACK,
+        queue_item_id=ITEM_ID,
+        queue_session_id=SESSION_ID,
+        source_id=QUEUE_ID,
+    )
+
+    assert await rig.ctrl.resolve_stream_url(PLAYER_ID, media) == PLAYLIST_URL
+    assert await rig.ctrl.resolve_stream_url(PLAYER_ID, media, queue_index=3) == (
+        f"{BASE_URL}/single/{SESSION_ID}/{QUEUE_ID}/pos/3/{PLAYER_ID}.flac/index.m3u8"
+    )
+    # an item without a length to declare goes out as a live HLS stream
+    rig.queue_item.duration = None
+    assert await rig.ctrl.resolve_stream_url(PLAYER_ID, media) == PLAYLIST_URL
+    # the url settles nothing: the first request for the audio does
+    assert rig.ctrl._delivery_choice(QUEUE_ID, ITEM_ID) is None
+    # FLAC that the player also takes as a stream goes out as one
+    rig.player.playable_formats = [
+        PlayableFormat(ContentType.FLAC, (44100,), (16,), (Delivery.HLS, Delivery.STREAM))
+    ]
+    assert await rig.ctrl.resolve_stream_url(PLAYER_ID, media) == PLAYLIST_URL.removesuffix(
+        "/index.m3u8"
+    )
+
+
+async def test_a_player_fetches_the_playlist_the_init_segment_and_the_segments() -> None:
+    """The segments decode to the audio of the track, cut from one encode."""
+    rig = await _hls_rig()
+
+    playlist = await _fetch(rig.ctrl, "index.m3u8")
+    init = await _fetch(rig.ctrl, "init.mp4")
+    segments = [await _fetch(rig.ctrl, "0.m4s")]
+    # the run plays between the requests for its segments
+    assert rig.ctrl._active_output_streams == 1
+    segments += [await _fetch(rig.ctrl, f"{index}.m4s") for index in (1, 2)]
+
+    assert playlist.status == 200
+    assert playlist.content_type == "application/vnd.apple.mpegurl"
+    assert _body(playlist).decode() == _hls_stream(rig).playlist()
+    assert _hls_stream(rig).segment_count == 3
+    assert init.content_type == "audio/mp4"
+    assert _body(init) == (await encode_silence(FLAC_16))[0]
+    assert all(segment.content_type == "audio/mp4" for segment in segments)
+    audio = await _decode(_body(init) + b"".join(_body(segment) for segment in segments))
+    assert audio == rig.pcm
+    assert rig.encodes == 1
+    rig.ctrl.mass.player_queues.track_loaded_in_buffer.assert_called_once_with(QUEUE_ID, ITEM_ID)
+    rig.ctrl._mark_served_to_end.assert_called_once_with(QUEUE_ID, SESSION_ID, ITEM_ID)
+    assert rig.ctrl._delivery_choice(QUEUE_ID, ITEM_ID) == Delivery.HLS
+    # a seek by the queue goes to the player's own seek, as in a file
+    assert rig.ctrl.sent_in_parts(QUEUE_ID, ITEM_ID)
+    await _release(rig.ctrl)
+    assert rig.ctrl._active_output_streams == 0
+
+
+async def test_every_part_allows_any_origin() -> None:
+    """A Cast receiver fetches the parts from the web page of its app."""
+    rig = await _hls_rig()
+
+    parts = [await _fetch(rig.ctrl, part) for part in ("index.m3u8", "init.mp4", "0.m4s")]
+
+    assert all(part.headers["Access-Control-Allow-Origin"] == "*" for part in parts)
+    await _release(rig.ctrl)
+
+
+async def test_a_probe_of_a_segment_gets_no_audio() -> None:
+    """A HEAD request for a segment is answered without an encode."""
+    rig = await _hls_rig()
+
+    resp = await _fetch(rig.ctrl, "1.m4s", method="HEAD")
+
+    assert resp.status == 200
+    assert resp.headers["Content-Type"] == "audio/mp4"
+    assert rig.encodes == 0
+
+
+@pytest.mark.parametrize(
+    "part",
+    ["3.m4s", "init.mp4"],
+    ids=["a segment the playlist does not list", "an item that can not be hls"],
+)
+async def test_a_part_that_is_not_there_is_refused(part: str) -> None:
+    """A segment past the playlist, or the url of a position whose item has no end, is a 404."""
+    rig = await _hls_rig()
+    if part == "init.mp4":
+        rig.queue_item.duration = None
+
+    with pytest.raises(web.HTTPNotFound):
+        await _fetch(rig.ctrl, part, queue_index=0)
+
+
+async def test_a_player_that_left_while_its_segment_was_held_gets_nothing() -> None:
+    """No encode starts for a request whose player hung up."""
+    rig = await _hls_rig()
+
+    with pytest.raises(web.HTTPNotFound):
+        await _fetch(rig.ctrl, "1.m4s", connected=False)
+
+    assert rig.encodes == 0
+
+
+async def test_the_hls_streams_of_a_session_go_when_the_queue_moves_past_it() -> None:
+    """A released HLS stream ends its encode, as a file does."""
+    rig = await _hls_rig()
+    await _fetch(rig.ctrl, "0.m4s")
+    hls = _hls_stream(rig)
+    assert hls.in_use
+
+    await _release(rig.ctrl, "another session")
+
+    assert rig.ctrl._hls_streams._files == {}
+    assert not hls.in_use
+
+
+async def test_an_episode_waits_for_the_length_of_its_source_once() -> None:
+    """The first request for the HLS stream of an episode fixes its length: only it waits."""
+    rig = _Rig(_tone(12), duration=12, output_format=FLAC_16, media_type=MediaType.PODCAST_EPISODE)
+    _bind_hls(rig.ctrl, rig.player)
+    rig.ctrl.audio.get_audio_buffer = AsyncMock(return_value=rig.buffer)
+
+    await rig.ctrl._wait_for_source_length(_request("index.m3u8"), rig.player, rig.queue_item)
+    rig.ctrl._hls_streams.add(PLAYER_ID, FileKey(SESSION_ID, QUEUE_ID, ITEM_ID, 0), MagicMock())
+    await rig.ctrl._wait_for_source_length(_request("0.m4s"), rig.player, rig.queue_item)
+
+    rig.ctrl.audio.get_audio_buffer.assert_awaited_once()
+
+
+async def test_a_mixed_track_is_cut_into_segments_from_its_mixes() -> None:
+    """A track with crossfade is the same audio as its file: both are cut from its mixes."""
+    tracks = crossfade._pair(crossfade.PCM_16, crossfade.JOIN_SECONDS + 0.37)
+
+    async def _rig(output_format: AudioFormat) -> crossfade._Rig:
+        rig = crossfade._Rig(
+            tracks,
+            output_format=output_format,
+            pcm_format=crossfade.PCM_16,
+            crossfade_mode=CrossfadeMode.STANDARD_CROSSFADE,
+        )
+        await rig.decode()
+        return rig
+
+    with patch(
+        "music_assistant.controllers.streams.controller.output_pacing_args", return_value=[]
+    ):
+        file_rig = await _rig(crossfade.WAV_16)
+        _, file = await file_rig.fetch("a")
+    hls_rig = await _rig(FLAC_16)
+    _bind_hls(hls_rig.ctrl, hls_rig.player)
+
+    init = _body(await _fetch(hls_rig.ctrl, "init.mp4", item_id="a"))
+    segments = [
+        _body(await _fetch(hls_rig.ctrl, f"{index}.m4s", item_id="a")) for index in range(2)
+    ]
+
+    hls = hls_rig.ctrl._hls_streams.get(PLAYER_ID, FileKey(SESSION_ID, QUEUE_ID, "a", 0))
+    assert isinstance(hls, HlsStream)
+    assert hls.mix is not None
+    assert await _decode(init + b"".join(segments)) == file[HEADER_SIZE:]
+    assert hls_rig.passes == [None]
+    await _release(hls_rig.ctrl)

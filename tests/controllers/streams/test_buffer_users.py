@@ -31,7 +31,6 @@ from music_assistant_models.media_items import AudioFormat
 from music_assistant_models.player import PlayerMedia
 
 import music_assistant.controllers.streams.audio as audio_mod
-import music_assistant.controllers.streams.controller as controller_mod
 from music_assistant.controllers.streams.audio_buffer import AudioBuffer, BufferUser
 from music_assistant.controllers.streams.controller import StreamsController
 from music_assistant.models.music_provider import ProviderStreamLimitError
@@ -512,34 +511,32 @@ async def _request_in_setup(
     """
     Let a speaker ask for the prepared next track and hold its request before it streams.
 
-    The request is accepted and waits for the content length of its response, while a queue
+    The request is accepted and waits for the output format of its response, while a queue
     change makes its track no longer the next one.
 
     :param rig: The rig whose queue and audio the route serves.
     :param monkeypatch: The test's monkeypatch.
-    :param lookup_fails_with: What the content length lookup raises once it may go on.
+    :param lookup_fails_with: What the output format lookup raises once it may go on.
     :return: The request, its connection, the track's prepared audio and the event that
         lets the request go on.
     """
     setting_up = asyncio.Event()
     go_on = asyncio.Event()
 
-    async def _content_length(*_args: object) -> int:
+    async def _output_format(**_kwargs: object) -> AudioFormat:
         setting_up.set()
         await go_on.wait()
         if lookup_fails_with is not None:
             raise lookup_fails_with
-        return 48_000
+        return AudioFormat(content_type=ContentType.FLAC, sample_rate=8000)
 
-    monkeypatch.setattr(controller_mod, "get_content_length", _content_length)
     playing, prepared, _later = rig.play("track 0", "track 1", "track 2")
     rig.sources["track 1"] = partial(source, 3)
     capture = await rig.prepare_next(playing)
     await rig.delivered(prepared)
     request, connection = _start_request(rig, prepared)
-    # this speaker wants a content length, which the route looks up before it streams
-    rig.mass.players.get_output_protocol.return_value.get_config_value.return_value = True
-    await asyncio.wait_for(setting_up.wait(), 1)
+    monkeypatch.setattr(rig.audio, "get_output_format", _output_format)
+    await asyncio.wait_for(setting_up.wait(), 10)
     await rig.queues._enqueue_with_option(QUEUE_ID, [rig.track("track 5")], QueueOption.NEXT)
     await rig.settle()
     return request, connection, capture, go_on
@@ -729,7 +726,7 @@ class _Connection:
 
     async def next_write(self) -> None:
         """Wait until the response tries to write its next chunk to the speaker."""
-        await asyncio.wait_for(self._pending.get(), 1)
+        await asyncio.wait_for(self._pending.get(), 10)
 
     def deliver(self) -> None:
         """Let the waiting write reach the speaker."""
@@ -776,8 +773,7 @@ def _start_request(
     """
     player = MagicMock()
     player.stop_called = False
-    player.needs_gapless_burst = False
-    player.get_config_value.return_value = False
+    player.requires_content_length = False
     rig.mass.players.get_output_protocol.return_value = player
     rig.audio.select_pcm_format = AsyncMock(return_value=PCM_FORMAT)  # type: ignore[method-assign]
     rig.audio.get_output_format = AsyncMock(  # type: ignore[method-assign]
@@ -793,9 +789,15 @@ def _start_request(
     ctrl._ended_item_streams = {}
     ctrl._active_output_streams = 0
     # bind the real helpers: the mocked self would silently swallow them otherwise
-    for helper in ("_requested_item_ids", "_ended_item_ids", "_release_abandoned_item_sources"):
+    for helper in (
+        "_requested_item_ids",
+        "_ended_item_ids",
+        "_release_abandoned_item_sources",
+        "_item_audio_input",
+    ):
         setattr(ctrl, helper, MethodType(getattr(StreamsController, helper), ctrl))
     ctrl.get_crossfade_mode.return_value = CrossfadeMode.DISABLED
+    ctrl.serves_as_file.return_value = False
     ctrl.mass = rig.mass
     ctrl.audio = rig.audio
     connection = _Connection()
@@ -833,7 +835,7 @@ def _direct_pcm_stream(rig: SlotRig, queue_item: QueueItem) -> AsyncGenerator[by
     ctrl.audio = rig.audio
     ctrl.logger = Mock()
     ctrl._active_output_streams = 0
-    ctrl._flow_mode_owners = {}
+    ctrl._items_served_to_end = {}
     ctrl._boundary_mix_owners = {}
     ctrl._get_live_audio_source_session = Mock(return_value=None)
     ctrl._update_audio_processing_context = Mock()
