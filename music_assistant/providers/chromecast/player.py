@@ -17,6 +17,7 @@ if TYPE_CHECKING:
 import pychromecast
 from music_assistant_models.enums import (
     ChannelLayout,
+    ContentType,
     EventType,
     IdentifierType,
     MediaType,
@@ -46,7 +47,7 @@ from music_assistant.constants import MASS_LOGO_ONLINE, VERBOSE_LOG_LEVEL, Playb
 from music_assistant.helpers.player import served_duration
 from music_assistant.helpers.util import is_valid_mac_address
 from music_assistant.models.player import DeviceInfo, Player, PlayerMedia
-from music_assistant.models.player_protocol import PlayerProtocol
+from music_assistant.models.player_protocol import Delivery, PlayableFormat, PlayerProtocol
 
 from .constants import (
     APP_LAUNCH_TIMEOUT,
@@ -199,6 +200,18 @@ class ChromecastPlayer(PlayerProtocol):
         return True
 
     @property
+    def playable_formats(self) -> list[PlayableFormat]:
+        """Return the codecs a receiver plays, with FLAC as an HLS stream in 16 bit up to 48 kHz."""
+        # FLAC has no size before it is encoded: as HLS a track declares its length, so a
+        # receiver pauses, resumes and seeks in it. Over HLS, FLAC in 24 bit stalls on a receiver
+        return [
+            PlayableFormat(ContentType.FLAC, (44100, 48000), (16,), (Delivery.HLS,))
+            if fmt.codec == ContentType.FLAC
+            else fmt
+            for fmt in super().playable_formats
+        ]
+
+    @property
     def default_playback_quality(self) -> PlaybackQuality:
         """Return the playback quality level to use when the user picked none."""
         return PlaybackQuality.COMPRESSED
@@ -312,10 +325,15 @@ class ChromecastPlayer(PlayerProtocol):
         # an app the device is taken back from can still report itself until our app runs
         self._group_stream = None
         stream_url = await self.provider.mass.streams.resolve_stream_url(self.protocol_id, media)
-        queuedata = {
+        queuedata: dict[str, Any] = {
             "type": "LOAD",
             "media": self._create_cc_media_item(media, stream_url),
         }
+        if _is_hls(stream_url):
+            # a receiver starts a live HLS stream near its newest segment, or stalls in it
+            # (a Chromecast Audio), unless it is told to start at its beginning, where an
+            # HLS stream with a length starts anyway
+            queuedata["currentTime"] = 0
         # make sure that our media controller app is launched
         await self._launch_app()
         # send queue info to the CC
@@ -1243,14 +1261,22 @@ class ChromecastPlayer(PlayerProtocol):
             # after a seek the stream starts partway into the track
             skipped = media.duration - (media.stream_duration or media.duration)
             metadata |= _track_section(-skipped, media.duration)
-        file_ext = stream_url.split("?", maxsplit=1)[0].rsplit(".", maxsplit=1)[-1].lower()
+        if _is_hls(stream_url):
+            # the segments of an HLS stream hold FLAC in fragmented MP4
+            content_format = {
+                "contentType": "application/vnd.apple.mpegurl",
+                "hlsSegmentFormat": "fmp4",
+            }
+        else:
+            file_ext = stream_url.split("?", maxsplit=1)[0].rsplit(".", maxsplit=1)[-1].lower()
+            content_format = {"contentType": f"audio/{file_ext}"}
         return {
             "contentId": stream_url,
             "customData": {
                 "uri": media.uri,
                 "queue_item_id": media.queue_item_id or stream_url,
             },
-            "contentType": f"audio/{file_ext}",
+            **content_format,
             "streamType": STREAM_TYPE_BUFFERED if has_end else STREAM_TYPE_LIVE,
             "metadata": metadata,
             "duration": duration,
@@ -1294,6 +1320,11 @@ class ChromecastPlayer(PlayerProtocol):
         # other apps cast through the Default Media Receiver too, so only our own stream
         # (or nothing loaded yet, right after we launched it) makes the session ours
         return not status.content_id or status.content_id.startswith(self.mass.streams.base_url)
+
+
+def _is_hls(stream_url: str) -> bool:
+    """Return whether a stream url is the playlist of an HLS stream."""
+    return stream_url.split("?", maxsplit=1)[0].endswith(".m3u8")
 
 
 def _track_section(start: float, duration: float) -> dict[str, float]:

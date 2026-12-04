@@ -78,7 +78,6 @@ FOLLOWING_THE_SETTING: list[Any] = [
     pytest.param(AlexaPlayer, {}, DEFAULT_LEVELS, UNCOMPRESSED, id="alexa"),
     pytest.param(AmpliPiZonePlayer, {}, DEFAULT_LEVELS, UNCOMPRESSED, id="amplipi"),
     pytest.param(BoseSoundTouchPlayer, {}, DEFAULT_LEVELS, COMPRESSED, id="bose_soundtouch"),
-    pytest.param(ChromecastPlayer, {}, DEFAULT_LEVELS, COMPRESSED, id="chromecast"),
     pytest.param(DLNAPlayer, {}, DEFAULT_LEVELS, UNCOMPRESSED, id="dlna"),
     pytest.param(
         FullyKioskPlayer,
@@ -122,6 +121,30 @@ def test_formats_of_a_player_that_follows_the_setting(
         "default": default,
         "declares_rates": False,
         "pairs": pairs_of_every_codec(selection or [(44100, 16)]),
+    }
+
+
+@pytest.mark.parametrize(
+    ("selection", "flac_pairs"),
+    [
+        (None, [(44100, 16)]),
+        ([(44100, 16), (48000, 16)], [(44100, 16), (48000, 16)]),
+        (EVERY_OPTION, [(44100, 16), (48000, 16)]),
+        ([(96000, 24)], [(44100, 16), (48000, 16)]),
+    ],
+    ids=["no_selection", "safe_selection", "every_option", "hires_only"],
+)
+def test_formats_of_a_cast_player(
+    selection: list[tuple[int, int]] | None, flac_pairs: list[tuple[int, int]]
+) -> None:
+    """A Cast player plays the selected pairs, FLAC only in 16 bit at 44.1 and 48 kHz."""
+    protocol = _protocol(ChromecastPlayer, {}, selection)
+
+    assert offered_formats(protocol) == {
+        "levels": DEFAULT_LEVELS,
+        "default": COMPRESSED,
+        "declares_rates": False,
+        "pairs": {**pairs_of_every_codec(selection or [(44100, 16)]), FLAC: flac_pairs},
     }
 
 
