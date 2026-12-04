@@ -136,7 +136,7 @@ _CATCH_UP_RATE: Final[float] = 0.5
 _READ_CHUNK_SIZE: Final[int] = 32768
 # one wait slice on the FIFO read; state (process exit, errors) is checked between slices
 _READ_SLICE_S: Final[float] = 1.0
-# a suspended sink delivers nothing while soloist rebuffers; give recovery some room
+# soloist delivers nothing while it rebuffers; give recovery some room
 _STALL_TIMEOUT_S: Final[float] = 30.0
 # An engine that owed its item audio for this long when the item's stream let go of it
 # is not kept for the request that follows: it may never send any again.
