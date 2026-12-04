@@ -1487,10 +1487,6 @@ class AirPlayStream:
 
     def _parse_remote_event(self, line: str) -> None:
         """Dispatch a normalized remote command reported by cliairplay."""
-        if self._stopping or self._stopped:
-            # its session ends: a command reported now, such as an echo of the stop,
-            # would act on whatever plays next
-            return
         event = line.removeprefix("[EVENT] remote command=").strip()
         command_value, _, arguments = event.partition(" ")
         if command_value == AirPlayRemoteCommand.SKIP:
@@ -1517,15 +1513,22 @@ class AirPlayStream:
         # No human intends repeats that fast, so only one command per window
         # is honored; the suppressed repeats are counted and reported loudly
         # as the support signal. A seek to another position is not a repeat.
-        window = (
-            2.0 if command in (AirPlayRemoteCommand.NEXT, AirPlayRemoteCommand.PREVIOUS) else 0.5
+        # Next/previous and stop take a while to take effect, and a receiver
+        # repeats a stop (about every 200 ms) for as long as playback goes on.
+        slow_commands = (
+            AirPlayRemoteCommand.NEXT,
+            AirPlayRemoteCommand.PREVIOUS,
+            AirPlayRemoteCommand.STOP,
         )
+        window = 2.0 if command in slow_commands else 0.5
         now = time.monotonic()
         last, last_position_ms = self._remote_command_last.get(command_value, (0.0, None))
         if now - last < window and position_ms == last_position_ms:
             self._remote_commands_suppressed += 1
             suppressed = self._remote_commands_suppressed
-            if suppressed in (1, 10) or suppressed % 100 == 0:
+            # the repeats of a stop until playback has ended are no storm yet
+            first_reported = 10 if command == AirPlayRemoteCommand.STOP else 1
+            if suppressed in (first_reported, 10) or suppressed % 100 == 0:
                 self.player.logger.warning(
                     "Storm guard: suppressed %d repeated remote '%s' "
                     "command(s) from %s within %.1fs",

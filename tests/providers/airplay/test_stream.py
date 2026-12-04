@@ -1023,15 +1023,40 @@ def test_a_repeated_remote_seek_is_dispatched_once() -> None:
     ]
 
 
-def test_a_stream_being_stopped_dispatches_no_remote_command() -> None:
-    """What the receiver reports while its stream is stopped, such as an echo of the stop, is dropped."""
+def test_a_stop_from_a_stream_being_stopped_is_dispatched() -> None:
+    """A stop is never taken for an echo, also not while Music Assistant stops the stream."""
     player = _make_player()
     stream = AirPlayStream(player)
     stream._stopping = True
 
     stream._parse_remote_event("[EVENT] remote command=stop")
 
-    player.provider.handle_remote_command.assert_not_called()
+    player.provider.handle_remote_command.assert_called_once_with(player, AirPlayRemoteCommand.STOP)
+
+
+def test_a_stop_the_receiver_repeats_counts_once(caplog: pytest.LogCaptureFixture) -> None:
+    """
+    A stop is acted on once while the receiver repeats it, and again after the window.
+
+    A receiver repeats a stop about every 200 ms for as long as playback goes on, which is
+    not reported as a storm.
+    """
+    player = _make_player()
+    stream = AirPlayStream(player)
+
+    with (
+        patch("music_assistant.providers.airplay.stream.time.monotonic") as monotonic,
+        caplog.at_level(logging.WARNING),
+    ):
+        for repeat in range(11):
+            monotonic.return_value = 100 + repeat * 0.2
+            stream._parse_remote_event("[EVENT] remote command=stop")
+
+    assert player.provider.handle_remote_command.call_args_list == [
+        call(player, AirPlayRemoteCommand.STOP),
+        call(player, AirPlayRemoteCommand.STOP),
+    ]
+    assert "Storm guard" not in caplog.text
 
 
 @pytest.mark.asyncio

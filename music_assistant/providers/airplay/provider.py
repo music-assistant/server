@@ -33,7 +33,7 @@ from music_assistant.helpers.config_entries import (
 )
 from music_assistant.helpers.datetime import utc
 from music_assistant.helpers.json import SerializableType
-from music_assistant.helpers.player import get_active_queue_or_source
+from music_assistant.helpers.player import get_active_queue_or_source, get_playback_owner
 from music_assistant.helpers.process import AsyncProcess
 from music_assistant.helpers.util import (
     get_ip_addresses,
@@ -244,19 +244,11 @@ class AirPlayProvider(PlayerProvider):
             case AirPlayRemoteCommand.PAUSE:
                 if player.playback_state == PlaybackState.PLAYING:
                     self.mass.create_task(self.mass.players.cmd_pause(player_id))
-            case AirPlayRemoteCommand.PLAY_PAUSE if not stream_starting:
-                if (
-                    player.playback_state == PlaybackState.PLAYING
-                    and AirPlayRemoteCommand.STOP in self.get_remote_controls(player)
-                ):
-                    # what plays cannot be paused, so the toggle stops it, as in the web UI
-                    self.mass.create_task(self.mass.players.cmd_stop(player_id))
-                else:
+            case AirPlayRemoteCommand.PLAY_PAUSE:
+                if not stream_starting:
                     self.mass.create_task(self.mass.players.cmd_play_pause(player_id))
             case AirPlayRemoteCommand.STOP:
-                # nor a stop: it can echo the stop of the stream that came before
-                if not stream_starting:
-                    self.mass.create_task(self.mass.players.cmd_stop(player_id))
+                self.mass.create_task(self.mass.players.cmd_stop(player_id))
             case AirPlayRemoteCommand.NEXT:
                 self.mass.create_task(self.mass.players.cmd_next_track(player_id))
             case AirPlayRemoteCommand.PREVIOUS:
@@ -284,8 +276,10 @@ class AirPlayProvider(PlayerProvider):
             target = self.mass.players.get_player(target_id)
         if target is None:
             return supported_remote_commands(None, None)
+        # the media of the owner: that of a group member follows it only after a moment
+        playback_owner = get_playback_owner(self.mass, target)
         return supported_remote_commands(
-            get_active_queue_or_source(self.mass, target), target.current_media
+            get_active_queue_or_source(self.mass, playback_owner), playback_owner.current_media
         )
 
     def get_set_carrier(self, set_id: str) -> AirPlayPlayer | None:

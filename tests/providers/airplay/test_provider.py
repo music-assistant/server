@@ -1604,45 +1604,15 @@ def test_remote_stop_stops_the_player() -> None:
     cast("MagicMock", prov.mass).players.cmd_stop.assert_called_once_with("plc43875e9e53a")
 
 
-@pytest.mark.parametrize(
-    ("offered", "state", "command"),
-    [
-        (AirPlayRemoteCommand.STOP, PlaybackState.PLAYING, "cmd_stop"),
-        (AirPlayRemoteCommand.PAUSE, PlaybackState.PLAYING, "cmd_play_pause"),
-        (AirPlayRemoteCommand.STOP, PlaybackState.PAUSED, "cmd_play_pause"),
-    ],
-    ids=["cannot_pause", "can_pause", "paused"],
-)
-def test_remote_toggle_stops_what_cannot_be_paused(
-    offered: AirPlayRemoteCommand, state: PlaybackState, command: str
-) -> None:
-    """The play/pause toggle of the receiver stops what plays when that cannot be paused."""
-    prov, airplay_player = _remote_command_player(None)
-    airplay_player.stream.start_pending = False
-    airplay_player.playback_state = state
-
-    with patch.object(
-        prov, "get_remote_controls", return_value=[AirPlayRemoteCommand.PLAY, offered]
-    ):
-        prov.handle_remote_command(airplay_player, AirPlayRemoteCommand.PLAY_PAUSE)
-
-    players = cast("MagicMock", prov.mass).players
-    for player_command in ("cmd_stop", "cmd_play_pause"):
-        if player_command == command:
-            getattr(players, player_command).assert_called_once_with("plc43875e9e53a")
-        else:
-            getattr(players, player_command).assert_not_called()
-
-
-def test_remote_stop_while_the_own_stream_starts_is_ignored() -> None:
-    """A stop while the stream of Music Assistant starts can be an echo of the stop before it."""
+def test_remote_stop_is_acted_on_while_the_own_stream_starts() -> None:
+    """A stop is never taken for an echo, also not while the stream of Music Assistant starts."""
     prov, airplay_player = _remote_command_player(None)
     airplay_player.stream.running = True
     airplay_player.stream.start_pending = True
 
     prov.handle_remote_command(airplay_player, AirPlayRemoteCommand.STOP)
 
-    cast("MagicMock", prov.mass).players.cmd_stop.assert_not_called()
+    cast("MagicMock", prov.mass).players.cmd_stop.assert_called_once_with("plc43875e9e53a")
 
 
 def _playing_player(
@@ -1687,6 +1657,27 @@ def test_a_speaker_offers_the_commands_of_its_set() -> None:
     players.get_active_queue.return_value = MagicMock(spec=PlayerQueue)
 
     assert prov.get_remote_controls(speaker) == [
+        AirPlayRemoteCommand.PLAY,
+        AirPlayRemoteCommand.STOP,
+        AirPlayRemoteCommand.NEXT,
+        AirPlayRemoteCommand.PREVIOUS,
+    ]
+
+
+def test_a_group_member_offers_the_commands_of_what_its_group_plays() -> None:
+    """A member offers the commands of the media of its group, which its own follows later."""
+    prov, airplay_player = _remote_command_player(None)
+    radio = PlayerMedia(uri="library://radio/1", media_type=MediaType.RADIO)
+    member = _playing_player("plc43875e9e53a")
+    member.active_group = "group"
+    players = cast("MagicMock", prov.mass).players
+    players.get_player.side_effect = {
+        "plc43875e9e53a": member,
+        "group": _playing_player("group", current_media=radio),
+    }.get
+    players.get_active_queue.return_value = MagicMock(spec=PlayerQueue)
+
+    assert prov.get_remote_controls(airplay_player) == [
         AirPlayRemoteCommand.PLAY,
         AirPlayRemoteCommand.STOP,
         AirPlayRemoteCommand.NEXT,
