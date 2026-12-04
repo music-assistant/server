@@ -47,6 +47,8 @@ from .constants import (
     AIRPLAY_PCM_FORMAT,
     AIRPLAY_REJOIN_ATTEMPT_DELAYS,
     AIRPLAY_SOLO_RESUME_GUARD_SECONDS,
+    AIRPLAY_SOLO_RESUME_LIMIT,
+    AIRPLAY_SOLO_RESUME_WINDOW_SECONDS,
     AIRPLAY_VOLUME_ECHO_GRACE_S,
     BASE_PLAYER_FEATURES,
     CONF_AIRPLAY_CREDENTIALS,
@@ -155,6 +157,7 @@ class AirPlayPlayer(PlayerProtocol):
         self._rejoin_task: asyncio.Task[None] | None = None
         self._resume_task: asyncio.Task[None] | None = None
         self._last_solo_resume_at: float | None = None
+        self._solo_resume_times: list[float] = []
         # Set (static) player attributes
         self._attr_name = display_name
         self._attr_available = True
@@ -711,6 +714,7 @@ class AirPlayPlayer(PlayerProtocol):
         # drop any pending automatic re-join or solo resume
         self.cancel_recovery()
         self._last_solo_resume_at = None
+        self._solo_resume_times.clear()
         async with self._lock:
             # forward stop to the entire stream session, also one a stopped stream was part of
             if session := self.session or next(
@@ -1372,6 +1376,19 @@ class AirPlayPlayer(PlayerProtocol):
                 AIRPLAY_SOLO_RESUME_GUARD_SECONDS,
             )
             return
+        self._solo_resume_times = [
+            t for t in self._solo_resume_times if (now - t) < AIRPLAY_SOLO_RESUME_WINDOW_SECONDS
+        ]
+        if len(self._solo_resume_times) >= AIRPLAY_SOLO_RESUME_LIMIT:
+            self.logger.warning(
+                "Skipping automatic resume for %s (queue %s): "
+                "already resumed %d times in the last %.0f minutes",
+                self.display_name,
+                queue_id,
+                len(self._solo_resume_times),
+                AIRPLAY_SOLO_RESUME_WINDOW_SECONDS / 60,
+            )
+            return
         self.cancel_recovery()
         self.logger.info(
             "Scheduling automatic resume of %s (queue %s) after unexpected stream loss",
@@ -1884,7 +1901,12 @@ class AirPlayPlayer(PlayerProtocol):
             )
             return False
         if self.stream and self.stream.running:
-            self._last_solo_resume_at = time.monotonic()
+            now = time.monotonic()
+            self._last_solo_resume_at = now
+            self._solo_resume_times = [
+                t for t in self._solo_resume_times if (now - t) < AIRPLAY_SOLO_RESUME_WINDOW_SECONDS
+            ]
+            self._solo_resume_times.append(now)
             self.logger.info(
                 "Automatically resumed %s (queue %s) after unexpected stream loss",
                 self.display_name,

@@ -315,6 +315,7 @@ class AirPlayControlPlayer(AirPlayPlayer):
             await super().stop()
             return
         self._last_solo_resume_at = None
+        self._solo_resume_times.clear()
         # For external playback there is no real "stop"; returning to the home
         # screen backgrounds the current app, which is the closest equivalent.
         device = self._device_for_feature(FeatureName.Home)

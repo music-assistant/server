@@ -2345,6 +2345,75 @@ async def test_solo_resume_exhausts_attempts_and_logs_warning() -> None:
     assert any("Giving up on automatic resume" in call.args[0] for call in warning_calls)
 
 
+@pytest.mark.asyncio
+async def test_solo_resume_respects_window_cap_and_recovers_after_expiry_or_stop() -> None:
+    """Solo resume caps repeats within the rolling 10-minute window and resets on expiry or stop."""
+    player = _make_idle_player()
+    _configure_solo_resume_mocks(player)
+
+    async def _resume(_queue_id: str, fade_in: bool | None = None) -> None:
+        assert fade_in is True
+        player.stream = MagicMock(running=True)
+
+    mass = cast("MagicMock", player.mass)
+    mass.player_queues.resume = AsyncMock(side_effect=_resume)
+    mass.create_task = lambda coro: asyncio.get_running_loop().create_task(coro)
+
+    with patch(_NO_DELAYS, (0,)):
+        for ts in (1000.0, 1060.0, 1120.0):
+            player.stream = None
+            with patch("music_assistant.providers.airplay.player.time.monotonic", return_value=ts):
+                player.schedule_solo_resume("q1")
+                assert player._resume_task is not None
+                await player._resume_task
+            assert vars(player)["_resume_task"] is None
+
+    assert player._solo_resume_times == [1000.0, 1060.0, 1120.0]
+
+    # A 4th drop within the 600s rolling window is skipped even when >30s after the last resume.
+    player.stream = None
+    with (
+        patch(_NO_DELAYS, (60,)),
+        patch("music_assistant.providers.airplay.player.time.monotonic", return_value=1180.0),
+    ):
+        player.schedule_solo_resume("q1")
+    assert vars(player)["_resume_task"] is None
+    warning_messages = [
+        call.args[0] % call.args[1:]
+        for call in cast("MagicMock", player.logger).warning.call_args_list
+    ]
+    assert any("already resumed 3 times in the last 10 minutes" in msg for msg in warning_messages)
+
+    # Once the oldest entry (1000.0) ages past 600s, scheduling is allowed again.
+    with (
+        patch(_NO_DELAYS, (60,)),
+        patch("music_assistant.providers.airplay.player.time.monotonic", return_value=1601.0),
+    ):
+        player.schedule_solo_resume("q1")
+        task = vars(player)["_resume_task"]
+        assert task is not None
+        assert player._solo_resume_times == [1060.0, 1120.0]
+        player.cancel_recovery()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+
+    # Explicit stop clears the rolling window even when 3 resumes happened recently.
+    player._solo_resume_times = [1500.0, 1540.0, 1580.0]
+    with patch.object(AirPlayPlayer, "update_state"):
+        await player.stop()
+    assert vars(player)["_solo_resume_times"] == []
+    with (
+        patch(_NO_DELAYS, (60,)),
+        patch("music_assistant.providers.airplay.player.time.monotonic", return_value=1590.0),
+    ):
+        player.schedule_solo_resume("q1")
+        task = vars(player)["_resume_task"]
+        assert task is not None
+        player.cancel_recovery()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+
+
 def test_get_resumable_solo_queue_id_guards() -> None:
     """get_resumable_solo_queue_id rejects paused players, groups, and halted queues."""
     player = _make_idle_player()

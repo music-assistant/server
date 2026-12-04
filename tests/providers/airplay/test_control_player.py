@@ -1755,6 +1755,7 @@ async def test_control_player_stop_while_idle_cancels_solo_resume_and_clears_gua
     player = _make_control_player()
     player.stream = None
     player._last_solo_resume_at = 123.0
+    player._solo_resume_times = [100.0, 123.0]
     task = asyncio.create_task(asyncio.sleep(60))
     player._resume_task = task
 
@@ -1770,6 +1771,7 @@ async def test_control_player_stop_while_idle_cancels_solo_resume_and_clears_gua
 
     assert vars(player)["_resume_task"] is None
     assert vars(player)["_last_solo_resume_at"] is None
+    assert vars(player)["_solo_resume_times"] == []
     with pytest.raises(asyncio.CancelledError):
         await task
     assert task.cancelled()
