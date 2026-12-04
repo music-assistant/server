@@ -393,6 +393,39 @@ async def test_a_claim_holds_its_item_for_the_playback_it_was_made_in_only(rig: 
     assert rig.audio._item_claims == set()
 
 
+async def test_an_item_claimed_in_the_playback_its_queue_plays_is_claimed_for_that_queue(
+    rig: SlotRig,
+) -> None:
+    """A claimed item is claimed, and listed for its own queue only, until the claim ends."""
+    _playing, prepared, later = rig.play("track 0", "track 1", "track 2")
+    rig.play("track 7", queue_id=OTHER_QUEUE_ID, session_id="session-b")
+
+    end_claim = rig.audio.claim_item(prepared, SESSION_ID, "stream")
+
+    assert rig.audio.item_claimed(prepared)
+    assert not rig.audio.item_claimed(later)
+    assert rig.audio.claimed_items(QUEUE_ID) == [prepared]
+    assert rig.audio.claimed_items(OTHER_QUEUE_ID) == []
+    end_claim()
+    assert not rig.audio.item_claimed(prepared)
+    assert rig.audio.claimed_items(QUEUE_ID) == []
+
+
+@pytest.mark.parametrize("session_now", ["session-after", None], ids=["another", "none"])
+async def test_a_claim_no_longer_holds_once_its_queue_plays_in_another_session(
+    rig: SlotRig, session_now: str | None
+) -> None:
+    """An item claimed in an earlier playback session of its queue is neither claimed nor listed."""
+    _playing, prepared = rig.play("track 0", "track 1")
+    end_claim = rig.audio.claim_item(prepared, SESSION_ID, "stream")
+
+    rig.queues._queue_data[QUEUE_ID].session_id = session_now
+
+    assert not rig.audio.item_claimed(prepared)
+    assert rig.audio.claimed_items(QUEUE_ID) == []
+    end_claim()
+
+
 async def test_a_request_that_took_the_source_keeps_it_until_the_request_ends(
     rig: SlotRig,
 ) -> None:

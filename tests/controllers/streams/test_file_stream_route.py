@@ -33,6 +33,7 @@ from music_assistant.controllers.streams import file_stream
 from music_assistant.controllers.streams.audio_buffer import AudioBuffer
 from music_assistant.controllers.streams.controller import StreamsController
 from music_assistant.controllers.streams.file_stream import (
+    HEAD_SIZE,
     MAX_FILL_SECONDS,
     PRECISE_LENGTH_MARGIN,
     FileStream,
@@ -607,6 +608,35 @@ async def test_a_file_asked_under_a_group_id_outlives_a_change_of_its_leader(rig
     assert list(rig.ctrl._file_streams._files) == [PLAYER_ID]
     old_leader.on_file_requested_again.assert_not_called()
     new_leader.on_file_requested_again.assert_called_once_with()
+
+
+@pytest.mark.usefixtures("passthrough_encoder")
+async def test_the_parts_of_a_file_after_a_change_of_its_leader_get_the_dsp_of_the_new_leader(
+    rig: _Rig,
+) -> None:
+    """A part encoded after the group got another leader is processed for that leader."""
+    await rig.decode()
+    _play(rig, rig.queue_item)
+    old_leader = _protocol(
+        protocol_id="old_leader",
+        group_members=[],
+        fetches_files=True,
+        requires_complete_files=False,
+    )
+    new_leader = _protocol(
+        protocol_id="new_leader",
+        group_members=[],
+        fetches_files=True,
+        requires_complete_files=False,
+    )
+    rig.ctrl.mass.players.get_output_protocol.return_value = old_leader
+    await rig.fetch()
+
+    rig.ctrl.mass.players.get_output_protocol.return_value = new_leader
+    await rig.fetch(f"bytes={HEAD_SIZE}-")
+
+    assert rig.encodes == 2
+    assert rig.ctrl.audio.get_player_output_plan.call_args.kwargs["protocol_id"] == "new_leader"
 
 
 @pytest.mark.usefixtures("passthrough_encoder")

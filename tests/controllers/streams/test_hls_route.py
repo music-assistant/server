@@ -417,7 +417,7 @@ async def test_a_probe_of_a_segment_gets_no_audio() -> None:
 @pytest.mark.parametrize(
     "part",
     ["3.m4s", "init.mp4"],
-    ids=["a segment the playlist does not list", "an item that can not be hls"],
+    ids=["a segment the playlist does not list", "a live stream that is not there"],
 )
 async def test_a_part_that_is_not_there_is_refused(part: str) -> None:
     """A segment past the playlist, or the url of a position whose item has no end, is a 404."""
@@ -427,6 +427,19 @@ async def test_a_part_that_is_not_there_is_refused(part: str) -> None:
 
     with pytest.raises(web.HTTPNotFound):
         await _fetch(rig.ctrl, part, queue_index=0)
+
+
+async def test_a_queue_position_that_holds_an_item_in_no_hls_codec_is_refused() -> None:
+    """The url of a position whose item goes out in a codec HLS does not carry is a 404."""
+    rig = await _hls_rig()
+    rig.ctrl.audio.get_output_format = AsyncMock(
+        return_value=AudioFormat(content_type=ContentType.MP3, sample_rate=44100, bit_depth=16)
+    )
+
+    with pytest.raises(web.HTTPNotFound, match="can not be served as HLS"):
+        await _fetch(rig.ctrl, "init.mp4", queue_index=0)
+
+    assert rig.encodes == 0
 
 
 async def test_a_player_that_left_while_its_segment_was_held_gets_nothing() -> None:
