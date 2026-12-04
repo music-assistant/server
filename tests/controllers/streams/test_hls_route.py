@@ -92,7 +92,7 @@ async def _hls_rig(seconds: float = 25, *, duration: int = 25) -> _Rig:
     return rig
 
 
-async def _realtime_rig(delivered: int) -> _Rig:
+async def _realtime_rig(delivered: int, paced: asyncio.Semaphore | None = None) -> _Rig:
     """
     Return a rig with a track of a source at playback pace, for a player that takes HLS.
 
@@ -101,6 +101,8 @@ async def _realtime_rig(delivered: int) -> _Rig:
     source does, and that source delivers at once.
 
     :param delivered: Seconds of audio the source delivered.
+    :param paced: Lets the source that is opened past them deliver at playback pace instead: a
+        second at once, and then a second each time the test releases it.
     """
     rig = _Rig(_tone(60), duration=60, output_format=FLAC_16)
     _bind_hls(rig.ctrl, rig.player)
@@ -113,6 +115,8 @@ async def _realtime_rig(delivered: int) -> _Rig:
     async def _opened_at(seek_position_ms: int) -> AsyncGenerator[bytes]:
         audio = rig.pcm[seek_position_ms * second // 1000 :]
         for start in range(0, len(audio), second):
+            if paced is not None and start:
+                await paced.acquire()
             yield audio[start : start + second]
 
     def _item_stream(
@@ -519,22 +523,23 @@ async def test_a_mixed_track_is_cut_into_segments_from_its_mixes(
     hls = hls_rig.ctrl._hls_streams.get(PLAYER_ID, FileKey(SESSION_ID, QUEUE_ID, "a", 0))
     assert isinstance(hls, HlsStream)
     assert hls.mix is not None
-    assert hls.segment_seconds == (3 if realtime else 10)
+    assert hls.segment_seconds == (2 if realtime else 10)
     assert await _decode(init + b"".join(segments)) == file[HEADER_SIZE:]
     assert hls_rig.passes == [None]
     await _release(hls_rig.ctrl)
 
 
 async def test_the_first_segment_of_a_source_at_playback_pace_needs_a_few_seconds() -> None:
-    """A speaker gets the first segment of a just-in-time source once it delivered 4 seconds."""
-    rig = await _realtime_rig(4)
+    """A speaker gets the first segment of a just-in-time source once it delivered 3 seconds."""
+    rig = await _realtime_rig(3)
 
+    # the speaker plays it from its start: it does not wait for the segment after it
     segment = await asyncio.wait_for(_fetch(rig.ctrl, "0.m4s"), SONOS_SEGMENT_WAIT)
 
     init = await _fetch(rig.ctrl, "init.mp4")
     second = rig.pcm_format.pcm_sample_size
-    assert await _decode(_body(init) + _body(segment)) == rig.pcm[: 3 * second]
-    assert _target_duration(await _fetch(rig.ctrl, "index.m3u8")) == 3
+    assert await _decode(_body(init) + _body(segment)) == rig.pcm[: 2 * second]
+    assert _target_duration(await _fetch(rig.ctrl, "index.m3u8")) == 2
     await _release(rig.ctrl)
 
 
@@ -559,4 +564,36 @@ async def test_a_seek_past_a_source_at_playback_pace_does_not_wait_for_the_encod
     assert rig.encodes == 2
     assert rig.ctrl.audio.get_queue_item_stream.call_args.kwargs["seek_position_ms"] == 29000
     assert rig.buffer.users == ()
+    await _release(rig.ctrl)
+
+
+async def test_a_seek_past_a_source_at_playback_pace_keeps_the_next_segment_in_hand(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A speaker that seeks into the middle of a segment gets it once the next one is there."""
+    clock = _Clock()
+    monkeypatch.setattr(hls_stream, "time", clock)
+    passes = asyncio.Semaphore(0)
+    rig = await _realtime_rig(21, passes)
+    await _fetch(rig.ctrl, "0.m4s")
+    clock.now += 9
+    # the speaker seeks to 41 seconds: the source opens a second before segment 20, and
+    # delivers it and the second after it
+    asked = asyncio.ensure_future(_fetch(rig.ctrl, "20.m4s"))
+    for _ in range(3):
+        passes.release()
+
+    done, _ = await asyncio.wait({asked}, timeout=1)
+    assert not done
+    # the source delivers segment 21, and then nothing more for now
+    for _ in range(2):
+        passes.release()
+    segment = await asyncio.wait_for(asked, SONOS_SEGMENT_WAIT)
+    following = await asyncio.wait_for(_fetch(rig.ctrl, "21.m4s"), 1)
+
+    init = _body(await _fetch(rig.ctrl, "init.mp4"))
+    second = rig.pcm_format.pcm_sample_size
+    audio = await _decode(init + _body(segment) + _body(following))
+    assert audio == rig.pcm[40 * second : 44 * second]
+    assert rig.encodes == 2
     await _release(rig.ctrl)
