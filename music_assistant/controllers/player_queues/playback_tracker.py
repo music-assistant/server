@@ -459,6 +459,9 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
 
     def _get_flow_position(self, queue: PlayerQueue, player: Player) -> tuple[int | None, float]:
         """Return the queue index and elapsed time the player's flow stream position maps to."""
+        if self._queue_data[queue.queue_id].session_id is None:
+            # without a session the queue has no flow stream a report could be a position in
+            return queue.current_index, queue.elapsed_time
         current_index, elapsed_time = self._get_flow_queue_stream_index(queue, player)
         if self._flow_started_over(queue, player, current_index):
             return queue.current_index, queue.elapsed_time

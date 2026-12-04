@@ -1896,6 +1896,9 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
         player_elapsed = player.corrected_elapsed_time
         if player_elapsed is None:
             return
+        if queue.flow_mode and self._queue_data[queue_id].session_id is None:
+            # without a session the queue has no flow stream the position could be in
+            return
         now = time.time()
         # queue.elapsed_time is stored in media-time so it can be displayed and
         # used as a resume position directly. The player reports stream-time
