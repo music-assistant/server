@@ -250,9 +250,8 @@ class StateInputs:
     :param session: Live audio source playing on the player.
     :param session_image_url: Url of the image of that audio source. Only given where
         it counts: for a source that reports no image of what it is playing.
-    :param session_owner_id: Id of the player that audio source is shown with: the player
-        it belongs to, unless that is this player or only an input. None for none.
-    :param session_owner_name: Name of that player.
+    :param session_owner_name: Name of the player that audio source is shown with: the
+        player it belongs to, unless that is this player or only an input. None for none.
     :param followed_sessions: Live audio sources playing on the players it can follow:
         the group players and the player it is synced to, by the id of the player each
         plays on.
@@ -262,8 +261,9 @@ class StateInputs:
         session being active.
     :param input_sources: Audio sources that are inputs of the player's own device,
         selectable without a session being active.
-    :param source_names: Names of the standing sources, the inputs and the source of its
-        own session as shown on the player, by uri.
+    :param source_owner_ids: Ids of the players the standing sources, the inputs and the
+        source of its own session are shown with on the player, by uri. Absent where a
+        source shows with none.
     """
 
     player_id: str
@@ -321,13 +321,12 @@ class StateInputs:
     mass_sources: frozenset[str]
     session: AudioSourceSession | None
     session_image_url: str | None
-    session_owner_id: str | None
     session_owner_name: str | None
     followed_sessions: Mapping[str, AudioSourceSession]
     followed_owner_names: Mapping[str, str]
     standing_sources: tuple[AudioSource, ...]
     input_sources: tuple[AudioSource, ...]
-    source_names: Mapping[str, str]
+    source_owner_ids: Mapping[str, str]
 
 
 @dataclass(slots=True, kw_only=True)
@@ -971,10 +970,10 @@ def _source_list(
         sources.append(
             PlayerSource(
                 id=source_uri,
-                name=inputs.source_names.get(source_uri, session.source.name),
+                name=session.source.name,
                 passive=not session.source.can_initiate,
                 is_input=source_uri in input_uris,
-                owner_player_id=inputs.session_owner_id,
+                owner_player_id=inputs.source_owner_ids.get(source_uri),
                 can_play_pause=session.source.can_play_pause,
                 can_seek=session.source.can_seek,
                 can_next_previous=session.source.can_next_previous,
@@ -1005,9 +1004,10 @@ def _source_list(
         sources.append(
             PlayerSource(
                 id=uri,
-                name=inputs.source_names.get(uri, source.name),
+                name=source.name,
                 passive=not source.can_initiate,
                 is_input=uri in input_uris,
+                owner_player_id=inputs.source_owner_ids.get(uri),
                 can_play_pause=source.can_play_pause,
                 can_seek=source.can_seek,
                 can_next_previous=source.can_next_previous,

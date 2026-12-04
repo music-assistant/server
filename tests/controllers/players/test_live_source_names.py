@@ -1,11 +1,11 @@
 """
-Tests for the name of a live source, as shown on a player and outside any player.
+Tests for the name of a live source and the player it shows with, on a player and elsewhere.
 
-A source carries its own name and the player it belongs to. On that player it is listed by its
-name alone, elsewhere with the name of that player after it, and a source of no player or of a
-device that is only an input by its name everywhere. What a player shows as playing has the
-source's name as title, and elsewhere that player below it while the source reports no title or
-artist.
+A source carries its own name and the player it belongs to. Every source list names it by its own
+name, and names that player in its entry where it is listed elsewhere; a source of no player or of
+a device that is only an input names no player. What a player shows as playing has the source's
+name as title, and elsewhere that player below it while the source reports no title or artist.
+Where one string has to do, the name of that player follows the source's name.
 """
 
 from __future__ import annotations
@@ -242,7 +242,7 @@ def _shown(player: Player) -> tuple[str | None, str | None]:
 def test_the_name_depends_on_where_the_source_shows(
     source: AudioSource, shown_on: str | None, expected: str
 ) -> None:
-    """A source shows by its name on its own player, and with that player elsewhere."""
+    """As one string, a source has its name alone on its own player, and that player elsewhere."""
     home = _Home()
 
     assert home.controller.get_audio_source_name(source, shown_on) == expected
@@ -299,16 +299,18 @@ def test_the_input_of_a_device_is_listed_by_its_name_as_an_input() -> None:
     assert [(x.name, x.is_input) for x in entries] == [("Line-in", True)]
 
 
-def test_the_entry_of_an_input_is_named_by_the_naming_rule() -> None:
-    """An input of the device is named for the player like every other source."""
+def test_the_entry_of_an_input_names_its_player_by_the_rule() -> None:
+    """An input of the device names the player it shows with like every other source."""
     home = _Home()
-    home.controller.get_audio_source_name = MagicMock(  # type: ignore[method-assign]
-        side_effect=lambda source, shown_on=None: f"{source.name} on {shown_on}"
+    home.controller.get_audio_source_shown_owner = MagicMock(  # type: ignore[method-assign]
+        return_value=home.kitchen
     )
 
     home.refresh()
 
-    assert _entry_name(home.living_room, LINE_IN) == "Line-in on living_room"
+    entry = _entry(home.living_room, LINE_IN)
+    assert entry is not None
+    assert (entry.name, entry.owner_player_id) == ("Line-in", "kitchen")
 
 
 @pytest.mark.parametrize("own_session", [True, False], ids=["playing", "not_playing"])
@@ -326,7 +328,7 @@ def test_a_source_on_its_own_player_shows_by_its_name(own_session: bool) -> None
 
 def test_a_source_on_another_player_shows_with_its_player() -> None:
     """
-    Kitchen lists the line-in of Living Room with Living Room after it, and shows it below.
+    Kitchen lists the line-in of Living Room by its name, and shows Living Room below it.
 
     The entry of the session names Living Room by its player id.
     """
@@ -336,7 +338,7 @@ def test_a_source_on_another_player_shows_with_its_player() -> None:
 
     entry = _entry(home.kitchen, LINE_IN)
     assert entry is not None
-    assert (entry.name, entry.owner_player_id) == ("Line-in (Living Room)", "living_room")
+    assert (entry.name, entry.owner_player_id) == ("Line-in", "living_room")
     assert _shown(home.kitchen) == ("Line-in", "Living Room")
     # its own player keeps listing it by its name alone
     assert _entry_name(home.living_room, LINE_IN) == "Line-in"
@@ -374,7 +376,7 @@ def test_each_member_of_a_group_shows_the_player_of_the_source_for_itself() -> N
 
     entry = _entry(home.group, LINE_IN)
     assert entry is not None
-    assert (entry.name, entry.owner_player_id) == ("Line-in (Living Room)", "living_room")
+    assert (entry.name, entry.owner_player_id) == ("Line-in", "living_room")
     assert home.living_room.active_group == "downstairs"
     assert [_shown(x) for x in (home.group, home.living_room, home.kitchen)] == [
         ("Line-in", "Living Room"),
@@ -488,7 +490,7 @@ def test_a_renamed_input_shows_its_new_name_while_it_plays() -> None:
     assert _shown(home.group) == ("Record player", "Living Room")
     assert _shown(home.living_room) == ("Record player", None)
     assert _shown(home.kitchen) == ("Record player", "Living Room")
-    assert _entry_name(home.group, LINE_IN) == "Record player (Living Room)"
+    assert _entry_name(home.group, LINE_IN) == "Record player"
 
 
 @pytest.mark.parametrize(
@@ -517,19 +519,19 @@ async def test_a_source_starts_with_its_name_on_that_player(
     assert (media.title, media.artist) == shown
 
 
-async def test_a_client_gets_the_source_named_for_outside_a_player() -> None:
-    """The item command names the source with its player, which it gives by its player id."""
+async def test_a_client_gets_the_source_by_its_name_with_its_player() -> None:
+    """The item command gives the source its own name, and its player by its player id."""
     home = _Home()
 
     item: Any = await home.music.get_item(MediaType.AUDIO_SOURCE, "lr", "sendspin")
 
-    assert (item.name, item.owner_player_id) == ("Line-in (Living Room)", "living_room")
+    assert (item.name, item.owner_player_id) == ("Line-in", "living_room")
     # what the provider delivers is left as it is
     assert (LINE_IN.name, LINE_IN.owner_player_id) == ("Line-in", "proto_living_room")
 
 
 async def test_a_selected_source_plays_with_its_own_name() -> None:
-    """A session gets the source as its provider delivers it, so its name is composed once."""
+    """A session gets the source as its provider delivers it."""
     home = _Home()
 
     resolved = await home.controller._resolve_audio_source_uri(str(LINE_IN.uri))
@@ -559,10 +561,10 @@ def test_an_input_of_another_player_is_named_by_the_same_rule(shown_on: str, exp
 
 def test_a_player_lists_an_input_of_another_player_with_that_player() -> None:
     """
-    Kitchen lists the line-in of Living Room's speaker with Living Room after it, as an input.
+    Kitchen lists the line-in of Living Room's speaker by its name, as an input.
 
     The id stays the one the speaker selects it by, and the entry names Living Room by its
-    player id. Its own line-in keeps its name.
+    player id. Its own line-in names no player.
     """
     home = _Home()
     protocol = home.kitchen.own_protocol
@@ -575,7 +577,7 @@ def test_a_player_lists_an_input_of_another_player_with_that_player() -> None:
     entries = [x for x in home.kitchen.source_list if x.id.startswith("line_in")]
     assert [(x.id, x.name, x.is_input, x.owner_player_id) for x in entries] == [
         ("line_in", "Line-in", True, None),
-        ("line_in@lr", "Line-in (Living Room)", True, "living_room"),
+        ("line_in@lr", "Line-in", True, "living_room"),
     ]
     # what the speaker lists is left as it is
     assert protocol._attr_source_list == [own_line_in, LINE_IN_OF_LIVING_ROOM]
@@ -635,8 +637,8 @@ def test_a_member_finds_the_input_its_leader_plays_by_the_same_id() -> None:
     """
     Living Room follows Kitchen, which plays Living Room's line-in, so both rooms hear it.
 
-    Living Room takes the source of Kitchen and lists it by the same id, by its name alone;
-    Kitchen lists it with Living Room after it.
+    Living Room takes the source of Kitchen and lists it by the same id, with no player;
+    Kitchen lists it with Living Room as its player.
     """
     home = _Home()
     living_room = home.living_room.own_protocol
@@ -653,6 +655,8 @@ def test_a_member_finds_the_input_its_leader_plays_by_the_same_id() -> None:
     home.living_room.refresh_state(signal_event=False)
 
     assert home.living_room.synced_to == "kitchen"
-    for player, name in ((home.kitchen, "Line-in (Living Room)"), (home.living_room, "Line-in")):
+    for player, owner in ((home.kitchen, "living_room"), (home.living_room, None)):
         assert player.active_source == LINE_IN_OF_LIVING_ROOM.id
-        assert [x.name for x in player.source_list if x.id == player.active_source] == [name]
+        assert [
+            (x.name, x.owner_player_id) for x in player.source_list if x.id == player.active_source
+        ] == [("Line-in", owner)]

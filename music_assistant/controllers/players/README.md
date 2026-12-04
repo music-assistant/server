@@ -747,13 +747,16 @@ and still waits for another one, holds that off.
   own queue on a player that can not pause, or whose output would stop for it
   (`PlayerProtocol.stops_on_pause`): the queue is stopped with its session, the output silenced
   with `hold`, and play starts the queue again from where it was paused. A source carries
-  its own name and the player it belongs to; `get_audio_source_name` composes the name it is listed
-  by: the name alone on that player, with the player's name after it elsewhere. Elsewhere, the
-  source list entry of a live source names that player in `owner_player_id`, and what the player
-  shows as playing has the source's name as its title and that player on the line below while the
-  source reports no title or artist. An input a speaker offers from another speaker of its system,
-  such as the line-in of another Sonos speaker, names that player in `owner_player_id` of its source
-  list entry and is named by the same rule.
+  its own name and the player it belongs to, and clients get them separately to show that player
+  on a second line: every entry of a source list has the source's own name, and names that player in
+  `owner_player_id` where it is another player than the one listing it and not a player that is
+  only an input (`get_audio_source_shown_owner`). The list of live sources, which belongs to no
+  player, names the player of every source. What the player shows as playing has the source's
+  name as its title and that player on the line below while the source reports no title or artist.
+  An input a speaker offers from another speaker of its system, such as the line-in of another
+  Sonos speaker, names that player in `owner_player_id` of its source list entry as well. Where one
+  string has to do, in log lines, error messages and the `icy-name` header of its stream,
+  `get_audio_source_name` puts the name of that player after the source's by the same rule.
 - **An app from outside**: an app Music Assistant did not start can play on an audio protocol of the
   player, such as a stream cast from a phone to its Chromecast receiver. The player shows it unless
   an audio protocol is its active output, its own protocol plays (a paused player keeps its place

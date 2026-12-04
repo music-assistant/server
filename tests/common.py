@@ -914,13 +914,12 @@ def make_state_inputs(**values: Any) -> StateInputs:
         "mass_sources": frozenset(),
         "session": None,
         "session_image_url": None,
-        "session_owner_id": None,
         "session_owner_name": None,
         "followed_sessions": {},
         "followed_owner_names": {},
         "standing_sources": (),
         "input_sources": (),
-        "source_names": {},
+        "source_owner_ids": {},
     }
     return StateInputs(**(defaults | values))
 

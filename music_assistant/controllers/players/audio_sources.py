@@ -247,11 +247,12 @@ class PlayerAudioSourcesMixin(_PlayerControllerBase):
         self, source: AudioSource | PlayerSource, player_id: str | None = None
     ) -> str:
         """
-        Return the name of a source as shown on a player, or outside any player.
+        Return the name of a source with the player it belongs to, as one string.
 
         On the player the source belongs to it is the name of the source. Elsewhere the
         name of that player follows in parentheses, unless the player is only an input.
-        A source that belongs to no player shows by its name everywhere.
+        A source that belongs to no player has its name alone. Where a second line can
+        show that player, use the source's own name and get_audio_source_shown_owner.
 
         :param source: A live audio source, or an input a player offers from another player.
         :param player_id: The player it is shown on, None for outside any player.
@@ -506,7 +507,8 @@ class PlayerAudioSourcesMixin(_PlayerControllerBase):
         # player: refused before anything happens to the player
         entry = next((x for x in player.source_list if x.id == source), None)
         if entry is not None and not self.may_use_audio_source(entry):
-            msg = f"No access to the player that {entry.name} belongs to"
+            source_name = self.get_audio_source_name(entry, player.player_id)
+            msg = f"No access to the player that {source_name} belongs to"
             raise InsufficientPermissions(msg)
         is_queue = self.mass.player_queues.get(self.resolve_player_id(source)) is not None
         if not is_queue:

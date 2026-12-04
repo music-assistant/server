@@ -1228,18 +1228,30 @@ class TestSourceList:
         assert entry is not None
         assert entry.is_input is own_input
 
-    def test_playing_source_of_another_player_names_that_player(self) -> None:
-        """The entry of a playing source of another player names it, under its listed name."""
-        state = _derive(
-            session=_session(),
-            session_owner_id="den",
-            session_owner_name="Den",
-            source_names={SOURCE_URI: "Spotify Connect (Den)"},
-        )
+    @pytest.mark.parametrize("listed_as", ["session", "standing_sources", "input_sources"])
+    def test_source_of_another_player_has_its_own_name_and_names_that_player(
+        self, listed_as: str
+    ) -> None:
+        """A source of another player keeps its name and names that player in its entry."""
+        source = _audio_source(can_initiate=True)
+        listed = _session(source) if listed_as == "session" else (source,)
+
+        state = _derive(**{listed_as: listed}, source_owner_ids={SOURCE_URI: "den"})
 
         entry = _source(state, SOURCE_URI)
         assert entry is not None
-        assert (entry.name, entry.owner_player_id) == ("Spotify Connect (Den)", "den")
+        assert (entry.name, entry.owner_player_id) == ("Spotify Connect", "den")
+
+    @pytest.mark.parametrize("listed_as", ["session", "standing_sources", "input_sources"])
+    def test_source_shown_with_no_player_names_none(self, listed_as: str) -> None:
+        """A source of the player itself, or of no player to show, is listed without a player."""
+        source = _audio_source(can_initiate=True)
+        listed = _session(source) if listed_as == "session" else (source,)
+
+        entry = _source(_derive(**{listed_as: listed}), SOURCE_URI)
+
+        assert entry is not None
+        assert (entry.name, entry.owner_player_id) == ("Spotify Connect", None)
 
 
 class TestSupportedFeatures:
@@ -1749,7 +1761,7 @@ class TestCurrentMedia:
 
     def test_silent_live_source_of_another_player_shows_that_player(self) -> None:
         """A source that reports nothing has its name as title and its player below it."""
-        state = _derive(session=_session(), session_owner_id="den", session_owner_name="Den")
+        state = _derive(session=_session(), session_owner_name="Den")
 
         assert state.current_media is not None
         assert (state.current_media.title, state.current_media.artist) == ("Spotify Connect", "Den")
@@ -1769,7 +1781,7 @@ class TestCurrentMedia:
         """The player a source belongs to never shows as the artist of what the source reports."""
         session = _session(stream_metadata=StreamMetadata(title=title, artist=artist))
 
-        state = _derive(session=session, session_owner_id="den", session_owner_name="Den")
+        state = _derive(session=session, session_owner_name="Den")
 
         assert state.current_media is not None
         assert (state.current_media.title, state.current_media.artist) == expected
