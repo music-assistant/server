@@ -482,7 +482,7 @@ async def test_the_live_sources_folder_follows_the_players_of_the_user() -> None
 
     result = filter_collection_result(_user(), "music/browse", listing)
 
-    assert [x.name for x in result] == ["..", "Spotify Connect (Kitchen)", "VBAN Receiver"]
+    assert [x.name for x in result] == ["..", "Spotify Connect", "VBAN Receiver"]
 
 
 def test_a_live_source_starts_on_a_player_of_the_user() -> None:
