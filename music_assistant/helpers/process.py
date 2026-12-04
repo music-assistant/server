@@ -188,6 +188,7 @@ class AsyncProcess:
         self._stdin_lock = asyncio.Lock()
         self._close_called = False
         self._stdin_eof = False
+        self._stdin_bytes_written = 0
         # set by close() or kill() when a reader still held stdout: that reader then
         # stays in charge of the stream until EOF
         self._stdout_left_to_reader = False
@@ -208,6 +209,11 @@ class AsyncProcess:
         read this rather than :attr:`closed`.
         """
         return self._stdin_eof or self.closed
+
+    @property
+    def stdin_bytes_written(self) -> int:
+        """Return how many bytes were handed to stdin since the process was created."""
+        return self._stdin_bytes_written
 
     @property
     def returncode(self) -> int | None:
@@ -314,6 +320,8 @@ class AsyncProcess:
             if self._stdin_eof:
                 return
             self.proc.stdin.write(data)
+            # counted before the drain: the bytes reach the process also when that wait is cancelled
+            self._stdin_bytes_written += len(data)
             await self.proc.stdin.drain()
 
     @asynccontextmanager

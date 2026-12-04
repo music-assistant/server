@@ -32,6 +32,7 @@ from music_assistant.providers.sendspin.announce_overlay import (
     DUCK_RAMP_S,
     AnnouncementOverlay,
 )
+from music_assistant.providers.sendspin.bridge_role import BridgePlayerRole
 from music_assistant.providers.sendspin.playback import SendspinPlaybackSession, _PipelineConfig
 from music_assistant.providers.sendspin.player import SendspinPlayer
 from tests.providers.sendspin import test_per_track_playback as per_track
@@ -390,6 +391,24 @@ async def test_announcement_is_mixed_into_audio_that_was_sent_ahead(
         )
     finally:
         await harness.close()
+
+
+def test_audio_sent_to_a_bridged_player_is_replaced_no_closer_than_its_replace_lead() -> None:
+    """The lead for a cut covers the audio the player of a bridge was sent already."""
+    role = BridgePlayerRole(client=MagicMock())
+    role.setup_audio_requirements()
+    role.set_timing(required_lead_time_ms=2500, min_buffer_ms=1000)
+    role.take_timed_clears(MagicMock(), lambda: 3300)
+    client = SimpleNamespace(active_roles=[role])
+    session = SimpleNamespace(
+        player=SimpleNamespace(api=SimpleNamespace(group=SimpleNamespace(clients=[client])))
+    )
+
+    assert SendspinPlaybackSession._announcement_lead_us(cast("Any", session)) == 3_300_000
+
+    # the lead of its start, where that is the longer one
+    role.set_timing(required_lead_time_ms=4500, min_buffer_ms=1000)
+    assert SendspinPlaybackSession._announcement_lead_us(cast("Any", session)) == 4_500_000
 
 
 async def test_live_source_starts_the_announcement_with_the_next_audio(

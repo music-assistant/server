@@ -18,6 +18,7 @@ from music_assistant_models.media_items.audio_format import AudioFormat
 
 from music_assistant.constants import PlaybackMethod
 from music_assistant.models.player import PlayerMedia
+from music_assistant.providers.sendspin.bridge_role import BridgePlayerRole
 from music_assistant.providers.sendspin.playback import (
     SendspinPlaybackSession,
     _HistoryChunk,
@@ -889,6 +890,56 @@ async def test_a_replacement_the_clients_cannot_cut_in_is_left_to_a_restart(
 
     played = [call.args[0].queue_item_id for call in player.mass.streams.get_stream.call_args_list]
     assert played == ["item-1", "item-2"]
+
+
+def _bridged_client(replace_lead_ms: int) -> SimpleNamespace:
+    """
+    Build the Sendspin client of a bridged player that takes a clear from a time on.
+
+    :param replace_lead_ms: How far ahead of now such a clear has to be for its player.
+    """
+    role = BridgePlayerRole(client=MagicMock())
+    role.setup_audio_requirements()
+    role.take_timed_clears(MagicMock(), lambda: replace_lead_ms)
+    return SimpleNamespace(active_roles=[role])
+
+
+async def test_a_replacement_closer_than_a_bridged_player_can_follow_is_left_to_a_restart(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    A bridged player plays on what it was handed when the cut comes closer than its lead.
+
+    The item sent ahead starts 0.1 to 0.2 s from now, which the speaker of the bridge
+    was sent already, so no cut is made.
+    """
+    player = _player()
+    player.mass.streams.audio.fade_into_pending.return_value = False
+    session, push_stream, playback = await _send_ahead_and_stall(monkeypatch, player)
+    player.api.group.clients = [_bridged_client(replace_lead_ms=2550)]
+
+    assert await session.replace_next_media(_media("item-3")) is False
+    await asyncio.wait_for(playback, timeout=1)
+
+    assert push_stream.cleared_from == []
+    played = [call.args[0].queue_item_id for call in player.mass.streams.get_stream.call_args_list]
+    assert played == ["item-1", "item-2"]
+
+
+async def test_a_replacement_a_bridged_player_can_follow_is_cut_in(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A cut further ahead than the lead of a bridged player replaces the item for it too."""
+    player = _player()
+    player.mass.streams.audio.fade_into_pending.return_value = False
+    session, push_stream, playback = await _send_ahead_and_stall(monkeypatch, player)
+    player.api.group.clients = [_bridged_client(replace_lead_ms=50)]
+    player.mass.player_queues.get_next_item.side_effect = _next_item_in(["item-1", "item-3"])
+
+    assert await session.replace_next_media(_media("item-3")) is True
+    await playback
+
+    assert push_stream.cleared_from == [_T0 + 1_000_000]
 
 
 async def test_a_replacement_of_an_item_already_faded_into_leaves_the_stream_alone(

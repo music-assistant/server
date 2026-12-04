@@ -31,6 +31,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, cast
 
 from music_assistant_models.constants import PLAYER_CONTROL_NATIVE, PLAYER_CONTROL_NONE
+from music_assistant_models.enums import PlayerFeature
 from music_assistant_models.errors import PlayerCommandFailed
 
 from music_assistant.helpers.announcements import (
@@ -129,7 +130,9 @@ def offers_announcement(player: SendspinPlayer) -> bool:
 
     It does while its session plays, for a player that plays alone and for the members
     of a group player that announces: one mix is heard on every player of a session.
-    Whether the mix can start is only known when it is asked for, see play_announcement.
+    A bridged player that plays alone leaves it to the protocol it rides on when that
+    mixes announcements itself, which starts sooner. Whether the mix can start is only
+    known when it is asked for, see play_announcement.
 
     :param player: The player the announcement targets.
     """
@@ -141,9 +144,11 @@ def offers_announcement(player: SendspinPlayer) -> bool:
     session_players = player.session_players()
     if not session_players or not session_players[0].playback_session.plays_audio:
         return False
-    if len(session_players) > 1 and _announcing_group_id(player) is None:
+    if _announcing_group_id(player) is None and (
+        len(session_players) > 1 or _underlying_protocol_announces(player)
+    ):
         return False
-    # a bridged player takes no timed clear at all
+    # not every bridged player takes a timed clear
     return all(
         role.supports_timestamped_clear()
         for client in player.api.group.clients
@@ -433,6 +438,21 @@ def _announcing_group_id(player: SendspinPlayer) -> str | None:
     if player.mass.streams.announcement_renderer.get_for_player(group_id) is None:
         return None
     return group_id
+
+
+def _underlying_protocol_announces(player: SendspinPlayer) -> bool:
+    """
+    Return whether the player is bridged over a protocol that plays announcements itself.
+
+    :param player: The player to look up.
+    """
+    target = player.player
+    if target is None or (underlying_id := player.underlying_protocol_id) is None:
+        return False
+    underlying = target.attached_protocols.get(underlying_id)
+    return (
+        underlying is not None and PlayerFeature.PLAY_ANNOUNCEMENT in underlying.supported_features
+    )
 
 
 def _volume_gain(player: SendspinPlayer, volume_level: int | None) -> float:

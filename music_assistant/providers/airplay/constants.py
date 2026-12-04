@@ -319,19 +319,29 @@ AIRPLAY_SILENT_MEMBER_JOIN_POLL_INTERVAL: Final[float] = 0.25
 # it was started) before it plays on without it.
 AIRPLAY_SILENT_MEMBER_TIMEOUT: Final[float] = 5.0
 
+# How far ahead of the audible position the binary sends audio to the receiver,
+# which is audio that can no longer be changed (AirPlayStream.delivery_lead_ms).
+# A native realtime stream reports it as its warm lead. The RAOP routes send
+# their playback lead ahead, the standard AirPlay buffer when they reported
+# none, plus what libraop adds to it. A buffered stream fills the buffer its
+# receiver reported up to a margin, and without a reported one that standard
+# buffer up to the margin, or the receiver queue depth it was started with when
+# that is deeper.
+AIRPLAY_STANDARD_BUFFER_MS: Final[int] = 2000
+AIRPLAY_RAOP_SEND_AHEAD_MS: Final[int] = 250
+AIRPLAY_BUFFERED_PACING_MARGIN_MS: Final[int] = 250
+# How long the binary gets to answer a command that takes back written audio.
+# One that does not know the command ignores it, so the wait is what detects that.
+AIRPLAY_REPLACE_ANSWER_TIMEOUT: Final[float] = 2.0
+
 # Shared audible instant for a native announcement over a live stream: now +
 # the largest member span + this margin. A member can only mix the clip into
-# audio it has not delivered yet, and its span (warm_lead_ms on the splice
-# timeline, the reported lead_ms otherwise) is how far its delivery head runs
-# ahead of the audible position - so the earliest instant EVERY member can
-# honor lies one max-span out. The margin covers fanning the command out over
-# the pipes and the per-member arm processing, so one shared instant stays
-# feasible for all members.
+# audio it has not delivered yet, and its span (the delivery lead of its
+# stream) is how far its delivery head runs ahead of the audible position - so
+# the earliest instant EVERY member can honor lies one max-span out. The margin
+# covers fanning the command out over the pipes and the per-member arm
+# processing, so one shared instant stays feasible for all members.
 AIRPLAY_ANNOUNCE_AT_MARGIN_MS: Final[int] = 300
-# Span assumed for a member whose binary reported neither a warm lead nor a
-# device lead (both read 0 = unreported): the binary's own default playback
-# lead, which bounds how far its delivery head can run ahead.
-AIRPLAY_ANNOUNCE_FALLBACK_SPAN_MS: Final[int] = 2000
 # Music gain (dB) under the clip while it plays; the binary ramps the duck in
 # and out itself. <= -60 mutes the music entirely.
 AIRPLAY_ANNOUNCE_DUCK_DB: Final[int] = ANNOUNCEMENT_DUCK_DB
