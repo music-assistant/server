@@ -7,6 +7,7 @@ import struct
 import wave
 from collections.abc import AsyncGenerator
 from io import BytesIO
+from pathlib import Path
 from typing import TYPE_CHECKING
 from unittest.mock import patch
 
@@ -23,7 +24,6 @@ from music_assistant.helpers.audio import (
     calculate_content_length,
     create_streaming_wave_header,
     get_measured_duration,
-    parse_loudnorm,
     realtime_pcm_pacer,
     resolve_output_player_ids,
     store_measured_duration,
@@ -137,55 +137,15 @@ def test_build_concat_filelist_skips_tls_verify_on_request() -> None:
     )
 
 
-# verbatim ffmpeg 7.1 output: the report is a block below the marker line, not inline
-FFMPEG_LOUDNORM_OUTPUT = b"""[out#0/null @ 0x93b] Output stream
-[Parsed_loudnorm_0 @ 0x93b41d440] \n{
-\t"input_i" : "-17.86",
-\t"input_tp" : "-1.89",
-\t"input_lra" : "0.40",
-\t"input_thresh" : "-27.86",
-\t"output_i" : "-23.92",
-\t"normalization_type" : "dynamic",
-\t"target_offset" : "-0.08"
-}
-size=N/A time=00:00:03.20 bitrate=N/A speed=  86x
-"""
-
-
-def test_parse_loudnorm_reads_the_measurement_ffmpeg_actually_prints() -> None:
-    """The integrated loudness is read from loudnorm's own JSON report block."""
-    assert parse_loudnorm(FFMPEG_LOUDNORM_OUTPUT) == -17.86
-
-
-def test_parse_loudnorm_accepts_a_decoded_string() -> None:
-    """Callers that already decoded the output get the same measurement."""
-    assert parse_loudnorm(FFMPEG_LOUDNORM_OUTPUT.decode()) == -17.86
-
-
-@pytest.mark.parametrize(
-    "raw_stderr",
-    [
-        b"ffmpeg: Invalid data found when processing input",
-        b'[Parsed_loudnorm_0 @ 0x1] \n{\n\t"input_i" : "-17.8',
-        "[Parsed_loudnorm_0 @ 0x1] \n{ input_i: -9.0 }",
-    ],
-    ids=["no_report", "truncated_report", "broken_report"],
-)
-def test_parse_loudnorm_without_a_usable_report_returns_none(raw_stderr: bytes | str) -> None:
-    """A missing, cut off or malformed report is not mistaken for a measurement."""
-    assert parse_loudnorm(raw_stderr) is None
-
-
-def test_parse_loudnorm_treats_digital_silence_as_no_measurement() -> None:
-    """A silent clip reports -inf, which is the absence of a level, not a level."""
-    silent = FFMPEG_LOUDNORM_OUTPUT.replace(b'"-17.86"', b'"-inf"')
-    assert parse_loudnorm(silent) is None
-
-
-def test_parse_loudnorm_reads_a_report_from_further_down_the_filter_chain() -> None:
-    """The marker carries the filter's position, which is not zero behind another filter."""
-    chained = FFMPEG_LOUDNORM_OUTPUT.replace(b"[Parsed_loudnorm_0 @", b"[Parsed_loudnorm_1 @")
-    assert parse_loudnorm(chained) == -17.86
+def test_no_code_builds_a_loudnorm_filter() -> None:
+    """Loudness is measured with ebur128 only, so no source names the loudnorm filter."""
+    package = Path(audio_helper.__file__).parents[1]
+    offenders = [
+        str(path.relative_to(package))
+        for path in sorted(package.rglob("*.py"))
+        if "loudnorm" in path.read_text(encoding="utf-8")
+    ]
+    assert offenders == []
 
 
 @pytest.mark.asyncio

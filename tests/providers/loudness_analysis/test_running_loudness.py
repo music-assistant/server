@@ -12,10 +12,10 @@ from music_assistant_models.enums import ContentType, MediaType
 from music_assistant_models.media_items import AudioFormat
 
 from music_assistant.constants import VERBOSE_LOG_LEVEL
+from music_assistant.helpers.audio import parse_ebur128_metrics
 from music_assistant.providers.loudness_analysis.provider import (
     LoudnessAnalysisProvider,
     RunningLoudness,
-    _parse_ebur128_metrics,
 )
 
 PCM_FORMAT = AudioFormat(
@@ -97,7 +97,7 @@ async def test_the_measurement_reports_its_running_loudness_and_still_stores_the
     history = list(data.ffmpeg.log_history)
     assert not any("TARGET:" in line for line in history)
     assert len(history) < 60
-    integrated, _, _ = _parse_ebur128_metrics(history)
+    integrated, _, _ = parse_ebur128_metrics(history)
     assert integrated == pytest.approx(loudness, abs=0.1)
     assert data.ffmpeg.logger.isEnabledFor(VERBOSE_LOG_LEVEL)
     assert not any("TARGET:" in record.getMessage() for record in caplog.records)
