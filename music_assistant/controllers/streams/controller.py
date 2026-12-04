@@ -3357,6 +3357,7 @@ class StreamsController(CoreController):
                 frames,
                 FILE_HEAD_START[profile],
                 lambda: _source_read_out(queue_item, mix),
+                realtime=profile == PacingProfile.REALTIME,
             )
             hls.mix = mix
             self._hls_streams.add(url_player_id, key, hls)

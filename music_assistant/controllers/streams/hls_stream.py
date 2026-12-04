@@ -38,22 +38,27 @@ PLAYLIST_NAME: Final[str] = "index.m3u8"
 INIT_SEGMENT_NAME: Final[str] = "init.mp4"
 SEGMENT_SUFFIX: Final[str] = ".m4s"
 
-# Seconds of audio in a segment. A FLAC frame is a tenth of a second, so a segment is
-# exactly a hundred frames, and a fragment of the encode.
+# Seconds of audio in a segment. A FLAC frame is a tenth of a second, so a segment is a whole
+# number of frames, and a fragment of the encode. A segment is answered once all of its audio
+# is encoded, and a Sonos speaker gives up on a segment after about 10 seconds. A source that
+# hands its audio over at playback pace takes as long as a segment lasts to deliver it, so its
+# stream has segments as short as those of a live HLS stream.
 SEGMENT_SECONDS: Final[int] = 10
+REALTIME_SEGMENT_SECONDS: Final[int] = 3
 _FLAC_FRAMES_PER_SECOND: Final[int] = 10
 
-# The segments kept in memory, for a player that asks for the one it plays again (when it
-# resumes, or a new leader of a group takes over). An encode can also run on this far to a
-# segment a player asks for ahead.
-KEPT_SEGMENTS: Final[int] = 3
+# Seconds of audio kept in memory as the last segments made, for a player that asks for the
+# one it plays again (when it resumes, or a new leader of a group takes over). An encode of a
+# source that is read ahead can also run on this far to a segment a player asks for ahead.
+KEPT_SECONDS: Final[int] = 30
 
 # Seconds a segment may start ahead of where the player is estimated to play: the start of
 # its playback run plus the time since. A player that reads every listed segment at once
 # keeps the allowance of the stream for a seek. See the usage policy.
 LEAD_CAP_SECONDS: Final[int] = 30
 
-# Seconds between two looks at whether a player still waits for a segment that is held.
+# Seconds between two looks at whether a player still waits for a segment that is held, or that
+# an encode makes.
 _HOLD_CHECK_INTERVAL: Final[float] = 0.5
 
 # Seconds an encode waits for a request of the next segment before it ends. A player that
@@ -239,8 +244,8 @@ class HlsStream:
     """
     One queue item as the HLS stream a player fetches.
 
-    Its formats and its declared length are fixed when it is made, so every segment a player
-    asks for is cut from the same stream.
+    Its formats, its declared length and the length of its segments are fixed when it is made,
+    so every segment a player asks for is cut from the same stream.
     """
 
     def __init__(
@@ -250,6 +255,7 @@ class HlsStream:
         frames: int,
         head_start: int,
         source_read_out: Callable[[], bool],
+        realtime: bool = False,
     ) -> None:
         """
         Initialize the stream, on the first request for it.
@@ -259,13 +265,22 @@ class HlsStream:
         :param frames: Length of the audio the stream declares, in frames.
         :param head_start: Seconds of audio the stream may send ahead of playback.
         :param source_read_out: Reports whether the source of the item was read to its end.
+        :param realtime: Whether the source of the item hands its audio over at playback
+            pace. The stream then has short segments, and a request never waits for an encode
+            to make the segments before its own.
         """
         self.pcm_format = pcm_format
         self.output_format = output_format
         self.encode_format = encode_format_of(output_format)
         self.frames = frames
-        self.segment_frames = output_format.sample_rate * SEGMENT_SECONDS
+        self.segment_seconds = REALTIME_SEGMENT_SECONDS if realtime else SEGMENT_SECONDS
+        self.segment_frames = output_format.sample_rate * self.segment_seconds
         self.segment_count = max(-(-frames // self.segment_frames), 1)
+        self._kept_segments = KEPT_SECONDS // self.segment_seconds
+        # how many segments, from its next one on, the encode that runs makes for a request. An
+        # encode of a source at playback pace would keep a player waiting as long as the audio
+        # in between lasts, so a request for any but its next segment starts a new encode there.
+        self._run_reach = 1 if realtime else self._kept_segments
         # the stream it is cut from, for a track that is mixed with its neighbours
         self.mix: MixedTrack | None = None
         # the first listed segment past the end of the audio, once the audio ended before
@@ -303,7 +318,7 @@ class HlsStream:
         lines = [
             "#EXTM3U",
             "#EXT-X-VERSION:7",
-            f"#EXT-X-TARGETDURATION:{SEGMENT_SECONDS}",
+            f"#EXT-X-TARGETDURATION:{self.segment_seconds}",
             "#EXT-X-MEDIA-SEQUENCE:0",
             "#EXT-X-PLAYLIST-TYPE:VOD",
             "#EXT-X-INDEPENDENT-SEGMENTS",
@@ -331,11 +346,17 @@ class HlsStream:
         :return: The millisecond of the stream the encode reads from, and the arguments of
             its encoder.
         """
-        start_seconds = index * SEGMENT_SECONDS
+        start_seconds = index * self.segment_seconds
         run_in = min(RUN_IN_SECONDS, start_seconds)
         rate = self.output_format.sample_rate
         seconds = (self.frames - index * self.segment_frames) / rate
-        args = [*encoder_args(rate), "-ss", str(run_in), "-t", f"{seconds:.6f}"]
+        args = [
+            *encoder_args(rate, self.segment_seconds),
+            "-ss",
+            str(run_in),
+            "-t",
+            f"{seconds:.6f}",
+        ]
         return (start_seconds - run_in) * 1000, args
 
     def hold_seconds(self, index: int) -> float:
@@ -359,13 +380,14 @@ class HlsStream:
             # a request that does not follow the one before is a seek: playing goes on there
             self._play_start_segment, self._play_started = index, now
         self._last_asked = index
+        segment_seconds = self.segment_seconds
         # a player that starts, resumes or seeks plays somewhere in the segment it asks first
-        play_position = (self._play_start_segment + 1) * SEGMENT_SECONDS + now - self._play_started
-        hold = max(index * SEGMENT_SECONDS - LEAD_CAP_SECONDS - play_position, 0.0)
+        play_position = (self._play_start_segment + 1) * segment_seconds + now - self._play_started
+        hold = max(index * segment_seconds - LEAD_CAP_SECONDS - play_position, 0.0)
         if index in self._sent:
             return hold
         self._sent.add(index)
-        audio_sent = len(self._sent) * SEGMENT_SECONDS
+        audio_sent = len(self._sent) * segment_seconds
         allowed_at = (audio_sent - self._head_start) / ALLOWANCE_RATE
         return max(hold, allowed_at - (now - self._first_request))
 
@@ -379,7 +401,8 @@ class HlsStream:
         Return a segment of the stream, once the pacing lets it go.
 
         A segment that is not kept comes from the encode that runs, when it reaches it within
-        a few segments, or else from a new encode that starts at the segment.
+        the kept seconds (for a source at playback pace: when it is the next one it makes),
+        or else from a new encode that starts at the segment.
 
         :param index: Number of the segment, 0 for the first.
         :param open_encode: Opens an encode of the stream from the start of a segment, for as
@@ -442,13 +465,13 @@ class HlsStream:
         if self._closed or not connected():
             return None
         run = self._run
-        if run is None or not run.next_segment <= index < run.next_segment + KEPT_SEGMENTS:
+        if run is None or not run.next_segment <= index < run.next_segment + self._run_reach:
             await self._end_run()
             run = self._run = _EncodeRun(index)
             run.encoded = open_encode(index, run.wanted)
         try:
             while run.next_segment <= index:
-                if (fragment := await run.next_fragment()) is None:
+                if (fragment := await run.next_fragment(connected)) is None:
                     break
                 self._keep(
                     run.next_segment,
@@ -462,6 +485,9 @@ class HlsStream:
             raise
         if (kept := self._kept.get(index)) is not None:
             return kept
+        if not connected():
+            # the player left while it waited: the encode goes on for the next request
+            return None
         # the encode ended before the segment
         await self._end_run()
         if self._closed or not self._source_read_out():
@@ -506,7 +532,7 @@ class HlsStream:
         if self._closed:
             return
         self._kept[index] = segment
-        while len(self._kept) > KEPT_SEGMENTS:
+        while len(self._kept) > self._kept_segments:
             del self._kept[next(iter(self._kept))]
 
     async def _end_run(self) -> None:
@@ -553,17 +579,30 @@ class _EncodeRun:
         self.ended = False
         self._splitter = Mp4Splitter()
         self._fragments: deque[bytes] = deque()
+        # the read of the encode, which goes on when the request that waits for it stops waiting
+        self._read: asyncio.Future[bytes | None] | None = None
 
     def wanted(self) -> bool:
         """Return whether the run is still wanted."""
         return not self.ended
 
-    async def next_fragment(self) -> bytes | None:
-        """Return the next fragment of the encode, or None at its end."""
+    async def next_fragment(self, connected: Callable[[], bool]) -> bytes | None:
+        """
+        Return the next fragment of the encode, or None at its end or once the player left.
+
+        :param connected: Reports whether the player that waits for the fragment is still there.
+        """
         assert self.encoded is not None
         while not self._fragments:
-            chunk = await anext(self.encoded, None)
-            if chunk is None:
+            if self._read is None:
+                self._read = asyncio.ensure_future(anext(self.encoded, None))
+            await asyncio.wait({self._read}, timeout=_HOLD_CHECK_INTERVAL)
+            if not self._read.done():
+                if not connected():
+                    return None
+                continue
+            read, self._read = self._read, None
+            if (chunk := read.result()) is None:
                 return None
             self._fragments.extend(self._splitter.feed(chunk))
         return self._fragments.popleft()
@@ -571,6 +610,13 @@ class _EncodeRun:
     async def end(self) -> None:
         """End the encode."""
         self.ended = True
+        if (read := self._read) is not None:
+            # the encode can only be closed once the read of it is over
+            read.cancel()
+            await asyncio.wait({read})
+            if not read.cancelled():
+                # taken here, so a failure that nobody waits for any more is not logged
+                read.exception()
         if self.encoded is not None:
             await self.encoded.aclose()
 
