@@ -263,6 +263,12 @@ export default class HueEntertainmentBridge {
     }
 
     onConnection(ws, req) {
+        // First thing, before any early return: ws keeps reading frames from a connection
+        // it is closing, and a malformed frame emits "error", which must never go unhandled.
+        ws.on("error", (error) => {
+            this.log("debug", `client error, closing: ${error?.message ?? error}`);
+            ws.terminate();
+        });
         if (!this.allowed(req)) {
             ws.close(1008, "not allowed");
             return;
@@ -277,11 +283,6 @@ export default class HueEntertainmentBridge {
         ws.refilledAt = Date.now();
         this.clients.add(ws);
         this.log("info", `client connected from ${req.socket.remoteAddress}`);
-        // A malformed or oversized frame from the client emits "error" (then "close").
-        ws.on("error", (error) => {
-            this.log("debug", `client error, closing: ${error?.message ?? error}`);
-            ws.terminate();
-        });
         ws.on("close", () => {
             this.clients.delete(ws);
             this.log("info", "client disconnected");
