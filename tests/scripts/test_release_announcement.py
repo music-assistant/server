@@ -17,7 +17,9 @@ import pytest
 
 from scripts.release_announcement import (
     BETA_WEBSITE_URL,
+    HIGHLIGHTS_TEXT,
     MAX_MESSAGE_LENGTH,
+    NO_HIGHLIGHTS_TEXT,
     REQUEST_TIMEOUT,
     WEBSITE_URL,
     ClaudeText,
@@ -757,10 +759,24 @@ def test_claude_is_not_asked_without_a_text_to_write(
     assert claude.requests == []
 
 
+def test_claude_finds_nothing_worth_testing(claude: FakeClaude) -> None:
+    """An empty pick says the beta is mostly fixes instead of listing the skipped features."""
+    claude.answer = json.dumps({"highlights": []})
+    release = parse_release("beta", "2.12.0b4")
+    assert release is not None
+
+    claude_text = write_with_claude(release, NOTES)
+
+    assert claude_text == ClaudeText(more_highlights=True)
+    message = build_announcement(release, NOTES, claude_text=claude_text)
+    assert NO_HIGHLIGHTS_TEXT in message
+    assert HIGHLIGHTS_TEXT not in message
+    assert "…and" not in message
+
+
 @pytest.mark.parametrize(
     ("answer", "problem"),
     [
-        ({"highlights": []}, "has 0 texts"),
         ({"highlights": ["**A**: a"] * 6}, "has 6 texts"),
         ({"highlights": ["  "]}, "has an empty text"),
         ({"highlights": [3]}, "has no text"),

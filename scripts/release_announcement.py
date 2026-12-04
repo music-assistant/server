@@ -262,7 +262,8 @@ def write_with_claude(release: Release, notes: str) -> ClaudeText | None:
     if release.kind is ReleaseKind.BETA:
         changes = _changes_by_section(notes, BETA_CHANGE_SECTIONS)
         answer = _ask_claude(HIGHLIGHTS_TASK, changes, HIGHLIGHTS_SCHEMA)
-        texts = _checked_texts(answer, "highlights", MAX_HIGHLIGHTS, MAX_HIGHLIGHT_LENGTH)
+        # an empty list means nothing is worth testing
+        texts = _checked_texts(answer, "highlights", 0, MAX_HIGHLIGHTS, MAX_HIGHLIGHT_LENGTH)
         if texts is None:
             return None
         candidates = sum(len(entries) for entries in changes.values())
@@ -270,7 +271,7 @@ def write_with_claude(release: Release, notes: str) -> ClaudeText | None:
     if release.kind in (ReleaseKind.STABLE_PATCH, ReleaseKind.RC):
         changes = _changes_by_section(notes, SUMMARY_CHANGE_SECTIONS)
         answer = _ask_claude(SUMMARY_TASK, changes, SUMMARY_SCHEMA)
-        texts = _checked_texts(answer, "summary", 1, MAX_SUMMARY_LENGTH)
+        texts = _checked_texts(answer, "summary", 1, 1, MAX_SUMMARY_LENGTH)
         return ClaudeText(summary=texts[0]) if texts else None
     return None
 
@@ -293,7 +294,7 @@ def build_announcement(
         rc links as a sneak peek.
     :param claude_text: What Claude wrote for this release; fixed texts take its place without.
     """
-    if claude_text and claude_text.highlights:
+    if claude_text is not None and release.kind is ReleaseKind.BETA:
         found = list(claude_text.highlights)
         more_text, more_changes = CLAUDE_MORE_HIGHLIGHTS_TEXT, claude_text.more_highlights
     else:
@@ -507,14 +508,14 @@ def _ask_claude(
 
 
 def _checked_texts(
-    answer: dict[str, Any] | None, key: str, max_count: int, max_length: int
+    answer: dict[str, Any] | None, key: str, min_count: int, max_count: int, max_length: int
 ) -> list[str] | None:
     if answer is None:
         return None
     value = answer.get(key)
     texts: list[Any] = value if isinstance(value, list) else [value]
     problems = [_text_problem(text, max_length) for text in texts]
-    if not 1 <= len(texts) <= max_count:
+    if not min_count <= len(texts) <= max_count:
         problems.insert(0, f"has {len(texts)} texts")
     if problem := next(filter(None, problems), ""):
         _use_fixed_text(f"Claude's {key} {problem}")
