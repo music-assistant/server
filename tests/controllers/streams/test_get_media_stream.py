@@ -28,6 +28,11 @@ from music_assistant.controllers.streams.constants import (
 from music_assistant.controllers.streams.controller import StreamsController
 from music_assistant.controllers.streams.errors import RadioStreamRefusedError
 from music_assistant.controllers.streams.file_stream import PRECISE_LENGTH_MARGIN, declared_frames
+from music_assistant.controllers.streams.source_length import (
+    apply_measured_duration,
+    delivered_media_covers_item,
+    take_source_length,
+)
 from music_assistant.helpers.audio import (
     HTTP_HEADERS,
     get_measured_duration,
@@ -2110,7 +2115,7 @@ def test_delivered_media_covers_item(declared: int, delivered: float, covers: bo
     """A delivered length stands in for the item's own within a small tolerance."""
     streamdetails = SimpleNamespace(duration=declared)
 
-    assert audio_mod._delivered_media_covers_item(streamdetails, delivered) is covers  # type: ignore[arg-type]
+    assert delivered_media_covers_item(streamdetails, delivered) is covers  # type: ignore[arg-type]
 
 
 @pytest.mark.parametrize(
@@ -2132,7 +2137,7 @@ def test_delivered_media_covers_item_the_source_reports(
     streamdetails = SimpleNamespace(duration=declared)
 
     assert (
-        audio_mod._delivered_media_covers_item(streamdetails, delivered, reported)  # type: ignore[arg-type]
+        delivered_media_covers_item(streamdetails, delivered, reported)  # type: ignore[arg-type]
         is covers
     )
 
@@ -2153,10 +2158,10 @@ def test_delivered_media_covers_a_resumed_item_only_up_to_its_length(
     streamdetails = SimpleNamespace(duration=declared)
 
     assert (
-        audio_mod._delivered_media_covers_item(streamdetails, delivered, resumed=True)  # type: ignore[arg-type]
+        delivered_media_covers_item(streamdetails, delivered, resumed=True)  # type: ignore[arg-type]
         is covers
     )
-    assert audio_mod._delivered_media_covers_item(streamdetails, delivered) is True  # type: ignore[arg-type]
+    assert delivered_media_covers_item(streamdetails, delivered) is True  # type: ignore[arg-type]
 
 
 @pytest.mark.parametrize(
@@ -2175,7 +2180,7 @@ def test_delivered_media_covers_an_estimated_length_loosely(
     streamdetails = SimpleNamespace(duration=estimated)
 
     assert (
-        audio_mod._delivered_media_covers_item(
+        delivered_media_covers_item(
             streamdetails,  # type: ignore[arg-type]
             delivered,
             estimated,
@@ -2184,7 +2189,7 @@ def test_delivered_media_covers_an_estimated_length_loosely(
         is covers
     )
     assert (
-        audio_mod._delivered_media_covers_item(streamdetails, delivered, estimated)  # type: ignore[arg-type]
+        delivered_media_covers_item(streamdetails, delivered, estimated)  # type: ignore[arg-type]
         is False
     )
 
@@ -2198,7 +2203,7 @@ def test_a_source_length_that_ffmpeg_estimated_is_taken_in_whole_seconds(
     ffmpeg_proc = SimpleNamespace(parsed_duration=215.48, duration_estimated=estimated)
 
     assert (
-        audio_mod._take_source_length(streamdetails, ffmpeg_proc, approximate_seek=False)  # type: ignore[arg-type]
+        take_source_length(streamdetails, ffmpeg_proc, approximate_seek=False)  # type: ignore[arg-type]
         is estimated
     )
     assert streamdetails.duration == expected
@@ -2225,7 +2230,7 @@ def test_an_episode_takes_the_length_of_its_source_when_that_is_longer(
     streamdetails = SimpleNamespace(duration=765, media_type=media_type)
     ffmpeg_proc = SimpleNamespace(parsed_duration=probed, duration_estimated=estimated)
 
-    taken_is_estimate = audio_mod._take_source_length(
+    taken_is_estimate = take_source_length(
         streamdetails,  # type: ignore[arg-type]
         ffmpeg_proc,  # type: ignore[arg-type]
         approximate_seek=False,
@@ -2241,7 +2246,7 @@ def test_a_measured_length_keeps_its_fraction() -> None:
     queue_item = SimpleNamespace(duration=215)
     play_log_entry = SimpleNamespace(duration=215)
 
-    audio_mod._store_measured_duration(
+    apply_measured_duration(
         streamdetails,  # type: ignore[arg-type]
         215.48657,
         queue_item=queue_item,  # type: ignore[arg-type]
