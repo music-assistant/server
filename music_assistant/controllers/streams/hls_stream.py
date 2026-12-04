@@ -294,10 +294,11 @@ class HlsStream:
         self._lock = asyncio.Lock()
         self._silence: tuple[bytes, bytes] | None = None
         self._silence_lock = asyncio.Lock()
-        # the pacing: the first request for a segment, the segments sent, the segment asked
-        # for last and where the player started to play the segments it asks for now
+        # the pacing: the first request for a segment, the segments sent with the moment their
+        # allowance lets them go, the segment asked for last and where the player started to
+        # play the segments it asks for now
         self._first_request: float | None = None
-        self._sent: set[int] = set()
+        self._sent: dict[int, float] = {}
         self._last_asked = -1
         self._play_start_segment = 0
         self._play_started = 0.0
@@ -364,10 +365,10 @@ class HlsStream:
 
         A segment the stream never sent counts against its allowance, as the audio of a file
         does: it is sent no further ahead than the head start of the stream plus
-        `ALLOWANCE_RATE` seconds for every second since the first request for a segment. A
-        segment sent before is free. Every segment also waits until it starts within
-        `LEAD_CAP_SECONDS` of where the player is estimated to play. From here on the segment
-        counts as sent. See the usage policy.
+        `ALLOWANCE_RATE` seconds for every second since the first request for a segment. From
+        here on the segment counts as sent, and a request for it again waits for what is left
+        of that hold. Every segment also waits until it starts within `LEAD_CAP_SECONDS` of
+        where the player is estimated to play. See the usage policy.
 
         :param index: Number of the segment, 0 for the first.
         """
@@ -383,12 +384,11 @@ class HlsStream:
         # a player that starts, resumes or seeks plays somewhere in the segment it asks first
         play_position = (self._play_start_segment + 1) * segment_seconds + now - self._play_started
         hold = max(index * segment_seconds - LEAD_CAP_SECONDS - play_position, 0.0)
-        if index in self._sent:
-            return hold
-        self._sent.add(index)
-        audio_sent = len(self._sent) * segment_seconds
-        allowed_at = (audio_sent - self._head_start) / ALLOWANCE_RATE
-        return max(hold, allowed_at - (now - self._first_request))
+        if (released_at := self._sent.get(index)) is None:
+            audio_sent = (len(self._sent) + 1) * segment_seconds
+            allowed_at = (audio_sent - self._head_start) / ALLOWANCE_RATE
+            released_at = self._sent[index] = self._first_request + allowed_at
+        return max(hold, released_at - now)
 
     async def segment(
         self,
