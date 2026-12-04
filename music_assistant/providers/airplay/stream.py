@@ -1942,7 +1942,13 @@ class AirPlayStream:
 
     def _current_metadata(self) -> PlayerMedia | None:
         """Return the media the active stream should push to the device."""
-        metadata = self.session.media if self.session else self.player.current_media
+        owner = self.player.owner
+        state_media = owner.player.current_media if owner and owner.player else None
+        if self.session is None:
+            # a Sendspin bridge stream: it plays what its player plays, which is
+            # also what the media-updated pushes send
+            return state_media
+        metadata = self.session.media
         # Prefer the state-composed media when it describes the same queue
         # item: core composes the canonical display text there (title with
         # version, album fallbacks, live radio tags), while the session media
@@ -1951,8 +1957,6 @@ class AirPlayStream:
         # identity checksum back and forth — and every flip is a full
         # now-playing replace that makes an Apple TV degrade its Now Playing
         # screen on the next track change.
-        owner = self.player.owner
-        state_media = owner.player.current_media if owner and owner.player else None
         if (
             metadata is not None
             and state_media is not None

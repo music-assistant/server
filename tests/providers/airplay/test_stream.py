@@ -1613,7 +1613,7 @@ async def test_raop_repeated_starts_anchor_progress_without_metadata() -> None:
     """Every RAOP start anchors progress even when a live input has no metadata."""
     player = _make_player()
     player.current_media = None
-    player.state.current_media = None
+    player.player.current_media = None
     stream = AirPlayStream(player)
     stream.active_route = "RAOP"
     stream._cli_proc = _make_cli_proc()
@@ -1741,7 +1741,7 @@ async def test_raop_progress_anchor_does_not_outlive_its_start(invalidated_by: s
     """A deferred progress update cannot act on a stopped, flushed or newer start."""
     player = _make_player()
     player.current_media = None
-    player.state.current_media = None
+    player.player.current_media = None
     stream = AirPlayStream(player)
     stream.active_route = "RAOP"
     stream._cli_proc = _make_cli_proc(quiesced=False)
@@ -4133,6 +4133,79 @@ def test_current_metadata_without_queue_item_never_swaps_sources() -> None:
     player.player.current_media = MagicMock(queue_item_id=None, title="Something else")
 
     assert stream._current_metadata() is session_media
+
+
+def test_current_metadata_of_a_bridge_stream_is_what_its_player_plays() -> None:
+    """
+    A Sendspin bridge stream, which has no session, pushes the media its player plays.
+
+    Only a playback of the protocol itself sets its own media, so while the bridge plays that
+    media is empty or left over from before.
+    """
+    player = _make_player()
+    player.current_media = MagicMock(queue_item_id="item-0", title="Played before")
+    state_media = MagicMock(queue_item_id="item-1", title="Track")
+    player.player.current_media = state_media
+    stream = AirPlayStream(player)
+
+    assert stream._current_metadata() is state_media
+
+
+@pytest.mark.asyncio
+async def test_a_bridge_stream_shows_what_its_player_plays_from_its_first_start() -> None:
+    """
+    A Sendspin bridge stream pushes what its player plays on connect, ahead of its first START.
+
+    No media update follows for a track that already plays, so without that push the receiver
+    shows the placeholder of the binary. The push after the START and the media updates send
+    the same item, so the receiver gets it once.
+    """
+    player = _make_player()
+    player.current_media = None
+    media = MagicMock(
+        corrected_elapsed_time=0,
+        source_id=None,
+        queue_item_id="item-1",
+        title="Track",
+        artist="Artist",
+        album="Album",
+        duration=180,
+        image_url=None,
+    )
+    player.player.current_media = media
+    stream = AirPlayStream(player)
+    stream._cli_proc = _make_cli_proc()
+    stream._connected.set()
+    tasks: list[asyncio.Task[Any]] = []
+
+    def create_task(target: Any, **_kwargs: Any) -> asyncio.Task[Any]:
+        task = asyncio.create_task(target)
+        tasks.append(task)
+        return task
+
+    player.provider.mass.create_task.side_effect = create_task
+    with (
+        patch.object(stream.commands_pipe, "wait_for_reader", new=AsyncMock(return_value=True)),
+        patch.object(
+            stream,
+            "_write_cli_command",
+            new_callable=AsyncMock,
+            side_effect=_acking_write_cli_command(stream),
+        ) as write_command,
+    ):
+        await stream.wait_for_connection()
+        await stream.start(START_UNIX_MS, 0, join=True)
+        await asyncio.gather(*tasks)
+        # what the media updates of the player send for the same track
+        await stream.send_metadata(0, media)
+
+    commands = [call.args[0] for call in write_command.await_args_list]
+    pushes = [index for index, command in enumerate(commands) if "ACTION=SENDMETA" in command]
+    starts = [index for index, command in enumerate(commands) if "ACTION=START" in command]
+    assert len(pushes) == 1
+    assert pushes[0] < starts[0]
+    assert "TITLE=Track\n" in commands[pushes[0]]
+    assert "ITEMID=item-1\n" in commands[pushes[0]]
 
 
 @pytest.mark.asyncio
