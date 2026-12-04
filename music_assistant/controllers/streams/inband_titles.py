@@ -10,6 +10,7 @@ is read shows the next song too early, so it waits for playback to reach its pos
 from __future__ import annotations
 
 import time
+import weakref
 from typing import TYPE_CHECKING, Any, Final
 
 from music_assistant.controllers.streams.audio_buffer import AudioBuffer
@@ -30,6 +31,8 @@ MAX_PENDING_INBAND_TITLES: Final[int] = 10
 STREAMDETAILS_HEARD_POSITION_KEY: Final[str] = "inband_title_heard_position"
 # a position this far behind the last one is a count started anew, not a late report
 PLAYER_POSITION_RESET_SECONDS: Final[int] = 5
+# StreamDetails.data key with a weak reference to the buffer the positions above count in
+STREAMDETAILS_INBAND_TITLE_BUFFER_KEY: Final[str] = "inband_title_buffer"
 
 
 def record_inband_title(streamdetails: StreamDetails, title: str) -> str | None:
@@ -43,6 +46,7 @@ def record_inband_title(streamdetails: StreamDetails, title: str) -> str | None:
     """
     data = streamdetails.data
     assert data is not None  # for type checking, the provider opted in through data
+    _start_again_on_new_buffer(streamdetails, data)
     pending: list[tuple[float, float, str]] = data.setdefault(
         STREAMDETAILS_PENDING_INBAND_TITLES_KEY, []
     )
@@ -73,6 +77,7 @@ def apply_heard_inband_title(streamdetails: StreamDetails, elapsed_time: float) 
     data = streamdetails.data
     if not data or STREAMDETAILS_PENDING_INBAND_TITLES_KEY not in data:
         return False
+    _start_again_on_new_buffer(streamdetails, data)
     stream_position = _heard_stream_position(data, elapsed_time)
     if not (pending := data[STREAMDETAILS_PENDING_INBAND_TITLES_KEY]):
         return False
@@ -106,3 +111,24 @@ def _heard_stream_position(data: dict[str, Any], elapsed_time: float) -> float:
         offset += last_elapsed - elapsed_time
     data[STREAMDETAILS_HEARD_POSITION_KEY] = (elapsed_time, offset)
     return float(elapsed_time + offset)
+
+
+def _start_again_on_new_buffer(streamdetails: StreamDetails, data: dict[str, Any]) -> None:
+    """
+    Forget the positions of an earlier buffer when the stream got a new one.
+
+    :param streamdetails: The stream details of the playing radio stream.
+    :param data: The data of these stream details.
+    """
+    # a stream played again reuses its stream details with a new buffer that counts from
+    # 0, and the player starts at 0 too: that is no count started anew by the player
+    buffer = streamdetails.buffer
+    if not isinstance(buffer, AudioBuffer):
+        return
+    known_buffer = data.get(STREAMDETAILS_INBAND_TITLE_BUFFER_KEY)
+    if known_buffer is not None and known_buffer() is buffer:
+        return
+    data[STREAMDETAILS_INBAND_TITLE_BUFFER_KEY] = weakref.ref(buffer)
+    data.pop(STREAMDETAILS_HEARD_POSITION_KEY, None)
+    if pending := data.get(STREAMDETAILS_PENDING_INBAND_TITLES_KEY):
+        pending.clear()

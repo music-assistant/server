@@ -131,3 +131,19 @@ def test_title_waits_for_its_position_when_the_player_counts_anew() -> None:
     assert _title(streamdetails) == FIRST
     assert apply_heard_inband_title(streamdetails, 214)
     assert _title(streamdetails) == SECOND
+
+
+def test_stream_played_again_counts_from_its_new_buffer() -> None:
+    """Playing the station again starts the count anew, it is no reset of the player."""
+    streamdetails = _stream_details(read_position=61)
+    record_inband_title(streamdetails, FIRST)
+    assert apply_heard_inband_title(streamdetails, 300)
+    # stop and play again: the stream details are reused with a new buffer
+    streamdetails.buffer = Mock(spec=AudioBuffer, first_buffered_chunk=0, seconds_available=27)
+    apply_heard_inband_title(streamdetails, 0)
+    record_inband_title(streamdetails, SECOND)
+
+    assert not apply_heard_inband_title(streamdetails, 10)
+    assert _title(streamdetails) == FIRST
+    assert apply_heard_inband_title(streamdetails, 27)
+    assert _title(streamdetails) == SECOND
