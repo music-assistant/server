@@ -958,8 +958,10 @@ async def test_listed_segments_past_the_audio_are_answered_at_once(
     """
     _, fragment = await encode_silence(FLAC_16)
     _pace_on_the_loop_clock(monkeypatch)
+    hls = _hls(60, head_start=REALTIME_HEAD_START, realtime=realtime)
+    # the player fetches the init segment first, which encodes the silence of the end segments
+    await hls.init_segment()
     with virtual_loop_clock():
-        hls = _hls(60, head_start=REALTIME_HEAD_START, realtime=realtime)
         encodes = _PacedEncodes(hls, fragment, 60, length=30.25)
         times = await _fetch_listed(hls, encodes)
         await _close(hls)
@@ -984,15 +986,12 @@ async def test_listed_segments_past_the_audio_of_a_source_at_playback_pace_are_a
     """The source is read out with the last segment that has audio, and the rest follows."""
     _, fragment = await encode_silence(FLAC_16)
     _pace_on_the_loop_clock(monkeypatch)
+    hls = HlsStream(
+        PCM_16, FLAC_16, 60 * 44100, REALTIME_HEAD_START, lambda: encodes.read_out(), realtime=True
+    )
+    # the player fetches the init segment first, which encodes the silence of the end segments
+    await hls.init_segment()
     with virtual_loop_clock():
-        hls = HlsStream(
-            PCM_16,
-            FLAC_16,
-            60 * 44100,
-            REALTIME_HEAD_START,
-            lambda: encodes.read_out(),
-            realtime=True,
-        )
         encodes = _PacedEncodes(hls, fragment, SOURCE_BURST, length=30.25)
         times = await _fetch_listed(hls, encodes)
         await _close(hls)
