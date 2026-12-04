@@ -210,10 +210,12 @@ _DELIVERY_CODECS: dict[Delivery, tuple[ContentType, ...]] = {
     Delivery.HLS: HLS_CODECS,
 }
 
-# the headers of every part of an HLS stream, which has a length of its own
+# the headers of every part of an HLS stream, which has a length of its own. A Cast receiver
+# fetches the parts from the web page of its app, which only reads what allows its origin
 _HLS_HEADERS = {
     "Server": DEFAULT_STREAM_HEADERS["Server"],
     "Cache-Control": "no-cache",
+    "Access-Control-Allow-Origin": "*",
 }
 
 # the parts of the HLS stream of an item: its playlist, its init segment and its segments
