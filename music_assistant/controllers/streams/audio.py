@@ -140,6 +140,7 @@ from music_assistant.controllers.streams.constants import (
     get_standard_crossfade_duration,
 )
 from music_assistant.controllers.streams.errors import RadioStreamRefusedError
+from music_assistant.controllers.streams.item_claims import ItemClaim, ItemClaims
 from music_assistant.controllers.streams.item_gain import (
     GainStage,
     ItemGain,
@@ -511,17 +512,6 @@ async def _incoming_overlap_stream(
         yield part
 
 
-@dataclass(eq=False)
-class _ItemClaim:
-    """A stream's decision to play a queue item, from before it has read any of the item."""
-
-    # who claims, for log lines
-    name: str
-    # the playback session the stream is part of, the only one the claim holds the item for
-    session_id: str | None
-    queue_item: QueueItem | None = None
-
-
 class _FlowLog(list[PlayLogEntry]):
     """The play log of one flow stream, which knows whether that stream still runs."""
 
@@ -827,10 +817,7 @@ class StreamsAudio:
         # The speaker asks for the next item's url before the outgoing stream is done,
         # so without this the handoff is a race the fade loses.
         self._crossfade_pending: dict[str, tuple[str, asyncio.Event]] = {}
-        # the queue items that streams decided to play. An item keeps the source of whichever
-        # buffer it has or gets for as long as it is claimed, also before any of it is read,
-        # in the playback session of the stream that claims it
-        self._item_claims: set[_ItemClaim] = set()
+        self._item_claims = ItemClaims(mass)
         self._smart_fades_mixer: SmartFadesMixer | None = None
         # serializes buffer preparation per queue item, so concurrent callers share
         # the single source (and the single capacity reselection) instead of racing
@@ -1959,11 +1946,12 @@ class StreamsAudio:
 
         # the item is this stream's from here on, whichever buffer it has or gets: also
         # while the stream waits for the item's lock, for a source slot or for its first read
-        claim = _ItemClaim(
-            f"stream of {queue_item.name}", session_id or self._playback_session(queue_item)
+        claim = ItemClaim(
+            f"stream of {queue_item.name}",
+            session_id or self._item_claims.playback_session(queue_item),
         )
         buffer_user = BufferUser(claim.name)
-        self._claim_item(claim, queue_item)
+        self._item_claims.move_claim(claim, queue_item)
         # the lookup of the loudness estimate, with the stream details it was started for
         loudness_estimate: tuple[StreamDetails, asyncio.Task[RelatedLoudness | None]] | None = None
         try:
@@ -2275,7 +2263,7 @@ class StreamsAudio:
         finally:
             if loudness_estimate is not None and not loudness_estimate[1].done():
                 loudness_estimate[1].cancel()
-            self._claim_item(claim, None)
+            self._item_claims.move_claim(claim, None)
             buffer_user.release()
 
     async def get_queue_item_stream_with_smartfade(  # noqa: C901, PLR0912, PLR0915
@@ -2959,7 +2947,7 @@ class StreamsAudio:
         queue_exhausted = False
         incoming_prefetcher = _IncomingFadePrefetcher(self, pcm_format, flow_session_id)
         # this stream's claim on the track it selected, which no other stream can take away
-        flow_claim = _ItemClaim(f"flow stream of {queue.display_name}", flow_session_id)
+        flow_claim = ItemClaim(f"flow stream of {queue.display_name}", flow_session_id)
         try:
             while True:
                 # bail out early if a newer producer has taken over this queue,
@@ -2994,7 +2982,7 @@ class StreamsAudio:
                         return
                 # the track is this stream's from here on, whether or not it is prepared
                 # yet, and while the fade into it is still being built
-                self._claim_item(flow_claim, queue_track)
+                self._item_claims.move_claim(flow_claim, queue_track)
 
                 if self._flow_stream_needs_restart(queue_track):
                     break
@@ -3601,7 +3589,7 @@ class StreamsAudio:
                 and replaced_log.running
             ):
                 pq_data.flow_mode_stream_log = replaced_log
-            self._claim_item(flow_claim, None)
+            self._item_claims.move_claim(flow_claim, None)
             await incoming_prefetcher.close()
         #### HANDLE END OF QUEUE FLOW STREAM
         # skip end-of-queue bookkeeping if a newer producer has superseded us;
@@ -3820,7 +3808,7 @@ class StreamsAudio:
 
         :param queue_item: The queue item to check.
         """
-        return any(self._claim_holds(claim, queue_item) for claim in self._item_claims)
+        return self._item_claims.item_claimed(queue_item)
 
     def claim_item(self, queue_item: QueueItem, session_id: str, name: str) -> Callable[[], None]:
         """
@@ -3834,9 +3822,7 @@ class StreamsAudio:
         :param name: Who claims, for log lines.
         :return: Ends the claim. To be called exactly once, however the consumer ends.
         """
-        claim = _ItemClaim(name, session_id)
-        self._claim_item(claim, queue_item)
-        return partial(self._claim_item, claim, None)
+        return self._item_claims.claim_item(queue_item, session_id, name)
 
     def claimed_items(self, queue_id: str) -> list[QueueItem]:
         """
@@ -3844,13 +3830,7 @@ class StreamsAudio:
 
         :param queue_id: The queue to look at.
         """
-        return [
-            queue_item
-            for claim in self._item_claims
-            if (queue_item := claim.queue_item) is not None
-            and queue_item.queue_id == queue_id
-            and self._claim_holds(claim, queue_item)
-        ]
+        return self._item_claims.claimed_items(queue_id)
 
     def get_stream_providers(
         self, mapping: ProviderMapping, allowed: list[str] | None
@@ -4851,50 +4831,6 @@ class StreamsAudio:
         """
         return not self.mass.player_queues.audio_in_scope(queue_item, audio_buffer)
 
-    def _claim_item(self, claim: _ItemClaim, queue_item: QueueItem | None) -> None:
-        """
-        Move a stream's claim to the queue item it decided to play, or end it.
-
-        :param claim: The stream's claim.
-        :param queue_item: The item the stream plays from here on, or None when it is done.
-        """
-        let_go, claim.queue_item = claim.queue_item, queue_item
-        if queue_item is None:
-            self._item_claims.discard(claim)
-        else:
-            self._item_claims.add(claim)
-        if let_go is None or let_go is queue_item:
-            return
-        # nothing may need the source of the item the stream let go of any more
-        if (streamdetails := let_go.streamdetails) is not None and (
-            audio_buffer := cast("AudioBuffer | None", streamdetails.buffer)
-        ) is not None:
-            audio_buffer.release_if_unneeded()
-
-    def _claim_holds(self, claim: _ItemClaim, queue_item: QueueItem) -> bool:
-        """
-        Return whether a stream's claim holds a queue item.
-
-        A claim holds its item for the playback it was made for only: no longer once that
-        session ended, and not on the queue the item moved to.
-
-        :param claim: The stream's claim.
-        :param queue_item: The queue item to hold.
-        """
-        if claim.queue_item is not queue_item:
-            return False
-        session_id = self._playback_session(queue_item)
-        return session_id is not None and claim.session_id == session_id
-
-    def _playback_session(self, queue_item: QueueItem) -> str | None:
-        """
-        Return the playback session of the queue an item is on, or None if nothing plays there.
-
-        :param queue_item: The queue item to look up.
-        """
-        queue_data = self.mass.player_queues.queue_data_or_none(queue_item.queue_id)
-        return queue_data.session_id if queue_data is not None else None
-
     def _leaves_stream_slot_line(
         self, provider_instance: str, queue_id: str, take_over_slots: bool
     ) -> bool:
@@ -4987,10 +4923,9 @@ class StreamsAudio:
         :param audio_buffer: The buffer to describe.
         """
         users = list(audio_buffer.users)
-        for claim in self._item_claims:
+        for claim in self._item_claims.holding_claims():
             if (
                 (queue_item := claim.queue_item) is not None
-                and self._claim_holds(claim, queue_item)
                 and (streamdetails := queue_item.streamdetails) is not None
                 and streamdetails.buffer is audio_buffer
                 # a stream that has the buffer is one of its users already
