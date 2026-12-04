@@ -10,7 +10,6 @@ import urllib.parse
 from collections.abc import AsyncGenerator, Iterable, Iterator
 from contextlib import aclosing, suppress
 from io import BytesIO
-from math import isfinite
 from typing import TYPE_CHECKING, Final
 
 from music_assistant_models.enums import (
@@ -29,7 +28,6 @@ from music_assistant.constants import (
     MASS_USER_AGENT,
     VERBOSE_LOG_LEVEL,
 )
-from music_assistant.helpers.json import JSON_DECODE_EXCEPTIONS, json_loads
 
 from .ffmpeg import DEFAULT_MP3_BIT_RATE, get_ffmpeg_stream
 from .process import AsyncProcess, communicate
@@ -48,6 +46,13 @@ HTTP_HEADERS_ICY = {**HTTP_HEADERS, "Icy-MetaData": "1"}
 SLOW_PROVIDERS = ("tidal", "ytmusic", "apple_music")
 
 _CONTROL_CHARS_RE: Final = re.compile(r"[\x00-\x1f\x7f]")
+_EBUR128_INTEGRATED_RE: Final = re.compile(
+    r"Integrated loudness:.*?I:\s*(-?\d+(?:\.\d+)?)\s*LUFS", re.DOTALL
+)
+_EBUR128_LRA_RE: Final = re.compile(r"Loudness range:.*?LRA:\s*(-?\d+(?:\.\d+)?)\s*LU", re.DOTALL)
+_EBUR128_TRUE_PEAK_RE: Final = re.compile(
+    r"True peak:.*?Peak:\s*(-?\d+(?:\.\d+)?)\s*dBFS", re.DOTALL
+)
 
 # Size of the wave header in front of every WAV stream, see create_streaming_wave_header.
 WAVE_HEADER_SIZE: Final[int] = 44
@@ -946,27 +951,22 @@ def is_grouping_preventing_dsp(player: PlayerProtocol) -> bool:
     return is_multiple_devices and not multi_device_dsp_supported
 
 
-def parse_loudnorm(raw_stderr: bytes | str) -> float | None:
-    """Parse Loudness measurement from ffmpeg stderr output."""
-    stderr_data = raw_stderr.decode() if isinstance(raw_stderr, bytes) else raw_stderr
-    # the report is the last thing the filter logs, and ffmpeg prints it as a block of its
-    # own below the marker line, so the object is delimited rather than on a known line.
-    # the marker carries the filter's position in the chain, which is only zero when
-    # loudnorm runs on its own
-    marker = stderr_data.rfind("[Parsed_loudnorm_")
-    if marker < 0:
-        return None
-    start = stderr_data.find("{", marker)
-    if start < 0 or (end := stderr_data.find("}", start)) < 0:
-        return None
-    try:
-        loudness_data = json_loads(stderr_data[start : end + 1])
-        measurement = float(loudness_data["input_i"])
-    except (*JSON_DECODE_EXCEPTIONS, KeyError, ValueError):
-        return None
-    # digital silence reads as -inf, which is a report that the clip has no level rather
-    # than a level to correct against
-    return measurement if isfinite(measurement) else None
+def parse_ebur128_metrics(
+    log_lines: Iterable[str],
+) -> tuple[float | None, float | None, float | None]:
+    """
+    Read the summary that ffmpeg's ebur128 filter logs when its input ends.
+
+    :param log_lines: The lines ffmpeg logged while it ran the filter.
+    :returns: The integrated loudness in LUFS, the loudness range in LU and the true peak in
+        dBFS, each None when the summary does not hold it. With no audio above ebur128's
+        absolute gate (silence), the integrated loudness reads -70 LUFS.
+    """
+    log = "\n".join(log_lines)
+    integrated = _match_float(_EBUR128_INTEGRATED_RE, log)
+    lra = _match_float(_EBUR128_LRA_RE, log)
+    true_peak = _match_float(_EBUR128_TRUE_PEAK_RE, log)
+    return integrated, lra, true_peak
 
 
 def get_normalization_mode(
@@ -1053,3 +1053,13 @@ async def _relay_to_queue(
         await queue.put(None if isinstance(err, asyncio.CancelledError) else err)
     else:
         await queue.put(None)
+
+
+def _match_float(pattern: re.Pattern[str], text: str) -> float | None:
+    match = pattern.search(text)
+    if not match:
+        return None
+    try:
+        return float(match.group(1))
+    except ValueError:
+        return None
