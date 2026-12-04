@@ -305,6 +305,18 @@ async def test_a_track_without_a_length_to_declare_goes_out_as_an_event_stream(
     assert rig.encodes == 2
 
 
+async def test_every_part_of_a_live_stream_allows_any_origin(live_rig: _LiveRig) -> None:
+    """A Cast receiver fetches the parts from the web page of its app."""
+    rig = live_rig
+    streamdetails = rig.rig.queue_item.streamdetails
+    assert streamdetails is not None
+    streamdetails.allow_seek = False
+
+    parts = [await _fetch_item(rig, part) for part in ("index.m3u8", "init.mp4", "0.m4s")]
+
+    assert all(part.headers["Access-Control-Allow-Origin"] == "*" for part in parts)
+
+
 async def test_a_live_stream_starts_with_its_playlist(live_rig: _LiveRig) -> None:
     """A probe starts nothing, and a part of a stream that is not there is a 404."""
     rig = live_rig

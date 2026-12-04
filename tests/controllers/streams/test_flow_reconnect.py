@@ -177,11 +177,12 @@ async def test_a_flow_stream_records_every_byte_it_sends_its_player(
     ("stream_url", "expected_call"),
     [
         ("http://192.168.1.10:8097/flow/session-1/queue-1/item-1/player-1.flac", True),
+        ("http://192.168.1.10:8097/flow/session-1/queue-1/item-1/player-1.flac/index.m3u8", True),
         ("http://192.168.1.10:8097/single/session-1/queue-1/item-1/player-1.flac", False),
         ("http://192.168.1.99:8097/flow/session-1/queue-1/item-1/player-1.flac", False),
         ("http://192.168.1.10:8097/flow/session-1/queue-1.flac", False),
     ],
-    ids=["flow", "single_item", "another_server", "not_a_flow_url"],
+    ids=["flow", "flow_as_hls", "single_item", "another_server", "not_a_flow_url"],
 )
 def test_a_lost_stream_url_restarts_the_queue_of_its_flow_session(
     stream_url: str, expected_call: bool

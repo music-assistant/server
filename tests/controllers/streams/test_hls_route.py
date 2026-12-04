@@ -332,6 +332,16 @@ async def test_a_player_fetches_the_playlist_the_init_segment_and_the_segments()
     assert rig.ctrl._active_output_streams == 0
 
 
+async def test_every_part_allows_any_origin() -> None:
+    """A Cast receiver fetches the parts from the web page of its app."""
+    rig = await _hls_rig()
+
+    parts = [await _fetch(rig.ctrl, part) for part in ("index.m3u8", "init.mp4", "0.m4s")]
+
+    assert all(part.headers["Access-Control-Allow-Origin"] == "*" for part in parts)
+    await _release(rig.ctrl)
+
+
 async def test_a_probe_of_a_segment_gets_no_audio() -> None:
     """A HEAD request for a segment is answered without an encode."""
     rig = await _hls_rig()

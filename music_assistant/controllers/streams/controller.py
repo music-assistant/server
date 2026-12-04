@@ -210,10 +210,12 @@ _DELIVERY_CODECS: dict[Delivery, tuple[ContentType, ...]] = {
     Delivery.HLS: HLS_CODECS,
 }
 
-# the headers of every part of an HLS stream, which has a length of its own
+# the headers of every part of an HLS stream, which has a length of its own. A Cast receiver
+# fetches the parts from the web page of its app, which only reads what allows its origin
 _HLS_HEADERS = {
     "Server": DEFAULT_STREAM_HEADERS["Server"],
     "Cache-Control": "no-cache",
+    "Access-Control-Allow-Origin": "*",
 }
 
 # the parts of the HLS stream of an item: its playlist, its init segment and its segments
@@ -1046,8 +1048,11 @@ class StreamsController(CoreController):
         flow_url_prefix = f"{self.base_url}/flow/"
         if not stream_url.startswith(flow_url_prefix):
             return False
-        # <session_id>/<queue_id>/<queue_item_id>/<player_id>.<fmt>
-        url_parts = stream_url.removeprefix(flow_url_prefix).split("/")
+        # <session_id>/<queue_id>/<queue_item_id>/<player_id>.<fmt>, with the playlist of an
+        # HLS stream under it
+        url_parts = (
+            stream_url.removeprefix(flow_url_prefix).removesuffix(f"/{PLAYLIST_NAME}").split("/")
+        )
         if len(url_parts) != 4:
             return False
         session_id, queue_id = url_parts[:2]
