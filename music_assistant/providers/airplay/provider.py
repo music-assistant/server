@@ -244,8 +244,14 @@ class AirPlayProvider(PlayerProvider):
             case AirPlayRemoteCommand.PAUSE:
                 if player.playback_state == PlaybackState.PLAYING:
                     self.mass.create_task(self.mass.players.cmd_pause(player_id))
-            case AirPlayRemoteCommand.PLAY_PAUSE:
-                if not stream_starting:
+            case AirPlayRemoteCommand.PLAY_PAUSE if not stream_starting:
+                if (
+                    player.playback_state == PlaybackState.PLAYING
+                    and AirPlayRemoteCommand.STOP in self.get_remote_controls(player)
+                ):
+                    # what plays cannot be paused, so the toggle stops it, as in the web UI
+                    self.mass.create_task(self.mass.players.cmd_stop(player_id))
+                else:
                     self.mass.create_task(self.mass.players.cmd_play_pause(player_id))
             case AirPlayRemoteCommand.STOP:
                 # nor a stop: it can echo the stop of the stream that came before

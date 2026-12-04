@@ -1071,8 +1071,13 @@ class AirPlayStream:
         controls = ",".join(prov.get_remote_controls(self.player))
         if controls == self._remote_controls:
             return
+        # taken before the write, so updates that arrive meanwhile do not send it again
         self._remote_controls = controls
-        await self.send_cli_command(f"CONTROLS={controls}")
+        if not await self.send_cli_command(f"CONTROLS={controls}") and (
+            self._remote_controls == controls
+        ):
+            # not delivered: the next update sends it again
+            self._remote_controls = None
 
     def handle_stream_loss(self, *, rejoin: bool = True) -> bool:
         """

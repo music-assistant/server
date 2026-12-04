@@ -553,23 +553,26 @@ def supported_remote_commands(
     """
     Return the transport commands a receiver can offer for what plays.
 
-    A queue, or playback that is not known, gets them all and a source what it supports.
-    Where what plays cannot be paused, stop takes the place of pause: a receiver shows one
-    of the two.
+    A queue offers them all, seek only within an item with a known length, and a source what
+    it supports. Where what plays cannot be paused, stop takes the place of pause: a receiver
+    shows one of the two.
 
-    :param playing: The queue that plays, else the source that plays.
+    :param playing: The queue that plays, else the source that plays; None when that is not
+        known, which offers what a queue does.
     :param media: The media that plays.
     """
     # radio has nothing to resume where it was paused
     radio = media is not None and media.media_type == MediaType.RADIO
     if not isinstance(playing, PlayerSource):
-        return [
+        commands = [
             AirPlayRemoteCommand.PLAY,
             AirPlayRemoteCommand.STOP if radio else AirPlayRemoteCommand.PAUSE,
             AirPlayRemoteCommand.NEXT,
             AirPlayRemoteCommand.PREVIOUS,
-            AirPlayRemoteCommand.SEEK,
         ]
+        if media is None or media.duration:
+            commands.append(AirPlayRemoteCommand.SEEK)
+        return commands
     can_pause = playing.can_play_pause and not radio
     supported = {
         # a stopped player starts a source that cannot pause again, unless only its device can

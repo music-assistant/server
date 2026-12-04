@@ -476,7 +476,7 @@ def test_a_homepod_of_a_pair_that_an_apple_tv_uses_belongs_to_its_set() -> None:
     assert parse_set_membership(record) == SetMembership(_SET_ID, 1, 3, "Study")
 
 
-_TRACK = PlayerMedia(uri="library://track/1", media_type=MediaType.TRACK)
+_TRACK = PlayerMedia(uri="library://track/1", media_type=MediaType.TRACK, duration=180)
 _RADIO = PlayerMedia(uri="library://radio/1", media_type=MediaType.RADIO)
 _ALL_COMMANDS = [
     AirPlayRemoteCommand.PLAY,
@@ -494,22 +494,26 @@ _ALL_COMMANDS = [
         (None, None, _ALL_COMMANDS),
         (
             MagicMock(spec=PlayerQueue),
+            PlayerMedia(uri="library://track/2", media_type=MediaType.TRACK),
+            _ALL_COMMANDS[:-1],
+        ),
+        (
+            MagicMock(spec=PlayerQueue),
             _RADIO,
             [
                 AirPlayRemoteCommand.PLAY,
                 AirPlayRemoteCommand.STOP,
                 AirPlayRemoteCommand.NEXT,
                 AirPlayRemoteCommand.PREVIOUS,
-                AirPlayRemoteCommand.SEEK,
             ],
         ),
     ],
-    ids=["queue", "nothing_known", "radio_in_a_queue"],
+    ids=["queue", "nothing_known", "track_of_unknown_length", "radio_in_a_queue"],
 )
 def test_a_queue_offers_every_command(
     playing: PlayerQueue | None, media: PlayerMedia | None, commands: list[AirPlayRemoteCommand]
 ) -> None:
-    """A queue can do everything, but radio is stopped instead of paused."""
+    """A queue can do everything, seek only within a known length, and radio stops."""
     assert supported_remote_commands(playing, media) == commands
 
 

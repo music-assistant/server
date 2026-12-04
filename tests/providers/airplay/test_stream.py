@@ -1060,6 +1060,25 @@ async def test_remote_controls_are_sent_when_they_change() -> None:
     ]
 
 
+@pytest.mark.asyncio
+async def test_remote_controls_that_did_not_arrive_are_sent_again() -> None:
+    """A list the binary did not take goes out again with the next update."""
+    player = _make_player()
+    player.provider.get_remote_controls.return_value = [
+        AirPlayRemoteCommand.PLAY,
+        AirPlayRemoteCommand.STOP,
+    ]
+    stream = AirPlayStream(player)
+
+    with patch.object(
+        stream, "send_cli_command", new_callable=AsyncMock, side_effect=[False, True, True]
+    ) as send_command:
+        for _ in range(3):
+            await stream.send_remote_controls()
+
+    assert send_command.await_args_list == [call("CONTROLS=play,stop")] * 2
+
+
 def test_command_pipe_paths_are_unique_per_stream() -> None:
     """A stopped stream cannot remove a replacement stream's command pipe."""
     player = _make_player()

@@ -1604,6 +1604,36 @@ def test_remote_stop_stops_the_player() -> None:
     cast("MagicMock", prov.mass).players.cmd_stop.assert_called_once_with("plc43875e9e53a")
 
 
+@pytest.mark.parametrize(
+    ("offered", "state", "command"),
+    [
+        (AirPlayRemoteCommand.STOP, PlaybackState.PLAYING, "cmd_stop"),
+        (AirPlayRemoteCommand.PAUSE, PlaybackState.PLAYING, "cmd_play_pause"),
+        (AirPlayRemoteCommand.STOP, PlaybackState.PAUSED, "cmd_play_pause"),
+    ],
+    ids=["cannot_pause", "can_pause", "paused"],
+)
+def test_remote_toggle_stops_what_cannot_be_paused(
+    offered: AirPlayRemoteCommand, state: PlaybackState, command: str
+) -> None:
+    """The play/pause toggle of the receiver stops what plays when that cannot be paused."""
+    prov, airplay_player = _remote_command_player(None)
+    airplay_player.stream.start_pending = False
+    airplay_player.playback_state = state
+
+    with patch.object(
+        prov, "get_remote_controls", return_value=[AirPlayRemoteCommand.PLAY, offered]
+    ):
+        prov.handle_remote_command(airplay_player, AirPlayRemoteCommand.PLAY_PAUSE)
+
+    players = cast("MagicMock", prov.mass).players
+    for player_command in ("cmd_stop", "cmd_play_pause"):
+        if player_command == command:
+            getattr(players, player_command).assert_called_once_with("plc43875e9e53a")
+        else:
+            getattr(players, player_command).assert_not_called()
+
+
 def test_remote_stop_while_the_own_stream_starts_is_ignored() -> None:
     """A stop while the stream of Music Assistant starts can be an echo of the stop before it."""
     prov, airplay_player = _remote_command_player(None)
@@ -1661,7 +1691,6 @@ def test_a_speaker_offers_the_commands_of_its_set() -> None:
         AirPlayRemoteCommand.STOP,
         AirPlayRemoteCommand.NEXT,
         AirPlayRemoteCommand.PREVIOUS,
-        AirPlayRemoteCommand.SEEK,
     ]
 
 
