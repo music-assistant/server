@@ -5592,12 +5592,14 @@ class StreamsAudio:
                 last_audio_error = err
                 self.logger.warning("%s", err)
             except MediaNotFoundError as err:
-                self.logger.warning("%s", err)
-                # another account of the same service may simply lack the item
                 if provider.instance_id == mapping.provider_instance:
+                    self.logger.warning("%s", err)
                     self.mass.create_task(
                         self.mass.music.mark_provider_mapping_unavailable(media_item, mapping)
                     )
+                else:
+                    # another account of the same service may simply lack the item
+                    self.logger.debug("%s", err)
             except (RateLimited, RetriesExhausted) as err:
                 # the provider asked us to back off, the item may well play once it clears
                 temporary_error = err
@@ -7075,7 +7077,7 @@ class StreamsAudio:
                     media_playlist_url = substream.path
                     streamdetails.data["hls_media_playlist_url"] = media_playlist_url
                 except Exception as err:  # noqa: BLE001 - metadata polling must never break playback
-                    self.logger.warning(
+                    self.logger.debug(
                         "Failed to resolve HLS substream for metadata monitoring: %s", err
                     )
                     return

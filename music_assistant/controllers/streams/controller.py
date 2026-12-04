@@ -1388,15 +1388,12 @@ class StreamsController(CoreController):
                         queue_item=queue_item
                     )
                 except Exception as e:  # noqa: BLE001 - provider code, any failure is answered as not found
-                    self.logger.error(
-                        "Failed to get streamdetails for QueueItem %s: %s", queue_item_id, e
-                    )
                     # a source capacity miss, a radio station refusing us or a provider
                     # asking us to back off is transient, the item itself is fine.
                     # neither is a HEAD probe a playback attempt: renderers probe
                     # speculatively (Sonos at every track boundary), so one transient
                     # error there must not condemn an item the following GET can play
-                    if request.method == "GET" and not isinstance(
+                    transient = isinstance(
                         e,
                         (
                             ProviderStreamLimitError,
@@ -1404,7 +1401,20 @@ class StreamsController(CoreController):
                             ResourceTemporarilyUnavailable,
                             RetriesExhausted,
                         ),
-                    ):
+                    )
+                    if request.method != "GET":
+                        log_level = logging.DEBUG
+                    elif transient:
+                        log_level = logging.WARNING
+                    else:
+                        log_level = logging.ERROR
+                    self.logger.log(
+                        log_level,
+                        "Failed to get streamdetails for QueueItem %s: %s",
+                        queue_item_id,
+                        e,
+                    )
+                    if request.method == "GET" and not transient:
                         queue_item.available = False
                     raise web.HTTPNotFound(
                         reason=f"No streamdetails for Queue item: {queue_item_id}"
