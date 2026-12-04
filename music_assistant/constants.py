@@ -754,7 +754,8 @@ CONF_ENTRY_CROSSFADE_DIFFERENT_SAMPLE_RATES = ConfigEntry(
     advanced=True,
     requires_reload=True,
     depends_on=CONF_PLAYBACK_METHOD,
-    depends_on_value_not=PlaybackMethod.CONTINUOUS.value,
+    # the player queue is the one playback method that mixes item streams into each other
+    depends_on_value=PlaybackMethod.PLAYER_QUEUE.value,
 )
 
 CONF_ENTRY_WARN_PREVIEW = ConfigEntry(
