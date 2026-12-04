@@ -33,10 +33,12 @@ _MAX_REPORTED_LOCATIONS: Final[int] = 10
 
 class LoopWatchdog:
     """
-    Name the provider or module that holds the event loop longer than a threshold.
+    Name the provider or module whose callback holds the event loop longer than a threshold.
 
-    The first stall at a location is logged as a warning, a repeat at debug level. The diagnostics
-    report counts the stalls per provider or module.
+    A stall counts only when one callback is seen holding the loop for the threshold; a delay that
+    several callbacks add up to is put on none of them. The first stall at a location is logged
+    as a warning, a repeat at debug level. The diagnostics report counts the stalls per provider
+    or module.
     """
 
     def __init__(self, mass: MusicAssistant, interval: float = 0.1, threshold: float = 0.5) -> None:
@@ -45,7 +47,8 @@ class LoopWatchdog:
 
         :param mass: The Music Assistant server, whose event loop it watches.
         :param interval: Seconds between two checks of the event loop.
-        :param threshold: Seconds the event loop may be held before that counts as a stall.
+        :param threshold: Seconds one callback must be seen holding the event loop before that
+            counts as a stall.
         """
         self._mass = mass
         self._interval = interval
@@ -54,9 +57,6 @@ class LoopWatchdog:
         # When the next heartbeat is due, by the monotonic clock. The heartbeat on the event
         # loop sets it, the watchdog thread reads it.
         self._due = 0.0
-        # The site of the stall that held up the heartbeat due at that time. The watchdog
-        # thread sets it, the heartbeat reads it.
-        self._sample: tuple[float, _StallSite] | None = None
         self._timer: asyncio.TimerHandle | None = None
         self._thread: threading.Thread | None = None
         self._stopped = threading.Event()
@@ -86,27 +86,32 @@ class LoopWatchdog:
             self._unregister_diagnostics()
 
     def _beat(self) -> None:
-        """Note that the event loop is free, and record the stall that held up this heartbeat."""
-        due, now = self._due, time.monotonic()
-        self._due = now + self._interval
+        """Note that the event loop is free and schedule the next heartbeat."""
+        self._due = time.monotonic() + self._interval
         self._timer = self._mass.loop.call_later(self._interval, self._beat)
-        sample = self._sample
-        if now - due > self._threshold and sample is not None and sample[0] == due:
-            self._record(round((now - due) * 1000), sample[1])
 
     def _watch(self) -> None:
-        """Sample the stack of the event loop thread while a heartbeat is overdue."""
-        # one interval before the threshold, so a stall that reaches it is sampled while the
-        # same code still holds the loop
-        sample_after = self._threshold - self._interval
-        sampled_due: float | None = None
+        """Follow the callback that holds the event loop while a heartbeat is overdue."""
+        held: _HeldCallback | None = None
         while not self._stopped.wait(self._interval):
-            due = self._due
-            if due == sampled_due or time.monotonic() - due <= sample_after:
+            now = time.monotonic()
+            seen = (
+                _find_callback(sys._current_frames().get(self._mass.loop_thread_id), now)
+                if now - self._due > self._interval
+                else None
+            )
+            if held is not None and seen is not None and seen.runner is held.runner:
+                held.last_seen = now
                 continue
-            sampled_due = due
-            if site := _find_stall_site(sys._current_frames().get(self._mass.loop_thread_id)):
-                self._sample = (due, site)
+            # the callback ended, or another one runs: only a proven hold of the loop counts
+            if (
+                held is not None
+                and (held_for := held.last_seen - held.first_seen) >= self._threshold
+            ):
+                self._mass.loop.call_soon_threadsafe(
+                    self._record, round(held_for * 1000), held.site
+                )
+            held = seen
 
     def _record(self, stall_ms: int, site: _StallSite) -> None:
         """Count a stall of the event loop and log it, as a warning the first time at its location."""
@@ -179,6 +184,18 @@ class _StallSite:
 
 
 @dataclass(slots=True)
+class _HeldCallback:
+    """A run of a callback the watchdog thread saw holding the event loop."""
+
+    # The frame in which the loop runs the callback, which identifies this run: held here, it
+    # cannot be freed and its memory reused for the frame of a later run.
+    runner: FrameType
+    site: _StallSite
+    first_seen: float
+    last_seen: float
+
+
+@dataclass(slots=True)
 class _ModuleStalls:
     """The stalls of the event loop put on one provider or module."""
 
@@ -188,17 +205,13 @@ class _ModuleStalls:
     locations: Counter[str] = field(default_factory=Counter)
 
 
-def _find_stall_site(frame: FrameType | None) -> _StallSite | None:
+def _find_callback(frame: FrameType | None, seen_at: float) -> _HeldCallback | None:
     """
-    Return where the event loop is held, from the current frame of its thread.
-
-    That is the innermost frame of a provider, so a provider is held to account for the
-    requirements it calls; the innermost frame is added when it is not the provider's code.
-    Without one it is the innermost frame of the server's own code, and without that the
-    innermost frame of the callback the loop runs.
+    Return the callback the event loop runs, from the current frame of its thread.
 
     :param frame: The current frame of the event loop thread, None when it has none.
-    :return: The site, None when the loop runs no callback, such as while it waits for events.
+    :param seen_at: When the frame was taken, by the monotonic clock.
+    :return: The callback, None when the loop runs none, such as while it waits for events.
     """
     callback_frames: list[FrameType] = []
     while frame is not None and frame.f_code is not _CALLBACK_RUNNER:
@@ -206,6 +219,20 @@ def _find_stall_site(frame: FrameType | None) -> _StallSite | None:
         frame = frame.f_back
     if frame is None or not callback_frames:
         return None
+    return _HeldCallback(frame, _find_stall_site(callback_frames), seen_at, seen_at)
+
+
+def _find_stall_site(callback_frames: list[FrameType]) -> _StallSite:
+    """
+    Return where a callback holds the event loop.
+
+    That is the innermost frame of a provider, so a provider is held to account for the
+    requirements it calls; the innermost frame is added when it is not the provider's code.
+    Without one it is the innermost frame of the server's own code, and without that the
+    innermost frame of the callback.
+
+    :param callback_frames: The frames of the callback, the innermost first.
+    """
     for callback_frame in callback_frames:
         module = _module_name(callback_frame)
         if module.startswith(f"{_PROVIDERS_PACKAGE}."):

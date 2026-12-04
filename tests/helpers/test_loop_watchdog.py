@@ -22,13 +22,16 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable, Iterator
     from pathlib import Path
 
-# Small values keep the tests fast; a hold of the loop is well past the threshold, so the
-# watchdog thread has several chances to sample it.
+# Small values keep the tests fast. The thread sees a hold of the loop for up to four intervals
+# less than it lasts, so a hold is that much past the threshold with room to spare.
 INTERVAL = 0.03
 THRESHOLD = 0.15
-HOLD_SECONDS = 0.35
+HOLD_SECONDS = 0.4
+# well below the threshold, while 20 of them back to back are far above it
+SHORT_HOLD_SECONDS = 0.04
 
 PROVIDER_PACKAGE = "music_assistant.providers.fake_stall"
+OTHER_PROVIDER_PACKAGE = "music_assistant.providers.fake_stall_other"
 CORE_MODULE = "music_assistant.fake_stall_core"
 REQUIREMENT_MODULE = "fake_stall_requirement"
 # a requirement does the actual work, the provider and core modules call it
@@ -57,38 +60,43 @@ INSIDE_REQUIREMENT = f"inside {REQUIREMENT_MODULE}:5 in crunch"
 @pytest.fixture
 def fake_modules(tmp_path: Path) -> Iterator[SimpleNamespace]:
     """
-    Import a fake provider, a fake core module and a fake requirement they both call.
+    Import two fake providers, a fake core module and a fake requirement they all call.
 
     :param tmp_path: Temporary directory for the source files.
     """
-    provider_dir = tmp_path / "fake_stall"
-    (provider_dir / "sub").mkdir(parents=True)
-    (provider_dir / "__init__.py").write_text("")
-    (provider_dir / "sub" / "__init__.py").write_text("")
-    (provider_dir / "sub" / "work.py").write_text(CALLER_SOURCE)
+    for package in (PROVIDER_PACKAGE, OTHER_PROVIDER_PACKAGE):
+        provider_dir = tmp_path / package.rsplit(".", 1)[1]
+        (provider_dir / "sub").mkdir(parents=True)
+        (provider_dir / "__init__.py").write_text("")
+        (provider_dir / "sub" / "__init__.py").write_text("")
+        (provider_dir / "sub" / "work.py").write_text(CALLER_SOURCE)
+        _import_from(package, provider_dir / "__init__.py", package=True)
     (tmp_path / "core_work.py").write_text(CALLER_SOURCE)
     (tmp_path / "requirement.py").write_text(REQUIREMENT_SOURCE)
-    _import_from(PROVIDER_PACKAGE, provider_dir / "__init__.py", package=True)
     try:
         yield SimpleNamespace(
             provider=importlib.import_module(f"{PROVIDER_PACKAGE}.sub.work"),
+            other_provider=importlib.import_module(f"{OTHER_PROVIDER_PACKAGE}.sub.work"),
             core=_import_from(CORE_MODULE, tmp_path / "core_work.py"),
             requirement=_import_from(REQUIREMENT_MODULE, tmp_path / "requirement.py"),
         )
     finally:
         for name in list(sys.modules):
-            if name in (CORE_MODULE, REQUIREMENT_MODULE) or name.startswith(PROVIDER_PACKAGE):
+            if name in (CORE_MODULE, REQUIREMENT_MODULE) or name.startswith(
+                (PROVIDER_PACKAGE, OTHER_PROVIDER_PACKAGE)
+            ):
                 del sys.modules[name]
 
 
 @pytest.fixture
 async def fake_mass() -> MagicMock:
-    """Return a server on the event loop of the test, which knows the fake provider."""
+    """Return a server on the event loop of the test, which knows the fake providers."""
     mass = MagicMock()
     mass.loop = asyncio.get_running_loop()
     mass.loop_thread_id = threading.get_ident()
     mass.get_provider_manifest.side_effect = {
-        "fake_stall": SimpleNamespace(name="Fake Stall")
+        "fake_stall": SimpleNamespace(name="Fake Stall"),
+        "fake_stall_other": SimpleNamespace(name="Other Stall"),
     }.__getitem__
     return mass
 
@@ -117,8 +125,8 @@ async def watchdog(fake_mass: MagicMock) -> AsyncIterator[LoopWatchdog]:
         ("sleep", "sub/work.py:2 in hold_loop"),
     ],
 )
-@pytest.mark.usefixtures("watchdog")
 async def test_names_the_provider_that_holds_the_loop(
+    watchdog: LoopWatchdog,
     fake_modules: SimpleNamespace,
     caplog: pytest.LogCaptureFixture,
     work: str,
@@ -126,7 +134,7 @@ async def test_names_the_provider_that_holds_the_loop(
 ) -> None:
     """A provider is named for the work of the code it calls, at its own file and line."""
     crunch = fake_modules.requirement.crunch if work == "requirement" else time.sleep
-    await _hold(lambda: fake_modules.provider.hold_loop(crunch, HOLD_SECONDS))
+    await _hold(watchdog, lambda: fake_modules.provider.hold_loop(crunch, HOLD_SECONDS))
 
     (record,) = _stall_records(caplog, location)
     assert record.levelno == logging.WARNING
@@ -146,8 +154,8 @@ async def test_names_the_provider_that_holds_the_loop(
         ("requirement", REQUIREMENT_MODULE, "requirement.py:5 in crunch"),
     ],
 )
-@pytest.mark.usefixtures("watchdog")
 async def test_names_the_module_outside_providers(
+    watchdog: LoopWatchdog,
     fake_modules: SimpleNamespace,
     caplog: pytest.LogCaptureFixture,
     caller: str,
@@ -157,10 +165,11 @@ async def test_names_the_module_outside_providers(
     """Code outside the providers is named by its module, without a call to report it."""
     if caller == "core":
         await _hold(
-            lambda: fake_modules.core.hold_loop(fake_modules.requirement.crunch, HOLD_SECONDS)
+            watchdog,
+            lambda: fake_modules.core.hold_loop(fake_modules.requirement.crunch, HOLD_SECONDS),
         )
     else:
-        await _hold(lambda: fake_modules.requirement.crunch(HOLD_SECONDS))
+        await _hold(watchdog, lambda: fake_modules.requirement.crunch(HOLD_SECONDS))
 
     (record,) = _stall_records(caplog, location)
     assert record.levelno == logging.WARNING
@@ -171,17 +180,17 @@ async def test_names_the_module_outside_providers(
     )
 
 
-@pytest.mark.usefixtures("watchdog")
 async def test_warns_once_per_location(
+    watchdog: LoopWatchdog,
     fake_modules: SimpleNamespace,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """A repeat at the same location is logged at debug level, another location warns again."""
     caplog.set_level(logging.DEBUG, logger=LOGGER.name)
     provider, crunch = fake_modules.provider, fake_modules.requirement.crunch
-    await _hold(lambda: provider.hold_loop(crunch, HOLD_SECONDS))
-    await _hold(lambda: provider.hold_loop(crunch, HOLD_SECONDS))
-    await _hold(lambda: provider.hold_loop_elsewhere(crunch, HOLD_SECONDS))
+    await _hold(watchdog, lambda: provider.hold_loop(crunch, HOLD_SECONDS))
+    await _hold(watchdog, lambda: provider.hold_loop(crunch, HOLD_SECONDS))
+    await _hold(watchdog, lambda: provider.hold_loop_elsewhere(crunch, HOLD_SECONDS))
 
     assert [
         record.levelno
@@ -198,8 +207,8 @@ async def test_warns_once_per_location(
     ] == [logging.WARNING]
 
 
-@pytest.mark.usefixtures("watchdog")
 async def test_diagnostics_count_the_stalls(
+    watchdog: LoopWatchdog,
     fake_modules: SimpleNamespace,
     fake_mass: MagicMock,
     caplog: pytest.LogCaptureFixture,
@@ -207,10 +216,10 @@ async def test_diagnostics_count_the_stalls(
     """The diagnostics count the stalls per provider or module, with the longest and the locations."""
     caplog.set_level(logging.DEBUG, logger=LOGGER.name)
     provider, crunch = fake_modules.provider, fake_modules.requirement.crunch
-    await _hold(lambda: provider.hold_loop(crunch, HOLD_SECONDS))
-    await _hold(lambda: provider.hold_loop(crunch, HOLD_SECONDS))
-    await _hold(lambda: provider.hold_loop_elsewhere(crunch, HOLD_SECONDS))
-    await _hold(lambda: fake_modules.core.hold_loop(crunch, HOLD_SECONDS))
+    await _hold(watchdog, lambda: provider.hold_loop(crunch, HOLD_SECONDS))
+    await _hold(watchdog, lambda: provider.hold_loop(crunch, HOLD_SECONDS))
+    await _hold(watchdog, lambda: provider.hold_loop_elsewhere(crunch, HOLD_SECONDS))
+    await _hold(watchdog, lambda: fake_modules.core.hold_loop(crunch, HOLD_SECONDS))
 
     name, get_diagnostics = fake_mass.diagnostics.register_section.call_args.args
     assert name == "core.loop_watchdog"
@@ -237,6 +246,32 @@ async def test_diagnostics_count_the_stalls(
     assert next(iter(diagnostics["stalls"])) == PROVIDER_PACKAGE
 
 
+@pytest.mark.usefixtures("watchdog")
+async def test_blames_nobody_for_many_short_callbacks(
+    fake_modules: SimpleNamespace,
+    fake_mass: MagicMock,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A delay that many short callbacks of different providers add up to is put on none of them."""
+    loop = asyncio.get_running_loop()
+    providers = (fake_modules.provider, fake_modules.other_provider)
+    for index in range(20):
+        loop.call_soon(
+            providers[index % 2].hold_loop, fake_modules.requirement.crunch, SHORT_HOLD_SECONDS
+        )
+    # the callbacks run back to back before this task resumes, so the heartbeat waits for all
+    await asyncio.sleep(0)
+    await asyncio.sleep(INTERVAL * 5)
+
+    assert [
+        record.getMessage()
+        for record in caplog.records
+        if record.name == LOGGER.name and record.levelno > logging.DEBUG
+    ] == []
+    _, get_diagnostics = fake_mass.diagnostics.register_section.call_args.args
+    assert get_diagnostics()["stalls"] == {}
+
+
 async def test_stop_ends_the_thread(watchdog: LoopWatchdog, fake_mass: MagicMock) -> None:
     """Stopping ends the watchdog thread, which never keeps the process alive meanwhile."""
     thread = watchdog._thread
@@ -254,15 +289,28 @@ async def test_stop_ends_the_thread(watchdog: LoopWatchdog, fake_mass: MagicMock
     watchdog.stop()
 
 
-async def _hold(hold_loop: Callable[[], Any]) -> None:
+async def _hold(watchdog: LoopWatchdog, hold_loop: Callable[[], Any]) -> None:
     """
-    Hold the event loop with a call, and let the heartbeat it held up run.
+    Hold the event loop with a call, and wait until the watchdog recorded that.
 
+    :param watchdog: The watchdog that watches the event loop.
     :param hold_loop: The call that holds the event loop.
     """
+    recorded = _count_stalls(watchdog)
     hold_loop()
-    # the overdue heartbeat is due before this sleep ends, so it runs first
-    await asyncio.sleep(INTERVAL)
+    # the thread records the hold once it sees the callback end
+    async with asyncio.timeout(5):
+        while _count_stalls(watchdog) == recorded:
+            await asyncio.sleep(INTERVAL)
+
+
+def _count_stalls(watchdog: LoopWatchdog) -> int:
+    """
+    Return how many stalls the watchdog recorded.
+
+    :param watchdog: The watchdog.
+    """
+    return sum(stalls.count for stalls in watchdog._stalls.values())
 
 
 def _stall_records(caplog: pytest.LogCaptureFixture, location: str) -> list[logging.LogRecord]:
