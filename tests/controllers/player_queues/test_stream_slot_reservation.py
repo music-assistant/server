@@ -29,12 +29,10 @@ from music_assistant_models.streamdetails import StreamDetails
 import music_assistant.controllers.streams.audio as audio_mod
 import music_assistant.models.music_provider as music_provider_mod
 from music_assistant.controllers.webserver.helpers.auth_middleware import set_current_user
-from music_assistant.helpers.provider_access import PlaybackSources
 from music_assistant.models.music_provider import (
     ProviderStreamHeldError,
     ProviderStreamLimitError,
 )
-from tests.common import virtual_loop_clock
 from tests.controllers.streams.stream_slot_rig import (
     INSTANCE,
     OTHER_QUEUE_ID,
@@ -66,23 +64,10 @@ THIRD_QUEUE_ID = "queue_c"
 
 
 @pytest.fixture
-async def rig(
-    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
-) -> AsyncGenerator[SlotRig]:
-    """
-    Build the rig with every music source open to the queue's playback.
-
-    The test runs on a clock that moves only while the event loop has nothing to do, so a wait
-    ends only once the test itself waits, however busy the machine is.
-    """
-    monkeypatch.setattr(
-        audio_mod, "playback_sources", AsyncMock(return_value=PlaybackSources(None, []))
-    )
-    with virtual_loop_clock():
-        rig = SlotRig(getattr(request, "param", SingleStreamProvider))
-        rig.mass.providers = [rig.provider]
-        yield rig
-        await rig.close()
+def rig(rig: SlotRig) -> SlotRig:
+    """Return the shared rig with its provider listed among the server's providers."""
+    rig.mass.providers = [rig.provider]
+    return rig
 
 
 async def _turns() -> None:
