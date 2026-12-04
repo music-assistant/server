@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import math
 import struct
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
@@ -210,7 +211,9 @@ class _PacedEncodes:
     source does.
     """
 
-    def __init__(self, hls: HlsStream, fragment: bytes, delivered: float) -> None:
+    def __init__(
+        self, hls: HlsStream, fragment: bytes, delivered: float, length: float | None = None
+    ) -> None:
         """
         Initialize instance.
 
@@ -218,9 +221,11 @@ class _PacedEncodes:
         :param fragment: The fragment that every segment is.
         :param delivered: The second up to where the source delivered the audio now. It
             delivers a second for every second from here on.
+        :param length: Seconds of audio the source has, None for the declared length.
         """
         self._hls = hls
         self._fragment = fragment
+        self._length = hls.frames / hls.output_format.sample_rate if length is None else length
         # the moment the source delivered audio up to a second, at playback pace from there
         self._delivered = (asyncio.get_running_loop().time(), delivered)
         # the segment every encode that was opened starts with
@@ -241,11 +246,16 @@ class _PacedEncodes:
             self._delivered = (now + SOURCE_OPENS, reads_from + SOURCE_BURST)
         return self._encode(index)
 
+    def read_out(self) -> bool:
+        """Return whether the source delivered all of its audio."""
+        since, second = self._delivered
+        return second + max(asyncio.get_running_loop().time() - since, 0) >= self._length
+
     async def _encode(self, index: int) -> AsyncGenerator[bytes]:
         loop = asyncio.get_running_loop()
         seconds = self._hls.segment_seconds
-        length = self._hls.frames / self._hls.output_format.sample_rate
-        for segment in range(index, self._hls.segment_count):
+        length = self._length
+        for segment in range(index, math.ceil(length / seconds)):
             since, second = self._delivered
             needed = min((segment + 1) * seconds, length) + 1
             await asyncio.sleep(max(since + max(needed - second, 0) - loop.time(), 0))
@@ -301,6 +311,28 @@ async def _play_from(
         needed = plays_from + index * seconds - position
         late.append(round(loop.time() - max(asked, needed), 6))
     return took, late
+
+
+async def _fetch_listed(
+    hls: HlsStream, open_encode: Callable[[int, Callable[[], bool]], AsyncGenerator[bytes]]
+) -> list[tuple[float, float]]:
+    """
+    Let a speaker fetch every listed segment of a stream from its start, as a Sonos speaker does.
+
+    :param hls: The HLS stream.
+    :param open_encode: Opens the encodes of the stream.
+    :return: For each listed segment the moment the speaker asked for it, and the moment it
+        got it.
+    """
+    loop = asyncio.get_running_loop()
+    times = []
+    for index in range(hls.segment_count):
+        if index:
+            await asyncio.sleep(SONOS_NEXT_REQUEST)
+        asked = loop.time()
+        assert await hls.segment(index, open_encode, _connected) is not None
+        times.append((asked, loop.time()))
+    return times
 
 
 def _hls(
@@ -912,3 +944,59 @@ async def test_a_player_that_leaves_while_the_segment_in_hand_is_made_gets_its_o
     assert following is not None
     assert answered_after == 0
     assert encodes.opened == [0, 10]
+
+
+@pytest.mark.parametrize("realtime", [True, False], ids=["2-second segments", "10-second segments"])
+async def test_listed_segments_past_the_audio_are_answered_at_once(
+    realtime: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    A track that ends short of its declared length (a mix into the next) holds back no silence.
+
+    A Sonos speaker asks for the next item only once it has every listed segment, so it gets
+    them as soon as the audio ends, and the segments with audio at the pace of the allowance.
+    """
+    _, fragment = await encode_silence(FLAC_16)
+    _pace_on_the_loop_clock(monkeypatch)
+    hls = _hls(60, head_start=REALTIME_HEAD_START, realtime=realtime)
+    # the player fetches the init segment first, which encodes the silence of the end segments
+    await hls.init_segment()
+    with virtual_loop_clock():
+        encodes = _PacedEncodes(hls, fragment, 60, length=30.25)
+        times = await _fetch_listed(hls, encodes)
+        await _close(hls)
+
+    seconds = hls.segment_seconds
+    audio_end = math.ceil(30.25 / seconds)
+    assert hls.audio_end == audio_end
+    first_request = times[0][0]
+    for index, (asked, answered) in enumerate(times[:audio_end]):
+        allowed = ((index + 1) * seconds - REALTIME_HEAD_START) / 1.1
+        held = max(allowed - (asked - first_request), 0)
+        assert answered - asked == pytest.approx(held, abs=1e-6)
+    assert [answered - asked for asked, answered in times[audio_end:]] == pytest.approx(
+        [0] * (hls.segment_count - audio_end), abs=1e-6
+    )
+    assert encodes.opened == [0]
+
+
+async def test_listed_segments_past_the_audio_of_a_source_at_playback_pace_are_answered_at_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The source is read out with the last segment that has audio, and the rest follows."""
+    _, fragment = await encode_silence(FLAC_16)
+    _pace_on_the_loop_clock(monkeypatch)
+    hls = HlsStream(
+        PCM_16, FLAC_16, 60 * 44100, REALTIME_HEAD_START, lambda: encodes.read_out(), realtime=True
+    )
+    # the player fetches the init segment first, which encodes the silence of the end segments
+    await hls.init_segment()
+    with virtual_loop_clock():
+        encodes = _PacedEncodes(hls, fragment, SOURCE_BURST, length=30.25)
+        times = await _fetch_listed(hls, encodes)
+        await _close(hls)
+
+    assert hls.audio_end == 16
+    # the speaker has every listed segment as soon as it can ask for them
+    assert times[-1][1] - times[15][1] == pytest.approx(14 * SONOS_NEXT_REQUEST, abs=1e-6)
+    assert [answered - asked for asked, answered in times[16:]] == pytest.approx([0] * 14, abs=1e-6)
