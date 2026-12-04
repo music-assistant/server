@@ -406,7 +406,8 @@ class HlsStream:
         """
         Return a segment of the stream, once the pacing lets it go.
 
-        A segment that is not kept comes from the encode that runs, when it reaches it within
+        A listed segment past the end of the audio carries none, and is answered at once. A
+        segment that is not kept comes from the encode that runs, when it reaches it within
         the kept seconds (for a source at playback pace: when it is the next one it makes),
         or else from a new encode that starts at the segment. For a source at playback pace
         such a new encode makes the segment after it as well before the segment is returned,
@@ -431,6 +432,9 @@ class HlsStream:
             starts_play = index == 0 and self._last_asked in (-1, self.segment_count - 1)
             loop = asyncio.get_running_loop()
             deadline = loop.time() + self.hold_seconds(index)
+            if await self._past_audio_end(index, open_encode, connected):
+                # it carries no audio, so there is nothing to pace
+                deadline = loop.time()
             while connected() and (left := deadline - loop.time()) > 0:
                 await asyncio.sleep(min(left, _HOLD_CHECK_INTERVAL))
             if not connected():
@@ -518,6 +522,32 @@ class HlsStream:
                 fragment_samples(last)
             )
         return await self._end_segment(index)
+
+    async def _past_audio_end(
+        self,
+        index: int,
+        open_encode: Callable[[int, Callable[[], bool]], AsyncGenerator[bytes]],
+        connected: Callable[[], bool],
+    ) -> bool:
+        """
+        Return whether a listed segment lies past the end of the audio.
+
+        :param index: Number of the segment.
+        :param open_encode: Opens an encode of the stream from the start of a segment.
+        :param connected: Reports whether the player that asks is still there.
+        """
+        if (
+            self.audio_end is None
+            and (run := self._run) is not None
+            and run.next_segment == index
+            and self._source_read_out()
+        ):
+            # with the source read out, the encode that runs tells at once whether its next
+            # segment has audio: it makes it, or it ends and sets the end of the audio
+            async with self._lock:
+                if self._run is run and run.next_segment == index:
+                    await self._make_segment(index, open_encode, connected, starts_play=False)
+        return self.audio_end is not None and index >= self.audio_end
 
     async def _end_segment(self, index: int) -> bytes:
         """
