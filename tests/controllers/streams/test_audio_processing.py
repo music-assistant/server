@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import cmath
+import logging
 import math
 from collections.abc import AsyncGenerator, Sequence
 from copy import deepcopy
@@ -1755,6 +1756,40 @@ async def test_item_stream_handler_keeps_an_item_whose_provider_backs_off(
         await controller.serve_queue_item_stream(request)
 
     assert queue_item.available is available
+
+
+@pytest.mark.parametrize(
+    ("method", "error", "level"),
+    [
+        ("HEAD", MediaNotFoundError("gone"), logging.DEBUG),
+        ("GET", RetriesExhausted("Not retrying, asked to wait 3600 seconds"), logging.WARNING),
+        ("GET", MediaNotFoundError("gone"), logging.ERROR),
+    ],
+    ids=["probe", "transient_on_get", "failure_on_get"],
+)
+@pytest.mark.asyncio
+async def test_item_stream_handler_logs_an_error_only_for_a_real_failure_on_a_get(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    method: str,
+    error: MusicAssistantError,
+    level: int,
+) -> None:
+    """A failed streamdetails lookup on a probe or with a transient error logs no error."""
+    controller, request, _ = _native_stream_handler_context(monkeypatch)
+    controller.logger = logging.getLogger("test.streams.item_stream_handler")
+    request.method = method
+    controller.mass.player_queues.get_item.return_value.streamdetails = None
+    controller.audio.get_stream_details = AsyncMock(side_effect=error)
+
+    with (
+        caplog.at_level(logging.DEBUG, logger=controller.logger.name),
+        pytest.raises(web.HTTPNotFound),
+    ):
+        await controller.serve_queue_item_stream(request)
+
+    logged = [r for r in caplog.records if "Failed to get streamdetails" in r.message]
+    assert [r.levelno for r in logged] == [level]
 
 
 @pytest.mark.asyncio
