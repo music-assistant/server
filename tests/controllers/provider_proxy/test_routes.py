@@ -35,6 +35,14 @@ def test_url_keeps_path_and_query_byte_for_byte() -> None:
     )
 
 
+def test_url_strips_the_app_key_in_any_letter_case() -> None:
+    """The app's key goes in any letter case; the other parameters keep their exact bytes."""
+    url = URL("https://api.example.org/v2/x?API_KEY=k&Q=a%2Fb+c&Api_Key=k&n=1", encoded=True)
+    assert str(proxied_url("https://proxy.test", ROUTE, url)) == (
+        "https://proxy.test/v1/demo/v2/x?Q=a%2Fb+c&n=1"
+    )
+
+
 def test_url_without_query() -> None:
     """A URL without a query, or with only the app's key, gets no question mark."""
     for raw in ("https://api.example.org/v2/x", "https://api.example.org/v2/x?api_key=k"):

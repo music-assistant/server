@@ -17,7 +17,11 @@ if TYPE_CHECKING:
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class Route:
-    """A provider the proxy serves, and which of its requests go through it."""
+    """
+    A provider the proxy serves, and which of its requests go through it.
+
+    Header and query parameter names match in any letter case.
+    """
 
     # the proxy's name for the provider, the first path segment after /v1/
     key: str
@@ -40,8 +44,24 @@ class Route:
 ROUTES: Final[tuple[Route, ...]] = ()
 
 _PROXIED_METHODS: Final = frozenset({hdrs.METH_GET, hdrs.METH_HEAD})
-# a request that carries one of these stays direct, unless the route names it as the app's key
+# a request that carries one of these headers or query parameters, the usual carriers of a
+# user's own login or signature, stays direct unless the route names it as the app's key
 _CREDENTIAL_HEADERS: Final = (hdrs.AUTHORIZATION, hdrs.PROXY_AUTHORIZATION, hdrs.COOKIE)
+_CREDENTIAL_PARAMS: Final = frozenset(
+    {
+        "access_token",
+        "api_sig",
+        "arl",
+        "oauth_token",
+        "password",
+        "request_sig",
+        "sig",
+        "signature",
+        "sk",
+        "token",
+        "user_auth_token",
+    }
+)
 # the proxy keys its cache on these; no other header of the request is sent to it
 _FORWARDED_HEADERS: Final = (hdrs.ACCEPT, hdrs.ACCEPT_LANGUAGE)
 
@@ -96,12 +116,16 @@ def _is_routable(route: Route, req: ClientRequest) -> bool:
         return False
     if any(name in req.headers for name in route.user_credential_headers):
         return False
-    if any(name in req.url.query for name in route.user_credential_params):
+    params = {name.lower() for name in req.url.query}
+    if not params.isdisjoint(name.lower() for name in route.user_credential_params):
         return False
     app_key_headers = {name.lower() for name in route.app_key_headers}
-    return not any(
+    if any(
         name in req.headers and name.lower() not in app_key_headers for name in _CREDENTIAL_HEADERS
-    )
+    ):
+        return False
+    app_key_params = {name.lower() for name in route.app_key_params}
+    return not (params & _CREDENTIAL_PARAMS) - app_key_params
 
 
 def _path_matches(path: str, prefix: str) -> bool:
@@ -115,6 +139,9 @@ def _without_params(raw_query: str, names: frozenset[str]) -> str:
     """Return a raw query string without the named parameters, the rest left byte for byte."""
     if not names or not raw_query:
         return raw_query
+    lowered = {name.lower() for name in names}
     return "&".join(
-        pair for pair in raw_query.split("&") if unquote_plus(pair.partition("=")[0]) not in names
+        pair
+        for pair in raw_query.split("&")
+        if unquote_plus(pair.partition("=")[0]).lower() not in lowered
     )

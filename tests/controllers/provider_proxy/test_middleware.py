@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 from typing import TYPE_CHECKING, Any
 
 import aiohttp
 import pytest
+from aiohttp import hdrs
 from music_assistant_models.errors import RateLimited
 from yarl import URL
 
@@ -102,6 +104,30 @@ async def test_raise_for_status_on_relayed_error(registered: Rig) -> None:
     assert rig.provider.requests == []
 
 
+async def test_relayed_error_holds_no_proxy_token(registered: Rig) -> None:
+    """The error raise_for_status raises for a relayed answer does not show the proxy token."""
+    rig = registered
+    rig.proxy.answers.append(Answer(404, {"X-Cache": "MISS"}, {"error": "not found"}))
+    with pytest.raises(aiohttp.ClientResponseError) as err:
+        await rig.get_json("/api/get", raise_for_status=True)
+    token = rig.controller._client._token
+    assert token
+    assert token not in repr(err.value)
+    assert token not in str(err.value)
+
+
+async def test_streamed_body(registered: Rig) -> None:
+    """A large answer through the proxy streams in full, its request info without the token."""
+    rig = registered
+    body = [{"n": n, "text": "x" * 100} for n in range(5000)]
+    rig.proxy.answers.append(Answer(body=body))
+    async with rig.mass.http_session.get(rig.url("/api/get")) as resp:
+        assert hdrs.AUTHORIZATION not in resp.request_info.headers
+        chunks = [chunk async for chunk in resp.content.iter_chunked(4096)]
+    assert len(chunks) > 1
+    assert json.loads(b"".join(chunks)) == body
+
+
 async def test_head(registered: Rig) -> None:
     """A HEAD request goes through the proxy as a HEAD."""
     rig = registered
@@ -153,6 +179,10 @@ async def test_caller_timeout_ends_the_request(registered: Rig) -> None:
         ("GET", "/api/get", {"headers": {"Range": "bytes=0-"}}),
         ("GET", "/api/get", {"headers": {"client_key": "personal"}}),
         ("GET", "/api/get?user_token=personal", {}),
+        ("GET", "/api/get?USER_TOKEN=personal", {}),
+        ("GET", "/api/get?access_token=user", {}),
+        ("GET", "/api/get?Token=user", {}),
+        ("GET", "/api/get?sk=session&api_sig=signed", {}),
         ("GET", "/api/get", {"headers": {"Authorization": "Bearer user"}}),
         ("GET", "/api/get", {"headers": {"Cookie": "session=user"}}),
     ],
@@ -195,6 +225,18 @@ async def test_app_key_in_authorization_is_replaced(
     headers = {"Authorization": "Bearer app-key"}
     assert await rig.get_json("/api/get", headers=headers) == PROXIED_BODY
     assert rig.proxy.requests[0].headers["Authorization"] == "Bearer token-1"
+
+
+async def test_app_key_in_a_credential_parameter_is_stripped(
+    registered: Rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A credential parameter the route names as the app's key goes through, without it."""
+    rig = registered
+    monkeypatch.setattr(
+        routes, "ROUTES", (make_route(rig.provider_server, app_key_params=frozenset({"token"})),)
+    )
+    assert await rig.get_json("/api/get?TOKEN=app-key&q=1") == PROXIED_BODY
+    assert rig.proxy.requests[0].raw_path == "/v1/test/api/get?q=1"
 
 
 async def test_not_registered_goes_direct(rig: Rig) -> None:
@@ -344,7 +386,9 @@ async def test_budget_wait_ends(registered: Rig, clock: ManualClock) -> None:
 async def test_502_opens_the_route_breaker(registered: Rig, clock: ManualClock) -> None:
     """A 502 goes direct; three in a row stop asking the proxy for the route until a pause ends."""
     rig = registered
-    rig.proxy.default_answer = Answer(502, {}, {"error": "Upstream request failed"})
+    rig.proxy.default_answer = Answer(
+        502, {"X-Cache": "MISS"}, {"error": "Upstream request failed"}
+    )
     for _ in range(4):
         assert await rig.get_json("/api/get") == DIRECT_BODY
     assert len(rig.proxy.requests) == 3
@@ -360,11 +404,34 @@ async def test_502_opens_the_route_breaker(registered: Rig, clock: ManualClock) 
 async def test_503_goes_direct_without_breaker(registered: Rig) -> None:
     """A 503 goes direct each time, and opens no breaker."""
     rig = registered
-    rig.proxy.default_answer = Answer(503, {"Retry-After": "1"}, {"error": "Not served; retry"})
+    rig.proxy.default_answer = Answer(
+        503, {"X-Cache": "MISS", "Retry-After": "1"}, {"error": "Not served; retry"}
+    )
     for _ in range(4):
         assert await rig.get_json("/api/get") == DIRECT_BODY
     assert len(rig.proxy.requests) == 4
     assert rig.counters() == {"fallback_proxy_error": 4}
+    assert not rig.controller._breaker.is_open
+
+
+@pytest.mark.parametrize(
+    ("answer", "proxy_requests", "reason"),
+    [
+        (Answer(504, {}, {"message": "Gateway Timeout"}), 3, "proxy_error"),
+        (Answer(401, {}, {"message": "invalid token"}), 6, "unauthorized"),
+    ],
+)
+async def test_proxy_failures_open_the_breaker(
+    registered: Rig, answer: Answer, proxy_requests: int, reason: str
+) -> None:
+    """The proxy's own 5xx, or a refused new token, three times in a row opens its breaker."""
+    rig = registered
+    rig.proxy.default_answer = answer
+    for _ in range(4):
+        assert await rig.get_json("/api/get") == DIRECT_BODY
+    assert len(rig.proxy.requests) == proxy_requests
+    assert rig.counters() == {f"fallback_{reason}": 3, "fallback_breaker_open": 1}
+    assert rig.controller._breaker.is_open
 
 
 async def test_proxy_timeout_goes_direct(registered: Rig, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -403,3 +470,16 @@ async def test_unreachable_token_endpoint_counts_as_failure(rig: Rig) -> None:
     for _ in range(4):
         assert await rig.get_json("/api/get") == DIRECT_BODY
     assert rig.counters() == {"fallback_unreachable": 3, "fallback_breaker_open": 1}
+
+
+async def test_requests_sharing_a_failed_token_request_count_once(rig: Rig) -> None:
+    """Requests that waited for one failed token request count as one failure of the proxy."""
+    await rig.register()
+    await rig.proxy_server.close()
+    results = await asyncio.gather(*(rig.get_json("/api/get") for _ in range(3)))
+    assert results == [DIRECT_BODY] * 3
+    assert not rig.controller._breaker.is_open
+    # two more failed token requests make three in a row, which opens the breaker
+    for _ in range(3):
+        assert await rig.get_json("/api/get") == DIRECT_BODY
+    assert rig.counters() == {"fallback_unreachable": 5, "fallback_breaker_open": 1}

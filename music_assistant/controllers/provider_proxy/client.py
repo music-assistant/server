@@ -38,14 +38,17 @@ if TYPE_CHECKING:
 class ProxyUnavailableError(Exception):
     """The proxy cannot answer a request now, so it goes directly to the provider."""
 
-    def __init__(self, reason: str) -> None:
+    def __init__(self, reason: str, *, shared: bool = False) -> None:
         """
         Initialize the error.
 
         :param reason: Why the proxy cannot be used, as counted in the diagnostics.
+        :param shared: Whether this is the failure of another request's token request, which
+            this request waited for.
         """
         super().__init__(reason)
         self.reason = reason
+        self.shared = shared
 
 
 @dataclass(slots=True)
@@ -75,6 +78,7 @@ class ProxyClient:
         self._logger = logger
         self._identity: _Identity | None = None
         self._identity_loaded = False
+        # a registration is scheduled or running; a failed one schedules the next itself
         self._registration_scheduled = False
         self._token: str | None = None
         self._token_expires_at = 0.0
@@ -107,16 +111,18 @@ class ProxyClient:
         """
         Return a token for the proxy's provider endpoints.
 
-        :param rejected: A token the proxy just refused; a new one is fetched unless another
-            request already did.
+        :param rejected: A token the proxy just refused, which is never returned again; a new
+            one is fetched unless another request already did.
         :raises ProxyUnavailableError: No token can be had now.
         """
         asked_at = monotonic()
         async with self._token_lock:
             if self._token_failed_at > asked_at:
                 # the token request this one waited for failed: do not ask again right away
-                raise ProxyUnavailableError(self._token_failure)
-            if self._token is not None and self.token_valid and self._token != rejected:
+                raise ProxyUnavailableError(self._token_failure, shared=True)
+            if self._token == rejected:
+                self._token = None
+            if self._token is not None and self.token_valid:
                 return self._token
             try:
                 return await self._fetch_token()
@@ -206,21 +212,25 @@ class ProxyClient:
             status or "unreachable",
             round(delay / 60),
         )
-        self._schedule_registration(delay)
+        # replaces a registration scheduled in the meantime: the proxy's wait comes first
+        self._registration_scheduled = True
+        self._mass.call_later(delay, self._register_when_due, task_id=REGISTRATION_TASK_ID)
         return False
 
     async def _register_when_due(self) -> None:
         """Register the key, unless that happened or became pointless in the meantime."""
-        self._registration_scheduled = False
         identity = self._load_identity()
-        if identity is not None and self._base_url not in (
-            identity.registered_with,
-            identity.revoked_by,
+        if (
+            identity is not None
+            and self._base_url not in (identity.registered_with, identity.revoked_by)
+            and not await self._register(identity)
         ):
-            await self._register(identity)
+            # the failed registration scheduled the next one
+            return
+        self._registration_scheduled = False
 
     def _schedule_registration(self, delay: float) -> None:
-        """Schedule one registration, unless one is scheduled already."""
+        """Schedule one registration, unless one is scheduled or running already."""
         if self._registration_scheduled:
             return
         self._registration_scheduled = True

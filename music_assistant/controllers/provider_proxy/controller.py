@@ -138,6 +138,7 @@ class ProviderProxyController(CoreController):
             started = monotonic()
             resp = await self._request(req.method, url, routes.proxied_headers(req.headers, token))
             if X_CACHE in resp.headers and resp.status not in (502, 503):
+                self._record_success()
                 if self._route_breakers[route.key].record_success():
                     self.logger.info("The provider proxy serves %s again", route.key)
                 self._counters[route.key][resp.headers[X_CACHE].lower()] += 1
@@ -154,6 +155,7 @@ class ProviderProxyController(CoreController):
             # a token the proxy no longer accepts, or one of an issuer it no longer is
             if resp.status == 401 or (resp.status == 400 and b"'authorization'" in refusal):
                 if rejected_token is None:
+                    # the try with a new token decides what the breaker counts
                     rejected_token = token
                     continue
                 self._record_failure()
@@ -185,27 +187,24 @@ class ProviderProxyController(CoreController):
         try:
             return await self._client.get_token(rejected_token)
         except ProxyUnavailableError as err:
-            if err.reason == "unreachable":
+            if err.reason == "unreachable" and not err.shared:
                 self._record_failure()
             raise
 
     async def _request(self, method: str, url: URL, headers: dict[str, str]) -> ClientResponse:
         """Send a request to the proxy, through the session that verifies its certificate."""
         try:
-            resp = await self.mass.http_session.request(
+            return await self.mass.http_session.request(
                 method,
                 url,
                 headers=headers,
                 allow_redirects=False,
                 timeout=PROXY_TIMEOUT,
-                middlewares=(),
+                middlewares=(_forget_proxy_token,),
             )
         except (ClientError, TimeoutError) as err:
             self._record_failure()
             raise ProxyUnavailableError("unreachable") from err
-        if self._breaker.record_success():
-            self.logger.info("The provider proxy works again")
-        return resp
 
     async def _read_refusal(self, resp: ClientResponse) -> bytes:
         """
@@ -230,6 +229,11 @@ class ProviderProxyController(CoreController):
         :raises ProxyUnavailableError: The request goes directly to the provider instead.
         :raises RateLimited: The proxy budget is used up and the request has to wait.
         """
+        # only a 5xx of its own other than 502 and 503 means the proxy itself fails
+        if status >= 500 and status not in (502, 503):
+            self._record_failure()
+        else:
+            self._record_success()
         if status == 429:
             self._wait_for_budget(route, headers)
         if status == 400:
@@ -246,15 +250,12 @@ class ProviderProxyController(CoreController):
             self._not_served_until[route.key] = monotonic() + NOT_SERVED_WAIT
             self.logger.debug("The provider proxy does not serve %s", route.key)
             raise ProxyUnavailableError("not_served")
-        if status == 502:
-            # the provider fails behind the proxy, or the proxy's own key for it does
-            if self._route_breakers[route.key].record_failure():
-                self.logger.warning(
-                    "The provider proxy fails for %s, its requests go directly to the provider",
-                    route.key,
-                )
-        elif status >= 500 and status != 503:
-            self._record_failure()
+        # the provider fails behind the proxy, or the proxy's own key for it does
+        if status == 502 and self._route_breakers[route.key].record_failure():
+            self.logger.warning(
+                "The provider proxy fails for %s, its requests go directly to the provider",
+                route.key,
+            )
         raise ProxyUnavailableError("proxy_error")
 
     def _wait_for_budget(self, route: routes.Route, headers: CIMultiDictProxy[str]) -> NoReturn:
@@ -276,9 +277,24 @@ class ProviderProxyController(CoreController):
         self._counters[route.key]["budget_limited"] += 1
         raise RateLimited("The provider proxy budget is used up", backoff_time=wait)
 
+    def _record_success(self) -> None:
+        """Count an answer of the proxy as a whole."""
+        if self._breaker.record_success():
+            self.logger.info("The provider proxy works again")
+
     def _record_failure(self) -> None:
         """Count a failure of the proxy as a whole."""
         if self._breaker.record_failure():
             self.logger.warning(
                 "The provider proxy keeps failing, requests go directly to the providers for now"
             )
+
+
+async def _forget_proxy_token(req: ClientRequest, handler: ClientHandlerType) -> ClientResponse:
+    """Send a request to the proxy and drop its token, so its response does not show it."""
+    try:
+        return await handler(req)
+    finally:
+        # the request info of the response, and of an error raised for it, is a live view of
+        # these headers
+        req.headers.pop(hdrs.AUTHORIZATION, None)

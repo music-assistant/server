@@ -107,6 +107,28 @@ async def test_failed_registration_is_tried_later(
     assert not rig.controller._client.registered
 
 
+async def test_running_registration_is_not_scheduled_again(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A token asked for during a registration schedules none; the refusal's wait decides."""
+    rig.proxy.register_answers.append(
+        Answer(429, {"Retry-After": "7200"}, {"error": "slow_down"}, delay=0.2)
+    )
+    with pytest.raises(ProxyUnavailableError):
+        await rig.controller._client.get_token()
+    delays: list[float] = []
+    monkeypatch.setattr(client, "_jitter", lambda spread: spread)
+    monkeypatch.setattr(rig.mass, "call_later", lambda delay, *_args, **_kw: delays.append(delay))
+    async with asyncio.timeout(2):
+        while not rig.proxy.registrations:
+            await asyncio.sleep(0.01)
+    with pytest.raises(ProxyUnavailableError):
+        await rig.controller._client.get_token()
+    await wait_for_registration(rig.mass)
+    assert delays == [7200 + 1800]
+    assert len(rig.proxy.registrations) == 1
+
+
 async def test_unreadable_identity_starts_over(rig: Rig) -> None:
     """An identity that cannot be read counts as none: a new key is made."""
     rig.mass.config.ensure_core_config_base("provider_proxy")
@@ -181,6 +203,31 @@ async def test_slow_down_waits(rig: Rig) -> None:
     assert await rig.get_json("/api/get") == DIRECT_BODY
     assert len(rig.proxy.token_requests) == 1
     assert rig.counters() == {"fallback_unauthorized": 2}
+
+
+async def test_refused_token_is_not_used_again(rig: Rig) -> None:
+    """A token the proxy refused is dropped, also when no new one can be had."""
+    await rig.register()
+    assert await rig.get_json("/api/get") == PROXIED_BODY
+    rig.proxy.answers.append(Answer(401, {}, {}))
+    rig.proxy.token_answers.append(Answer(429, {"Retry-After": "600"}, {"error": "slow_down"}))
+    assert await rig.get_json("/api/get") == DIRECT_BODY
+    assert await rig.get_json("/api/get") == DIRECT_BODY
+    assert [seen.headers["Authorization"] for seen in rig.proxy.requests] == [
+        "Bearer token-1",
+        "Bearer token-1",
+    ]
+    assert not rig.controller._client.token_valid
+
+
+async def test_refused_token_keeps_a_newer_one(rig: Rig) -> None:
+    """A request refused the old token gets the newer one another request already fetched."""
+    await rig.register()
+    first = await rig.controller._client.get_token()
+    newer = await rig.controller._client.get_token(rejected=first)
+    assert newer != first
+    assert await rig.controller._client.get_token(rejected=first) == newer
+    assert len(rig.proxy.token_requests) == 2
 
 
 async def test_secrets_stay_out_of_api_and_diagnostics(rig: Rig) -> None:
