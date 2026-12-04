@@ -35,10 +35,11 @@ class LoopWatchdog:
     """
     Name the provider or module whose callback holds the event loop longer than a threshold.
 
-    A stall counts only when one callback is seen holding the loop for the threshold; a delay that
-    several callbacks add up to is put on none of them. The first stall at a location is logged
-    as a warning, a repeat at debug level. The diagnostics report counts the stalls per provider
-    or module.
+    A hold counts only when the samples of the stack, an interval apart, see one callback in one
+    provider or module for it; a delay that several callbacks add up to is put on none of them.
+    Every hold of the threshold is reported, a shorter one can be, always with the time it was
+    seen. The first stall at a location is logged as a warning, a repeat at debug level. The
+    diagnostics report counts the stalls per provider or module.
     """
 
     def __init__(self, mass: MusicAssistant, interval: float = 0.1, threshold: float = 0.5) -> None:
@@ -46,26 +47,20 @@ class LoopWatchdog:
         Initialize the watchdog.
 
         :param mass: The Music Assistant server, whose event loop it watches.
-        :param interval: Seconds between two checks of the event loop.
-        :param threshold: Seconds one callback must be seen holding the event loop before that
-            counts as a stall.
+        :param interval: Seconds between two samples of the stack of the event loop thread.
+        :param threshold: Seconds of a hold of the event loop by one callback that is always
+            reported as a stall.
         """
         self._mass = mass
         self._interval = interval
         self._threshold = threshold
         self._stalls: dict[str, _ModuleStalls] = {}
-        # When the next heartbeat is due, by the monotonic clock. The heartbeat on the event
-        # loop sets it, the watchdog thread reads it.
-        self._due = 0.0
-        self._timer: asyncio.TimerHandle | None = None
         self._thread: threading.Thread | None = None
         self._stopped = threading.Event()
         self._unregister_diagnostics: Callable[[], None] | None = None
 
     def start(self) -> None:
         """Start watching the event loop; call this from the event loop."""
-        self._due = time.monotonic() + self._interval
-        self._timer = self._mass.loop.call_later(self._interval, self._beat)
         self._stopped = threading.Event()
         self._thread = threading.Thread(target=self._watch, name="loop_watchdog", daemon=True)
         self._thread.start()
@@ -80,34 +75,38 @@ class LoopWatchdog:
         self._stopped.set()
         self._thread.join()
         self._thread = None
-        if self._timer is not None:
-            self._timer.cancel()
         if self._unregister_diagnostics is not None:
             self._unregister_diagnostics()
 
-    def _beat(self) -> None:
-        """Note that the event loop is free and schedule the next heartbeat."""
-        self._due = time.monotonic() + self._interval
-        self._timer = self._mass.loop.call_later(self._interval, self._beat)
-
     def _watch(self) -> None:
-        """Follow the callback that holds the event loop while a heartbeat is overdue."""
+        """Sample the stack of the event loop thread every interval and follow its callbacks."""
+        # The samples come an interval apart, so a hold of the threshold (a multiple of the
+        # interval) gets at least threshold / interval of them, which span one interval less.
+        # Spans come in whole intervals: cut halfway, so a wake up to half an interval late is fine.
+        reported_span = self._threshold - 1.5 * self._interval
         held: _HeldCallback | None = None
-        while not self._stopped.wait(self._interval):
+        wake_at = time.monotonic()
+        while True:
+            # a fixed cadence, so the time a sample takes does not stretch the interval
+            wake_at += self._interval
+            if self._stopped.wait(max(0.0, wake_at - time.monotonic())):
+                return
             now = time.monotonic()
-            seen = (
-                _find_callback(sys._current_frames().get(self._mass.loop_thread_id), now)
-                if now - self._due > self._interval
-                else None
-            )
-            if held is not None and seen is not None and seen.runner is held.runner:
-                held.last_seen = now
-                continue
-            # the callback ended, or another one runs: only a proven hold of the loop counts
+            if now - wake_at > self._interval:
+                # the thread could not run for a while: skip the wakes it missed
+                wake_at = now
+            seen = _find_callback(sys._current_frames().get(self._mass.loop_thread_id), now)
             if (
                 held is not None
-                and (held_for := held.last_seen - held.first_seen) >= self._threshold
+                and seen is not None
+                and seen.runner is held.runner
+                and seen.site.module == held.site.module
             ):
+                held.last_seen = now
+                continue
+            # The callback ended, another one runs, or the same one runs code of another provider
+            # or module (an eagerly started task, say): only a proven hold of the loop counts.
+            if held is not None and (held_for := held.last_seen - held.first_seen) >= reported_span:
                 self._mass.loop.call_soon_threadsafe(
                     self._record, round(held_for * 1000), held.site
                 )
@@ -185,7 +184,7 @@ class _StallSite:
 
 @dataclass(slots=True)
 class _HeldCallback:
-    """A run of a callback the watchdog thread saw holding the event loop."""
+    """A stretch of a run of a callback in which the samples blame one provider or module."""
 
     # The frame in which the loop runs the callback, which identifies this run: held here, it
     # cannot be freed and its memory reused for the frame of a later run.

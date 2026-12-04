@@ -12,7 +12,7 @@ so they stay valid whatever the controller does inside.
 tests of the harness itself.
 
 - **Server**: a real `MusicAssistant` per scenario on a temporary folder (`full_mass_context`),
-  without the watchdog of its event loop, which times the loop in real time.
+  without the watchdog of its event loop, which would time callbacks by the virtual clock.
   `restart()` boots a new one on the same `settings.json` and cache, `seed_config()` does the
   same with values merged into (or, for a None value, deleted from) the stored config, and
   `seed_pre_split_config()` with player configs as a version from before the player split

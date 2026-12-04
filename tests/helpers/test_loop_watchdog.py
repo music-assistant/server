@@ -16,17 +16,19 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from music_assistant.helpers import loop_watchdog as loop_watchdog_module
 from music_assistant.helpers.loop_watchdog import LOGGER, LoopWatchdog
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable, Iterator
     from pathlib import Path
+    from types import FrameType
 
-# Small values keep the tests fast. The thread sees a hold of the loop for up to four intervals
-# less than it lasts, so a hold is that much past the threshold with room to spare.
+# Small values keep the tests fast. The samples of a hold span up to two intervals less than it
+# lasts, so a hold is that much past the threshold with room to spare.
 INTERVAL = 0.03
 THRESHOLD = 0.15
-HOLD_SECONDS = 0.4
+HOLD_SECONDS = 0.3
 # well below the threshold, while 20 of them back to back are far above it
 SHORT_HOLD_SECONDS = 0.04
 
@@ -49,6 +51,11 @@ def hold_loop(work, seconds):
 
 def hold_loop_elsewhere(work, seconds):
     work(seconds)
+
+
+def hold_then_hand_over(work, seconds, hand_over, hand_over_seconds):
+    work(seconds)
+    hand_over(work, hand_over_seconds)
 """
 MESSAGE = re.compile(
     r"(?P<who>.+) held the event loop for at least (?P<ms>\d+) ms at (?P<location>.+), which can make"
@@ -246,6 +253,69 @@ async def test_diagnostics_count_the_stalls(
     assert next(iter(diagnostics["stalls"])) == PROVIDER_PACKAGE
 
 
+async def test_reports_a_hold_past_the_threshold_that_starts_right_after_a_sample(
+    fake_mass: MagicMock,
+    fake_modules: SimpleNamespace,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With the default interval and threshold, a hold just past the threshold is reported."""
+    loop = asyncio.get_running_loop()
+    find_callback = loop_watchdog_module._find_callback
+    hold_started = threading.Event()
+
+    def _find_callback_then_hold(frame: FrameType | None, seen_at: float) -> Any:
+        callback = find_callback(frame, seen_at)
+        if callback is None and not hold_started.is_set():
+            # the loop is free at this sample: hold it right after, the worst start for a hold
+            hold_started.set()
+            loop.call_soon_threadsafe(
+                fake_modules.provider.hold_loop, fake_modules.requirement.crunch, 0.55
+            )
+        return callback
+
+    monkeypatch.setattr(loop_watchdog_module, "_find_callback", _find_callback_then_hold)
+    loop_watchdog = LoopWatchdog(fake_mass)
+    loop_watchdog.start()
+    try:
+        await _wait_for_stalls(loop_watchdog, 1)
+    finally:
+        loop_watchdog.stop()
+
+    assert _stall_records(caplog, f"sub/work.py:2 in hold_loop, {INSIDE_REQUIREMENT}")
+
+
+async def test_blames_each_provider_for_its_own_part_of_a_callback(
+    watchdog: LoopWatchdog,
+    fake_modules: SimpleNamespace,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A callback that runs code of one provider and then of another blames each for its part."""
+    caplog.set_level(logging.DEBUG, logger=LOGGER.name)
+    crunch, other_provider = fake_modules.requirement.crunch, fake_modules.other_provider
+    await _hold(
+        watchdog,
+        lambda: fake_modules.provider.hold_then_hand_over(
+            crunch, HOLD_SECONDS, other_provider.hold_loop, HOLD_SECONDS
+        ),
+        stalls=2,
+    )
+
+    (own_part,) = _stall_records(
+        caplog, f"sub/work.py:10 in hold_then_hand_over, {INSIDE_REQUIREMENT}"
+    )
+    (handed_over,) = _stall_records(caplog, f"sub/work.py:2 in hold_loop, {INSIDE_REQUIREMENT}")
+    own_match = MESSAGE.match(own_part.getMessage())
+    handed_over_match = MESSAGE.match(handed_over.getMessage())
+    assert own_match is not None
+    assert handed_over_match is not None
+    assert own_match["who"] == "Fake Stall"
+    assert handed_over_match["who"] == "Other Stall"
+    # each is blamed for its own part, not for both
+    assert int(own_match["ms"]) < 1.5 * HOLD_SECONDS * 1000
+    assert int(handed_over_match["ms"]) < 1.5 * HOLD_SECONDS * 1000
+
+
 @pytest.mark.usefixtures("watchdog")
 async def test_blames_nobody_for_many_short_callbacks(
     fake_modules: SimpleNamespace,
@@ -282,25 +352,34 @@ async def test_stop_ends_the_thread(watchdog: LoopWatchdog, fake_mass: MagicMock
     watchdog.stop()
 
     assert not thread.is_alive()
-    assert watchdog._timer is not None
-    assert watchdog._timer.cancelled()
     fake_mass.diagnostics.register_section.return_value.assert_called_once_with()
     # a second stop does nothing
     watchdog.stop()
 
 
-async def _hold(watchdog: LoopWatchdog, hold_loop: Callable[[], Any]) -> None:
+async def _hold(watchdog: LoopWatchdog, hold_loop: Callable[[], Any], stalls: int = 1) -> None:
     """
     Hold the event loop with a call, and wait until the watchdog recorded that.
 
     :param watchdog: The watchdog that watches the event loop.
     :param hold_loop: The call that holds the event loop.
+    :param stalls: The number of stalls the call makes.
     """
     recorded = _count_stalls(watchdog)
     hold_loop()
-    # the thread records the hold once it sees the callback end
+    await _wait_for_stalls(watchdog, recorded + stalls)
+
+
+async def _wait_for_stalls(watchdog: LoopWatchdog, count: int) -> None:
+    """
+    Wait until the watchdog recorded a number of stalls in all.
+
+    :param watchdog: The watchdog that watches the event loop.
+    :param count: The number of stalls.
+    """
+    # the thread records a hold once it sees the callback end
     async with asyncio.timeout(5):
-        while _count_stalls(watchdog) == recorded:
+        while _count_stalls(watchdog) < count:
             await asyncio.sleep(INTERVAL)
 
 
