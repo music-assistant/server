@@ -392,6 +392,17 @@ async def test_every_part_allows_any_origin() -> None:
     await _release(rig.ctrl)
 
 
+async def test_every_part_names_the_item() -> None:
+    """A Bluesound player shows the title it reads from the playlist response."""
+    rig = await _hls_rig()
+    rig.queue_item.name = "Artist - Title"
+
+    parts = [await _fetch(rig.ctrl, part) for part in ("index.m3u8", "init.mp4", "0.m4s")]
+
+    assert all(part.headers["icy-name"] == "Artist - Title" for part in parts)
+    await _release(rig.ctrl)
+
+
 async def test_a_probe_of_a_segment_gets_no_audio() -> None:
     """A HEAD request for a segment is answered without an encode."""
     rig = await _hls_rig()
