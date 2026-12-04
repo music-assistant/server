@@ -260,7 +260,9 @@ async def test_a_reader_can_start_before_the_render_finished() -> None:
     assert renderer.active_renders == 0
 
 
-@pytest.mark.parametrize("output_format", [ANNOUNCEMENT_PCM_FORMAT, PCM_FORMAT])
+@pytest.mark.parametrize(
+    "output_format", [ANNOUNCEMENT_PCM_FORMAT, AudioFormat(content_type=ContentType.MP3)]
+)
 async def test_a_reader_that_leaves_closes_the_stream_it_read_from(
     output_format: AudioFormat,
 ) -> None:
