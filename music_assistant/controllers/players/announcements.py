@@ -504,7 +504,7 @@ class AnnouncementsMixin(_PlayerControllerBase):
         Yield the protocols of a player that play an announcement natively, the preferred first.
 
         An announcement on the player itself goes to the first one. That of its group goes
-        to the first one that lines up its start with the other members, see
+        to one that lines up its start with the other members, see
         _members_announcing_in_step.
 
         :param player: The player the announcement is played on.
@@ -1237,35 +1237,40 @@ class AnnouncementsMixin(_PlayerControllerBase):
 
         None unless every member announces natively and in step with the others. A player
         only lines up its start with the members announcing through the same provider, so
-        the protocols must all belong to one provider instance. A member that would leave
-        its native route to apply a wanted volume (see _native_route_ignores_wanted_volume)
-        does not line up either.
+        the protocols all belong to one provider instance: the first one, in the order the
+        first member prefers its protocols, that every member can play the announcement in
+        place through (see _plays_in_place). A member that would leave its native route to
+        apply a wanted volume (see _native_route_ignores_wanted_volume) has none.
 
-        The start in step comes first: a member takes the first of its protocols that plays
-        the announcement in place, also when another one would play an announcement on the
-        member itself (its own protocol, which announces by itself beside the music).
+        The start in step comes first: a member can so play the announcement of its group
+        through another protocol than one on the member itself (its own protocol, when not
+        all members have one of that provider).
 
         :param group_player: The group player the announcement is played on.
         :param volume_level: Optional volume level override for the announcement.
         """
-        members: list[tuple[Player, PlayerProtocol]] = []
-        for member in self.iter_group_members(group_player):
-            announce_player = next(
-                (
-                    protocol
-                    for protocol in self._announcing_protocols(member)
-                    if self._plays_in_place(member, protocol, volume_level)
-                ),
-                None,
-            )
+        members = list(self.iter_group_members(group_player))
+        # per member, by provider instance: the protocol that plays it in place
+        in_place: list[dict[str, PlayerProtocol]] = []
+        for member in members:
+            by_instance: dict[str, PlayerProtocol] = {}
+            for protocol in self._announcing_protocols(member):
+                if self._plays_in_place(member, protocol, volume_level):
+                    by_instance.setdefault(protocol.provider.instance_id, protocol)
             # a member left to the default implementation is freed from the group, which
             # needs the group's lock that the fan-out holds for the whole announcement
-            if announce_player is None:
+            if not by_instance:
                 return None
-            members.append((member, announce_player))
-        if len({protocol.provider.instance_id for _, protocol in members}) > 1:
-            return None
-        return members
+            in_place.append(by_instance)
+        if not members:
+            return []
+        for instance_id in in_place[0]:
+            if all(instance_id in by_instance for by_instance in in_place):
+                return [
+                    (member, by_instance[instance_id])
+                    for member, by_instance in zip(members, in_place, strict=True)
+                ]
+        return None
 
     def _announces_in_place(
         self, player: Player, volume_level: int | None

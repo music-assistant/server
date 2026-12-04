@@ -22,6 +22,7 @@ from aiosendspin.server.audio import AudioFormat
 from music_assistant.providers.airplay.constants import ClockReadiness
 from music_assistant.providers.airplay.sendspin_bridge import (
     BRIDGE_COLD_START_LEAD_MS,
+    BRIDGE_WARM_START_LEAD_MS,
     MAX_DEVICE_BUFFER_SECONDS,
     SendspinAirPlayBridge,
 )
@@ -285,17 +286,31 @@ async def test_a_cut_beyond_the_audio_the_cli_holds_only_drops_what_the_bridge_q
         await rig.close()
 
 
-async def test_a_cut_closer_than_the_start_lead_of_the_bridge_is_refused() -> None:
-    """The stream itself takes no cut closer than the lead the bridge starts with."""
+async def test_once_the_cli_plays_a_cut_can_come_as_close_as_a_warm_start() -> None:
+    """
+    The lead of a cold start only holds until the CLI is connected and anchored.
+
+    The stream then takes a cut the lead of a connected CLI ahead, and none closer.
+    """
     rig = _Rig()
     await rig.start()
     try:
         await rig.commit(20, level=0)
+        await rig.advance(3)
+        warm_lead_s = BRIDGE_WARM_START_LEAD_MS / 1000
         held = len(rig.heard())
 
-        assert not await rig.cut(seconds_ahead=BRIDGE_COLD_START_LEAD_MS / 1000 - 0.1)
-
+        assert not await rig.cut(seconds_ahead=warm_lead_s - 0.1)
         assert len(rig.heard()) == held
         rig.cli.stream.replace_written_audio.assert_not_called()
+
+        assert warm_lead_s + 0.1 < BRIDGE_COLD_START_LEAD_MS / 1000
+        assert await rig.cut(seconds_ahead=warm_lead_s + 0.1)
+
+        cut_frame = round((3 + warm_lead_s + 0.1 - BRIDGE_COLD_START_LEAD_MS / 1000) * 44100)
+        await rig.commit(20, level=20_000)
+        await rig.advance(6)
+        heard = rig.heard()
+        np.testing.assert_array_equal(heard, _expected(len(heard), cut_frame, (0, 20_000)))
     finally:
         await rig.close()

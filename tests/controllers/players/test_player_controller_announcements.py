@@ -1590,6 +1590,48 @@ class TestNativeAnnouncementRouting:
         assert native_path.call_args.args[1] is _own(player)
         generic_path.assert_not_awaited()
 
+    def _add_second_member(
+        self, mock_mass: MagicMock, *, own_support: bool
+    ) -> tuple[Player, MockProtocol]:
+        """
+        Add a second member to the group, playing through an audio output like the first.
+
+        :param own_support: Whether its own protocol, of the provider of the first member's
+            own protocol, announces natively.
+        :return: The member and its audio protocol.
+        """
+        other, other_protocol = _attach(
+            MockProvider("test_provider", instance_id="test", mass=mock_mass),
+            "player_2",
+            "Player 2",
+        )
+        other_protocol._attr_playback_state = PlaybackState.PLAYING
+        if own_support:
+            other_protocol._attr_supported_features.add(PlayerFeature.PLAY_ANNOUNCEMENT)
+        other_audio = _attach_audio(
+            MockProvider("airplay", instance_id="airplay", mass=mock_mass), other, "audio_2"
+        )
+        other_audio._attr_supported_features.add(PlayerFeature.PLAY_ANNOUNCEMENT)
+        other.set_active_output_protocol("audio_2")
+        _refresh(other)
+        group = self._add_group(mock_mass)
+        _own(group)._attr_group_members = ["player_1", "player_2"]
+        _refresh(group)
+        return other, other_audio
+
+    @staticmethod
+    def _every_protocol_lines_up() -> Any:
+        """Let every protocol line up an announcement start, own protocols too."""
+        return patch.object(
+            MockProtocol,
+            "announcement_features",
+            new_callable=PropertyMock,
+            return_value={
+                AnnouncementFeature.SUPPORTS_VOLUME,
+                AnnouncementFeature.COORDINATES_START,
+            },
+        )
+
     async def test_group_hands_every_member_the_output_of_the_one_provider_they_share(
         self, mock_mass: MagicMock
     ) -> None:
@@ -1603,21 +1645,7 @@ class TestNativeAnnouncementRouting:
                 active_protocol="audio_1",
             )
         )
-        other, other_protocol = _attach(
-            MockProvider("other_provider", instance_id="other", mass=mock_mass),
-            "player_2",
-            "Player 2",
-        )
-        other_protocol._attr_playback_state = PlaybackState.PLAYING
-        other_audio = _attach_audio(
-            MockProvider("airplay", instance_id="airplay", mass=mock_mass), other, "audio_2"
-        )
-        other_audio._attr_supported_features.add(PlayerFeature.PLAY_ANNOUNCEMENT)
-        other.set_active_output_protocol("audio_2")
-        _refresh(other)
-        group = self._add_group(mock_mass)
-        _own(group)._attr_group_members = ["player_1", "player_2"]
-        _refresh(group)
+        other, other_audio = self._add_second_member(mock_mass, own_support=False)
 
         with self._only_audio_outputs_line_up():
             await controller.play_announcement("group_1", "http://test/announcement.mp3")
@@ -1627,6 +1655,87 @@ class TestNativeAnnouncementRouting:
             (other, other_audio),
         }
         generic_path.assert_not_awaited()
+
+    async def test_group_takes_the_provider_all_members_share_over_a_handler_that_lines_up(
+        self, mock_mass: MagicMock
+    ) -> None:
+        """
+        A member whose own handler lines up still takes the route its whole group has.
+
+        E.g. a speaker whose own protocol announces in step with others of its kind, in a
+        Sendspin group with a speaker of another kind: its own protocol only lines up with
+        its own provider, which the other member has no protocol of.
+        """
+        use_real_create_task(mock_mass)
+        controller, player, audio, native_path, generic_path = (
+            self._make_player_with_audio_protocol(
+                mock_mass,
+                PlaybackState.PLAYING,
+                own_support=True,
+                active_protocol="audio_1",
+            )
+        )
+        other, other_audio = self._add_second_member(mock_mass, own_support=False)
+
+        with self._every_protocol_lines_up():
+            # its own protocol comes first for the member with one, and plays in place
+            assert controller._announces_in_place(player, None) is _own(player)
+            await controller.play_announcement("group_1", "http://test/announcement.mp3")
+
+        assert {(call.args[0], call.args[1]) for call in native_path.await_args_list} == {
+            (player, audio),
+            (other, other_audio),
+        }
+        generic_path.assert_not_awaited()
+
+    async def test_group_whose_members_all_have_the_preferred_provider_keeps_it(
+        self, mock_mass: MagicMock
+    ) -> None:
+        """Members that all announce in step through their own protocols do so."""
+        use_real_create_task(mock_mass)
+        controller, player, _audio, native_path, generic_path = (
+            self._make_player_with_audio_protocol(
+                mock_mass,
+                PlaybackState.PLAYING,
+                own_support=True,
+                active_protocol="audio_1",
+            )
+        )
+        other, _other_audio = self._add_second_member(mock_mass, own_support=True)
+
+        with self._every_protocol_lines_up():
+            await controller.play_announcement("group_1", "http://test/announcement.mp3")
+
+        assert {(call.args[0], call.args[1]) for call in native_path.await_args_list} == {
+            (player, _own(player)),
+            (other, _own(other)),
+        }
+        generic_path.assert_not_awaited()
+
+    async def test_group_whose_members_share_no_provider_that_lines_up_plays_itself(
+        self, mock_mass: MagicMock
+    ) -> None:
+        """Without one provider every member can start in step through, the group plays it."""
+        use_real_create_task(mock_mass)
+        controller, _player, audio, native_path, generic_path = (
+            self._make_player_with_audio_protocol(
+                mock_mass,
+                PlaybackState.PLAYING,
+                own_support=True,
+                active_protocol="audio_1",
+            )
+        )
+        # the first member only announces through its own protocol
+        audio._attr_supported_features.discard(PlayerFeature.PLAY_ANNOUNCEMENT)
+        self._add_second_member(mock_mass, own_support=False)
+        group = cast("Player", controller.get_player("group_1"))
+
+        with self._every_protocol_lines_up():
+            await controller.play_announcement("group_1", "http://test/announcement.mp3")
+
+        native_path.assert_not_awaited()
+        generic_path.assert_awaited_once()
+        assert generic_path.call_args.args[0] is group
 
     async def test_member_whose_shared_route_is_gone_does_not_announce_by_itself(
         self, mock_mass: MagicMock, caplog: pytest.LogCaptureFixture

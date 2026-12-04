@@ -524,7 +524,9 @@ class SendspinAirPlayBridge:
 
         The lead is how far ahead of the audible instant Sendspin schedules the
         first chunk; a kept, already-connected CLI needs less of it than a cold
-        one.
+        one. Sendspin also keeps a clear of the audio from a time on that far
+        ahead, so the lead follows the CLI processes while a stream plays: the
+        shorter one once they play, the longer one again when one starts over.
         """
         if self._bridge_role is None:
             return
@@ -1474,6 +1476,8 @@ class _BridgeTransport:
         self._anchor_settled = False
         self._held_chunks.clear()
         self._held_us = 0
+        if not keep_stream:
+            self._bridge._refresh_bridge_timing()
         # Drain stale audio data from the previous stream
         while not self._write_queue.empty():
             self._write_queue.get_nowait()
@@ -1933,6 +1937,7 @@ class _BridgeTransport:
         self._anchor_settled = True
         self._started = True
         self.joining_late = False
+        self._bridge._refresh_bridge_timing()
         # Replay what arrived while the anchor was being settled before yielding
         # to the loop, so the backlog stays ahead of whatever _on_audio_chunk
         # delivers next.
@@ -2396,4 +2401,5 @@ class _BridgeTransport:
         self._held_us = 0
         while not self._write_queue.empty():
             self._write_queue.get_nowait()
+        self._bridge._refresh_bridge_timing()
         return stream, writer_task, start_task

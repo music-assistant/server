@@ -2744,6 +2744,68 @@ def test_bridge_timing_reports_the_warm_lead_for_a_reusable_stream() -> None:
     )
 
 
+def _reported_lead_ms(role: MagicMock) -> int:
+    """Return the startup lead the bridge reported last."""
+    return int(role.set_timing.call_args.kwargs["required_lead_time_ms"])
+
+
+async def test_a_stream_that_is_anchored_needs_the_warm_lead_only() -> None:
+    """
+    Once the CLI plays the stream, Sendspin is told the lead of a connected CLI.
+
+    Sendspin keeps a clear of the audio from a time on that lead ahead of now, and the
+    lead of a cold start is only needed until the CLI is connected and anchored.
+    """
+    bridge, role = _make_timed_bridge()
+    transport = _transport(bridge)
+    stream = _make_anchor_stream()
+    stream.running = True
+    stream.connected = True
+    transport._airplay_stream = stream
+    transport._airplay_stream_start_task = asyncio.current_task()
+    bridge._refresh_bridge_timing()
+    assert _reported_lead_ms(role) == BRIDGE_COLD_START_LEAD_MS
+
+    assert await _anchor(bridge, stream)
+
+    assert _reported_lead_ms(role) == BRIDGE_WARM_START_LEAD_MS
+
+
+@pytest.mark.parametrize("starts_over", ["restart", "release"])
+def test_a_transport_that_starts_over_cold_needs_the_cold_lead_again(starts_over: str) -> None:
+    """A CLI that is gone, or left to its teardown, has to connect again before it plays."""
+    bridge, role = _make_timed_bridge()
+    transport = _transport(bridge)
+    stream = _make_kept_stream()
+    transport._airplay_stream = stream
+    transport._started = True
+    bridge._refresh_bridge_timing()
+    assert _reported_lead_ms(role) == BRIDGE_WARM_START_LEAD_MS
+
+    if starts_over == "restart":
+        # the process died: nothing is left to reuse
+        stream.running = False
+        transport.restart()
+    else:
+        transport.release()
+
+    assert _reported_lead_ms(role) == BRIDGE_COLD_START_LEAD_MS
+
+
+def test_a_transport_that_starts_over_on_its_kept_cli_keeps_the_warm_lead() -> None:
+    """A next stream that rides the connected CLI needs no more lead than before."""
+    bridge, role = _make_timed_bridge()
+    transport = _transport(bridge)
+    transport._airplay_stream = _make_kept_stream()
+    transport._started = True
+
+    transport.restart()
+
+    role.set_timing.assert_not_called()
+    bridge._refresh_bridge_timing()
+    assert _reported_lead_ms(role) == BRIDGE_WARM_START_LEAD_MS
+
+
 def test_bridge_timing_is_a_noop_without_a_bridge_role() -> None:
     """Timing can be refreshed before registration completes, with nothing to push it to."""
     bridge = _make_bridge(clock_now_us=SENDSPIN_EPOCH_US)

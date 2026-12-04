@@ -723,9 +723,10 @@ and still waits for another one, holds that off.
   or leads others: played as media, it takes the player out of its group, or the members off the
   leader, for the clip and puts them back afterwards. An announcement to a group player plays on all
   its members: it goes to each member when they can start it together, else the group plays it as
-  media. Starting together comes first there: a member plays it through the first of its protocols
-  that lines up its start with the others, also when its own protocol would play an announcement on
-  the member itself. An announcement holds the player (and its group) for as long as it plays. One
+  media. Starting together comes first there: the members play it through protocols of one
+  provider, the first one in the order the first member prefers that all of them can start it in
+  step through, also when the own protocol of a member would play an announcement on the member
+  itself. An announcement holds the player (and its group) for as long as it plays. One
   that plays in place (natively and lined up with other players, see
   `AnnouncementFeature.COORDINATES_START`) leaves the player in its group and holds that player
   alone, so announcements to several members of one group play at the same time. A player whose
