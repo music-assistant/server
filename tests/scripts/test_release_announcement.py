@@ -4,18 +4,25 @@ from __future__ import annotations
 
 import io
 import json
+import sys
+import types
 import urllib.error
 import urllib.request
 from email.message import Message
 from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
 from scripts.release_announcement import (
     BETA_WEBSITE_URL,
+    HIGHLIGHTS_TEXT,
     MAX_MESSAGE_LENGTH,
+    NO_HIGHLIGHTS_TEXT,
     REQUEST_TIMEOUT,
     WEBSITE_URL,
+    ClaudeText,
     ReleaseKind,
     announcement_payload,
     blog_post_url,
@@ -24,6 +31,7 @@ from scripts.release_announcement import (
     important_notes,
     main,
     parse_release,
+    write_with_claude,
 )
 from scripts.release_workflow import ReleaseWorkflowError
 
@@ -95,15 +103,68 @@ WARNING = "⚠️ Back up before you update.\nThe add-on moves to a new slug."
 SNEAK_PEEK = f"Get a sneak peek of what's coming in our draft release blog: {BETA_BLOG_URL}"
 
 
+class AnthropicError(Exception):
+    """Stand in for the base error of the anthropic SDK."""
+
+
+class APIStatusError(AnthropicError):
+    """Stand in for the SDK's error for an HTTP error answer."""
+
+    def __init__(self, status_code: int) -> None:
+        """Fail with an HTTP status."""
+        super().__init__(f"HTTP {status_code}")
+        self.status_code = status_code
+
+
+class APITimeoutError(AnthropicError):
+    """Stand in for the SDK's timeout error."""
+
+
+class FakeClaude:
+    """Stand in for an anthropic client: record each request and give the scripted answer."""
+
+    def __init__(self) -> None:
+        """Answer with an empty JSON object until a test sets another answer."""
+        self.requests: list[dict[str, Any]] = []
+        self.answer: str | Exception = "{}"
+        self.stop_reason = "end_turn"
+        self.beta = SimpleNamespace(messages=SimpleNamespace(create=self._create))
+
+    def _create(self, **request: Any) -> SimpleNamespace:
+        self.requests.append(request)
+        if isinstance(self.answer, Exception):
+            raise self.answer
+        content = [
+            SimpleNamespace(type="thinking", thinking=""),
+            SimpleNamespace(type="text", text=self.answer),
+        ]
+        return SimpleNamespace(stop_reason=self.stop_reason, content=content)
+
+
 @pytest.fixture(autouse=True)
-def clean_discord_env(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Keep Discord settings of the developer out of the tests."""
+def clean_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep Discord settings and Claude credentials of the developer out of the tests."""
     for name in (
         "DISCORD_ANNOUNCEMENTS_WEBHOOK_URL",
         "DISCORD_BETA_WEBHOOK_URL",
         "DISCORD_BETA_TESTERS_ROLE_ID",
+        "ANTHROPIC_API_KEY",
+        "ANTHROPIC_FEDERATION_RULE_ID",
     ):
         monkeypatch.delenv(name, raising=False)
+
+
+@pytest.fixture
+def claude(monkeypatch: pytest.MonkeyPatch) -> FakeClaude:
+    """Stand in for the anthropic SDK, with Claude credentials set."""
+    fake = FakeClaude()
+    module = types.ModuleType("anthropic")
+    module.__dict__.update(
+        Anthropic=lambda: fake, AnthropicError=AnthropicError, APIStatusError=APIStatusError
+    )
+    monkeypatch.setitem(sys.modules, "anthropic", module)
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
+    return fake
 
 
 @pytest.fixture
@@ -601,6 +662,245 @@ def test_failed_post_never_reveals_the_webhook(
     output = capsys.readouterr()
     assert reported in output.err
     assert "beta-token" not in output.out + output.err
+
+
+def test_claude_picks_the_beta_highlights(claude: FakeClaude) -> None:
+    """Claude picks the highlights from the new providers, features and frontend changes."""
+    picked = ["**Share links**: share a track", "**Live sources**: play a speaker's input"]
+    claude.answer = json.dumps({"highlights": picked})
+    release = parse_release("beta", "2.12.0b4")
+    assert release is not None
+
+    claude_text = write_with_claude(release, NOTES)
+
+    assert claude_text == ClaudeText(highlights=tuple(picked), more_highlights=True)
+    (request,) = claude.requests
+    assert request["model"] == "claude-opus-5-5"
+    assert request["betas"] == ["server-side-fallback-2026-07-01"]
+    assert request["fallbacks"] == "default"
+    assert request["output_config"]["effort"] == "low"
+    assert request["output_config"]["format"]["schema"]["additionalProperties"] is False
+    prompt = request["messages"][0]["content"]
+    assert "<changes>\n🚀 New Providers:\n- Add LIFX Lights Sync plugin provider\n" in prompt
+    assert "\n🎨 Frontend Changes:\n- Add a Live sources page\n</changes>" in prompt
+    assert "Fix HEOS groups" not in prompt
+    assert "Retire the local audio provider" not in prompt
+    assert "@" not in prompt
+    paragraphs = build_announcement(release, NOTES, claude_text=claude_text).split("\n\n")
+    assert paragraphs[1:3] == [
+        f"Some things to test this round:\n- {picked[0]}\n- {picked[1]}",
+        "…and more",
+    ]
+
+
+def test_claude_highlights_of_every_change_need_no_more_line(claude: FakeClaude) -> None:
+    """When Claude names as many highlights as there are changes, nothing more is left."""
+    claude.answer = json.dumps({"highlights": [f"**Change {index}**: new" for index in range(4)]})
+    release = parse_release("beta", "2.12.0b4")
+    assert release is not None
+
+    claude_text = write_with_claude(release, NOTES)
+
+    assert claude_text is not None
+    assert not claude_text.more_highlights
+    assert "…and" not in build_announcement(release, NOTES, claude_text=claude_text)
+
+
+@pytest.mark.parametrize(
+    ("channel", "version", "title"),
+    [
+        ("stable", "2.10.16", "**Music Assistant 2.10.16** is out with another round of fixes 🛠️"),
+        (
+            "rc",
+            "2.11.0rc3",
+            "**Music Assistant 2.11 RC 3 is out** with more fixes. Keep testing! 🙏",
+        ),
+    ],
+)
+def test_claude_writes_the_summary(
+    claude: FakeClaude, channel: str, version: str, title: str
+) -> None:
+    """Claude sums up a stable patch or later rc in a paragraph after the title."""
+    summary = "HEOS groups stay in sync after a reconnect."
+    claude.answer = json.dumps({"summary": summary})
+    release = parse_release(channel, version)
+    assert release is not None
+
+    claude_text = write_with_claude(release, NOTES)
+
+    assert claude_text == ClaudeText(summary=summary)
+    assert (
+        "\n🐛 Bugfixes:\n- Fix HEOS groups after a reconnect\n"
+        in (claude.requests[0]["messages"][0]["content"])
+    )
+    assert build_announcement(release, NOTES, claude_text=claude_text) == (
+        f"{title}\n\n{summary}\n\n{WARNING}\n\n{RELEASE_URL}{version}"
+    )
+
+
+@pytest.mark.parametrize(
+    ("channel", "version", "notes"),
+    [
+        ("beta", "2.12.0b1", NOTES),
+        ("rc", "2.11.0rc1", NOTES),
+        ("stable", "2.11.0", NOTES),
+        # nothing for Claude to pick from
+        ("beta", "2.12.0b4", FIXES_ONLY_NOTES),
+    ],
+)
+def test_claude_is_not_asked_without_a_text_to_write(
+    claude: FakeClaude, channel: str, version: str, notes: str
+) -> None:
+    """A first beta, a first rc and a stable X.Y.0 keep their fixed texts without asking Claude."""
+    release = parse_release(channel, version)
+    assert release is not None
+
+    assert write_with_claude(release, notes) is None
+    assert claude.requests == []
+
+
+def test_claude_finds_nothing_worth_testing(claude: FakeClaude) -> None:
+    """An empty pick says the beta is mostly fixes instead of listing the skipped features."""
+    claude.answer = json.dumps({"highlights": []})
+    release = parse_release("beta", "2.12.0b4")
+    assert release is not None
+
+    claude_text = write_with_claude(release, NOTES)
+
+    assert claude_text == ClaudeText(more_highlights=True)
+    message = build_announcement(release, NOTES, claude_text=claude_text)
+    assert NO_HIGHLIGHTS_TEXT in message
+    assert HIGHLIGHTS_TEXT not in message
+    assert "…and" not in message
+
+
+@pytest.mark.parametrize(
+    ("answer", "problem"),
+    [
+        ({"highlights": ["**A**: a"] * 6}, "has 6 texts"),
+        ({"highlights": ["  "]}, "has an empty text"),
+        ({"highlights": [3]}, "has no text"),
+        ({"other": ["**A**: a"]}, "has no text"),
+        ({"highlights": ["x" * 151]}, "has a text over 150 characters"),
+        ({"highlights": ["**Docs**: see HTTPS://example.com"]}, "holds 'http'"),
+        ({"highlights": ["**Docs**: see www.example.com"]}, "holds 'www.'"),
+        ({"highlights": ["**Thanks**: to @everyone"]}, "holds '@'"),
+        ({"highlights": ["**Bold**: <b>new</b>"]}, "holds '<'"),
+        ({"highlights": ["**Arrow**: A -> B"]}, "holds '>'"),
+        ({"highlights": ["**Two**: lines\nhere"]}, "holds '\\n'"),
+    ],
+)
+def test_unusable_highlights_fall_back_to_the_fixed_text(
+    claude: FakeClaude, capsys: pytest.CaptureFixture[str], answer: object, problem: str
+) -> None:
+    """Highlights that break a rule are replaced by the fixed text, which says why."""
+    claude.answer = json.dumps(answer)
+    release = parse_release("beta", "2.12.0b4")
+    assert release is not None
+
+    assert write_with_claude(release, NOTES) is None
+    assert capsys.readouterr().err == f"Using the fixed text: Claude's highlights {problem}\n"
+
+
+def test_long_summary_falls_back_to_the_fixed_text(
+    claude: FakeClaude, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A summary over 300 characters is left out."""
+    claude.answer = json.dumps({"summary": "x" * 301})
+    release = parse_release("stable", "2.10.16")
+    assert release is not None
+
+    assert write_with_claude(release, NOTES) is None
+    assert "Claude's summary has a text over 300 characters" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    ("answer", "stop_reason", "reason"),
+    [
+        ('{"summary": "Fixes."}', "refusal", "Claude stopped with refusal"),
+        ('{"summary": "Fix', "max_tokens", "Claude stopped with max_tokens"),
+        ("not json", "end_turn", "Claude's answer is no JSON object"),
+        ('["Fixes."]', "end_turn", "Claude's answer is no JSON object"),
+        (APIStatusError(529), "end_turn", "Claude answered HTTP 529"),
+        (APITimeoutError(), "end_turn", "Claude failed: APITimeoutError"),
+    ],
+)
+def test_failed_claude_answer_falls_back_to_the_fixed_text(
+    claude: FakeClaude,
+    capsys: pytest.CaptureFixture[str],
+    answer: str | Exception,
+    stop_reason: str,
+    reason: str,
+) -> None:
+    """A refusal, a cut-off answer, invalid JSON or an SDK error leaves the fixed text."""
+    claude.answer = answer
+    claude.stop_reason = stop_reason
+    release = parse_release("rc", "2.11.0rc3")
+    assert release is not None
+
+    assert write_with_claude(release, NOTES) is None
+    assert capsys.readouterr().err == f"Using the fixed text: {reason}\n"
+
+
+def test_claude_is_not_asked_without_credentials(
+    monkeypatch: pytest.MonkeyPatch, claude: FakeClaude, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Without an API key or a federation rule, Claude is never asked."""
+    monkeypatch.delenv("ANTHROPIC_API_KEY")
+    release = parse_release("beta", "2.12.0b4")
+    assert release is not None
+
+    assert write_with_claude(release, NOTES) is None
+    assert claude.requests == []
+    assert capsys.readouterr().err == "Using the fixed text: no Claude credentials\n"
+
+
+def test_claude_is_asked_with_workload_identity_federation(
+    monkeypatch: pytest.MonkeyPatch, claude: FakeClaude
+) -> None:
+    """A federation rule counts as Claude credentials; the SDK finds the rest of it itself."""
+    monkeypatch.delenv("ANTHROPIC_API_KEY")
+    monkeypatch.setenv("ANTHROPIC_FEDERATION_RULE_ID", "fdrl_test")
+    claude.answer = json.dumps({"summary": "HEOS groups stay in sync."})
+    release = parse_release("rc", "2.11.0rc3")
+    assert release is not None
+
+    assert write_with_claude(release, NOTES) == ClaudeText(summary="HEOS groups stay in sync.")
+
+
+def test_claude_without_the_sdk_falls_back_to_the_fixed_text(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Without the anthropic package the fixed texts are used."""
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
+    monkeypatch.setitem(sys.modules, "anthropic", None)
+    release = parse_release("beta", "2.12.0b4")
+    assert release is not None
+
+    assert write_with_claude(release, NOTES) is None
+    assert capsys.readouterr().err == (
+        "Using the fixed text: the anthropic package is not installed\n"
+    )
+
+
+def test_dry_run_uses_what_claude_wrote(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    claude: FakeClaude,
+    sent_requests: list[urllib.request.Request],
+) -> None:
+    """The announcement carries Claude's highlights when Claude answers."""
+    claude.answer = json.dumps({"highlights": ["**Share links**: share a track"]})
+    args = ("--version", "2.12.0b4", "--channel", "beta", "--dry-run")
+
+    assert _run(monkeypatch, tmp_path, *args) == 0
+
+    assert sent_requests == []
+    assert (
+        "Some things to test this round:\n- **Share links**: share a track\n\n…and more\n\n"
+        in capsys.readouterr().out
+    )
 
 
 def _run(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, *args: str) -> int:

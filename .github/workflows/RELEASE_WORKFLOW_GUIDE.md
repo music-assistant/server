@@ -76,10 +76,13 @@ Once the add-on is updated, the run that published a stable, beta or RC release 
 on Discord: stable releases in #announcements, betas and RCs in #beta with a ping for the beta
 testers. Nightlies are never announced. `scripts/release_announcement.py` builds the message
 from fixed texts and the published release notes. A stable `X.Y.0` links its blog post, and
-every RC the draft of that post on the beta website. A failed announcement leaves a warning
-and never fails the release. **Re-run failed jobs** still announces a release whose add-on
-update failed, while a new run for an already published release does not announce it again.
-To preview a message, run
+every RC the draft of that post on the beta website. With Claude credentials (the
+`ANTHROPIC_API_KEY` secret), Claude writes the highlights of a beta and a one-sentence summary
+of a stable patch or later RC; without them, or when its answer breaks the rules the script
+checks, the fixed texts are used. A failed announcement leaves a warning and never fails the
+release. **Re-run failed jobs** still announces a release whose add-on update failed, while a
+new run for an already published release does not announce it again. To preview a message,
+which asks Claude when its credentials are in the environment, run
 `python3 -m scripts.release_announcement --version <version> --channel <channel> --notes-file <notes.md> --dry-run`.
 
 ## Starting a release

@@ -950,6 +950,7 @@ def test_release_workflow_uses_minimum_preflight_permissions_and_expected_app() 
     assert workflow.count("outputs.installation-id") == 7
     assert 'EXPECTED_APP_INSTALLATION_ID: "146062122"' in workflow
     assert set(re.findall(r"secrets\.([A-Z0-9_]+)", workflow)) == {
+        "ANTHROPIC_API_KEY",
         "DISCORD_ANNOUNCEMENTS_WEBHOOK_URL",
         "DISCORD_BETA_WEBHOOK_URL",
         "MUSIC_ASSISTANT_BOT_PRIVATE_KEY",
@@ -1226,13 +1227,19 @@ def test_release_workflow_discord_announcement_never_fails_the_release() -> None
     *guarded_steps, warning = job["steps"]
     assert all(step["continue-on-error"] is True for step in guarded_steps)
     assert "python3 -m scripts.release_announcement" in guarded_steps[-1]["run"]
+    install = next(step for step in guarded_steps if "anthropic" in step.get("run", ""))
+    assert re.search(r"pip install anthropic==\d+\.\d+\.\d+$", install["run"].strip())
     assert warning["if"] == "steps.announce.outcome != 'success'"
     assert "::warning" in warning["run"]
     workflow_call = _workflow_triggers(yaml.safe_load(workflow))["workflow_call"]
     auto_release = yaml.safe_load(
         (ROOT / ".github" / "workflows" / "auto-release.yml").read_text(encoding="utf-8")
     )
-    for secret in ("DISCORD_ANNOUNCEMENTS_WEBHOOK_URL", "DISCORD_BETA_WEBHOOK_URL"):
+    for secret in (
+        "ANTHROPIC_API_KEY",
+        "DISCORD_ANNOUNCEMENTS_WEBHOOK_URL",
+        "DISCORD_BETA_WEBHOOK_URL",
+    ):
         assert workflow_call["secrets"][secret] == {"required": False}
         assert secret in auto_release["jobs"]["trigger-release"]["secrets"]
 
