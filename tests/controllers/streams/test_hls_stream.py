@@ -290,7 +290,8 @@ async def _play_from(
     first = int(position // seconds)
     asked = loop.time()
     assert await hls.segment(first, open_encode, _connected) is not None
-    took = loop.time() - asked
+    # the clock adds up float steps: a time is rounded, so no check hangs on its last bits
+    took = round(loop.time() - asked, 6)
     plays_from = loop.time() + SONOS_START
     late = []
     for index in range(first + 1, first + 1 + following):
@@ -298,7 +299,7 @@ async def _play_from(
         asked = loop.time()
         assert await hls.segment(index, open_encode, _connected) is not None
         needed = plays_from + index * seconds - position
-        late.append(loop.time() - max(asked, needed))
+        late.append(round(loop.time() - max(asked, needed), 6))
     return took, late
 
 
