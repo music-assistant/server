@@ -114,8 +114,8 @@ The sync leader is the **source of truth** for the group's playback state:
 
 Players can only be grouped if they support the same sync protocol. This is enforced through the `can_group_with` mechanism:
 
-1. **First member added**: Its `can_group_with` set becomes the reference
-2. **Subsequent members**: Must be in the reference set to be added
+1. **First member added**: The first member that lists players to group with becomes the reference
+2. **Subsequent members**: Are added when the reference and the member can group, which is when either of the two lists the other. `can_group_with` holds what a player can take as a member right now: it leaves out a player that leads a playing group, and a player that follows another one lists nothing, so its sync leader's list stands in for it
 3. **Incompatible players**: Silently skipped during group formation
 
 ### Compatible Protocol Examples
