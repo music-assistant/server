@@ -157,10 +157,9 @@ class ProxyClient:
                 "requests go directly to the providers from now on"
             )
             raise ProxyUnavailableError("revoked")
-        if status == 429 or status >= 500:
-            wait = retry_after or DEFAULT_RETRY_AFTER
-        else:
-            wait = TOKEN_REFUSED_WAIT
+        wait = retry_after or (
+            DEFAULT_RETRY_AFTER if status == 429 or status >= 500 else TOKEN_REFUSED_WAIT
+        )
         self._token_wait_until = monotonic() + wait
         if not self._token_refusal_logged:
             self._token_refusal_logged = True

@@ -20,7 +20,7 @@ from music_assistant.helpers.json import json_dumps
 from .conftest import DIRECT_BODY, PROXIED_BODY, Answer, wait_for_registration
 
 if TYPE_CHECKING:
-    from .conftest import Rig
+    from .conftest import ManualClock, Rig
 
 NOT_REGISTERED = Answer(
     401,
@@ -203,6 +203,21 @@ async def test_slow_down_waits(rig: Rig) -> None:
     assert await rig.get_json("/api/get") == DIRECT_BODY
     assert len(rig.proxy.token_requests) == 1
     assert rig.counters() == {"fallback_unauthorized": 2}
+
+
+async def test_refused_token_waits_the_proxys_retry_after(
+    rig: Rig, clock: ManualClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Any refused token request waits as long as the proxy asks, not only a 429."""
+    monkeypatch.setattr(client, "monotonic", clock)
+    await rig.register()
+    rig.proxy.token_answers.append(
+        Answer(400, {"Retry-After": "7200"}, {"error": "invalid_request"})
+    )
+    assert await rig.get_json("/api/get") == DIRECT_BODY
+    clock.now += 3600
+    assert await rig.get_json("/api/get") == DIRECT_BODY
+    assert len(rig.proxy.token_requests) == 1
 
 
 async def test_refused_token_is_not_used_again(rig: Rig) -> None:

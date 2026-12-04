@@ -43,7 +43,6 @@ class Route:
 # empty until the first providers are routed
 ROUTES: Final[tuple[Route, ...]] = ()
 
-_PROXIED_METHODS: Final = frozenset({hdrs.METH_GET, hdrs.METH_HEAD})
 # a request that carries one of these headers or query parameters, the usual carriers of a
 # user's own login or signature, stays direct unless the route names it as the app's key
 _CREDENTIAL_HEADERS: Final = (hdrs.AUTHORIZATION, hdrs.PROXY_AUTHORIZATION, hdrs.COOKIE)
@@ -73,7 +72,8 @@ def match_route(routes: tuple[Route, ...], req: ClientRequest) -> Route | None:
     :param routes: The routing table.
     :param req: The request as the provider built it.
     """
-    if not routes or req.method not in _PROXIED_METHODS or req.body or hdrs.RANGE in req.headers:
+    # a HEAD stays direct: some refusals of the proxy are told apart only by their body
+    if not routes or req.method != hdrs.METH_GET or req.body or hdrs.RANGE in req.headers:
         return None
     if req.url.scheme not in ("http", "https"):
         return None

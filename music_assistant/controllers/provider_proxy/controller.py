@@ -293,12 +293,15 @@ class ProviderProxyController(CoreController):
         :raises RateLimited: Any other request.
         """
         retry_after = min(parse_retry_after(headers.get(hdrs.RETRY_AFTER)), MAX_RETRY_AFTER)
-        wait = retry_after or DEFAULT_RETRY_AFTER
-        if self._budget_wait_until <= monotonic():
+        now = monotonic()
+        wait: float = retry_after or DEFAULT_RETRY_AFTER
+        if self._budget_wait_until <= now:
             self.logger.warning(
                 "The provider proxy budget of this server is used up for %s seconds", wait
             )
-        self._budget_wait_until = monotonic() + wait
+        # a later answer with a shorter wait does not end the wait sooner
+        wait = max(wait, self._budget_wait_until - now)
+        self._budget_wait_until = now + wait
         if not route.direct_spends_shared_key and current_priority() is not RequestPriority.LOW:
             raise ProxyUnavailableError("budget")
         raise self._budget_limited(route, wait)

@@ -128,12 +128,13 @@ async def test_streamed_body(registered: Rig) -> None:
     assert json.loads(b"".join(chunks)) == body
 
 
-async def test_head(registered: Rig) -> None:
-    """A HEAD request goes through the proxy as a HEAD."""
+async def test_head_stays_direct(registered: Rig) -> None:
+    """A HEAD request goes directly: some refusals of the proxy are told apart by their body."""
     rig = registered
     async with rig.mass.http_session.head(rig.url("/api/get")) as resp:
         assert resp.status == 200
-    assert rig.proxy.requests[0].method == "HEAD"
+    assert rig.proxy.requests == []
+    assert [seen.method for seen in rig.provider.requests] == ["HEAD"]
 
 
 async def test_proxy_leg_uses_the_verified_session(registered: Rig) -> None:
@@ -387,6 +388,23 @@ async def test_budget_wait_outlasts_a_failing_proxy(registered: Rig) -> None:
     assert len(rig.proxy.requests) == 2
     assert rig.provider.requests == []
     assert rig.counters() == {"budget_limited": 2}
+
+
+async def test_shorter_budget_wait_does_not_end_the_wait(
+    registered: Rig, clock: ManualClock
+) -> None:
+    """A later 429 with a shorter Retry-After does not end the budget wait sooner."""
+    rig = registered
+    rig.proxy.answers.extend([BUDGET_429, Answer(429, {"Retry-After": "1"}, BUDGET_429.body)])
+    with pytest.raises(RateLimited):
+        await rig.get_json("/api/get")
+    with pytest.raises(RateLimited) as err:
+        await rig.get_json("/api/get")
+    assert err.value.backoff_time == 120
+    clock.now += 2
+    with request_priority(RequestPriority.LOW), pytest.raises(RateLimited):
+        await rig.get_json("/api/get")
+    assert len(rig.proxy.requests) == 2
 
 
 async def test_budget_wait_ends(registered: Rig, clock: ManualClock) -> None:
