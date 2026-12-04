@@ -3421,6 +3421,8 @@ async def test_only_padding_from_a_loading_engine_still_fails_the_run(
 ) -> None:
     """A running sink pads a loading engine that never recovers: that is no audio either."""
     _shorten_stall_timeout(monkeypatch)
+    # several reads of padding, so it has to add up
+    monkeypatch.setattr(soloist_backend, "_STALL_TIMEOUT_S", 0.3)
     run = _live_run(tmp_path)
     run._reader = reader = asyncio.StreamReader()
     await run._handle_event(_playback_event("buffering", uri=TRACK_A))
@@ -3428,6 +3430,7 @@ async def test_only_padding_from_a_loading_engine_still_fails_the_run(
     async with asyncio.timeout(5):
         await run._read_capture()
     assert run._error == "Spotify stopped sending audio"
+    assert run._raw_total > _READ_CHUNK_SIZE
     # it failed on the padding itself, not once the pipe ran dry
     assert await asyncio.wait_for(reader.read(1), 0.1)
 
