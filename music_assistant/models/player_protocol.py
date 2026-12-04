@@ -83,10 +83,10 @@ LOGGER = logging.getLogger(__name__)
 # TypeVar for config value type inference
 _ConfigValueT = TypeVar("_ConfigValueT", bound=ConfigValueType)
 
-# config-derived cached properties (propcache keys in PlayerProtocol._cache); these are
+# config-derived cached property (propcache key in PlayerProtocol._cache); it is
 # only invalidated by set_config, all other cached properties (including those defined
 # by provider implementations) are invalidated on every state update
-_CONFIG_CACHED_PROPS = frozenset({"enabled", "flow_mode"})
+_CONFIG_CACHED_PROPS = frozenset({"enabled"})
 
 # the (sample_rate, bit_depth) pairs the sample rates setting offers
 _SAMPLE_RATES_SETTING_PAIRS = [
@@ -1902,7 +1902,7 @@ class PlayerProtocol(ABC):
             )
         return _clamp_elapsed_time(self.elapsed_time)
 
-    @cached_property
+    @property
     @final
     def flow_mode(self) -> bool:
         """Return if the player(protocol) plays a queue as one continuous stream."""
