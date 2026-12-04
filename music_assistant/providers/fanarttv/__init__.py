@@ -171,7 +171,15 @@ class FanartTvMetadataProvider(MetadataProvider):
     # None here only signals a failed or rate-limited request, so don't cache it
     @use_cache(86400 * 60, cache_none=False)  # Cache for 60 days
     async def _get_data(self, /, endpoint: str, **kwargs: str) -> dict[str, Any] | None:
-        """Get data from api."""
+        """
+        Get data from the fanart.tv API.
+
+        Returns an empty dict when fanart.tv has nothing for the id, or None when the
+        request failed.
+
+        :param endpoint: API endpoint path, e.g. ``music/<artist mbid>``.
+        :param kwargs: Extra query parameters.
+        """
         url = f"https://webservice.fanart.tv/v3/{endpoint}"
         headers = {
             "api-key": app_var("fanarttv_api_key"),
@@ -182,6 +190,11 @@ class FanartTvMetadataProvider(MetadataProvider):
             self.throttler,
             self.mass.http_session.get(url, params=kwargs, headers=headers) as response,
         ):
+            # an unknown id is a regular 200 answer (an empty object), anything else is a failure
+            if response.status != 200:
+                self.logger.warning("Failed to retrieve %s: HTTP %s", endpoint, response.status)
+                self.logger.debug(await response.text())
+                return None
             try:
                 result = await response.json()
             except (
