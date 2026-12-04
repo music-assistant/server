@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import io
+import json
 import struct
 from typing import TYPE_CHECKING
 
@@ -10,11 +12,13 @@ import numpy as np
 import pytest
 from music_assistant_models.enums import ContentType
 from music_assistant_models.media_items import AudioFormat
+from PIL import Image
 
 from music_assistant.controllers.streams import hls_stream
 from music_assistant.controllers.streams.hls_stream import (
     END_FRAGMENT_SAMPLES,
     HlsStream,
+    ItemTags,
     Mp4Splitter,
     encode_silence,
     fragment_samples,
@@ -23,7 +27,8 @@ from music_assistant.controllers.streams.hls_stream import (
 from music_assistant.helpers.ffmpeg import check_ffmpeg_version, get_ffmpeg_stream
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, Callable
+    from collections.abc import AsyncGenerator, Awaitable, Callable
+    from typing import Any
 
 PCM_16 = AudioFormat(content_type=ContentType.PCM_S16LE, sample_rate=44100, bit_depth=16)
 FLAC_16 = AudioFormat(content_type=ContentType.FLAC, sample_rate=44100, bit_depth=16)
@@ -64,6 +69,45 @@ async def _decode(mp4: bytes) -> bytes:
             )
         ]
     )
+
+
+def _jpeg() -> bytes:
+    """Make a small JPEG."""
+    image = io.BytesIO()
+    Image.new("RGB", (32, 32), (200, 40, 40)).save(image, "JPEG")
+    return image.getvalue()
+
+
+async def _probe(mp4: bytes) -> dict[str, Any]:
+    """
+    Return what ffprobe reads of the tags and the streams of MP4.
+
+    :param mp4: The MP4.
+    """
+    proc = await asyncio.create_subprocess_exec(
+        "ffprobe",
+        "-v",
+        "error",
+        "-show_entries",
+        "format_tags:stream=codec_type:stream_disposition=attached_pic",
+        "-of",
+        "json",
+        "-",
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE,
+    )
+    stdout, _ = await proc.communicate(mp4)
+    return dict(json.loads(stdout))
+
+
+def _moov_children(init: bytes) -> list[bytes]:
+    """
+    Return the boxes in the moov box of an init segment.
+
+    :param init: The init segment.
+    """
+    ((_, moov, moov_size),) = [box for box in _boxes(init) if box[0] == b"moov"]
+    return [init[offset : offset + size] for _, offset, size in _boxes(init, moov + 8, moov_size)]
 
 
 async def _close(hls: HlsStream) -> None:
@@ -174,6 +218,7 @@ def _hls(
     read_out: bool = True,
     head_start: int = HEAD_START,
     realtime: bool = False,
+    tags: Callable[[], Awaitable[ItemTags | None]] | None = None,
 ) -> HlsStream:
     """
     Build the HLS stream of an item that declares a length.
@@ -182,9 +227,16 @@ def _hls(
     :param read_out: What the stream is told of whether the source was read to its end.
     :param head_start: Seconds of audio the stream may send ahead of playback.
     :param realtime: Whether the source hands its audio over at playback pace.
+    :param tags: Returns the details and cover art of the item.
     """
     return HlsStream(
-        PCM_16, FLAC_16, round(seconds * 44100), head_start, lambda: read_out, realtime=realtime
+        PCM_16,
+        FLAC_16,
+        round(seconds * 44100),
+        head_start,
+        lambda: read_out,
+        realtime=realtime,
+        tags=tags,
     )
 
 
@@ -253,6 +305,55 @@ async def test_a_fragment_is_moved_to_its_place(output_format: AudioFormat) -> N
     assert len(patched) == len(fragment)
     mdat = _boxes(fragment)[1][1]
     assert patched[mdat:] == fragment[mdat:]
+
+
+async def test_the_init_segment_carries_the_details_and_cover_of_the_item() -> None:
+    """Tags and a cover go into the metadata of the init segment, and its track stays as it is."""
+    cover = _jpeg()
+
+    async def _tags() -> ItemTags:
+        return ItemTags(title="Tïtle", artist="Artist A, Artist B", album="Album", cover=cover)
+
+    pcm = _tone(15)
+    hls = _hls(15, tags=_tags)
+    init = await hls.init_segment()
+
+    probed = await _probe(init)
+    assert (
+        probed["format"]["tags"].items()
+        >= {
+            "title": "Tïtle",
+            "artist": "Artist A, Artist B",
+            "album": "Album",
+        }.items()
+    )
+    # the cover is no track of its own: ffmpeg reads it from the metadata as a picture
+    assert [(s["codec_type"], s["disposition"]["attached_pic"]) for s in probed["streams"]] == [
+        ("audio", 0),
+        ("video", 1),
+    ]
+    assert cover in init
+    untagged = _moov_children((await encode_silence(FLAC_16))[0])
+    tagged = _moov_children(init)
+    assert [box for box in tagged if box[4:8] != b"udta"] == [
+        box for box in untagged if box[4:8] != b"udta"
+    ]
+    encodes = _Encodes(hls, pcm)
+    segments = [await hls.segment(index, encodes, _connected) for index in range(2)]
+    assert await _decode(init + b"".join(s for s in segments if s)) == pcm
+    await _close(hls)
+
+
+@pytest.mark.parametrize("tags", [None, ItemTags()], ids=["no tags", "empty tags"])
+async def test_an_item_without_details_has_the_plain_init_segment(tags: ItemTags | None) -> None:
+    """The init segment of an item without details or cover is that of its format."""
+
+    async def _tags() -> ItemTags | None:
+        return tags
+
+    hls = _hls(15, tags=_tags)
+
+    assert await hls.init_segment() == (await encode_silence(FLAC_16))[0]
 
 
 async def test_an_encode_is_cut_the_same_in_any_chunks() -> None:

@@ -138,6 +138,7 @@ from music_assistant.controllers.streams.hls_stream import (
     PLAYLIST_NAME,
     SEGMENT_SUFFIX,
     HlsStream,
+    ItemTags,
     encode_format_of,
     encoder_args,
 )
@@ -3358,6 +3359,7 @@ class StreamsController(CoreController):
                 FILE_HEAD_START[profile],
                 lambda: _source_read_out(queue_item, mix),
                 realtime=profile == PacingProfile.REALTIME,
+                tags=partial(self._hls_item_tags, queue_item),
             )
             hls.mix = mix
             self._hls_streams.add(url_player_id, key, hls)
@@ -3382,6 +3384,34 @@ class StreamsController(CoreController):
                 request, hls, queue, queue_item, player, int(part.removesuffix(SEGMENT_SUFFIX))
             )
         return web.Response(body=body, headers=headers)
+
+    async def _hls_item_tags(self, queue_item: QueueItem) -> ItemTags | None:
+        """
+        Return the details and cover art of a queue item, for the init segment of its HLS stream.
+
+        :param queue_item: The queue item.
+        """
+        if (media_item := queue_item.media_item) is None:
+            return None
+        # a podcast episode has no artists, the podcast name takes the artist line
+        podcast = getattr(media_item, "podcast", None)
+        album = getattr(media_item, "album", None)
+        cover: bytes | str | None = None
+        if image := queue_item.image:
+            with suppress(MediaNotFoundError):
+                cover = await self.mass.metadata.get_thumbnail(
+                    image.path,
+                    image.provider,
+                    size=512,
+                    image_format="jpeg",
+                    flatten_transparency=True,
+                )
+        return ItemTags(
+            title=media_item.name,
+            artist=getattr(media_item, "artist_str", "") or (podcast.name if podcast else None),
+            album=album.name if album else None,
+            cover=cover if isinstance(cover, bytes) else None,
+        )
 
     async def _hls_segment(
         self,

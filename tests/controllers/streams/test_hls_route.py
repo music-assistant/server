@@ -10,9 +10,11 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import make_mocked_request
-from music_assistant_models.enums import ContentType, CrossfadeMode, MediaType
-from music_assistant_models.media_items import AudioFormat
+from music_assistant_models.enums import ContentType, CrossfadeMode, ImageType, MediaType
+from music_assistant_models.errors import MediaNotFoundError
+from music_assistant_models.media_items import AudioFormat, ItemMapping, MediaItemImage, Track
 from music_assistant_models.player import PlayerMedia
+from music_assistant_models.unique_list import UniqueList
 
 from music_assistant.controllers.streams import hls_stream
 from music_assistant.controllers.streams.controller import StreamsController
@@ -33,7 +35,7 @@ from tests.controllers.streams.test_file_stream_route import (
     _Rig,
     _tone,
 )
-from tests.controllers.streams.test_hls_stream import _Clock
+from tests.controllers.streams.test_hls_stream import _Clock, _jpeg, _probe
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
@@ -53,6 +55,7 @@ _HLS_METHODS = (
     "pauses_in_place",
     "release_file_streams",
     "_serve_hls",
+    "_hls_item_tags",
     "_hls_segment",
     "_encode_hls",
     "_serve_live_item",
@@ -400,6 +403,56 @@ async def test_every_part_names_the_item() -> None:
     parts = [await _fetch(rig.ctrl, part) for part in ("index.m3u8", "init.mp4", "0.m4s")]
 
     assert all(part.headers["icy-name"] == "Artist - Title" for part in parts)
+    await _release(rig.ctrl)
+
+
+@pytest.mark.parametrize("cover_found", [True, False], ids=["cover", "no cover"])
+async def test_the_init_segment_carries_the_details_and_cover_of_the_track(
+    cover_found: bool,
+) -> None:
+    """A Bluesound player reads the details and the cover of a track from its init segment."""
+    rig = await _hls_rig()
+    cover = _jpeg()
+    rig.queue_item.media_item = Track(
+        item_id="1",
+        provider="library",
+        name="Title",
+        provider_mappings=set(),
+        artists=UniqueList(
+            [
+                ItemMapping(
+                    item_id="2", provider="library", name="Artist", media_type=MediaType.ARTIST
+                )
+            ]
+        ),
+        album=ItemMapping(
+            item_id="3", provider="library", name="Album", media_type=MediaType.ALBUM
+        ),
+    )
+    rig.queue_item.image = MediaItemImage(type=ImageType.THUMB, path="cover.jpg", provider="file")
+    get_thumbnail = rig.ctrl.mass.metadata.get_thumbnail = AsyncMock(
+        return_value=cover if cover_found else None,
+        side_effect=None if cover_found else MediaNotFoundError("gone"),
+    )
+
+    init = _body(await _fetch(rig.ctrl, "init.mp4"))
+
+    probed = await _probe(init)
+    assert (
+        probed["format"]["tags"].items()
+        >= {
+            "title": "Title",
+            "artist": "Artist",
+            "album": "Album",
+        }.items()
+    )
+    assert (cover in init) == cover_found
+    assert len(probed["streams"]) == 1 + cover_found
+    get_thumbnail.assert_awaited_once_with(
+        "cover.jpg", "file", size=512, image_format="jpeg", flatten_transparency=True
+    )
+    segment = _body(await _fetch(rig.ctrl, "0.m4s"))
+    assert await _decode(init + segment) == rig.pcm[: 10 * rig.pcm_format.pcm_sample_size]
     await _release(rig.ctrl)
 
 

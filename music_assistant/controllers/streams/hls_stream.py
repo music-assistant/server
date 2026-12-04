@@ -15,6 +15,7 @@ import struct
 import time
 from collections import deque
 from copy import copy
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Final
 from urllib.parse import urlparse
 
@@ -25,7 +26,7 @@ from music_assistant.controllers.streams.file_stream import ALLOWANCE_RATE, RUN_
 from music_assistant.helpers.ffmpeg import get_ffmpeg_stream
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, Callable, Coroutine, Iterator
+    from collections.abc import AsyncGenerator, Awaitable, Callable, Coroutine, Iterator
     from typing import Any
 
     from music_assistant.controllers.streams.mixed_track import MixedTrack
@@ -69,10 +70,23 @@ RUN_IDLE_TIMEOUT: Final[int] = 30
 # audio. A player that gets an error for such a segment cuts off the end of the track.
 END_FRAGMENT_SAMPLES: Final[int] = 64
 
+# The type of the data of a cover art item in MP4 metadata that holds a JPEG.
+_COVER_JPEG: Final[int] = 13
+
 # The flags of a tfhd box with a default sample duration, and of a trun box whose samples each
 # have a duration of their own.
 _TFHD_DEFAULT_DURATION: Final[int] = 0x08
 _TRUN_SAMPLE_DURATION: Final[int] = 0x100
+
+
+@dataclass(frozen=True)
+class ItemTags:
+    """The details of an item and its cover art (a JPEG), as tags in its HLS stream."""
+
+    title: str | None = None
+    artist: str | None = None
+    album: str | None = None
+    cover: bytes | None = None
 
 
 def patch_fragment(fragment: bytes, sequence_number: int, decode_time: int) -> bytes:
@@ -174,14 +188,23 @@ def encoder_args(sample_rate: int, segment_seconds: int = SEGMENT_SECONDS) -> li
     ]
 
 
-async def encode_silence(output_format: AudioFormat) -> tuple[bytes, bytes]:
+async def encode_silence(
+    output_format: AudioFormat, tags: ItemTags | None = None
+) -> tuple[bytes, bytes]:
     """
     Return the init segment of an HLS stream in a format, and a fragment of a short silence.
 
-    The init segment only depends on the format, so every encode of the stream has the same.
+    The track of the init segment only depends on the format, so it fits every encode of the
+    stream. Only the init segment carries the tags.
 
     :param output_format: The FLAC format of the stream.
+    :param tags: The details and cover art of the item, for its init segment.
     """
+    metadata_args: list[str] = []
+    if tags is not None:
+        for key, value in (("title", tags.title), ("artist", tags.artist), ("album", tags.album)):
+            if value:
+                metadata_args += ["-metadata", f"{key}={value}"]
     pcm_format = AudioFormat(
         content_type=ContentType.from_bit_depth(output_format.bit_depth),
         sample_rate=output_format.sample_rate,
@@ -198,10 +221,13 @@ async def encode_silence(output_format: AudioFormat) -> tuple[bytes, bytes]:
         audio_input=_silence(),
         input_format=pcm_format,
         output_format=encode_format_of(output_format),
-        extra_output_args=encoder_args(output_format.sample_rate),
+        extra_output_args=[*encoder_args(output_format.sample_rate), *metadata_args],
     ):
         fragments += splitter.feed(chunk)
-    return bytes(splitter.init), fragments[0]
+    init = bytes(splitter.init)
+    if tags is not None and tags.cover:
+        init = _add_cover(init, tags.cover)
+    return init, fragments[0]
 
 
 class Mp4Splitter:
@@ -255,6 +281,7 @@ class HlsStream:
         head_start: int,
         source_read_out: Callable[[], bool],
         realtime: bool = False,
+        tags: Callable[[], Awaitable[ItemTags | None]] | None = None,
     ) -> None:
         """
         Initialize the stream, on the first request for it.
@@ -267,6 +294,7 @@ class HlsStream:
         :param realtime: Whether the source of the item hands its audio over at playback
             pace. The stream then has short segments, and a request never waits for an encode
             to make the segments before its own.
+        :param tags: Returns the details and cover art of the item, for its init segment.
         """
         self.pcm_format = pcm_format
         self.output_format = output_format
@@ -287,6 +315,7 @@ class HlsStream:
         self.audio_end: int | None = None
         self._audio_end_frame = 0
         self._source_read_out = source_read_out
+        self._tags = tags
         self._head_start = head_start
         self._kept: dict[int, bytes] = {}
         self._run: _EncodeRun | None = None
@@ -515,7 +544,8 @@ class HlsStream:
         """Return the init segment of the stream and its fragment of a short silence."""
         async with self._silence_lock:
             if self._silence is None:
-                self._silence = await encode_silence(self.output_format)
+                tags = await self._tags() if self._tags is not None else None
+                self._silence = await encode_silence(self.output_format, tags)
         return self._silence
 
     def _keep(self, index: int, segment: bytes) -> None:
@@ -619,6 +649,42 @@ def _boxes(
             return
         yield box_type, offset, size
         offset += size
+
+
+def _add_cover(init: bytes, cover: bytes) -> bytes:
+    """
+    Return an init segment with a JPEG added to its metadata as cover art.
+
+    :param init: An init segment with an item list in its metadata (moov/udta/meta/ilst).
+    :param cover: The JPEG.
+    """
+    # ffmpeg writes cover art in fragmented MP4 only with a track of its own, so the covr item
+    # goes into the item list here, and every box that holds it grows by its size
+    holders: list[int] = []
+    start, end = 0, len(init)
+    for holder_type in (b"moov", b"udta", b"meta", b"ilst"):
+        found = next(
+            (
+                (offset, size)
+                for box_type, offset, size in _boxes(init, start, end)
+                if box_type == holder_type
+            ),
+            None,
+        )
+        if found is None:
+            return init
+        offset, size = found
+        holders.append(offset)
+        # meta is a full box: its children follow its version and flags
+        start, end = offset + (12 if holder_type == b"meta" else 8), offset + size
+    data = struct.pack(">I4sII", 16 + len(cover), b"data", _COVER_JPEG, 0) + cover
+    covr = struct.pack(">I4s", 8 + len(data), b"covr") + data
+    tagged = bytearray(init[:end] + covr + init[end:])
+    for offset in holders:
+        struct.pack_into(
+            ">I", tagged, offset, struct.unpack_from(">I", tagged, offset)[0] + len(covr)
+        )
+    return bytes(tagged)
 
 
 def _trun_samples(fragment: bytes, trun: int, flags: int, default_duration: int) -> int:
