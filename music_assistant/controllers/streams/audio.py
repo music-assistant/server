@@ -70,13 +70,11 @@ from music_assistant_models.player_queue import PlayLogEntry
 from music_assistant_models.streamdetails import MultiPartPath, StreamMetadata
 
 from music_assistant.constants import (
-    CONF_CROSSFADE_DURATION,
     CONF_CROSSOVER_FREQUENCY,
     CONF_ENTRY_CROSSFADE_DIFFERENT_SAMPLE_RATES,
     CONF_ENTRY_VOLUME_NORMALIZATION_TARGET,
     CONF_HIGH_PASS_MAIN_SPEAKERS,
     CONF_OUTPUT_CHANNELS,
-    CONF_PLAYER_QUEUES,
     CONF_SUBWOOFER_LEVEL,
     CONF_SUBWOOFER_OWN_CROSSOVER,
     CONF_VALUE_DISABLED,
@@ -139,6 +137,7 @@ from music_assistant.controllers.streams.constants import (
     UNPLAYABLE_TRACK_MATCH_TIMEOUT,
     VOICE_OVER_RAMP,
     BufferMode,
+    get_standard_crossfade_duration,
 )
 from music_assistant.controllers.streams.errors import RadioStreamRefusedError
 from music_assistant.controllers.streams.item_gain import (
@@ -247,10 +246,6 @@ if TYPE_CHECKING:
     from music_assistant.models.player_protocol import PlayerProtocol
     from music_assistant.models.provider import Provider
 
-# ruff: noqa: PLR0915
-
-# Seconds of PCM at the start of a track that are yielded straight to the player,
-# never held back for a crossfade.
 # Minimum overlap worth blending; below this the tail plays out and the boundary
 # is a hard cut. The configured mode picks the fade, this only decides whether a
 # boundary can carry one at all.
@@ -1226,7 +1221,7 @@ class StreamsAudio:
             async for chunk in media_stream:
                 yield chunk
 
-    async def resolve_radio_stream(self, url: str) -> tuple[str, StreamType]:
+    async def resolve_radio_stream(self, url: str) -> tuple[str, StreamType]:  # noqa: PLR0915
         """
         Resolve a streaming radio URL.
 
@@ -1662,7 +1657,7 @@ class StreamsAudio:
             raise
         return inputs, tuple(fds)
 
-    def get_player_output_plan(
+    def get_player_output_plan(  # noqa: PLR0915
         self,
         protocol_id: str,
         input_format: AudioFormat,
@@ -2087,7 +2082,7 @@ class StreamsAudio:
                 analysis_tap.stop()
             streamdetails.seconds_streamed = bytes_received / pcm_format.pcm_sample_size
 
-    async def get_queue_item_stream(  # noqa: C901, PLR0912
+    async def get_queue_item_stream(  # noqa: C901, PLR0912, PLR0915
         self,
         queue_item: QueueItem,
         pcm_format: AudioFormat,
@@ -2473,7 +2468,7 @@ class StreamsAudio:
             self._claim_item(claim, None)
             buffer_user.release()
 
-    async def get_queue_item_stream_with_smartfade(  # noqa: C901, PLR0912
+    async def get_queue_item_stream_with_smartfade(  # noqa: C901, PLR0912, PLR0915
         self,
         player: PlayerProtocol,
         queue_item: QueueItem,
@@ -3058,7 +3053,7 @@ class StreamsAudio:
             ),
         )
 
-    async def get_queue_flow_stream(  # noqa: C901, PLR0912
+    async def get_queue_flow_stream(  # noqa: C901, PLR0912, PLR0915
         self,
         queue: PlayerQueue,
         start_queue_item: QueueItem,
@@ -3080,7 +3075,6 @@ class StreamsAudio:
             connected; once it reports False, the stream ends before its next item and
             does not report the queue completed.
         """
-        # ruff: noqa: PLR0915
         assert pcm_format.content_type.is_pcm()
         queue_track = None
         last_fadeout_part: bytes = b""
@@ -3135,11 +3129,7 @@ class StreamsAudio:
             standard_crossfade_duration = 0
         else:
             crossfade_mode = self.mass.streams.get_crossfade_mode(queue)
-            # crossfade duration is a global (queue controller) setting; fallback matches
-            # CONF_ENTRY_CROSSFADE_DURATION's default
-            standard_crossfade_duration = self.mass.config.get_raw_core_config_value(
-                CONF_PLAYER_QUEUES, CONF_CROSSFADE_DURATION, 8
-            )
+            standard_crossfade_duration = get_standard_crossfade_duration(self.mass)
         # note: get_crossfade_mode() already falls back to standard when smart fades aren't
         # available (no analysis provider / minimal buffer), so crossfade_mode is safe to use.
         self.logger.info(
@@ -3215,9 +3205,7 @@ class StreamsAudio:
                     item_crossfade_mode = CrossfadeMode.DISABLED
                 else:
                     item_crossfade_mode = self.mass.streams.get_crossfade_mode(queue)
-                    standard_crossfade_duration = self.mass.config.get_raw_core_config_value(
-                        CONF_PLAYER_QUEUES, CONF_CROSSFADE_DURATION, 8
-                    )
+                    standard_crossfade_duration = get_standard_crossfade_duration(self.mass)
                 # the item before fades into this one as the queue is set; a declared
                 # overlap only concerns this item's own tail, into the item after it
                 incoming_mode = item_crossfade_mode
@@ -4063,7 +4051,39 @@ class StreamsAudio:
         :param mapping: The provider mapping of the item.
         :param allowed: Music sources the playback user may use, or None for all of them.
         """
-        return self._get_mapping_providers(mapping, allowed)
+        providers: list[Provider] = []
+        if (
+            (
+                primary_provider := self.mass.get_provider(
+                    mapping.provider_instance, return_unavailable=True
+                )
+            )
+            and primary_provider.available
+            # a plugin provider (ai_radio, smart_playlist) carries no access record of its
+            # own, so only music sources are narrowed down to what this user may use
+            and (
+                allowed is None
+                or primary_provider.type != ProviderType.MUSIC
+                or primary_provider.instance_id in allowed
+            )
+        ):
+            providers.append(primary_provider)
+        # another account of the same streaming catalog serves the same item ID,
+        # so it can stand in when the mapped instance can not
+        for provider in self.mass.providers:
+            if (
+                not isinstance(provider, MusicProvider)
+                or not provider.available
+                or not provider.is_streaming_provider
+                or provider.domain != mapping.provider_domain
+                or provider in providers
+                or (allowed is not None and provider.instance_id not in allowed)
+            ):
+                continue
+            providers.append(provider)
+        if not providers:
+            self.logger.debug("Skipping %s - provider not available", mapping)
+        return providers
 
     def get_stream_candidates(
         self,
@@ -4092,7 +4112,7 @@ class StreamsAudio:
             if not mapping.available:
                 self.logger.debug("Skipping unavailable %s", mapping)
                 continue
-            for provider in self._get_mapping_providers(mapping, allowed):
+            for provider in self.get_stream_providers(mapping, allowed):
                 if excluded_provider_instances and (
                     provider.instance_id in excluded_provider_instances
                 ):
@@ -4116,7 +4136,15 @@ class StreamsAudio:
         :param media_item: The item whose own mappings define the providers it is known on.
         :param allowed: Music sources the playback user may use, or None for all of them.
         """
-        return self._has_alternative_match_providers(media_item, allowed)
+        return bool(
+            copy_search_providers(
+                self.mass.music.providers,
+                MediaType.TRACK,
+                media_item.provider_mappings,
+                allowed,
+                (),
+            )
+        )
 
     async def has_searchable_match_providers(
         self, track: Track, allowed: list[str] | None, preferred: list[str]
@@ -4136,7 +4164,7 @@ class StreamsAudio:
                 return True
         return False
 
-    async def get_shoutcast_stream(
+    async def get_shoutcast_stream(  # noqa: PLR0915
         self, url: str, streamdetails: StreamDetails
     ) -> AsyncGenerator[bytes]:
         """
@@ -4530,7 +4558,7 @@ class StreamsAudio:
             return (validate_url, fallback_stream_type)
         return await self._cache_radio_result(url, fallback_stream_type, resolved_url=validate_url)
 
-    async def _get_stream_details(
+    async def _get_stream_details(  # noqa: PLR0915
         self,
         queue_item: QueueItem,
         seek_position: int,
@@ -4617,26 +4645,25 @@ class StreamsAudio:
                 policy = replace(policy, upgrade_below=None)
                 if policy.mode == StreamSourceMode.BEST_QUALITY_PER_TRACK:
                     policy = replace(policy, mode=StreamSourceMode.BEST_QUALITY)
-            candidates = self._get_streamdetail_candidates(
-                media_item.provider_mappings,
-                preferred_providers,
-                excluded_provider_instances,
-                allowed,
-                policy,
-                pinned=pinned,
-                stand_ins=sources.stand_ins,
-            )
-            if not candidates and allowed is not None:
-                # tell an item blocked by the user's music sources apart from one whose
-                # sources are merely unreachable, by rebuilding without the restriction
-                blocked = self._get_streamdetail_candidates(
+
+            def streamdetail_candidates(
+                allowed_sources: list[str] | None, stand_ins: Sequence[str] = ()
+            ) -> list[tuple[ProviderMapping, Provider]]:
+                return self._get_streamdetail_candidates(
                     media_item.provider_mappings,
                     preferred_providers,
                     excluded_provider_instances,
-                    None,
+                    allowed_sources,
                     policy,
                     pinned=pinned,
+                    stand_ins=stand_ins,
                 )
+
+            candidates = streamdetail_candidates(allowed, sources.stand_ins)
+            if not candidates and allowed is not None:
+                # tell an item blocked by the user's music sources apart from one whose
+                # sources are merely unreachable, by rebuilding without the restriction
+                blocked = streamdetail_candidates(None)
                 if blocked:
                     msg = f"{queue_item.name} is not available on any music source of this user"
                     raise MediaNotFoundError(msg, translation_key="media_not_available_for_user")
@@ -4658,15 +4685,7 @@ class StreamsAudio:
                     no_playable_copy=True,
                 )
             ):
-                candidates = self._get_streamdetail_candidates(
-                    media_item.provider_mappings,
-                    preferred_providers,
-                    excluded_provider_instances,
-                    allowed,
-                    policy,
-                    pinned=pinned,
-                    stand_ins=sources.stand_ins,
-                )
+                candidates = streamdetail_candidates(allowed, sources.stand_ins)
             if (
                 policy.upgrade_below is not None
                 # a reselection around a source at its stream limit wants any copy that plays
@@ -4677,15 +4696,7 @@ class StreamsAudio:
                     queue_item, policy.upgrade_below, allowed, preferred_providers
                 )
             ):
-                candidates = self._get_streamdetail_candidates(
-                    media_item.provider_mappings,
-                    preferred_providers,
-                    excluded_provider_instances,
-                    allowed,
-                    policy,
-                    pinned=pinned,
-                    stand_ins=sources.stand_ins,
-                )
+                candidates = streamdetail_candidates(allowed, sources.stand_ins)
             streamdetails = await self._request_streamdetails(candidates, media_item)
 
             if not streamdetails:
@@ -4755,7 +4766,7 @@ class StreamsAudio:
         )
         return streamdetails
 
-    async def _get_audio_buffer(  # noqa: C901, PLR0912
+    async def _get_audio_buffer(  # noqa: C901, PLR0912, PLR0915
         self,
         queue_item: QueueItem,
         seek_position_ms: int,
@@ -4805,7 +4816,7 @@ class StreamsAudio:
                 queue_item.media_item.provider_mappings if queue_item.media_item else ()
             )
             if mapping.available
-            for provider in self._get_mapping_providers(mapping, sources.usable)
+            for provider in self.get_stream_providers(mapping, sources.usable)
         }
         if initial_streamdetails is not None:
             all_candidate_instances.add(initial_streamdetails.provider)
@@ -4814,7 +4825,7 @@ class StreamsAudio:
         match_pending = (
             allow_provider_match
             and isinstance(queue_item.media_item, Track)
-            and self._has_alternative_match_providers(queue_item.media_item, allowed)
+            and self.has_alternative_match_providers(queue_item.media_item, allowed)
         )
 
         deadline = loop.time() + capacity_wait_timeout
@@ -5318,50 +5329,6 @@ class StreamsAudio:
             provider.type != ProviderType.MUSIC or instance_id in allowed
         )
 
-    def _get_mapping_providers(
-        self, mapping: ProviderMapping, allowed: list[str] | None
-    ) -> list[Provider]:
-        """
-        Return the mapped provider followed by compatible instances of its streaming catalog.
-
-        :param mapping: Provider mapping whose item ID will be requested.
-        :param allowed: Music sources the playback user may use, or None for all of them.
-        :return: Loaded provider instances that can resolve the mapping.
-        """
-        providers: list[Provider] = []
-        if (
-            (
-                primary_provider := self.mass.get_provider(
-                    mapping.provider_instance, return_unavailable=True
-                )
-            )
-            and primary_provider.available
-            # a plugin provider (ai_radio, smart_playlist) carries no access record of its
-            # own, so only music sources are narrowed down to what this user may use
-            and (
-                allowed is None
-                or primary_provider.type != ProviderType.MUSIC
-                or primary_provider.instance_id in allowed
-            )
-        ):
-            providers.append(primary_provider)
-        # another account of the same streaming catalog serves the same item ID,
-        # so it can stand in when the mapped instance can not
-        for provider in self.mass.providers:
-            if (
-                not isinstance(provider, MusicProvider)
-                or not provider.available
-                or not provider.is_streaming_provider
-                or provider.domain != mapping.provider_domain
-                or provider in providers
-                or (allowed is not None and provider.instance_id not in allowed)
-            ):
-                continue
-            providers.append(provider)
-        if not providers:
-            self.logger.debug("Skipping %s - provider not available", mapping)
-        return providers
-
     def _match_search_providers(
         self,
         track: Track,
@@ -5391,25 +5358,6 @@ class StreamsAudio:
         )
         return copy_search_providers(
             providers, MediaType.TRACK, track.provider_mappings, allowed, preferred
-        )
-
-    def _has_alternative_match_providers(
-        self, media_item: Playlist | Album | Track, allowed: list[str] | None
-    ) -> bool:
-        """
-        Return whether any configured streaming provider could carry an unmapped match.
-
-        :param media_item: Item whose existing mappings define the known provider domains.
-        :param allowed: Music sources the playback user may use, or None for all of them.
-        """
-        return bool(
-            copy_search_providers(
-                self.mass.music.providers,
-                MediaType.TRACK,
-                media_item.provider_mappings,
-                allowed,
-                (),
-            )
         )
 
     async def _discover_alternative_provider_mappings(
@@ -5526,7 +5474,7 @@ class StreamsAudio:
         return {
             provider.instance_id
             for mapping in usable
-            for provider in self._get_mapping_providers(mapping, allowed)
+            for provider in self.get_stream_providers(mapping, allowed)
         }
 
     async def _search_better_copy(
@@ -5719,7 +5667,7 @@ class StreamsAudio:
                 audio_format=audio_format,
             )
 
-    async def _get_media_stream(  # noqa: PLR0912
+    async def _get_media_stream(  # noqa: PLR0912, PLR0915
         self,
         streamdetails: StreamDetails,
         pcm_format: AudioFormat,
@@ -6026,13 +5974,7 @@ class StreamsAudio:
 
     async def _refresh_radio_stream_details(self, streamdetails: StreamDetails) -> None:
         """Point radio stream details at a fresh stream from the provider that issued them."""
-        # pin the exact instance, see _resolve_media_stream_source
-        provider = self.mass.get_provider(streamdetails.provider, return_unavailable=True)
-        if provider is None or not provider.available:
-            raise ProviderUnavailableError(
-                f"Provider {streamdetails.provider} for stream is no longer available"
-            )
-        stream_prov = cast("AudioStreamMixin", provider)
+        stream_prov = self._issuing_stream_provider(streamdetails)
         with request_priority(RequestPriority.HIGH):
             fresh = await stream_prov.get_stream_details(
                 streamdetails.item_id, streamdetails.media_type
@@ -6419,14 +6361,7 @@ class StreamsAudio:
                     seek_position=seek_position if streamdetails.can_seek else 0,
                 )
             else:
-                # Pin the exact instance: a domain fallback would stream from a sibling
-                # account while the source-stream slot is charged to the issuing instance.
-                provider = self.mass.get_provider(streamdetails.provider, return_unavailable=True)
-                if provider is None or not provider.available:
-                    raise ProviderUnavailableError(
-                        f"Provider {streamdetails.provider} for stream is no longer available"
-                    )
-                stream_prov = cast("AudioStreamMixin", provider)
+                stream_prov = self._issuing_stream_provider(streamdetails)
                 audio_source = stream_prov.get_audio_stream(
                     streamdetails, seek_position=seek_position if streamdetails.can_seek else 0
                 )
@@ -6524,13 +6459,7 @@ class StreamsAudio:
         :param seek_position: Requested seek offset in seconds.
         """
         if streamdetails.stream_type == StreamType.CUSTOM:
-            # pin the exact instance, see _resolve_media_stream_source
-            provider = self.mass.get_provider(streamdetails.provider, return_unavailable=True)
-            if provider is None or not provider.available:
-                raise ProviderUnavailableError(
-                    f"Provider {streamdetails.provider} for stream is no longer available"
-                )
-            stream_prov = cast("AudioStreamMixin", provider)
+            stream_prov = self._issuing_stream_provider(streamdetails)
             audio_source = stream_prov.get_audio_stream(
                 streamdetails, seek_position=seek_position if streamdetails.can_seek else 0
             )
@@ -6541,6 +6470,22 @@ class StreamsAudio:
             assert isinstance(streamdetails.path, str)  # for type checking
             return read_named_pipe(streamdetails.path)
         raise AudioError(f"Unsupported stream_type {streamdetails.stream_type} for AudioSource")
+
+    def _issuing_stream_provider(self, streamdetails: StreamDetails) -> AudioStreamMixin:
+        """
+        Return the provider instance that issued the stream details, to stream them from.
+
+        :param streamdetails: The stream details to stream.
+        :raises ProviderUnavailableError: When that instance is no longer available.
+        """
+        # Pin the exact instance: a domain fallback would stream from a sibling
+        # account while the source-stream slot is charged to the issuing instance.
+        provider = self.mass.get_provider(streamdetails.provider, return_unavailable=True)
+        if provider is None or not provider.available:
+            raise ProviderUnavailableError(
+                f"Provider {streamdetails.provider} for stream is no longer available"
+            )
+        return cast("AudioStreamMixin", provider)
 
     def _handle_inband_metadata(
         self, streamdetails: StreamDetails, metadata: dict[str, str]
@@ -7103,7 +7048,7 @@ class StreamsAudio:
         segments = min(max(needed, HLS_RADIO_MIN_START_SEGMENTS), len(durations))
         return segments, sum(durations[-segments:])
 
-    async def _update_hls_radio_metadata(
+    async def _update_hls_radio_metadata(  # noqa: PLR0915
         self,
         streamdetails: StreamDetails,
         elapsed_time: int,

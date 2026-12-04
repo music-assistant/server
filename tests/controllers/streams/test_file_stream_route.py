@@ -942,7 +942,6 @@ async def test_a_track_that_is_shorter_than_its_item_lists_ends_where_its_audio_
 
 
 @pytest.mark.usefixtures("passthrough_encoder")
-@pytest.mark.usefixtures("passthrough_encoder")
 @pytest.mark.parametrize(
     ("byte_range", "wanted"),
     [

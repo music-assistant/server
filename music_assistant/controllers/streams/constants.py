@@ -3,16 +3,22 @@
 from __future__ import annotations
 
 from enum import StrEnum
-from typing import Final
+from typing import TYPE_CHECKING, Final, cast
 
 from music_assistant_models.enums import ContentType, MediaType, VolumeNormalizationMode
 
 from music_assistant.constants import (
+    CONF_CROSSFADE_DURATION,
+    CONF_ENTRY_CROSSFADE_DURATION,
+    CONF_PLAYER_QUEUES,
     DB_TABLE_AUDIO_ANALYSIS,
     DB_TABLE_AUDIO_ANALYSIS_FAILURES,
     DB_TABLE_SETTINGS,
 )
 from music_assistant.helpers.util import get_total_system_memory, meets_memory_target
+
+if TYPE_CHECKING:
+    from music_assistant.mass import MusicAssistant
 
 # What the volume normalization preference falls back to: Automatic.
 DEFAULT_VOLUME_NORMALIZATION_MODE: Final = VolumeNormalizationMode.FALLBACK_DYNAMIC
@@ -257,6 +263,22 @@ def get_available_buffer_sizes() -> list[BufferSize]:
     if meets_memory_target(TOTAL_SYSTEM_MEMORY_GB, MAXIMUM_MIN_RAM_GB):
         sizes.append(BufferSize.MAXIMUM)
     return sizes
+
+
+def get_standard_crossfade_duration(mass: MusicAssistant) -> int:
+    """
+    Return the configured duration of a standard crossfade, in seconds.
+
+    :param mass: The Music Assistant instance to read the setting from.
+    """
+    return cast(
+        "int",
+        mass.config.get_raw_core_config_value(
+            CONF_PLAYER_QUEUES,
+            CONF_CROSSFADE_DURATION,
+            CONF_ENTRY_CROSSFADE_DURATION.default_value,
+        ),
+    )
 
 
 def _get_default_buffer_size() -> str:

@@ -53,13 +53,11 @@ from music_assistant.constants import (
     CONF_BACKGROUND_SCAN_CONCURRENCY,
     CONF_BIND_IP,
     CONF_BIND_PORT,
-    CONF_CROSSFADE_DURATION,
     CONF_CROSSFADE_MODE,
     CONF_ENTRY_ENABLE_ICY_METADATA,
     CONF_ENTRY_LOG_LEVEL,
     CONF_ENTRY_VOLUME_NORMALIZATION_TARGET,
     CONF_LOG_LEVEL,
-    CONF_PLAYER_QUEUES,
     CONF_PUBLISH_IP,
     CONF_VALUE_AUTO,
     CONF_VOLUME_NORMALIZATION_FIXED_GAIN_RADIO,
@@ -111,6 +109,7 @@ from music_assistant.controllers.streams.constants import (
     BufferSize,
     PacingProfile,
     get_available_buffer_sizes,
+    get_standard_crossfade_duration,
     output_pacing_args,
     pacing_profile,
 )
@@ -418,6 +417,9 @@ class StreamsController(CoreController):
         self.live_announcements = LiveAnnouncementManager(mass, self.logger)
         self._bind_ip: str = "0.0.0.0"  # noqa: S104 - listen on all interfaces by default
         self._base_url: str = ""
+        # the address and port players are handed, set in setup
+        self.publish_ip: str
+        self.publish_port: int
         self._configured_publish_ip: str | None = None
         # every address players may reach this host on, best candidate first; publish_ip is
         # the first of them and the network fingerprint watches the whole list for changes
@@ -784,7 +786,7 @@ class StreamsController(CoreController):
         # perform check for ffmpeg version
         await check_ffmpeg_version()
         # start the webserver
-        self.publish_port = config.get_value(CONF_BIND_PORT, DEFAULT_PORT)
+        self.publish_port = cast("int", config.get_value(CONF_BIND_PORT, DEFAULT_PORT))
         configured_publish_ip = str(config.get_value(CONF_PUBLISH_IP) or CONF_VALUE_AUTO)
         self._configured_publish_ip = (
             None if configured_publish_ip == CONF_VALUE_AUTO else configured_publish_ip
@@ -806,7 +808,7 @@ class StreamsController(CoreController):
         self._resolve_publish_state(bind_ip, publish_candidates)
         await self._server.setup(
             bind_ip=bind_ip,
-            bind_port=cast("int", self.publish_port),
+            bind_port=self.publish_port,
             static_routes=[
                 (
                     "*",
@@ -1410,9 +1412,7 @@ class StreamsController(CoreController):
             if request.method == "GET" and queue_item.media_type == MediaType.PODCAST_EPISODE:
                 await self._wait_for_source_length(request, player, queue_item)
 
-            standard_crossfade_duration = self.mass.config.get_raw_core_config_value(
-                CONF_PLAYER_QUEUES, CONF_CROSSFADE_DURATION, 8
-            )
+            standard_crossfade_duration = get_standard_crossfade_duration(self.mass)
             crossfade_mode = self._select_item_crossfade_mode(queue, queue_item, player)
             # the item before may have mixed (or be mixing) a fade into this one,
             # which only the smart fade stream plays
@@ -1670,7 +1670,7 @@ class StreamsController(CoreController):
                     "Error streaming QueueItem %s (%s) to %s: %s",
                     queue_item.name,
                     queue_item.uri,
-                    queue.display_name,
+                    player.display_name,
                     _root_cause(stream_failure) if stream_failure else "see the preceding log",
                 )
                 # the body stops short of an announced content length, and aiohttp
@@ -1739,6 +1739,7 @@ class StreamsController(CoreController):
                     request, resp, pq_data, queue_item, session_id, player
                 )
 
+    @_log_not_found
     async def serve_audio_source_stream(self, request: web.Request) -> web.StreamResponse:  # noqa: PLR0915
         """Stream a live AudioSource playing on a player."""
         self._log_request(request)
@@ -1856,6 +1857,7 @@ class StreamsController(CoreController):
                     task_name=f"release_unstarted_audio_source_{source_player_id}",
                 )
 
+    @_log_not_found
     async def serve_queue_flow_stream(self, request: web.Request) -> web.StreamResponse:  # noqa: PLR0915
         """Stream Queue Flow audio to player."""
         self._log_request(request)
@@ -2093,6 +2095,7 @@ class StreamsController(CoreController):
 
         return resp
 
+    @_log_not_found
     async def serve_announcement_stream(self, request: web.Request) -> web.StreamResponse:
         """Stream announcement audio to a player."""
         self._log_request(request)
@@ -2290,9 +2293,7 @@ class StreamsController(CoreController):
                     queue_item=queue_item,
                     pcm_format=pcm_format,
                     crossfade_mode=crossfade_mode,
-                    standard_crossfade_duration=self.mass.config.get_raw_core_config_value(
-                        CONF_PLAYER_QUEUES, CONF_CROSSFADE_DURATION, 8
-                    ),
+                    standard_crossfade_duration=get_standard_crossfade_duration(self.mass),
                     session_id=queue_session_id,
                     player_id=player_id,
                 )
@@ -3936,7 +3937,7 @@ class StreamsController(CoreController):
             async with aclosing(
                 self._encode_live(
                     live,
-                    self._count_as_output_stream(audio_input),
+                    audio_input,
                     pcm_format,
                     output_format,
                     output_plan.filter_params,
@@ -4547,8 +4548,8 @@ class StreamsController(CoreController):
         previous = self._network_fingerprint
         current = (
             self._bind_ip,
-            str(self.publish_ip),
-            cast("int", self.publish_port),
+            self.publish_ip,
+            self.publish_port,
             tuple(self._publish_addresses),
         )
         if previous is None or previous == current:
