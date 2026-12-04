@@ -70,6 +70,18 @@ The exact image tag is already the full version (`X.Y.Z`, `X.Y.ZbN`, `X.Y.ZrcN`,
 Normal channel releases are forward-only. This workflow does not define a legacy-branch
 backport process for publishing an older version after a newer channel release.
 
+## Discord announcement
+
+Once the add-on is updated, the run that published a stable, beta or RC release announces it
+on Discord: stable releases in #announcements, betas and RCs in #beta with a ping for the beta
+testers. Nightlies are never announced. `scripts/release_announcement.py` builds the message
+from fixed texts and the published release notes. A stable `X.Y.0` links its blog post, and
+every RC the draft of that post on the beta website. A failed announcement leaves a warning
+and never fails the release. **Re-run failed jobs** still announces a release whose add-on
+update failed, while a new run for an already published release does not announce it again.
+To preview a message, run
+`python3 -m scripts.release_announcement --version <version> --channel <channel> --notes-file <notes.md> --dry-run`.
+
 ## Starting a release
 
 The scheduled workflow checks nightly releases automatically. For a manual version:
