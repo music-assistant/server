@@ -61,7 +61,7 @@ IHEART_ID = "catalog-1"
 SPOTIFY_ID = "spotify-1"
 
 OGG = AudioFormat(content_type=ContentType.OGG, bit_rate=320)
-# seconds within which what happens at once has happened, on a loaded machine too
+# seconds within which what happens at once has happened
 SOON = 2.0
 # seconds a request may wait for a stream slot when the test decides what ends that wait
 LONG_WAIT = 30.0
@@ -286,6 +286,7 @@ async def test_another_account_stands_in_for_a_busy_account_of_a_service(busy_ac
     assert mass.music.tracks.match_provider.await_args.args[1].instance_id == own_spotify
 
 
+@pytest.mark.usefixtures("virtual_clock")
 async def test_an_unplayable_track_waits_for_the_slot_of_the_service_its_copy_is_on(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
