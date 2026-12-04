@@ -2258,6 +2258,7 @@ class StreamsAudio:
                 if GainStage.supports(audio_buffer.pcm_format):
                     if audio_buffer.mode == BufferMode.ROLLING:
                         item_gain.follow_rolling_buffer(audio_buffer)
+                    await GainStage.load()
                     gain_stage = GainStage(
                         item_gain,
                         audio_buffer.pcm_format,
