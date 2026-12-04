@@ -24,13 +24,25 @@
 
 import http from "node:http";
 import { createRequire } from "node:module";
+import net from "node:net";
 
 // ---- configuration --------------------------------------------------------
 const PORT = 9999;
+// Address to listen on: "0.0.0.0" for every interface, or one of this machine's addresses.
 const HOST = "0.0.0.0";
-// Client IPs allowed to connect (e.g. ["192.168.1.50"] for Music Assistant); empty = any.
+// Who may connect: IP addresses and/or subnets, e.g. ["192.168.1.50"] (Music Assistant only)
+// or ["192.168.1.0/24"]. Empty = any host that can reach the port (a warning is logged).
+// Other hosts are disconnected before anything they send is read.
 const ALLOWED_CLIENTS = [];
 // --------------------------------------------------------------------------
+
+// Limits per connection. hue-entertainment sends one frame at a time and waits for its
+// confirm, at most ~25 frames/s (a few more while it reads the lamps): these never bind it,
+// but stop a client from flooding the Zigbee network or piling up pending sends.
+const MAX_CLIENTS = 2;
+const MAX_IN_FLIGHT = 16;
+const RATE_PER_S = 100;
+const RATE_BURST = 100;
 
 const PROTOCOL_VERSION = 2;
 const FRAME_REQUEST = 0;
@@ -62,6 +74,7 @@ const SEND_UNICAST_HEADER = 23; // <BH8sHHBBBBbBH
 const MAX_ASDU = 100;
 // Largest valid frame: 3-byte header + SendUnicast header + MAX_ASDU. Anything bigger is refused.
 const MAX_FRAME = 3 + 23 + MAX_ASDU;
+const SEND_THROTTLED = SEND_FAILED; // over a limit: confirmed as not sent, nothing goes on air
 const CONFIRM_TIMEOUT_MS = 5000;
 
 // Z-Stack ZNP constants
@@ -78,12 +91,31 @@ function header(command, frameType, rid) {
     return buf;
 }
 
+/** Return a net.BlockList holding the allowed addresses and subnets, or undefined for "any". */
+function buildAllowList(entries) {
+    if (!entries.length) return undefined;
+    const list = new net.BlockList();
+    for (const entry of entries) {
+        const [address, prefix] = String(entry).trim().split("/");
+        const family = net.isIPv4(address) ? "ipv4" : net.isIPv6(address) ? "ipv6" : undefined;
+        const bits = prefix === undefined ? undefined : Number(prefix);
+        const maxBits = family === "ipv4" ? 32 : 128;
+        if (!family || (bits !== undefined && !(Number.isInteger(bits) && bits >= 0 && bits <= maxBits))) {
+            throw new Error(`[hue-entertainment] invalid ALLOWED_CLIENTS entry: ${entry}`);
+        }
+        if (bits === undefined) list.addAddress(address, family);
+        else list.addSubnet(address, bits, family);
+    }
+    return list;
+}
+
 export default class HueEntertainmentBridge {
     constructor(zigbee, mqtt, state, publishEntityState, eventBus, enableDisableExtension, restartCallback, addExtension, settings, logger) {
         this.zigbee = zigbee;
         this.eventBus = eventBus;
         this.logger = logger;
         this.clients = new Set();
+        this.allowList = undefined; // net.BlockList of allowed clients; undefined = any
         this.server = undefined;
         this.wss = undefined;
         this.transId = 0;
@@ -112,7 +144,12 @@ export default class HueEntertainmentBridge {
             // data dir outside the install dir: resolve from the z2m install
             ({ WebSocketServer } = createRequire(`${process.cwd()}/`)("ws"));
         }
+        this.allowList = buildAllowList(ALLOWED_CLIENTS);
         this.server = http.createServer((req, res) => this.onHttp(req, res));
+        // Drop hosts that are not allowed as soon as they connect, before any byte is parsed.
+        this.server.on("connection", (socket) => {
+            if (!this.allowedAddress(socket.remoteAddress)) socket.destroy();
+        });
         // Every emitter gets an "error" listener: an unhandled "error" event throws, and a
         // throw here would take the whole Zigbee2MQTT process down.
         this.wss = new WebSocketServer({ server: this.server, maxPayload: MAX_FRAME });
@@ -133,6 +170,9 @@ export default class HueEntertainmentBridge {
         this.controller.on("deviceAnnounce", this.onAnnounce);
         const kind = this.isZStack() ? "Z-Stack (native)" : "generic (experimental)";
         this.log("info", `listening on ws://${HOST}:${PORT}, adapter path: ${kind}`);
+        if (!this.allowList) {
+            this.log("warning", "ALLOWED_CLIENTS is empty: any host that reaches this port can connect");
+        }
     }
 
     async stop() {
@@ -189,9 +229,14 @@ export default class HueEntertainmentBridge {
     // ---- HTTP / websocket -------------------------------------------------
 
     allowed(req) {
-        if (!ALLOWED_CLIENTS.length) return true;
-        const ip = (req.socket.remoteAddress ?? "").replace(/^::ffff:/, "");
-        return ALLOWED_CLIENTS.includes(ip);
+        return this.allowedAddress(req.socket.remoteAddress);
+    }
+
+    allowedAddress(address) {
+        if (!this.allowList) return true;
+        const ip = (address ?? "").replace(/^::ffff:/, "");
+        const family = net.isIPv4(ip) ? "ipv4" : net.isIPv6(ip) ? "ipv6" : undefined;
+        return family !== undefined && this.allowList.check(ip, family);
     }
 
     onHttp(req, res) {
@@ -222,6 +267,14 @@ export default class HueEntertainmentBridge {
             ws.close(1008, "not allowed");
             return;
         }
+        if (this.clients.size >= MAX_CLIENTS) {
+            this.log("warning", `refused client ${req.socket.remoteAddress}: already ${MAX_CLIENTS} connected`);
+            ws.close(1013, "too many clients");
+            return;
+        }
+        ws.inFlight = 0;
+        ws.tokens = RATE_BURST;
+        ws.refilledAt = Date.now();
         this.clients.add(ws);
         this.log("info", `client connected from ${req.socket.remoteAddress}`);
         // A malformed or oversized frame from the client emits "error" (then "close").
@@ -286,12 +339,40 @@ export default class HueEntertainmentBridge {
         }
         respond(STATUS_OK);
         const apsAck = Boolean(flags & FLAG_APS_ACK);
+        const confirm = (status) => {
+            this.reply(ws, NTF_SEND_CONFIRM, FRAME_NOTIFICATION, rid, Buffer.from([status]));
+            if (apsAck) this.reply(ws, NTF_APS_ACK_CONFIRM, FRAME_NOTIFICATION, rid, Buffer.from([status]));
+        };
+        if (!this.takeSendSlot(ws)) {
+            confirm(SEND_THROTTLED);
+            return;
+        }
         this.transmit(device, nwk, cluster, srcEp, radius, asdu, apsAck)
+            .finally(() => {
+                ws.inFlight -= 1;
+            })
             .then((status) => {
                 this.reply(ws, NTF_SEND_CONFIRM, FRAME_NOTIFICATION, rid, Buffer.from([status]));
                 if (apsAck) this.reply(ws, NTF_APS_ACK_CONFIRM, FRAME_NOTIFICATION, rid, Buffer.from([status]));
             })
             .catch((error) => this.log("debug", `confirm to client failed: ${error?.message ?? error}`));
+    }
+
+    /** Reserve a send for this client: within its in-flight cap and its rate. */
+    takeSendSlot(ws) {
+        const now = Date.now();
+        ws.tokens = Math.min(RATE_BURST, ws.tokens + ((now - ws.refilledAt) / 1000) * RATE_PER_S);
+        ws.refilledAt = now;
+        if (ws.inFlight >= MAX_IN_FLIGHT || ws.tokens < 1) {
+            if (!ws.throttledLogged) {
+                this.log("warning", "client exceeds the send limits, extra frames are dropped");
+                ws.throttledLogged = true;
+            }
+            return false;
+        }
+        ws.tokens -= 1;
+        ws.inFlight += 1;
+        return true;
     }
 
     async transmit(device, nwk, cluster, srcEp, radius, asdu, apsAck) {

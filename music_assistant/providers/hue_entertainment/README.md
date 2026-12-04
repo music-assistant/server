@@ -47,7 +47,7 @@ Music Assistant runs one Zigbee stream at a time: a start takes it over from the
 
 ### Zigbee2MQTT requirements
 
-- The Hue entertainment extension (`zigbee2mqtt_extension/hue-entertainment-bridge.mjs`) loaded in Zigbee2MQTT: copy it to `<z2m data>/external_extensions/` and restart Zigbee2MQTT. It serves the subset of Ziggurat's websocket protocol the library uses (Hello, SendUnicast, ReceivedAps, DeviceJoined) on port 9999, and lists the Hue lamps with the entertainment cluster at `GET /devices`. It only sends unicasts to endpoint 11 of Philips/Signify devices.
+- The Hue entertainment extension (`zigbee2mqtt_extension/hue-entertainment-bridge.mjs`) loaded in Zigbee2MQTT: copy it to `<z2m data>/external_extensions/` and restart Zigbee2MQTT. It serves the subset of Ziggurat's websocket protocol the library uses (Hello, SendUnicast, ReceivedAps, DeviceJoined) on port 9999, and lists the Hue lamps with the entertainment cluster at `GET /devices`. It only sends unicasts to endpoint 11 of Philips/Signify devices. `ALLOWED_CLIENTS` at the top of the file takes IP addresses and subnets (`192.168.1.50`, `192.168.1.0/24`); other hosts are disconnected before anything they send is read, and an empty list logs a warning. Each connection is limited to 2 clients at a time, 16 sends in flight and 100 sends per second (burst 100), well above what the library uses; extra sends are confirmed as failed without going on air.
 - Music Assistant able to reach that port on the machine that runs Zigbee2MQTT.
 - The same lamp requirements as ZHA. Tested on a Z-Stack coordinator (Sonoff ZBDongle-P), where the extension sends the frames as raw AF data requests; other adapters go through a generic path that is not tested.
 
