@@ -33,38 +33,6 @@ SMART_FADE_STRETCH: Final[int] = 4
 HUNG_UP_CHECK_INTERVAL: Final[float] = 0.5
 
 
-class _Pass:
-    """One run of the stream of a mixed track, for the reader that drives it or for none."""
-
-    def __init__(self, origin: int, connected: Callable[[], bool], unpaced: bool = False) -> None:
-        """
-        Initialize the pass.
-
-        :param origin: Offset in the stream of the first byte the run yields.
-        :param connected: Reports whether its reader is still there, or any reader of the
-            stream for a pass that none drives.
-        :param unpaced: Whether the pass runs by itself, at the pace of no reader.
-        """
-        self.origin = origin
-        self.unpaced = unpaced
-        # offset in the stream of the next audio of the track its reader gets
-        self.offset = origin
-        # None once its reader has left
-        self.connected: Callable[[], bool] | None = connected
-        self.audio: asyncio.Queue[bytes | None] = asyncio.Queue()
-        self.task: asyncio.Task[None] | None = None
-        self.error: Exception | None = None
-
-    @property
-    def over(self) -> bool:
-        """Return whether the run has ended."""
-        return self.task is None or self.task.done()
-
-    def wanted(self) -> bool:
-        """Return whether a reader is still there for what the pass makes."""
-        return self.connected is not None and self.connected()
-
-
 class MixedTrack:
     """
     The stream of one track, with the mixes it starts and ends with.
@@ -444,3 +412,35 @@ class MixedTrack:
         """Wake the readers that wait for more of the stream."""
         self._changed.set()
         self._changed = asyncio.Event()
+
+
+class _Pass:
+    """One run of the stream of a mixed track, for the reader that drives it or for none."""
+
+    def __init__(self, origin: int, connected: Callable[[], bool], unpaced: bool = False) -> None:
+        """
+        Initialize the pass.
+
+        :param origin: Offset in the stream of the first byte the run yields.
+        :param connected: Reports whether its reader is still there, or any reader of the
+            stream for a pass that none drives.
+        :param unpaced: Whether the pass runs by itself, at the pace of no reader.
+        """
+        self.origin = origin
+        self.unpaced = unpaced
+        # offset in the stream of the next audio of the track its reader gets
+        self.offset = origin
+        # None once its reader has left
+        self.connected: Callable[[], bool] | None = connected
+        self.audio: asyncio.Queue[bytes | None] = asyncio.Queue()
+        self.task: asyncio.Task[None] | None = None
+        self.error: Exception | None = None
+
+    @property
+    def over(self) -> bool:
+        """Return whether the run has ended."""
+        return self.task is None or self.task.done()
+
+    def wanted(self) -> bool:
+        """Return whether a reader is still there for what the pass makes."""
+        return self.connected is not None and self.connected()
