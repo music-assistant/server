@@ -152,36 +152,6 @@ def declared_frames(queue_item: QueueItem, sample_rate: int) -> int:
     return max(round((seconds - int(streamdetails.seek_position)) * sample_rate), 0)
 
 
-def source_length_is_known(queue_item: QueueItem) -> bool:
-    """
-    Return whether the source of a queue item has told how long its audio is.
-
-    It has once it was read to its end, or once it reported a length: one its provider
-    gave, one an earlier stream measured, or one ffmpeg read from it, be it an estimate.
-
-    :param queue_item: The queue item.
-    """
-    streamdetails = queue_item.streamdetails
-    buffer = streamdetails.buffer if streamdetails is not None else None
-    return buffer is not None and bool(
-        (buffer.eof and not buffer.has_error) or buffer.source_duration or buffer.source_length_read
-    )
-
-
-def source_length_is_pending(queue_item: QueueItem) -> bool:
-    """
-    Return whether the source of a queue item can still tell how long its audio is.
-
-    It can until it was opened: a source that delivers audio has told its length, or has
-    none to tell.
-
-    :param queue_item: The queue item.
-    """
-    streamdetails = queue_item.streamdetails
-    buffer = streamdetails.buffer if streamdetails is not None else None
-    return not source_length_is_known(queue_item) and (buffer is None or not buffer.ready.is_set())
-
-
 def fits_in_file(frames: int, output_format: AudioFormat) -> bool:
     """
     Return whether a file of a format can hold an amount of audio.
