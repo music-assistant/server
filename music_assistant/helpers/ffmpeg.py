@@ -38,7 +38,7 @@ AUDIO_PROBE_TIMEOUT: Final[int] = 5
 # A quoted name (taken whole, spaces and all) or a plain word of an ffmpeg log line
 _LOG_WORD_PATTERN: Final = re.compile(r"'[^'\n]*'|\"[^\"\n]*\"|[^\s'\"]+")
 # Options whose value can hold a secret, with the placeholder logged in its place
-_SECRET_OPTION_PLACEHOLDERS: Final[dict[str, str]] = {
+_MASKED_OPTION_PLACEHOLDERS: Final[dict[str, str]] = {
     "-decryption_key": "<KEY>",
     "-headers": "<HEADERS>",
 }
@@ -194,7 +194,7 @@ class FFMpeg(AsyncProcess):
         if self.proc:
             self.logger = LOGGER.getChild(str(self.proc.pid))
         args_str = " ".join(
-            _SECRET_OPTION_PLACEHOLDERS.get(option) or _mask_source(arg)
+            _MASKED_OPTION_PLACEHOLDERS.get(option) or _mask_source(arg)
             for option, arg in pairwise(self._args)
         )
         self.logger.log(VERBOSE_LOG_LEVEL, "started with args: %s", args_str)
