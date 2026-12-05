@@ -10,11 +10,17 @@ from typing import TYPE_CHECKING, Any
 import aiohttp
 import pytest
 from aiohttp import hdrs
-from music_assistant_models.errors import RateLimited
+from music_assistant_models.errors import RetriesExhausted
 from yarl import URL
 
 from music_assistant.controllers.provider_proxy import controller, routes
-from music_assistant.helpers.throttle_retry import RequestPriority, request_priority
+from music_assistant.controllers.provider_proxy.controller import ProxyBudgetUsedUpError
+from music_assistant.helpers.throttle_retry import (
+    RequestPriority,
+    ThrottlerManager,
+    request_priority,
+    throttle_with_retries,
+)
 
 from .conftest import DIRECT_BODY, PROXIED_BODY, Answer, make_route
 
@@ -28,6 +34,21 @@ BUDGET_429 = Answer(
     {"Retry-After": "120"},
     {"statusCode": 429, "error": "Too Many Requests", "message": "Request budget exhausted"},
 )
+
+
+class ThrottledProvider:
+    """A provider that sends its requests through a throttler with retries."""
+
+    def __init__(self, rig: Rig) -> None:
+        """Initialize."""
+        self.rig = rig
+        self.logger = logging.getLogger(__name__)
+        self.throttler = ThrottlerManager(rate_limit=10)
+
+    @throttle_with_retries
+    async def get_json(self, path: str) -> Any:
+        """Send a GET to the fake provider, return the JSON body."""
+        return await self.rig.get_json(path)
 
 
 @pytest.fixture
@@ -331,14 +352,14 @@ async def test_second_refused_token_goes_direct(registered: Rig) -> None:
 
 
 async def test_budget_429_background_waits(registered: Rig) -> None:
-    """Background work raises RateLimited, and during the wait is refused without a request."""
+    """Background work gets the budget wait, and during it is refused without a request."""
     rig = registered
     rig.proxy.answers.append(BUDGET_429)
     with request_priority(RequestPriority.LOW):
-        with pytest.raises(RateLimited) as err:
+        with pytest.raises(ProxyBudgetUsedUpError) as err:
             await rig.get_json("/api/get")
         assert err.value.backoff_time == 120
-        with pytest.raises(RateLimited) as err:
+        with pytest.raises(ProxyBudgetUsedUpError) as err:
             await rig.get_json("/api/get")
         assert 0 < err.value.backoff_time <= 120
     assert len(rig.proxy.requests) == 1
@@ -347,10 +368,10 @@ async def test_budget_429_background_waits(registered: Rig) -> None:
 
 
 async def test_budget_429_user_request_with_shared_key_waits(registered: Rig) -> None:
-    """A user request whose direct call spends a shared key raises RateLimited too."""
+    """A user request whose direct call spends a shared key gets the budget wait too."""
     rig = registered
     rig.proxy.answers.append(BUDGET_429)
-    with pytest.raises(RateLimited):
+    with pytest.raises(ProxyBudgetUsedUpError):
         await rig.get_json("/api/get")
     assert rig.provider.requests == []
     # a user request keeps asking the proxy while the budget is used up: hits stay free
@@ -370,7 +391,7 @@ async def test_budget_429_user_request_without_shared_key_goes_direct(
     assert await rig.get_json("/api/get") == DIRECT_BODY
     assert rig.counters() == {"fallback_budget": 1}
     # background work of the same route still waits
-    with request_priority(RequestPriority.LOW), pytest.raises(RateLimited):
+    with request_priority(RequestPriority.LOW), pytest.raises(ProxyBudgetUsedUpError):
         await rig.get_json("/api/get")
     assert len(rig.proxy.requests) == 1
 
@@ -379,10 +400,10 @@ async def test_budget_wait_outlasts_a_failing_proxy(registered: Rig) -> None:
     """While the budget wait lasts, a failing proxy sends no request directly with a shared key."""
     rig = registered
     rig.proxy.answers.append(BUDGET_429)
-    with pytest.raises(RateLimited):
+    with pytest.raises(ProxyBudgetUsedUpError):
         await rig.get_json("/api/get")
     rig.proxy.default_answer = Answer(504, {}, {"message": "Gateway Timeout"})
-    with pytest.raises(RateLimited) as err:
+    with pytest.raises(ProxyBudgetUsedUpError) as err:
         await rig.get_json("/api/get")
     assert 0 < err.value.backoff_time <= 120
     assert len(rig.proxy.requests) == 2
@@ -396,13 +417,13 @@ async def test_shorter_budget_wait_does_not_end_the_wait(
     """A later 429 with a shorter Retry-After does not end the budget wait sooner."""
     rig = registered
     rig.proxy.answers.extend([BUDGET_429, Answer(429, {"Retry-After": "1"}, BUDGET_429.body)])
-    with pytest.raises(RateLimited):
+    with pytest.raises(ProxyBudgetUsedUpError):
         await rig.get_json("/api/get")
-    with pytest.raises(RateLimited) as err:
+    with pytest.raises(ProxyBudgetUsedUpError) as err:
         await rig.get_json("/api/get")
     assert err.value.backoff_time == 120
     clock.now += 2
-    with request_priority(RequestPriority.LOW), pytest.raises(RateLimited):
+    with request_priority(RequestPriority.LOW), pytest.raises(ProxyBudgetUsedUpError):
         await rig.get_json("/api/get")
     assert len(rig.proxy.requests) == 2
 
@@ -412,10 +433,28 @@ async def test_budget_wait_ends(registered: Rig, clock: ManualClock) -> None:
     rig = registered
     rig.proxy.answers.append(BUDGET_429)
     with request_priority(RequestPriority.LOW):
-        with pytest.raises(RateLimited):
+        with pytest.raises(ProxyBudgetUsedUpError):
             await rig.get_json("/api/get")
         clock.now += 121
         assert await rig.get_json("/api/get") == PROXIED_BODY
+
+
+async def test_budget_wait_arms_no_provider_cooldown(registered: Rig) -> None:
+    """A budget wait sets no cooldown on the provider's throttler, so its other calls go ahead."""
+    rig = registered
+    provider = ThrottledProvider(rig)
+    rig.proxy.answers.append(BUDGET_429)
+    with request_priority(RequestPriority.LOW):
+        # the 429 starts the wait, during which the next call is refused without a request
+        for _ in range(2):
+            with pytest.raises(RetriesExhausted) as err:
+                await provider.get_json("/api/get")
+            assert err.value.translation_key == "rate_limited_minutes"
+    assert len(rig.proxy.requests) == 1
+    assert provider.throttler.cooldown_remaining == 0
+    # a direct call goes ahead, and so does a user request, which still asks the proxy
+    assert await provider.get_json("/other") == DIRECT_BODY
+    assert await provider.get_json("/api/get") == PROXIED_BODY
 
 
 async def test_502_opens_the_route_breaker(registered: Rig, clock: ManualClock) -> None:
