@@ -38,7 +38,10 @@ steady stream in the source's own format.
   client starts streaming, so the stream details wait for its first audio
   (falling back to 48 kHz / 24-bit / stereo when none arrives). The bridge
   keeps converting to that declared format when the source later restarts
-  in another one, so the stream never changes format mid-play.
+  in another one, so the stream never changes format mid-play. A source
+  wider than stereo sends its channels in the FLAC order, so the stream
+  details name that layout for FFmpeg, whose default order for 3 and 4
+  channels differs.
 - **Clock bridge.** The client's capture clock (its ADC) and the consuming
   player's clock drift relative to each other, and capture timestamps can be
   gappy. The bridge holds a target latency of 500 ms and folds drift
