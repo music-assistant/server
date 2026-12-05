@@ -42,7 +42,6 @@ from music_assistant.controllers.player_queues.autoplay import (
 )
 from music_assistant.controllers.player_queues.constants import (
     CLICK_ACTION_BROWSE,
-    CLICK_ACTION_DEFAULT_VALUE,
     CLICK_ACTION_PLAY,
     CONF_AUTOPLAY_ENABLED,
     CONF_AUTOPLAY_MODE,
@@ -52,6 +51,7 @@ from music_assistant.controllers.player_queues.constants import (
     CONF_DEFAULT_CLICK_ACTION_ARTIST,
     CONF_DEFAULT_CLICK_ACTION_GENRE,
     CONF_DEFAULT_CLICK_ACTION_PLAYLIST,
+    CONF_DEFAULT_CLICK_ACTION_PODCAST_EPISODE,
     CONF_DEFAULT_CLICK_ACTION_RADIO,
     CONF_DEFAULT_CLICK_ACTION_TRACK,
     CONF_DEFAULT_ENQUEUE_OPTION_ALBUM,
@@ -296,12 +296,13 @@ def _click_action_entries() -> list[ConfigEntry]:
         )
 
     return [
-        _entry(CONF_DEFAULT_CLICK_ACTION_ARTIST, CLICK_ACTION_DEFAULT_VALUE, click_options),
-        _entry(CONF_DEFAULT_CLICK_ACTION_ALBUM, CLICK_ACTION_DEFAULT_VALUE, click_options),
-        _entry(CONF_DEFAULT_CLICK_ACTION_TRACK, CLICK_ACTION_DEFAULT_VALUE, click_options),
-        _entry(CONF_DEFAULT_CLICK_ACTION_GENRE, CLICK_ACTION_DEFAULT_VALUE, click_options),
-        _entry(CONF_DEFAULT_CLICK_ACTION_RADIO, CLICK_ACTION_DEFAULT_VALUE, click_options),
-        _entry(CONF_DEFAULT_CLICK_ACTION_PLAYLIST, CLICK_ACTION_DEFAULT_VALUE, click_options),
+        _entry(CONF_DEFAULT_CLICK_ACTION_ARTIST, CLICK_ACTION_BROWSE, click_options),
+        _entry(CONF_DEFAULT_CLICK_ACTION_ALBUM, CLICK_ACTION_BROWSE, click_options),
+        _entry(CONF_DEFAULT_CLICK_ACTION_TRACK, CLICK_ACTION_PLAY, click_options),
+        _entry(CONF_DEFAULT_CLICK_ACTION_GENRE, CLICK_ACTION_BROWSE, click_options),
+        _entry(CONF_DEFAULT_CLICK_ACTION_RADIO, CLICK_ACTION_PLAY, click_options),
+        _entry(CONF_DEFAULT_CLICK_ACTION_PODCAST_EPISODE, CLICK_ACTION_PLAY, click_options),
+        _entry(CONF_DEFAULT_CLICK_ACTION_PLAYLIST, CLICK_ACTION_BROWSE, click_options),
         _entry(
             CONF_DEFAULT_PLAY_ACTION_ALBUM_TRACK,
             PLAY_ACTION_TRACK_DEFAULT_VALUE,
