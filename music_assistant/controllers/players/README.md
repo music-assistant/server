@@ -718,12 +718,13 @@ and still waits for another one, holds that off.
   level. And when a protocol turns out unable to play the announcement natively after all: it raises
   `NativeAnnouncementUnavailable` before anything of it is heard, and the announcement is played as
   media instead, from the audio that is rendered already, by the group when none of its members
-  played it. The protocol that plays a native announcement applies the announcement volume
-  itself, when it handles the volume of the player; the volume control of the player is not
-  changed for it, as that control (a receiver behind a Home Assistant entity, say) may serve other
-  sources as well. A player whose volume another device handles, or a device with a static volume
-  (such as a fixed line-out), plays it at the level it plays at and adjusts no volume for
-  announcements by default.
+  played it. A protocol that plays its own clip, such as Sonos, applies the announcement volume
+  itself when it handles the volume of the player, and the volume control of the player is not
+  changed for it: that control (a receiver behind a Home Assistant entity, say) may serve other
+  sources as well. On a player whose volume another device handles, or on a device with a static
+  volume (such as a fixed line-out), such a protocol plays the clip at the level it plays at, and
+  the player adjusts no volume for announcements by default. AirPlay and Sendspin mix the clip
+  into what they play and set its level through the volume control of the player themselves.
   An announcement to a player plays on that player alone, also when it is a member of a group
   or leads others: played as media, it takes the player out of its group, or the members off the
   leader, for the clip and puts them back afterwards. An announcement to a group player plays on all

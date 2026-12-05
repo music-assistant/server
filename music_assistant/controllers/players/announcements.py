@@ -733,9 +733,8 @@ class AnnouncementsMixin(_PlayerControllerBase):
             if announcement_volume is not None and not self._native_route_takes_volume(
                 player, announce_player
             ):
-                # the level is not applied through the player's volume control instead: that
-                # control may serve other sources besides this player (such as a receiver a TV
-                # plays through)
+                # the player's volume control is left alone: it may serve other sources besides
+                # this player (such as a receiver a TV plays through)
                 self.logger.info(
                     "Announcement to player %s - its volume can not be adjusted for the "
                     "announcement, ignoring volume %s",
