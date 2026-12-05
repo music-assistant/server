@@ -2575,6 +2575,31 @@ async def test_warm_stream_flushes_and_reanchors_on_kept_instance() -> None:
     assert _transport(bridge)._airplay_stream_ready.is_set()
 
 
+async def test_a_warm_handover_pushes_no_metadata_ahead_of_its_start() -> None:
+    """
+    A warm handover pushes no metadata ahead of its re-anchoring START.
+
+    Only a connect pushes what plays ahead of the START. A kept stream gets it after the
+    START, where an artwork to render cannot make the device start late.
+    """
+    bridge = _make_bridge(clock_now_us=SENDSPIN_EPOCH_US)
+    _transport(bridge)._drop_until_us = SENDSPIN_EPOCH_US + WARM_LEAD_MS * 1_000
+    kept_stream = _make_anchor_stream()
+    kept_stream.send_metadata = AsyncMock()
+    _transport(bridge)._airplay_stream = kept_stream
+    _transport(bridge)._airplay_stream_start_task = asyncio.current_task()
+
+    with patch(
+        "music_assistant.providers.airplay.sendspin_bridge.cli_clock_time",
+        return_value=UNIX_NOW_S,
+    ):
+        assert await _transport(bridge)._start_warm_stream(kept_stream) is True
+
+    kept_stream.wait_for_connection.assert_not_awaited()
+    kept_stream.send_metadata.assert_not_awaited()
+    kept_stream.start.assert_awaited_once()
+
+
 async def test_warm_stream_flush_timeout_falls_back_to_cold() -> None:
     """A flush that is never acknowledged never re-anchors and falls back to cold."""
     bridge = _make_bridge(clock_now_us=SENDSPIN_EPOCH_US)
