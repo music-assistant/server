@@ -302,8 +302,8 @@ player through a stall of its network. A source that hands its audio over just-i
 little faster than it plays, and on a queue that crossfades the streams controller holds the
 end of such a track back for the fade out of what that source delivered beyond what the
 session read of it. So for an item from such a source the session starts with a send-ahead of
-5 seconds (or more when its players need more), which grows evenly to the 30 seconds over the
-first 10 minutes it streams that item. The source gets ahead of the session, and the first
+5 seconds (or more when its players need more) for the first 5 minutes it streams that item,
+which then grows evenly to the 30 seconds over the next 10 minutes. The source gets ahead of the session, and the first
 track changes fade the way they do on a player that reads at play time.
 
 ## Announcements

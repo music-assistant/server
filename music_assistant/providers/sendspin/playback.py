@@ -92,8 +92,10 @@ _PRODUCER_BUFFER_LIMIT_US = 30_000_000
 # A source that hands its audio over just-in-time (StreamDetails.is_realtime) delivers only a
 # little faster than it plays, and on a queue that crossfades the streams controller holds the
 # end of its track back out of what it delivered beyond what the session read. So the session
-# reads ahead of such a source from this lead, which grows to the limit above over the ramp.
+# reads ahead of such a source at this lead for the hold, which then grows evenly to the limit
+# above over the ramp.
 _REALTIME_START_LEAD_US = 5_000_000
+_REALTIME_LEAD_HOLD_US = 300_000_000
 _REALTIME_LEAD_RAMP_US = 600_000_000
 # PCM a buffered source queues before its first commit, which carries all of it. That schedules
 # this much audio ahead of real time at once, so neither a producer that lags right after the
@@ -3022,7 +3024,7 @@ def _realtime_send_ahead_us(streamed_us: int) -> int:
 
     :param streamed_us: How long the session has streamed the source.
     """
-    ramp = min(streamed_us / _REALTIME_LEAD_RAMP_US, 1.0)
+    ramp = min(max(streamed_us - _REALTIME_LEAD_HOLD_US, 0) / _REALTIME_LEAD_RAMP_US, 1.0)
     return _REALTIME_START_LEAD_US + int(
         ramp * (_PRODUCER_BUFFER_LIMIT_US - _REALTIME_START_LEAD_US)
     )

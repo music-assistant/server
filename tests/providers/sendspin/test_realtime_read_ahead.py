@@ -26,7 +26,8 @@ if TYPE_CHECKING:
 
 # 50 seconds of audio, more than the session reads ahead of any source.
 SOURCE_SLICES = 500
-# A ramp short enough to move the clock through without playing out what was sent.
+# A hold and ramp short enough to move the clock through without playing out what was sent.
+HOLD_US = 1_000_000
 RAMP_US = 2_000_000
 
 
@@ -34,6 +35,7 @@ async def _start(monkeypatch: pytest.MonkeyPatch, *, is_realtime: bool) -> _Star
     """Start a session on a source that holds SOURCE_SLICES slices."""
     start = _Start(monkeypatch)
     session = start.harness.session
+    monkeypatch.setattr(playback, "_REALTIME_LEAD_HOLD_US", HOLD_US)
     monkeypatch.setattr(playback, "_REALTIME_LEAD_RAMP_US", RAMP_US)
     monkeypatch.setattr(
         session,
@@ -67,13 +69,18 @@ async def _settled_lead_us(start: _Start, minimum_us: int) -> int:
 async def test_send_ahead_of_a_just_in_time_source_grows_over_the_ramp(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The session reads 5 s ahead of a realtime source at first, and 30 s once the ramp is done."""
+    """The session reads 5 s ahead of a realtime source during the hold, and 30 s after the ramp."""
     start = await _start(monkeypatch, is_realtime=True)
     try:
         # before its first commit the session counts what it queued as its lead, and that
         # commit is scheduled the initial delay ahead
         lead_us = await _settled_lead_us(start, _REALTIME_START_LEAD_US - SLICE_US)
         assert lead_us <= _REALTIME_START_LEAD_US + SLICE_US + DEFAULT_INITIAL_DELAY_US
+
+        # the players play the lead down: the session tops it up, and no further
+        start.clock.advance_us(HOLD_US)
+        lead_us = await _settled_lead_us(start, _REALTIME_START_LEAD_US - SLICE_US)
+        assert lead_us <= _REALTIME_START_LEAD_US + SLICE_US
 
         start.clock.advance_us(RAMP_US // 2)
         halfway_us = (_REALTIME_START_LEAD_US + _PRODUCER_BUFFER_LIMIT_US) // 2
