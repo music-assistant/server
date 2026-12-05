@@ -1865,8 +1865,11 @@ class _EngineRun:
                 self._stalled_for = 0.0
             if (audio := self._without_padding(raw)) is None:
                 return
+            # only padding leaves audio owed here; it is paced without the burst of a
+            # start, which is left to the audio after it
+            padding = self._stalled_for > 0
             if pace_anchor is None:
-                pace_anchor = loop.time()
+                pace_anchor = loop.time() + (_PACE_BURST_S if padding else 0.0)
                 paced_bytes = 0
             if (rate := self._pace_rate()) != pace_rate:
                 # a change of pace starts a fresh clock, without the burst of a start
@@ -1875,10 +1878,13 @@ class _EngineRun:
             if audio and not await self._route(audio):
                 return
             pace_anchor = await _keep_pace(pace_anchor, paced_bytes, pace_rate)
+            if padding:
+                pace_anchor = None
 
     def _without_padding(self, raw: bytes) -> bytes | None:
         """Return a capture read without the sink's padding, or None when the run failed on it."""
-        if not self._engine_buffering or raw.strip(b"\x00"):
+        # up to an ended item's cut the FIFO holds that item's own audio, silence included
+        if not self._engine_buffering or self._item.ended or raw.strip(b"\x00"):
             self._stalled_for = 0.0
             return raw
         # The sink only pads while the engine loads: its audio is still owed. The padding
