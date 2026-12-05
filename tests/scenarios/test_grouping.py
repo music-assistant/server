@@ -973,6 +973,32 @@ async def test_a_member_of_a_fixed_group_that_plays_something_of_its_own_is_left
     await _stop(scenario, group_id)
 
 
+async def test_a_fixed_group_leaves_out_a_member_while_its_leader_plays_an_input_of_its_own(
+    scenario: Scenario,
+) -> None:
+    """
+    A member the leader let go when it switched to its own input is not taken back.
+
+    For example, a soundbar that switches to its TV input drops the other speakers. Playing
+    the group again takes the member back.
+    """
+    kitchen, office, group_id = await _fixed_group_without_a_member(scenario)
+    office_id = _player_id(scenario, office)
+    kitchen.supported_features.add(PlayerFeature.SELECT_SOURCE)
+    await scenario.report(
+        kitchen, source_list=[PlayerSource(id="tv", name="TV")], active_source="tv"
+    )
+
+    await scenario.advance(30)
+
+    assert ("set_members", ["sonos_office"], None) not in kitchen.commands
+    assert _state(scenario, office_id).synced_to is None
+    await scenario.play(group_id)
+    await scenario.idle()
+    assert _state(scenario, office_id).synced_to == _player_id(scenario, kitchen)
+    await _stop(scenario, group_id)
+
+
 async def test_an_offline_member_its_leader_still_lists_is_removed(scenario: Scenario) -> None:
     """
     A member that dropped off and that its leader's device still lists is removed on request.

@@ -2363,6 +2363,15 @@ Downstairs that already plays keeps its leader when that leader refuses to take 
   - `test_grouping.py::test_a_sync_group_whose_leader_refuses_a_member_lets_the_ones_it_took_go`
   - `test_grouping.py::test_a_formed_sync_group_keeps_its_leader_when_it_can_not_take_a_member_back`
 
+### GROUP-74 · A fixed group does not take back a member while its leader plays an input of its own
+
+Downstairs is a sync group with a fixed member list, Kitchen, Office and Den, and plays. Kitchen, a
+soundbar, switches to its TV input, and its device lets Office go: Downstairs leaves Office out
+while Kitchen plays that input. When the user plays Downstairs again, Office joins it.
+
+- End-to-end: **possible with** a Sonos soundbar that leads the group and switches to its TV input.
+- Proven by: `test_grouping.py::test_a_fixed_group_leaves_out_a_member_while_its_leader_plays_an_input_of_its_own`
+
 ## Where playback goes
 
 A player plays through one of its outputs, and what the device plays by itself is steered
