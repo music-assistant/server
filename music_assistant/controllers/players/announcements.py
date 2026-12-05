@@ -785,6 +785,15 @@ class AnnouncementsMixin(_PlayerControllerBase):
         if prev_group and player.player_id not in prev_group.group_members:
             # it fell out of the playback of the group, which plays on without it
             prev_group = None
+        # a group with fixed members may play on without the player for the clip, and keep it
+        lending_group = (
+            group_protocol
+            if prev_group
+            and player.player_id in prev_group.static_group_members
+            and (group_protocol := prev_group.own_protocol)
+            and group_protocol.lets_out_for_announcement(player.player_id)
+            else None
+        )
         # a player that leads others plays the announcement alone: its members leave it
         # for the clip and join it again afterwards
         prev_members = (
@@ -819,6 +828,7 @@ class AnnouncementsMixin(_PlayerControllerBase):
                 prev_state=prev_state,
                 prev_synced_to=prev_synced_to,
                 prev_group=prev_group,
+                lending_group=lending_group,
                 prev_members=prev_members,
                 prev_media_name=prev_media_name,
                 prev_volumes=prev_volumes,
@@ -878,6 +888,7 @@ class AnnouncementsMixin(_PlayerControllerBase):
                 prev_muted=prev_muted,
                 prev_synced_to=prev_synced_to,
                 prev_group=prev_group,
+                lending_group=lending_group,
                 prev_members=prev_members,
                 prev_source=prev_source,
                 prev_media=prev_media,
@@ -892,6 +903,7 @@ class AnnouncementsMixin(_PlayerControllerBase):
         prev_state: PlaybackState,
         prev_synced_to: str | None,
         prev_group: Player | None,
+        lending_group: PlayerProtocol | None,
         prev_members: list[str],
         prev_media_name: str | None,
         prev_volumes: dict[str, int],
@@ -905,6 +917,8 @@ class AnnouncementsMixin(_PlayerControllerBase):
         :param prev_state: The playback state the player had before the announcement.
         :param prev_synced_to: Player ID of the sync leader the player is synced to (if any).
         :param prev_group: The group player the player is a member of (if any).
+        :param lending_group: The protocol of the group player that plays on without the
+            player and keeps it as a member (if any).
         :param prev_members: Player IDs of the members the player leads, which leave it.
         :param prev_media_name: Name of the media the player was playing (for logging).
         :param prev_volumes: Mapping that is filled in-place with the previous volume level
@@ -912,7 +926,14 @@ class AnnouncementsMixin(_PlayerControllerBase):
         :param prev_muted: Set that is filled in-place with the ids of the players that were
             muted, so the caller can restore the mute state even if this call fails.
         """
-        if prev_synced_to:
+        if lending_group is not None:
+            self.logger.debug(
+                "Announcement to player %s - taking it out of the playback of group player %s...",
+                player.name,
+                lending_group.display_name,
+            )
+            await lending_group.take_out_for_announcement(player.player_id)
+        elif prev_synced_to:
             # ungroup player if its currently synced
             self.logger.debug(
                 "Announcement to player %s - ungrouping player from %s...",
@@ -1004,7 +1025,7 @@ class AnnouncementsMixin(_PlayerControllerBase):
                     )
                 )
 
-    async def _restore_after_announcement(
+    async def _restore_after_announcement(  # noqa: PLR0913 - the state captured before the clip
         self,
         player: Player,
         *,
@@ -1013,6 +1034,7 @@ class AnnouncementsMixin(_PlayerControllerBase):
         prev_muted: set[str],
         prev_synced_to: str | None,
         prev_group: Player | None,
+        lending_group: PlayerProtocol | None,
         prev_members: list[str],
         prev_source: str | None,
         prev_media: PlayerMedia | None,
@@ -1030,6 +1052,8 @@ class AnnouncementsMixin(_PlayerControllerBase):
         :param prev_muted: The ids of the players that were muted before the announcement.
         :param prev_synced_to: Player ID of the sync leader the player was synced to (if any).
         :param prev_group: The group player the player was a member of (if any).
+        :param lending_group: The protocol of the group player that played on without the
+            player, which takes it back (if any).
         :param prev_members: Player IDs of the members the player led, which join it again.
         :param prev_source: The source that was active before the announcement.
         :param prev_media: The media that was loaded before the announcement.
@@ -1058,7 +1082,14 @@ class AnnouncementsMixin(_PlayerControllerBase):
                 )
                 await self._handle_cmd_power(player.player_id, False)
                 return
-            if prev_synced_to:
+            if lending_group is not None:
+                self.logger.debug(
+                    "Announcement to player %s - taking it back into group player %s...",
+                    player.name,
+                    lending_group.display_name,
+                )
+                await lending_group.take_back_after_announcement(player.player_id)
+            elif prev_synced_to:
                 self.logger.debug(
                     "Announcement to player %s - syncing back to %s...",
                     player.name,
