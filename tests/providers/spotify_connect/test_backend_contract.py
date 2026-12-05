@@ -1548,7 +1548,8 @@ async def test_duplicate_paused_events_stop_player_once() -> None:
     assert stopped == ["player-1"]
 
 
-async def test_playing_cancels_pending_pause_stop() -> None:
+@pytest.mark.parametrize("resumed", [BackendEventType.PLAYING, BackendEventType.BUFFERING])
+async def test_resume_cancels_pending_pause_stop(resumed: BackendEventType) -> None:
     """A quick resume cancels the in-flight pause-stop so it can't kill the new stream."""
     backend = FakeBackend()
     provider, daemon, mass = _make_provider(
@@ -1570,7 +1571,7 @@ async def test_playing_cancels_pending_pause_stop() -> None:
     async with asyncio.timeout(1.0):
         await stop_started.wait()
 
-    await provider._handle_backend_event(daemon, BackendEvent(BackendEventType.PLAYING))
+    await provider._handle_backend_event(daemon, BackendEvent(resumed))
 
     assert daemon.pending_pause_stop_task is None
     with contextlib.suppress(asyncio.CancelledError):
@@ -1579,9 +1580,10 @@ async def test_playing_cancels_pending_pause_stop() -> None:
     assert stopped == []  # the stale stop never reached the player
 
 
+@pytest.mark.parametrize("resumed", [BackendEventType.PLAYING, BackendEventType.BUFFERING])
 @pytest.mark.parametrize("stop_seconds", [0, 3600], ids=["stop_done", "stop_in_flight"])
 async def test_resume_before_the_stopped_stream_ends_restarts_playback(
-    monkeypatch: pytest.MonkeyPatch, stop_seconds: int
+    monkeypatch: pytest.MonkeyPatch, stop_seconds: int, resumed: BackendEventType
 ) -> None:
     """A quick resume starts playback anew; the late end of the old stream releases nothing."""
     monkeypatch.setattr(provider_mod, "PLAY_MEDIA_DEBOUNCE_S", 0)
@@ -1603,7 +1605,7 @@ async def test_resume_before_the_stopped_stream_ends_restarts_playback(
     await provider._handle_backend_event(daemon, BackendEvent(BackendEventType.PAUSED))
     for _ in range(3):
         await asyncio.sleep(0)
-    await provider._handle_backend_event(daemon, BackendEvent(BackendEventType.PLAYING))
+    await provider._handle_backend_event(daemon, BackendEvent(resumed))
     await provider.on_source_unselected(_PLAYER_ID, "queue1", "sess1")
     task = daemon.pending_play_media_task
     assert task is not None

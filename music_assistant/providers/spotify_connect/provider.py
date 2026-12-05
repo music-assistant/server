@@ -1260,8 +1260,13 @@ class SpotifyConnectProvider(PluginProvider):
             if prev_player_id:
                 self._schedule_pause_stop(daemon, prev_player_id)
             return
-        elif event.type is BackendEventType.PLAYING:
-            daemon.set_playing(True)
+        elif event.type in (BackendEventType.PLAYING, BackendEventType.BUFFERING):
+            if event.type is BackendEventType.PLAYING:
+                daemon.set_playing(True)
+            else:
+                # starts playback like 'playing': a backend whose audio only flows while
+                # a stream reads it stays buffering until that stream runs
+                daemon.buffering = True
             # A resume can arrive while the pause-stop is still in flight on a
             # slow player; cancel it so it doesn't kill the restarted stream.
             # (a stop that already completed is fine: play_media below restarts)
@@ -1273,11 +1278,6 @@ class SpotifyConnectProvider(PluginProvider):
             # Only while the session is active: a daemon playing without being
             # the active Connect device (e.g. right after a deactivate) must
             # not grab MA players in a loop.
-            self._schedule_play_media(daemon)
-        elif event.type is BackendEventType.BUFFERING:
-            # starts playback like 'playing': a backend whose audio only flows while a
-            # stream reads it stays buffering until that stream runs
-            daemon.buffering = True
             self._schedule_play_media(daemon)
         elif event.type in (BackendEventType.PAUSED, BackendEventType.STOPPED):
             was_playing = daemon.playing
