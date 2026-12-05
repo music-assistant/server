@@ -81,6 +81,12 @@ audio prefs, wire models) is shared infrastructure owned by the Spotify Connect 
   is the capture sink's PCM, declared as `decoded_audio_format`; that is the format the
   streams core hands ffmpeg, while `audio_format` is for display. Note MA classifies
   24-bit/44.1kHz as hi-res rather than lossless.
+- **Catalogue format.** Tracks and albums are listed (`catalog_audio_format`, on their
+  provider mappings) as FLAC 16-bit/44.1kHz only on soloist at the lossless tier, and as
+  Ogg 320 otherwise; audiobooks and episodes keep their Ogg format. It is CD quality
+  rather than the stream's 24-bit claim because the real bit depth is never reported, and
+  source selection would otherwise rank every Spotify track above a local lossless copy.
+  A one-time library migration stores it on the mappings of existing library items.
 - **One daemon per data directory**: the engine refuses to start while another
   run still holds it, so `_run_lock` covers the teardown as well as the
   bookkeeping — a replacement run is never spawned before the previous daemon
