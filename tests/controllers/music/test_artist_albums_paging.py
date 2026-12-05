@@ -3,20 +3,23 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, call, patch
 
 import pytest
-from music_assistant_models.enums import AlbumType, SortDirection, SortField
+from music_assistant_models.enums import AlbumType, MediaType, SortDirection, SortField
+from music_assistant_models.media_items import ItemMapping
 
-from music_assistant.controllers.music.listing_cache import Listing
+from music_assistant.controllers.music.listing_cache import Listing, invalidate_listings
+from music_assistant.models.music_provider import MusicProvider
 
 from .helpers import create_album
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Callable, Iterator
 
     from music_assistant_models.media_items import Album
 
@@ -33,15 +36,37 @@ def mass_fixture(music_mass_with_cache: MusicAssistant) -> MusicAssistant:
     return music_mass_with_cache
 
 
-def _album(index: int, album_type: AlbumType = AlbumType.ALBUM) -> Album:
+class _PagingService(MusicProvider):
+    """A music service that pages an artist's albums; the tests patch the fetch itself."""
+
+    async def get_artist_albums_page(
+        self, prov_artist_id: str, page_token: str | None
+    ) -> tuple[list[Album], str | None]:
+        """Get one page of the albums of the given artist."""
+        raise NotImplementedError
+
+
+def _days_ago(index: int) -> datetime | None:
+    """Return the release date of the release this many releases older than the newest."""
+    return datetime(2026, 1, 1, tzinfo=UTC) - timedelta(days=index)
+
+
+def _album(
+    index: int,
+    album_type: AlbumType = AlbumType.ALBUM,
+    released: Callable[[int], datetime | None] = _days_ago,
+) -> Album:
     """Return the release that is the given number of releases older than the newest."""
     album = create_album("qobuz_1", f"a{index}", name=f"Episode {RELEASES - index}")
     album.album_type = album_type
-    album.metadata.release_date = datetime(2026, 1, 1, tzinfo=UTC) - timedelta(days=index)
+    album.metadata.release_date = released(index)
     return album
 
 
-def _service(types: dict[int, AlbumType] | None = None) -> AsyncMock:
+def _service(
+    types: dict[int, AlbumType] | None = None,
+    released: Callable[[int], datetime | None] = _days_ago,
+) -> AsyncMock:
     """Return a provider albums fetch that pages the discography as a music service does."""
 
     async def _fetch(
@@ -51,7 +76,7 @@ def _service(types: dict[int, AlbumType] | None = None) -> AsyncMock:
         start = int(page_token or 0)
         end = min(start + PAGE, RELEASES)
         albums = [
-            _album(index, (types or {}).get(index // PAGE, AlbumType.ALBUM))
+            _album(index, (types or {}).get(index // PAGE, AlbumType.ALBUM), released)
             for index in range(start, end)
         ]
         return Listing(albums, next_page=str(end) if end < RELEASES else None)
@@ -59,18 +84,26 @@ def _service(types: dict[int, AlbumType] | None = None) -> AsyncMock:
     return AsyncMock(side_effect=_fetch)
 
 
+@contextmanager
+def _serving(mass: MusicAssistant, fetch: AsyncMock, *, paged: bool = True) -> Iterator[None]:
+    """Serve the test artist's albums with the fetch, from a service that pages them or not."""
+    provider: Any = SimpleNamespace(instance_id="qobuz_1", available=True)
+    if paged:
+        provider = _PagingService.__new__(_PagingService)
+        provider.config = SimpleNamespace(instance_id="qobuz_1")
+        provider.available = True
+    with (
+        patch.object(mass, "get_provider", return_value=provider),
+        patch.object(mass.music.artists, "get_provider_artist_albums", fetch),
+    ):
+        yield
+
+
 @pytest.fixture(name="service")
 def service_fixture(mass: MusicAssistant) -> Iterator[AsyncMock]:
     """Serve the test artist's albums from a paging music service."""
     fetch = _service()
-    with (
-        patch.object(
-            mass,
-            "get_provider",
-            return_value=SimpleNamespace(instance_id="qobuz_1", available=True),
-        ),
-        patch.object(mass.music.artists, "get_provider_artist_albums", fetch),
-    ):
+    with _serving(mass, fetch):
         yield fetch
 
 
@@ -178,16 +211,72 @@ async def test_concurrent_requests_load_a_next_page_once(
 async def test_a_page_the_filter_empties_loads_one_more(mass: MusicAssistant) -> None:
     """A next page without a release of the asked type loads the page after it too."""
     fetch = _service(types={1: AlbumType.SINGLE})
-    with (
-        patch.object(
-            mass,
-            "get_provider",
-            return_value=SimpleNamespace(instance_id="qobuz_1", available=True),
-        ),
-        patch.object(mass.music.artists, "get_provider_artist_albums", fetch),
-    ):
+    with _serving(mass, fetch):
         await _newest_first(mass, 0, album_types=[AlbumType.ALBUM])
         page = await _newest_first(mass, PAGE, album_types=[AlbumType.ALBUM])
 
     assert page == [f"a{index}" for index in range(200, RELEASES)]
     assert fetch.await_args_list == _pages("100", "200")
+
+
+@pytest.mark.parametrize(
+    "released",
+    [
+        # a series released on one day across the end of the first page
+        lambda index: datetime(2020, 1, 1, tzinfo=UTC) if 70 <= index < 140 else _days_ago(index),
+        # releases without a date among the newest, dated ones after them
+        lambda index: None if 90 <= index < 100 else _days_ago(index),
+    ],
+    ids=["shared date", "undated"],
+)
+async def test_scrolling_keeps_the_service_order(
+    mass: MusicAssistant, released: Callable[[int], datetime | None]
+) -> None:
+    """Every release is served once, in the service's order, whatever dates they carry."""
+    fetch = _service(released=released)
+    with _serving(mass, fetch):
+        scrolled = [
+            album_id
+            for offset in range(0, 300, 50)
+            for album_id in await _newest_first(mass, offset)
+        ]
+
+    assert scrolled == [f"a{index}" for index in range(RELEASES)]
+
+
+async def test_a_service_that_does_not_page_keeps_its_releases_sorted(
+    mass: MusicAssistant,
+) -> None:
+    """A service that lists its releases in one go is sorted as asked and never extended."""
+    fetch = _service(released=lambda index: None if index == 0 else _days_ago(index))
+    with _serving(mass, fetch, paged=False):
+        first = await _newest_first(mass, 0)
+        later = await _newest_first(mass, PAGE)
+
+    # sorted by date, the undated newest release goes last
+    assert first == [f"a{index}" for index in range(1, 51)]
+    assert later == []
+    assert fetch.await_args_list == _pages()
+
+
+async def test_a_next_page_overtaken_by_an_invalidation_is_not_kept(
+    mass: MusicAssistant, service: AsyncMock
+) -> None:
+    """A listing dropped while it is extended is served but loaded again on the next request."""
+    await _newest_first(mass, 0)
+    artist = ItemMapping(
+        media_type=MediaType.ARTIST, item_id="artist_x", provider="qobuz_1", name="Artist"
+    )
+    cache_get = mass.cache.get
+
+    async def _invalidate_during_read(key: str, *args: Any, **kwargs: Any) -> Any:
+        value = await cache_get(key, *args, **kwargs)
+        if key.endswith("|next_page"):
+            await invalidate_listings(mass, artist)
+        return value
+
+    with patch.object(mass.cache, "get", side_effect=_invalidate_during_read):
+        assert await _newest_first(mass, PAGE) == [f"a{index}" for index in range(100, 150)]
+    assert await _newest_first(mass, PAGE) == [f"a{index}" for index in range(100, 150)]
+
+    assert service.await_args_list == [*_pages("100"), *_pages("100")]

@@ -472,7 +472,7 @@ class ArtistsController(MediaControllerBase[Artist]):
         albums listing is returned (which may be empty if it is not supported), assembled once
         and served from the cache for a while. A music service lists the newest releases;
         a request for a later page (offset above 0), sorted by release date newest first,
-        that runs past them gets the next releases from the service.
+        that runs past them gets the next releases from a service that pages them.
 
         :param item_id: The item ID of the artist.
         :param provider_instance_id_or_domain: The provider instance ID or domain of the artist.
@@ -501,6 +501,14 @@ class ArtistsController(MediaControllerBase[Artist]):
                 lambda instance_id: self.get_provider_artist_albums(item_id, instance_id),
                 item_type=Album,
             )
+        # a service that pages the releases lists them newest first itself: its order is kept,
+        # so the releases a later page adds come after the ones served, ties and undated alike
+        paged = (
+            sort_field == SortField.RELEASE_DATE
+            and sort_direction == SortDirection.DESC
+            and provider_instance_id_or_domain != "library"
+            and self._pages_artist_albums(provider_instance_id_or_domain)
+        )
 
         def _page(albums: list[Album]) -> list[Album]:
             if album_types:
@@ -516,19 +524,13 @@ class ArtistsController(MediaControllerBase[Artist]):
                 limit=limit,
                 offset=offset,
                 random_seed=random_seed,
+                presorted=paged,
             )
 
         page = _page(albums)
-        # only someone scrolling on in the service's own order (newest first) loads more: the
-        # next releases then come below what was seen, and the first page, which every
-        # server-side caller asks for, stays at the releases the service listed first
-        if (
-            provider_instance_id_or_domain == "library"
-            or not offset
-            or not limit
-            or sort_field != SortField.RELEASE_DATE
-            or sort_direction != SortDirection.DESC
-        ):
+        # only someone scrolling on loads more: the first page, which every server-side caller
+        # asks for, stays at the releases the service listed first
+        if not paged or not offset or not limit:
             return page
         for _ in range(MAX_LISTING_EXTENSIONS):
             if len(page) >= limit:
@@ -2447,6 +2449,14 @@ class ArtistsController(MediaControllerBase[Artist]):
             f"EXISTS(SELECT 1 FROM {DB_TABLE_ALBUM_ARTISTS} "
             f"JOIN {DB_TABLE_PROVIDER_MAPPINGS} ON {' AND '.join(mapping_conditions)} "
             f"WHERE {DB_TABLE_ALBUM_ARTISTS}.artist_id = {DB_TABLE_ARTISTS}.item_id)"
+        )
+
+    def _pages_artist_albums(self, provider_instance_id_or_domain: str) -> bool:
+        """Return whether the provider hands out an artist's albums a page at a time."""
+        provider = self.mass.music.get_visible_provider(provider_instance_id_or_domain)
+        return (
+            isinstance(provider, MusicProvider)
+            and type(provider).get_artist_albums_page is not MusicProvider.get_artist_albums_page
         )
 
     async def _add_new_artist_ids(self, db_artist: Artist, artist: Artist | ItemMapping) -> None:

@@ -145,6 +145,7 @@ async def extend_listing[ItemT: MediaItem](
     while (pending := _extensions.get(entry)) is not None:
         await asyncio.shield(pending)
     done = _extensions[entry] = asyncio.get_running_loop().create_future()
+    generation = _generations.get(uri, 0)
     try:
         # the request that just assembled the listing may be a refresh: read what it kept
         cached = await mass.cache.get(
@@ -162,7 +163,6 @@ async def extend_listing[ItemT: MediaItem](
             )
             if next_page is None:
                 return None
-            generation = _generations.get(uri, 0)
             page = await fetch_next(next_page)
             known = {item.uri for item in items}
             items += [item for item in page.items if item.uri not in known]
