@@ -10,7 +10,6 @@ from aiohttp.client_exceptions import ClientError
 from music_assistant_models.enums import ExternalID, MediaType
 from music_assistant_models.errors import (
     MediaNotFoundError,
-    MusicAssistantError,
 )
 from music_assistant_models.media_items import SearchResults
 
