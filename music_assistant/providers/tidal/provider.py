@@ -31,12 +31,14 @@ from music_assistant.models.recommendation_payload import RecommendationPayloadM
 from .api_client import TidalAPIClient
 from .auth_manager import TidalAuthManager
 from .constants import (
+    CACHE_CATEGORY_COLLECTION_ORIGINAL_ID,
     CACHE_CATEGORY_ISRC_MAP,
     CONF_AUTH_TOKEN,
     CONF_EXPIRY_TIME,
     CONF_QUALITY,
     CONF_REFRESH_TOKEN,
     CONF_USER_ID,
+    TRACK_REDIRECT_EXPIRATION,
 )
 from .library import TidalLibraryManager
 from .media import TidalMediaManager
@@ -372,6 +374,17 @@ class TidalProvider(RecommendationPayloadMixin, MusicProvider):
         )
         return cached_id or item_id
 
+    async def get_collection_original_id(self, live_id: str) -> str | None:
+        """
+        Return the original id a replaced track is still stored under in the user collection.
+
+        :param live_id: The live provider track id.
+        """
+        original_id = await self.mass.cache.get(
+            live_id, provider=self.instance_id, category=CACHE_CATEGORY_COLLECTION_ORIGINAL_ID
+        )
+        return str(original_id) if original_id else None
+
     def note_replaced_track(self, item: dict[str, Any]) -> None:
         """
         Record a replacement Tidal already resolved for us on a read.
@@ -379,7 +392,8 @@ class TidalProvider(RecommendationPayloadMixin, MusicProvider):
         Reads that pass `replaceMedia` come back with the live id plus the id it
         replaced, which is the same (stale -> live) pair the ISRC resolver works
         to reconstruct. Taking it from the response caches the redirect and heals
-        the library mapping without a single extra request.
+        the library mapping without a single extra request. It also remembers the
+        original id, which the user collection keeps storing the track under.
 
         :param item: A resource identifier from a replaceMedia-projected read.
         """
@@ -448,7 +462,7 @@ class TidalProvider(RecommendationPayloadMixin, MusicProvider):
             provider=self.instance_id,
             category=CACHE_CATEGORY_ISRC_MAP,
             persistent=True,
-            expiration=86400 * 90,
+            expiration=TRACK_REDIRECT_EXPIRATION,
         )
 
         self.mass.create_task(
@@ -459,14 +473,22 @@ class TidalProvider(RecommendationPayloadMixin, MusicProvider):
         return live_id
 
     async def _apply_replacement(self, stale_id: str, live_id: str) -> None:
-        """Cache a Tidal-supplied redirect and heal the library mapping behind it."""
+        """Cache a Tidal-supplied redirect in both directions and heal the library mapping."""
         await self.mass.cache.set(
             key=stale_id,
             data=live_id,
             provider=self.instance_id,
             category=CACHE_CATEGORY_ISRC_MAP,
             persistent=True,
-            expiration=86400 * 90,
+            expiration=TRACK_REDIRECT_EXPIRATION,
+        )
+        await self.mass.cache.set(
+            key=live_id,
+            data=stale_id,
+            provider=self.instance_id,
+            category=CACHE_CATEGORY_COLLECTION_ORIGINAL_ID,
+            persistent=True,
+            expiration=TRACK_REDIRECT_EXPIRATION,
         )
         lib_track = await self.mass.music.tracks.get_library_item_by_prov_id(
             stale_id, self.instance_id
