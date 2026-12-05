@@ -517,6 +517,7 @@ async def test_cmd_stop_locks_the_redirected_playback_owner() -> None:
     controller._players[group_id] = group
     players = {PLAYER_ID: player, group_id: group}
     controller.get_player.side_effect = lambda player_id, *_args, **_kwargs: players.get(player_id)
+    controller.mass.players = controller
     player.active_group = group_id
     controller.mass.player_queues.get.return_value = None
 
