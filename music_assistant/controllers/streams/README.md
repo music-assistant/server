@@ -69,6 +69,7 @@ controllers/streams/
   source_length.py     - The length an item's audio goes by, and whether a finished stream delivered all of it
   audio_processing.py  - AudioProcessingManager: processing details (normalization, DSP, output quality) reported to clients
   stream_sources.py    - Ranking of the copies of a media item (local file, streaming accounts) in the order they are tried
+  source_selection.py  - SourceSelection: the copies a stream may play, the search for a copy on other services, and the request of its stream details
   audio_buffer.py      - AudioBuffer: in-memory PCM audio buffering with seek support
   file_stream.py       - FileStream: a track as a WAV or MP3 file with a declared length, for players that fetch files
   hls_stream.py        - HlsStream: a track as an HLS stream with its length, FLAC segments in fragmented MP4
@@ -217,7 +218,7 @@ most a minute, and one read without a buffer is handed over at once.
 
 ## Stream Source Selection
 
-A library track often has several copies: a local file, the same track on one or more streaming services, another account of the same service. `_get_stream_details` builds the candidates in `_get_streamdetail_candidates`: each available mapping is expanded to the instances that can serve it (the mapped instance, then the other accounts of the same streaming catalog) and narrowed to the music sources the playback user may use. Of a streaming service those are the accounts closest to the user (`helpers/provider_access.py`): their own, else the ones shared with them by name, else the ones shared with all. `rank_stream_sources` (`stream_sources.py`, pure, no provider calls) then orders them, and `_request_streamdetails` tries them in that order:
+A library track often has several copies: a local file, the same track on one or more streaming services, another account of the same service. `_get_stream_details` builds the candidates in `SourceSelection.get_streamdetail_candidates` (`source_selection.py`): each available mapping is expanded to the instances that can serve it (the mapped instance, then the other accounts of the same streaming catalog) and narrowed to the music sources the playback user may use. Of a streaming service those are the accounts closest to the user (`helpers/provider_access.py`): their own, else the ones shared with them by name, else the ones shared with all. `rank_stream_sources` (`stream_sources.py`, pure, no provider calls) then orders them, and `request_streamdetails` tries them in that order:
 
 1. **The pin**: the copy the queue item's listing had for it (`QueueItem.origin`, see the player queues README) comes first, except in the `best_quality_per_track` mode. Audiobooks and podcast episodes keep their pin in every mode, so their progress stays on the account they were started from.
 2. **Local first**: in the `prefer_local` mode, a non-streaming source (files, Plex, Subsonic, ...) before a streaming service.
@@ -405,7 +406,7 @@ A provider can report what plays in a live source or on a radio station with `Au
 
 ## Smart Fades
 
-Smart fades mix the outgoing track's held-back tail (up to 45 seconds) with the incoming track's head in one ffmpeg process, in both flow mode (continuous stream) and per-item mode (gapless playback). A source that hands its audio over just-in-time (`StreamDetails.is_realtime`) holds that tail back out of what it banks ahead of playback, and the head start of the player comes out of the same bank: at the first track changes of a session on such a source there is less than the fade window left to hold back, or nothing, and the fade is shorter or left out. `SmartFadesMixer.build()` picks the fade for each boundary from the crossfade mode:
+Smart fades mix the outgoing track's held-back tail (up to 45 seconds) with the incoming track's head in one ffmpeg process, in both flow mode (continuous stream) and per-item mode (gapless playback). A source that hands its audio over just-in-time (`StreamDetails.is_realtime`) holds that tail back out of what it banks ahead of playback, and the head start of the player comes out of the same bank: at the first track changes of a session on such a source there is less than the fade window left to hold back, or nothing, and the fade is shorter or left out. A player that reads far ahead of play time leaves the source room for that tail by reading ahead of it a little at first (the Sendspin provider does). `SmartFadesMixer.build()` picks the fade for each boundary from the crossfade mode:
 
 - `SMART_CROSSFADE`: `SmartCrossFade` plans the transition with `SmartCrossFadePlanner` and renders it with `TransitionRenderer`
 - `STANDARD_CROSSFADE`: `StandardCrossFade`, a fixed-length overlap after stripping trailing silence

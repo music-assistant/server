@@ -1344,6 +1344,42 @@ def test_compare_track_missing_disc_number_assumes_disc_one() -> None:
     assert compare.compare_track(untagged, disc_two) is False
 
 
+def test_compare_track_album_stored_without_artists() -> None:
+    """A track whose album was stored without artists still matches its copy."""
+    stored_album = media_items.Album(
+        item_id="699", provider="library", name="Fly Like An Eagle", provider_mappings=set()
+    )
+    listed = _provider_track("1", "test1", name="Space Intro", artist_names=("Steve Miller Band",))
+    listed.album = stored_album
+    copy = _provider_track(
+        "2",
+        "test2",
+        name="Space Intro",
+        album_name="Fly Like An Eagle",
+        artist_names=("Steve Miller Band",),
+    )
+    assert compare.compare_track(listed, copy, track_albums=[stored_album]) is True
+
+    # a strict album compare, as used to link albums, still needs the album artists
+    assert isinstance(copy.album, media_items.Album)
+    assert compare.compare_album(stored_album, copy.album) is False
+
+    # the album name must still agree
+    other = _provider_track(
+        "3",
+        "test2",
+        name="Space Intro",
+        album_name="Greatest Hits",
+        artist_names=("Steve Miller Band",),
+    )
+    assert compare.compare_track(listed, other, track_albums=[stored_album]) is False
+
+    # a year difference still leaves the albums undecided
+    stored_album.year = 1976
+    copy.album.year = 2017
+    assert compare.compare_track(listed, copy, track_albums=[stored_album]) is False
+
+
 def test_compare_track_evidence_ranks_release_and_recording_matches() -> None:
     """Exact-release evidence outranks the same recording on another album."""
     mb_album_id = {(ExternalID.MB_ALBUM, "11111111-1111-1111-1111-111111111111")}

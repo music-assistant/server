@@ -171,6 +171,21 @@ FILE_HEAD_START: Final[dict[PacingProfile, int]] = {
     PacingProfile.BUFFERED: 60,
 }
 
+# How fast the allowance of a file grows, in seconds of audio per second since its first
+# request. A file sends audio it never sent before no further ahead than its allowance, its
+# head start plus this rate times those seconds, and audio it sent before as fast as the
+# player takes it. An encode goes out at playback speed after its burst, so a tenth of a
+# second of credit builds per second of listening, for the next request that needs audio
+# the file never sent: a seek forward after a minute finds six seconds. However a player
+# asks for its parts, a file can never be pulled faster than (its length - its head start)
+# / 1.1. See the usage policy.
+ALLOWANCE_RATE: Final[float] = 1.1
+
+# Seconds an encode starts before the part it is asked for. Filters in the chain (DSP, a
+# resampler) need that audio to settle, so the part comes out as it would in one pass. An
+# MP3 encoder needs its first three frames for the same.
+RUN_IN_SECONDS: Final[int] = 1
+
 # Every stream goes out at playback speed once it has handed over its head start.
 _PACE: Final[str] = "1.0"
 

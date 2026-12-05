@@ -2672,7 +2672,14 @@ class SendspinPlayer(SendspinBasePlayer):
             await asyncio.wait_for(asyncio.shield(cast_app_ready), timeout=CAST_APP_READY_TIMEOUT)
         except BaseException as exc:
             task = asyncio.current_task()
-            if generation != self._play_generation and not (task and task.cancelling()):
+            # a stop or a newer play cancels the future; a failed launch is this call's
+            # to report, also when it already withdrew this output and so regrouped it
+            launch_failed = cast_app_ready.done() and not cast_app_ready.cancelled()
+            if (
+                generation != self._play_generation
+                and not launch_failed
+                and not (task and task.cancelling())
+            ):
                 # stopped or replaced while waiting; whoever did that owns the cleanup
                 return False
             if not cast_app_ready.done():
