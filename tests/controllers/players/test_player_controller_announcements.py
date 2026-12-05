@@ -325,10 +325,16 @@ class TestGetAnnouncementVolume:
         controller, player = self._player(mock_mass, features, 40)
         assert controller.get_default_announcement_volume_strategy(player) == expected
 
-    def test_static_volume_defaults_to_no_adjustment(self, mock_mass: MagicMock) -> None:
-        """A device with a static volume plays the clip at its level, also with a volume control."""
+    @pytest.mark.parametrize(
+        ("volume_control", "static_volume"),
+        [(PLAYER_CONTROL_NATIVE, True), ("ha_volume", False)],
+    )
+    def test_route_that_can_not_take_the_level_defaults_to_no_adjustment(
+        self, mock_mass: MagicMock, volume_control: str, static_volume: bool
+    ) -> None:
+        """A device with a static volume, or whose volume another device handles, gets no bump."""
         mock_mass.config.get_player_value = MagicMock(
-            side_effect=_player_config_stub({CONF_VOLUME_CONTROL: "ha_volume"})
+            side_effect=_player_config_stub({CONF_VOLUME_CONTROL: volume_control})
         )
         controller, player = self._player(mock_mass, {AnnouncementFeature.SUPPORTS_VOLUME}, 40)
         controller._controls = {
@@ -340,7 +346,8 @@ class TestGetAnnouncementVolume:
                 volume_level=40,
             )
         }
-        _own(player)._attr_supported_features.discard(PlayerFeature.VOLUME_SET)
+        if static_volume:
+            _own(player)._attr_supported_features.discard(PlayerFeature.VOLUME_SET)
         _refresh(player)
 
         assert controller.announce_output_supports_volume(player) is False
@@ -629,10 +636,10 @@ class _AnnounceSetup(NamedTuple):
 @pytest.mark.usefixtures("running_background_tasks")
 class TestNativeAnnouncementVolumeRouting:
     """
-    The protocol that announces natively applies the announcement volume itself.
+    The protocol that announces natively applies the volume when it handles the player's volume.
 
-    The volume control of the player is not adjusted for it, and a device with a static volume
-    or a player without a volume control announces at the current volume.
+    The volume control of the player is not adjusted for it: any other protocol, and a device
+    with a static volume, announces at the current volume.
     """
 
     ANNOUNCE_VOLUME = 45
@@ -651,7 +658,8 @@ class TestNativeAnnouncementVolumeRouting:
         )
         controller = _controller(mock_mass)
         provider = MockProvider("test_provider", instance_id="test", mass=mock_mass)
-        player, _ = _attach(provider, "parent", "Parent")
+        player, own = _attach(provider, "parent", "Parent")
+        own._attr_volume_level = 20
         output = _attach_audio(
             MockProvider("airplay", instance_id="airplay", mass=mock_mass), player, "output"
         )
@@ -691,13 +699,11 @@ class TestNativeAnnouncementVolumeRouting:
             setup.player, setup.output, _announcement(), self.ANNOUNCE_VOLUME
         )
 
-    @pytest.mark.parametrize(
-        "volume_control", ["output", "sibling", "bridge", "ha_volume", PLAYER_CONTROL_NATIVE]
-    )
-    async def test_output_applies_the_volume_whatever_handles_the_player_volume(
+    @pytest.mark.parametrize("volume_control", ["output", "bridge"])
+    async def test_output_that_handles_the_player_volume_applies_it(
         self, mock_mass: MagicMock, volume_control: str
     ) -> None:
-        """The announcing output gets the level, and the volume control of the player is left."""
+        """The announcing output gets the level when it handles the player's volume itself."""
         setup = self._make_setup(mock_mass, volume_control)
 
         await self._announce(setup)
@@ -705,11 +711,28 @@ class TestNativeAnnouncementVolumeRouting:
         setup.volume_set.assert_not_awaited()
         setup.play_announcement.assert_awaited_once_with(ANY, self.ANNOUNCE_VOLUME)
 
+    @pytest.mark.parametrize("volume_control", ["sibling", "ha_volume", PLAYER_CONTROL_NATIVE])
+    async def test_volume_handled_elsewhere_is_left_alone(
+        self, mock_mass: MagicMock, volume_control: str
+    ) -> None:
+        """
+        A volume that another control handles keeps its level, and the output gets none.
+
+        The level is resolved on the scale of that control, which is not the scale of the
+        output; changing the control could change what plays through it besides this player.
+        """
+        setup = self._make_setup(mock_mass, volume_control)
+
+        await self._announce(setup)
+
+        setup.volume_set.assert_not_awaited()
+        setup.play_announcement.assert_awaited_once_with(ANY, None)
+
     async def test_output_with_a_static_volume_announces_at_the_current_volume(
         self, mock_mass: MagicMock
     ) -> None:
         """A device whose volume is static (such as a fixed line-out) gets no level."""
-        setup = self._make_setup(mock_mass, "ha_volume")
+        setup = self._make_setup(mock_mass, "output")
         setup.output._attr_supported_features.discard(PlayerFeature.VOLUME_SET)
 
         await self._announce(setup)
