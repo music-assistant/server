@@ -939,8 +939,12 @@ class AirPlayControlPlayer(AirPlayPlayer):
         if not self._is_homeview or self.airplay_discovery_info is None:
             return None
         airplay_credentials = self.get_setup_value(CONF_AIRPLAY_CREDENTIALS)
-        # the HAP identifier the device answers pair-verify with
-        accessory_id = get_decoded_property(self.airplay_discovery_info, "pi")
+        # the HAP identifier the device answers pair-verify with: `psi` on Apple
+        # devices, `pi` on receivers that advertise no `psi`
+        discovery_info = self.airplay_discovery_info
+        accessory_id = get_decoded_property(discovery_info, "psi") or get_decoded_property(
+            discovery_info, "pi"
+        )
         if not airplay_credentials or not accessory_id:
             return None
         credentials = convert_hap_credentials(

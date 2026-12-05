@@ -718,8 +718,9 @@ Current HomePod firmware advertises Companion without a PIN-pairing path, so
 Companion power/wake control is not available; HomePods instead use AirPlay's
 transient MRP tunnel with no PIN or persisted credentials. A HomeView refuses the
 transient tunnel and shows no PIN for an MRP pairing, so its tunnel reuses the HAP
-keys of the streaming pairing (converted to pyatv's format, with the `pi` TXT value
-as the accessory identifier); without a streaming pairing it is not monitored.
+keys of the streaming pairing (converted to pyatv's format, with the `psi` TXT value
+as the accessory identifier, or `pi` when there is no `psi`); without a streaming
+pairing it is not monitored.
 Third-party receivers remain audio protocols regardless of advertised control
 capabilities, which keeps the way they are combined with the other protocols of
 the device stable.

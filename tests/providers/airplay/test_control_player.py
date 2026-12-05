@@ -65,6 +65,7 @@ DEVICE_ID = "AA:BB:CC:DD:EE:FF"
 DACP_ID = "0123456789ABCDEF"
 AP2_FEATURES = "0x4A7FDFD5,0x3C177FDE"
 HOMEVIEW_PI = "2e388006-13ba-4041-9a67-25dd4a43d536"
+HOMEVIEW_PSI = "8F6E2C1A-4B3D-4E5F-9A7B-1C2D3E4F5A6B"
 # controller key (seed, public key) and accessory key, as cliairplay's pair-setup stores them
 STREAMING_CREDENTIALS = "11" * 32 + "22" * 32 + "33" * 32
 
@@ -1358,7 +1359,12 @@ def _make_homeview(setup_data: dict[str, object] | None = None) -> AirPlayContro
     player = _make_control_player(model="HomeView", companion_flags=None, setup_data=setup_data)
     assert player.airplay_discovery_info is not None
     player.airplay_discovery_info.decoded_properties.update(
-        {"model": "HomeAccessory17,1", "features": "0x4A7FDE55,0x3C177BDE", "pi": HOMEVIEW_PI}
+        {
+            "model": "HomeAccessory17,1",
+            "features": "0x4A7FDE55,0x3C177BDE",
+            "pi": HOMEVIEW_PI,
+            "psi": HOMEVIEW_PSI,
+        }
     )
     return player
 
@@ -1412,7 +1418,7 @@ async def test_a_homeview_monitors_playback_with_its_streaming_pairing() -> None
     assert credentials.type == AuthenticationType.HAP
     assert credentials.ltpk == bytes.fromhex("33" * 32)
     assert credentials.ltsk == bytes.fromhex("11" * 32)
-    assert credentials.atv_id == HOMEVIEW_PI.encode()
+    assert credentials.atv_id == HOMEVIEW_PSI.encode()
     assert credentials.client_id == DACP_ID.encode()
     # pyatv only opens the tunnel of a model it does not know when it is forced
     settings = await connect.await_args.kwargs["storage"].get_settings(config)
@@ -1447,6 +1453,7 @@ async def test_a_homeview_without_a_streaming_pairing_is_not_monitored() -> None
     without_id = _make_homeview(setup_data={CONF_AIRPLAY_CREDENTIALS: STREAMING_CREDENTIALS})
     assert without_id.airplay_discovery_info is not None
     del without_id.airplay_discovery_info.decoded_properties["pi"]
+    del without_id.airplay_discovery_info.decoded_properties["psi"]
 
     for homeview in (unpaired, without_id):
         with patch(
@@ -1454,6 +1461,17 @@ async def test_a_homeview_without_a_streaming_pairing_is_not_monitored() -> None
         ) as connect:
             assert await homeview._connect_mrp() is False
         connect.assert_not_awaited()
+
+
+def test_a_homeview_without_psi_takes_pi_as_accessory_id() -> None:
+    """The streaming pairing of a HomeView that advertises no `psi` is verified against `pi`."""
+    homeview = _make_homeview(setup_data={CONF_AIRPLAY_CREDENTIALS: STREAMING_CREDENTIALS})
+    assert homeview.airplay_discovery_info is not None
+    del homeview.airplay_discovery_info.decoded_properties["psi"]
+
+    credentials = parse_credentials(homeview._reused_mrp_credentials)
+
+    assert credentials.atv_id == HOMEVIEW_PI.encode()
 
 
 @pytest.mark.parametrize(
