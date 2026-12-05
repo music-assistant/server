@@ -22,6 +22,7 @@ from music_assistant_models.enums import (
 from music_assistant_models.errors import MediaNotFoundError, PlayerCommandFailed
 from music_assistant_models.media_items import MediaItemImage
 from pyatv import exceptions as pyatv_exceptions
+from pyatv.auth.hap_pairing import AuthenticationType, parse_credentials
 from pyatv.const import (
     DeviceState,
     FeatureName,
@@ -43,6 +44,7 @@ from music_assistant.models.player import PlayerMedia
 from music_assistant.providers.airplay.constants import (
     AIRPLAY_DISCOVERY_TYPE,
     COMPANION_DISCOVERY_TYPE,
+    CONF_AIRPLAY_CREDENTIALS,
     CONF_COMPANION_CREDENTIALS,
     CONF_HOMEPODS_ONLY,
     CONF_IGNORE_VOLUME,
@@ -62,6 +64,10 @@ PLAYER_ID = "apaabbccddeeff"
 DEVICE_ID = "AA:BB:CC:DD:EE:FF"
 DACP_ID = "0123456789ABCDEF"
 AP2_FEATURES = "0x4A7FDFD5,0x3C177FDE"
+HOMEVIEW_PI = "2e388006-13ba-4041-9a67-25dd4a43d536"
+HOMEVIEW_PSI = "8F6E2C1A-4B3D-4E5F-9A7B-1C2D3E4F5A6B"
+# controller key (seed, public key) and accessory key, as cliairplay's pair-setup stores them
+STREAMING_CREDENTIALS = "11" * 32 + "22" * 32 + "33" * 32
 
 
 def _service_info(
@@ -1346,6 +1352,214 @@ async def test_native_mrp_connection_uses_advertised_service() -> None:
     service = config.get_service(Protocol.MRP)
     assert service is not None
     assert service.port == player.mrp_discovery_info.port
+
+
+def _make_homeview(setup_data: dict[str, object] | None = None) -> AirPlayControlPlayer:
+    """Create a HomeView: it advertises the transient MRP tunnel, but refuses it."""
+    player = _make_control_player(model="HomeView", companion_flags=None, setup_data=setup_data)
+    assert player.airplay_discovery_info is not None
+    player.airplay_discovery_info.decoded_properties.update(
+        {
+            "model": "HomeAccessory17,1",
+            "features": "0x4A7FDE55,0x3C177BDE",
+            "pi": HOMEVIEW_PI,
+            "psi": HOMEVIEW_PSI,
+        }
+    )
+    return player
+
+
+def _monitoring_device() -> MagicMock:
+    """Create a pyatv device that offers playback monitoring."""
+    device = MagicMock(spec=AppleTV)
+    device.features.in_state.side_effect = lambda _state, feature: (
+        feature == FeatureName.PushUpdates
+    )
+    device.metadata.playing = AsyncMock(return_value=Playing(device_state=DeviceState.Idle))
+    return device
+
+
+def _tunnel_error(cause: Exception) -> pyatv_exceptions.ProtocolError:
+    """Return the error pyatv raises when the remote control tunnel fails on a cause."""
+    error = pyatv_exceptions.ProtocolError("Failed to set up remote control channel")
+    error.__cause__ = cause
+    return error
+
+
+def test_a_homeview_takes_no_transient_mrp_and_offers_no_mrp_pairing() -> None:
+    """A HomeView refuses the transient tunnel and shows no PIN for an MRP pairing."""
+    homeview = _make_homeview()
+
+    assert homeview._uses_transient_mrp is False
+    assert homeview.mrp_pairing_supported is False
+    homepod = _make_control_player(model="HomePod Mini", companion_flags="0x62792")
+    assert homepod._uses_transient_mrp is True
+
+
+async def test_a_homeview_monitors_playback_with_its_streaming_pairing() -> None:
+    """Without MRP credentials the tunnel of a HomeView connects with its streaming pairing."""
+    homeview = _make_homeview(setup_data={CONF_AIRPLAY_CREDENTIALS: STREAMING_CREDENTIALS})
+
+    with (
+        patch(
+            "music_assistant.providers.airplay.control_player.pyatv.connect",
+            return_value=_monitoring_device(),
+        ) as connect,
+        patch.object(homeview, "update_state"),
+    ):
+        assert await homeview._connect_mrp() is False
+
+    assert homeview._mrp_device is not None
+    assert connect.await_args is not None
+    config = connect.await_args.args[0]
+    service = config.get_service(Protocol.AirPlay)
+    assert service is not None
+    credentials = parse_credentials(service.credentials)
+    assert credentials.type == AuthenticationType.HAP
+    assert credentials.ltpk == bytes.fromhex("33" * 32)
+    assert credentials.ltsk == bytes.fromhex("11" * 32)
+    assert credentials.atv_id == HOMEVIEW_PSI.encode()
+    assert credentials.client_id == DACP_ID.encode()
+    # pyatv only opens the tunnel of a model it does not know when it is forced
+    settings = await connect.await_args.kwargs["storage"].get_settings(config)
+    assert settings.protocols.airplay.mrp_tunnel == MrpTunnel.Force
+
+
+async def test_stored_mrp_credentials_of_a_homeview_win_over_its_streaming_pairing() -> None:
+    """MRP credentials of a PIN pairing are used before the streaming pairing."""
+    stored = "ltpk:ltsk:accessory-id:client-id"
+    homeview = _make_homeview(
+        setup_data={CONF_AIRPLAY_CREDENTIALS: STREAMING_CREDENTIALS, CONF_MRP_CREDENTIALS: stored}
+    )
+
+    with (
+        patch(
+            "music_assistant.providers.airplay.control_player.pyatv.connect",
+            return_value=_monitoring_device(),
+        ) as connect,
+        patch.object(homeview, "update_state"),
+    ):
+        assert await homeview._connect_mrp() is False
+
+    assert connect.await_args is not None
+    service = connect.await_args.args[0].get_service(Protocol.AirPlay)
+    assert service is not None
+    assert service.credentials == stored
+
+
+async def test_a_homeview_without_a_streaming_pairing_is_not_monitored() -> None:
+    """A HomeView without a streaming pairing, or without an accessory id, is not connected."""
+    unpaired = _make_homeview()
+    without_id = _make_homeview(setup_data={CONF_AIRPLAY_CREDENTIALS: STREAMING_CREDENTIALS})
+    assert without_id.airplay_discovery_info is not None
+    del without_id.airplay_discovery_info.decoded_properties["pi"]
+    del without_id.airplay_discovery_info.decoded_properties["psi"]
+
+    for homeview in (unpaired, without_id):
+        with patch(
+            "music_assistant.providers.airplay.control_player.pyatv.connect",
+        ) as connect:
+            assert await homeview._connect_mrp() is False
+        connect.assert_not_awaited()
+
+
+def test_a_homeview_without_psi_takes_pi_as_accessory_id() -> None:
+    """The streaming pairing of a HomeView that advertises no `psi` is verified against `pi`."""
+    homeview = _make_homeview(setup_data={CONF_AIRPLAY_CREDENTIALS: STREAMING_CREDENTIALS})
+    assert homeview.airplay_discovery_info is not None
+    del homeview.airplay_discovery_info.decoded_properties["psi"]
+
+    credentials = parse_credentials(homeview._reused_mrp_credentials)
+
+    assert credentials.atv_id == HOMEVIEW_PI.encode()
+
+
+@pytest.mark.parametrize(
+    ("error", "reason"),
+    [
+        (
+            pyatv_exceptions.InvalidCredentialsError("invalid or missing credentials"),
+            "invalid or missing credentials",
+        ),
+        (
+            _tunnel_error(pyatv_exceptions.AuthenticationError("incorrect device response")),
+            "incorrect device response",
+        ),
+    ],
+    ids=["rejected", "verify-failed"],
+)
+async def test_a_refused_streaming_pairing_is_kept_and_not_tried_again(
+    error: Exception, reason: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A refused streaming pairing warns once, stays for streaming and is not tried again."""
+    setup_data: dict[str, object] = {CONF_AIRPLAY_CREDENTIALS: STREAMING_CREDENTIALS}
+    homeview = _make_homeview(setup_data=setup_data)
+
+    with (
+        caplog.at_level(logging.WARNING),
+        patch(
+            "music_assistant.providers.airplay.control_player.pyatv.connect",
+            side_effect=error,
+        ) as connect,
+    ):
+        assert await homeview._connect_mrp() is False
+        assert await homeview._connect_mrp() is False
+
+    connect.assert_awaited_once()
+    assert setup_data[CONF_AIRPLAY_CREDENTIALS] == STREAMING_CREDENTIALS
+    warnings = [record for record in caplog.records if record.levelno == logging.WARNING]
+    assert len(warnings) == 1
+    assert "reuse the AirPlay pairing" in warnings[0].getMessage()
+    assert reason in warnings[0].getMessage()
+
+    # a new streaming pairing is tried again
+    setup_data[CONF_AIRPLAY_CREDENTIALS] = "44" * 96
+    with (
+        patch(
+            "music_assistant.providers.airplay.control_player.pyatv.connect",
+            return_value=_monitoring_device(),
+        ) as connect,
+        patch.object(homeview, "update_state"),
+    ):
+        assert await homeview._connect_mrp() is False
+    connect.assert_awaited_once()
+
+
+async def test_a_streaming_pairing_is_retried_after_a_connection_failure() -> None:
+    """A tunnel that fails for another reason than the pairing is tried again with it."""
+    homeview = _make_homeview(setup_data={CONF_AIRPLAY_CREDENTIALS: STREAMING_CREDENTIALS})
+
+    with patch(
+        "music_assistant.providers.airplay.control_player.pyatv.connect",
+        side_effect=_tunnel_error(OSError("host unreachable")),
+    ):
+        assert await homeview._connect_mrp() is True
+
+    assert homeview._reused_mrp_credentials is not None
+
+
+def test_a_streaming_homeview_follows_its_reported_volume() -> None:
+    """Stream volume and device volume are one control on a HomeView, as on a HomePod."""
+    homeview = _make_homeview()
+    homeview.stream = MagicMock(running=True)
+    homeview._attr_volume_level = 62
+
+    assert homeview._follows_stream_volume is True
+    with patch.object(homeview, "update_state"):
+        homeview._handle_volume_update("mrp", 30)
+
+    assert homeview.volume_level == 30
+    assert _make_control_player()._follows_stream_volume is False
+
+
+def test_the_tunnel_of_a_homeview_is_no_power_control() -> None:
+    """The MRP tunnel of a HomeView is not trusted with power commands, as on a HomePod."""
+    homeview = _make_homeview()
+    device = MagicMock(spec=AppleTV)
+    device.features.in_state.side_effect = lambda _state, feature: feature == FeatureName.TurnOn
+    homeview._mrp_device = device
+
+    assert PlayerFeature.POWER not in homeview.supported_features
 
 
 def test_mrp_credentials_are_scoped_to_transport() -> None:

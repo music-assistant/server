@@ -256,6 +256,13 @@
         "play": "Play it"
       }
     },
+    "default_click_action_podcast_episode": {
+      "label": "Clicking a podcast episode",
+      "options": {
+        "browse": "Open it",
+        "play": "Play it"
+      }
+    },
     "default_click_action_playlist": {
       "label": "Clicking a playlist",
       "options": {

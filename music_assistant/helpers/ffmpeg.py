@@ -37,6 +37,17 @@ DEFAULT_MP3_BIT_RATE: Final[int] = 320
 AUDIO_PROBE_TIMEOUT: Final[int] = 5
 # A quoted name (taken whole, spaces and all) or a plain word of an ffmpeg log line
 _LOG_WORD_PATTERN: Final = re.compile(r"'[^'\n]*'|\"[^\"\n]*\"|[^\s'\"]+")
+# Options whose value can hold a secret, with the placeholder logged in its place
+_MASKED_OPTION_PLACEHOLDERS: Final[dict[str, str]] = {
+    "-decryption_key": "<KEY>",
+    "-headers": "<HEADERS>",
+}
+# The key in ffmpeg's debug level echo of the -decryption_key option
+_DECRYPTION_KEY_ECHO_PATTERN: Final = re.compile(
+    r"(Reading option '-decryption_key' .* with argument ')[^'\n]*"
+)
+# The value of a credential header in the headers that ffmpeg logs at its debug level
+_CREDENTIAL_HEADER_PATTERN: Final = re.compile(r"\b(authorization|cookie):[^\n]*", re.IGNORECASE)
 
 # FFmpeg's mono->stereo rematrix spreads a source at 1/sqrt(2) per channel; this factor
 # restores its original level. _get_channel_conform_filter avoids the same loss on the
@@ -182,7 +193,10 @@ class FFMpeg(AsyncProcess):
         await super().start()
         if self.proc:
             self.logger = LOGGER.getChild(str(self.proc.pid))
-        args_str = " ".join(_mask_source(arg) for arg in self._args[1:])
+        args_str = " ".join(
+            _MASKED_OPTION_PLACEHOLDERS.get(option) or _mask_source(arg)
+            for option, arg in pairwise(self._args)
+        )
         self.logger.log(VERBOSE_LOG_LEVEL, "started with args: %s", args_str)
         self._stderr_reader_task = asyncio.create_task(self._log_reader_task())
         if isinstance(self.audio_input, AsyncGenerator):
@@ -212,9 +226,9 @@ class FFMpeg(AsyncProcess):
             # ffmpeg logging can be quite verbose, so we only log critical errors
             # unless verbose logging is enabled
             if "critical" in line:
-                self.logger.error(mask_sources_in_ffmpeg_log(line))
+                self.logger.error(mask_ffmpeg_log(line))
             elif self.logger.isEnabledFor(VERBOSE_LOG_LEVEL):
-                self.logger.log(VERBOSE_LOG_LEVEL, mask_sources_in_ffmpeg_log(line))
+                self.logger.log(VERBOSE_LOG_LEVEL, mask_ffmpeg_log(line))
 
             if "Invalid data found when processing input" in line:
                 decode_errors += 1
@@ -232,7 +246,7 @@ class FFMpeg(AsyncProcess):
 
             # Log reconnection events for radio streams
             if "Opening" in line or "Reconnect" in line or "reconnect" in line:
-                self.logger.debug("FFmpeg: %s", mask_sources_in_ffmpeg_log(line))
+                self.logger.debug("FFmpeg: %s", mask_ffmpeg_log(line))
 
             if self._uses_concat_demuxer and "Error during demuxing" in line:
                 # this can occur if using the concat demuxer for multipart files
@@ -495,12 +509,14 @@ def parse_ffmpeg_duration(line: str) -> float | None:
     return int(hours) * 3600 + int(minutes) * 60 + float(seconds)
 
 
-def mask_sources_in_ffmpeg_log(text: str) -> str:
+def mask_ffmpeg_log(text: str) -> str:
     """
-    Return ffmpeg log output with every url, file path and data uri in it masked.
+    Return ffmpeg log output with every url, file path, data uri and secret in it masked.
 
     :param text: One or more lines that ffmpeg logged.
     """
+    text = _DECRYPTION_KEY_ECHO_PATTERN.sub(r"\1<KEY>", text)
+    text = _CREDENTIAL_HEADER_PATTERN.sub(r"\1: <SECRET>", text)
     return _LOG_WORD_PATTERN.sub(_mask_log_word, text)
 
 
@@ -576,9 +592,7 @@ async def get_ffmpeg_stream(
     if ffmpeg_proc.returncode not in (None, 0) or ffmpeg_proc.concat_error:
         # unclean exit of ffmpeg - raise error with log tail
         log_lines = -20 if ffmpeg_proc.concat_error else -5
-        log_tail = "\n" + mask_sources_in_ffmpeg_log(
-            "\n".join(list(ffmpeg_proc.log_history)[log_lines:])
-        )
+        log_tail = "\n" + mask_ffmpeg_log("\n".join(list(ffmpeg_proc.log_history)[log_lines:]))
         raise AudioError(log_tail)
 
 
@@ -630,7 +644,7 @@ async def get_ffmpeg_overlay_stream(
         _raise_feeder_error(feeder_exception)
     if ffmpeg_proc.returncode not in (None, 0):
         # unclean exit of ffmpeg - raise error with log tail
-        log_tail = "\n" + mask_sources_in_ffmpeg_log("\n".join(list(ffmpeg_proc.log_history)[-5:]))
+        log_tail = "\n" + mask_ffmpeg_log("\n".join(list(ffmpeg_proc.log_history)[-5:]))
         raise AudioError(log_tail)
 
 
@@ -1173,7 +1187,8 @@ def _parse_ffprobe_stream_info(output: bytes) -> FFMpegStreamInfo | None:
 
 def _mask_source(word: str) -> str:
     """Return a placeholder for a url, file path or data uri, any other word unchanged."""
-    if word.startswith("http"):
+    # a path with a query is the url of an http request, which ffmpeg logs at its debug level
+    if word.startswith("http") or (word.startswith("/") and "?" in word):
         return "<URL>"
     if "/" in word and "." in word:
         return "<FILE>"

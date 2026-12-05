@@ -133,13 +133,13 @@ from music_assistant.controllers.streams.constants import (
     STREAM_SLOT_PLAYBACK_WAIT_TIMEOUT,
     STREAM_SLOT_WAIT_TIMEOUT,
     STREAMDETAILS_INBAND_TITLE_HANDOFF_KEY,
-    STREAMDETAILS_INBAND_TITLE_KEY,
     UNPLAYABLE_TRACK_MATCH_TIMEOUT,
     VOICE_OVER_RAMP,
     BufferMode,
     get_standard_crossfade_duration,
 )
 from music_assistant.controllers.streams.errors import RadioStreamRefusedError
+from music_assistant.controllers.streams.inband_titles import record_inband_title
 from music_assistant.controllers.streams.item_claims import ItemClaim, ItemClaims
 from music_assistant.controllers.streams.item_gain import (
     GainStage,
@@ -200,7 +200,7 @@ from music_assistant.helpers.ffmpeg import (
     add_input_fflag,
     get_ffmpeg_overlay_stream,
     get_ffmpeg_stream,
-    mask_sources_in_ffmpeg_log,
+    mask_ffmpeg_log,
     seeks_by_byte_offset,
 )
 from music_assistant.helpers.mp3 import (
@@ -5604,9 +5604,7 @@ class StreamsAudio:
             if feeder_exception := ffmpeg_proc.stdin_feeder_exception:
                 raise feeder_exception  # noqa: TRY301 - handled by except below
             if ffmpeg_proc.returncode not in (0, None):
-                log_trail = mask_sources_in_ffmpeg_log(
-                    "\n".join(list(ffmpeg_proc.log_history)[-5:])
-                )
+                log_trail = mask_ffmpeg_log("\n".join(list(ffmpeg_proc.log_history)[-5:]))
                 raise AudioError(f"FFMpeg exited with code {ffmpeg_proc.returncode}: {log_trail}")  # noqa: TRY301 - handled by except below
             if bytes_sent == 0:
                 # edge case: no audio data was received at all
@@ -5624,9 +5622,7 @@ class StreamsAudio:
             if isinstance(err, ProviderStreamLimitError | RadioStreamRefusedError):
                 raise
             # dump the last 10 lines of the log in case of an unclean exit
-            logger.warning(
-                mask_sources_in_ffmpeg_log("\n".join(list(ffmpeg_proc.log_history)[-10:]))
-            )
+            logger.warning(mask_ffmpeg_log("\n".join(list(ffmpeg_proc.log_history)[-10:])))
             raise AudioError(f"Error while streaming: {err}") from err
         finally:
             for fd in pass_fds:
@@ -6280,8 +6276,8 @@ class StreamsAudio:
 
         When a provider opts into owning stream_metadata (and stream_title is only
         a derived view of it), writing either from the stream reader would fight the
-        provider. The cleaned in-band title is recorded on StreamDetails.data instead,
-        as the identity signal for the provider callback.
+        provider. The cleaned in-band title goes to StreamDetails.data instead, as the
+        identity signal for the provider callback, once playback reaches it.
 
         :param streamdetails: StreamDetails carrying the stream.
         :param cleaned_title: Cleaned in-band stream title.
@@ -6294,15 +6290,11 @@ class StreamsAudio:
             or not streamdetails.data.get(STREAMDETAILS_INBAND_TITLE_HANDOFF_KEY)
         ):
             return False
-        if streamdetails.data.get(STREAMDETAILS_INBAND_TITLE_KEY) != cleaned_title:
-            # occupancy approximates how far this detection leads audible playback
-            buffer = streamdetails.buffer
+        # the reader is ahead of the listener, the title waits until playback reaches it
+        if position := record_inband_title(streamdetails, cleaned_title):
             self.logger.debug(
-                "In-band stream title: %s (buffer occupancy: %ss)",
-                cleaned_title,
-                buffer.size_seconds if buffer is not None else "unknown",
+                "In-band stream title: %s (at %s of the stream)", cleaned_title, position
             )
-            streamdetails.data[STREAMDETAILS_INBAND_TITLE_KEY] = cleaned_title
         return True
 
     def _parse_icy_metadata(self, meta_data: bytes, streamdetails: StreamDetails) -> None:

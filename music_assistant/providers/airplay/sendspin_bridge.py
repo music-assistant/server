@@ -908,6 +908,13 @@ class SendspinAirPlayBridge:
                     self.airplay_player.display_name,
                 )
                 return
+            if not group.has_active_stream:
+                # a re-join brings the speaker back into a stream that plays on without it
+                self.logger.debug(
+                    "Not re-joining %s: the group it left no longer plays",
+                    self.airplay_player.display_name,
+                )
+                return
             try:
                 await group.add_client(client)
             except Exception as err:  # noqa: BLE001 - a failed re-join attempt is retried
