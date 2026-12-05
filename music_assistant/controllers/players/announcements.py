@@ -285,7 +285,7 @@ class AnnouncementsMixin(_PlayerControllerBase):
         announce_player = self._resolve_announce_player(player)
         if announce_player is None:
             return True
-        return AnnouncementFeature.SUPPORTS_VOLUME in announce_player.announcement_features
+        return self._native_route_takes_volume(player, announce_player)
 
     async def _run_announcement(
         self,
@@ -725,33 +725,26 @@ class AnnouncementsMixin(_PlayerControllerBase):
             for member_id in self._announcement_audience(player)
             if (muted_player := self.get_player(member_id)) and muted_player.volume_muted
         ]
-        # filled while the announcement volume is applied below
-        prev_volumes: dict[str, int] = {}
         try:
             async with TaskManager(self.mass) as tg:
                 for muted_player in muted_players:
                     tg.create_task(self._set_announcement_mute(muted_player, False))
             announcement_volume = self.get_announcement_volume(player.player_id, volume_level)
-            if (
-                announcement_volume is not None
-                and AnnouncementFeature.APPLIES_VOLUME not in announce_player.announcement_features
-                and not self._output_owns_volume(player, announce_player)
+            if announcement_volume is not None and not self._native_route_takes_volume(
+                player, announce_player
             ):
-                # The level is resolved on the scale of the control that owns the player's
-                # volume, so an output that does not own it cannot apply it: whatever that
-                # output sets is either discarded or stacks on top of the control that is
-                # already attenuating on the device. Apply it through the control instead
-                # and let the provider announce at the level the device now plays at.
-                await self._set_announcement_volume(player, announcement_volume, prev_volumes)
+                # the player's volume control is left alone: it may serve other sources besides
+                # this player (such as a receiver a TV plays through)
+                self.logger.info(
+                    "Announcement to player %s - its volume can not be adjusted for the "
+                    "announcement, ignoring volume %s",
+                    player.name,
+                    announcement_volume,
+                )
                 announcement_volume = None
             await announce_player.play_announcement(announcement, announcement_volume)
         finally:
             # the provider only returns once the announcement finished playing
-            async with TaskManager(self.mass) as tg:
-                for volume_player_id, prev_volume in prev_volumes.items():
-                    tg.create_task(self._handle_cmd_volume_set(volume_player_id, prev_volume))
-            # restore mute after the volume: a fake mute is simulated with the volume itself,
-            # so it only sticks once the level it hides behind is back in place
             async with TaskManager(self.mass) as tg:
                 for muted_player in muted_players:
                     tg.create_task(self._set_announcement_mute(muted_player, True))
@@ -1153,9 +1146,29 @@ class AnnouncementsMixin(_PlayerControllerBase):
         )
         await self._handle_cmd_volume_set(volume_player.player_id, announcement_volume)
 
+    def _native_route_takes_volume(self, player: Player, announce_player: PlayerProtocol) -> bool:
+        """
+        Return True if a protocol that announces natively plays the clip at a requested volume.
+
+        Only one that handles the volume of the player itself does, and not on a device with a
+        static volume (such as a fixed line-out): any other plays it at the level it plays at.
+
+        :param player: The player the announcement is played on.
+        :param announce_player: The protocol of the player that plays the announcement.
+        """
+        features = announce_player.announcement_features
+        if AnnouncementFeature.APPLIES_VOLUME in features:
+            return True
+        return (
+            AnnouncementFeature.SUPPORTS_VOLUME in features
+            and PlayerFeature.VOLUME_SET in announce_player.supported_features
+            # the level is resolved on the scale of the control that owns the player's volume
+            and self._output_owns_volume(player, announce_player)
+        )
+
     def _output_owns_volume(self, player: Player, announce_player: PlayerProtocol) -> bool:
         """
-        Return True if the announcing output can apply the announcement volume itself.
+        Return True if the volume of the player is handled by the announcing output.
 
         :param player: The player the announcement is played on.
         :param announce_player: The protocol of the player that plays the announcement.
@@ -1172,30 +1185,6 @@ class AnnouncementsMixin(_PlayerControllerBase):
         if control_protocol := player.attached_protocols.get(volume_control):
             return control_protocol.underlying_protocol_id == announce_player.protocol_id
         return False
-
-    async def _set_announcement_volume(
-        self, player: Player, announcement_volume: int, prev_volumes: dict[str, int]
-    ) -> None:
-        """
-        Apply the announcement volume through the player's own volume control.
-
-        :param player: The player to set the announcement volume on.
-        :param announcement_volume: The resolved announcement volume level.
-        :param prev_volumes: Mapping that is filled in-place with the previous volume level
-            per player id, so the caller can restore the volume even if this call fails.
-        """
-        if player.volume_control == PLAYER_CONTROL_NONE:
-            # nothing in the signal path can set a volume at all
-            return
-        if (prev_volume := player.volume_level) is None or prev_volume == announcement_volume:
-            return
-        prev_volumes[player.player_id] = prev_volume
-        self.logger.debug(
-            "Announcement to player %s - setting temporary volume (%s)...",
-            player.name,
-            announcement_volume,
-        )
-        await self._handle_cmd_volume_set(player.player_id, announcement_volume)
 
     async def _set_announcement_mute(self, player: Player, muted: bool) -> None:
         """
