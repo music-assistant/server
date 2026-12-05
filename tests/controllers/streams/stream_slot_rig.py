@@ -36,8 +36,9 @@ from music_assistant_models.streamdetails import StreamDetails
 
 from music_assistant.controllers.player_queues import PlayerQueuesController
 from music_assistant.controllers.player_queues.state import PlayerQueueData
-from music_assistant.controllers.streams.audio import StreamsAudio, _ItemClaim
+from music_assistant.controllers.streams.audio import StreamsAudio
 from music_assistant.controllers.streams.audio_buffer import AudioBuffer
+from music_assistant.controllers.streams.item_claims import ItemClaim
 from music_assistant.mass import MusicAssistant
 from music_assistant.models.music_provider import MusicProvider
 
@@ -332,14 +333,16 @@ class SlotRig:
         :param item: The queue item the speaker asks for.
         :param wait: Seconds the request may wait for a source slot.
         """
-        claim = _ItemClaim(f"request for {item.name}", self.audio._playback_session(item))
-        self.audio._claim_item(claim, item)
+        claim = ItemClaim(
+            f"request for {item.name}", self.audio._item_claims.playback_session(item)
+        )
+        self.audio._item_claims.move_claim(claim, item)
         try:
             return await self.audio.get_audio_buffer(
                 item, reason="streaming", capacity_wait_timeout=wait
             )
         finally:
-            self.audio._claim_item(claim, None)
+            self.audio._item_claims.move_claim(claim, None)
 
     def buffer(self, item: QueueItem) -> AudioBuffer:
         """

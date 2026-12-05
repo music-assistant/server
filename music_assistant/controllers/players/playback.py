@@ -199,8 +199,9 @@ class PlaybackMixin(_PlayerControllerBase):
         # handle command on player/source directly
         active_source = next((x for x in player.source_list if x.id == player.active_source), None)
         if active_source and not active_source.can_seek:
+            source_name = self.get_audio_source_name(active_source, player.player_id)
             msg = (
-                f"The active source ({active_source.name}) on player "
+                f"The active source ({source_name}) on player "
                 f"{player.name} does not support seeking"
             )
             raise PlayerCommandFailed(
@@ -992,8 +993,9 @@ class PlaybackMixin(_PlayerControllerBase):
             )
             # raise if active source does not support play/pause
             if active_source and not active_source.can_play_pause:
+                source_name = self.get_audio_source_name(active_source, player.player_id)
                 msg = (
-                    f"The active source ({active_source.name}) on player "
+                    f"The active source ({source_name}) on player "
                     f"{player.name} does not support play/pause"
                 )
                 raise PlayerCommandFailed(
@@ -1060,8 +1062,9 @@ class PlaybackMixin(_PlayerControllerBase):
         active_source = next((x for x in player.source_list if x.id == player.active_source), None)
         if active_source and not active_source.can_play_pause:
             # raise if active source does not support play/pause
+            source_name = self.get_audio_source_name(active_source, player.player_id)
             msg = (
-                f"The active source ({active_source.name}) on player "
+                f"The active source ({source_name}) on player "
                 f"{player.name} does not support play/pause"
             )
             raise PlayerCommandFailed(

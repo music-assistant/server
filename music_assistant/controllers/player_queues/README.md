@@ -120,16 +120,23 @@ analogous to how the Player Controller pairs runtime state with the wire `Player
   starting an album, podcast, podcast episode, audiobook or audio source (`ORDERED_MEDIA_TYPES`)
   with *play* or *replace* switches shuffle off, because those are sequenced content rather than a
   pool of tracks. An artist counts as sequenced too when it plays its albums under an album
-  order. Top tracks, an artist without library albums, and authors or narrators keep the queue's shuffle. An explicit `shuffle` argument on `play_media` always wins, and the first item of
-  a batch decides for the whole batch — it is the only media type known before the items are
-  resolved. Switching shuffle off goes through `set_shuffle`, so the items that stay in the queue
-  are restored to their original order rather than left shuffled behind a queue that now reads
-  unshuffled. The options that only stage items for later (*add* / *next* / *replace next*) leave
-  the shuffle state alone, and clearing the queue switches shuffle off with it. A dynamic queue is
-  exempt: it is an always-on smart mix and forces shuffle on, though what is played *next* there
-  still plays as a block in its own order. *Replace next* is the only staging option that can take
-  that dynamic source away, so it is the one exception: it switches the imposed shuffle back off,
-  which `_enter_dynamic_mode` restores if the new media leaves the queue dynamic.
+  order. Top tracks, an artist without library albums, and authors or narrators keep the queue's shuffle. An explicit `shuffle` argument on `play_media` sets the queue's shuffle for every
+  enqueue option and always wins, and the first item of a batch decides for the whole batch — it
+  is the only media type known before the items are resolved. Switching shuffle on or off goes
+  through `set_shuffle`, so the items that stay in the queue are reshuffled or restored to their
+  original order rather than left contradicting the queue's flag. Clearing the queue switches
+  shuffle off with it. A dynamic queue is an always-on smart mix and forces shuffle on: *add* and
+  *next* keep it on, and the options that can take the dynamic source away (*play*, *replace*,
+  *replace next*) switch it off unless the command asks for shuffle, which `_enter_dynamic_mode`
+  turns back on if the new media leaves the queue dynamic.
+- **Shuffle only reorders the items it is meant to.** With the queue's shuffle on, *replace* and
+  *replace next* shuffle their items, *play* shuffles only its own items (the upcoming items stay
+  behind them in their order) and *add* mixes its items into the upcoming ones behind the
+  play-next picks. *Next* puts its items right behind what the player holds, as a block in their
+  own order, on every queue and whatever the queue's shuffle; only `shuffle=True` on the command
+  shuffles that block. A chosen start item stays first when any option but *add* shuffles its
+  batch. Switching shuffle on reshuffles the play-next picks with the rest of the upcoming items,
+  so the queue stops keeping them in front.
 
 ## State and Persistence
 
@@ -235,7 +242,7 @@ leader for a sync group; a sync group without a leader is left as it is):
   (`PlayerProtocol.requests_next_item`, such as the MSX bridge) is left alone. Every protocol
   offers this method (`PlayerProtocol.playback_methods`) unless it leaves it out: one that gets a
   queue as one stream pushed to it (AirPlay, Sendspin, Snapcast, a universal group), and one that
-  moves on by itself or cannot report the end of an item (Sonos S2, Samsung WAM, AmpliPi, Alexa).
+  moves on by itself or cannot report the end of an item (Sonos S2, AmpliPi, Alexa).
 - **Continuous stream**: the stream has no item ends of its own.
 
 The step is for the end of an item only: all of the item's audio went out to the player in that
@@ -247,6 +254,14 @@ source), a queue that is not the active source of its player, a member of a grou
 is switched off. Like the check above it runs in a task of its own, waits for the command that
 holds the player's playback lock, and gives up when the queue is not idle any more, moved to
 another item or started another stream session.
+
+A seek in the item the queue plays goes to the player itself when that item went out to it as a
+file or an HLS stream with its length (`StreamsController.sent_in_parts`) that holds the position,
+the player plays or holds the item, and the protocol that renders it (that of the leader for a
+sync group) can seek in it now (`PlayerProtocol.can_seek_in_file`). The playback session goes on
+and the queue follows the position the player reports, as after a seek made on the player itself;
+whether a paused player stays paused at the new position or plays on depends on the device. Every
+other seek starts a new playback at the position, which also starts a paused queue.
 
 Data flow: player state → diff against the previous snapshot → updated `PlayerQueue` fields →
 signalled events + cache write.
@@ -411,7 +426,7 @@ The item becomes one more source, and only that source is fetched: its share of 
 how often it was added, against all of the queue's sources) is mixed in at random places among the
 upcoming items, in its own order, so each add grows the upcoming list by that share and the top-ups
 only refill it once it runs low. A play next of anything else does not become a source: its tracks
-go right behind what the player holds, as a block in their own order. The queue remembers those
+go right behind what the player holds, as a block, as on any other queue. The queue remembers those
 play-next picks (runtime only), so what an add mixes in goes behind the ones still upcoming, and a
 linear queue that an add or a play next makes dynamic keeps them in front of its new pool.
 
@@ -523,7 +538,9 @@ Controller for the album's `playback_listing` (which entry each source lists for
 keeps the sources the playback user may play from, and lets `select_container_source` (in the
 streams controller's `stream_sources.py`) choose one: local sources first in the prefer-local
 mode, then the playback user's own accounts, then a source that lists every library track, then
-quality. Each track is pinned to the chosen source's entry; a track that source lacks plays as the
+quality. Assembling the listing links a library track without a copy on one of the album's
+streaming services to that service's track with the same ISRC, or the same position and title.
+Each track is pinned to the chosen source's entry; a track that source lacks plays as the
 album lists it. When every track is to be ranked on its own (the `best_quality_per_track` mode) no
 source is chosen and nothing is pinned, and a track outside the library plays the best entry any
 of the album's sources lists. The source is chosen at enqueue time, so a changed source mode
@@ -626,8 +643,9 @@ mechanism) that configure default enqueue behaviour, in three groups:
   to shuffled tracks for the top tracks selection or an artist without library albums. An artist
   that is not in the library plays its top tracks. Playing an artist never lists or expands the
   albums a provider has of it, as that costs a request per release.
-- **Click actions** — what a client does when an artist, album, track, genre, radio, or playlist is
-  clicked (*browse* or *play*), and what the play button on a track row inside an album
+- **Click actions** — what a client does when an artist, album, track, genre, radio, podcast
+  episode, or playlist is clicked (*browse* or *play*; a track, radio or podcast episode plays by
+  default, the others open), and what the play button on a track row inside an album
   or playlist starts (*play from here* or *play track*).
 
 The first two groups are read back at enqueue time to decide how a given media item is turned into

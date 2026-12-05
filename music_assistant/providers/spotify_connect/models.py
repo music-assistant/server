@@ -19,8 +19,8 @@ class BackendEventType(StrEnum):
     # session lifecycle: this device became / stopped being the active Spotify device
     SESSION_ACTIVE = "session_active"
     SESSION_INACTIVE = "session_inactive"
-    # playback state reported by the backend (BUFFERING is informational: reserved
-    # for backends that report it, the provider does not act on it)
+    # playback state reported by the backend (BUFFERING: the session plays but waits for
+    # audio; reserved for backends that report it)
     PLAYING = "playing"
     PAUSED = "paused"
     STOPPED = "stopped"

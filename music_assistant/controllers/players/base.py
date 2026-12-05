@@ -43,7 +43,7 @@ if TYPE_CHECKING:
     from music_assistant_models.config_entries import PlayerConfig
     from music_assistant_models.enums import PlayerFeature, ProtocolRole, SourceControl
     from music_assistant_models.media_items import AudioSource
-    from music_assistant_models.player import OutputProtocol
+    from music_assistant_models.player import OutputProtocol, PlayerSource
     from music_assistant_models.player_queue import PlayerQueue
 
     from music_assistant.models.media_capabilities import AudioSourceMixin, SourceControlValue
@@ -801,6 +801,9 @@ class _PlayerControllerBase(CoreController):
         ) -> None: ...
         # sources
         async def select_source(self, player_id: str, source: str | None) -> None: ...
+        def get_audio_source_name(
+            self, source: AudioSource | PlayerSource, player_id: str | None = None
+        ) -> str: ...
         def _get_active_audio_source(
             self, player: Player
         ) -> tuple[AudioSource, AudioSourceMixin] | None: ...

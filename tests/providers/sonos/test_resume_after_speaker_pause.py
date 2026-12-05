@@ -1,7 +1,7 @@
 """
 Tests for a Sonos speaker that plays again at the speaker itself after a pause in a stream.
 
-A track that is no file is a stream the speaker can not ask a part of. Told to play on at the
+A track that is served neither as a file nor as HLS is a stream the speaker can not ask a part of. Told to play on at the
 speaker itself after a pause in it, the speaker asks for the track again, drops the answer and
 moves on to the next track. That second request has the track loaded again where it was paused.
 """
@@ -43,7 +43,8 @@ def _paused_speaker(
     :param playback_speed: The playback speed of the queue.
     :param current_item_id: The item the MA queue plays now.
     :param reported_item_id: The item the speaker's playback status names.
-    :param served_as_file: Whether the items are served to the speaker as a file.
+    :param served_as_file: Whether the items are served to the speaker in parts: as a file or
+        as HLS.
     :param media_type: The media type of the item the MA queue plays now.
     :return: The speaker, its mocked mass and the coroutines it scheduled.
     """
@@ -65,7 +66,7 @@ def _paused_speaker(
         else None
     )
     mass.player_queues.play_index = AsyncMock()
-    mass.streams.serves_as_file.return_value = served_as_file
+    mass.streams.pauses_in_place.return_value = served_as_file
 
     @asynccontextmanager
     async def _lock(_player_id: str) -> AsyncIterator[None]:
@@ -128,8 +129,8 @@ def test_a_speaker_that_plays_its_track_is_left_alone() -> None:
     assert not scheduled
 
 
-def test_an_item_served_as_a_file_is_resumed_by_the_speaker_itself() -> None:
-    """A speaker asks for the rest of a file it was paused in by itself."""
+def test_an_item_served_in_parts_is_resumed_by_the_speaker_itself() -> None:
+    """A speaker asks for the rest of a file or HLS stream it was paused in by itself."""
     player, _, scheduled = _paused_speaker(served_as_file=True)
 
     _ask_twice(player)

@@ -3,32 +3,56 @@
 from __future__ import annotations
 
 from enum import StrEnum
-from typing import Final
+from typing import TYPE_CHECKING, Final, cast
 
 from music_assistant_models.enums import ContentType, MediaType, VolumeNormalizationMode
 
 from music_assistant.constants import (
+    CONF_CROSSFADE_DURATION,
+    CONF_ENTRY_CROSSFADE_DURATION,
+    CONF_PLAYER_QUEUES,
     DB_TABLE_AUDIO_ANALYSIS,
     DB_TABLE_AUDIO_ANALYSIS_FAILURES,
     DB_TABLE_SETTINGS,
 )
 from music_assistant.helpers.util import get_total_system_memory, meets_memory_target
 
-# What the volume normalization preference falls back to.
+if TYPE_CHECKING:
+    from music_assistant.mass import MusicAssistant
+
+# What the volume normalization preference falls back to: Automatic.
 DEFAULT_VOLUME_NORMALIZATION_MODE: Final = VolumeNormalizationMode.FALLBACK_DYNAMIC
 
-# Modes that are only ever an outcome, never something to ask for: SOURCE is set by a
-# source that levels its own audio and UNKNOWN is what an unrecognised value
-# deserializes to. Neither is offered as a preference, and one that reaches the config
-# anyway is not honoured as one - it would otherwise be handed straight back as the
-# mode to apply, which for SOURCE also means claiming a source levelled the audio.
+# Modes that are only ever an outcome, never something to ask for: DYNAMIC is Automatic
+# playing an item at a gain from an estimate, SOURCE is set by a source that levels its
+# own audio and UNKNOWN is what an unrecognised value deserializes to. None is offered as
+# a preference, and one that reaches the config anyway is not honoured as one - it would
+# otherwise be handed straight back as the mode to apply, which for SOURCE also means
+# claiming a source levelled the audio.
 OUTCOME_ONLY_NORMALIZATION_MODES: Final = (
+    VolumeNormalizationMode.DYNAMIC,
     VolumeNormalizationMode.SOURCE,
     VolumeNormalizationMode.UNKNOWN,
 )
 
 # Ceiling of the limiter that catches peaks a positive normalization gain pushes past full scale.
 NORMALIZATION_LIMITER_CEILING_DB: Final = -2.0
+
+# Seconds the first audio of an item waits at most for its loudness estimate once its buffer is
+# ready. Without the estimate by then, the item starts at the fixed gain.
+LOUDNESS_ESTIMATE_WAIT_SECONDS: Final = 0.25
+
+# The one correction Automatic volume normalization may make to the gain of an item while it
+# plays: how fast it moves the gain, in dB per second of audio.
+NORMALIZATION_CORRECTION_RATE_DB: Final = 0.2
+# How far the running loudness measurement must be off the estimate before it corrects the gain.
+NORMALIZATION_CORRECTION_MIN_DB: Final = 1.5
+# Seconds of music measured before the running measurement may turn the gain down. It reads
+# too low in the first minute, so it never turns music up.
+NORMALIZATION_CORRECTION_MUSIC_SECONDS: Final = 60
+# Seconds of a station, an episode or an audiobook measured before the running measurement may
+# correct the gain, either way.
+NORMALIZATION_CORRECTION_SPOKEN_SECONDS: Final = 45
 
 
 class BufferMode(StrEnum):
@@ -99,10 +123,9 @@ ICY_PLACEHOLDER_IMAGE_URLS: Final[frozenset[str]] = frozenset(
 )
 
 
-# Ceiling on how fast stream output is handed to a player, once it has had its opening
-# burst. Music Assistant serves audio for listening, not for collecting: barely above
-# playback speed the player's buffer still grows, while pulling a whole catalogue takes
-# about as long as listening to it would.
+# Ceiling on how fast stream output is handed to a player: a head start, then playback
+# speed. Music Assistant serves audio for listening, not for collecting: pulling a whole
+# catalogue takes as long as listening to it would.
 # Do not remove this pacing to "fix" slow buffering. See the usage policy.
 class PacingProfile(StrEnum):
     """The kind of source a stream to a player carries, which sets its head start."""
@@ -206,11 +229,12 @@ def output_pacing_args(
     ]
 
 
-# Longest time to keep the flow stream response open after the last audio byte of a queue.
+# Longest time to keep a stream response open after its last audio byte: the flow stream
+# at the end of a queue, and a single item stream to a player that requires a length.
 # Players buffer ahead of what they actually render; some of them drop that buffer the
-# moment the connection is closed, cutting off the end of the queue. Holding the (idle)
-# connection open until they played it out avoids that. The flow stream is paced slightly
-# faster than playback, so that buffer grows with the length of the session (about 2% of it).
+# moment the connection is closed, cutting off the end of the audio. Holding the (idle)
+# connection open until they played it out avoids that. What a player holds is about its
+# head start, as the stream goes out at playback speed after it.
 FLOW_STREAM_MAX_LEAD_OUT_SECONDS: Final[int] = 300
 
 # Write size for ICY-framed flow streams. Writes are sized independently of the
@@ -239,6 +263,22 @@ def get_available_buffer_sizes() -> list[BufferSize]:
     if meets_memory_target(TOTAL_SYSTEM_MEMORY_GB, MAXIMUM_MIN_RAM_GB):
         sizes.append(BufferSize.MAXIMUM)
     return sizes
+
+
+def get_standard_crossfade_duration(mass: MusicAssistant) -> int:
+    """
+    Return the configured duration of a standard crossfade, in seconds.
+
+    :param mass: The Music Assistant instance to read the setting from.
+    """
+    return cast(
+        "int",
+        mass.config.get_raw_core_config_value(
+            CONF_PLAYER_QUEUES,
+            CONF_CROSSFADE_DURATION,
+            CONF_ENTRY_CROSSFADE_DURATION.default_value,
+        ),
+    )
 
 
 def _get_default_buffer_size() -> str:
@@ -289,8 +329,9 @@ STREAM_SLOT_MATCH_TIMEOUT: Final[float] = 5.0
 # as unplayable, as nothing plays without a match.
 UNPLAYABLE_TRACK_MATCH_TIMEOUT: Final[float] = 10.0
 
-# Maximum seconds we wait for the buffer to catch up on a forward seek.
-# Beyond this, the stream is re-fetched at the seek position.
+# Seconds of audio a forward seek may lie beyond what the producer has made and still wait
+# on the same buffer (not for a realtime source). Beyond this, the stream is re-fetched at
+# the seek position.
 SEEK_WAIT_THRESHOLD: Final[int] = 20
 
 # Seconds of already-played audio a seekable buffer keeps within its window, so a skip

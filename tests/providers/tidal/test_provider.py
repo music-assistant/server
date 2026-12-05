@@ -4,7 +4,7 @@ import json
 from collections.abc import AsyncGenerator
 from datetime import datetime
 from typing import Any
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import AsyncMock, Mock, call, patch
 
 import pytest
 from music_assistant_models.enums import ExternalID, MediaType, ProviderFeature
@@ -12,6 +12,11 @@ from music_assistant_models.errors import LoginFailed, MediaNotFoundError
 from music_assistant_models.media_items import Album, Artist, Playlist, Track
 
 from music_assistant.mass import MusicAssistant
+from music_assistant.providers.tidal.constants import (
+    CACHE_CATEGORY_COLLECTION_ORIGINAL_ID,
+    CACHE_CATEGORY_ISRC_MAP,
+    TRACK_REDIRECT_EXPIRATION,
+)
 from music_assistant.providers.tidal.provider import SUPPORTED_FEATURES, TidalProvider
 from tests.common import use_real_create_task, wait_for_cache_writes
 
@@ -364,6 +369,58 @@ async def test_get_playlist_tracks_delegates_to_media(provider: TidalProvider) -
         mock_get.assert_called_with("123", 2)
 
 
+async def test_get_playlist_tracks_serves_a_playlist_from_the_cache(
+    cached_provider: TidalProvider,
+) -> None:
+    """Test the tracks of a regular playlist are fetched once, then answered from the cache."""
+    track = Track(item_id="1", provider="tidal_test", name="Song", provider_mappings=set())
+    with patch.object(
+        cached_provider.media, "get_playlist_tracks", new_callable=AsyncMock
+    ) as mock_get:
+        mock_get.return_value = [track]
+
+        assert await cached_provider.get_playlist_tracks("123") == [track]
+        await wait_for_cache_writes(cached_provider.mass)
+
+        assert await cached_provider.get_playlist_tracks("123") == [track]
+        mock_get.assert_awaited_once()
+
+
+async def test_get_playlist_tracks_reads_a_mix_from_its_feed(
+    cached_provider: TidalProvider,
+) -> None:
+    """Test a mix is not kept in the playlist tracks cache, so its replaced tracks show at once."""
+    old_track = Track(item_id="1", provider="tidal_test", name="Old", provider_mappings=set())
+    new_track = Track(item_id="2", provider="tidal_test", name="New", provider_mappings=set())
+    with patch.object(
+        cached_provider.media, "get_playlist_tracks", new_callable=AsyncMock
+    ) as mock_get:
+        mock_get.side_effect = [[old_track], [new_track]]
+
+        assert await cached_provider.get_playlist_tracks("mix_abc") == [old_track]
+        await wait_for_cache_writes(cached_provider.mass)
+
+        assert await cached_provider.get_playlist_tracks("mix_abc") == [new_track]
+        assert mock_get.await_count == 2
+
+
+async def test_forget_playlist_tracks_drops_the_cached_tracks(
+    cached_provider: TidalProvider,
+) -> None:
+    """Test the cached tracks of a playlist are fetched anew once Music Assistant changed it."""
+    with patch.object(
+        cached_provider.media, "get_playlist_tracks", new_callable=AsyncMock
+    ) as mock_get:
+        mock_get.return_value = []
+
+        await cached_provider.get_playlist_tracks("123", page=0)
+        await wait_for_cache_writes(cached_provider.mass)
+        await cached_provider.forget_playlist_tracks("123")
+        await cached_provider.get_playlist_tracks("123", page=0)
+
+        assert mock_get.await_count == 2
+
+
 async def test_get_stream_details_delegates_to_streaming(provider: TidalProvider) -> None:
     """Test get_stream_details delegates to streaming manager."""
     with patch.object(provider.streaming, "get_stream_details", new_callable=AsyncMock) as mock_get:
@@ -535,7 +592,7 @@ async def test_redirect_cached_id_hit(provider: TidalProvider, mass_mock: Mock) 
     mass_mock.cache.get.assert_called_with(
         "stale_123",
         provider=provider.instance_id,
-        category=2,  # CACHE_CATEGORY_ISRC_MAP
+        category=CACHE_CATEGORY_ISRC_MAP,
     )
 
 
@@ -546,6 +603,19 @@ async def test_redirect_cached_id_miss(provider: TidalProvider, mass_mock: Mock)
     result = await provider.redirect_cached_id("stale_123")
 
     assert result == "stale_123"
+
+
+async def test_get_collection_original_id(provider: TidalProvider, mass_mock: Mock) -> None:
+    """Test the original collection id of a replaced track is read from its own cache category."""
+    mass_mock.cache.get = AsyncMock(return_value="stale_123")
+
+    assert await provider.get_collection_original_id("live_456") == "stale_123"
+    mass_mock.cache.get.assert_called_with(
+        "live_456", provider=provider.instance_id, category=CACHE_CATEGORY_COLLECTION_ORIGINAL_ID
+    )
+
+    mass_mock.cache.get = AsyncMock(return_value=None)
+    assert await provider.get_collection_original_id("live_456") is None
 
 
 async def test_note_replaced_track_schedules_healing(
@@ -578,14 +648,24 @@ async def test_apply_replacement_caches_and_heals(provider: TidalProvider, mass_
     with patch.object(provider, "_heal_track_mapping", new_callable=AsyncMock) as heal_mock:
         await provider._apply_replacement("stale_123", "live_456")
 
-    mass_mock.cache.set.assert_called_once_with(
-        key="stale_123",
-        data="live_456",
-        provider=provider.instance_id,
-        category=2,  # CACHE_CATEGORY_ISRC_MAP
-        persistent=True,
-        expiration=86400 * 90,
-    )
+    assert mass_mock.cache.set.call_args_list == [
+        call(
+            key="stale_123",
+            data="live_456",
+            provider=provider.instance_id,
+            category=CACHE_CATEGORY_ISRC_MAP,
+            persistent=True,
+            expiration=TRACK_REDIRECT_EXPIRATION,
+        ),
+        call(
+            key="live_456",
+            data="stale_123",
+            provider=provider.instance_id,
+            category=CACHE_CATEGORY_COLLECTION_ORIGINAL_ID,
+            persistent=True,
+            expiration=TRACK_REDIRECT_EXPIRATION,
+        ),
+    ]
     heal_mock.assert_called_once_with(42, "stale_123", "live_456")
 
 
@@ -598,7 +678,7 @@ async def test_apply_replacement_without_library_track(
     with patch.object(provider, "_heal_track_mapping", new_callable=AsyncMock) as heal_mock:
         await provider._apply_replacement("stale_123", "live_456")
 
-    mass_mock.cache.set.assert_called_once()
+    assert mass_mock.cache.set.call_count == 2
     heal_mock.assert_not_called()
 
 
@@ -770,9 +850,9 @@ async def test_resolve_live_track_id_stale_caches_and_schedules_heal(
         key="123",
         data="NEW",
         provider=provider.instance_id,
-        category=2,  # CACHE_CATEGORY_ISRC_MAP
+        category=CACHE_CATEGORY_ISRC_MAP,
         persistent=True,
-        expiration=86400 * 90,
+        expiration=TRACK_REDIRECT_EXPIRATION,
     )
     mass_mock.create_task.assert_called_once()
     mock_heal.assert_called_once_with(1, "123", "NEW")

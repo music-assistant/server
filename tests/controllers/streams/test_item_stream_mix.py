@@ -20,7 +20,7 @@ from music_assistant_models.streamdetails import StreamDetails, TailOverlap
 
 from music_assistant.constants import CONF_PLAYBACK_METHOD, PlaybackMethod
 from music_assistant.controllers.streams import StreamsController
-from music_assistant.models.player_protocol import PlayerProtocol
+from music_assistant.models.player_protocol import Delivery, PlayerProtocol
 
 QUEUE_ID = "queue-1"
 NOT_GAPLESS = "does not play gapless"
@@ -184,6 +184,8 @@ def test_a_track_is_a_file_for_a_speaker_unless_it_is_mixed(
     """A mixed track ends short of the length a file declares, a track that is not mixed does not."""
     controller = _controller()
 
-    is_file = controller._can_be_file(_speaker(method, gapless), _queue(), _item(), at_request=True)
+    is_file = controller._can_be_served_in_parts(
+        _speaker(method, gapless), _queue(), _item(), at_request=True, delivery=Delivery.FILE
+    )
 
     assert is_file is (refusal is not None)

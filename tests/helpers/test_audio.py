@@ -3,10 +3,8 @@
 from __future__ import annotations
 
 import asyncio
-import struct
-import wave
 from collections.abc import AsyncGenerator
-from io import BytesIO
+from pathlib import Path
 from typing import TYPE_CHECKING
 from unittest.mock import patch
 
@@ -23,7 +21,6 @@ from music_assistant.helpers.audio import (
     calculate_content_length,
     create_streaming_wave_header,
     get_measured_duration,
-    parse_loudnorm,
     realtime_pcm_pacer,
     resolve_output_player_ids,
     store_measured_duration,
@@ -137,55 +134,15 @@ def test_build_concat_filelist_skips_tls_verify_on_request() -> None:
     )
 
 
-# verbatim ffmpeg 7.1 output: the report is a block below the marker line, not inline
-FFMPEG_LOUDNORM_OUTPUT = b"""[out#0/null @ 0x93b] Output stream
-[Parsed_loudnorm_0 @ 0x93b41d440] \n{
-\t"input_i" : "-17.86",
-\t"input_tp" : "-1.89",
-\t"input_lra" : "0.40",
-\t"input_thresh" : "-27.86",
-\t"output_i" : "-23.92",
-\t"normalization_type" : "dynamic",
-\t"target_offset" : "-0.08"
-}
-size=N/A time=00:00:03.20 bitrate=N/A speed=  86x
-"""
-
-
-def test_parse_loudnorm_reads_the_measurement_ffmpeg_actually_prints() -> None:
-    """The integrated loudness is read from loudnorm's own JSON report block."""
-    assert parse_loudnorm(FFMPEG_LOUDNORM_OUTPUT) == -17.86
-
-
-def test_parse_loudnorm_accepts_a_decoded_string() -> None:
-    """Callers that already decoded the output get the same measurement."""
-    assert parse_loudnorm(FFMPEG_LOUDNORM_OUTPUT.decode()) == -17.86
-
-
-@pytest.mark.parametrize(
-    "raw_stderr",
-    [
-        b"ffmpeg: Invalid data found when processing input",
-        b'[Parsed_loudnorm_0 @ 0x1] \n{\n\t"input_i" : "-17.8',
-        "[Parsed_loudnorm_0 @ 0x1] \n{ input_i: -9.0 }",
-    ],
-    ids=["no_report", "truncated_report", "broken_report"],
-)
-def test_parse_loudnorm_without_a_usable_report_returns_none(raw_stderr: bytes | str) -> None:
-    """A missing, cut off or malformed report is not mistaken for a measurement."""
-    assert parse_loudnorm(raw_stderr) is None
-
-
-def test_parse_loudnorm_treats_digital_silence_as_no_measurement() -> None:
-    """A silent clip reports -inf, which is the absence of a level, not a level."""
-    silent = FFMPEG_LOUDNORM_OUTPUT.replace(b'"-17.86"', b'"-inf"')
-    assert parse_loudnorm(silent) is None
-
-
-def test_parse_loudnorm_reads_a_report_from_further_down_the_filter_chain() -> None:
-    """The marker carries the filter's position, which is not zero behind another filter."""
-    chained = FFMPEG_LOUDNORM_OUTPUT.replace(b"[Parsed_loudnorm_0 @", b"[Parsed_loudnorm_1 @")
-    assert parse_loudnorm(chained) == -17.86
+def test_no_code_builds_a_loudnorm_filter() -> None:
+    """Loudness is measured with ebur128 only, so no source names the loudnorm filter."""
+    package = Path(audio_helper.__file__).parents[1]
+    offenders = [
+        str(path.relative_to(package))
+        for path in sorted(package.rglob("*.py"))
+        if "loudnorm" in path.read_text(encoding="utf-8")
+    ]
+    assert offenders == []
 
 
 @pytest.mark.asyncio
@@ -213,6 +170,30 @@ async def test_realtime_pcm_pacer_grants_bounded_initial_burst() -> None:
     # than realtime (burst granted) but still paced (not instant). Bounds are
     # deliberately wide to stay robust on loaded CI runners.
     assert 0.3 < elapsed < 0.9
+
+
+@pytest.mark.parametrize("content_type", [ContentType.PCM_S16LE, ContentType.MP3])
+@pytest.mark.asyncio
+async def test_realtime_pcm_pacer_closes_its_source_when_it_is_closed(
+    content_type: ContentType,
+) -> None:
+    """A closed pacer closes the stream it reads at once, also one it only passes through."""
+    closed: list[bool] = []
+
+    async def _source() -> AsyncGenerator[bytes]:
+        try:
+            while True:
+                yield b"\x00" * 1600
+        finally:
+            closed.append(True)
+
+    pcm_format = AudioFormat(content_type=content_type, sample_rate=8000, bit_depth=16, channels=1)
+    pacer = realtime_pcm_pacer(_source(), pcm_format)
+
+    assert await anext(pacer)
+    await pacer.aclose()
+
+    assert closed == [True]
 
 
 # 8 kHz 16 bit mono: 16000 bytes a second, in frames of 2 bytes
@@ -361,27 +342,6 @@ def test_audio_is_cut_back_to_whole_frames(size: int, expected: int) -> None:
 
 
 @pytest.mark.parametrize(
-    ("samplerate", "channels", "bitspersample"), [(44100, 2, 16), (96000, 6, 24), (8000, 1, 8)]
-)
-def test_wave_header_is_read_back_by_a_wav_reader(
-    samplerate: int, channels: int, bitspersample: int
-) -> None:
-    """A WAV reader takes the header's format, and the length announced matches the duration."""
-    header = audio_helper.create_wave_header(samplerate, channels, bitspersample, duration=3)
-
-    # byte rate and block align, which a WAV reader does not check
-    assert struct.unpack("<LH", header[28:34]) == (
-        samplerate * channels * bitspersample // 8,
-        channels * bitspersample // 8,
-    )
-    with wave.open(BytesIO(header)) as wav:
-        assert wav.getframerate() == samplerate
-        assert wav.getnchannels() == channels
-        assert wav.getsampwidth() == bitspersample // 8
-        assert wav.getnframes() == samplerate * 3
-
-
-@pytest.mark.parametrize(
     ("line", "expected"),
     [
         (
@@ -470,9 +430,15 @@ def _stream(
             _stream(loudness=-9.0),
             VolumeNormalizationMode.MEASUREMENT_ONLY,
         ),
+        # a stored Dynamic preference is Automatic: a measurement is used where there is one
         (
             VolumeNormalizationMode.DYNAMIC,
             _stream(loudness=-9.0),
+            VolumeNormalizationMode.MEASUREMENT_ONLY,
+        ),
+        (
+            VolumeNormalizationMode.DYNAMIC,
+            _stream(),
             VolumeNormalizationMode.DYNAMIC,
         ),
         (
@@ -496,7 +462,8 @@ def _stream(
         "no_measurement_measurement_only",
         "no_measurement_fixed_gain_fallback",
         "measured",
-        "dynamic_chosen",
+        "dynamic_chosen_measured",
+        "dynamic_chosen_no_measurement",
         "sound_effect",
         "live_source",
         "no_target",

@@ -22,8 +22,8 @@ A group-entity announcement is forwarded by the player controller to every membe
 concurrently; each call arms its own member and they share one audible instant via
 the provider's announce-plan registry, so every room renders the clip in sync.
 A Sendspin-bridged player plays without a stream session to line up in, so it offers
-no coordinated start: a group entity with such members plays the announcement
-through its own stream instead.
+no coordinated start here: the announcement of its group is mixed into the audio of
+its Sendspin session instead, and only one addressed on its own announces this way.
 """
 
 from __future__ import annotations
@@ -51,7 +51,6 @@ from .constants import (
     AIRPLAY_ANNOUNCE_DUCK_DB,
     AIRPLAY_ANNOUNCE_DUCK_LEAD_S,
     AIRPLAY_ANNOUNCE_DUCK_TAIL_S,
-    AIRPLAY_ANNOUNCE_FALLBACK_SPAN_MS,
     AIRPLAY_ANNOUNCE_STARTED_TIMEOUT_MS,
     AIRPLAY_ANNOUNCE_VOLUME_BUMP_DELAY_MS,
     AIRPLAY_ANNOUNCE_VOLUME_RESTORE_PAD_MS,
@@ -394,7 +393,7 @@ def _shared_announce_instant(streams: Iterable[AirPlayStream], clock: TimelineCl
     :param streams: The streams of the members that mix the clip.
     :param clock: The timeline clock of the server.
     """
-    max_span_ms = max(_member_span_ms(stream) for stream in streams)
+    max_span_ms = max(stream.delivery_lead_ms for stream in streams)
     return int(cli_clock_time(clock) * 1000) + max_span_ms + AIRPLAY_ANNOUNCE_AT_MARGIN_MS
 
 
@@ -408,15 +407,6 @@ def _owning_group_entity(player: AirPlayPlayer) -> str | None:
     if player.player is None:
         return None
     return player.player.active_group
-
-
-def _member_span_ms(stream: AirPlayStream) -> int:
-    """Return how far a member's delivery head runs ahead of its audible position (ms)."""
-    if stream.warm_lead_ms > 0:
-        return stream.warm_lead_ms
-    if stream.latency_lead_ms > 0:
-        return stream.latency_lead_ms
-    return AIRPLAY_ANNOUNCE_FALLBACK_SPAN_MS
 
 
 def _volume_target(member: AirPlayPlayer) -> Player | None:

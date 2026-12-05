@@ -83,19 +83,21 @@ A role is a named set of scopes. The builtin roles are defined in code (`ROLE_SC
 [helpers/auth_middleware.py](helpers/auth_middleware.py)) and can not be changed:
 - `ADMIN` - Full access to all commands and settings
 - `USER` - Standard access, including adding and managing their own music sources
-- `GUEST` - Read-only library access plus player/queue control
+- `GUEST` - Read-only access, without player or queue control (used for the join-code
+  sessions of the party plugin, the music quiz and cast dashboards; the party and quiz
+  commands a guest may run check guest access themselves)
 - `SERVICE` - Standard access plus player config, reading user accounts and impersonation,
   but no music sources of its own (used by the Home Assistant integration)
 
 Admins can add custom roles (`auth/role/create`, `auth/role/update`, `auth/role/delete`),
 which are stored in the `roles` table and kept in memory for the scope checks. A custom role
-is a household member: it always holds the guest scopes and the scopes its granted scopes are
-of no use without. The scopes that reach into accounts, the private things of other members or
-the server itself (`users.manage`, `users.impersonate`, `library.manage`,
-`config.providers.write`, `config.core.write` and `system.manage`) stay with the builtin admin
-role. The live sessions of a user are closed when its role, or the
-scopes of its custom role, change, so its clients reconnect with the new scopes. The last
-enabled admin can not lose the admin role.
+is a household member: it always holds the read scopes of a guest plus player and queue
+control, and the scopes its granted scopes are of no use without. The scopes that reach
+into accounts, the private things of other members or the server itself (`users.manage`,
+`users.impersonate`, `library.manage`, `config.providers.write`, `config.core.write` and
+`system.manage`) stay with the builtin admin role. The live sessions of a user are closed
+when its role, or the scopes of its custom role, change, so its clients reconnect with the
+new scopes. The last enabled admin can not lose the admin role.
 
 ### 3. RemoteAccessManager ([remote_access/](remote_access/))
 

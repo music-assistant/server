@@ -20,7 +20,7 @@ from abc import ABC
 from collections.abc import AsyncIterator, Callable, Iterable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from enum import Enum
+from enum import Enum, StrEnum
 from typing import TYPE_CHECKING, Any, TypeVar, cast, final, overload
 
 from music_assistant_models.config_entries import MULTI_VALUE_SPLITTER, ConfigValueType
@@ -83,10 +83,10 @@ LOGGER = logging.getLogger(__name__)
 # TypeVar for config value type inference
 _ConfigValueT = TypeVar("_ConfigValueT", bound=ConfigValueType)
 
-# config-derived cached properties (propcache keys in PlayerProtocol._cache); these are
+# config-derived cached property (propcache key in PlayerProtocol._cache); it is
 # only invalidated by set_config, all other cached properties (including those defined
 # by provider implementations) are invalidated on every state update
-_CONFIG_CACHED_PROPS = frozenset({"enabled", "flow_mode"})
+_CONFIG_CACHED_PROPS = frozenset({"enabled"})
 
 # the (sample_rate, bit_depth) pairs the sample rates setting offers
 _SAMPLE_RATES_SETTING_PAIRS = [
@@ -139,13 +139,32 @@ class NativeAnnouncementUnavailable(Exception):
     """
 
 
+class Delivery(StrEnum):
+    """How a player can be handed a stream."""
+
+    # one response without a length
+    STREAM = "stream"
+    # a file with a length, which the player fetches in parts
+    FILE = "file"
+    # an HLS playlist of fragmented MP4 segments: one with its length for a queue item that has
+    # one, a live one for a stream without a length
+    HLS = "hls"
+
+
 @dataclass(frozen=True)
 class PlayableFormat:
-    """A codec a player plays, with the sample rates and bit depths it plays it in."""
+    """
+    A codec a player plays, with the sample rates and bit depths it plays it in.
+
+    The deliveries are the only ways the player takes a stream in the codec, in order of
+    preference. None declared leaves it to the traits of its protocol, see
+    `PlayerProtocol.deliveries_for`.
+    """
 
     codec: ContentType
     sample_rates: tuple[int, ...]
     bit_depths: tuple[int, ...]
+    deliveries: tuple[Delivery, ...] = ()
 
 
 def playable_formats_for(
@@ -328,7 +347,20 @@ class PlayerProtocol(ABC):
 
         Such a player wants to know the length of a track up front, and pauses, resumes and
         seeks by asking for a part of it. It gets a track, a podcast episode or an audiobook
-        as a file where that is possible, see `StreamsController.serves_as_file`.
+        as a file where that is possible, see `StreamsController.item_delivery`. A codec whose
+        playable formats declare their deliveries goes by those instead.
+        """
+        return False
+
+    @property
+    def can_seek_in_file(self) -> bool:
+        """
+        Return if the player can seek in the file it plays now, by itself.
+
+        A seek in a queue item that is served to such a player as a file or as an HLS stream
+        with its length (see `deliveries_for`) then goes to `seek`, with the position in it,
+        instead of starting a new playback at the position. Override this for a player whose
+        `seek` moves within such an item, with what the device reports about what it plays now.
         """
         return False
 
@@ -351,9 +383,9 @@ class PlayerProtocol(ABC):
         Return if the player needs a Content-Length on a stream whose length is not known.
 
         Set this only for a player that stops or loops the audio without one. Every stream
-        that is not a file (see `fetches_files`) then declares a length it never reaches and
-        is closed when its audio ends. A file and an announcement are sent with their real
-        length.
+        that is not a file (see `fetches_files`) then declares a length it never reaches, and
+        is held open after its audio ends until the player played out what it received. A file
+        and an announcement are sent with their real length.
         """
         return False
 
@@ -417,6 +449,56 @@ class PlayerProtocol(ABC):
         )
 
     @property
+    def declares_supported_sample_rates(self) -> bool:
+        """
+        Return whether the playable formats hold the sample rates the player plays.
+
+        Otherwise the user's sample rates setting narrows them: an HTTP based player gets the
+        generic setting when it gives no sample rates setting of its own.
+        """
+        return False
+
+    @final
+    def deliveries_for(self, codec: ContentType) -> tuple[Delivery, ...]:
+        """
+        Return the ways the player can be handed a stream in a codec, in order of preference.
+
+        Those the playable formats of the codec declare, and only those. Else what the traits
+        of the protocol give: a file for a player that fetches files (see `fetches_files`),
+        then a stream for what can be handed over in no other way.
+
+        :param codec: The codec the stream is in.
+        """
+        declared = [
+            delivery
+            for playable in self.playable_formats
+            if playable.codec == codec
+            for delivery in playable.deliveries
+        ]
+        if declared:
+            return tuple(dict.fromkeys(declared))
+        if self.fetches_files:
+            return (Delivery.FILE, Delivery.STREAM)
+        return (Delivery.STREAM,)
+
+    @final
+    def deliverable_codec(self, codec: ContentType, deliveries: Iterable[Delivery]) -> ContentType:
+        """
+        Return the codec a stream goes out in that can only be handed over in some ways.
+
+        That is the codec itself when the player takes it in one of those ways (see
+        `deliveries_for`), else the uncompressed level of the player.
+
+        :param codec: The codec the player is streamed in.
+        :param deliveries: The ways the stream can be handed over.
+        """
+        if not set(deliveries).isdisjoint(self.deliveries_for(codec)):
+            return codec
+        return self.playback_quality_codecs.get(
+            PlaybackQuality.LOSSLESS_UNCOMPRESSED, ContentType.WAV
+        )
+
+    @property
     @final
     def output_codec(self) -> ContentType:
         """Return the codec the player is streamed in, from its playback quality setting."""
@@ -424,7 +506,7 @@ class PlayerProtocol(ABC):
         if not codecs:
             return ContentType.FLAC
         conf_quality = self._config.get_value(CONF_PLAYBACK_QUALITY)
-        # a stored value is not checked against the options the protocol offers now
+        # a stored level the protocol does not offer now falls back to the default
         if isinstance(conf_quality, str) and conf_quality in codecs:
             return codecs[PlaybackQuality(conf_quality)]
         return codecs.get(self.default_playback_quality) or next(iter(codecs.values()))
@@ -506,7 +588,11 @@ class PlayerProtocol(ABC):
 
     @property
     def default_playback_method(self) -> PlaybackMethod:
-        """Return the playback method to use when the user picked none."""
+        """
+        Return the playback method to use when the user picked none.
+
+        The default is the player queue when the protocol offers it, else the continuous stream.
+        """
         if PlaybackMethod.PLAYER_QUEUE in self.playback_methods:
             return PlaybackMethod.PLAYER_QUEUE
         return PlaybackMethod.CONTINUOUS
@@ -535,7 +621,8 @@ class PlayerProtocol(ABC):
         """
         Return the seconds of silence a live stream in the given codec starts with for this player.
 
-        A live stream, such as that of a live source, has no audio ahead of itself when it
+        Applies to a live source that plays on the player (such as Spotify Connect or AirPlay
+        Receiver), never to a radio station. Such a source has no audio ahead of itself when it
         starts. A player that needs some gets this much silence first, and silence again
         whenever the stream falls under half of that ahead of real time. The default, 0, sends a
         live stream as it comes.
@@ -567,6 +654,17 @@ class PlayerProtocol(ABC):
         itself, to read its state back from the device. It is called on the event loop
         and must return quickly.
         """
+
+    def on_queue_position_served(self, queue_index: int, queue_item_id: str) -> None:  # noqa: B027
+        """
+        Handle callback when a stream request addressed by queue position arrives.
+
+        Called for every such GET request, before it is answered.
+
+        :param queue_index: The queue position the player fetched.
+        :param queue_item_id: The queue item that is served for that position.
+        """
+        # optional callback, for a player that fetches its queue items by position
 
     def resolve_output_protocol(self) -> PlayerProtocol:
         """
@@ -1100,7 +1198,9 @@ class PlayerProtocol(ABC):
 
         Seek to a specific position in the current track.
         Will only be called if the player reports PlayerFeature.SEEK is
-        supported and the player is NOT currently playing a MA queue.
+        supported and the player is NOT currently playing a MA queue, or
+        when it reports `can_seek_in_file` for the queue item it plays as a file or as an HLS
+        stream with its length.
 
         :param position: The position to seek to, in seconds.
         """
@@ -1249,8 +1349,9 @@ class PlayerProtocol(ABC):
 
         This will NOT be called if the end of the queue is reached (and repeat disabled).
         This will NOT be called if the player is using flow mode to playback the queue.
+        This will NOT be called if the player plays the queue track by track.
 
-         :param media: Details of the item that needs to be enqueued on the player.
+        :param media: Details of the item that needs to be enqueued on the player.
         """
         raise NotImplementedError(
             "enqueue_next_media needs to be implemented when PlayerFeature.ENQUEUE is set"
@@ -1644,15 +1745,6 @@ class PlayerProtocol(ABC):
         # optional callback for group players that can follow a session that changed hands
         return False
 
-    def on_queue_position_served(self, queue_index: int, queue_item_id: str) -> None:  # noqa: B027
-        """
-        Handle callback when a stream request addressed by queue position was served.
-
-        :param queue_index: The queue position the player fetched.
-        :param queue_item_id: The queue item whose audio went out for that position.
-        """
-        # optional callback, for a player that fetches its queue items by position
-
     def on_sync_parent_updated(
         self, sync_parent: Player, changed_values: dict[str, tuple[Any, Any]]
     ) -> None:
@@ -1800,16 +1892,6 @@ class PlayerProtocol(ABC):
         return self._pairs_playable_in(codec, config_rates or [(44100, 16)], playable_formats)
 
     @property
-    def declares_supported_sample_rates(self) -> bool:
-        """
-        Return whether the playable formats hold the sample rates the player plays.
-
-        Otherwise the user's sample rates setting narrows them: an HTTP based player gets the
-        generic setting when it gives no sample rates setting of its own.
-        """
-        return False
-
-    @property
     def corrected_elapsed_time(self) -> float | None:
         """Return the corrected/realtime elapsed time."""
         if self.elapsed_time is None or self.elapsed_time_last_updated is None:
@@ -1820,7 +1902,7 @@ class PlayerProtocol(ABC):
             )
         return _clamp_elapsed_time(self.elapsed_time)
 
-    @cached_property
+    @property
     @final
     def flow_mode(self) -> bool:
         """Return if the player(protocol) plays a queue as one continuous stream."""
@@ -2120,6 +2202,7 @@ __all__ = [
     # for convenience reasons
     "EXTRA_ATTRIBUTES_TYPES",
     "AnnouncementFeature",
+    "Delivery",
     "DeviceInfo",
     "PlayableFormat",
     "PlayerMedia",

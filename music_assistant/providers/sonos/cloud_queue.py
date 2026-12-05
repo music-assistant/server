@@ -213,7 +213,7 @@ class SonosCloudQueue:
                 "canSkipToItem": True,  # unsure
                 "canSkipBack": True,
                 # a seek asks for a part of the track, which only an item that is served
-                # as a file answers: such an item allows it in its own policies
+                # in parts answers: such an item allows it in its own policies
                 "canSeek": False,
                 "canRepeat": False,  # handled by MA queue controller
                 "canRepeatOne": False,  # handled by MA queue controller
@@ -279,7 +279,7 @@ class SonosCloudQueue:
                 else None,
             },
         }
-        if player.is_served_as_file(media.queue_item_id):
+        if player.is_served_in_parts(media.queue_item_id):
             item["policies"] = {"canSeek": True}
         return item
 
@@ -341,7 +341,8 @@ class SonosCloudQueue:
         # still believes the track is playing
         self.logger.log(
             logging.DEBUG
-            if reported_before or player.lost_connection_to_file(error.get("status"), wire_id)
+            if reported_before
+            or player.lost_connection_to_item_in_parts(error.get("status"), wire_id)
             else logging.WARNING,
             "Speaker %s reported %s (%s) for %s",
             player.display_name,

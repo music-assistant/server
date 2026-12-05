@@ -512,6 +512,15 @@ def test_a_wiim_player_fetches_files(mock_provider: MagicMock, mock_wiim_device:
     assert player.fetches_files is True
 
 
+def test_a_wiim_player_seeks_in_a_file_by_itself(
+    mock_provider: MagicMock, mock_wiim_device: MagicMock
+) -> None:
+    """A WiiM player seeks in a track it plays as a file by asking for that part of it."""
+    player = _wiim_player(provider=mock_provider, protocol_id="uuid:test", device=mock_wiim_device)
+
+    assert player.can_seek_in_file is True
+
+
 class TestGroupMembers:
     """Group membership is published from the coordinator's resolved topology."""
 
@@ -1376,7 +1385,7 @@ class TestFirstFollowerJoinRestart:
     STREAM_URI = "http://192.168.1.80:8097/single/abc/queue/item/uuid:test.flac"
 
     def _make_playing_leader(
-        self, provider: MagicMock, device: MagicMock, seek: AsyncMock | None = None
+        self, provider: MagicMock, device: MagicMock, play_index: AsyncMock | None = None
     ) -> WiimPlayer:
         device_media = MagicMock()
         device_media.uri = self.STREAM_URI
@@ -1395,7 +1404,7 @@ class TestFirstFollowerJoinRestart:
         player._attr_active_source = owner.player_id
         queue = MagicMock()
         queue.active = True
-        queue.current_item = MagicMock(duration=240)
+        queue.current_item = MagicMock(duration=240, queue_item_id="item1")
         queue.elapsed_time = 100.0
         queue.elapsed_time_last_updated = time.time()
         queue.playback_speed = 1.0
@@ -1411,7 +1420,8 @@ class TestFirstFollowerJoinRestart:
             return MagicMock()
 
         provider.mass.create_task = _schedule
-        provider.mass.player_queues.seek = seek or AsyncMock()
+        provider.mass.player_queues.get = MagicMock(return_value=queue)
+        provider.mass.player_queues.play_index = play_index or AsyncMock()
         return player
 
     async def _join(self, player: WiimPlayer, player_ids: list[str]) -> None:
@@ -1438,11 +1448,13 @@ class TestFirstFollowerJoinRestart:
 
         await self._join(player, ["wiim_uuid:follower"])
 
-        seek = mock_provider.mass.player_queues.seek
-        seek.assert_awaited_once()
-        queue_id, position = seek.await_args.args
+        play_index = mock_provider.mass.player_queues.play_index
+        play_index.assert_awaited_once()
+        queue_id, item_id = play_index.await_args.args
+        position = play_index.await_args.kwargs["seek_position"]
         assert player.player is not None
         assert queue_id == player.player.player_id
+        assert item_id == "item1"
         assert abs(position - (100 + time.time() - anchor_at)) <= 1
         assert player._join_restart_watch is None
 
@@ -1458,7 +1470,7 @@ class TestFirstFollowerJoinRestart:
 
         await self._join(player, ["wiim_uuid:follower"])
 
-        mock_provider.mass.player_queues.seek.assert_not_awaited()
+        mock_provider.mass.player_queues.play_index.assert_not_awaited()
         assert player._join_restart_watch is None
 
     async def test_join_to_existing_group_is_not_watched(
@@ -1474,7 +1486,7 @@ class TestFirstFollowerJoinRestart:
 
         await self._join(player, ["wiim_uuid:follower"])
 
-        mock_provider.mass.player_queues.seek.assert_not_awaited()
+        mock_provider.mass.player_queues.play_index.assert_not_awaited()
 
     async def test_restart_past_the_track_end_seeks_to_the_last_second(
         self, mock_provider: MagicMock, mock_wiim_device: MagicMock
@@ -1489,7 +1501,9 @@ class TestFirstFollowerJoinRestart:
         await self._join(player, ["wiim_uuid:follower"])
 
         assert player.player is not None
-        mock_provider.mass.player_queues.seek.assert_awaited_once_with(player.player.player_id, 239)
+        mock_provider.mass.player_queues.play_index.assert_awaited_once_with(
+            player.player.player_id, "item1", seek_position=239
+        )
 
     async def test_restart_past_the_end_of_a_track_with_a_fraction_seeks_to_a_whole_second(
         self, mock_provider: MagicMock, mock_wiim_device: MagicMock
@@ -1505,8 +1519,11 @@ class TestFirstFollowerJoinRestart:
         await self._join(player, ["wiim_uuid:follower"])
 
         assert player.player is not None
-        mock_provider.mass.player_queues.seek.assert_awaited_once_with(player.player.player_id, 239)
-        assert type(mock_provider.mass.player_queues.seek.await_args.args[1]) is int
+        mock_provider.mass.player_queues.play_index.assert_awaited_once_with(
+            player.player.player_id, "item1", seek_position=239
+        )
+        play_index = mock_provider.mass.player_queues.play_index
+        assert type(play_index.await_args.kwargs["seek_position"]) is int
 
     async def test_restart_before_a_grouping_error_is_still_resumed(
         self, mock_provider: MagicMock, mock_wiim_device: MagicMock
@@ -1525,7 +1542,7 @@ class TestFirstFollowerJoinRestart:
             await player.set_members(player_ids_to_add=["wiim_uuid:a", "wiim_uuid:b"])
         await asyncio.sleep(0)
 
-        mock_provider.mass.player_queues.seek.assert_awaited_once()
+        mock_provider.mass.player_queues.play_index.assert_awaited_once()
 
     async def test_syncgroup_leader_resumes_the_group_queue(
         self, mock_provider: MagicMock, mock_wiim_device: MagicMock
@@ -1539,9 +1556,9 @@ class TestFirstFollowerJoinRestart:
 
         await self._join(player, ["wiim_uuid:follower"])
 
-        seek = mock_provider.mass.player_queues.seek
-        seek.assert_awaited_once()
-        assert seek.await_args.args[0] == "syncgroup_abc"
+        play_index = mock_provider.mass.player_queues.play_index
+        play_index.assert_awaited_once()
+        assert play_index.await_args.args[0] == "syncgroup_abc"
 
     async def test_external_source_is_not_watched(
         self, mock_provider: MagicMock, mock_wiim_device: MagicMock
@@ -1554,7 +1571,7 @@ class TestFirstFollowerJoinRestart:
 
         await self._join(player, ["wiim_uuid:follower"])
 
-        mock_provider.mass.player_queues.seek.assert_not_awaited()
+        mock_provider.mass.player_queues.play_index.assert_not_awaited()
 
     @pytest.mark.parametrize("command", ["pause", "stop"])
     async def test_command_queued_behind_the_join_is_not_undone(
@@ -1568,7 +1585,7 @@ class TestFirstFollowerJoinRestart:
         await getattr(player, command)()
         await asyncio.sleep(0)
 
-        mock_provider.mass.player_queues.seek.assert_not_awaited()
+        mock_provider.mass.player_queues.play_index.assert_not_awaited()
 
     async def test_pause_during_the_join_is_not_undone(
         self, mock_provider: MagicMock, mock_wiim_device: MagicMock
@@ -1585,7 +1602,7 @@ class TestFirstFollowerJoinRestart:
 
         await self._join(player, ["wiim_uuid:follower"])
 
-        mock_provider.mass.player_queues.seek.assert_not_awaited()
+        mock_provider.mass.player_queues.play_index.assert_not_awaited()
 
     async def test_join_on_item_without_duration_is_not_watched(
         self, mock_provider: MagicMock, mock_wiim_device: MagicMock
@@ -1597,7 +1614,7 @@ class TestFirstFollowerJoinRestart:
 
         await self._join(player, ["wiim_uuid:follower"])
 
-        mock_provider.mass.player_queues.seek.assert_not_awaited()
+        mock_provider.mass.player_queues.play_index.assert_not_awaited()
 
     async def test_join_while_paused_is_not_watched(
         self, mock_provider: MagicMock, mock_wiim_device: MagicMock
@@ -1609,19 +1626,19 @@ class TestFirstFollowerJoinRestart:
 
         await self._join(player, ["wiim_uuid:follower"])
 
-        mock_provider.mass.player_queues.seek.assert_not_awaited()
+        mock_provider.mass.player_queues.play_index.assert_not_awaited()
 
     async def test_failed_resume_does_not_fail_the_join(
         self, mock_provider: MagicMock, mock_wiim_device: MagicMock
     ) -> None:
         """A seek error after the restart is logged, the join itself still succeeds."""
-        seek = AsyncMock(side_effect=InvalidCommand("boom"))
-        player = self._make_playing_leader(mock_provider, mock_wiim_device, seek=seek)
+        play_index = AsyncMock(side_effect=InvalidCommand("boom"))
+        player = self._make_playing_leader(mock_provider, mock_wiim_device, play_index=play_index)
         self._restart_on_join(player, mock_wiim_device)
 
         await self._join(player, ["wiim_uuid:follower"])
 
-        seek.assert_awaited_once()
+        play_index.assert_awaited_once()
 
 
 class TestAvailabilityRepublish:

@@ -9,7 +9,11 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from music_assistant_models.constants import PLAYER_CONTROL_NATIVE, PLAYER_CONTROL_NONE
-from music_assistant_models.enums import CrossfadeMode, TaskScheduleType
+from music_assistant_models.enums import (
+    CrossfadeMode,
+    TaskScheduleType,
+    VolumeNormalizationMode,
+)
 from music_assistant_models.errors import InvalidDataError
 
 from music_assistant.constants import (
@@ -54,6 +58,8 @@ from music_assistant.constants import (
     CONF_UNDERLYING_PLAYER_ID,
     CONF_VOLUME_CONTROL,
     CONF_VOLUME_NORMALIZATION,
+    CONF_VOLUME_NORMALIZATION_RADIO,
+    CONF_VOLUME_NORMALIZATION_TRACKS,
     NON_HTTP_PROVIDERS,
     SAME_AS_PLAYBACK_QUALITY,
     PlaybackMethod,
@@ -825,6 +831,11 @@ async def migrate(data: dict[str, Any]) -> bool:  # noqa: C901, PLR0912, PLR0915
     # global and every per-queue config: smart shuffle does so whenever Smart crossfade is active.
     # TODO: remove after 2.13 release
     if _migrate_drop_smart_shuffle_optimize_smart_fades(data):
+        changed = True
+
+    # Move a stored Dynamic volume normalization method to Automatic, which took its place.
+    # TODO: remove after 2.13 release
+    if _migrate_dynamic_volume_normalization_to_automatic(data):
         changed = True
 
     return changed
@@ -2066,6 +2077,23 @@ def _migrate_drop_smart_shuffle_optimize_smart_fades(data: dict[str, Any]) -> bo
         LOGGER.info(
             "Dropped the removed Smart Fades ordering setting from the queue configuration(s)"
         )
+    return changed
+
+
+def _migrate_dynamic_volume_normalization_to_automatic(data: dict[str, Any]) -> bool:
+    """Move a stored Dynamic volume normalization method to Automatic."""
+    core_cfg = data.get(CONF_CORE)
+    streams_cfg = core_cfg.get("streams") if isinstance(core_cfg, dict) else None
+    values = streams_cfg.get("values") if isinstance(streams_cfg, dict) else None
+    if not isinstance(values, dict):
+        return False
+    changed = False
+    for key in (CONF_VOLUME_NORMALIZATION_TRACKS, CONF_VOLUME_NORMALIZATION_RADIO):
+        if values.get(key) == VolumeNormalizationMode.DYNAMIC.value:
+            values[key] = VolumeNormalizationMode.FALLBACK_DYNAMIC.value
+            changed = True
+    if changed:
+        LOGGER.info("Moved the Dynamic volume normalization method to Automatic")
     return changed
 
 

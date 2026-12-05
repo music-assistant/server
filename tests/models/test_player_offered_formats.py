@@ -78,7 +78,6 @@ FOLLOWING_THE_SETTING: list[Any] = [
     pytest.param(AlexaPlayer, {}, DEFAULT_LEVELS, UNCOMPRESSED, id="alexa"),
     pytest.param(AmpliPiZonePlayer, {}, DEFAULT_LEVELS, UNCOMPRESSED, id="amplipi"),
     pytest.param(BoseSoundTouchPlayer, {}, DEFAULT_LEVELS, COMPRESSED, id="bose_soundtouch"),
-    pytest.param(ChromecastPlayer, {}, DEFAULT_LEVELS, COMPRESSED, id="chromecast"),
     pytest.param(DLNAPlayer, {}, DEFAULT_LEVELS, UNCOMPRESSED, id="dlna"),
     pytest.param(
         FullyKioskPlayer,
@@ -126,22 +125,38 @@ def test_formats_of_a_player_that_follows_the_setting(
 
 
 @pytest.mark.parametrize(
-    ("playback_method", "levels"),
+    ("selection", "flac_pairs"),
     [
-        (PlaybackMethod.CONTINUOUS, DEFAULT_LEVELS),
-        (PlaybackMethod.TRACK_BY_TRACK, [(UNCOMPRESSED, WAV), (COMPRESSED, MP3)]),
+        (None, [(44100, 16)]),
+        ([(44100, 16), (48000, 16)], [(44100, 16), (48000, 16)]),
+        (EVERY_OPTION, [(44100, 16), (48000, 16)]),
+        ([(96000, 24)], [(44100, 16), (48000, 16)]),
     ],
+    ids=["no_selection", "safe_selection", "every_option", "hires_only"],
 )
-def test_formats_of_a_bluesound_player(
-    playback_method: PlaybackMethod, levels: list[tuple[PlaybackQuality, ContentType]]
+def test_formats_of_a_cast_player(
+    selection: list[tuple[int, int]] | None, flac_pairs: list[tuple[int, int]]
 ) -> None:
-    """A Bluesound player plays FLAC on the continuous stream only."""
+    """A Cast player plays the selected pairs, FLAC only in 16 bit at 44.1 and 48 kHz."""
+    protocol = _protocol(ChromecastPlayer, {}, selection)
+
+    assert offered_formats(protocol) == {
+        "levels": DEFAULT_LEVELS,
+        "default": COMPRESSED,
+        "declares_rates": False,
+        "pairs": {**pairs_of_every_codec(selection or [(44100, 16)]), FLAC: flac_pairs},
+    }
+
+
+@pytest.mark.parametrize("playback_method", list(PlaybackMethod))
+def test_formats_of_a_bluesound_player(playback_method: PlaybackMethod) -> None:
+    """A Bluesound player plays FLAC with every playback method; WAV stays its default."""
     protocol = _protocol(
         BluesoundPlayer, {"_cache": {}}, EVERY_OPTION, {CONF_PLAYBACK_METHOD: playback_method}
     )
 
     assert offered_formats(protocol) == {
-        "levels": levels,
+        "levels": DEFAULT_LEVELS,
         "default": UNCOMPRESSED,
         "declares_rates": False,
         "pairs": pairs_of_every_codec(EVERY_OPTION),
@@ -155,7 +170,7 @@ def test_formats_of_a_hires_sonos_speaker(model: str) -> None:
 
     assert offered_formats(protocol) == {
         "levels": DEFAULT_LEVELS,
-        "default": UNCOMPRESSED,
+        "default": LOSSLESS,
         "declares_rates": False,
         "pairs": {
             **pairs_of_every_codec(EVERY_OPTION),

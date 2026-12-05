@@ -26,6 +26,7 @@ from music_assistant.models.player_protocol import (
 )
 from music_assistant.providers.sendspin import announce
 from music_assistant.providers.sendspin.announce_overlay import AnnouncementOverlay
+from music_assistant.providers.sendspin.bridge_role import BridgePlayerRole
 from music_assistant.providers.sendspin.player import SendspinPlayer
 
 if TYPE_CHECKING:
@@ -120,6 +121,24 @@ def _client(*, timed_clear: bool = True, family: str = "player") -> MagicMock:
     role.supports_timestamped_clear.return_value = timed_clear
     client = MagicMock(active_roles=[role])
     client.roles_by_family = MagicMock(side_effect=lambda asked: [role] if asked == family else [])
+    return client
+
+
+def _bridge_client(*, takes_timed_clears: bool) -> MagicMock:
+    """
+    Build the Sendspin client of a bridged player, with the role every bridge has.
+
+    :param takes_timed_clears: Whether its bridge takes a clear of the audio from a time
+        on, as the AirPlay bridge does and the squeezelite and Chromecast bridges do not.
+    """
+    role = BridgePlayerRole(client=MagicMock())
+    role.setup_audio_requirements()
+    if takes_timed_clears:
+        role.take_timed_clears(MagicMock(), lambda: 2550)
+    client = MagicMock(active_roles=[role])
+    client.roles_by_family = MagicMock(
+        side_effect=lambda asked: [role] if asked == "player" else []
+    )
     return client
 
 
@@ -298,14 +317,69 @@ def test_member_of_a_session_only_mixes_when_its_group_announces() -> None:
     assert announce.announcement_session(member) is None
 
 
-def test_no_offer_with_a_bridged_player_in_the_session() -> None:
-    """A bridged player takes no timed clear at all, and announces through its own output."""
+def test_no_offer_with_a_bridged_player_that_takes_no_timed_clear_in_the_session() -> None:
+    """A squeezelite or Chromecast bridge only takes a clear of all its audio."""
     session = _FakeSession()
-    player = _make_player("solo", session, _mass(_render()), _provider())
-    player.api.group.clients = [_client(), _client(timed_clear=False)]
+    mass = _mass(_render())
+    member, bridged = _make_group(session, mass, _provider(), "one", "two")
+    for player in (member, bridged):
+        player.api.group.clients = [_client(), _bridge_client(takes_timed_clears=False)]
+
+    assert not announce.offers_announcement(member)
+    assert not announce.offers_announcement(bridged)
+    assert announce.announcement_session(member) is None
+
+
+def test_group_with_a_bridged_player_that_takes_timed_clears_gets_the_mix() -> None:
+    """An AirPlay speaker in a group that announces plays the mix of its session too."""
+    session = _FakeSession()
+    mass = _mass(_render())
+    member, bridged = _make_group(session, mass, _provider(), "one", "two")
+    for player in (member, bridged):
+        player.api.group.clients = [_client(), _bridge_client(takes_timed_clears=True)]
+
+    assert announce.offers_announcement(member)
+    assert announce.offers_announcement(bridged)
+    assert announce.announcement_session(bridged) is cast("Any", session)
+
+
+def test_bridged_player_that_plays_alone_leaves_the_announcement_to_the_protocol_it_rides_on() -> (
+    None
+):
+    """
+    A bridged player alone in its session announces through the protocol under its bridge.
+
+    That protocol mixes the clip into the audio it sends, which starts sooner than the mix
+    of the session. The session mixes it when that protocol does not, and for a group that
+    announces, whose members play the clip together.
+    """
+    session = _FakeSession()
+    mass = _mass(_render())
+    player = _make_player("bridged", session, mass, _provider())
+    player.api.group.clients = [_bridge_client(takes_timed_clears=True)]
+    underlying = MagicMock(supported_features={PlayerFeature.PLAY_ANNOUNCEMENT})
+    player.underlying_protocol_id = "airplay"
+    player.player.attached_protocols["airplay"] = underlying
 
     assert not announce.offers_announcement(player)
     assert announce.announcement_session(player) is None
+
+    underlying.supported_features = set()
+    assert announce.offers_announcement(player)
+
+    underlying.supported_features = {PlayerFeature.PLAY_ANNOUNCEMENT}
+    _announce_on_group(mass, player)
+    assert announce.offers_announcement(player)
+    assert announce.announcement_session(player) is cast("Any", session)
+
+
+def test_player_that_is_no_bridge_mixes_the_announcement_itself() -> None:
+    """A Sendspin client rides on no other protocol, so its session mixes the clip."""
+    session = _FakeSession()
+    player = _make_player("solo", session, _mass(_render()), _provider())
+    player.underlying_protocol_id = None
+
+    assert announce.offers_announcement(player)
 
 
 def test_no_mix_when_another_audio_role_takes_no_timed_clear() -> None:

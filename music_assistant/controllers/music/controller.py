@@ -638,11 +638,19 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         tasks: list[BackgroundTask] = []
         if media_types is None:
             media_types = MediaType.ALL
+        visible = self.providers
+        # an admin manages every music source, also one that is not shared with them
+        syncable = [
+            provider
+            for provider in self.mass.providers
+            if isinstance(provider, MusicProvider)
+            and (provider in visible or self.mass.config.can_manage_provider(provider.instance_id))
+        ]
         if providers is None:
-            providers = [x.instance_id for x in self.providers]
+            providers = [x.instance_id for x in syncable]
 
         for media_type in media_types:
-            for provider in self.providers:
+            for provider in syncable:
                 if provider.instance_id not in providers:
                     continue
                 if not self.library_supported(provider, media_type):
@@ -1626,15 +1634,8 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
             for entry in player.source_list
             if entry.is_input and not entry.passive and entry.id not in listed
         ]
-        # an input of another player carries its own name, as the provider delivers it
-        own = player.own_protocol
-        names = {x.id: x.name for x in own.source_list} if own else {}
         entries += [
-            replace(
-                entry,
-                name=names.get(entry.id, entry.name),
-                owner_player_id=entry.owner_player_id or player.player_id,
-            )
+            replace(entry, owner_player_id=entry.owner_player_id or player.player_id)
             for entry in self._without_inaccessible_audio_sources(inputs)
         ]
         return entries
@@ -3315,19 +3316,14 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         """
         Return a live audio source as a client gets it.
 
-        It is named for outside any player, and names the player it belongs to by its id.
+        It carries its own name, and names the player it belongs to by its player id.
 
         :param source: The source as its provider delivers it.
         """
         if source.owner_player_id is None:
             return source
         owner = self.mass.players.get_audio_source_owner(source)
-        return replace(
-            source,
-            name=self.mass.players.get_audio_source_name(source),
-            sort_name=None,
-            owner_player_id=owner.player_id if owner else None,
-        )
+        return replace(source, owner_player_id=owner.player_id if owner else None)
 
     def _live_source_entry(self, source: AudioSource, uri: str) -> PlayerSource:
         """

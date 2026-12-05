@@ -44,6 +44,7 @@ from music_assistant.constants import (
 )
 from music_assistant.controllers.player_queues.constants import CACHE_CATEGORY_PLAYER_QUEUE_ITEMS
 from music_assistant.controllers.streams.audio import StreamsAudio
+from music_assistant.helpers.loop_watchdog import LoopWatchdog
 from music_assistant.helpers.util import load_provider_module
 from music_assistant.mass import MusicAssistant
 from music_assistant.models.player import Player
@@ -1247,6 +1248,8 @@ class Scenario:
             stack.enter_context(patch.object(loop, "run_in_executor", _run_in_executor))
             stack.enter_context(patch.object(loop, "time", self._clock.time))
             stack.enter_context(patch("asyncio.events.TimerHandle", _ArmedTimerHandle))
+            # the watchdog of the event loop would time its callbacks by the clock, which jumps
+            stack.enter_context(patch.object(LoopWatchdog, "start"))
             stack.enter_context(_patch_module_clocks(self._clock))
             stack.enter_context(_restoring_logger_levels())
             stack.enter_context(self._errors.watching())

@@ -316,8 +316,8 @@ class AudioSourceMixin(AudioStreamMixin):
         play_media flow.
 
         A source carries its own name, without the name of a player. One that belongs to
-        a player names it in ``owner_player_id``, and the server adds the name of that
-        player where the source is shown elsewhere.
+        a player names it in ``owner_player_id``, and clients show that player with the
+        source where it is shown elsewhere.
 
         Streaming contract for AudioSources: ``get_stream_details`` must stay side-effect-free
         (MA also calls it from queue preload), so an exclusive source is claimed in

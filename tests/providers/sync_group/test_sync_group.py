@@ -2281,12 +2281,12 @@ class TestTheLineInOfTheLeaderOnItsGroup:
         """
         The group names the leader for its line-in, not the group.
 
-        The source menu of the group shows the name of the leader after it; the list of live
-        sources gives the plain name, with the leader as the player it belongs to.
+        The source menu of the group and the list of live sources both give the plain name,
+        with the leader as the player it belongs to.
         """
         players, group, _leader = _group_with_the_line_in_of_its_leader(monkeypatch)
 
-        assert _source_menu(group) == [("line_in", "Line-in (L)", "L")]
+        assert _source_menu(group) == [("line_in", "Line-in", "L")]
         assert await _live_sources(players, group) == [("line_in", "Line-in", "L")]
 
     async def test_the_line_ins_of_a_sonos_household_keep_their_speakers(
@@ -2309,8 +2309,8 @@ class TestTheLineInOfTheLeaderOnItsGroup:
         )
 
         assert _source_menu(group) == [
-            ("line_in@sonos_L", "Line-in (L)", "L"),
-            ("line_in@sonos_B", "Line-in (B)", "B"),
+            ("line_in@sonos_L", "Line-in", "L"),
+            ("line_in@sonos_B", "Line-in", "B"),
         ]
         assert await _live_sources(players, group) == [
             ("line_in@sonos_L", "Line-in", "L"),

@@ -98,6 +98,7 @@ class PlaybackHandler(WamPlayerFeatureBase):
         try:
             self.player.stream_active = True
 
+            self.player._attr_current_media = media
             self.player._attr_elapsed_time = 0.0
             self.player._attr_elapsed_time_last_updated = time.time()
             self.player.update_state()

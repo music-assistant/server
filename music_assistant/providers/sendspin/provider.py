@@ -451,6 +451,12 @@ class SendspinProvider(AudioSourceMixin, PlayerProvider):
         self._sent_groups: dict[str, MultichannelGroup | None] = {}
         # client id -> the removal of the listener that follows the groups the client reports
         self._report_listeners: dict[str, Callable[[], None]] = {}
+        # one look at a time for the speakers that report a group
+        self._find_set_lock = asyncio.Lock()
+        # protocol ids of the multi-channel players being combined from a group their speakers report
+        self._sets_forming_from_reports: set[str] = set()
+        # group ids reported by speakers that could not be combined, not tried again until a restart
+        self._failed_reported_groups: set[str] = set()
         # speakers of a set taken apart while they were away, registered once they are back
         self._held_elsewhere = set()
         self._held_unapproved = set()
@@ -1131,16 +1137,19 @@ class SendspinProvider(AudioSourceMixin, PlayerProvider):
         return player_id in self._virtual_players
 
     async def create_multi_channel_player(
-        self, name: str, speakers: dict[str, SpeakerChannel]
+        self, name: str, speakers: dict[str, SpeakerChannel], *, group_id: str | None = None
     ) -> Player:
         """
         Combine Sendspin speakers into one new multi-channel player.
 
         Each speaker loses its own Sendspin protocol to the new player, and a player that has
-        no other protocol left goes with it.
+        no other protocol left goes with it. Speakers combined from the group they report get
+        that group back untouched when combining fails.
 
         :param name: Name of the new player.
         :param speakers: The channel each speaker plays, by its client id.
+        :param group_id: The group id the speakers report, for a set made elsewhere; a new one
+            when None.
         :raises InvalidDataError: When the channels make up no layout a player can have.
         :raises UnsupportedFeaturedException: When a client is no Sendspin speaker of its own.
         :raises PlayerUnavailableError: When a speaker is not connected.
@@ -1153,7 +1162,8 @@ class SendspinProvider(AudioSourceMixin, PlayerProvider):
                 translation_owner=self.translation_owner,
             )
         members = [self._get_multi_channel_speaker(client_id) for client_id in speakers]
-        group_id = new_group_id()
+        from_reports = group_id is not None
+        group_id = group_id or new_group_id()
         protocol_id = f"{MULTI_CHANNEL_ID_PREFIX}{group_id}"
         values: dict[str, ConfigValueType] = {CONF_MULTI_CHANNEL_GROUP_ID: group_id}
         for number, (member, channel) in enumerate(
@@ -1174,6 +1184,8 @@ class SendspinProvider(AudioSourceMixin, PlayerProvider):
         )
         self.mass.config.set(f"{CONF_PLAYER_PROTOCOLS}/{protocol_id}/values", values)
         self._multi_channel_speakers.update(dict.fromkeys(speakers, protocol_id))
+        if from_reports:
+            self._sets_forming_from_reports.add(protocol_id)
         try:
             self._register_virtual_player_client(
                 protocol_id, name, product_name="Multi-channel player"
@@ -1181,9 +1193,14 @@ class SendspinProvider(AudioSourceMixin, PlayerProvider):
             player = await self._wait_for_virtual_player(protocol_id)
             await cast("SendspinMultiChannelPlayer", self.get_protocol(protocol_id)).take_speakers()
         except BaseException:
+            if from_reports:
+                # its speakers come back as players of their own, which would combine them again
+                self._failed_reported_groups.add(group_id)
             await self.mass.players.remove_protocol(protocol_id)
             await self.release_multi_channel_player(protocol_id)
             raise
+        finally:
+            self._sets_forming_from_reports.discard(protocol_id)
         self.logger.info("Multi-channel player %s created", name)
         return player
 
@@ -1264,8 +1281,12 @@ class SendspinProvider(AudioSourceMixin, PlayerProvider):
             del self._multi_channel_speakers[client_id]
         if self.server_api.get_client(protocol_id) is not None:
             await self.server_api.remove_client(protocol_id)
+        # a group Music Assistant did not store stays on the speakers of a set it failed to combine
+        group_id = (
+            None if protocol_id in self._sets_forming_from_reports else group_id_of(protocol_id)
+        )
         for client_id in speaker_ids:
-            await self._release_speaker(client_id, group_id_of(protocol_id))
+            await self._release_speaker(client_id, group_id)
         self.logger.info("Multi-channel player %s removed", protocol_id)
 
     def get_multi_channel_layouts(self) -> dict[ChannelLayout, tuple[SpeakerChannel, ...]]:
@@ -1599,7 +1620,7 @@ class SendspinProvider(AudioSourceMixin, PlayerProvider):
                 "sendspin/pair_web_player",
                 self.pair_web_player,
                 # Guests pair their own web player too, since party mode plays through Sendspin.
-                required_scope=Scope.PLAYERS_CONTROL,
+                required_scope=Scope.PLAYERS_READ,
             )
         )
         # Pairings bound to a user's access must not outlive it (guest access switched
@@ -2315,6 +2336,8 @@ class SendspinProvider(AudioSourceMixin, PlayerProvider):
                     # it went up in a multi-channel player meanwhile
                     return
                 await self.mass.players.register(player)
+                # it can go up in a set from now on
+                self._look_for_set_of(client_id)
             finally:
                 if (
                     isinstance(player, SendspinPlayer)
@@ -2548,36 +2571,37 @@ class SendspinProvider(AudioSourceMixin, PlayerProvider):
                 data=await self.mass.config.get_player_config(player.player_id),
             )
 
-    async def _release_speaker(self, client_id: str, group_id: str) -> None:
+    async def _release_speaker(self, client_id: str, group_id: str | None) -> None:
         """
         Let a speaker go that belongs to no multi-channel player anymore, as a client of its own.
 
-        Its group is removed from it once it is connected, also after a restart, until it confirms
-        once that it holds it no more. The speaker is never combined into that group again by
-        itself.
-
         :param client_id: The client id of the speaker.
-        :param group_id: The group id of the multi-channel player it belonged to.
+        :param group_id: The group id of the multi-channel player it belonged to. It is removed from
+            the speaker once it is connected, also after a restart, until the speaker confirms once
+            that it holds it no more, and the speaker is never combined into that group again by
+            itself. None leaves the speaker its group.
         """
         client = self.server_api.get_client(client_id)
-        # one that can store a group may not have answered a group sent to it yet, so only what
-        # one that can not reports counts as confirmed
-        confirmed = (
-            client is not None
-            and client.is_connected
-            and group_store(client) is None
-            and ((reported := reported_group(client)) is None or reported.id != group_id)
-        )
-        released = self._released_speakers.setdefault(client_id, {})
-        # the newest last, as the oldest goes first beyond the bound
-        released.pop(group_id, None)
-        released[group_id] = RELEASED_LET_GO if confirmed else RELEASED_TO_CLEAR
-        while len(released) > MAX_RELEASED_GROUPS:
-            del released[next(iter(released))]
-        self._store_released_speakers()
+        confirmed = False
+        if group_id is not None:
+            # one that can store a group may not have answered a group sent to it yet, so only
+            # what one that can not reports counts as confirmed
+            confirmed = (
+                client is not None
+                and client.is_connected
+                and group_store(client) is None
+                and ((reported := reported_group(client)) is None or reported.id != group_id)
+            )
+            released = self._released_speakers.setdefault(client_id, {})
+            # the newest last, as the oldest goes first beyond the bound
+            released.pop(group_id, None)
+            released[group_id] = RELEASED_LET_GO if confirmed else RELEASED_TO_CLEAR
+            while len(released) > MAX_RELEASED_GROUPS:
+                del released[next(iter(released))]
+            self._store_released_speakers()
         if client is None:
             return
-        if not confirmed:
+        if group_id is not None and not confirmed:
             self._send_group(client, None)
         await client.ungroup()
         if client.is_connected:
@@ -2590,18 +2614,20 @@ class SendspinProvider(AudioSourceMixin, PlayerProvider):
         Call it on a report of the client, and once the client reported its state on a new
         connection. A speaker let go of a set that still reports the group of that set gets it
         removed, until it reports no group or another one once; that group is left alone then,
-        also when another server stores it on the speaker again.
+        also when another server stores it on the speaker again. The speakers that report a
+        group they were never let go of are combined into its multi-channel player once they make
+        up a layout.
 
         :param client_id: The client id.
         """
         if (
             client_id in self._multi_channel_speakers
-            or (released := self._released_speakers.get(client_id)) is None
             or (client := self.server_api.get_client(client_id)) is None
             or not client.is_connected
         ):
             return
         reported = reported_group(client)
+        released = self._released_speakers.get(client_id, {})
         confirmed = [
             group_id
             for group_id, state in released.items()
@@ -2611,8 +2637,105 @@ class SendspinProvider(AudioSourceMixin, PlayerProvider):
             released[group_id] = RELEASED_LET_GO
         if confirmed:
             self._store_released_speakers()
-        if reported is not None and released.get(reported.id) == RELEASED_TO_CLEAR:
+        if reported is None:
+            return
+        if released.get(reported.id) == RELEASED_TO_CLEAR:
             self._send_group(client, None)
+        elif reported.id not in released:
+            self.mass.create_task(self._find_reported_set(reported.id))
+
+    def _look_for_set_of(self, client_id: str) -> None:
+        """Look for the multi-channel player of the group a connected client reports."""
+        if (
+            (client := self.server_api.get_client(client_id)) is not None
+            and client.is_connected
+            and (reported := reported_group(client)) is not None
+        ):
+            self.mass.create_task(self._find_reported_set(reported.id))
+
+    async def _find_reported_set(self, group_id: str) -> None:
+        """
+        Combine the connected speakers that report a group into the multi-channel player of it.
+
+        That happens only when every speaker that reports the group reports one channel, can go
+        up in a set and was not let go of that group, and their channels make up a layout, or
+        one with the speakers its player holds already.
+
+        :param group_id: The group id the speakers report.
+        """
+        protocol_id = f"{MULTI_CHANNEL_ID_PREFIX}{group_id}"
+        async with self._find_set_lock:
+            if self._unloading or group_id in self._failed_reported_groups:
+                return
+            # a speaker of another set that reports the group refuses to go up in it below
+            reported = {
+                client.client_id: group
+                for client in self.server_api.clients
+                if client.is_connected
+                and (group := reported_group(client)) is not None
+                and group.id == group_id
+                and self._multi_channel_speakers.get(client.client_id) != protocol_id
+            }
+            if (
+                not reported
+                or any(len(group.speakers) != 1 for group in reported.values())
+                or any(
+                    group_id in self._released_speakers.get(client_id, {}) for client_id in reported
+                )
+                or any(self._multi_channel_refusal(client_id) is not None for client_id in reported)
+            ):
+                return
+            channels = {
+                client_id: SpeakerChannel(group.speakers[0].channel)
+                for client_id, group in reported.items()
+            }
+            if self.mass.config.get_protocol_record(protocol_id) is not None:
+                await self._add_reported_speaker(protocol_id, channels)
+                return
+            if (layout := layout_of(channels.values())) is None:
+                return
+            speakers = dict(
+                sorted(channels.items(), key=lambda item: LAYOUT_CHANNELS[layout].index(item[1]))
+            )
+            names = [name for client_id in speakers if (name := reported[client_id].name)]
+            name = (
+                names[0]
+                if names
+                else " + ".join(
+                    cast("SendspinPlayer", self.get_protocol(client_id)).display_name
+                    for client_id in speakers
+                )
+            )
+            self.logger.info("Combining the speakers that report the multichannel group %s", name)
+            try:
+                await self.create_multi_channel_player(name, speakers, group_id=group_id)
+            except Exception as err:  # noqa: BLE001 - its speakers stay players of their own
+                self.logger.warning(
+                    "Could not combine the speakers that report the multichannel group %s: %s",
+                    name,
+                    err,
+                )
+
+    async def _add_reported_speaker(
+        self, protocol_id: str, channels: dict[str, SpeakerChannel]
+    ) -> None:
+        """
+        Add the speaker that reports the group of a multi-channel player to that player.
+
+        :param protocol_id: Id of the protocol of the multi-channel player.
+        :param channels: The channel of each speaker that reports the group and is no speaker
+            of that player.
+        """
+        if len(channels) != 1 or not isinstance(
+            self.get_protocol(protocol_id), SendspinMultiChannelPlayer
+        ):
+            return
+        ((client_id, channel),) = channels.items()
+        try:
+            await self.add_multi_channel_speaker(protocol_id, client_id, channel)
+        except InvalidDataError:
+            # its channel makes up no layout with the speakers of the player
+            return
 
     def _follow_reports_of(self, client_id: str) -> None:
         """Follow the groups a client reports, from its first state on and also without a protocol."""
