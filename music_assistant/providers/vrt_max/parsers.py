@@ -235,12 +235,24 @@ def station_matches_query(name: str, query: str) -> bool:
         if word and word not in _STATION_NOISE_WORDS
     ]
     if not wanted:
-        # a query of nothing but broadcaster words matches every station of ours
-        return bool(query.strip())
+        # nothing but broadcaster words, which every station of ours shares, so the
+        # written name is all there is left to go on
+        return query.strip().lower() in name.lower()
     tokens = station_search_tokens(name)
-    # a searched word is answered by the name a station carries or by any name it also
-    # goes by, so the abbreviation and the full brand reach each other both ways round
-    return all(frozenset(_STATION_SYNONYMS.get(word) or (word,)) <= tokens for word in wanted)
+
+    def matches(word: str) -> bool:
+        # a word matches what a station is called or any name it also goes by, so the
+        # abbreviation and the full brand reach each other both ways round. Matching on
+        # the start of a word keeps a half-typed name working while results update as
+        # the listener types.
+        if any(token.startswith(word) for token in tokens):
+            return True
+        synonyms = _STATION_SYNONYMS.get(word)
+        if synonyms is None:
+            return False
+        return all(any(token.startswith(synonym) for token in tokens) for synonym in synonyms)
+
+    return all(matches(word) for word in wanted)
 
 
 def _image_url(image: Any) -> str | None:

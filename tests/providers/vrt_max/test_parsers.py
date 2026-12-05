@@ -325,6 +325,21 @@ def test_station_matches_the_abbreviation_of_its_own_name() -> None:
     assert station_matches_query("StuBru Vuurland", "stubru vuurland")
 
 
+def test_station_matches_a_half_typed_name() -> None:
+    """Results update while the listener types, so a word is matched from its start."""
+    assert station_matches_query("Klara", "klar")
+    assert station_matches_query("Klara Continuo", "klara cont")
+    assert station_matches_query("Studio Brussel", "stu")
+    assert station_matches_query("StuBru Vuurland", "stu")
+
+
+def test_station_query_of_only_broadcaster_words_falls_back_to_the_name() -> None:
+    """Dropping those words would leave nothing to tell the stations apart."""
+    assert station_matches_query("VRT NWS", "vrt")
+    assert not station_matches_query("Radio 1", "vrt")
+    assert station_matches_query("Radio 1", "radio")
+
+
 def test_station_does_not_match_a_different_station() -> None:
     """A query naming another station must not drag in unrelated ones."""
     assert not station_matches_query("StuBru Vuurland", "Studio Brussel UNTZ")
