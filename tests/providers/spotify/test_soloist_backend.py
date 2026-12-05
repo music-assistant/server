@@ -404,6 +404,7 @@ def _live_run(
     run = _make_run(tmp_path, duration=duration, backend=backend)
     _swallow_tasks(run)
     run._started.set()
+    run._started_at = 0.0
     return run
 
 
@@ -591,6 +592,13 @@ async def test_a_stream_letting_go_frees_a_capture_waiting_on_its_cushion(tmp_pa
     assert run.release() is True
     assert await asyncio.wait_for(blocked, 2) is True
     _cancel_run_tasks(run)
+
+
+async def test_an_engine_that_owed_audio_is_not_kept_for_a_seek(tmp_path: Path) -> None:
+    """A seek after a stall gets a fresh run instead of the engine that stalled."""
+    run = _live_run(tmp_path)
+    run._stalled_for = soloist_backend._STUCK_ENGINE_S
+    assert run.release() is False
 
 
 async def test_a_failed_run_surfaces_its_error_to_the_stream(tmp_path: Path) -> None:
@@ -834,6 +842,15 @@ async def test_an_idle_report_before_the_item_started_is_no_end(tmp_path: Path) 
     assert run._engine_alive()
 
 
+@pytest.mark.parametrize("status", ["paused", "idle", "stopped"])
+async def test_a_report_of_the_item_at_rest_is_no_start(tmp_path: Path, status: str) -> None:
+    """Only the engine loading or playing its item starts the run."""
+    run = _make_run(tmp_path)
+    await run._handle_event(_playback_event(status, uri=TRACK_A))
+    assert not run.played
+    assert run._engine_alive()
+
+
 async def test_losing_the_device_mid_item_is_reported_as_a_takeover(tmp_path: Path) -> None:
     """Another player taking the account is what ends this item, and it must say so."""
     run = _live_run(tmp_path)
@@ -845,6 +862,7 @@ async def test_losing_the_device_mid_item_is_reported_as_a_takeover(tmp_path: Pa
 
 def _not_started(run: _SingleTrackRun) -> None:
     run._started.clear()
+    run._started_at = None
 
 
 def _engine_exited(run: _SingleTrackRun) -> None:
@@ -1662,7 +1680,8 @@ async def test_the_account_is_not_held_after(
         monkeypatch.setattr(soloist_backend, "_ACCOUNT_HELD_GRACE_S", 0.0)
     backend = _streamable_backend(tmp_path)
     run = _live_run(tmp_path, backend=backend)
-    run.stop = AsyncMock()  # type: ignore[method-assign]
+    # a teardown releases whatever waits on the run, its start included
+    run.stop = AsyncMock(side_effect=run._release_waiters)  # type: ignore[method-assign]
     if why == "lost_account":
         run.lost_account = True
     elif why == "never_played":

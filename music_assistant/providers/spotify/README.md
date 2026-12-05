@@ -95,9 +95,10 @@ audio prefs, wire models) is shared infrastructure owned by the Spotify Connect 
   (`_SEEK_GRACE_S`), its audio read and dropped. A new request for the same item within
   that time seeks the running engine over the WebSocket: sink suspended, FIFO drained,
   seek confirmed by a position report, sink resumed. Any other request, or none, stops
-  the daemon. A request that finds the engine gone (a resume after a pause, a seek the
-  engine would not take, a normalization switch that changed) gets a fresh run, which
-  seeks the same way before any audio is released.
+  the daemon, and an engine that owed audio for 5 s (`_STUCK_ENGINE_S`) is not kept at
+  all. A request that finds the engine gone (a resume after a pause, a seek the engine
+  would not take, a normalization switch that changed) gets a fresh run, which seeks the
+  same way before any audio is released.
 - **One stream slot**: a Spotify account supports a single active stream, and the run
   is it. A request for another item while a stream holds the run is reported as
   `ProviderStreamLimitError` capacity: a speculative prepare gives up softly (or waits

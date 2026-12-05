@@ -154,6 +154,9 @@ _EXTERNAL_PAUSE_GRACE_S: Final[float] = 2.0
 # How long a run whose stream ended mid-item keeps the engine for a seek or
 # restart of that item, which then needs no new run (and no new sign-in).
 _SEEK_GRACE_S: Final[float] = 2.0
+# An engine that owed its item audio for this long when the item's stream let go of it
+# is not kept for a seek: it may never send any again.
+_STUCK_ENGINE_S: Final[float] = 5.0
 # The engine reports that it is loading in its item's last seconds too (measured
 # about 2 s before the end), while the rest of the item still renders. This close
 # to its end the capture is the item's own audio, silence included.
@@ -791,7 +794,8 @@ class _SingleTrackRun:
     @property
     def played(self) -> bool:
         """Return whether the engine got to its item."""
-        return self._started.is_set()
+        # not the started event: a teardown sets that to release its waiters
+        return self._started_at is not None
 
     def suits_queue(self, queue_id: str | None) -> bool:
         """
@@ -911,6 +915,7 @@ class _SingleTrackRun:
             or self.media_key is None
             or self._error is not None
             or not self._engine_alive()
+            or self._stalled_for >= _STUCK_ENGINE_S
         ):
             return False
         # the cushion holds audio nobody will take anymore
@@ -1616,7 +1621,11 @@ class _SingleTrackRun:
             if data.volume is not None:
                 await self._pin_volume(data.volume)
             if data.item is not None and data.item.uri:
-                self._observe_item(data.item, exact=data.status == "playing")
+                self._observe_item(
+                    data.item,
+                    exact=data.status == "playing",
+                    starts=data.status in ("buffering", "playing"),
+                )
             if data.position is not None:
                 self._observe_position(data.position.position_ms)
             if data.status == "idle" and self._started.is_set():
@@ -1628,12 +1637,15 @@ class _SingleTrackRun:
             if self._engine_paused and not was_paused:
                 self._observe_external_pause()
 
-    def _observe_item(self, item: SoloistEntity, *, exact: bool = False) -> None:
+    def _observe_item(
+        self, item: SoloistEntity, *, exact: bool = False, starts: bool = True
+    ) -> None:
         """
         Record the engine reaching an item.
 
         :param item: The engine's description of the item.
         :param exact: Whether that description carries the item's exact length.
+        :param starts: Whether the report shows the engine loading or playing the item.
         """
         if item.uri != self.spotify_uri:
             if self._started.is_set() and not self._item_over:
@@ -1652,7 +1664,7 @@ class _SingleTrackRun:
         ):
             self._engine_duration_ms, self._length_exact = duration_ms, exact
             self._report_length()
-        if not self._started.is_set():
+        if starts and not self._started.is_set():
             self._started_at = asyncio.get_running_loop().time()
             self._started.set()
 
