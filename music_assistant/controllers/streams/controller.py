@@ -118,7 +118,6 @@ from music_assistant.controllers.streams.file_stream import (
     FILE_CODECS,
     FILE_MEDIA_TYPES,
     MAX_FILL_SECONDS,
-    MAX_MIXED_FILES_PER_PLAYER,
     SOURCE_LENGTH_WAIT,
     FileStream,
     declared_frames,
@@ -136,7 +135,11 @@ from music_assistant.controllers.streams.hls_stream import (
     encode_format_of,
     encoder_args,
 )
-from music_assistant.controllers.streams.kept_streams import KeptStreamKey, KeptStreams
+from music_assistant.controllers.streams.kept_streams import (
+    MAX_KEPT_MIXES_PER_PLAYER,
+    KeptStreamKey,
+    KeptStreams,
+)
 from music_assistant.controllers.streams.live_announcements import (
     LIVE_ANNOUNCEMENT_STREAM_PATH,
     LiveAnnouncementManager,
@@ -4857,7 +4860,7 @@ class StreamsController(CoreController):
         :param queue_item: The queue item.
         """
         returns_soon = queue.repeat_mode == RepeatMode.ONE or (
-            queue.repeat_mode == RepeatMode.ALL and queue.items <= MAX_MIXED_FILES_PER_PLAYER
+            queue.repeat_mode == RepeatMode.ALL and queue.items <= MAX_KEPT_MIXES_PER_PLAYER
         )
         return returns_soon and (
             self._fades_into_next_item(queue, queue_item)

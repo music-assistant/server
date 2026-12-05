@@ -7,16 +7,20 @@ other, each in a request of its own. Such a stream is kept here, a few per playe
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, NamedTuple, Protocol
+from typing import TYPE_CHECKING, Final, NamedTuple, Protocol
 
-from music_assistant.controllers.streams.file_stream import (
-    MAX_FILES_PER_PLAYER,
-    MAX_MIXED_FILES_PER_PLAYER,
-    FileStream,
-)
+from music_assistant.controllers.streams.file_stream import FileStream
 
 if TYPE_CHECKING:
     from music_assistant.controllers.streams.mixed_track import MixedTrack
+
+# The streams a player keeps of each kind (files, HLS streams, live HLS streams): the track
+# that plays and its neighbours.
+MAX_KEPT_STREAMS_PER_PLAYER: Final[int] = 3
+
+# The track that plays and the one after it: the files and HLS streams that keep the audio of
+# their mixes.
+MAX_KEPT_MIXES_PER_PLAYER: Final[int] = 2
 
 
 class KeptStreamKey(NamedTuple):
@@ -85,10 +89,10 @@ class KeptStreams[StreamT: KeptStream = FileStream]:
         # the track that plays has a request open, and keeps its stream
         unread = [known for known, other in streams.items() if not other.in_use]
         streams[key] = stream
-        for known in unread[: max(len(streams) - MAX_FILES_PER_PLAYER, 0)]:
+        for known in unread[: max(len(streams) - MAX_KEPT_STREAMS_PER_PLAYER, 0)]:
             streams.pop(known).close()
         # the audio of a mix is only kept for the track that plays and the one after it
-        for known in list(streams)[:-MAX_MIXED_FILES_PER_PLAYER]:
+        for known in list(streams)[:-MAX_KEPT_MIXES_PER_PLAYER]:
             if streams[known].mix is not None and known in unread:
                 streams.pop(known).close()
 
