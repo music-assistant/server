@@ -241,6 +241,8 @@ class _Rig:
             "_declared_length",
             "_send_file_part",
             "_encode_file",
+            "_part_audio_input",
+            "_player_encode",
         ):
             setattr(ctrl, name, MethodType(getattr(StreamsController, name), ctrl))
         ctrl.get_crossfade_mode.return_value = crossfade_mode

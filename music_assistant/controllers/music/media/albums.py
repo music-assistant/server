@@ -1101,6 +1101,8 @@ class AlbumsController(MediaControllerBase[Album]):
 
         A failing provider lookup leaves the listing incomplete, and is only raised when it
         leaves nothing to play; a source that is not loaded leaves it incomplete as well.
+        A library track without a copy on a streaming service yet is linked to the matching
+        track in that service's listing.
 
         :param library_album: The library album.
         :param allowed_providers: The provider instances the listing is limited to, if any.
@@ -1171,6 +1173,12 @@ class AlbumsController(MediaControllerBase[Album]):
             db_track.disc_number = source.disc_number
             db_track.disc_subtitle = source.disc_subtitle
             db_track.track_number = source.track_number
+        # a local server pushes its own track mappings when it syncs, so only a streaming
+        # service's listing links the library tracks to its copies
+        for served_by, provider_tracks in listings:
+            provider = self.mass.get_provider(served_by, provider_type=MusicProvider)
+            if provider is not None and provider.is_streaming_provider:
+                await self._link_provider_tracks(db_items, provider.domain, provider_tracks)
         assembled = album_listing(db_items, listings)
         # a reference to the album, which carries no user's favorite state
         album_mapping = ItemMapping.from_item(library_album)
@@ -1438,14 +1446,34 @@ class AlbumsController(MediaControllerBase[Album]):
                 err,
             )
             return
-        for db_track in db_tracks:
-            if any(
-                x.provider_domain == mapping.provider_domain for x in db_track.provider_mappings
-            ):
-                continue
-            if provider_track := _matching_provider_track(db_track, provider_tracks):
-                await self.mass.music.tracks.add_unclaimed_provider_mappings(
-                    db_track.item_id, provider_track.provider_mappings
+        await self._link_provider_tracks(db_tracks, mapping.provider_domain, provider_tracks)
+
+    async def _link_provider_tracks(
+        self, db_tracks: Sequence[Track], provider_domain: str, provider_tracks: Sequence[Track]
+    ) -> None:
+        """
+        Link each library track without a copy on a provider to the provider's track it is.
+
+        The links are stored and put on the given library tracks as well.
+
+        :param db_tracks: The album's library tracks.
+        :param provider_domain: The domain of the provider that lists the provider tracks.
+        :param provider_tracks: The provider's tracklist of the album.
+        """
+        links = [
+            (db_track, provider_track)
+            for db_track in db_tracks
+            if not any(x.provider_domain == provider_domain for x in db_track.provider_mappings)
+            and (provider_track := _matching_provider_track(db_track, provider_tracks)) is not None
+        ]
+        if not links:
+            return
+        async with self.mass.music.database.deferred_commit():
+            for db_track, provider_track in links:
+                db_track.provider_mappings.update(
+                    await self.mass.music.tracks.add_unclaimed_provider_mappings(
+                        db_track.item_id, provider_track.provider_mappings
+                    )
                 )
 
     def _library_match_names(self, item: Album | ItemMapping) -> list[str]:

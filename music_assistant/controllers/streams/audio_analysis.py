@@ -121,7 +121,7 @@ _CANDIDATE_KEYS_BATCH_SIZE = 5000
 _AUDIO_METADATA_BATCH_SIZE = 500
 # Items a provider or media type estimate of the loudness needs in its sample.
 RELATED_LOUDNESS_MIN_MEASUREMENTS = 20
-# Joined analysis rows the estimate from related items reads at most (about three per item).
+# Joined analysis rows the estimate from related items reads at most (up to two per item).
 RELATED_LOUDNESS_MAX_ROWS = 200
 # Relation rows the estimate walks at most: many played items have no value, and a provider
 # or media type has a relation row for every item played from it.
@@ -745,10 +745,9 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
             raise ValueError(
                 f"audio analysis for {item_id} contains a non-finite value in {field_name}"
             )
-        provider = self.mass.get_provider(provider_instance_id_or_domain)
-        if not isinstance(provider, MusicProvider):
+        prov_key = self._analysis_provider_key(provider_instance_id_or_domain)
+        if prov_key is None:
             return
-        prov_key = provider.domain if provider.is_streaming_provider else provider.instance_id
         header, payload = encode(analysis)
         await self.database.insert_or_replace(
             AA_TABLE_ANALYSIS,
@@ -794,14 +793,13 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
         :param media_type: The media type of the item.
         """
         self._require_database()
-        provider = self.mass.get_provider(provider_instance_id_or_domain)
-        if not isinstance(provider, MusicProvider):
+        prov_key = self._analysis_provider_key(provider_instance_id_or_domain)
+        if prov_key is None:
             self.logger.debug(
                 "Skipping failure record for %s: not a loaded music provider",
                 provider_instance_id_or_domain,
             )
             return
-        prov_key = provider.domain if provider.is_streaming_provider else provider.instance_id
         await self.database.insert_or_replace(
             AA_TABLE_FAILURES,
             {
@@ -833,14 +831,13 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
         :param media_type: The media type of the item.
         """
         self._require_database()
-        provider = self.mass.get_provider(provider_instance_id_or_domain)
-        if not isinstance(provider, MusicProvider):
+        prov_key = self._analysis_provider_key(provider_instance_id_or_domain)
+        if prov_key is None:
             self.logger.debug(
                 "Skipping failure clear for %s: not a loaded music provider",
                 provider_instance_id_or_domain,
             )
             return
-        prov_key = provider.domain if provider.is_streaming_provider else provider.instance_id
         await self.database.delete(
             AA_TABLE_FAILURES,
             {
@@ -1317,12 +1314,9 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
             return []
         if not track_item_ids:
             return []
-        provider = self.mass.get_provider(
-            provider_instance_id_or_domain, provider_type=MusicProvider
-        )
-        if provider is None:
+        prov_key = self._analysis_provider_key(provider_instance_id_or_domain)
+        if prov_key is None:
             return []
-        prov_key = provider.domain if provider.is_streaming_provider else provider.instance_id
 
         placeholders = ",".join(f":id{i}" for i in range(len(track_item_ids)))
         params: dict[str, Any] = {f"id{i}": tid for i, tid in enumerate(track_item_ids)}
@@ -1367,10 +1361,9 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
         :param media_type: The media type of the item.
         """
         self._require_database()
-        provider = self.mass.get_provider(provider_instance_id_or_domain)
-        if not isinstance(provider, MusicProvider):
+        prov_key = self._analysis_provider_key(provider_instance_id_or_domain)
+        if prov_key is None:
             return None
-        prov_key = provider.domain if provider.is_streaming_provider else provider.instance_id
         rows = await self.database.get_rows_from_query(
             f"SELECT analysis_version FROM {AA_TABLE_ANALYSIS} "
             "WHERE item_id = :item_id AND provider = :provider "

@@ -14,12 +14,13 @@ from music_assistant_models.enums import ContentType, MediaType
 from music_assistant_models.player import PlayerMedia
 
 from music_assistant.controllers.streams.constants import PacingProfile
-from music_assistant.controllers.streams.controller import StreamsController
+from music_assistant.controllers.streams.controller import AudioSourceStream, StreamsController
 from music_assistant.controllers.streams.file_stream import FileKey, FileStreams
 from music_assistant.controllers.streams.live_hls_stream import LiveHlsStream
 from music_assistant.helpers.ffmpeg import check_ffmpeg_version
 from music_assistant.models.media_capabilities import AudioSourceMixin, AudioSourceRefusedError
 from music_assistant.models.player_protocol import Delivery, PlayableFormat
+from music_assistant.providers.bluesound.player import BluesoundPlayer
 from tests.controllers.streams.test_file_stream_route import (
     BASE_URL,
     ITEM_ID,
@@ -32,6 +33,7 @@ from tests.controllers.streams.test_file_stream_route import (
     _tone,
 )
 from tests.controllers.streams.test_hls_route import FLAC_16, _bind_hls, _body, _decode
+from tests.models.test_player_offered_formats import EVERY_OPTION, _protocol
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
@@ -442,6 +444,49 @@ async def test_a_live_source_goes_out_as_a_live_stream_with_a_window(
     source_stream.aclose.assert_awaited()
 
 
+async def test_a_live_source_counts_once_as_an_output_stream(live_rig: _LiveRig) -> None:
+    """A live source that goes out as a live stream is one output stream while it runs."""
+    rig = live_rig
+    stream_session_id = "source-stream"
+    session = MagicMock(
+        playback_session_id=SOURCE_SESSION_ID,
+        stream_session_id=stream_session_id,
+        player_id=SOURCE_PLAYER_ID,
+        source_id="line_in",
+    )
+    rig.ctrl.mass.players.get_audio_source_session.return_value = session
+    rig.ctrl._resolve_audio_source_request.return_value = (session, rig.rig.player, MagicMock())
+    rig.ctrl._audio_source_formats = AsyncMock(return_value=(PCM_16, FLAC_16))
+    rig.ctrl._close_audio_source = AsyncMock()
+    rig.rig.player.live_stream_head_start.return_value = 0
+    source_ended = asyncio.Event()
+
+    async def _source(**kwargs: Any) -> AsyncGenerator[bytes]:
+        async for chunk in rig.rig.buffer.get_stream(
+            output_format=kwargs["pcm_format"], seek_position_ms=0, exact_seek=True
+        ):
+            yield chunk
+        # a live source runs on until it is stopped
+        await source_ended.wait()
+
+    rig.ctrl.audio.get_audio_source_stream = MagicMock(side_effect=_source)
+    rig.ctrl._open_audio_source_stream = AsyncMock(
+        return_value=AudioSourceStream(
+            rig.ctrl, session, MagicMock(), MagicMock(), SOURCE_SESSION_ID, stream_session_id
+        )
+    )
+    request = _part_request(
+        "source", "index.m3u8", session_id=SOURCE_SESSION_ID, source_player_id=SOURCE_PLAYER_ID
+    )
+
+    await StreamsController.serve_audio_source_stream(rig.ctrl, request)
+
+    assert rig.ctrl._active_output_streams == 1
+    source_ended.set()
+    await rig.release()
+    assert rig.ctrl._active_output_streams == 0
+
+
 async def test_the_first_request_settles_whether_an_item_goes_out_with_its_length(
     live_rig: _LiveRig,
 ) -> None:
@@ -511,3 +556,35 @@ async def test_a_player_that_takes_flac_as_a_stream_too_gets_no_live_hls() -> No
     assert await rig.ctrl.resolve_stream_url(PLAYER_ID, media) == (
         f"{BASE_URL}/flow/{SESSION_ID}/{QUEUE_ID}/{ITEM_ID}/{PLAYER_ID}.flac"
     )
+
+
+async def test_a_bluesound_player_gets_a_track_as_hls_and_the_rest_as_a_stream() -> None:
+    """BluOS plays a VOD playlist itself, but can not play a live one."""
+    rig = await _live_rig(5, 5)
+    player = rig.rig.player
+    player.playable_formats = _protocol(BluesoundPlayer, {}, EVERY_OPTION).playable_formats
+    item_url = f"{BASE_URL}/single/{SESSION_ID}/{QUEUE_ID}/{ITEM_ID}/{PLAYER_ID}.flac"
+    track = PlayerMedia(
+        uri="library://track/1",
+        media_type=MediaType.TRACK,
+        queue_item_id=ITEM_ID,
+        queue_session_id=SESSION_ID,
+        source_id=QUEUE_ID,
+    )
+    radio = PlayerMedia(
+        uri="radio://1",
+        media_type=MediaType.RADIO,
+        queue_item_id=ITEM_ID,
+        queue_session_id=SESSION_ID,
+        source_id=QUEUE_ID,
+    )
+
+    assert not rig.ctrl._streams_as_hls(player, ContentType.FLAC)
+    assert rig.ctrl.item_delivery(player, rig.rig.queue_item, ContentType.FLAC) == Delivery.HLS
+    assert await rig.ctrl.resolve_stream_url(PLAYER_ID, track) == f"{item_url}/index.m3u8"
+    player.flow_mode = True
+    assert await rig.ctrl.resolve_stream_url(PLAYER_ID, track) == (
+        f"{BASE_URL}/flow/{SESSION_ID}/{QUEUE_ID}/{ITEM_ID}/{PLAYER_ID}.flac"
+    )
+    rig.rig.queue_item.media_item = MagicMock(media_type=MediaType.RADIO)
+    assert await rig.ctrl.resolve_stream_url(PLAYER_ID, radio) == item_url

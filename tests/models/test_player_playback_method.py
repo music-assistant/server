@@ -417,6 +417,18 @@ def test_a_stored_method_falls_back_on_a_protocol_that_cannot_do_it() -> None:
     assert protocol.flow_mode is True
 
 
+def test_flow_mode_follows_a_change_of_the_features() -> None:
+    """A protocol that gains the queue feature leaves flow mode at the next state update."""
+    protocol = _protocol(PlayerProtocol, "player_queue", NO_QUEUE_FEATURES)
+    assert protocol.flow_mode is True
+
+    protocol._attr_supported_features = set(QUEUE_FEATURES)
+    protocol.invalidate_cache()
+
+    assert protocol.playback_method is PlaybackMethod.PLAYER_QUEUE
+    assert protocol.flow_mode is False
+
+
 @pytest.mark.parametrize(
     ("stored", "flow_mode"),
     [("continuous", True), ("player_queue", False), (None, False), ("track_by_track", False)],
@@ -550,6 +562,18 @@ def test_nothing_plays_differently_after_the_upgrade(
 def test_a_sync_group_follows_its_leader(leader_flow_mode: bool, flow_mode: bool) -> None:
     """A sync group shows no playback method and plays in flow mode as its leader does."""
     assert _sync_group(leader_flow_mode).flow_mode is flow_mode
+
+
+def test_a_sync_group_follows_a_new_leader() -> None:
+    """A sync group that gets a leader in flow mode plays in flow mode from the next state update."""
+    group = _sync_group(None)
+    assert group.flow_mode is False
+
+    group.sync_leader = MagicMock(flow_mode=True)
+    group.invalidate_cache()
+
+    assert group.playback_method is PlaybackMethod.CONTINUOUS
+    assert group.flow_mode is True
 
 
 def _names_defined_by(node: ast.stmt) -> set[str]:

@@ -16,6 +16,7 @@ run's teardown is under test.
 from __future__ import annotations
 
 import asyncio
+import itertools
 import sys
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from pathlib import Path
@@ -36,8 +37,11 @@ from music_assistant.providers.spotify.backends import StreamSupersededError
 from music_assistant.providers.spotify.backends import soloist as soloist_backend
 from music_assistant.providers.spotify.backends.soloist import (
     _BYTES_PER_SECOND,
+    _CATCH_UP_RATE,
+    _EXCESS_LEAD_S,
     _FEED_LEAD_S,
     _FRAME_BYTES,
+    _MAX_LEAD_S,
     _MAX_LEAD_TRIM_S,
     _MAX_SWITCH_TRIM_S,
     _PACE_BURST_S,
@@ -670,6 +674,20 @@ async def test_a_full_cushion_pauses_the_engine(tmp_path: Path) -> None:
     sink.resume.assert_awaited()
 
 
+async def test_room_in_the_cushion_gives_a_loading_engine_the_sink_back(tmp_path: Path) -> None:
+    """Spotify only plays what it loaded once the sink takes it again."""
+    run = _make_run(tmp_path)
+    item = run.current_item
+    while not item.chunks.full():
+        item.chunks.put_nowait(b"\x01")
+    blocked = asyncio.ensure_future(run._hand_over(item, b"\x02"))
+    await asyncio.sleep(0.01)
+    run._engine_buffering = True
+    item.chunks.get_nowait()
+    assert await blocked is True
+    _sink(run).resume.assert_awaited()
+
+
 async def test_a_full_cushion_still_ends_the_stream(tmp_path: Path) -> None:
     """The end of delivery survives a cushion with no room left for the sentinel."""
     # no duration: this covers the cushion, not how much audio arrived
@@ -872,6 +890,21 @@ async def test_the_own_item_report_starts_the_run_and_refines_the_duration(
     assert item.started.is_set()
     assert item.engine_duration_ms == 179_000
     assert item.length_ms == 179_000
+
+
+async def test_a_fresh_run_starts_on_a_buffering_report_of_its_item(tmp_path: Path) -> None:
+    """An engine that restored the requested track only reports loading it, no track change."""
+    run = _make_run(tmp_path)
+    _swallow_tasks(run)
+    item = run.current_item
+    # the account's own track restored before the play command lands
+    await run._handle_event(_playback_event("buffering", uri=TRACK_A))
+    assert not item.started.is_set()
+    run._play_sent = True
+    await run._handle_event(_playback_event("paused", uri=TRACK_A))
+    assert not item.started.is_set()
+    await run._handle_event(_playback_event("buffering", uri=TRACK_A))
+    assert item.started.is_set()
 
 
 def test_a_seek_is_confirmed_only_near_its_target(tmp_path: Path) -> None:
@@ -2618,6 +2651,40 @@ async def test_a_jump_elsewhere_consumes_the_fed_item_first(tmp_path: Path) -> N
     assert item.spotify_uri == TRACK_C
 
 
+async def test_an_engine_loading_the_item_it_moved_to_keeps_the_sink(tmp_path: Path) -> None:
+    """Spotify only starts playing the new track once the sink takes its audio."""
+    run = _live_run(tmp_path)
+    await run._handle_event(_playback_event("playing", uri=TRACK_A))
+    client = _client(run)
+    client.play.side_effect = lambda uri, **_: run._observe_engine_item(uri, announced=True)
+    await run.move_to(TRACK_B, 0, _streamdetails_for(uri=TRACK_B))
+    sink = _sink(run)
+    sink.suspend.reset_mock()
+    await run._handle_event(_playback_event("buffering", uri=TRACK_B))
+    assert run._sink_running is True
+    sink.suspend.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("hold", "resumes"), [("none", True), ("cushion_full", False), ("released", False)]
+)
+async def test_an_engine_loading_for_a_stream_with_room_resumes_the_sink(
+    tmp_path: Path, hold: str, resumes: bool
+) -> None:
+    """A loading engine gets the sink back only while a stream waits on it with room to spare."""
+    run = _live_run(tmp_path)
+    item = run.current_item
+    await run._handle_event(_playback_event("paused", uri=TRACK_A, position_ms=60_000))
+    assert run._sink_running is False
+    if hold == "cushion_full":
+        while not item.chunks.full():
+            item.chunks.put_nowait(b"\x01")
+    elif hold == "released":
+        item.streaming = False
+    await run._handle_event(_playback_event("buffering", uri=TRACK_A))
+    assert run._sink_running is resumes
+
+
 async def test_a_skip_to_the_fed_item_only_skips(tmp_path: Path) -> None:
     """The item queued on the engine is reached by skipping to it, not by playing it afresh."""
     run = _live_run(tmp_path)
@@ -3333,12 +3400,80 @@ async def test_an_engine_that_stops_sending_audio_fails_the_run(
     assert run._error == "Spotify stopped sending audio"
 
 
+async def test_only_padding_from_a_loading_engine_still_fails_the_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A running sink pads a loading engine that never recovers: that is no audio either."""
+    _shorten_stall_timeout(monkeypatch)
+    # several reads of padding, so it has to add up
+    monkeypatch.setattr(soloist_backend, "_STALL_TIMEOUT_S", 0.3)
+    run = _live_run(tmp_path)
+    run._reader = reader = asyncio.StreamReader()
+    await run._handle_event(_playback_event("buffering", uri=TRACK_A))
+    reader.feed_data(_silence(2.0))
+    async with asyncio.timeout(5):
+        await run._read_capture()
+    assert run._error == "Spotify stopped sending audio"
+    assert run._raw_total > _READ_CHUNK_SIZE
+    # it failed on the padding itself, not once the pipe ran dry
+    assert await asyncio.wait_for(reader.read(1), 0.1)
+
+
+async def test_padding_while_the_engine_loads_is_not_the_items_audio(tmp_path: Path) -> None:
+    """The zeros a running sink renders while Spotify loads more never reach the item."""
+    run = _live_run(tmp_path)
+    run._reader = reader = asyncio.StreamReader()
+    item = run.current_item
+    await run._handle_event(_playback_event("buffering", uri=TRACK_A))
+    # not a whole number of frames: what is left of the last one stays on the grid
+    reader.feed_data(_silence(0.05) + b"\x00" * 3)
+    reading = asyncio.ensure_future(run._read_capture())
+    await asyncio.sleep(0.05)
+    assert item.raw_read == 3
+    await run._handle_event(_playback_event("playing", uri=TRACK_A))
+    reader.feed_data(b"\x00" * 5 + _audio(0.25))
+    await asyncio.sleep(0.05)
+    assert _cushioned(item) == _audio(0.25)
+    run._stopped = True
+    await asyncio.wait_for(reading, 2)
+
+
+@pytest.mark.parametrize("fed", [True, False])
+async def test_the_silent_end_of_an_item_the_engine_left_is_no_padding(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fed: bool
+) -> None:
+    """What the FIFO still holds of the item the engine moved on from is that item's own."""
+    run = _live_run(tmp_path)
+    run._reader = reader = asyncio.StreamReader()
+    outgoing = run.current_item
+    if fed:
+        await _feed(run)
+    await _capture(run, _audio(1.5))
+    # the engine renders ahead of the capture: the FIFO holds the item's silent end
+    monkeypatch.setattr(soloist_backend, "_unread_fifo_bytes", lambda _: len(_silence(0.2)))
+    await run._handle_event(_queue_event())
+    # Spotify loads the fed item, or one it wandered on to by itself
+    await run._handle_event(_playback_event("buffering", uri=TRACK_B if fed else TRACK_C))
+    assert outgoing.ended
+    upcoming = _upcoming(run)
+    reader.feed_data(_silence(0.2) + _audio(0.5, 2))
+    reading = asyncio.ensure_future(run._read_capture())
+    await asyncio.sleep(0.05)
+    assert _cushioned(outgoing) == _audio(1.5) + _silence(0.2)
+    if fed:
+        assert upcoming is not None
+        assert _cushioned(upcoming) == _audio(0.5, 2)
+    run._stopped = True
+    await asyncio.wait_for(reading, 2)
+
+
 @pytest.mark.parametrize("hold", ["paused", "cushion_full", "released", "moving"])
 async def test_a_sink_held_on_purpose_is_no_stall(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, hold: str
 ) -> None:
     """A suspension of our own may outlast the stall timeout: the consumer can stop for minutes."""
     _shorten_stall_timeout(monkeypatch)
+    monkeypatch.setattr(soloist_backend, "_STUCK_ENGINE_S", 0.05)
     run = _live_run(tmp_path)
     run._reader = asyncio.StreamReader()
     item = run.current_item
@@ -3349,13 +3484,20 @@ async def test_a_sink_held_on_purpose_is_no_stall(
     if hold == "cushion_full":
         while not item.chunks.full():
             item.chunks.put_nowait(b"\x01")
+        # a full cushion suspends the sink at the next hand-over
+        await run._set_sink(running=False)
     elif hold == "released":
         item.streaming = False
+        # a release holds the engine where it is
+        await run._set_sink(running=False)
     elif hold == "moving":
         run._moving = True
     reading = asyncio.ensure_future(run._read_capture())
     await asyncio.sleep(0.2)
     assert run._error is None
+    # nor does the stream letting go then drop the engine
+    await run.release(item)
+    assert not run.stopped
     run._stopped = True
     await asyncio.wait_for(reading, 1)
     for task in run._tasks:
@@ -3554,7 +3696,10 @@ class _VirtualFifo:
     """
 
     def __init__(
-        self, run: _EngineRun, monkeypatch: pytest.MonkeyPatch, rate: float | None = None
+        self,
+        run: _EngineRun,
+        monkeypatch: pytest.MonkeyPatch,
+        rate: float | None = None,
     ) -> None:
         """
         Have the run's capture read this FIFO and pace itself on its clock.
@@ -3566,6 +3711,8 @@ class _VirtualFifo:
         self.run = run
         self.rate = rate
         self.now = 0.0
+        # the audio the consumer took from the current item's cushion
+        self.delivered = bytearray()
         # when the capture got to read again after a stalled loop or a held cushion
         self.resumed_at = 0.0
         self.reads: list[tuple[float, int]] = []
@@ -3575,11 +3722,16 @@ class _VirtualFifo:
         self._stall: tuple[float, float] | None = None
         self._hold: tuple[float, float] | None = None
         self._release: asyncio.Future[None] | None = None
+        self._padding_until = 0.0
         run._reader = cast("asyncio.StreamReader", self)
         monkeypatch.setattr(asyncio.get_running_loop(), "time", self.time)
         monkeypatch.setattr(
             "music_assistant.providers.spotify.backends.soloist.asyncio.sleep", self.sleep
         )
+
+    def pad_until(self, at: float) -> None:
+        """Have the sink render only padding until the given time, as while the engine loads."""
+        self._padding_until = at
 
     def stall_loop(self, at: float, seconds: float) -> None:
         """Stall the event loop once the given time is reached, with audio waiting in the FIFO."""
@@ -3630,10 +3782,11 @@ class _VirtualFifo:
             self._hold = None
         else:
             while not chunks.empty():
-                chunks.get_nowait()
+                if (chunk := chunks.get_nowait()) is not None:
+                    self.delivered.extend(chunk)
         self._total += size
         self.reads.append((self.now, size))
-        return b"\x01" * size
+        return (b"\x00" if self.now < self._padding_until else b"\x01") * size
 
     async def _take_audio_after(self, seconds: float) -> None:
         """Make room in the cushion again once the capture has waited the given time on it."""
@@ -3670,6 +3823,123 @@ async def test_a_capture_behind_its_pace_never_waits_on_it(
     assert fifo.read_s(0.0, 120.0) == pytest.approx(120.0 * 1.08, abs=_CHUNK_S)
 
 
+async def test_the_capture_reads_at_realtime_while_far_enough_ahead_of_its_reader(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Past the lead limit the engine keeps pace with its reader, and below it banks again."""
+    run = _live_run(tmp_path)
+    fifo = _VirtualFifo(run, monkeypatch)
+
+    class _Buffer:
+        @property
+        def seconds_ahead(self) -> float:
+            # the reader falls behind from 5 s on, and catches up again at 15 s
+            return _MAX_LEAD_S if 5.0 <= fifo.now < 15.0 else 0.0
+
+    run.current_item.streamdetails = cast("StreamDetails", SimpleNamespace(buffer=_Buffer()))
+    await fifo.read_until(25.0)
+    assert fifo.read_s(7.0, 15.0) == pytest.approx(8.0, abs=2 * _CHUNK_S)
+    # without the burst of a fresh start
+    assert fifo.read_s(15.0, 16.0) == pytest.approx(_PACE_RATE, abs=2 * _CHUNK_S)
+    assert fifo.read_s(17.0, 25.0) == pytest.approx(8.0 * _PACE_RATE, abs=2 * _CHUNK_S)
+
+
+async def test_the_lead_counts_what_the_item_before_still_holds_for_its_reader(
+    tmp_path: Path,
+) -> None:
+    """The item the capture moved on from adds what its reader has not reached yet."""
+    run = _live_run(tmp_path)
+    outgoing, upcoming = await _cross_fed_boundary(run)
+    outgoing.streamdetails = _ahead(_MAX_LEAD_S - 20)
+    upcoming.streamdetails = _ahead(19)
+    assert run._pace_rate() == _PACE_RATE
+    upcoming.streamdetails = _ahead(20)
+    assert run._pace_rate() == 1.0
+
+
+def _ahead(seconds: float, *, read: bool = True) -> StreamDetails:
+    """
+    Return details whose buffer holds the given seconds beyond what its reader asked for.
+
+    :param seconds: The seconds the buffer holds beyond its reader.
+    :param read: Whether a stream still reads the buffer.
+    """
+    buffer = SimpleNamespace(seconds_ahead=seconds, has_readers=read)
+    return cast("StreamDetails", SimpleNamespace(buffer=buffer))
+
+
+def _leads(fifo: _VirtualFifo, *steps: tuple[float, float]) -> StreamDetails:
+    """Return details whose buffer is ahead of its reader by the lead of the last step reached."""
+
+    class _Buffer:
+        has_readers = True
+
+        @property
+        def seconds_ahead(self) -> float:
+            return next(lead for at, lead in reversed(steps) if fifo.now >= at)
+
+    return cast("StreamDetails", SimpleNamespace(buffer=_Buffer()))
+
+
+# the reader stalls at 5 s, and from 40 s on catches up to the lead limit by 45 s
+_STALLED_READER = (
+    (0.0, _MAX_LEAD_S),
+    (5.0, _EXCESS_LEAD_S + 1),
+    (40.0, _MAX_LEAD_S + 1),
+    (45.0, _MAX_LEAD_S),
+)
+
+
+async def test_an_excess_lead_slows_the_capture_until_it_is_back_at_the_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A reader far behind is let catch up, and once it is back at the limit the pace returns."""
+    run = _live_run(tmp_path)
+    fifo = _VirtualFifo(run, monkeypatch)
+    run.current_item.streamdetails = _leads(fifo, *_STALLED_READER)
+    await fifo.read_until(50.0)
+    assert fifo.read_s(6.0, 45.0) == pytest.approx(39.0 * _CATCH_UP_RATE, abs=2 * _CHUNK_S)
+    assert fifo.read_s(46.0, 50.0) == pytest.approx(4.0, abs=2 * _CHUNK_S)
+
+
+async def test_a_lead_short_of_the_excess_only_keeps_pace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Between the limit and the excess the engine keeps pace with its reader."""
+    run = _live_run(tmp_path)
+    fifo = _VirtualFifo(run, monkeypatch)
+    run.current_item.streamdetails = _leads(fifo, (0.0, _MAX_LEAD_S + 1), (5.0, _EXCESS_LEAD_S))
+    await fifo.read_until(20.0)
+    assert fifo.read_s(5.0, 20.0) == pytest.approx(15.0, abs=2 * _CHUNK_S)
+
+
+async def test_the_item_gets_its_audio_without_a_gap_while_its_readers_catch_up(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The streams core gives up on a source that goes quiet, so the catch-up never stops reading."""
+    run = _live_run(tmp_path)
+    fifo = _VirtualFifo(run, monkeypatch)
+    run.current_item.streamdetails = _leads(fifo, *_STALLED_READER)
+    await fifo.read_until(50.0)
+    read = sum(size for _, size in fifo.reads)
+    assert bytes(fifo.delivered) + _cushioned(run.current_item) == b"\x01" * read
+    read_at = [at for at, _ in fifo.reads]
+    longest_wait = max(later - earlier for earlier, later in itertools.pairwise(read_at))
+    assert longest_wait == pytest.approx(_CHUNK_S / _CATCH_UP_RATE, abs=0.01)
+
+
+async def test_a_skipped_item_before_no_longer_counts_towards_the_lead(tmp_path: Path) -> None:
+    """What the item before still holds only counts while a stream still reads it."""
+    run = _live_run(tmp_path)
+    outgoing, upcoming = await _cross_fed_boundary(run)
+    outgoing.streamdetails = _ahead(_EXCESS_LEAD_S - 5)
+    upcoming.streamdetails = _ahead(10)
+    assert run._pace_rate() == _CATCH_UP_RATE
+    # the queue skipped to the current item
+    outgoing.streamdetails = _ahead(_EXCESS_LEAD_S - 5, read=False)
+    assert run._pace_rate() == _PACE_RATE
+
+
 @pytest.mark.parametrize("gap", ["stalled_loop", "full_cushion"])
 async def test_time_the_capture_could_not_read_is_not_made_up(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, gap: str
@@ -3690,3 +3960,47 @@ async def test_time_the_capture_could_not_read_is_not_made_up(
     assert fifo.read_s(fifo.resumed_at, fifo.resumed_at + 1.0) == pytest.approx(
         (_PACE_BURST_S + 1.0) * _PACE_RATE, abs=2 * _CHUNK_S
     )
+
+
+async def test_padding_leaves_the_burst_of_a_start_to_the_audio_after_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The padding of a loading engine is read at the pace, and its audio then gets the burst."""
+    run = _live_run(tmp_path)
+    await run._handle_event(_playback_event("buffering", uri=TRACK_A))
+    fifo = _VirtualFifo(run, monkeypatch)
+    fifo.pad_until(2.0)
+    await fifo.read_until(3.0)
+    assert fifo.read_s(0.0, 2.0) == pytest.approx(2.0 * _PACE_RATE, abs=_CHUNK_S)
+    assert fifo.read_s(2.0, 3.0) == pytest.approx(
+        (_PACE_BURST_S + 1.0) * _PACE_RATE, abs=2 * _CHUNK_S
+    )
+
+
+@pytest.mark.parametrize(
+    ("loading_s", "stops"),
+    [
+        # the owed audio adds up at the pace, not at the burst of a start
+        (soloist_backend._STUCK_ENGINE_S - 1, False),
+        (soloist_backend._STUCK_ENGINE_S, True),
+    ],
+)
+async def test_a_stream_letting_go_of_a_stalled_engine_drops_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, loading_s: float, stops: bool
+) -> None:
+    """An engine that owed its item audio for long is not kept for the next request."""
+    run = _live_run(tmp_path)
+    await run._handle_event(_playback_event("buffering", uri=TRACK_A))
+    fifo = _VirtualFifo(run, monkeypatch)
+    # the engine never gets past loading
+    fifo.pad_until(60.0)
+    reading = asyncio.ensure_future(fifo.read_until(60.0))
+    while fifo.now < loading_s and not reading.done():
+        await _real_sleep(0)
+    await run.release(run.current_item)
+    assert run.stopped is stops
+    assert (_idle_watch(run) is not None) is not stops
+    run._stopped = True
+    await reading
+    for task in run._tasks:
+        task.cancel()

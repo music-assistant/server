@@ -250,17 +250,20 @@ class StateInputs:
     :param session: Live audio source playing on the player.
     :param session_image_url: Url of the image of that audio source. Only given where
         it counts: for a source that reports no image of what it is playing.
+    :param session_owner_name: Name of the player that audio source is shown with: the
+        player it belongs to, unless that is this player or only an input. None for none.
     :param followed_sessions: Live audio sources playing on the players it can follow:
         the group players and the player it is synced to, by the id of the player each
         plays on.
-    :param followed_source_names: Names of the sources of those sessions as shown on
-        the player, by the same id.
+    :param followed_owner_names: Names of the players the sources of those sessions are
+        shown with on the player, by the same id. Absent where a source shows with none.
     :param standing_sources: Audio sources bound to the player, selectable without a
         session being active.
     :param input_sources: Audio sources that are inputs of the player's own device,
         selectable without a session being active.
-    :param source_names: Names of the standing sources, the inputs and the source of its
-        own session as shown on the player, by uri.
+    :param source_owner_ids: Ids of the players the standing sources, the inputs and the
+        source of its own session are shown with on the player, by uri. Absent where a
+        source shows with none.
     """
 
     player_id: str
@@ -318,11 +321,12 @@ class StateInputs:
     mass_sources: frozenset[str]
     session: AudioSourceSession | None
     session_image_url: str | None
+    session_owner_name: str | None
     followed_sessions: Mapping[str, AudioSourceSession]
-    followed_source_names: Mapping[str, str]
+    followed_owner_names: Mapping[str, str]
     standing_sources: tuple[AudioSource, ...]
     input_sources: tuple[AudioSource, ...]
-    source_names: Mapping[str, str]
+    source_owner_ids: Mapping[str, str]
 
 
 @dataclass(slots=True, kw_only=True)
@@ -966,9 +970,10 @@ def _source_list(
         sources.append(
             PlayerSource(
                 id=source_uri,
-                name=inputs.source_names.get(source_uri, session.source.name),
+                name=session.source.name,
                 passive=not session.source.can_initiate,
                 is_input=source_uri in input_uris,
+                owner_player_id=inputs.source_owner_ids.get(source_uri),
                 can_play_pause=session.source.can_play_pause,
                 can_seek=session.source.can_seek,
                 can_next_previous=session.source.can_next_previous,
@@ -999,9 +1004,10 @@ def _source_list(
         sources.append(
             PlayerSource(
                 id=uri,
-                name=inputs.source_names.get(uri, source.name),
+                name=source.name,
                 passive=not source.can_initiate,
                 is_input=uri in input_uris,
+                owner_player_id=inputs.source_owner_ids.get(uri),
                 can_play_pause=source.can_play_pause,
                 can_seek=source.can_seek,
                 can_next_previous=source.can_next_previous,
@@ -1278,8 +1284,8 @@ def _session_media(
     """
     Describe what a live external source is playing on the player.
 
-    Falls back to the source's own name (as shown on the player) and artwork for the
-    parts it has not reported, so a source that reports nothing still shows as itself
+    Falls back to the source's own name, the player it is shown with and its artwork for
+    the parts it has not reported, so a source that reports nothing still shows as itself
     rather than as an empty player.
 
     :param session: The live source session on the player.
@@ -1288,12 +1294,11 @@ def _session_media(
     """
     metadata = session.stream_metadata
     image_url = (metadata.image_url if metadata else None) or inputs.session_image_url
-    source_uri = session.source_uri
     return PlayerMedia(
-        uri=source_uri or session.source_id,
+        uri=session.source_uri or session.source_id,
         media_type=MediaType.AUDIO_SOURCE,
-        title=_session_title(session, inputs.source_names.get(source_uri) if source_uri else None),
-        artist=metadata.artist if metadata else None,
+        title=_session_title(session),
+        artist=_session_artist(session, inputs.session_owner_name),
         album=(metadata.album or _description_line(metadata.description)) if metadata else None,
         image_url=image_url,
         palette=_resolved_palette(inputs, image_url),
@@ -1325,9 +1330,13 @@ def _followed_media(
     session = inputs.followed_sessions[holder_id]
     if session.source_uri != media.uri:
         return media
-    # a live source that reports no title shows by its name, which differs per player
-    title = _session_title(session, inputs.followed_source_names.get(holder_id))
-    return media if title == media.title else replace(media, title=title)
+    # taken from the session itself, as the player it follows may not have refreshed yet;
+    # a live source that reports nothing shows with its player, which differs per player
+    title = _session_title(session)
+    artist = _session_artist(session, inputs.followed_owner_names.get(holder_id))
+    if (title, artist) == (media.title, media.artist):
+        return media
+    return replace(media, title=title, artist=artist)
 
 
 def _session_holder(inputs: StateInputs, parent_id: str) -> str | None:
@@ -1351,16 +1360,30 @@ def _session_holder(inputs: StateInputs, parent_id: str) -> str | None:
     return None
 
 
-def _session_title(session: AudioSourceSession, name: str | None) -> str:
+def _session_title(session: AudioSourceSession) -> str:
     """
     Return the title the live source reports, else its name.
 
     :param session: The live source session.
-    :param name: Name of its source as shown on the player, if known.
     """
     if (metadata := session.stream_metadata) is not None and metadata.title:
         return metadata.title
-    return name or session.source.name
+    return session.source.name
+
+
+def _session_artist(session: AudioSourceSession, owner_name: str | None) -> str | None:
+    """
+    Return the artist the live source reports, else the player its source is shown with.
+
+    That player only stands in while the source reports neither a title nor an artist,
+    so it never reads as the artist of a title the source reports.
+
+    :param session: The live source session.
+    :param owner_name: Name of the player its source is shown with on the player, if any.
+    """
+    if (metadata := session.stream_metadata) is not None and (metadata.title or metadata.artist):
+        return metadata.artist
+    return owner_name
 
 
 def _resolved_palette(inputs: StateInputs, image_url: str | None) -> MediaItemPalette | None:

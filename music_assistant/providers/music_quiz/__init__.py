@@ -50,6 +50,10 @@ The public game state is guest-safe by construction. Common state contains:
   The answer strategy adds the revealed correct option or timeline entry and
   answer-specific player results. ``auto_advance_at`` contains the authoritative
   next-round deadline when the backend scheduled automatic advancement.
+  ``fastest`` names the player with the round's quickest correct answer and its
+  seconds, or is null when nobody was correct.
+- finished games additionally expose ``stats`` on every player (and on ``you``)
+  and the game's ``awards``, each naming the players who share it.
 
 Guests authenticate through the standard guest access flow (join code in
 the join URL) and register themselves as quiz player via ``music_quiz/join``,
@@ -117,6 +121,7 @@ from music_assistant.helpers.uri import parse_uri
 from music_assistant.models.plugin import PluginProvider
 from music_assistant.providers.music_quiz.answer_types import get_answer_type
 from music_assistant.providers.music_quiz.answer_types.base import (
+    QuizAnswerOutcome,
     QuizAnswerSubmission,
     QuizAnswerSubmissionPayload,
     QuizAnswerType,
@@ -175,6 +180,11 @@ from music_assistant.providers.music_quiz.quiz_types import (
 from music_assistant.providers.music_quiz.quiz_types.base import (
     QuizType,
     is_supported_source,
+)
+from music_assistant.providers.music_quiz.stats import (
+    MusicQuizStats,
+    build_game_stats,
+    round_fastest,
 )
 
 if TYPE_CHECKING:
@@ -2466,8 +2476,9 @@ def _public_state(
     )
     answer_state = current_round.answer_state if current_round else None
     revealed = game.phase in (MusicQuizPhase.REVEAL, MusicQuizPhase.FINISHED)
+    stats = _game_stats(game, answer_type) if game.phase == MusicQuizPhase.FINISHED else None
     players = []
-    for player in sorted(game.players.values(), key=lambda item: item.joined_at):
+    for player in _ordered_players(game):
         entry: dict[str, Any] = {
             "name": player.name,
             "score": player.score,
@@ -2479,6 +2490,8 @@ def _public_state(
                 revealed=revealed,
             ),
         }
+        if stats:
+            entry["stats"] = stats.players[player.player_id]
         players.append(entry)
     return {
         "phase": game.phase.value,
@@ -2501,6 +2514,7 @@ def _public_state(
             answer_type,
             revealed=revealed,
         ),
+        **({"awards": stats.awards} if stats else {}),
     }
 
 
@@ -2529,6 +2543,9 @@ def _public_round(
         state["duration"] = game_round.duration
         state["audio_started_at"] = game_round.audio_started_at
         state["ended_at"] = game_round.ended_at
+        state["fastest"] = round_fastest(
+            _ordered_players(game), _round_outcomes(game, game_round, answer_type)
+        )
     return state
 
 
@@ -2556,4 +2573,29 @@ def _player_state(
             revealed=revealed,
         ),
     }
+    if game.phase == MusicQuizPhase.FINISHED:
+        you["stats"] = _game_stats(game, answer_type).players[player.player_id]
     return {**_public_state(game, answer_type, join_url=join_url), "you": you}
+
+
+def _ordered_players(game: MusicQuizGame) -> list[MusicQuizPlayer]:
+    """Return the game's players in the order the public state lists them."""
+    return sorted(game.players.values(), key=lambda item: item.joined_at)
+
+
+def _round_outcomes(
+    game: MusicQuizGame, game_round: MusicQuizRound, answer_type: QuizAnswerType
+) -> dict[str, QuizAnswerOutcome]:
+    """Return the main-answer outcomes of a revealed round, keyed by player_id."""
+    started_at = game_round.started_at or 0
+    return answer_type.answer_outcomes(
+        game_round.answer_state, started_at, started_at + _answer_window(game, game_round)
+    )
+
+
+def _game_stats(game: MusicQuizGame, answer_type: QuizAnswerType) -> MusicQuizStats:
+    """Return the statistics of a finished game."""
+    return build_game_stats(
+        _ordered_players(game),
+        [_round_outcomes(game, game_round, answer_type) for game_round in game.rounds],
+    )

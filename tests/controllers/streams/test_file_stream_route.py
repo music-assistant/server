@@ -33,6 +33,7 @@ from music_assistant.controllers.streams import file_stream
 from music_assistant.controllers.streams.audio_buffer import AudioBuffer
 from music_assistant.controllers.streams.controller import StreamsController
 from music_assistant.controllers.streams.file_stream import (
+    HEAD_SIZE,
     MAX_FILL_SECONDS,
     PRECISE_LENGTH_MARGIN,
     FileStream,
@@ -259,6 +260,8 @@ class _Rig:
             "_declared_length",
             "_send_file_part",
             "_encode_file",
+            "_part_audio_input",
+            "_player_encode",
             "_log_cut_off",
             "_wait_for_source_length",
         ):
@@ -435,6 +438,33 @@ async def test_a_plain_request_gets_the_whole_file(rig: _Rig) -> None:
 
 
 @pytest.mark.usefixtures("passthrough_encoder")
+async def test_no_part_of_a_resumed_track_fades_in(rig: _Rig) -> None:
+    """A resumed track is a file without its fade-in, from the request that settles it."""
+    streamdetails = rig.queue_item.streamdetails
+    assert streamdetails is not None
+    streamdetails.fade_in = True
+    fade_in_per_encode: list[bool] = []
+
+    def _item_stream(queue_item: QueueItem, *args: Any, **kwargs: Any) -> AsyncGenerator[bytes]:
+        assert queue_item.streamdetails is not None
+        fade_in_per_encode.append(queue_item.streamdetails.fade_in)
+        return rig._item_stream(queue_item, *args, **kwargs)
+
+    rig.ctrl.audio.get_queue_item_stream.side_effect = _item_stream
+    await rig.decode()
+
+    await rig.fetch(method="HEAD")
+    # a probe settles nothing
+    assert streamdetails.fade_in
+    first, _ = await rig.fetch(f"bytes={100 * KIB_16}-")
+    second, _ = await rig.fetch()
+
+    assert (first.status, second.status) == (206, 200)
+    assert fade_in_per_encode
+    assert not any(fade_in_per_encode)
+
+
+@pytest.mark.usefixtures("passthrough_encoder")
 @pytest.mark.parametrize(
     ("byte_range", "first", "last"),
     [
@@ -607,6 +637,35 @@ async def test_a_file_asked_under_a_group_id_outlives_a_change_of_its_leader(rig
     assert list(rig.ctrl._file_streams._files) == [PLAYER_ID]
     old_leader.on_file_requested_again.assert_not_called()
     new_leader.on_file_requested_again.assert_called_once_with()
+
+
+@pytest.mark.usefixtures("passthrough_encoder")
+async def test_the_parts_of_a_file_after_a_change_of_its_leader_get_the_dsp_of_the_new_leader(
+    rig: _Rig,
+) -> None:
+    """A part encoded after the group got another leader is processed for that leader."""
+    await rig.decode()
+    _play(rig, rig.queue_item)
+    old_leader = _protocol(
+        protocol_id="old_leader",
+        group_members=[],
+        fetches_files=True,
+        requires_complete_files=False,
+    )
+    new_leader = _protocol(
+        protocol_id="new_leader",
+        group_members=[],
+        fetches_files=True,
+        requires_complete_files=False,
+    )
+    rig.ctrl.mass.players.get_output_protocol.return_value = old_leader
+    await rig.fetch()
+
+    rig.ctrl.mass.players.get_output_protocol.return_value = new_leader
+    await rig.fetch(f"bytes={HEAD_SIZE}-")
+
+    assert rig.encodes == 2
+    assert rig.ctrl.audio.get_player_output_plan.call_args.kwargs["protocol_id"] == "new_leader"
 
 
 @pytest.mark.usefixtures("passthrough_encoder")
@@ -911,7 +970,6 @@ async def test_a_track_that_is_shorter_than_its_item_lists_ends_where_its_audio_
     assert refusal.value.headers["Content-Range"] == f"bytes */{real}"
 
 
-@pytest.mark.usefixtures("passthrough_encoder")
 @pytest.mark.usefixtures("passthrough_encoder")
 @pytest.mark.parametrize(
     ("byte_range", "wanted"),
@@ -1793,7 +1851,8 @@ def _repeat(rig: _Rig, repeat_mode: RepeatMode, *, crossfade: bool, items: int =
         (lambda rig: _complete_files(rig, crossfade=True), True),
         (lambda rig: _complete_files(rig, gapless=True, crossfade=True), False),
         (lambda rig: _complete_files(rig, fade_pending=True), False),
-        (lambda rig: setattr(rig.queue_item.streamdetails, "fade_in", True), False),
+        # the fade-in of a resume gives way to the file
+        (lambda rig: setattr(rig.queue_item.streamdetails, "fade_in", True), True),
         (lambda rig: setattr(rig.queue_item.streamdetails, "tail_overlap", Mock()), False),
         (lambda rig: setattr(rig.queue_item.streamdetails, "allow_seek", False), False),
         # the next track is asked about before its stream details are there
@@ -1826,7 +1885,7 @@ def _repeat(rig: _Rig, repeat_mode: RepeatMode, *, crossfade: bool, items: int =
     ],
 )
 def test_what_is_served_as_a_file(rig: _Rig, change: Any, served_as_file: bool) -> None:
-    """Only a track at normal speed, without a fade-in or a voice-over, is served as a file."""
+    """Only a track at normal speed, without a voice-over, is served as a file."""
     change(rig)
 
     assert rig.ctrl.serves_as_file(rig.player, rig.queue_item, ContentType.WAV) is served_as_file

@@ -7,11 +7,15 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from aiohttp import ClientError
+from music_assistant_models.enums import MediaType
+from music_assistant_models.player import PlayerMedia, PlayerSource
+from music_assistant_models.player_queue import PlayerQueue
 
 from music_assistant.helpers.timeline_clock import TimelineClock, rate_term_ns
 from music_assistant.providers.airplay.constants import (
     AIRPLAY_DISCOVERY_TYPE,
     RAOP_DISCOVERY_TYPE,
+    AirPlayRemoteCommand,
 )
 from music_assistant.providers.airplay.helpers import (
     _CLI_BINARY_CHECK_TIMEOUT,
@@ -29,6 +33,7 @@ from music_assistant.providers.airplay.helpers import (
     parse_set_membership,
     probe_receiver_info,
     serialize_txt_records,
+    supported_remote_commands,
     supports_airplay2,
     supports_companion_pairing,
 )
@@ -469,3 +474,79 @@ def test_a_homepod_of_a_pair_that_an_apple_tv_uses_belongs_to_its_set() -> None:
     )
 
     assert parse_set_membership(record) == SetMembership(_SET_ID, 1, 3, "Study")
+
+
+_TRACK = PlayerMedia(uri="library://track/1", media_type=MediaType.TRACK, duration=180)
+_RADIO = PlayerMedia(uri="library://radio/1", media_type=MediaType.RADIO)
+_ALL_COMMANDS = [
+    AirPlayRemoteCommand.PLAY,
+    AirPlayRemoteCommand.PAUSE,
+    AirPlayRemoteCommand.NEXT,
+    AirPlayRemoteCommand.PREVIOUS,
+    AirPlayRemoteCommand.SEEK,
+]
+
+
+@pytest.mark.parametrize(
+    ("playing", "media", "commands"),
+    [
+        (MagicMock(spec=PlayerQueue), _TRACK, _ALL_COMMANDS),
+        (None, None, _ALL_COMMANDS),
+        (
+            MagicMock(spec=PlayerQueue),
+            PlayerMedia(uri="library://track/2", media_type=MediaType.TRACK),
+            _ALL_COMMANDS[:-1],
+        ),
+        (
+            MagicMock(spec=PlayerQueue),
+            _RADIO,
+            [
+                AirPlayRemoteCommand.PLAY,
+                AirPlayRemoteCommand.STOP,
+                AirPlayRemoteCommand.NEXT,
+                AirPlayRemoteCommand.PREVIOUS,
+            ],
+        ),
+    ],
+    ids=["queue", "nothing_known", "track_of_unknown_length", "radio_in_a_queue"],
+)
+def test_a_queue_offers_every_command(
+    playing: PlayerQueue | None, media: PlayerMedia | None, commands: list[AirPlayRemoteCommand]
+) -> None:
+    """A queue can do everything, seek only within a known length, and radio stops."""
+    assert supported_remote_commands(playing, media) == commands
+
+
+@pytest.mark.parametrize(
+    ("source", "media", "commands"),
+    [
+        (
+            PlayerSource(id="input", name="Turntable"),
+            None,
+            [AirPlayRemoteCommand.PLAY, AirPlayRemoteCommand.STOP],
+        ),
+        (
+            PlayerSource(id="input", name="TV", passive=True),
+            None,
+            [AirPlayRemoteCommand.STOP],
+        ),
+        (
+            PlayerSource(
+                id="app", name="App", can_play_pause=True, can_seek=True, can_next_previous=True
+            ),
+            _TRACK,
+            _ALL_COMMANDS,
+        ),
+        (
+            PlayerSource(id="app", name="App", passive=True, can_play_pause=True),
+            _RADIO,
+            [AirPlayRemoteCommand.PLAY, AirPlayRemoteCommand.STOP],
+        ),
+    ],
+    ids=["live_input", "passive_input", "app_that_does_everything", "radio_in_an_app"],
+)
+def test_a_source_offers_what_it_supports(
+    source: PlayerSource, media: PlayerMedia | None, commands: list[AirPlayRemoteCommand]
+) -> None:
+    """A source offers only what it can do, and stop where it cannot be paused."""
+    assert supported_remote_commands(source, media) == commands

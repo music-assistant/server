@@ -718,7 +718,13 @@ and still waits for another one, holds that off.
   level. And when a protocol turns out unable to play the announcement natively after all: it raises
   `NativeAnnouncementUnavailable` before anything of it is heard, and the announcement is played as
   media instead, from the audio that is rendered already, by the group when none of its members
-  played it.
+  played it. A protocol that plays its own clip, such as Sonos, applies the announcement volume
+  itself when it handles the volume of the player, and the volume control of the player is not
+  changed for it: that control (a receiver behind a Home Assistant entity, say) may serve other
+  sources as well. On a player whose volume another device handles, or on a device with a static
+  volume (such as a fixed line-out), such a protocol plays the clip at the level it plays at, and
+  the player adjusts no volume for announcements by default. AirPlay and Sendspin mix the clip
+  into what they play and set its level through the volume control of the player themselves.
   An announcement to a player plays on that player alone, also when it is a member of a group
   or leads others: played as media, it takes the player out of its group, or the members off the
   leader, for the clip and puts them back afterwards. An announcement to a group player plays on all
@@ -747,10 +753,16 @@ and still waits for another one, holds that off.
   own queue on a player that can not pause, or whose output would stop for it
   (`PlayerProtocol.stops_on_pause`): the queue is stopped with its session, the output silenced
   with `hold`, and play starts the queue again from where it was paused. A source carries
-  its own name and the player it belongs to; `get_audio_source_name` composes the name for where it
-  is shown: the name alone on that player, with the player's name after it elsewhere. An input a
-  speaker offers from another speaker of its system, such as the line-in of another Sonos speaker,
-  names that player in `owner_player_id` of its source list entry and is named by the same rule.
+  its own name and the player it belongs to, and clients get them separately to show that player
+  on a second line: every entry of a source list has the source's own name, and names that player in
+  `owner_player_id` where it is another player than the one listing it and not a player that is
+  only an input (`get_audio_source_shown_owner`). The list of live sources, which belongs to no
+  player, names the player of every source. What the player shows as playing has the source's
+  name as its title and that player on the line below while the source reports no title or artist.
+  An input a speaker offers from another speaker of its system, such as the line-in of another
+  Sonos speaker, names that player in `owner_player_id` of its source list entry as well. Where one
+  string has to do, in log lines, error messages and the `icy-name` header of its stream,
+  `get_audio_source_name` puts the name of that player after the source's by the same rule.
 - **An app from outside**: an app Music Assistant did not start can play on an audio protocol of the
   player, such as a stream cast from a phone to its Chromecast receiver. The player shows it unless
   an audio protocol is its active output, its own protocol plays (a paused player keeps its place

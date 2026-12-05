@@ -6,6 +6,7 @@ import asyncio
 import logging
 from collections.abc import Coroutine
 from contextlib import AbstractContextManager
+from types import SimpleNamespace
 from typing import cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -32,7 +33,9 @@ from pyatv.const import MediaType as PyatvMediaType
 from pyatv.core import CoreStateDispatcher
 from pyatv.core.facade import FacadeAudio
 from pyatv.interface import App, AppleTV, ArtworkInfo, Playing
-from pyatv.protocols.mrp import MrpAudio, messages, protobuf
+from pyatv.protocols.mrp import MrpAudio, MrpMetadata, messages, protobuf
+from pyatv.protocols.mrp.protobuf.ContentItemMetadata_pb2 import ContentItemMetadata
+from pyatv.protocols.mrp.protobuf.ProtocolMessage_pb2 import ProtocolMessage
 from pyatv.settings import MrpTunnel
 from zeroconf import ServiceStateChange
 
@@ -862,6 +865,40 @@ async def test_airplay_provider_resolves_only_current_external_artwork() -> None
     device.metadata.artwork_id = "replacement-artwork"
     with pytest.raises(MediaNotFoundError):
         await provider.resolve_image(artwork_path)
+
+
+def _image_response(status: int) -> MagicMock:
+    """
+    Create the response context of an image request.
+
+    :param status: The HTTP status the image server answers with.
+    """
+    response = MagicMock(status=status, headers={"content-type": "image/png"})
+    response.read = AsyncMock(return_value=b"cover")
+    context = MagicMock()
+    context.__aenter__.return_value = response
+    return context
+
+
+async def test_external_artwork_loads_from_an_apple_artwork_url_template() -> None:
+    """Artwork of an AirPlay session on a HomePod loads from Apple's image server."""
+    player = _make_control_player()
+    device = MagicMock(spec=AppleTV)
+    device.features.in_state.side_effect = lambda _state, feature: feature == FeatureName.Artwork
+    content = ContentItemMetadata()
+    content.artworkAvailable = True
+    content.artworkIdentifier = "https://is1-ssl.mzstatic.com/image/thumb/a.jpg/{w}x{h}bb.{f}"
+    psm = MagicMock()
+    psm.playing = SimpleNamespace(metadata=content, location=0, item_identifier="item")
+    # the HomePod answers the playback queue request without artwork data
+    psm.protocol.send_and_receive = AsyncMock(return_value=ProtocolMessage())
+    image_server = MagicMock()
+    # Apple's image server refuses a dimension of 999999
+    image_server.get.side_effect = lambda url: _image_response(400 if "999999" in url else 200)
+    device.metadata = MrpMetadata(psm.protocol, psm, "id", image_server)
+    player._mrp_device = device
+
+    assert await player.async_get_external_artwork(content.artworkIdentifier) == b"cover"
 
 
 def test_mrp_update_without_app_uses_generic_source() -> None:
