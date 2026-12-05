@@ -128,8 +128,6 @@ from music_assistant.controllers.streams.file_stream import (
     is_connected,
     parse_range,
     player_hangs_up,
-    source_length_is_known,
-    source_length_is_pending,
 )
 from music_assistant.controllers.streams.hls_stream import (
     HLS_CODECS,
@@ -147,6 +145,10 @@ from music_assistant.controllers.streams.live_announcements import (
 from music_assistant.controllers.streams.live_hls_stream import LIVE_SEGMENT_SECONDS, LiveHlsStream
 from music_assistant.controllers.streams.mixed_track import SMART_FADE_STRETCH, MixedTrack
 from music_assistant.controllers.streams.smart_fades.helpers import SMART_CROSSFADE_DURATION
+from music_assistant.controllers.streams.source_length import (
+    source_length_is_known,
+    source_length_is_pending,
+)
 from music_assistant.controllers.streams.stream_sources import StreamSourceMode, UpgradeQuality
 from music_assistant.helpers.api import api_command
 from music_assistant.helpers.audio import (

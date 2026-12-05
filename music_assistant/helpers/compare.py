@@ -333,7 +333,8 @@ def _compare_album_metadata(
     # compare album artist(s)
     # providers list different performers for the same retail product,
     # so a shared barcode/ASIN needs just one shared artist
-    if not compare_artists(
+    # a loose compare takes an album stored without artists as unknown, not as a conflict
+    if (strict or (base_item.artists and compare_item.artists)) and not compare_artists(
         base_item.artists, compare_item.artists, not strict or secondary_external_id_match
     ):
         return AlbumMatchEvidence.NO_MATCH

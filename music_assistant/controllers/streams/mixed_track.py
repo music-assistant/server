@@ -17,7 +17,7 @@ from typing import TYPE_CHECKING, Final
 
 from music_assistant_models.errors import AudioError
 
-from music_assistant.controllers.streams.file_stream import RUN_IN_SECONDS
+from music_assistant.controllers.streams.constants import RUN_IN_SECONDS
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Callable

@@ -308,8 +308,8 @@ class _Setup:
         audio = StreamsAudio(self.mass)
         audio.get_stream_details = AsyncMock(side_effect=self._stream_details)  # type: ignore[method-assign]
         audio._get_media_stream = self._source  # type: ignore[method-assign]
-        audio.get_stream_providers = Mock(return_value=[self.provider])  # type: ignore[method-assign]
-        audio.has_alternative_match_providers = Mock(return_value=False)  # type: ignore[method-assign]
+        audio._source_selection.get_stream_providers = Mock(return_value=[self.provider])  # type: ignore[method-assign]
+        audio._source_selection.has_alternative_match_providers = Mock(return_value=False)  # type: ignore[method-assign]
         return audio
 
     def _queue_controller(self) -> Any:

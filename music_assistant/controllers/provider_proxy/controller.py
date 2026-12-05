@@ -9,7 +9,7 @@ from time import monotonic
 from typing import TYPE_CHECKING, NoReturn
 
 from aiohttp import ClientError, hdrs
-from music_assistant_models.errors import RateLimited
+from music_assistant_models.errors import RateLimited, ResourceTemporarilyUnavailable
 
 from music_assistant.helpers.throttle_retry import (
     MAX_RETRY_AFTER,
@@ -41,6 +41,18 @@ if TYPE_CHECKING:
 
     from music_assistant.helpers.json import SerializableType
     from music_assistant.mass import MusicAssistant
+
+
+class ProxyBudgetUsedUpError(ResourceTemporarilyUnavailable):
+    """
+    The used-up proxy budget holds back this request for backoff_time seconds.
+
+    The user sees the rate limit message, but it is not a RateLimited: the wait holds back
+    only the requests the proxy would serve, never the provider's other calls through its
+    throttler.
+    """
+
+    translation_key = RateLimited.translation_key
 
 
 class ProviderProxyController(CoreController):
@@ -133,7 +145,7 @@ class ProviderProxyController(CoreController):
         Return the provider's answer through the proxy.
 
         :raises ProxyUnavailableError: The request goes directly to the provider instead.
-        :raises RateLimited: The proxy budget is used up and the request has to wait.
+        :raises ProxyBudgetUsedUpError: The proxy budget is used up and the request has to wait.
         """
         self._check_usable(route)
         url = routes.proxied_url(self._base_url, route, req.url)
@@ -172,7 +184,8 @@ class ProviderProxyController(CoreController):
         Check whether a request of the route may go to the proxy now.
 
         :raises ProxyUnavailableError: The request goes directly to the provider instead.
-        :raises RateLimited: The proxy budget is used up and the request is background work.
+        :raises ProxyBudgetUsedUpError: The proxy budget is used up and the request is
+            background work.
         """
         budget_wait = self._budget_wait_until - monotonic()
         if budget_wait > 0 and current_priority() is RequestPriority.LOW:
@@ -250,7 +263,7 @@ class ProviderProxyController(CoreController):
         Act on an answer of the proxy itself rather than of the provider.
 
         :raises ProxyUnavailableError: The request goes directly to the provider instead.
-        :raises RateLimited: The proxy budget is used up and the request has to wait.
+        :raises ProxyBudgetUsedUpError: The proxy budget is used up and the request has to wait.
         """
         # a 5xx without X-Cache comes from the proxy failing, or from what stands in front of it
         if status >= 500 and X_CACHE not in headers:
@@ -290,7 +303,7 @@ class ProviderProxyController(CoreController):
         Wait out a used-up proxy budget: background work waits, a user request may go directly.
 
         :raises ProxyUnavailableError: A user request whose direct call spends no shared key.
-        :raises RateLimited: Any other request.
+        :raises ProxyBudgetUsedUpError: Any other request.
         """
         retry_after = min(parse_retry_after(headers.get(hdrs.RETRY_AFTER)), MAX_RETRY_AFTER)
         now = monotonic()
@@ -306,10 +319,12 @@ class ProviderProxyController(CoreController):
             raise ProxyUnavailableError("budget")
         raise self._budget_limited(route, wait)
 
-    def _budget_limited(self, route: routes.Route, wait: float) -> RateLimited:
+    def _budget_limited(self, route: routes.Route, wait: float) -> ProxyBudgetUsedUpError:
         """Count a request the used-up proxy budget holds back, and return the error for it."""
         self._counters[route.key]["budget_limited"] += 1
-        return RateLimited("The provider proxy budget is used up", backoff_time=math.ceil(wait))
+        return ProxyBudgetUsedUpError(
+            "The provider proxy budget is used up", backoff_time=math.ceil(wait)
+        )
 
     def _record_success(self) -> None:
         """Count an answer of the proxy as a whole."""
