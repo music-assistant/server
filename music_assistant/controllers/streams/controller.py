@@ -1237,14 +1237,8 @@ class StreamsController(CoreController):
         set_request_priority(RequestPriority.HIGH)
         queue_id = request.match_info["queue_id"]
         player_id = request.match_info["player_id"]
-        if not (queue := self.mass.player_queues.get(queue_id)):
-            raise web.HTTPNotFound(reason=f"Unknown Queue: {queue_id}")
         session_id = request.match_info["session_id"]
-        pq_data = self.mass.player_queues.queue_data(queue.queue_id)
-        if pq_data.session_id is None or session_id != pq_data.session_id:
-            raise web.HTTPNotFound(reason=f"Unknown (or invalid) session: {session_id}")
-        if not (player := self.mass.players.get_output_protocol(player_id)):
-            raise web.HTTPNotFound(reason=f"Unknown Player: {player_id}")
+        queue, pq_data, player = _resolve_queue_request(self.mass, queue_id, session_id, player_id)
         if (queue_index := request.match_info.get("queue_index")) is not None:
             # the player plays out of a cached copy of the queue and addresses its items by
             # position, so it gets whatever the queue holds there now, not what it cached there
@@ -1275,36 +1269,7 @@ class StreamsController(CoreController):
         # renderer probing with HEAD before GET should not trigger any of
         # that. The actual GET request goes through the full hook chain.
         if request.method != "GET" and is_audio_source:
-            # Validate the AudioSource provider still exists before advertising the
-            # source. Many DLNA renderers cache HEAD responses; returning 200
-            # for a URI whose provider has been unloaded would lie to the
-            # renderer and the follow-up GET would fail unrecoverably.
-            assert queue_item.media_item is not None
-            if not isinstance(
-                self.mass.get_provider(queue_item.media_item.provider), AudioSourceMixin
-            ):
-                raise web.HTTPNotFound(
-                    reason=f"AudioSource provider {queue_item.media_item.provider} unavailable"
-                )
-            # For PCM-fmt URLs, advertise audio/wav in HEAD: most DLNA renderers
-            # key off the HEAD Content-Type to pick a decoder and do not handle
-            # raw PCM (application/octet-stream). The actual GET response will
-            # still wrap the bytes into a WAV container if needed via the same
-            # mime-type translation downstream.
-            head_fmt = request.match_info["fmt"]
-            if ContentType.try_parse(head_fmt).is_pcm():
-                head_fmt = ContentType.WAV.value
-            if hls_part is not None:
-                head_fmt = "m3u8" if hls_part == PLAYLIST_NAME else "mp4"
-            headers = {
-                **DEFAULT_STREAM_HEADERS,
-                "icy-name": sanitize_http_header_value(queue_item.name),
-                "contentFeatures.dlna.org": DLNA_CONTENT_FEATURES_REALTIME,
-                "Content-Type": get_mime_type(head_fmt),
-            }
-            resp = web.StreamResponse(status=200, reason="OK", headers=headers)
-            await resp.prepare(request)
-            return resp
+            return await _serve_audio_source_item_head(self.mass, request, queue_item, hls_part)
 
         # Fire on_source_selected hook for every AudioSource GET — this is the
         # single point where exclusive plugin sources claim ownership. Firing
@@ -1872,14 +1837,10 @@ class StreamsController(CoreController):
         set_request_priority(RequestPriority.HIGH)
         queue_id = request.match_info["queue_id"]
         player_id = request.match_info["player_id"]
-        if not (queue := self.mass.player_queues.get(queue_id)):
-            raise web.HTTPNotFound(reason=f"Unknown Queue: {queue_id}")
         session_id = request.match_info["session_id"]
-        queue_data = self.mass.player_queues.queue_data(queue_id)
-        if queue_data.session_id is None or session_id != queue_data.session_id:
-            raise web.HTTPNotFound(reason=f"Unknown (or invalid) session: {session_id}")
-        if not (player := self.mass.players.get_output_protocol(player_id)):
-            raise web.HTTPNotFound(reason=f"Unknown Player: {player_id}")
+        queue, queue_data, player = _resolve_queue_request(
+            self.mass, queue_id, session_id, player_id
+        )
         hls_part = request.match_info.get("hls_part")
         if (
             hls_part is not None
@@ -5127,6 +5088,67 @@ def _item_mix_mode(crossfade_mode: CrossfadeMode, fade_in_pending: bool) -> Cros
     if crossfade_mode != CrossfadeMode.DISABLED or fade_in_pending:
         return crossfade_mode
     return None
+
+
+def _resolve_queue_request(
+    mass: MusicAssistant, queue_id: str, session_id: str, player_id: str
+) -> tuple[PlayerQueue, PlayerQueueData, PlayerProtocol]:
+    """
+    Resolve what a queue stream url names to the queue, its record and the consuming player.
+
+    :param mass: The Music Assistant instance.
+    :param queue_id: The queue the url names.
+    :param session_id: The playback session the url names.
+    :param player_id: The player the url names.
+    :raises web.HTTPNotFound: When the queue or the player is gone, or the url names a
+        session that is no longer the one playing.
+    """
+    if not (queue := mass.player_queues.get(queue_id)):
+        raise web.HTTPNotFound(reason=f"Unknown Queue: {queue_id}")
+    queue_data = mass.player_queues.queue_data(queue_id)
+    if queue_data.session_id is None or session_id != queue_data.session_id:
+        raise web.HTTPNotFound(reason=f"Unknown (or invalid) session: {session_id}")
+    if not (player := mass.players.get_output_protocol(player_id)):
+        raise web.HTTPNotFound(reason=f"Unknown Player: {player_id}")
+    return queue, queue_data, player
+
+
+async def _serve_audio_source_item_head(
+    mass: MusicAssistant, request: web.Request, queue_item: QueueItem, hls_part: str | None
+) -> web.StreamResponse:
+    """
+    Answer a HEAD probe for a queue item that is a live audio source, without its plugin.
+
+    :param mass: The Music Assistant instance.
+    :param request: The probe to answer.
+    :param queue_item: The queue item, whose media item is the live audio source.
+    :param hls_part: The part of an HLS stream the url names, if it names one.
+    :raises web.HTTPNotFound: When the provider of the source is gone.
+    """
+    # Validate the AudioSource provider still exists before advertising the
+    # source. Many DLNA renderers cache HEAD responses; returning 200
+    # for a URI whose provider has been unloaded would lie to the
+    # renderer and the follow-up GET would fail unrecoverably.
+    assert queue_item.media_item is not None
+    if not isinstance(mass.get_provider(queue_item.media_item.provider), AudioSourceMixin):
+        raise web.HTTPNotFound(
+            reason=f"AudioSource provider {queue_item.media_item.provider} unavailable"
+        )
+    # For PCM-fmt URLs, advertise audio/wav in HEAD: most DLNA renderers
+    # key off the HEAD Content-Type to pick a decoder and do not handle
+    # raw PCM (application/octet-stream). The actual GET response will
+    # still wrap the bytes into a WAV container if needed via the same
+    # mime-type translation downstream.
+    head_fmt = request.match_info["fmt"]
+    if ContentType.try_parse(head_fmt).is_pcm():
+        head_fmt = ContentType.WAV.value
+    if hls_part is not None:
+        head_fmt = "m3u8" if hls_part == PLAYLIST_NAME else "mp4"
+    resp = web.StreamResponse(
+        status=200, reason="OK", headers=_audio_source_headers(queue_item.name, head_fmt)
+    )
+    await resp.prepare(request)
+    return resp
 
 
 def _file_key(request: web.Request, queue_item: QueueItem) -> FileKey:
