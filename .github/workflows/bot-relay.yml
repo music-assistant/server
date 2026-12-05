@@ -8,7 +8,7 @@ on:  # yamllint disable-line rule:truthy
     types:
       - created
   workflow_run:
-    workflows: [PR review comment]
+    workflows: [PR review comment, PR event]
     types: [completed]
 
 permissions: {}
@@ -21,6 +21,7 @@ jobs:
     if: >-
       github.repository_owner == 'music-assistant' && (
         (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success' &&
+         github.event.workflow_run.name == 'PR review comment' &&
          github.event.workflow_run.event == 'pull_request_review_comment' &&
          github.event.workflow_run.actor.type == 'User' && github.event.workflow_run.actor.id != 344840164) ||
         (github.event_name == 'issue_comment' && github.event.issue.pull_request &&
@@ -47,3 +48,33 @@ jobs:
         env:
           GH_TOKEN: ${{ steps.token.outputs.token }}
         run: gh api -X POST repos/music-assistant/pr-triage/dispatches -f event_type=bot-wake
+
+  push:
+    name: Push
+    # A new PR, or new commits on one. The run name is the PR's to set, so it only wakes the gate, which looks itself
+    if: >-
+      github.repository_owner == 'music-assistant' && github.event_name == 'workflow_run' &&
+      github.event.workflow_run.name == 'PR event' && github.event.workflow_run.conclusion == 'success' &&
+      (startsWith(github.event.workflow_run.display_title, 'opened') ||
+       startsWith(github.event.workflow_run.display_title, 'reopened') ||
+       startsWith(github.event.workflow_run.display_title, 'synchronize') ||
+       startsWith(github.event.workflow_run.display_title, 'ready_for_review'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Create a token for pr-triage
+        id: token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          # A secret, not a variable like in the other workflows: this file is shared by every monitored repo and
+          # the organization secret reaches all of them, the variable doesn't.
+          client-id: ${{ secrets.MUSIC_ASSISTANT_BOT_CLIENT_ID }}
+          private-key: ${{ secrets.MUSIC_ASSISTANT_BOT_PRIVATE_KEY }}
+          owner: music-assistant
+          repositories: pr-triage
+          permission-contents: write
+
+      - name: Wake the gate
+        env:
+          GH_TOKEN: ${{ steps.token.outputs.token }}
+        run: gh api -X POST repos/music-assistant/pr-triage/dispatches -f event_type=bot-push
