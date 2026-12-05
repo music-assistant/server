@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import shutil
+import subprocess
+import sys
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -282,3 +284,38 @@ async def test_a_new_rolling_buffer_goes_on_at_the_gain_the_station_reached(
     assert [item_gain.gain_at(t) for t in (0, 5, 10, 20)] == pytest.approx(expected)
     # still one correction
     assert item_gain.correct(-1.0) is False
+
+
+def test_the_stage_loads_numpy_off_the_loop_before_its_first_chunk() -> None:
+    """In a server that has not loaded numpy yet, the first chunk of a stage finds it loaded."""
+    code = """
+import asyncio, math, struct, sys, threading
+from music_assistant_models.enums import ContentType
+from music_assistant_models.media_items import AudioFormat
+from music_assistant.controllers.streams.item_gain import GainStage, ItemGain
+
+assert "numpy" not in sys.modules
+import_threads = []
+
+class Watch:
+    def find_spec(self, name, path=None, target=None):
+        if name == "numpy":
+            import_threads.append(threading.current_thread() is threading.main_thread())
+
+sys.meta_path.insert(0, Watch())
+
+async def main():
+    pcm_format = AudioFormat(content_type=ContentType.PCM_S16LE, sample_rate=8000, bit_depth=16)
+    stage = GainStage(ItemGain(-20 * math.log10(2)), pcm_format)
+    await GainStage.load()
+    loaded = "numpy" in sys.modules
+    out = stage.apply(0, struct.pack("<2h", 16384, -16384))
+    print(loaded, import_threads, [round(sample, 6) for sample in struct.unpack("<2f", out)])
+
+asyncio.run(main())
+"""
+    result = subprocess.run(  # noqa: S603
+        [sys.executable, "-c", code], capture_output=True, text=True, check=True
+    )
+    # loaded once, from a thread other than the one of the event loop
+    assert result.stdout.split("\n")[0] == "True [False] [0.25, -0.25]"

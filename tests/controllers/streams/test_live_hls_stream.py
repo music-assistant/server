@@ -104,6 +104,11 @@ def _connected() -> bool:
     return True
 
 
+def _gone() -> bool:
+    """Report a player that left: a request waits for nothing."""
+    return False
+
+
 async def _settle() -> None:
     """Let the encode cut what it may cut."""
     for _ in range(20):
@@ -120,6 +125,27 @@ async def _close(live: LiveHlsStream) -> None:
     live.close()
     if task is not None:
         await asyncio.gather(task, return_exceptions=True)
+
+
+def _reference_playlist(durations: list[float], window: bool, ended: bool) -> str:
+    """
+    Return the playlist a live stream gives for the segments cut so far, built line by line.
+
+    :param durations: The length of every segment cut, by number.
+    :param window: Whether the stream lists only its last minute.
+    :param ended: Whether the encode ended.
+    """
+    first = max(len(durations) - 20, 0) if window else 0
+    lines = ["#EXTM3U", "#EXT-X-VERSION:7", "#EXT-X-TARGETDURATION:3"]
+    lines.append(f"#EXT-X-MEDIA-SEQUENCE:{first}")
+    if not window:
+        lines.append("#EXT-X-PLAYLIST-TYPE:EVENT")
+    lines += ["#EXT-X-INDEPENDENT-SEGMENTS", '#EXT-X-MAP:URI="init.mp4"']
+    for index in range(first, len(durations)):
+        lines += [f"#EXTINF:{durations[index]:.6f},", f"{index}.m4s"]
+    if ended:
+        lines.append("#EXT-X-ENDLIST")
+    return "\n".join(lines) + "\n"
 
 
 @pytest.fixture(autouse=True)
@@ -242,6 +268,26 @@ async def test_the_end_of_the_encode_ends_the_playlist() -> None:
     # the player plays out what it holds
     assert await live.segment(1, _connected) is not None
     await _close(live)
+
+
+@pytest.mark.parametrize("window", [False, True])
+async def test_the_playlist_lists_the_segments_cut_so_far(
+    monkeypatch: pytest.MonkeyPatch, window: bool
+) -> None:
+    """The playlist lists the segments cut, before the first one, while it runs and at its end."""
+    # a fragment stands for its number of samples here
+    monkeypatch.setattr(live_hls_stream, "fragment_samples", lambda fragment: len(fragment))
+    live = LiveHlsStream(44100, 3, lambda: True, LOGGER, window=window)
+    durations: list[float] = []
+
+    for index in range(25):
+        assert await live.playlist(_gone) == _reference_playlist(durations, window, ended=False)
+        samples = 132300 - index * 7
+        live._add(bytes(samples))
+        durations.append(samples / 44100)
+    live.ended = True
+
+    assert await live.playlist(_gone) == _reference_playlist(durations, window, ended=True)
 
 
 async def test_a_segment_that_is_being_cut_is_waited_for() -> None:

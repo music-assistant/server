@@ -103,6 +103,8 @@ class LiveHlsStream:
         # the segments kept, and the length of every segment cut, by number
         self._segments: dict[int, bytes] = {}
         self._durations: list[float] = []
+        # the playlist lines of every segment cut, kept for a stream without a window
+        self._listed = ""
         self._newest_asked = -1
         self._last_request = time.monotonic()
         # whether a player got the playlist with its end
@@ -171,12 +173,15 @@ class LiveHlsStream:
         if self._window is None:
             lines.append("#EXT-X-PLAYLIST-TYPE:EVENT")
         lines += ["#EXT-X-INDEPENDENT-SEGMENTS", f'#EXT-X-MAP:URI="{INIT_SEGMENT_NAME}"']
-        for index in range(first, count):
-            lines += [f"#EXTINF:{self._durations[index]:.6f},", f"{index}{SEGMENT_SUFFIX}"]
+        playlist = "\n".join(lines) + "\n"
+        if self._window is None:
+            playlist += self._listed
+        else:
+            playlist += "".join(self._listing(index) for index in range(first, count))
         if self.ended:
-            lines.append("#EXT-X-ENDLIST")
+            playlist += "#EXT-X-ENDLIST\n"
             self._end_listed = True
-        return "\n".join(lines) + "\n"
+        return playlist
 
     async def init_segment(self, connected: Callable[[], bool]) -> bytes | None:
         """
@@ -254,9 +259,19 @@ class LiveHlsStream:
         """
         index = len(self._durations)
         self._durations.append(fragment_samples(fragment) / self._sample_rate)
+        if self._window is None:
+            self._listed += self._listing(index)
         self._segments[index] = fragment
         self._trim()
         self._notify()
+
+    def _listing(self, index: int) -> str:
+        """
+        Return the playlist lines of a segment.
+
+        :param index: Number of the segment.
+        """
+        return f"#EXTINF:{self._durations[index]:.6f},\n{index}{SEGMENT_SUFFIX}\n"
 
     def _trim(self) -> None:
         """Give up the segments no player asks for any more."""

@@ -941,6 +941,25 @@ async def test_ffmpeg_stream_keeps_provider_stream_limit_through_nested_stages()
     assert err.value is limit_error
 
 
+@pytest.mark.parametrize("content_type", [ContentType.MP3, ContentType.FLAC])
+async def test_ffmpeg_stream_keeps_provider_stream_limit_of_a_compressed_input(
+    content_type: ContentType,
+) -> None:
+    """A capacity error before any compressed audio surfaces as itself, not as ffmpeg's exit."""
+    limit_error = _limit_error()
+
+    with pytest.raises(ProviderStreamLimitError) as err:
+        await _collect_chunks(
+            get_ffmpeg_stream(
+                audio_input=_busy_input(limit_error),
+                input_format=AudioFormat(content_type=content_type),
+                output_format=_PCM_FORMAT,
+            )
+        )
+
+    assert err.value is limit_error
+
+
 async def test_overlay_stream_keeps_provider_stream_limit(overlay_file: Path) -> None:
     """A capacity error in the main input surfaces as itself from the overlay mixer."""
     limit_error = _limit_error()

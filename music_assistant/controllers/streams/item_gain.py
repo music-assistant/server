@@ -11,6 +11,9 @@ of the item.
 
 from __future__ import annotations
 
+import asyncio
+import importlib
+import sys
 import weakref
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Final
@@ -164,6 +167,12 @@ class GainStage:
         :param pcm_format: The PCM format of a buffer.
         """
         return pcm_format.content_type in _FULL_SCALE
+
+    @staticmethod
+    async def load() -> None:
+        """Load what the stage needs, off the event loop; await it before the first apply()."""
+        if "numpy" not in sys.modules:
+            await asyncio.to_thread(importlib.import_module, "numpy")
 
     def apply(self, position: int, chunk: bytes) -> bytes:
         """
