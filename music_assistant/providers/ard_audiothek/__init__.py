@@ -95,7 +95,7 @@ from music_assistant.providers.ard_audiothek.now_playing import (
 )
 
 if TYPE_CHECKING:
-    from music_assistant_models.config_entries import ConfigValueType, ProviderConfig
+    from music_assistant_models.config_entries import ProviderConfig
     from music_assistant_models.provider import ProviderManifest
 
     from music_assistant.mass import MusicAssistant
@@ -169,9 +169,6 @@ def _create_aiohttptransport(headers: dict[str, str] | None = None) -> AIOHTTPTr
 class ARDAudiothek(MusicProvider):
     """ARD Audiothek Music provider."""
 
-    _client_initialized: bool
-    _client_token: ConfigValueType
-
     @property
     def max_concurrent_streams(self) -> None:
         """Allow unlimited concurrent upstream source streams."""
@@ -208,11 +205,7 @@ class ARDAudiothek(MusicProvider):
         )
 
     async def get_client(self) -> Client:
-        """
-        Wrap the client creation procedure to recreate client.
-
-        This happens when the token is expired or user credentials are updated.
-        """
+        """Return a new client for one request, refreshing an expired token first."""
         _refresh_token = self.get_setup_value(CONF_REFRESH_TOKEN)
         self.token = self.get_setup_value(CONF_TOKEN_BEARER)
         self.user_id = self.get_setup_value(CONF_USERID)
@@ -234,23 +227,16 @@ class ARDAudiothek(MusicProvider):
                         self.token = None
                         self.user_id = None
 
-        if not self._client_initialized or self._client_token != self.token:
-            headers = None
-            if self.token:
-                headers = {"Authorization": f"Bearer {self.token}"}
-
-            # no schema is fetched: ARD checks each query itself, and the schema it
-            # publishes does not pass local validation
-            self._client = Client(transport=_create_aiohttptransport(headers))
-            self._client_initialized = True
-            self._client_token = self.token
-
-        return self._client
+        headers = None
+        if self.token:
+            headers = {"Authorization": f"Bearer {self.token}"}
+        # a client holds one connection at a time, so requests that run at the same time
+        # each need their own. No schema is fetched: ARD checks each query itself, and the
+        # schema it publishes does not pass local validation
+        return Client(transport=_create_aiohttptransport(headers))
 
     async def handle_async_init(self) -> None:
         """Pass config values to client and initialize."""
-        self._client_initialized = False
-        self._client_token = None
         self._refresh_retry_at: float = 0.0
         self._refresh_lock = asyncio.Lock()
         self._account_error: Exception | None = None
