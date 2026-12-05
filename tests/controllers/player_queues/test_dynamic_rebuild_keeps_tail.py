@@ -21,9 +21,9 @@ from unittest.mock import AsyncMock, MagicMock, Mock
 import pytest
 from music_assistant_models.enums import QueueOption
 
-import music_assistant.controllers.streams.audio as audio_mod
 from music_assistant.controllers.music.recency import RecencySnapshot
 from music_assistant.controllers.player_queues.constants import MANAGED_POOL_TARGET
+from music_assistant.controllers.streams.item_claims import ItemClaim
 from tests.controllers.streams.stream_slot_rig import (
     QUEUE_ID,
     SESSION_ID,
@@ -49,6 +49,9 @@ if TYPE_CHECKING:
 
     from music_assistant.controllers.player_queues import PlayerQueuesController
     from music_assistant.controllers.streams.audio_buffer import AudioBuffer
+
+# the tests that build their queue without the rig run on the virtual clock as well
+pytestmark = pytest.mark.usefixtures("virtual_clock")
 
 UPCOMING = [_track(f"u{i}", artist=f"U{i}") for i in range(10)]
 FRESH = [_track(f"d{i}", artist=f"D{i}") for i in range(40)]
@@ -352,15 +355,15 @@ async def test_an_add_spares_the_audio_of_a_dropped_item_a_stream_decided_to_pla
     """A track a stream took for its next transition keeps its audio until that stream lets go."""
     tracks = _playing_with_the_next_track_fetched(rig)
     prepared = await rig.prepare_next(tracks[1])
-    claim = audio_mod._ItemClaim("flow stream of Queue A", SESSION_ID)
-    rig.audio._claim_item(claim, tracks[2])
+    claim = ItemClaim("flow stream of Queue A", SESSION_ID)
+    rig.audio._item_claims.move_claim(claim, tracks[2])
 
     await _rebuild(rig)
 
     assert tracks[2] not in rig.queues._queue_data[QUEUE_ID].items
     assert not prepared.cancelled
     assert rig.fills(prepared)
-    rig.audio._claim_item(claim, None)
+    rig.audio._item_claims.move_claim(claim, None)
     await rig.settle()
     assert await _released(rig, prepared)
 

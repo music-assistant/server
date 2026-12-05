@@ -27,6 +27,11 @@ DEFAULT_VISUALIZATION = SlimVisualisationType.NONE
 SAMPLE_RATES = (44100, 48000, 88200, 96000, 176400, 192000)
 LOW_SAMPLE_RATES = (8000, 11025, 12000, 16000, 22050, 24000, 32000)
 
+# Players on Logitech firmware, which take the stream format only from the start command.
+LOGITECH_FIRMWARE_DEVICE_TYPES = frozenset(
+    {"squeezebox", "squeezebox2", "transporter", "receiver", "controller", "boom"}
+)
+
 STATE_MAP = {
     SlimPlayerState.BUFFERING: PlaybackState.PLAYING,
     SlimPlayerState.BUFFER_READY: PlaybackState.PLAYING,

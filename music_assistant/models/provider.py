@@ -31,6 +31,7 @@ if TYPE_CHECKING:
     from music_assistant.helpers.json import SerializableType
     from music_assistant.helpers.plugin_engines import EngineSetting
     from music_assistant.mass import MusicAssistant
+    from music_assistant.models.troubleshoot import TroubleshootProblem
 
 # TypeVar for config value type inference
 _ConfigValueT = TypeVar("_ConfigValueT", bound=ConfigValueType)
@@ -106,6 +107,16 @@ class Provider:
         :param action: The action id of the pressed button (an entry's ``action`` key).
         """
         raise ActionUnavailable(f"Unknown action: {action}")
+
+    async def get_troubleshoot_problems(self) -> list[TroubleshootProblem]:
+        """
+        Return the problems the troubleshooter of this provider offers, as they apply right now.
+
+        Each problem shows as a card next to the ones the troubleshooter offers itself. Leave a
+        problem out while its settings can not help, such as with a setting that has no effect on
+        how this provider runs right now.
+        """
+        return []
 
     async def handle_menu_action(
         self, action_id: str, uri: str, player_id: str | None

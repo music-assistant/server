@@ -107,13 +107,18 @@ _CUSTOM_IMAGE_FORMAT_EXTENSIONS: dict[str, str] = {"JPEG": "jpg", "MPO": "jpg"}
 
 def is_svg_data(data: bytes) -> bool:
     """Return True when the given bytes appear to be an SVG image."""
-    if not data:
-        return False
-    # the root <svg> may be preceded by an xml declaration, doctype or comment
-    sample = data[:1024].lstrip()
-    if not sample[:64].lower().startswith((b"<?xml", b"<svg", b"<!--", b"<!doctype")):
-        return False
-    return b"<svg" in sample.lower()
+    # the root <svg> may be preceded by a byte order mark, xml declaration, comments and
+    # an svg doctype; each of those is skipped by finding its end, which keeps this linear
+    sample = data[:1024].removeprefix(b"\xef\xbb\xbf").lower()
+    pos = 0
+    while pos >= 0:
+        while sample[pos : pos + 1].isspace():
+            pos += 1
+        if sample.startswith(b"<svg", pos):
+            after_name = sample[pos + 4 : pos + 5]
+            return after_name in (b">", b"/") or after_name.isspace()
+        pos = _svg_prolog_end(sample, pos)
+    return False
 
 
 def detect_image_content_format(data: bytes) -> str | None:
@@ -973,3 +978,23 @@ async def _write_thumb_to_disk(
     finally:
         with contextlib.suppress(OSError):
             await asyncio.to_thread(Path(temp_filepath).unlink)
+
+
+def _svg_prolog_end(sample: bytes, pos: int) -> int:
+    """Return the index after the svg prolog part at pos, or -1 when there is none."""
+    if sample.startswith(b"<?xml", pos):
+        end = sample.find(b"?>", pos)
+        return -1 if end < 0 else end + 2
+    if sample.startswith(b"<!--", pos):
+        end = sample.find(b"-->", pos + 4)
+        return -1 if end < 0 else end + 3
+    if sample.startswith(b"<!doctype", pos) and sample[pos + 9 : pos + 20].lstrip().startswith(
+        b"svg"
+    ):
+        end = sample.find(b">", pos)
+        # an internal subset in [...] may hold '>' characters of its own
+        if end >= 0 and (subset := sample.find(b"[", pos, end)) >= 0:
+            subset_end = sample.find(b"]", subset)
+            end = sample.find(b">", subset_end) if subset_end >= 0 else -1
+        return -1 if end < 0 else end + 1
+    return -1

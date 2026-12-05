@@ -1,8 +1,10 @@
 """Tests for the per-queue config layer (migration + parsing)."""
 
+from __future__ import annotations
+
 from collections.abc import AsyncIterator
 from types import SimpleNamespace
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import MagicMock
 
 from music_assistant_models.config_entries import ConfigEntry, PlayerQueueConfig
@@ -10,12 +12,18 @@ from music_assistant_models.enums import ConfigEntryType
 
 from music_assistant.constants import (
     CONF_ENTRY_CROSSFADE_DURATION,
+    CONF_PLAYER_QUEUES,
 )
 from music_assistant.controllers.config import ConfigController
 from music_assistant.controllers.config.migrations import _migrate_player_queue_settings
 from music_assistant.controllers.player_queues.constants import (
     CONF_AUTOPLAY_PLAYLIST,
 )
+
+if TYPE_CHECKING:
+    import pytest
+
+    from music_assistant.mass import MusicAssistant
 
 
 def _migrate(data: dict[str, Any]) -> bool:
@@ -130,3 +138,27 @@ async def test_get_player_queue_config_for_api_populates_playlist_options() -> N
         ("Chill", "library://playlist/1"),
         ("Party", "library://playlist/2"),
     ]
+
+
+async def test_core_config_get_populates_playlist_options(
+    mass: MusicAssistant, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The core 'get' command offers the library playlists for the global autoplay playlist."""
+
+    async def _playlists() -> AsyncIterator[SimpleNamespace]:
+        yield SimpleNamespace(uri="library://playlist/1", name="Chill")
+        yield SimpleNamespace(uri="library://playlist/2", name="Party")
+
+    monkeypatch.setattr(mass.music.playlists, "iter_library_items", _playlists)
+
+    assert mass.command_handlers["config/core/get"].target == mass.config.get_core_config_for_api
+    config = await mass.config.get_core_config_for_api(CONF_PLAYER_QUEUES)
+
+    options = config.values[CONF_AUTOPLAY_PLAYLIST].options
+    assert [(opt.title, opt.value) for opt in options] == [
+        ("Chill", "library://playlist/1"),
+        ("Party", "library://playlist/2"),
+    ]
+    # the config the server reads itself does no library lookup
+    internal = await mass.config.get_core_config(CONF_PLAYER_QUEUES)
+    assert internal.values[CONF_AUTOPLAY_PLAYLIST].options == []

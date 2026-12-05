@@ -96,8 +96,11 @@ audio prefs, wire models) is shared infrastructure owned by the Spotify Connect 
   Seeks, skips and jumps to an item that was not fed (an episode, which the engine will
   not take into its queue) move the same engine: sink suspended, FIFO drained, command confirmed, sink resumed. A fed
   item nobody claims within 10 s, or a run left serving nobody for 2 s, stops the
-  daemon; a request the running engine cannot serve (the player's normalization switch
-  changed, the engine died, a move that did not land) gets a fresh run.
+  daemon. So does a stream letting go of an item the engine owed audio for 5 s
+  (`_STUCK_ENGINE_S`): that engine may never send any again, and the next request
+  would fail on it too. A request the running engine cannot serve (the player's
+  normalization switch changed, the engine died, a move that did not land) gets a
+  fresh run.
 - **One stream slot**: a Spotify account supports a single active stream, and the run
   is it. A request for another item while a run is live is reported as
   `ProviderStreamLimitError` capacity: a speculative prepare gives up softly (or waits
@@ -108,8 +111,9 @@ audio prefs, wire models) is shared infrastructure owned by the Spotify Connect 
   frees the moment an item's audio has *fully arrived* — the
   buffer's fill closes the provider stream at EOF and the fill-complete hook starts
   fetching the next queue item right away, so the engine's ~1.1x delivery surplus
-  compounds across a listening session. A new request for the very item being
-  delivered is a seek of it: the running engine seeks to the target. A continuation the seek
+  carries over from one item to the next, up to the lead limit (see Pacing). A new
+  request for the very item being delivered is a seek of it: the running engine seeks
+  to the target. A continuation the seek
   replaced (an audiobook's next chapter) ends with `StreamSupersededError` instead of
   taking the run back.
 - **The Spotify app can see the run.** While a queue plays, the engine shows up in the
@@ -147,13 +151,29 @@ audio prefs, wire models) is shared infrastructure owned by the Spotify Connect 
   both ear-tested: the surplus is the lead a boundary's crossfade is built from, while
   a large burst window is unpaced and audibly destabilizes track starts. Do not add
   ffmpeg-side pacing on top of this. The pacing clock restarts after any gap instead
-  of making it up, since catching up would mean exactly that unpaced burst.
+  of making it up, since catching up would mean exactly that unpaced burst. While the
+  buffers of the item and of the one before it hold 60 s (`_MAX_LEAD_S`) or more beyond
+  the furthest their readers asked for, the capture is read at realtime. A lead past
+  90 s (`_EXCESS_LEAD_S`) comes from a reader that stalled or started over (a regroup,
+  an announcement): the capture is then read at 0.5x until the lead is back at 60 s.
+  It is not stopped for that, unlike for a full cushion: the streams core gives up on a
+  source that sends no audio for 20 s. The item before only counts while a stream still
+  reads it, since a skip leaves the rest of it unread for good. Without these limits an
+  item's audio can fully arrive before the speaker asks for it, nothing takes up the
+  item after it from the running engine, and that item starts on a fresh run.
 - **Backpressure is the cushion's**: the FIFO holds well under a second, so the reader
   drains it continuously into a small bounded cushion the item stream consumes. A full
   cushion — the item's buffer is at its memory-tiered capacity — suspends the capture
   sink, which pauses the engine; space resumes it. The engine's pause silence is kept
   out of the delivered PCM the same way, and leading infrastructure silence and the
   sink's tail padding are trimmed per run.
+- **A buffering engine keeps the sink**: Soloist 2 only goes from `buffering` to
+  `playing` once the sink takes its audio, and it reports `buffering` after a track
+  change, on a start and about 2 s before the end of the last item it was given.
+  Suspending the sink on that report leaves the two waiting on each other, so the sink
+  stays running while a stream waits for the item. The zeros it renders meanwhile are
+  dropped in whole frames and count towards the stall timeout, so an engine that never
+  recovers still fails the item.
 - **Delimiting**: an item ends at its cut, when the engine stops at the end of the last
   item it was given, or when it wanders on to something it was not given. A daemon exit
   fails the item it was on; whatever the sink renders after it is padding and is dropped. The

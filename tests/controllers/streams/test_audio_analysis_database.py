@@ -391,7 +391,9 @@ async def test_coverage_reads_analysis_rows_through_covering_indexes(
     """Coverage counts never read the analysis records, which hold the large payloads."""
     await ctrl.setup_database()
     ctrl.mass.providers = [MagicMock(domain="filesystem_local", available=True)]  # type: ignore[misc]
-    ctrl.mass.get_provider = MagicMock(return_value=MagicMock(analysis_version=2))  # type: ignore[method-assign]
+    ctrl.mass.get_provider = MagicMock(  # type: ignore[method-assign]
+        return_value=MagicMock(analysis_version=2, media_types=frozenset({MediaType.TRACK}))
+    )
     database = ctrl.database
     count_from_query = database.get_count_from_query
     plan_steps: list[str] = []

@@ -590,6 +590,8 @@ class Player:
         # the ids of all protocols that belong to the player, attached or not
         self._protocol_ids: set[str] = set()
         self._active_output_protocol: str | None = None
+        # the active output protocol last set, which stays after the player went idle
+        self._last_output_protocol: str | None = None
         self._extra_data: dict[str, Any] = {}
         self._active_mass_source: str | None = None
         # when a player that went idle forgets its active mass source (monotonic)
@@ -1171,6 +1173,8 @@ class Player:
         self.mass.cancel_task(f"clear_active_protocol_{self.player_id}")
         if self._own_protocol is not None and protocol_id == self._own_protocol.protocol_id:
             protocol_id = "native"  # Normalize to "native" for the native protocol
+        if protocol_id:
+            self._last_output_protocol = protocol_id
         if self._active_output_protocol == protocol_id:
             return  # No change
         if protocol_id:
@@ -1271,6 +1275,17 @@ class Player:
         ):
             return protocol
         return self._own_protocol
+
+    @property
+    def last_output_protocol(self) -> PlayerProtocol | None:
+        """
+        Return the protocol that rendered the audio of the player the last time it played.
+
+        Kept until the server restarts or the protocol is detached; None while unknown.
+        """
+        if self._last_output_protocol is None:
+            return None
+        return self.get_output_protocol(self._last_output_protocol)
 
     @overload
     def get_config_value(
@@ -1556,13 +1571,14 @@ class Player:
         self._probe_synced_to.pop(protocol_id, None)
         if forget:
             self._protocol_ids.discard(protocol_id)
-        if self._active_output_protocol == protocol_id or (
-            self._active_output_protocol == "native"
-            and self._own_protocol is not None
-            and self._own_protocol.protocol_id == protocol_id
-        ):
-            self._active_output_protocol = None
         own = self._own_protocol
+        removed_ids = {protocol_id}
+        if own is not None and own.protocol_id == protocol_id:
+            removed_ids.add("native")
+        if self._active_output_protocol in removed_ids:
+            self._active_output_protocol = None
+        if self._last_output_protocol in removed_ids:
+            self._last_output_protocol = None
         if own is not None and own.protocol_id == protocol_id:
             if own.external_pause_idle_timeout is not None:
                 self.mass.cancel_timer(f"external_pause_{self.player_id}")
@@ -2468,7 +2484,7 @@ class Player:
             if own_protocol is not None
             else _absent_protocol_snapshot(self.player_id, self._missing_provider_reason())
         )
-        own.source_list = self._name_inputs_of_other_players(own.source_list)
+        own.source_list = self._resolve_input_owners(own.source_list)
         peers: dict[str, PeerSnapshot] = {}
         linked, active_protocol, foreign_app = self._collect_protocols(
             peers, probe_synced_to=not own.synced_to
@@ -2495,6 +2511,7 @@ class Player:
                 protocol_can_group_with |= self._collect_can_group_with(peers, protocol)
         groups = self._collect_groups(peers)
         session = self.mass.players.get_audio_source_session(self.player_id)
+        session_owner = self._shown_source_owner(session)
         followed_sessions = self._collect_followed_sessions(groups, synced_to)
         standing_sources = self._collect_standing_sources()
         input_sources = self._collect_input_sources()
@@ -2576,14 +2593,16 @@ class Player:
                 and not (session.stream_metadata and session.stream_metadata.image_url)
                 else None
             ),
+            session_owner_name=session_owner.name if session_owner else None,
             followed_sessions=followed_sessions,
-            followed_source_names={
-                holder_id: self.mass.players.get_audio_source_name(x.source, self.player_id)
+            followed_owner_names={
+                holder_id: owner.name
                 for holder_id, x in followed_sessions.items()
+                if (owner := self._shown_source_owner(x))
             },
             standing_sources=standing_sources,
             input_sources=input_sources,
-            source_names=self._source_names(
+            source_owner_ids=self._source_owner_ids(
                 [
                     *standing_sources,
                     *input_sources,
@@ -2722,35 +2741,37 @@ class Player:
                 sessions[parent_id] = session
         return sessions
 
-    def _source_names(self, sources: Iterable[AudioSource]) -> dict[str, str]:
-        """Return the names of the given audio sources as shown on the player, by uri."""
+    def _source_owner_ids(self, sources: Iterable[AudioSource]) -> dict[str, str]:
+        """Return the ids of the players the given audio sources are shown with, by uri."""
+        players = self.mass.players
         return {
-            source.uri: self.mass.players.get_audio_source_name(source, self.player_id)
+            source.uri: owner.player_id
             for source in sources
             if source.uri
+            and (owner := players.get_audio_source_shown_owner(source, self.player_id))
         }
 
-    def _name_inputs_of_other_players(self, sources: list[PlayerSource]) -> list[PlayerSource]:
+    def _shown_source_owner(self, session: AudioSourceSession | None) -> Player | None:
+        """Return the player the source of a live session is shown with on the player."""
+        if session is None:
+            return None
+        return self.mass.players.get_audio_source_shown_owner(session.source, self.player_id)
+
+    def _resolve_input_owners(self, sources: list[PlayerSource]) -> list[PlayerSource]:
         """
-        Return the sources of the device, an input of another player named as shown on this one.
+        Return the sources of the device, an input of another player naming it by its player id.
 
         Such an input names its player by the id the provider knows it by. It is left out when
         that names no player Music Assistant has, such as a disabled one.
         """
         players = self.mass.players
-        named: list[PlayerSource] = []
+        resolved: list[PlayerSource] = []
         for source in sources:
             if source.owner_player_id is None:
-                named.append(source)
+                resolved.append(source)
             elif owner := players.get_audio_source_owner(source):
-                named.append(
-                    replace(
-                        source,
-                        name=players.get_audio_source_name(source, self.player_id),
-                        owner_player_id=owner.player_id,
-                    )
-                )
-        return named
+                resolved.append(replace(source, owner_player_id=owner.player_id))
+        return resolved
 
     def _collect_peer(
         self,

@@ -23,6 +23,7 @@ from music_assistant.controllers.streams.file_stream import (
     FileStream,
     FileStreams,
     declared_frames,
+    fits_in_file,
     mp3_frame_at,
     mp3_frame_count,
     mp3_frame_offset,
@@ -1082,3 +1083,34 @@ def test_a_queue_that_stops_releases_its_files() -> None:
 
     assert files.get("p1", current) is None
     assert files.get("p2", other_queue) is not None
+
+
+@pytest.mark.parametrize(
+    ("output_format", "seconds", "fits"),
+    [
+        # 4 GiB of WAV is 6 hours and 45 minutes at 44.1 kHz in 16 bit
+        (AudioFormat(content_type=ContentType.WAV, sample_rate=44100, bit_depth=16), 24347, True),
+        (AudioFormat(content_type=ContentType.WAV, sample_rate=44100, bit_depth=16), 24348, False),
+        # and a little over 4 hours at 48 kHz in 24 bit
+        (AudioFormat(content_type=ContentType.WAV, sample_rate=48000, bit_depth=24), 14913, True),
+        (AudioFormat(content_type=ContentType.WAV, sample_rate=48000, bit_depth=24), 14914, False),
+        (AudioFormat(content_type=ContentType.MP3, sample_rate=44100, bit_depth=16), 200000, True),
+    ],
+)
+def test_a_wav_file_holds_what_its_header_can_count(
+    output_format: AudioFormat, seconds: int, fits: bool
+) -> None:
+    """A WAV file ends where the 32 bit sizes in its header do, an MP3 file has no such end."""
+    assert fits_in_file(seconds * output_format.sample_rate, output_format) is fits
+
+
+def test_the_largest_wav_file_has_a_header_that_holds_its_size() -> None:
+    """The size check and the header agree on the last frame that fits."""
+    output_format = AudioFormat(content_type=ContentType.WAV, sample_rate=44100, bit_depth=16)
+    frames = file_stream.WAV_MAX_DATA_SIZE // 4
+
+    assert fits_in_file(frames, output_format)
+    assert not fits_in_file(frames + 1, output_format)
+    header = FileStream(output_format, output_format, frames, 60).head(range(44))
+    assert struct.unpack("<L", header[4:8])[0] == 36 + frames * 4 <= 0xFFFFFFFF
+    assert struct.unpack("<L", header[40:44])[0] == frames * 4

@@ -46,7 +46,7 @@ async def test_repeat_and_shuffle_reach_clients_through_the_controller() -> None
     player._build_current_media_metadata = partial(
         SendspinPlayer._build_current_media_metadata, player
     )
-    player._queue_repeat_shuffle = SendspinPlayer._queue_repeat_shuffle
+    player._repeat_shuffle = SendspinPlayer._repeat_shuffle
     player._publish_repeat_shuffle = partial(SendspinPlayer._publish_repeat_shuffle, player)
 
     await SendspinPlayer.send_current_media_metadata(player)
@@ -66,7 +66,7 @@ def test_queue_update_publishes_repeat_and_shuffle_for_the_playing_queue_only() 
     player.mass.player_queues.get.return_value = MagicMock(
         repeat_mode=RepeatMode.ONE, shuffle_enabled=True
     )
-    player._queue_repeat_shuffle = SendspinPlayer._queue_repeat_shuffle
+    player._repeat_shuffle = SendspinPlayer._repeat_shuffle
     player._publish_repeat_shuffle = partial(SendspinPlayer._publish_repeat_shuffle, player)
 
     SendspinPlayer.on_queue_updated(player, "other-queue")

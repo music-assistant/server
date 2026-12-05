@@ -223,6 +223,29 @@ def test_a_speaker_defaults_to_lossless_uncompressed(sonos_player: SonosPlayer) 
     assert sonos_player.default_playback_quality is PlaybackQuality.LOSSLESS_UNCOMPRESSED
 
 
+def test_a_speaker_fetches_files(sonos_player: SonosPlayer) -> None:
+    """A speaker is built around files, so it gets a track as a file where that is possible."""
+    assert sonos_player.fetches_files is True
+
+
+@pytest.mark.parametrize(("served_as_file", "flag"), [(True, "01"), (False, "00")])
+async def test_the_metadata_of_a_track_tells_whether_its_stream_answers_parts(
+    sonos_player: SonosPlayer, served_as_file: bool, flag: str
+) -> None:
+    """A speaker gets the byte seek flag for a track it can fetch as a file, and only then."""
+    serves_as_file = cast("MagicMock", sonos_player.provider.mass.streams.stream_url_serves_as_file)
+    serves_as_file.return_value = served_as_file
+
+    await sonos_player.play_media(_make_media())
+    await sonos_player.enqueue_next_media(_make_media())
+
+    played = sonos_player.soco.play_uri.call_args.kwargs["meta"]
+    enqueued = dict(sonos_player.soco.avTransport.SetNextAVTransportURI.call_args.args[0])
+    for didl in (played, enqueued["NextURIMetaData"]):
+        assert f"DLNA.ORG_OP={flag};" in didl
+    serves_as_file.assert_called_with(STREAM_URL)
+
+
 def test_pause_is_advertised_as_a_supported_feature(sonos_player: SonosPlayer) -> None:
     """Without the feature the player controller converts every pause into a stop."""
     assert PlayerFeature.PAUSE in sonos_player.supported_features
@@ -552,6 +575,28 @@ async def test_repeated_commands_collapse_to_one_pending_poll(
 
     assert _pending_polls(timer_mass) == [_poll_id(player)]
     assert first_handle.cancelled()
+
+
+async def test_a_seek_on_the_speaker_reads_the_new_position_back(
+    timer_mass: MusicAssistant,
+) -> None:
+    """A speaker that asks for its file again after a seek of its own reports where it is."""
+    player = _make_player(timer_mass, "RINCON_000E58AAAAAA01400", "Kitchen")
+    player.soco.group.coordinator.uid = player.protocol_id
+    player.soco.group.members = [player.soco.group.coordinator]
+    _set_transport_state(player, "PLAYING")
+    _set_track_info(player, STREAM_URL, "0:00:26")
+    await player.poll()
+    assert player.elapsed_time == 26
+
+    player.on_file_requested_again()
+    assert _pending_polls(timer_mass) == [_poll_id(player)]
+    poll_due_in = timer_mass._tracked_timers[_poll_id(player)].when() - timer_mass.loop.time()
+    assert poll_due_in < player.poll_interval
+    _set_track_info(player, STREAM_URL, "0:01:00")
+    await player.poll()
+
+    assert player.elapsed_time == 60
 
 
 async def test_each_speaker_keeps_its_own_pending_poll(timer_mass: MusicAssistant) -> None:

@@ -227,13 +227,14 @@ def _queue_item_with_mapping(media_item_cls: type) -> QueueItem:
         # streams in as it arrives, so a second of audio here would only be a second
         # of extra startup delay
         pytest.param(True, True, None, MediaType.TRACK, 1, id="realtime_crossfade"),
+        # Automatic normalization plays a fixed gain, which needs no audio ahead
         pytest.param(
             True,
             False,
             VolumeNormalizationMode.DYNAMIC,
             MediaType.TRACK,
-            2,
-            id="realtime_dynamic_normalization",
+            1,
+            id="realtime_automatic_normalization",
         ),
         pytest.param(False, True, None, MediaType.TRACK, 8, id="non_realtime_crossfade"),
         pytest.param(
@@ -241,16 +242,16 @@ def _queue_item_with_mapping(media_item_cls: type) -> QueueItem:
             False,
             VolumeNormalizationMode.DYNAMIC,
             MediaType.RADIO,
-            3,
-            id="non_realtime_dynamic_radio",
+            2,
+            id="non_realtime_automatic_radio",
         ),
         pytest.param(
             False,
             False,
             VolumeNormalizationMode.DYNAMIC,
             MediaType.TRACK,
-            5,
-            id="non_realtime_dynamic_track",
+            2,
+            id="non_realtime_automatic_track",
         ),
         pytest.param(False, False, None, MediaType.TRACK, 2, id="non_realtime_default"),
     ],
@@ -263,8 +264,6 @@ async def test_ready_threshold_ladder(
     expected_threshold: int,
 ) -> None:
     """The buffered-ready threshold follows the realtime ladder, leaving the old one intact."""
-    # a realtime source is only ever raised above the floor by dynamic normalization,
-    # which genuinely needs its lookahead
     queue = SimpleNamespace(crossfade_enabled=crossfade_enabled)
     mass, scheduled_tasks, _seek_positions = _make_mass_for_get_buffer(queue=queue)
     streamdetails = _make_stream_details(
@@ -2375,7 +2374,6 @@ def _flow_handler(
     controller._open_item_streams = {}
     controller._flow_bytes_sent = {}
     controller._active_output_streams = 0
-    controller._flow_mode_owners = {}
     controller._boundary_mix_owners = {}
     controller.get_crossfade_mode = MagicMock(return_value=CrossfadeMode.DISABLED)
 
@@ -2553,7 +2551,6 @@ async def test_single_item_handler_ends_a_failed_stream_instead_of_raising(
     """The response is already sent, so a failed item ends it instead of raising."""
     controller, request, _ = _single_item_handler(is_realtime=False, capture_ffmpeg=monkeypatch)
     controller._active_output_streams = 0
-    controller._flow_mode_owners = {}
     controller._boundary_mix_owners = {}
 
     async def _failing_stream(**_kwargs: Any) -> AsyncGenerator[bytes]:

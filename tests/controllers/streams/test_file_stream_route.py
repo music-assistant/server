@@ -33,6 +33,7 @@ from music_assistant.controllers.streams import file_stream
 from music_assistant.controllers.streams.audio_buffer import AudioBuffer
 from music_assistant.controllers.streams.controller import StreamsController
 from music_assistant.controllers.streams.file_stream import (
+    HEAD_SIZE,
     MAX_FILL_SECONDS,
     PRECISE_LENGTH_MARGIN,
     FileStream,
@@ -41,6 +42,7 @@ from music_assistant.controllers.streams.file_stream import (
     mp3_frame_offset,
 )
 from music_assistant.helpers.ffmpeg import check_ffmpeg_version, get_ffmpeg_stream
+from music_assistant.models.player_protocol import PlayerProtocol
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, AsyncIterator, Iterator
@@ -62,6 +64,17 @@ MP3_48K = AudioFormat(content_type=ContentType.MP3, sample_rate=48000, bit_depth
 MP3_BYTES_PER_SECOND = 40000
 # the 49 frames an encode of an MP3 at 44.1 kHz can start on every time: their bytes and time
 MP3_BLOCK_SIZE, MP3_BLOCK_MS = 51200, 1280
+
+
+def _protocol(**attributes: Any) -> MagicMock:
+    """
+    Return a player protocol with the given attributes, which picks its deliveries for real.
+
+    :param attributes: The attributes of the protocol.
+    """
+    protocol = MagicMock(**attributes)
+    protocol.deliveries_for = MethodType(PlayerProtocol.deliveries_for, protocol)
+    return protocol
 
 
 def _tone(seconds: float, pcm_format: AudioFormat = PCM_16) -> bytes:
@@ -147,6 +160,11 @@ class _Download:
             self.hang_up()
 
 
+def _run_as_task(target: Any, **_kwargs: Any) -> Any:
+    """Run a coroutine as a task, as the server does, and leave what a mock made alone."""
+    return asyncio.ensure_future(target) if asyncio.iscoroutine(target) else MagicMock()
+
+
 class _Rig:
     """A streams controller that serves one track from a decoded buffer to one player."""
 
@@ -159,6 +177,7 @@ class _Rig:
         output_format: AudioFormat = WAV_16,
         filter_params: tuple[str, ...] = (),
         seek_position: int = 0,
+        media_type: MediaType = MediaType.TRACK,
     ) -> None:
         """
         Initialize the rig.
@@ -169,6 +188,7 @@ class _Rig:
         :param output_format: Format the player gets.
         :param filter_params: The filters of the player.
         :param seek_position: The position the queue item starts at.
+        :param media_type: The kind of media the queue item is.
         """
         self.pcm = pcm
         self.pcm_format = pcm_format
@@ -181,7 +201,7 @@ class _Rig:
             provider="local--1",
             item_id=ITEM_ID,
             audio_format=AudioFormat(content_type=ContentType.FLAC),
-            media_type=MediaType.TRACK,
+            media_type=media_type,
             stream_type=StreamType.LOCAL_FILE,
             path="/music/item1.flac",
             duration=duration,
@@ -196,12 +216,13 @@ class _Rig:
             items=[self.queue_item],
             session_id=SESSION_ID,
         )
-        self.player = MagicMock(
+        self.player = _protocol(
             protocol_id=PLAYER_ID,
             group_members=[],
             fetches_files=True,
             requires_complete_files=False,
         )
+        self.player.get_supported_sample_rates.return_value = [(44100, 16), (48000, 24)]
         # the pacing arguments of every encode that was started
         self.pacing: list[list[str]] = []
 
@@ -213,15 +234,36 @@ class _Rig:
         ctrl._requested_item_ids.return_value = set()
         ctrl._release_abandoned_item_sources = AsyncMock()
         ctrl._file_streams = FileStreams()
+        ctrl._delivery_choices = {}
+        ctrl._lossy_sources = {}
         # bind the real methods: the mocked self would silently swallow them otherwise
         for name in (
+            "resolve_stream_url",
             "serves_as_file",
             "stream_url_serves_as_file",
+            "item_delivery",
+            "_can_deliver",
+            "_can_be_served_in_parts",
+            "_fades_into_next_item",
+            "_plays_again_with_its_mixes",
+            "_fits_in_file",
+            "_delivery_choice",
+            "_settle_delivery",
+            "sent_in_parts",
+            "_source_is_lossy",
+            "_item_codec",
+            "_streams_as_hls",
+            "_goes_out_as_hls",
+            "_item_audio_input",
             "_select_item_crossfade_mode",
             "_serve_file",
+            "_declared_length",
             "_send_file_part",
             "_encode_file",
+            "_part_audio_input",
+            "_player_encode",
             "_log_cut_off",
+            "_wait_for_source_length",
         ):
             setattr(ctrl, name, MethodType(getattr(StreamsController, name), ctrl))
         ctrl.get_crossfade_mode.return_value = CrossfadeMode.DISABLED
@@ -232,11 +274,15 @@ class _Rig:
         ctrl.mass.config.get_raw_core_config_value.return_value = 8
         ctrl.audio.select_pcm_format = AsyncMock(return_value=pcm_format)
         ctrl.audio.get_output_format = AsyncMock(return_value=output_format)
+        ctrl.audio.item_output_format.return_value = output_format
         ctrl.audio.fade_into_pending.return_value = False
         ctrl.audio.get_player_output_plan.return_value = MagicMock(
             filter_params=list(filter_params)
         )
         ctrl.audio.get_queue_item_stream = MagicMock(side_effect=self._item_stream)
+        # a source that is asked to open has nothing more to tell, unless a test lets it
+        ctrl.audio.get_audio_buffer = AsyncMock(return_value=self.buffer)
+        ctrl.mass.create_task = MagicMock(side_effect=_run_as_task)
 
     @property
     def encodes(self) -> int:
@@ -392,6 +438,33 @@ async def test_a_plain_request_gets_the_whole_file(rig: _Rig) -> None:
 
 
 @pytest.mark.usefixtures("passthrough_encoder")
+async def test_no_part_of_a_resumed_track_fades_in(rig: _Rig) -> None:
+    """A resumed track is a file without its fade-in, from the request that settles it."""
+    streamdetails = rig.queue_item.streamdetails
+    assert streamdetails is not None
+    streamdetails.fade_in = True
+    fade_in_per_encode: list[bool] = []
+
+    def _item_stream(queue_item: QueueItem, *args: Any, **kwargs: Any) -> AsyncGenerator[bytes]:
+        assert queue_item.streamdetails is not None
+        fade_in_per_encode.append(queue_item.streamdetails.fade_in)
+        return rig._item_stream(queue_item, *args, **kwargs)
+
+    rig.ctrl.audio.get_queue_item_stream.side_effect = _item_stream
+    await rig.decode()
+
+    await rig.fetch(method="HEAD")
+    # a probe settles nothing
+    assert streamdetails.fade_in
+    first, _ = await rig.fetch(f"bytes={100 * KIB_16}-")
+    second, _ = await rig.fetch()
+
+    assert (first.status, second.status) == (206, 200)
+    assert fade_in_per_encode
+    assert not any(fade_in_per_encode)
+
+
+@pytest.mark.usefixtures("passthrough_encoder")
 @pytest.mark.parametrize(
     ("byte_range", "first", "last"),
     [
@@ -455,6 +528,21 @@ async def test_a_head_request_gets_the_length_without_opening_the_track(
     assert body == b""
     assert rig.encodes == 0
     rig.ctrl.audio.claim_item.assert_not_called()
+
+
+@pytest.mark.usefixtures("passthrough_encoder")
+async def test_a_track_went_out_as_a_file_once_its_audio_was_asked_for(rig: _Rig) -> None:
+    """A request for the audio settles that the track went out as a file, for its session only."""
+    await rig.decode()
+
+    await rig.fetch(method="HEAD")
+    assert rig.ctrl.sent_in_parts(QUEUE_ID, ITEM_ID) is False
+
+    await rig.fetch()
+    assert rig.ctrl.sent_in_parts(QUEUE_ID, ITEM_ID) is True
+
+    rig.queue_data.session_id = "sess2"
+    assert rig.ctrl.sent_in_parts(QUEUE_ID, ITEM_ID) is False
 
 
 def _play(rig: _Rig, queue_item: QueueItem) -> None:
@@ -523,13 +611,13 @@ async def test_a_file_asked_under_a_group_id_outlives_a_change_of_its_leader(rig
     """
     await rig.decode()
     _play(rig, rig.queue_item)
-    old_leader = MagicMock(
+    old_leader = _protocol(
         protocol_id="old_leader",
         group_members=[],
         fetches_files=True,
         requires_complete_files=False,
     )
-    new_leader = MagicMock(
+    new_leader = _protocol(
         protocol_id="new_leader",
         group_members=[],
         fetches_files=True,
@@ -549,6 +637,35 @@ async def test_a_file_asked_under_a_group_id_outlives_a_change_of_its_leader(rig
     assert list(rig.ctrl._file_streams._files) == [PLAYER_ID]
     old_leader.on_file_requested_again.assert_not_called()
     new_leader.on_file_requested_again.assert_called_once_with()
+
+
+@pytest.mark.usefixtures("passthrough_encoder")
+async def test_the_parts_of_a_file_after_a_change_of_its_leader_get_the_dsp_of_the_new_leader(
+    rig: _Rig,
+) -> None:
+    """A part encoded after the group got another leader is processed for that leader."""
+    await rig.decode()
+    _play(rig, rig.queue_item)
+    old_leader = _protocol(
+        protocol_id="old_leader",
+        group_members=[],
+        fetches_files=True,
+        requires_complete_files=False,
+    )
+    new_leader = _protocol(
+        protocol_id="new_leader",
+        group_members=[],
+        fetches_files=True,
+        requires_complete_files=False,
+    )
+    rig.ctrl.mass.players.get_output_protocol.return_value = old_leader
+    await rig.fetch()
+
+    rig.ctrl.mass.players.get_output_protocol.return_value = new_leader
+    await rig.fetch(f"bytes={HEAD_SIZE}-")
+
+    assert rig.encodes == 2
+    assert rig.ctrl.audio.get_player_output_plan.call_args.kwargs["protocol_id"] == "new_leader"
 
 
 @pytest.mark.usefixtures("passthrough_encoder")
@@ -853,7 +970,6 @@ async def test_a_track_that_is_shorter_than_its_item_lists_ends_where_its_audio_
     assert refusal.value.headers["Content-Range"] == f"bytes */{real}"
 
 
-@pytest.mark.usefixtures("passthrough_encoder")
 @pytest.mark.usefixtures("passthrough_encoder")
 @pytest.mark.parametrize(
     ("byte_range", "wanted"),
@@ -1735,7 +1851,8 @@ def _repeat(rig: _Rig, repeat_mode: RepeatMode, *, crossfade: bool, items: int =
         (lambda rig: _complete_files(rig, crossfade=True), True),
         (lambda rig: _complete_files(rig, gapless=True, crossfade=True), False),
         (lambda rig: _complete_files(rig, fade_pending=True), False),
-        (lambda rig: setattr(rig.queue_item.streamdetails, "fade_in", True), False),
+        # the fade-in of a resume gives way to the file
+        (lambda rig: setattr(rig.queue_item.streamdetails, "fade_in", True), True),
         (lambda rig: setattr(rig.queue_item.streamdetails, "tail_overlap", Mock()), False),
         (lambda rig: setattr(rig.queue_item.streamdetails, "allow_seek", False), False),
         # the next track is asked about before its stream details are there
@@ -1768,10 +1885,37 @@ def _repeat(rig: _Rig, repeat_mode: RepeatMode, *, crossfade: bool, items: int =
     ],
 )
 def test_what_is_served_as_a_file(rig: _Rig, change: Any, served_as_file: bool) -> None:
-    """Only a track at normal speed, without a fade-in or a voice-over, is served as a file."""
+    """Only a track at normal speed, without a voice-over, is served as a file."""
     change(rig)
 
     assert rig.ctrl.serves_as_file(rig.player, rig.queue_item, ContentType.WAV) is served_as_file
+
+
+@pytest.mark.usefixtures("passthrough_encoder")
+@pytest.mark.parametrize(
+    "returns",
+    [
+        lambda rig: _repeat(rig, RepeatMode.ONE, crossfade=True),
+        lambda rig: _repeat(rig, RepeatMode.ALL, crossfade=True, items=2),
+    ],
+    ids=["repeat-one", "repeat-of-two"],
+)
+async def test_a_track_that_plays_again_in_its_session_gets_no_file_with_its_old_mixes(
+    rig: _Rig, returns: Any
+) -> None:
+    """What a request was answered with does not cover the next play of a track that repeats."""
+    rig.player.requires_content_length = False
+    await rig.decode()
+    first, _ = await rig.fetch()
+
+    # the queue starts to repeat with crossfade while the track plays as a file
+    returns(rig)
+    again, _ = await rig.fetch(method="HEAD")
+
+    assert first.headers["Accept-Ranges"] == "bytes"
+    assert again.content_length is None
+    assert again.headers["Accept-Ranges"] == "none"
+    assert not rig.ctrl.serves_as_file(rig.player, rig.queue_item, ContentType.WAV)
 
 
 @pytest.mark.parametrize(

@@ -3,8 +3,9 @@ Stream feeding for the Player Queues controller.
 
 Handles handing the next queue item to the player and preparing its audio: enqueuing the upcoming
 item on the player, preloading its stream details, warming the next track's AudioBuffer ahead of
-playback, and releasing the audio of a queue that stops or is cleared. Owns no per-queue state; it
-is mixed into the controller and reads/mutates the controller's `PlayerQueueData` records.
+playback, hinting it to a realtime source that can play it on, and releasing the audio of a queue
+that stops or is cleared. Owns no per-queue state; it is mixed into the controller and
+reads/mutates the controller's `PlayerQueueData` records.
 """
 
 from __future__ import annotations
@@ -24,7 +25,7 @@ from music_assistant_models.errors import (
     ResourceBusyError,
 )
 
-from music_assistant.constants import ATTR_ANNOUNCEMENT_IN_PROGRESS
+from music_assistant.constants import ATTR_ANNOUNCEMENT_IN_PROGRESS, PlaybackMethod
 from music_assistant.controllers.player_queues.base import _PlayerQueuesBase
 from music_assistant.controllers.players.constants import PlayerLockPurpose
 from music_assistant.controllers.streams.constants import STREAM_SLOT_WAIT_TIMEOUT
@@ -49,6 +50,7 @@ if TYPE_CHECKING:
 
     from music_assistant_models.auth import User
     from music_assistant_models.media_items import Album, Playlist, Track
+    from music_assistant_models.player_queue import PlayerQueue
     from music_assistant_models.queue_item import QueueItem
 
     from music_assistant.controllers.streams.audio_buffer import AudioBuffer
@@ -175,6 +177,52 @@ class StreamFeederMixin(_PlayerQueuesBase):
         if queue_data.last_served_item_id != item_id:
             return
         self.prepare_next_audio_buffer(queue_id, item_id)
+
+    def hint_next_item(self, queue_id: str, queue_item_id: str) -> asyncio.Task[None] | None:
+        """
+        Let the source of a streamed item line up the item that follows it, without preparing it.
+
+        Call when the source of the given item nears its end, and again when another item comes
+        to follow it. Only a realtime source that holds the only stream slot of its provider
+        takes the hint, so it can play the next item on without a gap.
+
+        :param queue_id: The queue the item belongs to.
+        :param queue_item_id: The item whose source nears its end.
+        :return: The handover of the hint, or None when no item follows the given one.
+        """
+        next_item = self.get_next_item(queue_id, queue_item_id)
+        if next_item is None or next_item.queue_item_id == queue_item_id:
+            return None
+        queue_data = self._queue_data[queue_id]
+
+        async def _do_hint() -> None:
+            try:
+                upcoming_item = await self.load_next_queue_item(queue_id, queue_item_id)
+            except QueueEmpty:
+                return
+            except (AudioError, MediaNotFoundError) as err:
+                self.logger.debug("Failed to load the next item to hint: %s", err)
+                return
+            # the queue can be replaced, or its playback end, while the details are fetched
+            if (
+                self.get_item(queue_id, upcoming_item.queue_item_id) is None
+                or queue_data.session_id is None
+            ):
+                return
+            if (
+                (streamed_item := self.get_item(queue_id, queue_item_id))
+                and (holder := self._single_source_slot_holder(streamed_item, upcoming_item))
+                and streamed_item.streamdetails
+                and upcoming_item.streamdetails
+            ):
+                await holder.hint_next_item(
+                    streamed_item.streamdetails, upcoming_item.streamdetails
+                )
+
+        task_id = f"hint_next_item_{queue_id}"
+        return self.mass.create_task(
+            _do_hint(), task_id=task_id, task_name=task_id, abort_existing=True
+        )
 
     def has_stream_slot_to_take_over(self, provider_instance: str, queue_id: str) -> bool:
         """
@@ -341,30 +389,30 @@ class StreamFeederMixin(_PlayerQueuesBase):
         queue_data = self._queue_data[queue_id]
         queue = queue_data.queue
         session_id = queue_data.session_id
-        if queue.flow_mode:
-            # ignore this for flow mode
+        if not self._hands_over_next_item(queue):
             return
 
         async def _hand_over_to_player(next_item: QueueItem) -> None:
             player = self.mass.players.get_player(queue_id)
+            hands_over = self._hands_over_next_item(queue)
             if (
                 player is None
                 or player.playback_state != PlaybackState.PLAYING
                 or player.active_source not in (queue.queue_id, None)
                 or queue_data.session_id != session_id
-                or queue.flow_mode
+                or not hands_over
             ):
                 # nothing re-attempts this handover, so a skip here means the player runs out
                 # of audio when the current track ends - leave a trace of why it was skipped
                 self.logger.debug(
                     "Not enqueuing next track %s on queue %s "
-                    "(state: %s, source: %s, same session: %s, flow mode: %s)",
+                    "(state: %s, source: %s, same session: %s, takes a next track: %s)",
                     next_item.name,
                     queue.display_name,
                     player.playback_state if player else "player unavailable",
                     player.active_source if player else None,
                     queue_data.session_id == session_id,
-                    queue.flow_mode,
+                    hands_over,
                 )
                 return
 
@@ -741,3 +789,17 @@ class StreamFeederMixin(_PlayerQueuesBase):
             and player.active_source == queue_id
             and not player.extra_data.get(ATTR_ANNOUNCEMENT_IN_PROGRESS)
         )
+
+    def _hands_over_next_item(self, queue: PlayerQueue) -> bool:
+        """
+        Return whether the queue hands its next item to its player ahead of time.
+
+        A flow stream has none to hand over, and a player that plays track by track gets its
+        next item from the queue once the current one ended.
+
+        :param queue: The queue.
+        """
+        if queue.flow_mode:
+            return False
+        protocol = self.get_playback_protocol(queue.queue_id)
+        return protocol is None or protocol.playback_method is not PlaybackMethod.TRACK_BY_TRACK

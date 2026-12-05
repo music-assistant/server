@@ -9,7 +9,11 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from music_assistant_models.constants import PLAYER_CONTROL_NATIVE, PLAYER_CONTROL_NONE
-from music_assistant_models.enums import CrossfadeMode, TaskScheduleType
+from music_assistant_models.enums import (
+    CrossfadeMode,
+    TaskScheduleType,
+    VolumeNormalizationMode,
+)
 from music_assistant_models.errors import InvalidDataError
 
 from music_assistant.constants import (
@@ -33,6 +37,7 @@ from music_assistant.constants import (
     CONF_LIVE_SOURCE_PLAYBACK_QUALITY,
     CONF_MUTE_CONTROL,
     CONF_OUTPUT_CHANNELS,
+    CONF_PLAYBACK_METHOD,
     CONF_PLAYBACK_QUALITY,
     CONF_PLAYER_DSP,
     CONF_PLAYER_PROTOCOLS,
@@ -53,8 +58,11 @@ from music_assistant.constants import (
     CONF_UNDERLYING_PLAYER_ID,
     CONF_VOLUME_CONTROL,
     CONF_VOLUME_NORMALIZATION,
+    CONF_VOLUME_NORMALIZATION_RADIO,
+    CONF_VOLUME_NORMALIZATION_TRACKS,
     NON_HTTP_PROVIDERS,
     SAME_AS_PLAYBACK_QUALITY,
+    PlaybackMethod,
     PlaybackQuality,
 )
 from music_assistant.controllers.config.player_split import (
@@ -122,6 +130,15 @@ LEGACY_OUTPUT_CODEC_PLAYBACK_QUALITY = {
 
 # removed player switch to send live sources uncompressed, only referenced by its migration
 LEGACY_PREFER_WAV_FOR_LIVE_SOURCES_KEY = "prefer_wav_for_live_sources"
+
+# removed player flow mode switch, only referenced by its migration
+LEGACY_FLOW_MODE_KEY = "flow_mode"
+
+# removed player flow mode sample rate config key, only referenced by its migration
+LEGACY_FLOW_MODE_SAMPLE_RATE_KEY = "flow_mode_sample_rate"
+
+# removed queue switch to order smart shuffle for Smart Fades, only referenced by its migration
+LEGACY_SMART_SHUFFLE_OPTIMIZE_SMART_FADES_KEY = "smart_shuffle_optimize_smart_fades"
 
 # domains of the removed builtin providers, whose stored configs nothing can load anymore
 RETIRED_BUILTIN_PROVIDER_DOMAINS = ("builtin_player", "universal_player", "sendspin_source")
@@ -741,6 +758,12 @@ async def migrate(data: dict[str, Any]) -> bool:  # noqa: C901, PLR0912, PLR0915
     if _migrate_prefer_wav_to_live_source_quality(data):
         changed = True
 
+    # Move the stored value of the removed flow mode switch to the playback method. It reads
+    # both trees, so it also reaches a config that was split before.
+    # TODO: remove after 2.13 release
+    if _migrate_flow_mode_to_playback_method(data):
+        changed = True
+
     # Negate the stored sync adjust of every AirPlay player, whose positive value now plays
     # earlier like it does on every other protocol. It reads the split trees, so it runs
     # after the split.
@@ -796,6 +819,23 @@ async def migrate(data: dict[str, Any]) -> bool:  # noqa: C901, PLR0912, PLR0915
     # automatically before that setup required the recommended hardware.
     # TODO: remove after 2.13 release
     if _migrate_smart_fades_below_recommended(data):
+        changed = True
+
+    # Drop the stored value of the removed flow mode sample rate setting from every player and
+    # protocol: a continuous stream keeps the sample rate of its first track.
+    # TODO: remove after 2.13 release
+    if _migrate_drop_flow_mode_sample_rate(data):
+        changed = True
+
+    # Drop the stored value of the removed switch to order smart shuffle for Smart Fades from the
+    # global and every per-queue config: smart shuffle does so whenever Smart crossfade is active.
+    # TODO: remove after 2.13 release
+    if _migrate_drop_smart_shuffle_optimize_smart_fades(data):
+        changed = True
+
+    # Move a stored Dynamic volume normalization method to Automatic, which took its place.
+    # TODO: remove after 2.13 release
+    if _migrate_dynamic_volume_normalization_to_automatic(data):
         changed = True
 
     return changed
@@ -1376,6 +1416,14 @@ def _migrate_drop_ugp_output_format(data: dict[str, Any]) -> bool:
     return changed
 
 
+def _migrate_drop_flow_mode_sample_rate(data: dict[str, Any]) -> bool:
+    """Drop the stored value of the removed flow mode sample rate setting from every player."""
+    changed = _drop_player_setting(data, LEGACY_FLOW_MODE_SAMPLE_RATE_KEY)
+    if changed:
+        LOGGER.info("Dropped the removed flow mode sample rate from the player configuration(s)")
+    return changed
+
+
 def _drop_player_setting(data: dict[str, Any], setting_key: str) -> bool:
     """
     Drop the stored value of a removed setting from every player and protocol record.
@@ -1495,6 +1543,58 @@ def _migrate_prefer_wav_to_live_source_quality(data: dict[str, Any]) -> bool:
         LOGGER.info(
             "Moved the live sources switch to the playback quality for live sources in the "
             "player configuration(s)"
+        )
+    return changed
+
+
+def _migrate_flow_mode_to_playback_method(data: dict[str, Any]) -> bool:
+    """Move the stored flow mode switch of every player and protocol to its playback method."""
+    # a player record can hold a copy of a protocol's value under a prefixed key, like the
+    # removed output codec above
+    protocol_key_suffix = f"{CONF_PROTOCOL_KEY_SPLITTER}{LEGACY_FLOW_MODE_KEY}"
+    protocols = data.get(CONF_PLAYER_PROTOCOLS)
+    changed = False
+    for tree in (CONF_PLAYERS, CONF_PLAYER_PROTOCOLS):
+        records = data.get(tree)
+        if not isinstance(records, dict):
+            continue
+        for record in records.values():
+            if not isinstance(record, dict):
+                continue
+            values = record.get("values")
+            if not isinstance(values, dict):
+                continue
+            for key in [
+                key
+                for key in values
+                if key == LEGACY_FLOW_MODE_KEY or key.endswith(protocol_key_suffix)
+            ]:
+                flow_mode = values.pop(key)
+                changed = True
+                if not isinstance(flow_mode, bool):
+                    continue
+                owner: Any = record
+                if key != LEGACY_FLOW_MODE_KEY:
+                    protocol_id = key.removesuffix(protocol_key_suffix)
+                    owner = protocols.get(protocol_id) if isinstance(protocols, dict) else None
+                domain = _provider_domain(data, owner)
+                if domain in NON_HTTP_PROVIDERS:
+                    # these do not offer the switch, so a value they still hold is not in use
+                    continue
+                if flow_mode:
+                    method = PlaybackMethod.CONTINUOUS
+                elif domain == "raumfeld":
+                    # flow mode was on by default on Raumfeld, so off was the user's choice
+                    method = PlaybackMethod.PLAYER_QUEUE
+                else:
+                    # off was the default everywhere else, which the playback method keeps
+                    continue
+                method_key = key.removesuffix(LEGACY_FLOW_MODE_KEY) + CONF_PLAYBACK_METHOD
+                if values.get(method_key) is None:
+                    values[method_key] = method.value
+    if changed:
+        LOGGER.info(
+            "Moved the flow mode switch to the playback method in the player configuration(s)"
         )
     return changed
 
@@ -1957,6 +2057,44 @@ def _migrate_artist_catalogue_selection(data: dict[str, Any]) -> bool:
     queue_values[CONF_DEFAULT_ENQUEUE_SELECT_ARTIST] = "library_album_tracks"
     LOGGER.info("Moved the artist playback selection to the tracks of the library albums")
     return True
+
+
+def _migrate_drop_smart_shuffle_optimize_smart_fades(data: dict[str, Any]) -> bool:
+    """Drop the stored value of the removed Smart Fades ordering switch from every queue config."""
+    core_cfg = data.get(CONF_CORE)
+    all_queue_configs = data.get(CONF_PLAYER_QUEUES)
+    records = [
+        core_cfg.get(CONF_PLAYER_QUEUES) if isinstance(core_cfg, dict) else None,
+        *(all_queue_configs.values() if isinstance(all_queue_configs, dict) else ()),
+    ]
+    changed = False
+    for record in records:
+        values = record.get("values") if isinstance(record, dict) else None
+        if isinstance(values, dict) and LEGACY_SMART_SHUFFLE_OPTIMIZE_SMART_FADES_KEY in values:
+            del values[LEGACY_SMART_SHUFFLE_OPTIMIZE_SMART_FADES_KEY]
+            changed = True
+    if changed:
+        LOGGER.info(
+            "Dropped the removed Smart Fades ordering setting from the queue configuration(s)"
+        )
+    return changed
+
+
+def _migrate_dynamic_volume_normalization_to_automatic(data: dict[str, Any]) -> bool:
+    """Move a stored Dynamic volume normalization method to Automatic."""
+    core_cfg = data.get(CONF_CORE)
+    streams_cfg = core_cfg.get("streams") if isinstance(core_cfg, dict) else None
+    values = streams_cfg.get("values") if isinstance(streams_cfg, dict) else None
+    if not isinstance(values, dict):
+        return False
+    changed = False
+    for key in (CONF_VOLUME_NORMALIZATION_TRACKS, CONF_VOLUME_NORMALIZATION_RADIO):
+        if values.get(key) == VolumeNormalizationMode.DYNAMIC.value:
+            values[key] = VolumeNormalizationMode.FALLBACK_DYNAMIC.value
+            changed = True
+    if changed:
+        LOGGER.info("Moved the Dynamic volume normalization method to Automatic")
+    return changed
 
 
 def _migrate_remove_retired_builtin_providers(data: dict[str, Any]) -> bool:

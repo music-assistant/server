@@ -53,7 +53,8 @@ def _mass() -> MagicMock:
     )
     mass.streams.get_announcement_duration = AsyncMock(return_value=3)
     # a speaker as it comes gets no track as a file
-    mass.streams.serves_as_file = MagicMock(return_value=False)
+    mass.streams.serves_in_parts = MagicMock(return_value=False)
+    mass.streams.pauses_in_place = MagicMock(return_value=False)
     mass.players = PlayerController(mass)
     queues = PlayerQueuesController.__new__(PlayerQueuesController)
     queues.mass = mass
@@ -554,7 +555,8 @@ async def test_play_after_we_stopped_our_queue_resumes_it(
 
 async def _play_a_file(mass: MagicMock, player: SonosPlayer) -> SonosGroup:
     """Start our queue on a speaker that gets its tracks as a file, and let it play."""
-    mass.streams.serves_as_file.return_value = True
+    mass.streams.serves_in_parts.return_value = True
+    mass.streams.pauses_in_place.return_value = True
     group = await _play_our_queue(mass, player)
     _update(mass, player)
     return group

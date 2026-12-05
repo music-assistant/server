@@ -57,11 +57,11 @@ CONF_DEFAULT_CLICK_ACTION_ALBUM = "default_click_action_album"
 CONF_DEFAULT_CLICK_ACTION_TRACK = "default_click_action_track"
 CONF_DEFAULT_CLICK_ACTION_GENRE = "default_click_action_genre"
 CONF_DEFAULT_CLICK_ACTION_RADIO = "default_click_action_radio"
+CONF_DEFAULT_CLICK_ACTION_PODCAST_EPISODE = "default_click_action_podcast_episode"
 CONF_DEFAULT_CLICK_ACTION_PLAYLIST = "default_click_action_playlist"
 
 CLICK_ACTION_BROWSE = "browse"
 CLICK_ACTION_PLAY = "play"
-CLICK_ACTION_DEFAULT_VALUE = CLICK_ACTION_BROWSE
 
 CONF_DEFAULT_PLAY_ACTION_ALBUM_TRACK = "default_play_action_album_track"
 CONF_DEFAULT_PLAY_ACTION_PLAYLIST_TRACK = "default_play_action_playlist_track"
@@ -87,7 +87,6 @@ DEFAULT_PAUSE_TIMEOUT = 30
 PAUSE_TIMEOUT_RANGE = (30, BUFFER_INACTIVITY_TIMEOUT - 60)
 
 CONF_SMART_SHUFFLE_ENABLED = "smart_shuffle_enabled"
-CONF_SMART_SHUFFLE_OPTIMIZE_SMART_FADES = "smart_shuffle_optimize_smart_fades"
 CONF_SMART_SHUFFLE_SONG_RECENCY = "smart_shuffle_song_recency"
 CONF_SMART_SHUFFLE_ARTIST_RECENCY = "smart_shuffle_artist_recency"
 CONF_SMART_SHUFFLE_DUPLICATE_GAP = "smart_shuffle_duplicate_gap"
@@ -191,6 +190,11 @@ PLAYED_TO_END_MARGIN = 2
 # A player that got all of the audio of an item and stopped with its last reported position
 # this close to the length of the item stopped at its end: reports lag and lengths are rounded.
 END_OF_ITEM_MARGIN = 5
+
+# Seconds a player that plays track by track stands at the end of an item before the queue starts
+# the next one on it: a skip or stop given at that moment takes the player first, while a longer
+# wait only lengthens the gap between the tracks.
+TRACK_BY_TRACK_ADVANCE_DELAY = 1
 
 # A player that can replace its next item gets an edit of it about a second later. The next item
 # stays in place once it starts within this many seconds, where the edit would come too late.

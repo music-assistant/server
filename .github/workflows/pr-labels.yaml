@@ -144,16 +144,17 @@ jobs:
               if (comments.some(c => c.body?.includes(marker))) {
                 return;
               }
-              const guide = 'https://github.com/music-assistant/server/' +
-                'blob/dev/DEVELOPMENT.md#-contributing-a-provider';
+              const guide = 'https://contributors.music-assistant.io/' +
+                'providers/building-a-provider/' +
+                '#in-the-server-repository-a-built-in-provider';
               const rules = 'https://github.com/music-assistant/' +
                 '.github/blob/main/COMMUNITY_CATALOG_RULES.md';
               const template = 'https://github.com/music-assistant/' +
                 'community-provider-template';
               const submit = 'https://github.com/music-assistant/' +
                 'community-catalog/issues/new?template=submit-provider.yml';
-              const building = 'https://developers.music-assistant.io/' +
-                'building-a-provider/';
+              const building = 'https://contributors.music-assistant.io/' +
+                'providers/building-a-provider/';
               const body = [
                 marker,
                 'Thanks for this provider! One thing worth knowing ' +

@@ -741,7 +741,7 @@ class SpotifyProvider(MusicProvider):
                 raise NotImplementedError("Spotify podcast resume sync disabled in settings")
 
             try:
-                episode_obj = await self._get_data(f"episodes/{item_id}", market="from_token")
+                episode_obj = await self._get_data(f"episodes/{item_id}")
             except MediaNotFoundError:
                 raise NotImplementedError("Episode not found on Spotify")
             except (ResourceTemporarilyUnavailable, RetriesExhausted, aiohttp.ClientError) as e:
@@ -771,9 +771,7 @@ class SpotifyProvider(MusicProvider):
                 fully_played = True
                 has_chapters = False
 
-                chapters = self._get_all_items(
-                    f"audiobooks/{item_id}/chapters", use_cache=False, market="from_token"
-                )
+                chapters = self._get_all_items(f"audiobooks/{item_id}/chapters", use_cache=False)
                 async with aclosing(chapters):
                     async for chapter in chapters:
                         if not chapter.get("id"):
@@ -937,12 +935,26 @@ class SpotifyProvider(MusicProvider):
                         use_global_session=use_global,
                         **page_kwargs,
                     )
-                break
             except MediaNotFoundError:
                 if use_global or not self.dev_session_active:
                     raise
                 # Development Mode exposes metadata but restricts items for non-owned playlists.
                 use_global = True
+                continue
+            entries = spotify_result.get("items") or []
+            # Development Mode can also list the entries of a non-owned playlist with the
+            # track of each entry left out
+            if (
+                self.dev_session_active
+                and not use_global
+                and entries
+                and not any(
+                    entry and (entry.get("item") or entry.get("track")) for entry in entries
+                )
+            ):
+                use_global = True
+                continue
+            break
 
         if use_global and not known_global:
             await self._set_playlist_requires_global_token(prov_playlist_id)
@@ -1972,9 +1984,7 @@ class SpotifyProvider(MusicProvider):
         episodes_data: list[dict[str, Any]] = []
 
         try:
-            async for item in self._get_all_items(
-                f"shows/{prov_podcast_id}/episodes", market="from_token"
-            ):
+            async for item in self._get_all_items(f"shows/{prov_podcast_id}/episodes"):
                 if item and item.get("id"):
                     episodes_data.append(item)
         except MediaNotFoundError:
@@ -1995,7 +2005,7 @@ class SpotifyProvider(MusicProvider):
 
         :param prov_episode_id: Spotify episode ID.
         """
-        return await self._get_data(f"episodes/{prov_episode_id}", market="from_token")
+        return await self._get_data(f"episodes/{prov_episode_id}")
 
     def _apply_resume_point(self, episode: PodcastEpisode, episode_obj: dict[str, Any]) -> None:
         """
@@ -2024,7 +2034,7 @@ class SpotifyProvider(MusicProvider):
         try:
             # the result cache lasts as long as the page cache, which would only add a request
             async for item in self._get_all_items(
-                f"audiobooks/{prov_audiobook_id}/chapters", use_cache=False, market="from_token"
+                f"audiobooks/{prov_audiobook_id}/chapters", use_cache=False
             ):
                 if item and item.get("id"):
                     chapters_data.append(item)
@@ -2280,6 +2290,7 @@ class SpotifyProvider(MusicProvider):
             throttler,
             get_auth,
             on_unauthorized,
+            lambda: self._sp_user.get("country") if self._sp_user else None,
             has_fallback=has_fallback,
         )
 
