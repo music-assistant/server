@@ -193,6 +193,56 @@ def _first_node_type(paginated_items: Any) -> str | None:
     return None
 
 
+# Words that say which broadcaster a station belongs to rather than which station it is.
+# Other directories prefix their entries with them ("VRT Studio Brussel Vuurland"), so a
+# search for such a name has to still reach the station it names.
+_STATION_NOISE_WORDS = frozenset({"vrt", "radio", "fm", "be", "belgie", "belgium"})
+
+# Names the same station is commonly known by, so a listener searching the full name of a
+# brand we abbreviate (or the other way round) still finds it.
+_STATION_SYNONYMS: dict[str, tuple[str, ...]] = {
+    "stubru": ("studio", "brussel"),
+    "mnm": ("mnm",),
+    "nws": ("nieuws", "news"),
+}
+
+
+def station_search_tokens(name: str) -> frozenset[str]:
+    """
+    Return the words a station can be found by, synonyms included.
+
+    :param name: The station's display name.
+    """
+    tokens: set[str] = set()
+    for word in re.split(r"[^0-9a-z]+", name.lower()):
+        if not word:
+            continue
+        tokens.add(word)
+        tokens.update(_STATION_SYNONYMS.get(word, ()))
+    return frozenset(tokens)
+
+
+def station_matches_query(name: str, query: str) -> bool:
+    """
+    Return whether a station name answers a search query.
+
+    :param name: The station's display name.
+    :param query: What the listener (or radio matching) searched for.
+    """
+    wanted = [
+        word
+        for word in re.split(r"[^0-9a-z]+", query.lower())
+        if word and word not in _STATION_NOISE_WORDS
+    ]
+    if not wanted:
+        # a query of nothing but broadcaster words matches every station of ours
+        return bool(query.strip())
+    tokens = station_search_tokens(name)
+    # a searched word is answered by the name a station carries or by any name it also
+    # goes by, so the abbreviation and the full brand reach each other both ways round
+    return all(frozenset(_STATION_SYNONYMS.get(word) or (word,)) <= tokens for word in wanted)
+
+
 def _image_url(image: Any) -> str | None:
     """Extract a usable image URL from an Image object."""
     if not isinstance(image, dict):

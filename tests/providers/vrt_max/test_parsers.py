@@ -25,6 +25,7 @@ from music_assistant.providers.vrt_max.parsers import (
     _parse_iso,
     _parse_program_tile,
     _presenters_from_header,
+    station_matches_query,
 )
 
 
@@ -301,3 +302,35 @@ def test_favourite_id_only_accepts_podcast_tiles() -> None:
     assert _favourite_id(node) == "/vrtmax/luister/radio/s/show~1-2/ep/"
     assert _favourite_id(_tile(__typename="AudioLivestreamTile")) is None
     assert _favourite_id(None) is None
+
+
+# --- finding a station by the names other directories use -----------------------------
+
+
+def test_station_matches_full_brand_name() -> None:
+    """A listener searching the brand in full finds the station we abbreviate."""
+    assert station_matches_query("StuBru Vuurland", "Studio Brussel Vuurland")
+    assert station_matches_query("Studio Brussel", "studio brussel")
+
+
+def test_station_matches_despite_a_broadcaster_prefix() -> None:
+    """Other directories prefix their entries with the broadcaster; that must not block it."""
+    assert station_matches_query("StuBru Vuurland", "VRT Studio Brussel Vuurland")
+    assert station_matches_query("Radio 1", "VRT Radio 1")
+
+
+def test_station_matches_the_abbreviation_of_its_own_name() -> None:
+    """The synonym reaches the station spelled out in full, not only the ones we abbreviate."""
+    assert station_matches_query("Studio Brussel", "stubru")
+    assert station_matches_query("StuBru Vuurland", "stubru vuurland")
+
+
+def test_station_does_not_match_a_different_station() -> None:
+    """A query naming another station must not drag in unrelated ones."""
+    assert not station_matches_query("StuBru Vuurland", "Studio Brussel UNTZ")
+    assert not station_matches_query("Klara", "MNM Hits")
+
+
+def test_station_match_is_case_and_punctuation_insensitive() -> None:
+    """Directories punctuate station names differently."""
+    assert station_matches_query("StuBru Vuurland", "studio-brussel / vuurland")
