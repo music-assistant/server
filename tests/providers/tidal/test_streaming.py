@@ -4,6 +4,7 @@ import asyncio
 import base64
 import hashlib
 import json
+import xml.etree.ElementTree as ET
 from collections.abc import AsyncGenerator
 from typing import Any
 from unittest.mock import AsyncMock, Mock, patch
@@ -388,7 +389,29 @@ async def test_dash_manifest_points_segments_at_ma_route(
     route_url = f"http://localhost:8097{route_dir}"
     assert f'initialization="{route_url}/init.mp4"' in manifest
     assert f'media="{route_url}/$Number$.mp4"' in manifest
-    assert '<S d="176128" r="40" />' in manifest
+    assert '<S d="176128" r="40"/>' in manifest
+    assert "ns0:" not in manifest
+
+
+async def test_dash_manifest_keeps_its_namespace_when_another_default_is_registered(
+    streaming_manager: TidalStreamingManager,
+    provider_mock: Mock,
+    mock_track: Mock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Test the served manifest is unchanged by XML namespace prefixes registered elsewhere."""
+    # a copy of the registry, so the registration below ends with this test
+    monkeypatch.setattr(ET, "_namespace_map", dict(ET._namespace_map))  # type: ignore[attr-defined]
+    # soco registers DIDL-Lite as the default XML namespace when it is imported
+    ET.register_namespace("", "urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/")
+    handler, route_dir = await _register_dash_handler(
+        streaming_manager, provider_mock, mock_track, "https://sp-ad-fa.audio.tidal.com"
+    )
+
+    response = await handler(_dash_request(f"{route_dir}/manifest.mpd"))
+    manifest = response.body.decode()
+
+    assert '<MPD xmlns="urn:mpeg:dash:schema:mpd:2011"' in manifest
     assert "ns0:" not in manifest
 
 

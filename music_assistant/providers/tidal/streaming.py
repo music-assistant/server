@@ -6,9 +6,10 @@ import asyncio
 import base64
 import hashlib
 import json
-import xml.etree.ElementTree as ET
+import re
 from contextlib import suppress
 from typing import TYPE_CHECKING, Any
+from xml.sax.saxutils import quoteattr
 
 import aiohttp
 import defusedxml.ElementTree as DefusedET
@@ -47,9 +48,6 @@ _DASH_SEGMENT_SUFFIX = ".mp4"
 _DASH_SEGMENT_ATTEMPTS = 3
 _DASH_SEGMENT_RETRY_DELAY = 0.25
 _DASH_SEGMENT_TIMEOUT = aiohttp.ClientTimeout(total=None, sock_connect=5, sock_read=10)
-
-# Keep the MPD default namespace unprefixed when the manifest is serialized again.
-ET.register_namespace("", "urn:mpeg:dash:schema:mpd:2011")
 
 # ReplayGain 2.0 reference level; Tidal's replay gain values are relative to it.
 _REPLAYGAIN_REFERENCE_LUFS = -18.0
@@ -302,14 +300,23 @@ class TidalStreamingManager:
 
 def _rewrite_dash_manifest(manifest: bytes, route_url: str) -> tuple[bytes, str, str]:
     """Point a DASH manifest's segments at the MA route, return it with the init and media URLs."""
-    root = DefusedET.fromstring(manifest)
-    template = root.find(".//{*}SegmentTemplate")
+    template = DefusedET.fromstring(manifest).find(".//{*}SegmentTemplate")
     assert template is not None  # Tidal's manifests always carry one
     init_url = template.attrib["initialization"]
     media_url = template.attrib["media"]
-    template.set("initialization", f"{route_url}/{_DASH_INIT_NAME}")
-    template.set("media", f"{route_url}/$Number${_DASH_SEGMENT_SUFFIX}")
-    return ET.tostring(root, encoding="utf-8", xml_declaration=True), init_url, media_url
+    # replace only the two values in the text: writing the parsed tree out again would
+    # use whatever XML namespace prefixes other code in the process has registered
+    text = manifest.decode()
+    text = _replace_xml_attribute(text, "initialization", f"{route_url}/{_DASH_INIT_NAME}")
+    text = _replace_xml_attribute(text, "media", f"{route_url}/$Number${_DASH_SEGMENT_SUFFIX}")
+    return text.encode(), init_url, media_url
+
+
+def _replace_xml_attribute(text: str, name: str, value: str) -> str:
+    """Return XML text with the value of the first attribute of the given name replaced."""
+    return re.sub(
+        rf"\b{name}=(\"[^\"]*\"|'[^']*')", lambda _: f"{name}={quoteattr(value)}", text, count=1
+    )
 
 
 def _describe_fetch_error(err: Exception) -> str:
