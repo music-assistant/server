@@ -73,6 +73,7 @@ from .models import (
     VrtResumeTarget,
     VrtStation,
 )
+from .parsers import station_matches_query
 
 if TYPE_CHECKING:
     from music_assistant_models.config_entries import ProviderConfig
@@ -168,9 +169,10 @@ class VrtMaxProvider(MusicProvider):
             return results
 
         if MediaType.RADIO in media_types:
-            needle = query.lower()
             results.radio = [
-                self._radio_item(station) for station in STATIONS if needle in station.name.lower()
+                self._radio_item(station)
+                for station in STATIONS
+                if station_matches_query(station.name, query)
             ][:limit]
 
         if MediaType.PODCAST in media_types:
