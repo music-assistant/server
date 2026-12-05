@@ -1194,18 +1194,6 @@ class SpotifyProvider(MusicProvider):
             can_seek=True,
         )
 
-    async def hint_next_item(self, playing: StreamDetails, upcoming: StreamDetails) -> None:
-        """
-        Let the playback backend line up the item that follows the one being streamed.
-
-        :param playing: Stream details of the item being streamed.
-        :param upcoming: Stream details of the item that follows it.
-        """
-        # an audiobook's next chapter follows it, not the queue's next item
-        if MediaType.AUDIOBOOK in (playing.media_type, upcoming.media_type):
-            return
-        await self.backend.feed_next(playing.uri, _spotify_uri(upcoming))
-
     async def playing_elsewhere(self, alternative_available: bool) -> str | None:
         """
         Return the device outside Music Assistant this account plays on, unless it is taken over.
@@ -1213,9 +1201,9 @@ class SpotifyProvider(MusicProvider):
         :param alternative_available: Whether another source can still play the item.
         """
         backend = self._soloist_backend
-        # librespot never takes the account over, and while a run is up Music Assistant
+        # librespot never takes the account over, and while a queue plays Music Assistant
         # is the device the account plays on
-        if backend is None or backend.run_active:
+        if backend is None or backend.holds_account:
             return None
         if not alternative_available and not self._leaves_playback_elsewhere:
             return None
