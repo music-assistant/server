@@ -15,7 +15,7 @@ import os
 import re
 import time
 from collections import OrderedDict, deque
-from collections.abc import AsyncGenerator, Callable, Iterable, Sequence
+from collections.abc import AsyncGenerator, Callable, Iterable, Iterator, Sequence
 from contextlib import aclosing, asynccontextmanager, nullcontext, suppress
 from dataclasses import dataclass, replace
 from functools import partial
@@ -458,6 +458,27 @@ def tail_hold_target(queue_item: QueueItem, max_bytes: int, frame_size: int) -> 
         # better off played out than held back for one
         return 0
     return max_bytes // frame_size * frame_size
+
+
+def tail_release_sizes(
+    held_bytes: int, hold_target: int, frame_size: int, max_slice_bytes: int
+) -> Iterator[int]:
+    """
+    Yield the sizes of the slices to release from a held tail, oldest audio first.
+
+    Together they release everything above the hold target in whole frames, so what
+    stays held is exactly the target however the audio came in.
+
+    :param held_bytes: How many bytes are held right now.
+    :param hold_target: How many bytes may stay held (see ``tail_hold_target``).
+    :param frame_size: PCM frame size; ``max_slice_bytes`` must be a multiple of it.
+    :param max_slice_bytes: The largest slice to release at once.
+    """
+    excess = (held_bytes - hold_target) // frame_size * frame_size
+    while excess > 0:
+        slice_size = min(excess, max_slice_bytes)
+        yield slice_size
+        excess -= slice_size
 
 
 def bit_depth_of_source(streamdetails: StreamDetails) -> int:
@@ -2495,12 +2516,12 @@ class StreamsAudio:
                 # short of a whole second, so credit what is actually yielded - a
                 # nominal full-second credit inflates the play log and the reported
                 # duration
-                excess = (len(tail_window) - hold_target) // frame_size * frame_size
-                while excess > 0:
-                    pcm_slice = bytes(tail_window[: min(excess, pcm_format.pcm_sample_size)])
+                for slice_size in tail_release_sizes(
+                    len(tail_window), hold_target, frame_size, pcm_format.pcm_sample_size
+                ):
+                    pcm_slice = bytes(tail_window[:slice_size])
                     yield pcm_slice
                     bytes_written += len(pcm_slice)
-                    excess -= len(pcm_slice)
                     del tail_window[: len(pcm_slice)]
                     await asyncio.sleep(0)
 
@@ -3437,13 +3458,15 @@ class StreamsAudio:
                             last_queue_track = None
                             crossfade_buffer = bytearray()
 
-                        # yield everything above the current holdback window; the
-                        # slice can run short of a whole second when the window is
-                        # small, so credit what is actually yielded - a nominal
-                        # full-second credit inflates the play log and pins the
-                        # queue's position mapping to the wrong track
-                        while len(crossfade_buffer) > hold_target:
-                            pcm_slice = bytes(crossfade_buffer[:pcm_sample_size])
+                        # yield everything above the current holdback window, in whole
+                        # frames, so the window is cut at exactly its size; the slice
+                        # can run short of a whole second, so credit what is actually
+                        # yielded - a nominal full-second credit inflates the play log
+                        # and pins the queue's position mapping to the wrong track
+                        for slice_size in tail_release_sizes(
+                            len(crossfade_buffer), hold_target, frame_size, pcm_sample_size
+                        ):
+                            pcm_slice = bytes(crossfade_buffer[:slice_size])
                             yield pcm_slice
                             bytes_written += len(pcm_slice)
                             del crossfade_buffer[: len(pcm_slice)]
