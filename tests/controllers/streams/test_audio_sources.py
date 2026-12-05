@@ -1038,15 +1038,109 @@ class TestAudioSourceLifecycleWrapper:
         assert events == ["inner closed"]
 
 
+def _live_source_audio(
+    events: list[str], audio_format: AudioFormat
+) -> tuple[StreamsAudio, StreamDetails]:
+    """
+    Return streams audio over an endless live source that records when it is closed.
+
+    :param events: The list the source records its close in.
+    :param audio_format: The format the source states it delivers.
+    """
+
+    async def _provider_pcm() -> AsyncGenerator[bytes]:
+        try:
+            while True:
+                yield b"\x00" * 4096
+        finally:
+            events.append("source closed")
+
+    provider = MagicMock()
+    provider.available = True
+    provider.get_audio_stream.side_effect = lambda *_args, **_kwargs: _provider_pcm()
+    mass = MagicMock()
+    mass.get_provider.return_value = provider
+    streamdetails = StreamDetails(
+        provider="fake_plugin",
+        item_id="main",
+        audio_format=audio_format,
+        media_type=MediaType.AUDIO_SOURCE,
+        stream_type=StreamType.CUSTOM,
+    )
+    return StreamsAudio(mass), streamdetails
+
+
+class TestLiveSourceClose:
+    """A live source's stream closes what is behind it, down to the provider, when it ends."""
+
+    @pytest.mark.asyncio
+    async def test_a_live_source_stream_closes_its_source_at_once(self) -> None:
+        """A consumer that stops closes the provider's stream before its close returns."""
+        events: list[str] = []
+        audio, streamdetails = _live_source_audio(events, _audio_format())
+        stream = audio.get_audio_source_stream(
+            streamdetails=streamdetails, pcm_format=_audio_format()
+        )
+
+        assert await anext(stream)
+        await stream.aclose()
+
+        assert events == ["source closed"]
+
+    @pytest.mark.asyncio
+    async def test_a_live_source_queue_item_closes_its_source_at_once(self) -> None:
+        """A live source played as a queue item closes the provider's stream when it ends."""
+        events: list[str] = []
+        audio, streamdetails = _live_source_audio(events, _audio_format())
+        queue_item = MagicMock(media_type=MediaType.AUDIO_SOURCE, streamdetails=streamdetails)
+        stream = audio.get_queue_item_stream(queue_item, _audio_format())
+
+        assert await anext(stream)
+        await stream.aclose()
+
+        assert events == ["source closed"]
+
+    @pytest.mark.asyncio
+    async def test_a_resampled_live_source_closes_its_media_stream_at_once(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A live source in another format closes the stream that resamples it when it ends."""
+        events: list[str] = []
+        audio, streamdetails = _live_source_audio(
+            events, AudioFormat(content_type=ContentType.FLAC)
+        )
+
+        async def _media_stream(**_kwargs: object) -> AsyncGenerator[bytes]:
+            try:
+                while True:
+                    yield b"\x00" * 4096
+            finally:
+                events.append("media stream closed")
+
+        monkeypatch.setattr(audio, "get_media_stream", _media_stream)
+        stream = audio.get_audio_source_stream(
+            streamdetails=streamdetails, pcm_format=_audio_format()
+        )
+
+        assert await anext(stream)
+        await stream.aclose()
+
+        assert events == ["media stream closed"]
+
+
 class TestAudioSourceStreamClose:
     """The raw PCM stream of a live source for one consumer, and when it releases the source."""
 
     @staticmethod
-    def _source_stream(events: list[str]) -> tuple[AudioSourceStream, MagicMock]:
+    def _source_stream(
+        events: list[str], live_source: tuple[StreamsAudio, StreamDetails] | None = None
+    ) -> tuple[AudioSourceStream, MagicMock]:
         """
         Return a source stream over an endless source that records when it is closed.
 
         :param events: The list the source and the release record their order in.
+        :param live_source: Streams audio and stream details to read the source through,
+            instead of a stand-in for the whole source stream.
         """
 
         async def _source_pcm() -> AsyncGenerator[bytes]:
@@ -1058,16 +1152,33 @@ class TestAudioSourceStreamClose:
 
         session = MagicMock(playback_session_id="playback-1", stream_session_id="stream-1")
         streams = MagicMock()
-        streams.audio.get_audio_source_stream = lambda **_kwargs: _source_pcm()
+        streamdetails: StreamDetails | MagicMock = MagicMock()
+        if live_source is None:
+            streams.audio.get_audio_source_stream = lambda **_kwargs: _source_pcm()
+        else:
+            streams.audio, streamdetails = live_source
         streams.mass.players.get_audio_source_session.return_value = session
         streams._count_as_output_stream = lambda chunks: chunks
         streams._close_audio_source = AsyncMock(
             side_effect=lambda *_args, **_kwargs: events.append("released")
         )
         source_stream = AudioSourceStream(
-            streams, session, MagicMock(), MagicMock(), "playback-1", "stream-1"
+            streams, session, MagicMock(), streamdetails, "playback-1", "stream-1"
         )
         return source_stream, session
+
+    @pytest.mark.asyncio
+    async def test_the_provider_stream_is_closed_before_the_source_is_released(self) -> None:
+        """Everything behind the source's stream, down to the provider, closes before release."""
+        events: list[str] = []
+        live_source = _live_source_audio(events, _audio_format())
+        source_stream, _session = self._source_stream(events, live_source)
+        stream = source_stream.stream(_audio_format())
+
+        assert await anext(stream)
+        await stream.aclose()
+
+        assert events == ["source closed", "released"]
 
     @pytest.mark.asyncio
     async def test_a_consumer_that_stops_closes_the_source_before_it_is_released(self) -> None:

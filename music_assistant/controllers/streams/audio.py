@@ -1844,11 +1844,12 @@ class StreamsAudio:
             else None
         )
         try:
-            async for chunk in self._iter_audio_source_pcm(streamdetails, pcm_format):
-                bytes_received += len(chunk)
-                if analysis_tap is not None:
-                    analysis_tap.feed(chunk)
-                yield chunk
+            async with aclosing(self._iter_audio_source_pcm(streamdetails, pcm_format)) as pcm:
+                async for chunk in pcm:
+                    bytes_received += len(chunk)
+                    if analysis_tap is not None:
+                        analysis_tap.feed(chunk)
+                    yield chunk
         except AudioError as err:
             streamdetails.stream_error = True
             if bytes_received == 0 and not isinstance(err, ProviderStreamLimitError):
@@ -1931,14 +1932,17 @@ class StreamsAudio:
             def _mark_item_unavailable() -> None:
                 queue_item.available = False
 
-            async for chunk in self.get_audio_source_stream(
-                streamdetails=streamdetails,
-                pcm_format=pcm_format,
-                raise_on_error=raise_on_error,
-                display_name=queue_item.name,
-                on_no_audio=_mark_item_unavailable,
-            ):
-                yield chunk
+            async with aclosing(
+                self.get_audio_source_stream(
+                    streamdetails=streamdetails,
+                    pcm_format=pcm_format,
+                    raise_on_error=raise_on_error,
+                    display_name=queue_item.name,
+                    on_no_audio=_mark_item_unavailable,
+                )
+            ) as source_pcm:
+                async for chunk in source_pcm:
+                    yield chunk
             return
         filter_params: list[str] = []
 
@@ -6186,17 +6190,21 @@ class StreamsAudio:
         # on the ffmpeg path below to notice their source ending
         if streamdetails.audio_format == pcm_format:
             source_gen = self._open_audio_source_generator(streamdetails)
-            async for chunk in realtime_pcm_pacer(source_gen, pcm_format):
-                yield chunk
+            async with aclosing(realtime_pcm_pacer(source_gen, pcm_format)) as paced:
+                async for chunk in paced:
+                    yield chunk
             return
         # format mismatch → fall back to ffmpeg for resampling (still small chunks)
-        async for chunk in self.get_media_stream(
-            streamdetails=streamdetails,
-            pcm_format=pcm_format,
-            filter_params=None,
-            chunk_seconds=AUDIO_SOURCE_CHUNK_SECONDS,
-        ):
-            yield chunk
+        async with aclosing(
+            self.get_media_stream(
+                streamdetails=streamdetails,
+                pcm_format=pcm_format,
+                filter_params=None,
+                chunk_seconds=AUDIO_SOURCE_CHUNK_SECONDS,
+            )
+        ) as media_stream:
+            async for chunk in media_stream:
+                yield chunk
 
     def _open_audio_source_generator(
         self,

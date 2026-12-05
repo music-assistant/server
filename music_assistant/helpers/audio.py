@@ -337,7 +337,7 @@ async def realtime_pcm_pacer(
     (e.g. librespot's pipe backend) — without rate-limiting the consumer would
     buffer many seconds of audio ahead of playback, making skip/next laggy.
 
-    :param inner: Source generator yielding raw PCM bytes.
+    :param inner: Source generator yielding raw PCM bytes, closed when the pacer ends.
     :param pcm_format: PCM format the inner generator emits.
     :param initial_burst_s: Bounded head start (in seconds of audio) passed
         through unpaced, so downstream jitter does not immediately underrun.
@@ -345,21 +345,22 @@ async def realtime_pcm_pacer(
         deliver faster than realtime simply never use the allowance.
     """
     bytes_per_second = pcm_format.sample_rate * pcm_format.channels * (pcm_format.bit_depth // 8)
-    if bytes_per_second <= 0 or not pcm_format.content_type.is_pcm():
-        # non-PCM or malformed format: pass through unchanged
+    async with aclosing(inner):
+        if bytes_per_second <= 0 or not pcm_format.content_type.is_pcm():
+            # non-PCM or malformed format: pass through unchanged
+            async for chunk in inner:
+                yield chunk
+            return
+        loop = asyncio.get_running_loop()
+        start_time = loop.time()
+        total_bytes = 0
         async for chunk in inner:
             yield chunk
-        return
-    loop = asyncio.get_running_loop()
-    start_time = loop.time()
-    total_bytes = 0
-    async for chunk in inner:
-        yield chunk
-        total_bytes += len(chunk)
-        expected_elapsed = total_bytes / bytes_per_second - initial_burst_s
-        actual_elapsed = loop.time() - start_time
-        if actual_elapsed < expected_elapsed:
-            await asyncio.sleep(expected_elapsed - actual_elapsed)
+            total_bytes += len(chunk)
+            expected_elapsed = total_bytes / bytes_per_second - initial_burst_s
+            actual_elapsed = loop.time() - start_time
+            if actual_elapsed < expected_elapsed:
+                await asyncio.sleep(expected_elapsed - actual_elapsed)
 
 
 async def audio_source_silence_keepalive(
