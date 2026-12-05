@@ -819,6 +819,26 @@ async def test_ffmpeg_stream_surfaces_stdin_feeder_error(source_error: Exception
     assert err.value.__cause__ is source_error
 
 
+async def test_ffmpeg_stream_masks_the_source_in_the_error_of_a_failed_stream(
+    tmp_path: Path,
+) -> None:
+    """The ffmpeg log tail in the error of a failed stream names no source."""
+    missing_source = str(tmp_path / "missing.mp3")
+
+    with pytest.raises(AudioError) as err:
+        await _collect_chunks(
+            get_ffmpeg_stream(
+                audio_input=missing_source,
+                input_format=AudioFormat(content_type=ContentType.MP3),
+                output_format=_PCM_FORMAT,
+            )
+        )
+
+    assert "<FILE>" in str(err.value)
+    assert str(tmp_path) not in str(err.value)
+    assert "missing.mp3" not in str(err.value)
+
+
 @pytest.mark.parametrize("bit_depth", [16, 24])
 async def test_ffmpeg_stream_writes_plain_wave_header(bit_depth: int) -> None:
     """A WAV stream starts with the plain PCM header, also above 16 bit."""
@@ -915,6 +935,25 @@ async def test_ffmpeg_stream_keeps_provider_stream_limit_through_nested_stages()
                 audio_input=item_stream,
                 input_format=_PCM_FORMAT,
                 output_format=AudioFormat(content_type=ContentType.FLAC),
+            )
+        )
+
+    assert err.value is limit_error
+
+
+@pytest.mark.parametrize("content_type", [ContentType.MP3, ContentType.FLAC])
+async def test_ffmpeg_stream_keeps_provider_stream_limit_of_a_compressed_input(
+    content_type: ContentType,
+) -> None:
+    """A capacity error before any compressed audio surfaces as itself, not as ffmpeg's exit."""
+    limit_error = _limit_error()
+
+    with pytest.raises(ProviderStreamLimitError) as err:
+        await _collect_chunks(
+            get_ffmpeg_stream(
+                audio_input=_busy_input(limit_error),
+                input_format=AudioFormat(content_type=content_type),
+                output_format=_PCM_FORMAT,
             )
         )
 
@@ -1400,6 +1439,38 @@ async def test_abort_survives_send_signal_racing_process_exit() -> None:
     await asyncio.wait_for(ffmpeg._abort_task, timeout=2)
 
     assert ffmpeg.closed
+
+
+# -- _log_reader_task (relayed ffmpeg lines) --
+
+
+async def test_log_reader_relays_opened_sources_masked_and_reconnects_as_is() -> None:
+    """An opened url or file is logged masked, a reconnect line unchanged."""
+    ffmpeg = FFMpeg(audio_input="-", input_format=_PCM_FORMAT, output_format=_PCM_FORMAT)
+
+    async def fake_stderr() -> AsyncGenerator[str]:
+        yield "[in#0/hls @ 0x76b2c20000] Opening 'https://example.com/live/seg1.ts?token=abc' for reading"
+        yield "[in#0/hls @ 0x761ec1c000] Opening '/media/music/live/seg0.ts' for reading"
+        yield "[in#0 @ 0x761ec1c000] Opening '/media/My Music/AC - Live/01 Song.flac' for reading"
+        yield '[in#0 @ 0x761ec1c000] Opening "https://example.com/live/my station.m3u8" for reading'
+        yield "[http @ 0x7a5d018000] Will reconnect at 0 in 1 second(s)."
+        yield "[http @ 0x7a5d018000] Will reconnect at 0 in 1 second(s), error='Connection refused'."
+
+    ffmpeg.iter_stderr = fake_stderr  # type: ignore[method-assign]
+
+    debug_lines: list[str] = []
+    ffmpeg.logger.debug = lambda msg, *args: debug_lines.append(msg % args if args else msg)  # type: ignore[method-assign]
+
+    await ffmpeg._log_reader_task()
+
+    assert debug_lines == [
+        "FFmpeg: [in#0/hls @ 0x76b2c20000] Opening '<URL>' for reading",
+        "FFmpeg: [in#0/hls @ 0x761ec1c000] Opening '<FILE>' for reading",
+        "FFmpeg: [in#0 @ 0x761ec1c000] Opening '<FILE>' for reading",
+        'FFmpeg: [in#0 @ 0x761ec1c000] Opening "<URL>" for reading',
+        "FFmpeg: [http @ 0x7a5d018000] Will reconnect at 0 in 1 second(s).",
+        "FFmpeg: [http @ 0x7a5d018000] Will reconnect at 0 in 1 second(s), error='Connection refused'.",
+    ]
 
 
 # -- _log_reader_task (concat-demuxer demux-error gating) --

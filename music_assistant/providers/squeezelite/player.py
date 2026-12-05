@@ -41,6 +41,7 @@ from .constants import (
     CONF_ENTRY_VISUALIZATION,
     CONF_STORED_POWER,
     CONF_STORED_VOLUME,
+    LOGITECH_FIRMWARE_DEVICE_TYPES,
     LOW_SAMPLE_RATES,
     REPEATMODE_BY_LMS_VALUE,
     REPEATMODE_MAP,
@@ -126,16 +127,37 @@ class SqueezelitePlayer(PlayerProtocol):
 
     @property
     def default_playback_quality(self) -> PlaybackQuality:
-        """Return the playback quality level to use when the user picked none."""
+        """
+        Return the playback quality level to use when the user picked none.
+
+        Compressed (MP3) for a player on Logitech firmware, uncompressed (WAV) for any other.
+        """
+        if self.client.device_type in LOGITECH_FIRMWARE_DEVICE_TYPES:
+            return PlaybackQuality.COMPRESSED
         return PlaybackQuality.LOSSLESS_UNCOMPRESSED
 
     @property
     def playable_formats(self) -> list[PlayableFormat]:
-        """Return WAV, FLAC and MP3 in 16 and 24 bit, up to the highest sample rate of the player."""
-        return [
-            PlayableFormat(codec, self._sample_rates, (16, 24))
-            for codec in (ContentType.WAV, ContentType.FLAC, ContentType.MP3)
-        ]
+        """
+        Return WAV, FLAC and MP3 in 16 and 24 bit, up to the highest sample rate of the player.
+
+        A player on Logitech firmware is offered only the codecs it reports, and WAV only in
+        16 bit at 44.1 kHz: the one PCM format it is told to play when a stream starts.
+        """
+        if self.client.device_type not in LOGITECH_FIRMWARE_DEVICE_TYPES:
+            return [
+                PlayableFormat(codec, self._sample_rates, (16, 24))
+                for codec in (ContentType.WAV, ContentType.FLAC, ContentType.MP3)
+            ]
+        reported_codecs = self.client.supported_codecs
+        playable_formats = []
+        if "pcm" in reported_codecs:
+            playable_formats.append(PlayableFormat(ContentType.WAV, (44100,), (16,)))
+        if "flc" in reported_codecs:
+            playable_formats.append(PlayableFormat(ContentType.FLAC, self._sample_rates, (16, 24)))
+        if "mp3" in reported_codecs:
+            playable_formats.append(PlayableFormat(ContentType.MP3, self._sample_rates, (16, 24)))
+        return playable_formats
 
     @property
     def declares_supported_sample_rates(self) -> bool:
@@ -280,6 +302,8 @@ class SqueezelitePlayer(PlayerProtocol):
             auto_play=False,
         )
         self._sync_elapsed_after_flush()
+        # the client's event for the new stream comes after the queue reads this media
+        self._update_current_media()
 
     async def enqueue_next_media(self, media: PlayerMedia) -> None:
         """Handle enqueuing next media item."""
@@ -362,23 +386,7 @@ class SqueezelitePlayer(PlayerProtocol):
             # Invalidate elapsed time interpolation to avoid jumps when resuming from pause/stop
             # We need this because some players (e.g. WiiM) keep sending increasing elapsed time
             self._attr_elapsed_time_last_updated = time.time()
-        # Update current media if available
-        if self.client.current_media and (metadata := self.client.current_media.metadata):
-            self._attr_current_media = PlayerMedia(
-                uri=metadata.get("item_id"),
-                title=metadata.get("title"),
-                album=metadata.get("album"),
-                artist=metadata.get("artist"),
-                image_url=metadata.get("image_url"),
-                duration=metadata.get("duration"),
-                source_id=cast("str | None", metadata.get("source_id")),
-                queue_item_id=cast("str | None", metadata.get("queue_item_id")),
-            )
-        else:
-            self._attr_current_media = None
-        if self._plays_for_bridge:
-            # the stream of the Sendspin bridge is no media of this protocol
-            self._attr_current_media = None
+        self._update_current_media()
 
     async def _handle_play_url_for_slimplayer(
         self,
@@ -638,6 +646,25 @@ class SqueezelitePlayer(PlayerProtocol):
         await self.client.configure_display(
             visualisation=SlimVisualisationType(visualization), disabled=not display_enabled
         )
+
+    def _update_current_media(self) -> None:
+        """Take the current media from the slim client."""
+        if self.client.current_media and (metadata := self.client.current_media.metadata):
+            self._attr_current_media = PlayerMedia(
+                uri=metadata.get("item_id"),
+                title=metadata.get("title"),
+                album=metadata.get("album"),
+                artist=metadata.get("artist"),
+                image_url=metadata.get("image_url"),
+                duration=metadata.get("duration"),
+                source_id=cast("str | None", metadata.get("source_id")),
+                queue_item_id=cast("str | None", metadata.get("queue_item_id")),
+            )
+        else:
+            self._attr_current_media = None
+        if self._plays_for_bridge:
+            # the stream of the Sendspin bridge is no media of this protocol
+            self._attr_current_media = None
 
     def _sync_elapsed_after_flush(self) -> None:
         """Drop an old-stream heartbeat that landed before the flush."""

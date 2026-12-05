@@ -538,7 +538,9 @@ Controller for the album's `playback_listing` (which entry each source lists for
 keeps the sources the playback user may play from, and lets `select_container_source` (in the
 streams controller's `stream_sources.py`) choose one: local sources first in the prefer-local
 mode, then the playback user's own accounts, then a source that lists every library track, then
-quality. Each track is pinned to the chosen source's entry; a track that source lacks plays as the
+quality. Assembling the listing links a library track without a copy on one of the album's
+streaming services to that service's track with the same ISRC, or the same position and title.
+Each track is pinned to the chosen source's entry; a track that source lacks plays as the
 album lists it. When every track is to be ranked on its own (the `best_quality_per_track` mode) no
 source is chosen and nothing is pinned, and a track outside the library plays the best entry any
 of the album's sources lists. The source is chosen at enqueue time, so a changed source mode

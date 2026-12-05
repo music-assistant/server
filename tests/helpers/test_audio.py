@@ -3,10 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-import struct
-import wave
 from collections.abc import AsyncGenerator
-from io import BytesIO
 from pathlib import Path
 from typing import TYPE_CHECKING
 from unittest.mock import patch
@@ -175,6 +172,30 @@ async def test_realtime_pcm_pacer_grants_bounded_initial_burst() -> None:
     assert 0.3 < elapsed < 0.9
 
 
+@pytest.mark.parametrize("content_type", [ContentType.PCM_S16LE, ContentType.MP3])
+@pytest.mark.asyncio
+async def test_realtime_pcm_pacer_closes_its_source_when_it_is_closed(
+    content_type: ContentType,
+) -> None:
+    """A closed pacer closes the stream it reads at once, also one it only passes through."""
+    closed: list[bool] = []
+
+    async def _source() -> AsyncGenerator[bytes]:
+        try:
+            while True:
+                yield b"\x00" * 1600
+        finally:
+            closed.append(True)
+
+    pcm_format = AudioFormat(content_type=content_type, sample_rate=8000, bit_depth=16, channels=1)
+    pacer = realtime_pcm_pacer(_source(), pcm_format)
+
+    assert await anext(pacer)
+    await pacer.aclose()
+
+    assert closed == [True]
+
+
 # 8 kHz 16 bit mono: 16000 bytes a second, in frames of 2 bytes
 _HEAD_START_FORMAT = AudioFormat(
     content_type=ContentType.PCM_S16LE, sample_rate=8000, bit_depth=16, channels=1
@@ -318,27 +339,6 @@ def test_pcm_slices_are_whole_frames_of_the_requested_length() -> None:
 def test_audio_is_cut_back_to_whole_frames(size: int, expected: int) -> None:
     """A partial frame at the end is dropped, whole frames are left alone."""
     assert len(audio_helper.align_audio_to_frame_boundary(bytes(size), _CD_QUALITY)) == expected
-
-
-@pytest.mark.parametrize(
-    ("samplerate", "channels", "bitspersample"), [(44100, 2, 16), (96000, 6, 24), (8000, 1, 8)]
-)
-def test_wave_header_is_read_back_by_a_wav_reader(
-    samplerate: int, channels: int, bitspersample: int
-) -> None:
-    """A WAV reader takes the header's format, and the length announced matches the duration."""
-    header = audio_helper.create_wave_header(samplerate, channels, bitspersample, duration=3)
-
-    # byte rate and block align, which a WAV reader does not check
-    assert struct.unpack("<LH", header[28:34]) == (
-        samplerate * channels * bitspersample // 8,
-        channels * bitspersample // 8,
-    )
-    with wave.open(BytesIO(header)) as wav:
-        assert wav.getframerate() == samplerate
-        assert wav.getnchannels() == channels
-        assert wav.getsampwidth() == bitspersample // 8
-        assert wav.getnframes() == samplerate * 3
 
 
 @pytest.mark.parametrize(

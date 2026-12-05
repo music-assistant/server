@@ -404,81 +404,13 @@ class SmartPlaylistProvider(PluginProvider):
             sample = [track for track in sample if track.favorite is not True]
         return filter_tracks(sample)
 
-    @use_cache(
-        expiration=DYNAMIC_SAMPLE_CACHE_EXPIRATION,
-        category=CACHE_CATEGORY_DYNAMIC_SAMPLE,
-        base_class=Track,
-        allow_expired_cache=True,
-    )
-    async def _cached_dynamic_sample(
-        self,
-        prov_playlist_id: str,
-        user_provider_filter: tuple[str, ...] = (),
-        favorites_user_id: str | None = None,
-    ) -> list[Track]:
-        """
-        Evaluate a fresh sample for a dynamic playlist (wrapped in SWR cache).
-
-        :param prov_playlist_id: The smart playlist to sample.
-        :param user_provider_filter: The music sources the sample is limited to.
-        :param favorites_user_id: The user whose favorites the sample filters on; a
-            background refresh has no session, so the user is restored from it.
-        """
-        rules = self._rules_store.get(prov_playlist_id)
-        if rules is None:
-            return []
-        if favorites_user_id and (
-            user := await self.mass.webserver.auth.get_user(favorites_user_id)
-        ):
-            set_current_user(user)
-        sample_rules = dc_replace(rules, limit=DYNAMIC_PLAYLIST_SAMPLE_SIZE)
-        return await self._evaluate_rules(
-            sample_rules, list(user_provider_filter) if user_provider_filter else None
-        )
-
-    async def _reconcile_library(self) -> None:
-        """Re-add smart playlists that are missing from the library (e.g. after a DB reset)."""
-        for playlist_id, rules in list(self._rules_store.items()):
-            try:
-                existing = await self.mass.music.playlists.get_library_item_by_prov_id(
-                    playlist_id, self.instance_id
-                )
-                if existing is not None:
-                    continue
-                self.logger.info("Re-adding missing smart playlist '%s' to library", playlist_id)
-                playlist = await self._build_playlist(playlist_id, rules)
-                await self.mass.music.playlists.add_item_to_library(playlist)
-            except (MusicAssistantError, OperationalError, IntegrityError) as exc:
-                self.logger.warning("Could not re-add smart playlist %s: %s", playlist_id, exc)
-
-    async def _on_media_item_deleted(self, event: MassEvent) -> None:
-        """Remove the rules for a deleted smart playlist."""
-        item = event.data
-        if not isinstance(item, Playlist):
-            return
-        for mapping in item.provider_mappings:
-            if mapping.provider_instance == self.instance_id:
-                prov_id = mapping.item_id
-                self._rules_store.pop(prov_id, None)
-                self._names_store.pop(prov_id, None)
-                self._descriptions_store.pop(prov_id, None)
-                await self._invalidate_dynamic_sample_cache(prov_id)
-                await self._flush_rules_to_disk()
-                self.signal_provider_event({"event": EVENT_RECOMMENDATIONS_UPDATED})
-                break
-
-    async def _on_media_item_updated(self, event: MassEvent) -> None:
-        """Sync library playlist name back to the in-memory store."""
-        item = event.data
-        if not isinstance(item, Playlist):
-            return
-        for mapping in item.provider_mappings:
-            if mapping.provider_instance == self.instance_id:
-                prov_id = mapping.item_id
-                if prov_id in self._names_store and self._names_store[prov_id] != item.name:
-                    self._names_store[prov_id] = item.name
-                    await self._flush_rules_to_disk()
-                break
+    async def resolve_image(self, path: str) -> str | bytes:
+        """Return the smart playlist provider icon as fallback image."""
+        if path == "icon.svg":
+            icon_path = Path(__file__).parent / "icon.svg"
+            async with asyncio.timeout(5):
+                return await asyncio.to_thread(icon_path.read_bytes)
+        return path
 
     # --- API commands ---
 
@@ -687,6 +619,82 @@ class SmartPlaylistProvider(PluginProvider):
 
     # --- Internal helpers ---
 
+    @use_cache(
+        expiration=DYNAMIC_SAMPLE_CACHE_EXPIRATION,
+        category=CACHE_CATEGORY_DYNAMIC_SAMPLE,
+        base_class=Track,
+        allow_expired_cache=True,
+    )
+    async def _cached_dynamic_sample(
+        self,
+        prov_playlist_id: str,
+        user_provider_filter: tuple[str, ...] = (),
+        favorites_user_id: str | None = None,
+    ) -> list[Track]:
+        """
+        Evaluate a fresh sample for a dynamic playlist (wrapped in SWR cache).
+
+        :param prov_playlist_id: The smart playlist to sample.
+        :param user_provider_filter: The music sources the sample is limited to.
+        :param favorites_user_id: The user whose favorites the sample filters on; a
+            background refresh has no session, so the user is restored from it.
+        """
+        rules = self._rules_store.get(prov_playlist_id)
+        if rules is None:
+            return []
+        if favorites_user_id and (
+            user := await self.mass.webserver.auth.get_user(favorites_user_id)
+        ):
+            set_current_user(user)
+        sample_rules = dc_replace(rules, limit=DYNAMIC_PLAYLIST_SAMPLE_SIZE)
+        return await self._evaluate_rules(
+            sample_rules, list(user_provider_filter) if user_provider_filter else None
+        )
+
+    async def _reconcile_library(self) -> None:
+        """Re-add smart playlists that are missing from the library (e.g. after a DB reset)."""
+        for playlist_id, rules in list(self._rules_store.items()):
+            try:
+                existing = await self.mass.music.playlists.get_library_item_by_prov_id(
+                    playlist_id, self.instance_id
+                )
+                if existing is not None:
+                    continue
+                self.logger.info("Re-adding missing smart playlist '%s' to library", playlist_id)
+                playlist = await self._build_playlist(playlist_id, rules)
+                await self.mass.music.playlists.add_item_to_library(playlist)
+            except (MusicAssistantError, OperationalError, IntegrityError) as exc:
+                self.logger.warning("Could not re-add smart playlist %s: %s", playlist_id, exc)
+
+    async def _on_media_item_deleted(self, event: MassEvent) -> None:
+        """Remove the rules for a deleted smart playlist."""
+        item = event.data
+        if not isinstance(item, Playlist):
+            return
+        for mapping in item.provider_mappings:
+            if mapping.provider_instance == self.instance_id:
+                prov_id = mapping.item_id
+                self._rules_store.pop(prov_id, None)
+                self._names_store.pop(prov_id, None)
+                self._descriptions_store.pop(prov_id, None)
+                await self._invalidate_dynamic_sample_cache(prov_id)
+                await self._flush_rules_to_disk()
+                self.signal_provider_event({"event": EVENT_RECOMMENDATIONS_UPDATED})
+                break
+
+    async def _on_media_item_updated(self, event: MassEvent) -> None:
+        """Sync library playlist name back to the in-memory store."""
+        item = event.data
+        if not isinstance(item, Playlist):
+            return
+        for mapping in item.provider_mappings:
+            if mapping.provider_instance == self.instance_id:
+                prov_id = mapping.item_id
+                if prov_id in self._names_store and self._names_store[prov_id] != item.name:
+                    self._names_store[prov_id] = item.name
+                    await self._flush_rules_to_disk()
+                break
+
     async def _resolve_rules_for_playlist_id(
         self, playlist_id: str
     ) -> tuple[str, SmartPlaylistRules | None]:
@@ -757,14 +765,6 @@ class SmartPlaylistProvider(PluginProvider):
         if library_item and library_item.metadata and library_item.metadata.images:
             return library_item.metadata.images
         return UniqueList([])
-
-    async def resolve_image(self, path: str) -> str | bytes:
-        """Return the smart playlist provider icon as fallback image."""
-        if path == "icon.svg":
-            icon_path = Path(__file__).parent / "icon.svg"
-            async with asyncio.timeout(5):
-                return await asyncio.to_thread(icon_path.read_bytes)
-        return path
 
     def _validate_rules(self, rules: SmartPlaylistRules) -> None:
         """Delegate to module-level validate_rules helper."""

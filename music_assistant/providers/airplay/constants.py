@@ -35,8 +35,10 @@ class AirPlayRemoteCommand(StrEnum):
     PLAY = "play"
     PAUSE = "pause"
     PLAY_PAUSE = "play_pause"
+    STOP = "stop"
     NEXT = "next"
     PREVIOUS = "previous"
+    SEEK = "seek"
     SKIP = "skip"
 
 

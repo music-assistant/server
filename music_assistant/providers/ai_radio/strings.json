@@ -44,5 +44,8 @@
     "ai_radio_no_tts_engine": "AI Radio cannot start because no text-to-speech engine is available. Set up a plugin that provides text-to-speech, for example the Home Assistant plugin with a TTS entity.",
     "ai_radio_dj_needs_playback_method": "The AI DJ can not talk over the intro of the next song with the current playback method of {0}. Pick \"Continuous stream\" as playback method in the settings of {0}.",
     "ai_radio_dj_needs_leader_playback_method": "The AI DJ can not talk over the intro of the next song on {0} with the playback method of {1}, which leads it. Pick \"Continuous stream\" as playback method in the settings of {1}."
+  },
+  "manifest": {
+    "description": "Generate AI moderator sections for playlists and run dynamic radio-style queue generation. Open AI Radio from the main frontend navigation."
   }
 }
