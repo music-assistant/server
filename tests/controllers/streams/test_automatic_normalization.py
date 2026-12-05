@@ -280,6 +280,77 @@ async def test_a_measured_item_is_never_corrected(harness: _Harness) -> None:
 
 
 @pytest.mark.asyncio
+async def test_an_item_that_prefers_its_album_loudness_plays_at_the_album_gain(
+    harness: _Harness,
+) -> None:
+    """An item that prefers its album loudness plays at the gain of its album, not its own."""
+    queue_item = harness.item(loudness=-20.0)
+    queue_item.streamdetails.loudness_album = -10.0
+    queue_item.streamdetails.prefer_album_loudness = True
+
+    # -14 - (-10) = -4 dB, where the item's own -20 LUFS would give +6 dB
+    assert await harness.stream_filters(queue_item) == ["volume=-4.0dB"]
+
+
+@pytest.mark.asyncio
+async def test_a_buffer_the_gain_stage_can_not_read_plays_the_estimate_as_a_volume_filter(
+    harness: _Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Without a gain stage, an item on an estimate plays at its start gain through ffmpeg."""
+    f64_format = AudioFormat(
+        content_type=ContentType.PCM_F64LE,
+        codec_type=ContentType.PCM_F64LE,
+        sample_rate=44100,
+        bit_depth=64,
+        channels=2,
+    )
+    monkeypatch.setattr(f"{audio_mod.__name__}.AudioBuffer.pcm_format", f64_format)
+
+    assert await harness.stream_filters(harness.item()) == ["volume=-4.0dB"]
+    assert harness.gain_stage is None
+
+
+@pytest.mark.asyncio
+async def test_a_stream_that_starts_during_a_correction_starts_at_the_gain_there(
+    harness: _Harness,
+) -> None:
+    """A seek into a correction that is under way plays from the gain at the seek position."""
+    queue_item = harness.item()
+    await harness.stream_filters(queue_item)
+    item_gain = harness.controller.item_gains.get(queue_item.streamdetails)
+    assert item_gain is not None
+    # from -4 dB to +2 dB from the start, at 0.2 dB per second
+    assert item_gain.correct(2.0)
+
+    async for _ in harness.controller.get_queue_item_stream(
+        queue_item, PCM_FORMAT, seek_position=10
+    ):
+        pass
+
+    assert queue_item.streamdetails.volume_normalization_gain_correct == -2.0
+
+
+@pytest.mark.asyncio
+async def test_a_new_rolling_buffer_plays_on_at_the_gain_the_item_reached(
+    harness: _Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A rolling buffer counts from its own start, so a new one starts at the gain reached."""
+    monkeypatch.setattr(f"{audio_mod.__name__}.AudioBuffer.mode", BufferMode.ROLLING)
+    queue_item = harness.item()
+    await harness.stream_filters(queue_item)
+    item_gain = harness.controller.item_gains.get(queue_item.streamdetails)
+    assert item_gain is not None
+    # from -4 dB to +2 dB from the start, at 0.2 dB per second, and read up to 10 s
+    assert item_gain.correct(2.0)
+    item_gain.mark_served(9)
+
+    await harness.stream_filters(queue_item)
+
+    assert queue_item.streamdetails.volume_normalization_gain_correct == -2.0
+    assert item_gain.start_gain == -2.0
+
+
+@pytest.mark.asyncio
 async def test_an_item_without_loudness_starts_at_the_estimate_of_related_audio(
     harness: _Harness,
 ) -> None:
