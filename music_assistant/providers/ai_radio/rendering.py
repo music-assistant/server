@@ -33,7 +33,7 @@ from music_assistant.constants import (
     CONF_VOLUME_NORMALIZATION_TRACKS,
 )
 from music_assistant.controllers.streams.constants import VOICE_OVER_RAMP
-from music_assistant.helpers.audio import parse_loudnorm
+from music_assistant.helpers.audio import parse_ebur128_metrics
 from music_assistant.helpers.ffmpeg import get_ffmpeg_stream, tls_verify_args, user_agent_args
 from music_assistant.helpers.plugin_engines import resolve_ai_engine_setting
 from music_assistant.helpers.process import check_output
@@ -60,6 +60,7 @@ from .constants import (
     DEFAULT_TTS_LOUDNESS_BOOST,
     DEFERRED_PLACEHOLDERS,
     FALLBACK_TRACK_SECONDS,
+    LOUDNESS_GATE_LUFS,
     LOUDNESS_MEASURE_TIMEOUT,
     MIN_CLIP_MEDIA_LIFETIME,
     MIN_LOUDNESS_REFERENCE_SECONDS,
@@ -594,9 +595,10 @@ class AIRadioRenderMixin:
                 path,
                 # measure behind speechnorm: it is what the gain is applied on top of, and it
                 # levels the clip itself, so the reading has to come from its output or the
-                # gain corrects for a level that no longer reaches it
+                # gain corrects for a level that no longer reaches it. the frame log goes to
+                # the verbose level so only the summary lands in the output
                 "-af",
-                f"{TTS_SPEECHNORM_FILTER},loudnorm=print_format=json",
+                f"{TTS_SPEECHNORM_FILTER},ebur128=framelog=verbose",
                 "-f",
                 "null",
                 "-",
@@ -608,7 +610,10 @@ class AIRadioRenderMixin:
         if returncode != 0:
             self.logger.debug("Could not measure AI Radio clip loudness: ffmpeg failed")
             return None
-        return parse_loudnorm(output)
+        loudness, _, _ = parse_ebur128_metrics(output.decode(errors="replace").splitlines())
+        # silence reads as the gate, which is a clip without a level rather than a level to
+        # correct against
+        return loudness if loudness is not None and loudness > LOUDNESS_GATE_LUFS else None
 
     async def _render_tts_media(
         self,

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import logging
 import math
 from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import AsyncMock, MagicMock
@@ -11,7 +13,13 @@ from uuid import uuid4
 import pytest
 from aiosendspin.models.core import ClientHelloPayload
 from aiosendspin.models.core import DeviceInfo as SendspinDeviceInfo
-from aiosendspin.models.player import ClientHelloPlayerSupport, SupportedAudioFormat
+from aiosendspin.models.player import (
+    ClientHelloPlayerSupport,
+    MultichannelGroup,
+    MultichannelSpeaker,
+    SupportedAudioFormat,
+    multichannel_group_violation,
+)
 from aiosendspin.models.types import AudioCodec, PlaybackStateType, PlayerCommand
 from aiosendspin.noise.trust_store import UnpairedApproval
 from aiosendspin.server import (
@@ -22,7 +30,10 @@ from aiosendspin.server import (
 )
 from aiosendspin.server import client as sendspin_client_module
 from aiosendspin.server.events import GroupMemberAddedEvent
-from aiosendspin.server.roles.player.events import OutputDelayChangedEvent
+from aiosendspin.server.roles.player.events import (
+    MultichannelGroupChangedEvent,
+    OutputDelayChangedEvent,
+)
 from music_assistant_models.auth import UserRole
 from music_assistant_models.config_entries import ProviderConfig
 from music_assistant_models.enums import (
@@ -59,10 +70,14 @@ from music_assistant.constants import (
 from music_assistant.models.player import PlayerMedia
 from music_assistant.models.player_provider import PlayerProvider
 from music_assistant.providers.sendspin import multi_channel
+from music_assistant.providers.sendspin import provider as provider_module
 from music_assistant.providers.sendspin.bridge_role import BRIDGE_ROLE_ID, BridgePlayerRole
 from music_assistant.providers.sendspin.constants import (
     CONF_MULTI_CHANNEL_GROUP_ID,
+    CONF_RELEASED_SPEAKERS,
     MULTI_CHANNEL_ID_PREFIX,
+    RELEASED_LET_GO,
+    RELEASED_TO_CLEAR,
 )
 from music_assistant.providers.sendspin.multi_channel import SendspinMultiChannelPlayer
 from music_assistant.providers.sendspin.playback import SendspinPlaybackSession
@@ -90,6 +105,8 @@ SUB = "speaker-sub"
 DEN = "speaker-den"
 BRIDGE = "spb_a0b765001122"
 WEB = "browser-player"
+# the group id of a set made elsewhere: by another server or on the speakers
+ELSEWHERE = "E" * 43
 # a hardware MAC address, which ties the outputs of one device to one player
 SPEAKER_MAC = "a0:b7:65:00:11:22"
 SPEAKER_FORMAT = SupportedAudioFormat(
@@ -120,11 +137,40 @@ class _SpeakerRole(BridgePlayerRole):
     unreported_delays: list[int] | None
     # whether the speaker reports a mute it gets, which not every client does
     reports_mute: bool
+    # whether the speaker lets a server store its group, and reports a group it gets at once
+    stores_group: bool
+    reports_group: bool
+    group_commands: list[MultichannelGroup | None]
+    # groups sent that the speaker did not answer yet
+    pending_groups: list[MultichannelGroup | None]
+    multichannel_group: MultichannelGroup | None
 
     @property
     def state_supported_commands(self) -> list[PlayerCommand]:
         """Return the commands the speaker accepts."""
-        return [PlayerCommand.VOLUME, PlayerCommand.MUTE, PlayerCommand.SET_OUTPUT_DELAY]
+        commands = [PlayerCommand.VOLUME, PlayerCommand.MUTE, PlayerCommand.SET_OUTPUT_DELAY]
+        if self.stores_group:
+            commands.append(PlayerCommand.SET_MULTICHANNEL_GROUP)
+        return commands
+
+    def set_multichannel_group(self, group: MultichannelGroup | None) -> None:
+        """Take a group the server stores on the speaker, refusing one aiosendspin refuses."""
+        if group is not None and (violation := multichannel_group_violation(group)) is not None:
+            raise ValueError(f"multichannel_group {violation}")
+        self.group_commands.append(group)
+        if self.reports_group:
+            self.report_group(group)
+        else:
+            self.pending_groups.append(group)
+
+    def answer_group(self) -> None:
+        """Report the oldest group sent that the speaker did not answer yet."""
+        self.report_group(self.pending_groups.pop(0))
+
+    def report_group(self, group: MultichannelGroup | None) -> None:
+        """Report a group, one the server stored or one set up elsewhere."""
+        self.multichannel_group = group
+        self.emit_client_event(MultichannelGroupChangedEvent(multichannel_group=group))
 
     def get_output_delay_ms(self) -> int:
         """Return the output delay of the speaker."""
@@ -218,6 +264,9 @@ async def _add_speaker(
     manufacturer: str = "Acme",
     mac_address: str | None = None,
     as_player: bool = True,
+    stores_group: bool = False,
+    reports_group: bool = True,
+    group: MultichannelGroup | None = None,
 ) -> _SpeakerRole:
     """
     Let a Sendspin speaker connect.
@@ -228,6 +277,9 @@ async def _add_speaker(
     :param manufacturer: The manufacturer it reports.
     :param mac_address: The MAC address it reports.
     :param as_player: Wait until it is a player of its own.
+    :param stores_group: It lets a server store its group.
+    :param reports_group: It reports a group it gets at once, not once the test lets it.
+    :param group: The group it reports.
     """
     hello = ClientHelloPayload(
         client_id=client_id,
@@ -253,6 +305,11 @@ async def _add_speaker(
     role.unreported = None
     role.unreported_delays = None
     role.reports_mute = True
+    role.stores_group = stores_group
+    role.reports_group = reports_group
+    role.group_commands = []
+    role.pending_groups = []
+    role.multichannel_group = group
     role._volume = volume
     client._connection = _connection()
     client._connected = True
@@ -347,11 +404,17 @@ def _group_client_ids(protocol: SendspinMultiChannelPlayer) -> set[str]:
 
 
 async def _compose(
-    mass: MusicAssistant, sendspin: SendspinProvider
+    mass: MusicAssistant, sendspin: SendspinProvider, *, stores_group: bool = False
 ) -> tuple[Player, _SpeakerRole, _SpeakerRole]:
-    """Combine a left and a right speaker into the multi-channel player Kitchen."""
-    left = await _add_speaker(sendspin, LEFT, "Kitchen left", volume=30)
-    right = await _add_speaker(sendspin, RIGHT, "Kitchen right", volume=60)
+    """
+    Combine a left and a right speaker into the multi-channel player Kitchen.
+
+    :param stores_group: The speakers let a server store their group.
+    """
+    left = await _add_speaker(sendspin, LEFT, "Kitchen left", volume=30, stores_group=stores_group)
+    right = await _add_speaker(
+        sendspin, RIGHT, "Kitchen right", volume=60, stores_group=stores_group
+    )
     player = await mass.players.create_multi_channel_player(
         "sendspin",
         "Kitchen",
@@ -392,6 +455,113 @@ async def _compose_with_subwoofer(
     return player
 
 
+def _stored_group(
+    set_protocol: SendspinMultiChannelPlayer, channel: SpeakerChannel, name: str = "Kitchen"
+) -> MultichannelGroup:
+    """
+    Return the group a set stores on a speaker of it.
+
+    :param set_protocol: The protocol of the set.
+    :param channel: The channel of the speaker.
+    :param name: The name of the set.
+    """
+    return MultichannelGroup(
+        id=set_protocol.protocol_id.removeprefix(MULTI_CHANNEL_ID_PREFIX),
+        name=name,
+        speakers=[MultichannelSpeaker(channel=channel.value)],
+    )
+
+
+def _reported(
+    *channels: str, group_id: str = ELSEWHERE, name: str | None = "Living room"
+) -> MultichannelGroup:
+    """
+    Return a group a speaker reports, as another server or its firmware set it up.
+
+    :param channels: The channel of each speaker the client drives.
+    :param group_id: The group id.
+    :param name: The name of the set.
+    """
+    return MultichannelGroup(
+        id=group_id,
+        name=name,
+        speakers=[MultichannelSpeaker(channel=channel) for channel in channels],
+    )
+
+
+def _found_set(
+    sendspin: SendspinProvider, group_id: str = ELSEWHERE
+) -> SendspinMultiChannelPlayer | None:
+    """Return the protocol of the attached multi-channel player of a group, if there is one."""
+    protocol = sendspin.get_protocol(f"{MULTI_CHANNEL_ID_PREFIX}{group_id}")
+    if isinstance(protocol, SendspinMultiChannelPlayer) and protocol.player is not None:
+        return protocol
+    return None
+
+
+async def _wait_for_found_set(sendspin: SendspinProvider) -> None:
+    """Wait until the group made elsewhere is an available player, and its combining is done."""
+    await _wait_for(
+        lambda: (
+            (found := _found_set(sendspin)) is not None
+            and found.player is not None
+            and found.player.available
+            and not sendspin._find_set_lock.locked()
+        )
+    )
+
+
+async def _assert_no_set_found(
+    mass: MusicAssistant, sendspin: SendspinProvider, *client_ids: str
+) -> None:
+    """Give the speakers time to be looked at, and check that each is a player of its own."""
+    await asyncio.sleep(0.3)
+    assert mass.config.get_protocol_record(f"{MULTI_CHANNEL_ID_PREFIX}{ELSEWHERE}") is None
+    for client_id in client_ids:
+        assert sendspin.multi_channel_player_of(client_id) is None
+        protocol = sendspin.get_protocol(client_id)
+        assert protocol is not None
+        assert protocol.player is not None
+
+
+def _released(mass: MusicAssistant, sendspin: SendspinProvider) -> dict[str, dict[str, str]]:
+    """Return the stored groups the speakers were let go of, with the state of each."""
+    stored = mass.config.get_raw_provider_config_value(sendspin.instance_id, CONF_RELEASED_SPEAKERS)
+    return cast("dict[str, dict[str, str]]", json.loads(stored)) if isinstance(stored, str) else {}
+
+
+def _group_id(player: Player) -> str:
+    """Return the group id of a multi-channel player."""
+    protocol = player.own_protocol
+    assert protocol is not None
+    return protocol.protocol_id.removeprefix(MULTI_CHANNEL_ID_PREFIX)
+
+
+async def _wait_for_own_players(sendspin: SendspinProvider, *client_ids: str) -> None:
+    """Wait until each speaker is a player of its own."""
+    await _wait_for(
+        lambda: all(
+            (protocol := sendspin.get_protocol(client_id)) is not None
+            and protocol.player is not None
+            for client_id in client_ids
+        )
+    )
+
+
+async def _remove_set(mass: MusicAssistant, sendspin: SendspinProvider, player: Player) -> None:
+    """Take a set apart, and wait until its connected speakers are players of their own."""
+    await mass.players.remove(player.player_id)
+    await _wait_for(
+        lambda: all(
+            (protocol := sendspin.get_protocol(client_id)) is not None
+            and protocol.player is not None
+            for client_id in (LEFT, RIGHT)
+            if (client := sendspin.server_api.get_client(client_id)) is not None
+            and client.is_connected
+        )
+    )
+
+
 def _filters(set_protocol: SendspinMultiChannelPlayer, client_id: str) -> list[Any]:
     """Return the filters a client plays with in the session of a set, biquads by kind."""
     session = set_protocol.playback_session
@@ -411,6 +581,7 @@ def _filters(set_protocol: SendspinMultiChannelPlayer, client_id: str) -> list[A
 def _quick_speaker_changes(monkeypatch: pytest.MonkeyPatch) -> None:
     """Let a speaker that connects again and a channel change take effect at once."""
     monkeypatch.setattr(multi_channel, "SPEAKER_JOIN_GRACE", 0.05)
+    monkeypatch.setattr(provider_module, "SPEAKER_JOIN_GRACE", 0.05)
     monkeypatch.setattr(multi_channel, "CHANNEL_CHANGE_DEBOUNCE", 0.05)
     monkeypatch.setattr(multi_channel, "SPEAKER_GROUP_SETTLE", 0.05)
 
@@ -2856,6 +3027,1153 @@ async def test_a_subwoofer_goes_in_and_out_of_a_set_through_the_websocket_api(
     assert state is not None
     assert state.channel_layout == ChannelLayout.STEREO
     assert sendspin.multi_channel_player_of(SUB) is None
+
+
+async def test_a_set_is_stored_once_on_each_of_its_speakers(mass: MusicAssistant) -> None:
+    """
+    Each speaker of a set that lets a server store its group gets the group with its channel.
+
+    A speaker that reports the group back gets nothing more, also when the set takes it again.
+    """
+    sendspin = _sendspin(mass)
+    player, left, right = await _compose(mass, sendspin, stores_group=True)
+    set_protocol = _set_of(sendspin, player)
+
+    await set_protocol.take_speakers(rejoin=True)
+
+    assert left.group_commands == [_stored_group(set_protocol, SpeakerChannel.FRONT_LEFT)]
+    assert right.group_commands == [_stored_group(set_protocol, SpeakerChannel.FRONT_RIGHT)]
+    assert len(set_protocol.protocol_id.removeprefix(MULTI_CHANNEL_ID_PREFIX)) == 43
+
+
+async def test_a_speaker_that_can_not_store_its_group_gets_none(mass: MusicAssistant) -> None:
+    """A speaker that does not let a server store its group plays in its set as before."""
+    sendspin = _sendspin(mass)
+    left = await _add_speaker(sendspin, LEFT, "Kitchen left", stores_group=True)
+    right = await _add_speaker(sendspin, RIGHT, "Kitchen right")
+
+    player = await mass.players.create_multi_channel_player(
+        "sendspin",
+        "Kitchen",
+        {
+            _player_id(sendspin, LEFT): SpeakerChannel.FRONT_LEFT,
+            _player_id(sendspin, RIGHT): SpeakerChannel.FRONT_RIGHT,
+        },
+    )
+
+    set_protocol = _set_of(sendspin, player)
+    await _wait_for(lambda: {LEFT, RIGHT} <= _group_client_ids(set_protocol))
+    assert left.group_commands == [_stored_group(set_protocol, SpeakerChannel.FRONT_LEFT)]
+    assert right.group_commands == []
+
+
+async def test_changed_channels_are_stored_on_the_speakers(mass: MusicAssistant) -> None:
+    """Speakers that swap their channels get the group with their new channel."""
+    sendspin = _sendspin(mass)
+    player, left, right = await _compose(mass, sendspin, stores_group=True)
+    set_protocol = _set_of(sendspin, player)
+
+    await mass.config.save_player_config(
+        player.player_id, {"speaker_1_channel_setting": "front_right"}
+    )
+
+    assert left.group_commands[1:] == [_stored_group(set_protocol, SpeakerChannel.FRONT_RIGHT)]
+    assert right.group_commands[1:] == [_stored_group(set_protocol, SpeakerChannel.FRONT_LEFT)]
+
+
+async def test_a_new_name_is_stored_on_the_speakers_cut_to_what_the_spec_allows(
+    mass: MusicAssistant,
+) -> None:
+    """A renamed set is stored with its new name, cut to 64 bytes without splitting a character."""
+    sendspin = _sendspin(mass)
+    player, left, right = await _compose(mass, sendspin, stores_group=True)
+    set_protocol = _set_of(sendspin, player)
+    # 40 characters of 2 bytes each
+    name = "Ä" * 40
+
+    await mass.config.save_player_config(player.player_id, {"name": name})
+
+    await _wait_for(lambda: len(left.group_commands) == 2 and len(right.group_commands) == 2)
+    assert left.group_commands[1] == _stored_group(
+        set_protocol, SpeakerChannel.FRONT_LEFT, name="Ä" * 32
+    )
+    assert right.group_commands[1] == _stored_group(
+        set_protocol, SpeakerChannel.FRONT_RIGHT, name="Ä" * 32
+    )
+
+
+async def test_a_speaker_that_answers_late_gets_its_group_once(mass: MusicAssistant) -> None:
+    """A speaker that has not answered the group it got gets no second copy of it."""
+    sendspin = _sendspin(mass)
+    left = await _add_speaker(
+        sendspin, LEFT, "Kitchen left", stores_group=True, reports_group=False
+    )
+    await _add_speaker(sendspin, RIGHT, "Kitchen right", stores_group=True)
+    player = await mass.players.create_multi_channel_player(
+        "sendspin",
+        "Kitchen",
+        {
+            _player_id(sendspin, LEFT): SpeakerChannel.FRONT_LEFT,
+            _player_id(sendspin, RIGHT): SpeakerChannel.FRONT_RIGHT,
+        },
+    )
+    set_protocol = _set_of(sendspin, player)
+    await _wait_for(lambda: {LEFT, RIGHT} <= _group_client_ids(set_protocol))
+
+    # a new playback session takes the speakers again
+    await set_protocol.take_speakers(rejoin=True)
+    left.answer_group()
+
+    assert left.group_commands == [_stored_group(set_protocol, SpeakerChannel.FRONT_LEFT)]
+
+
+async def test_a_speaker_that_reports_another_group_gets_its_set_again_only_on_a_new_connection(
+    mass: MusicAssistant,
+) -> None:
+    """
+    A speaker that reports another group after it got the group of its set gets nothing more.
+
+    Another server may store its own group on the speaker; the two never store theirs in turn.
+    The speaker gets the group of its set once it connects again.
+    """
+    sendspin = _sendspin(mass)
+    player, left, _ = await _compose(mass, sendspin, stores_group=True)
+    own_group = _stored_group(_set_of(sendspin, player), SpeakerChannel.FRONT_LEFT)
+
+    left.report_group(
+        MultichannelGroup(
+            id="B" * 43, name="Elsewhere", speakers=[MultichannelSpeaker(channel="front_right")]
+        )
+    )
+    left.report_group(None)
+    await asyncio.sleep(0.1)
+    assert left.group_commands == [own_group]
+    _go_away(sendspin, LEFT)
+    _come_back(sendspin, LEFT)
+
+    await _wait_for(lambda: len(left.group_commands) == 2)
+    assert left.group_commands == [own_group, own_group]
+    assert left.multichannel_group == own_group
+
+
+async def test_a_speaker_that_comes_back_with_the_group_of_its_set_gets_nothing(
+    mass: MusicAssistant,
+) -> None:
+    """A speaker that connects again and reports the group of its set gets nothing."""
+    sendspin = _sendspin(mass)
+    player, left, _ = await _compose(mass, sendspin, stores_group=True)
+
+    _go_away(sendspin, LEFT)
+    _come_back(sendspin, LEFT)
+
+    await _wait_for(lambda: LEFT in _group_client_ids(_set_of(sendspin, player)))
+    await asyncio.sleep(0.2)
+    assert len(left.group_commands) == 1
+
+
+async def test_a_speaker_away_when_its_set_changed_gets_the_change_once_it_is_back(
+    mass: MusicAssistant,
+) -> None:
+    """A speaker that comes back with the group it had before it went away gets the new one."""
+    sendspin = _sendspin(mass)
+    player, left, right = await _compose(mass, sendspin, stores_group=True)
+    set_protocol = _set_of(sendspin, player)
+    _go_away(sendspin, RIGHT)
+
+    await mass.config.save_player_config(
+        player.player_id, {"speaker_1_channel_setting": "front_right"}
+    )
+    assert left.group_commands[-1] == _stored_group(set_protocol, SpeakerChannel.FRONT_RIGHT)
+    assert len(right.group_commands) == 1
+    _come_back(sendspin, RIGHT)
+
+    await _wait_for(lambda: len(right.group_commands) == 2)
+    assert right.group_commands[1] == _stored_group(set_protocol, SpeakerChannel.FRONT_LEFT)
+
+
+async def test_a_set_combined_before_its_speakers_could_store_it_is_stored_once_they_can(
+    mass: MusicAssistant,
+) -> None:
+    """Speakers that let a server store their group once they connect again get their set."""
+    sendspin = _sendspin(mass)
+    player, left, right = await _compose(mass, sendspin)
+    set_protocol = _set_of(sendspin, player)
+
+    for client_id, speaker in ((LEFT, left), (RIGHT, right)):
+        _go_away(sendspin, client_id)
+        speaker.stores_group = True
+        _come_back(sendspin, client_id)
+
+    await _wait_for(lambda: len(left.group_commands) == 1 and len(right.group_commands) == 1)
+    assert left.group_commands == [_stored_group(set_protocol, SpeakerChannel.FRONT_LEFT)]
+    assert right.group_commands == [_stored_group(set_protocol, SpeakerChannel.FRONT_RIGHT)]
+
+
+async def test_a_speaker_added_to_a_set_and_removed_again_gets_and_loses_its_group(
+    mass: MusicAssistant,
+) -> None:
+    """Adding or removing a speaker stores or removes the group of that speaker only."""
+    sendspin = _sendspin(mass)
+    player, left, right = await _compose(mass, sendspin, stores_group=True)
+    set_protocol = _set_of(sendspin, player)
+    sub = await _add_speaker(sendspin, SUB, "Kitchen sub", stores_group=True)
+
+    await mass.players.add_multi_channel_speaker(
+        player.player_id, _player_id(sendspin, SUB), SpeakerChannel.LFE
+    )
+    assert sub.group_commands == [_stored_group(set_protocol, SpeakerChannel.LFE)]
+    sub.reports_group = False
+    await mass.players.remove_multi_channel_speaker(player.player_id, 3)
+
+    assert sub.group_commands == [_stored_group(set_protocol, SpeakerChannel.LFE), None]
+    assert (len(left.group_commands), len(right.group_commands)) == (1, 1)
+    await _wait_for_own_players(sendspin, SUB)
+    sub.answer_group()
+    assert _released(mass, sendspin) == {SUB: {_group_id(player): RELEASED_LET_GO}}
+
+
+async def test_a_speaker_added_back_to_the_set_it_was_removed_from_is_forgotten(
+    mass: MusicAssistant,
+) -> None:
+    """A speaker the user adds to the set it was removed from again is no longer let go of it."""
+    sendspin = _sendspin(mass)
+    player, _, _ = await _compose(mass, sendspin, stores_group=True)
+    await _add_speaker(sendspin, SUB, "Kitchen sub", stores_group=True)
+    await mass.players.add_multi_channel_speaker(
+        player.player_id, _player_id(sendspin, SUB), SpeakerChannel.LFE
+    )
+    await mass.players.remove_multi_channel_speaker(player.player_id, 3)
+    await _wait_for_own_players(sendspin, SUB)
+    assert SUB in _released(mass, sendspin)
+
+    await mass.players.add_multi_channel_speaker(
+        player.player_id, _player_id(sendspin, SUB), SpeakerChannel.LFE
+    )
+
+    assert _released(mass, sendspin) == {}
+
+
+async def test_taking_a_set_apart_removes_its_group_from_its_speakers(
+    mass: MusicAssistant,
+) -> None:
+    """
+    The connected speakers of a set taken apart lose its group.
+
+    The group is to be removed from each until it reports that it holds none, and is let go of
+    then.
+    """
+    sendspin = _sendspin(mass)
+    player, left, right = await _compose(mass, sendspin, stores_group=True)
+    group_id = _group_id(player)
+    left.reports_group = right.reports_group = False
+
+    await _remove_set(mass, sendspin, player)
+
+    assert (left.group_commands[-1], right.group_commands[-1]) == (None, None)
+    assert _released(mass, sendspin) == {
+        LEFT: {group_id: RELEASED_TO_CLEAR},
+        RIGHT: {group_id: RELEASED_TO_CLEAR},
+    }
+    left.answer_group()
+    right.answer_group()
+    assert _released(mass, sendspin) == {
+        LEFT: {group_id: RELEASED_LET_GO},
+        RIGHT: {group_id: RELEASED_LET_GO},
+    }
+
+
+async def test_a_speaker_let_go_of_a_set_is_left_alone_when_the_group_comes_back(
+    mass: MusicAssistant,
+) -> None:
+    """
+    A speaker that confirmed it holds no group is left alone when another server stores it again.
+
+    It gets no second removal, also on a later connection.
+    """
+    sendspin = _sendspin(mass)
+    player, left, _ = await _compose(mass, sendspin, stores_group=True)
+    group_id = _group_id(player)
+    own_group = _stored_group(_set_of(sendspin, player), SpeakerChannel.FRONT_LEFT)
+    await _remove_set(mass, sendspin, player)
+    assert left.group_commands == [own_group, None]
+    assert _released(mass, sendspin)[LEFT] == {group_id: RELEASED_LET_GO}
+
+    _go_away(sendspin, LEFT)
+    # another server stores the group on the speaker again
+    left.multichannel_group = own_group
+    _come_back(sendspin, LEFT)
+
+    await asyncio.sleep(0.3)
+    assert left.group_commands == [own_group, None]
+    assert left.multichannel_group == own_group
+    assert _released(mass, sendspin)[LEFT] == {group_id: RELEASED_LET_GO}
+
+
+async def test_a_speaker_that_holds_no_group_and_can_not_store_one_is_let_go_at_once(
+    mass: MusicAssistant,
+) -> None:
+    """A connected speaker that reports no group and can not store one is let go of at once."""
+    sendspin = _sendspin(mass)
+    player, left, right = await _compose(mass, sendspin)
+    group_id = _group_id(player)
+
+    await _remove_set(mass, sendspin, player)
+
+    assert _released(mass, sendspin) == {
+        LEFT: {group_id: RELEASED_LET_GO},
+        RIGHT: {group_id: RELEASED_LET_GO},
+    }
+    assert (left.group_commands, right.group_commands) == ([], [])
+
+
+async def test_a_set_taken_apart_before_its_speakers_answered_leaves_nothing_on_them(
+    mass: MusicAssistant,
+) -> None:
+    """A set taken apart before its speakers answered the group they got is removed from them."""
+    sendspin = _sendspin(mass)
+    left = await _add_speaker(
+        sendspin, LEFT, "Kitchen left", stores_group=True, reports_group=False
+    )
+    right = await _add_speaker(
+        sendspin, RIGHT, "Kitchen right", stores_group=True, reports_group=False
+    )
+    player = await mass.players.create_multi_channel_player(
+        "sendspin",
+        "Kitchen",
+        {
+            _player_id(sendspin, LEFT): SpeakerChannel.FRONT_LEFT,
+            _player_id(sendspin, RIGHT): SpeakerChannel.FRONT_RIGHT,
+        },
+    )
+    set_protocol = _set_of(sendspin, player)
+    stored = [
+        _stored_group(set_protocol, SpeakerChannel.FRONT_LEFT),
+        _stored_group(set_protocol, SpeakerChannel.FRONT_RIGHT),
+    ]
+    group_id = _group_id(player)
+    await _wait_for(lambda: {LEFT, RIGHT} <= _group_client_ids(set_protocol))
+
+    await _remove_set(mass, sendspin, player)
+    assert _released(mass, sendspin) == {
+        LEFT: {group_id: RELEASED_TO_CLEAR},
+        RIGHT: {group_id: RELEASED_TO_CLEAR},
+    }
+    for speaker in (left, right):
+        # the group it got when the set was combined, then its removal
+        speaker.answer_group()
+        speaker.answer_group()
+
+    assert (left.multichannel_group, right.multichannel_group) == (None, None)
+    assert (left.group_commands, right.group_commands) == ([stored[0], None], [stored[1], None])
+    assert _released(mass, sendspin) == {
+        LEFT: {group_id: RELEASED_LET_GO},
+        RIGHT: {group_id: RELEASED_LET_GO},
+    }
+
+
+async def test_a_speaker_away_when_its_set_is_taken_apart_loses_its_group_once_it_is_back(
+    mass: MusicAssistant,
+) -> None:
+    """A speaker that is away while its set is taken apart loses the group once it connects."""
+    sendspin = _sendspin(mass)
+    player, _, right = await _compose(mass, sendspin, stores_group=True)
+    group_id = _group_id(player)
+    _go_away(sendspin, RIGHT)
+
+    await _remove_set(mass, sendspin, player)
+    await _wait_for(lambda: _released(mass, sendspin).get(RIGHT) == {group_id: RELEASED_TO_CLEAR})
+    assert None not in right.group_commands
+    right.reports_group = False
+    _come_back(sendspin, RIGHT)
+
+    await _wait_for(lambda: right.group_commands[-1:] == [None])
+    await _wait_for_own_players(sendspin, RIGHT)
+    right.answer_group()
+    assert _released(mass, sendspin)[RIGHT] == {group_id: RELEASED_LET_GO}
+
+
+async def test_a_speaker_away_when_its_set_is_taken_apart_loses_its_group_after_a_restart(
+    mass: MusicAssistant,
+) -> None:
+    """The group of a set taken apart is removed from a speaker that connects after a restart."""
+    sendspin = _sendspin(mass)
+    player, _, _ = await _compose(mass, sendspin, stores_group=True)
+    group_id = _group_id(player)
+    kept_group = _stored_group(_set_of(sendspin, player), SpeakerChannel.FRONT_RIGHT)
+    _go_away(sendspin, RIGHT)
+    await _remove_set(mass, sendspin, player)
+    await _wait_for(lambda: _released(mass, sendspin).get(RIGHT) == {group_id: RELEASED_TO_CLEAR})
+    instance_id = sendspin.instance_id
+
+    await mass.unload_provider(instance_id)
+    await mass.load_provider(instance_id)
+    sendspin = _sendspin(mass)
+    assert sendspin._released_speakers[RIGHT] == {group_id: RELEASED_TO_CLEAR}
+    right = await _add_speaker(
+        sendspin, RIGHT, "Kitchen right", stores_group=True, reports_group=False, group=kept_group
+    )
+
+    await _wait_for(lambda: right.group_commands == [None])
+    right.answer_group()
+    assert _released(mass, sendspin)[RIGHT] == {group_id: RELEASED_LET_GO}
+
+
+async def test_a_speaker_that_keeps_the_group_of_its_former_set_loses_it_once_per_connection(
+    mass: MusicAssistant,
+) -> None:
+    """A speaker that still reports the group of a set taken apart gets it removed again."""
+    sendspin = _sendspin(mass)
+    player, _, right = await _compose(mass, sendspin, stores_group=True)
+    group_id = _group_id(player)
+    right.reports_group = False
+    await _remove_set(mass, sendspin, player)
+    assert right.group_commands[1:] == [None]
+
+    # a report or a check on the same connection sends no second removal
+    sendspin._follow_reported_group(RIGHT)
+    assert right.group_commands[1:] == [None]
+    _go_away(sendspin, RIGHT)
+    _come_back(sendspin, RIGHT)
+
+    await _wait_for(lambda: right.group_commands[1:] == [None, None])
+    await asyncio.sleep(0.2)
+    assert right.group_commands[1:] == [None, None]
+    assert _released(mass, sendspin)[RIGHT] == {group_id: RELEASED_TO_CLEAR}
+
+
+async def test_a_speaker_combined_and_taken_apart_again_gets_each_change_at_once(
+    mass: MusicAssistant,
+) -> None:
+    """A speaker that goes up in a set again on the same connection gets its group and loses it."""
+    sendspin = _sendspin(mass)
+    player, left, _ = await _compose(mass, sendspin, stores_group=True)
+    first = _stored_group(_set_of(sendspin, player), SpeakerChannel.FRONT_LEFT)
+    await _remove_set(mass, sendspin, player)
+
+    again = await mass.players.create_multi_channel_player(
+        "sendspin",
+        "Kitchen",
+        {
+            _player_id(sendspin, LEFT): SpeakerChannel.FRONT_LEFT,
+            _player_id(sendspin, RIGHT): SpeakerChannel.FRONT_RIGHT,
+        },
+    )
+    second = _stored_group(_set_of(sendspin, again), SpeakerChannel.FRONT_LEFT)
+    await _remove_set(mass, sendspin, again)
+
+    assert left.group_commands == [first, None, second, None]
+
+
+async def test_a_speaker_keeps_the_newest_groups_it_was_let_go_of(
+    mass: MusicAssistant, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Beyond the groups kept per speaker, the oldest one it was let go of goes first."""
+    monkeypatch.setattr(provider_module, "MAX_RELEASED_GROUPS", 2)
+    sendspin = _sendspin(mass)
+    player, _, _ = await _compose(mass, sendspin, stores_group=True)
+    group_ids = [_group_id(player)]
+    await _remove_set(mass, sendspin, player)
+    for _ in range(2):
+        again = await mass.players.create_multi_channel_player(
+            "sendspin",
+            "Kitchen",
+            {
+                _player_id(sendspin, LEFT): SpeakerChannel.FRONT_LEFT,
+                _player_id(sendspin, RIGHT): SpeakerChannel.FRONT_RIGHT,
+            },
+        )
+        group_ids.append(_group_id(again))
+        await _remove_set(mass, sendspin, again)
+
+    assert list(_released(mass, sendspin)[LEFT]) == group_ids[1:]
+
+
+async def test_a_speaker_that_can_not_remove_the_group_of_its_former_set_keeps_it_until_it_can(
+    mass: MusicAssistant,
+) -> None:
+    """
+    A speaker that comes back without letting a server store its group keeps the group.
+
+    A client that holds a pairing does so on a connection that is not paired. It loses the
+    group once it connects again letting the server store its group.
+    """
+    sendspin = _sendspin(mass)
+    player, _, right = await _compose(mass, sendspin, stores_group=True)
+    group_id = _group_id(player)
+    _go_away(sendspin, RIGHT)
+    await _remove_set(mass, sendspin, player)
+    right.stores_group = False
+    _come_back(sendspin, RIGHT)
+    await _wait_for_own_players(sendspin, RIGHT)
+    await asyncio.sleep(0.2)
+
+    assert len(right.group_commands) == 1
+    assert _released(mass, sendspin)[RIGHT] == {group_id: RELEASED_TO_CLEAR}
+    _go_away(sendspin, RIGHT)
+    right.stores_group = True
+    _come_back(sendspin, RIGHT)
+
+    await _wait_for(lambda: right.group_commands[1:] == [None])
+    await _wait_for(lambda: _released(mass, sendspin).get(RIGHT) == {group_id: RELEASED_LET_GO})
+
+
+async def test_a_speaker_let_go_of_two_groups_keeps_both(mass: MusicAssistant) -> None:
+    """
+    A speaker let go of a second group while it still reports the first one keeps both.
+
+    The second is let go of at once, as the speaker reports the first; the first once the speaker
+    reports no group.
+    """
+    sendspin = _sendspin(mass)
+    player, _, right = await _compose(mass, sendspin, stores_group=True)
+    first = _group_id(player)
+    _go_away(sendspin, RIGHT)
+    await _remove_set(mass, sendspin, player)
+    # back on a connection that does not let a server store its group
+    right.stores_group = False
+    _come_back(sendspin, RIGHT)
+    await _wait_for_own_players(sendspin, RIGHT)
+    again = await mass.players.create_multi_channel_player(
+        "sendspin",
+        "Den",
+        {
+            _player_id(sendspin, LEFT): SpeakerChannel.FRONT_LEFT,
+            _player_id(sendspin, RIGHT): SpeakerChannel.FRONT_RIGHT,
+        },
+    )
+    second = _group_id(again)
+
+    await _remove_set(mass, sendspin, again)
+    sendspin._follow_reported_group(RIGHT)
+
+    assert _released(mass, sendspin)[RIGHT] == {first: RELEASED_TO_CLEAR, second: RELEASED_LET_GO}
+    right.report_group(None)
+    assert _released(mass, sendspin)[RIGHT] == {first: RELEASED_LET_GO, second: RELEASED_LET_GO}
+
+
+@pytest.mark.parametrize(
+    ("stored", "expected"),
+    [
+        pytest.param("{not json", {}, id="damaged"),
+        pytest.param(json.dumps([RIGHT]), {}, id="a list"),
+        pytest.param(
+            json.dumps(
+                {
+                    RIGHT: {"G" * 43: RELEASED_LET_GO, "H" * 43: "gone", "I" * 43: 3},
+                    LEFT: "G" * 43,
+                    DEN: {},
+                }
+            ),
+            {RIGHT: {"G" * 43: RELEASED_LET_GO}},
+            id="entries of the wrong type",
+        ),
+        pytest.param(json.dumps({RIGHT: ["G" * 43]}), {}, id="a list of group ids"),
+    ],
+)
+async def test_damaged_stored_let_go_speakers_are_left_out(
+    mass: MusicAssistant,
+    caplog: pytest.LogCaptureFixture,
+    stored: str,
+    expected: dict[str, dict[str, str]],
+) -> None:
+    """What is damaged in the stored speakers let go of a set is left out, and the server loads."""
+    instance_id = _sendspin(mass).instance_id
+    await mass.unload_provider(instance_id)
+    mass.config.set_raw_provider_config_value(instance_id, CONF_RELEASED_SPEAKERS, stored)
+
+    with caplog.at_level(logging.WARNING):
+        await mass.load_provider(instance_id)
+
+    sendspin = _sendspin(mass)
+    assert sendspin.available
+    assert sendspin._released_speakers == expected
+    assert "damaged" in caplog.text
+
+
+async def test_speakers_that_report_a_set_made_elsewhere_become_that_set(
+    mass: MusicAssistant,
+) -> None:
+    """
+    Speakers that report one group with channels that make up a layout become its player.
+
+    The player has the group id and the name they report, and each speaker the channel it
+    reports. A speaker that reports what the set holds gets nothing.
+    """
+    sendspin = _sendspin(mass)
+    left = await _add_speaker(
+        sendspin, LEFT, "Kitchen left", stores_group=True, group=_reported("front_left")
+    )
+    right = await _add_speaker(
+        sendspin,
+        RIGHT,
+        "Kitchen right",
+        stores_group=True,
+        group=_reported("front_right"),
+        as_player=False,
+    )
+
+    await _wait_for(
+        lambda: (
+            (found := _found_set(sendspin)) is not None
+            and {LEFT, RIGHT} <= _group_client_ids(found)
+        )
+    )
+    found = _found_set(sendspin)
+    assert found is not None
+    assert found.player is not None
+    assert (found.player.name, found.player.type, found.player.channel_layout) == (
+        "Living room",
+        PlayerType.MULTI_CHANNEL,
+        ChannelLayout.STEREO,
+    )
+    assert sendspin.get_protocol(LEFT) is None
+    assert sendspin.get_protocol(RIGHT) is None
+    assert sendspin.speaker_output(LEFT)[1] == SpeakerChannel.FRONT_LEFT
+    assert sendspin.speaker_output(RIGHT)[1] == SpeakerChannel.FRONT_RIGHT
+    assert (left.group_commands, right.group_commands) == ([], [])
+
+
+async def test_a_set_set_up_on_its_speakers_is_never_written(mass: MusicAssistant) -> None:
+    """
+    A set its speakers report without letting a server store it becomes a player all the same.
+
+    A change of its channels or its name in Music Assistant never reaches the speakers.
+    """
+    sendspin = _sendspin(mass)
+    left = await _add_speaker(sendspin, LEFT, "Kitchen left", group=_reported("front_left"))
+    right = await _add_speaker(
+        sendspin, RIGHT, "Kitchen right", group=_reported("front_right"), as_player=False
+    )
+    await _wait_for_found_set(sendspin)
+    found = _found_set(sendspin)
+    assert found is not None
+    assert found.player is not None
+
+    await mass.config.save_player_config(
+        found.player.player_id, {"speaker_1_channel_setting": "front_right", "name": "Den"}
+    )
+
+    await asyncio.sleep(0.2)
+    assert (left.group_commands, right.group_commands) == ([], [])
+    assert left.multichannel_group == _reported("front_left")
+
+
+async def test_a_subwoofer_that_reports_the_group_of_a_set_joins_it(mass: MusicAssistant) -> None:
+    """A subwoofer that connects later and reports the group of a set makes it a 2.1 player."""
+    sendspin = _sendspin(mass)
+    await _add_speaker(sendspin, LEFT, "Kitchen left", group=_reported("front_left"))
+    await _add_speaker(
+        sendspin, RIGHT, "Kitchen right", group=_reported("front_right"), as_player=False
+    )
+    await _wait_for_found_set(sendspin)
+
+    sub = await _add_speaker(
+        sendspin, SUB, "Kitchen sub", stores_group=True, group=_reported("lfe"), as_player=False
+    )
+
+    found = _found_set(sendspin)
+    assert found is not None
+    await _wait_for(lambda: SUB in _group_client_ids(found))
+    assert found.player is not None
+    assert found.player.channel_layout == ChannelLayout.LAYOUT_2_1
+    assert sendspin.multi_channel_player_of(SUB) == found.protocol_id
+    assert sub.group_commands == []
+
+
+async def test_a_center_speaker_and_a_subwoofer_that_report_a_group_become_a_1_1_player(
+    mass: MusicAssistant,
+) -> None:
+    """A center speaker and a subwoofer that report one group become a 1.1 player."""
+    sendspin = _sendspin(mass)
+    await _add_speaker(sendspin, CENTER, "Kitchen center", group=_reported("front_center"))
+    await _add_speaker(sendspin, SUB, "Kitchen sub", group=_reported("lfe"), as_player=False)
+
+    await _wait_for_found_set(sendspin)
+    found = _found_set(sendspin)
+    assert found is not None
+    assert found.player is not None
+    assert found.player.channel_layout == ChannelLayout.LAYOUT_1_1
+
+
+async def test_a_set_found_without_a_name_is_named_after_its_speakers(
+    mass: MusicAssistant,
+) -> None:
+    """A set its speakers report without a name is named after them, and stored with that name."""
+    sendspin = _sendspin(mass)
+    left = await _add_speaker(
+        sendspin, LEFT, "Kitchen left", stores_group=True, group=_reported("front_left", name=None)
+    )
+    await _add_speaker(
+        sendspin,
+        RIGHT,
+        "Kitchen right",
+        stores_group=True,
+        group=_reported("front_right", name=None),
+        as_player=False,
+    )
+
+    await _wait_for_found_set(sendspin)
+    found = _found_set(sendspin)
+    assert found is not None
+    assert found.player is not None
+    assert found.player.name == "Kitchen left + Kitchen right"
+    await _wait_for(lambda: len(left.group_commands) == 1)
+    assert left.group_commands == [_reported("front_left", name="Kitchen left + Kitchen right")]
+
+
+async def test_a_lone_speaker_that_reports_a_group_stays_a_player_of_its_own(
+    mass: MusicAssistant,
+) -> None:
+    """
+    A speaker whose partner is not connected is a player of its own and gets nothing.
+
+    That holds also while the server knows its partner from an earlier connection.
+    """
+    sendspin = _sendspin(mass)
+    right = await _add_speaker(
+        sendspin, RIGHT, "Kitchen right", stores_group=True, group=_reported("front_right")
+    )
+    _go_away(sendspin, RIGHT)
+    left = await _add_speaker(
+        sendspin, LEFT, "Kitchen left", stores_group=True, group=_reported("front_left")
+    )
+
+    await _assert_no_set_found(mass, sendspin, LEFT)
+    assert (left.group_commands, right.group_commands) == ([], [])
+
+
+@pytest.mark.parametrize(
+    ("left_group", "right_group"),
+    [
+        pytest.param(_reported("front_left"), _reported("front_left"), id="one channel twice"),
+        pytest.param(_reported("front_left"), _reported("back_left"), id="no layout"),
+        pytest.param(
+            _reported("front_left"), _reported("front_wide_left"), id="a channel of a newer spec"
+        ),
+        pytest.param(
+            _reported("front_left", "front_right"),
+            _reported("front_right"),
+            id="two speakers on one client",
+        ),
+        pytest.param(
+            _reported("front_left"),
+            _reported("front_right", group_id="H" * 43),
+            id="two group ids",
+        ),
+    ],
+)
+async def test_speakers_whose_reports_make_up_no_set_stay_as_they_are(
+    mass: MusicAssistant, left_group: MultichannelGroup, right_group: MultichannelGroup
+) -> None:
+    """Speakers whose reported groups make up no set are players of their own and get nothing."""
+    sendspin = _sendspin(mass)
+    left = await _add_speaker(sendspin, LEFT, "Kitchen left", stores_group=True, group=left_group)
+    right = await _add_speaker(
+        sendspin, RIGHT, "Kitchen right", stores_group=True, group=right_group, as_player=False
+    )
+
+    await _assert_no_set_found(mass, sendspin, LEFT, RIGHT)
+    assert mass.config.get_protocol_record(f"{MULTI_CHANNEL_ID_PREFIX}{'H' * 43}") is None
+    assert (left.group_commands, right.group_commands) == ([], [])
+
+
+async def test_more_speakers_on_a_channel_than_a_layout_has_make_up_no_set(
+    mass: MusicAssistant,
+) -> None:
+    """A third speaker that reports a channel of a group the others make up keeps them apart."""
+    sendspin = _sendspin(mass)
+    await _add_speaker(sendspin, LEFT, "Kitchen left", group=_reported("front_left"))
+    await _add_speaker(sendspin, DEN, "Den", group=_reported("front_left"))
+    await _add_speaker(
+        sendspin, RIGHT, "Kitchen right", group=_reported("front_right"), as_player=False
+    )
+
+    await _assert_no_set_found(mass, sendspin, LEFT, DEN, RIGHT)
+
+
+async def test_a_speaker_of_another_set_that_reports_a_group_keeps_that_group_apart(
+    mass: MusicAssistant, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    A group that a speaker of a set reports as well forms no set while that speaker is taken.
+
+    Combining is not even tried.
+    """
+    sendspin = _sendspin(mass)
+    player, left, _ = await _compose(mass, sendspin)
+    create = AsyncMock()
+    monkeypatch.setattr(sendspin, "create_multi_channel_player", create)
+    # set up on the speaker itself, which does not let a server store its group
+    left.report_group(_reported("front_left"))
+
+    await _add_speaker(sendspin, DEN, "Den", group=_reported("front_right"))
+
+    await _assert_no_set_found(mass, sendspin, DEN)
+    create.assert_not_awaited()
+    assert sendspin.multi_channel_player_of(LEFT) == _set_of(sendspin, player).protocol_id
+
+
+async def test_a_found_set_taken_apart_while_its_speakers_are_away_stays_apart(
+    mass: MusicAssistant,
+) -> None:
+    """Speakers that come back with the group of a set taken apart lose it and stay apart."""
+    sendspin = _sendspin(mass)
+    left = await _add_speaker(
+        sendspin, LEFT, "Kitchen left", stores_group=True, group=_reported("front_left")
+    )
+    right = await _add_speaker(
+        sendspin,
+        RIGHT,
+        "Kitchen right",
+        stores_group=True,
+        group=_reported("front_right"),
+        as_player=False,
+    )
+    await _wait_for_found_set(sendspin)
+    found = _found_set(sendspin)
+    assert found is not None
+    assert found.player is not None
+    _go_away(sendspin, LEFT)
+    _go_away(sendspin, RIGHT)
+    await mass.players.remove(found.player.player_id)
+    await _wait_for(
+        lambda: (
+            _released(mass, sendspin)
+            == {LEFT: {ELSEWHERE: RELEASED_TO_CLEAR}, RIGHT: {ELSEWHERE: RELEASED_TO_CLEAR}}
+        )
+    )
+
+    _come_back(sendspin, LEFT)
+    _come_back(sendspin, RIGHT)
+
+    await _wait_for(lambda: left.group_commands == [None] and right.group_commands == [None])
+    await _assert_no_set_found(mass, sendspin, LEFT, RIGHT)
+    await _wait_for(
+        lambda: (
+            _released(mass, sendspin)
+            == {LEFT: {ELSEWHERE: RELEASED_LET_GO}, RIGHT: {ELSEWHERE: RELEASED_LET_GO}}
+        )
+    )
+
+
+async def test_a_set_set_up_on_its_speakers_and_taken_apart_stays_apart_also_after_a_restart(
+    mass: MusicAssistant,
+) -> None:
+    """
+    Speakers that keep reporting the group of a set taken apart stay players of their own.
+
+    They keep the group, as they do not let a server remove it, and are never combined into
+    it again, also not after a restart.
+    """
+    sendspin = _sendspin(mass)
+    await _add_speaker(sendspin, LEFT, "Kitchen left", group=_reported("front_left"))
+    await _add_speaker(
+        sendspin, RIGHT, "Kitchen right", group=_reported("front_right"), as_player=False
+    )
+    await _wait_for_found_set(sendspin)
+    found = _found_set(sendspin)
+    assert found is not None
+    assert found.player is not None
+
+    await _remove_set(mass, sendspin, found.player)
+
+    await _assert_no_set_found(mass, sendspin, LEFT, RIGHT)
+    assert _released(mass, sendspin) == {
+        LEFT: {ELSEWHERE: RELEASED_TO_CLEAR},
+        RIGHT: {ELSEWHERE: RELEASED_TO_CLEAR},
+    }
+    instance_id = sendspin.instance_id
+    await mass.unload_provider(instance_id)
+    await mass.load_provider(instance_id)
+    sendspin = _sendspin(mass)
+    await _add_speaker(sendspin, LEFT, "Kitchen left", group=_reported("front_left"))
+    await _add_speaker(sendspin, RIGHT, "Kitchen right", group=_reported("front_right"))
+    await _assert_no_set_found(mass, sendspin, LEFT, RIGHT)
+
+
+async def test_a_subwoofer_does_not_bring_back_the_speakers_of_a_set_taken_apart(
+    mass: MusicAssistant,
+) -> None:
+    """A subwoofer that reports the group of a set taken apart forms no set with its speakers."""
+    sendspin = _sendspin(mass)
+    await _add_speaker(sendspin, LEFT, "Kitchen left", group=_reported("front_left"))
+    await _add_speaker(
+        sendspin, RIGHT, "Kitchen right", group=_reported("front_right"), as_player=False
+    )
+    await _wait_for_found_set(sendspin)
+    found = _found_set(sendspin)
+    assert found is not None
+    assert found.player is not None
+    await _remove_set(mass, sendspin, found.player)
+
+    await _add_speaker(sendspin, SUB, "Kitchen sub", group=_reported("lfe"), as_player=False)
+
+    await _assert_no_set_found(mass, sendspin, LEFT, RIGHT, SUB)
+
+
+async def test_a_subwoofer_removed_from_a_found_set_does_not_join_it_again(
+    mass: MusicAssistant,
+) -> None:
+    """A subwoofer removed from a set it still reports the group of stays a player of its own."""
+    sendspin = _sendspin(mass)
+    await _add_speaker(sendspin, LEFT, "Kitchen left", group=_reported("front_left"))
+    await _add_speaker(
+        sendspin, RIGHT, "Kitchen right", group=_reported("front_right"), as_player=False
+    )
+    await _wait_for_found_set(sendspin)
+    await _add_speaker(sendspin, SUB, "Kitchen sub", group=_reported("lfe"), as_player=False)
+    found = _found_set(sendspin)
+    assert found is not None
+    assert found.player is not None
+    await _wait_for(lambda: SUB in _group_client_ids(found))
+
+    await mass.players.remove_multi_channel_speaker(found.player.player_id, 3)
+    await _wait_for(
+        lambda: (protocol := sendspin.get_protocol(SUB)) is not None and protocol.player is not None
+    )
+    _go_away(sendspin, SUB)
+    _come_back(sendspin, SUB)
+
+    await asyncio.sleep(0.3)
+    assert sendspin.multi_channel_player_of(SUB) is None
+    assert found.player.channel_layout == ChannelLayout.STEREO
+    assert _released(mass, sendspin) == {SUB: {ELSEWHERE: RELEASED_TO_CLEAR}}
+
+
+async def test_a_set_set_up_on_its_speakers_stays_apart_after_they_were_combined_by_hand(
+    mass: MusicAssistant,
+) -> None:
+    """
+    Speakers let go of two sets while they report the first one stay apart from both.
+
+    The set they report was taken apart, then they were combined by hand and taken apart again.
+    """
+    sendspin = _sendspin(mass)
+    await _add_speaker(sendspin, LEFT, "Kitchen left", group=_reported("front_left"))
+    await _add_speaker(
+        sendspin, RIGHT, "Kitchen right", group=_reported("front_right"), as_player=False
+    )
+    await _wait_for_found_set(sendspin)
+    found = _found_set(sendspin)
+    assert found is not None
+    assert found.player is not None
+    await _remove_set(mass, sendspin, found.player)
+    by_hand = await mass.players.create_multi_channel_player(
+        "sendspin",
+        "Den",
+        {
+            _player_id(sendspin, LEFT): SpeakerChannel.FRONT_LEFT,
+            _player_id(sendspin, RIGHT): SpeakerChannel.FRONT_RIGHT,
+        },
+    )
+    by_hand_id = _group_id(by_hand)
+
+    await _remove_set(mass, sendspin, by_hand)
+    _go_away(sendspin, LEFT)
+    _come_back(sendspin, LEFT)
+
+    await _assert_no_set_found(mass, sendspin, LEFT, RIGHT)
+    assert _released(mass, sendspin) == {
+        LEFT: {ELSEWHERE: RELEASED_TO_CLEAR, by_hand_id: RELEASED_LET_GO},
+        RIGHT: {ELSEWHERE: RELEASED_TO_CLEAR, by_hand_id: RELEASED_LET_GO},
+    }
+
+
+async def test_a_set_found_that_fails_to_combine_leaves_its_speakers_as_they_were(
+    mass: MusicAssistant, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    Speakers whose set fails to combine keep their group and are players of their own again.
+
+    Nothing of them is kept as let go of a set, and combining them is not tried again.
+    """
+    sendspin = _sendspin(mass)
+    register = MagicMock()
+    # the player of the set never registers
+    monkeypatch.setattr(sendspin, "_register_virtual_player_client", register)
+    monkeypatch.setattr(provider_module, "VIRTUAL_PLAYER_REGISTER_TIMEOUT", 0.2)
+    left = await _add_speaker(
+        sendspin, LEFT, "Kitchen left", stores_group=True, group=_reported("front_left")
+    )
+    right = await _add_speaker(
+        sendspin,
+        RIGHT,
+        "Kitchen right",
+        stores_group=True,
+        group=_reported("front_right"),
+        as_player=False,
+    )
+
+    await _wait_for(lambda: register.call_count == 1)
+    await _wait_for_own_players(sendspin, LEFT, RIGHT)
+    await asyncio.sleep(0.5)
+
+    assert register.call_count == 1
+    assert mass.config.get_protocol_record(f"{MULTI_CHANNEL_ID_PREFIX}{ELSEWHERE}") is None
+    assert (left.group_commands, right.group_commands) == ([], [])
+    assert left.multichannel_group == _reported("front_left")
+    assert right.multichannel_group == _reported("front_right")
+    assert _released(mass, sendspin) == {}
+
+
+async def test_a_speaker_that_starts_reporting_the_group_of_its_partner_forms_the_set(
+    mass: MusicAssistant,
+) -> None:
+    """A connected speaker whose group is set up while it plays alone forms the set with its partner."""
+    sendspin = _sendspin(mass)
+    await _add_speaker(sendspin, LEFT, "Kitchen left", group=_reported("front_left"))
+    right = await _add_speaker(sendspin, RIGHT, "Kitchen right")
+    await asyncio.sleep(0.2)
+    assert _found_set(sendspin) is None
+
+    right.report_group(_reported("front_right"))
+
+    await _wait_for_found_set(sendspin)
+
+
+async def test_a_speaker_that_registers_after_the_check_of_its_connection_forms_the_set(
+    mass: MusicAssistant, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A speaker whose own player is set up only after its connection was looked at forms the set."""
+    sendspin = _sendspin(mass)
+    await _add_speaker(sendspin, LEFT, "Kitchen left", group=_reported("front_left"))
+
+    async def _slow_enrichment(_players: Any) -> None:
+        await asyncio.sleep(0.3)
+
+    monkeypatch.setattr(sendspin, "_apply_hass_esphome_enrichment", _slow_enrichment)
+    await _add_speaker(
+        sendspin, RIGHT, "Kitchen right", group=_reported("front_right"), as_player=False
+    )
+
+    await _wait_for_found_set(sendspin)
+
+
+async def test_a_set_found_that_fails_after_taking_its_speakers_is_not_tried_again(
+    mass: MusicAssistant, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    Speakers whose set fails once their own players are gone are players of their own again.
+
+    They keep their group, nothing of them is kept as let go of a set, and combining them is
+    not tried again although they register again.
+    """
+    sendspin = _sendspin(mass)
+    take_speakers = SendspinMultiChannelPlayer.take_speakers
+
+    async def _take_and_fail(self: SendspinMultiChannelPlayer, *, rejoin: bool = False) -> None:
+        await take_speakers(self, rejoin=rejoin)
+        raise RuntimeError("Could not take the speakers")
+
+    monkeypatch.setattr(SendspinMultiChannelPlayer, "take_speakers", _take_and_fail)
+    create = AsyncMock(side_effect=sendspin.create_multi_channel_player)
+    monkeypatch.setattr(sendspin, "create_multi_channel_player", create)
+    left = await _add_speaker(
+        sendspin, LEFT, "Kitchen left", stores_group=True, group=_reported("front_left")
+    )
+    right = await _add_speaker(
+        sendspin,
+        RIGHT,
+        "Kitchen right",
+        stores_group=True,
+        group=_reported("front_right"),
+        as_player=False,
+    )
+
+    await _wait_for(lambda: create.await_count == 1)
+    await _wait_for_own_players(sendspin, LEFT, RIGHT)
+    await asyncio.sleep(0.5)
+
+    assert create.await_count == 1
+    assert mass.config.get_protocol_record(f"{MULTI_CHANNEL_ID_PREFIX}{ELSEWHERE}") is None
+    assert (left.group_commands, right.group_commands) == ([], [])
+    assert _released(mass, sendspin) == {}
+
+
+async def test_a_found_set_taken_apart_here_stays_apart_when_another_server_stores_it_again(
+    mass: MusicAssistant,
+) -> None:
+    """
+    Speakers let go of a set here are left alone when another server stores its group again.
+
+    Nothing is formed and nothing is removed from them, also after a restart.
+    """
+    sendspin = _sendspin(mass)
+    left = await _add_speaker(
+        sendspin, LEFT, "Kitchen left", stores_group=True, group=_reported("front_left")
+    )
+    right = await _add_speaker(
+        sendspin,
+        RIGHT,
+        "Kitchen right",
+        stores_group=True,
+        group=_reported("front_right"),
+        as_player=False,
+    )
+    await _wait_for_found_set(sendspin)
+    found = _found_set(sendspin)
+    assert found is not None
+    assert found.player is not None
+    await _remove_set(mass, sendspin, found.player)
+    assert (left.group_commands, right.group_commands) == ([None], [None])
+    assert _released(mass, sendspin) == {
+        LEFT: {ELSEWHERE: RELEASED_LET_GO},
+        RIGHT: {ELSEWHERE: RELEASED_LET_GO},
+    }
+
+    for client_id, speaker, channel in ((LEFT, left, "front_left"), (RIGHT, right, "front_right")):
+        _go_away(sendspin, client_id)
+        # another server that still holds the set stores its group on the speaker again
+        speaker.multichannel_group = _reported(channel)
+        _come_back(sendspin, client_id)
+
+    await _assert_no_set_found(mass, sendspin, LEFT, RIGHT)
+    assert (left.group_commands, right.group_commands) == ([None], [None])
+    instance_id = sendspin.instance_id
+    await mass.unload_provider(instance_id)
+    await mass.load_provider(instance_id)
+    sendspin = _sendspin(mass)
+    left = await _add_speaker(
+        sendspin, LEFT, "Kitchen left", stores_group=True, group=_reported("front_left")
+    )
+    right = await _add_speaker(
+        sendspin, RIGHT, "Kitchen right", stores_group=True, group=_reported("front_right")
+    )
+    await _assert_no_set_found(mass, sendspin, LEFT, RIGHT)
+    assert (left.group_commands, right.group_commands) == ([], [])
+
+
+async def test_a_subwoofer_removed_here_does_not_join_when_another_server_stores_it_again(
+    mass: MusicAssistant,
+) -> None:
+    """A subwoofer removed from a found set here stays out when another server stores it again."""
+    sendspin = _sendspin(mass)
+    await _add_speaker(sendspin, LEFT, "Kitchen left", group=_reported("front_left"))
+    await _add_speaker(
+        sendspin, RIGHT, "Kitchen right", group=_reported("front_right"), as_player=False
+    )
+    await _wait_for_found_set(sendspin)
+    sub = await _add_speaker(
+        sendspin, SUB, "Kitchen sub", stores_group=True, group=_reported("lfe"), as_player=False
+    )
+    found = _found_set(sendspin)
+    assert found is not None
+    assert found.player is not None
+    await _wait_for(lambda: SUB in _group_client_ids(found))
+    await mass.players.remove_multi_channel_speaker(found.player.player_id, 3)
+    await _wait_for_own_players(sendspin, SUB)
+    assert sub.group_commands == [None]
+    assert _released(mass, sendspin) == {SUB: {ELSEWHERE: RELEASED_LET_GO}}
+
+    _go_away(sendspin, SUB)
+    # another server that still holds the set stores its group on the subwoofer again
+    sub.multichannel_group = _reported("lfe")
+    _come_back(sendspin, SUB)
+
+    await asyncio.sleep(0.3)
+    assert sendspin.multi_channel_player_of(SUB) is None
+    assert found.player.channel_layout == ChannelLayout.STEREO
+    assert sub.group_commands == [None]
 
 
 async def _send(client: ClientWebSocketResponse, command: str, **args: Any) -> dict[str, Any]:

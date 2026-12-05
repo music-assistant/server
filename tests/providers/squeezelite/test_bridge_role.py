@@ -142,8 +142,8 @@ def _sendspin_player(role: SlimprotoBridgeRole, config: dict[str, str]) -> Any:
         "_requested_format",
     ):
         setattr(player, method, getattr(SendspinPlayer, method).__get__(player, SendspinPlayer))
-    player.get_supported_sample_rates = lambda _codec=None: (
-        SendspinPlayer.supported_sample_rates.fget(player)  # type: ignore[attr-defined]
+    player.get_supported_sample_rates = lambda _codec=None: SendspinPlayer._played_sample_rates(
+        player, player._player_role
     )
     # the format selection of Music Assistant itself, for whatever the content is
     audio = MagicMock()

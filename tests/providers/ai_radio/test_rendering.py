@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import shutil
 from collections.abc import AsyncGenerator
 from datetime import datetime
 from pathlib import Path
@@ -1435,26 +1436,32 @@ async def test_the_levelled_clip_does_not_hand_out_the_shared_pcm_format() -> No
     assert streamdetails.decoded_audio_format is not TTS_CLIP_PCM_FORMAT
 
 
-# verbatim ffmpeg 7.1 output, so the parsing this depends on is covered for real
-FFMPEG_LOUDNORM_OUTPUT = b"""[Parsed_loudnorm_0 @ 0x93b41d440] \n{
-\t"input_i" : "-18.37",
-\t"input_tp" : "-1.89",
-\t"input_lra" : "0.40",
-\t"input_thresh" : "-27.86",
-\t"normalization_type" : "dynamic"
-}
+# verbatim ffmpeg 9.0 output, so the parsing this depends on is covered for real
+FFMPEG_EBUR128_OUTPUT = b"""[Parsed_ebur128_1 @ 0x772ec509c0] Summary:
+
+  Integrated loudness:
+    I:         -18.4 LUFS
+    Threshold: -28.4 LUFS
+
+  Loudness range:
+    LRA:         0.0 LU
+    Threshold:   0.0 LUFS
+    LRA low:     0.0 LUFS
+    LRA high:    0.0 LUFS
+[out#0/null @ 0x772ec50180] video:0KiB audio:77KiB subtitle:0KiB other streams:0KiB
+size=N/A time=00:00:01.63 bitrate=N/A speed= 415x elapsed=0:00:00.00
 """
 
 
 async def test_the_measurement_reads_the_level_out_of_ffmpegs_report(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The engine reference comes from loudnorm's report on the rendered clip."""
+    """The engine reference comes from ebur128's summary of the rendered clip."""
     captured: dict[str, Any] = {}
 
     async def fake_check_output(*args: str, **_kwargs: Any) -> tuple[int, bytes]:
         captured["args"] = args
-        return 0, FFMPEG_LOUDNORM_OUTPUT
+        return 0, FFMPEG_EBUR128_OUTPUT
 
     monkeypatch.setattr(
         "music_assistant.providers.ai_radio.rendering.check_output", fake_check_output
@@ -1463,11 +1470,59 @@ async def test_the_measurement_reads_the_level_out_of_ffmpegs_report(
 
     loudness = await AIRadioRenderMixin._measure_loudness(renderer, "http://ha.invalid/clip.mp3")
 
-    assert loudness == -18.37
+    assert loudness == -18.4
     assert "http://ha.invalid/clip.mp3" in captured["args"]
     # the reading has to come from behind speechnorm, or the gain corrects for a level
     # that never reaches it
-    assert f"{TTS_SPEECHNORM_FILTER},loudnorm=print_format=json" in captured["args"]
+    assert f"{TTS_SPEECHNORM_FILTER},ebur128=framelog=verbose" in captured["args"]
+
+
+async def test_a_silent_clip_has_no_level_to_correct_against(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ebur128 reports its -70 LUFS gate for silence, which is no measurement."""
+    silent = FFMPEG_EBUR128_OUTPUT.replace(b"I:         -18.4 LUFS", b"I:         -70.0 LUFS")
+
+    async def fake_check_output(*_args: str, **_kwargs: Any) -> tuple[int, bytes]:
+        return 0, silent
+
+    monkeypatch.setattr(
+        "music_assistant.providers.ai_radio.rendering.check_output", fake_check_output
+    )
+    renderer = DummyRenderer()
+
+    assert (
+        await AIRadioRenderMixin._measure_loudness(renderer, "http://ha.invalid/clip.mp3") is None
+    )
+
+
+@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="ffmpeg not installed")
+@pytest.mark.parametrize(
+    ("source", "seconds", "measured"),
+    [
+        ("sine=frequency=220:sample_rate=24000", 1.0, True),
+        ("sine=frequency=220:sample_rate=24000", 0.3, False),
+        ("anullsrc=r=24000:cl=mono", 3.0, False),
+    ],
+    ids=["one_second_of_speech_level", "shorter_than_a_gating_block", "silence"],
+)
+async def test_the_measurement_runs_on_real_audio(
+    tmp_path: Path, source: str, seconds: float, *, measured: bool
+) -> None:
+    """Ffmpeg accepts the filter chain and a clip without a gated block yields no level."""
+    clip = tmp_path / "clip.wav"
+    process = await asyncio.create_subprocess_exec(
+        "ffmpeg", "-v", "error", "-f", "lavfi", "-i", source, "-t", str(seconds), str(clip)
+    )
+    assert await process.wait() == 0
+    renderer = DummyRenderer()
+
+    loudness = await AIRadioRenderMixin._measure_loudness(renderer, str(clip))
+
+    assert (loudness is not None) is measured
+    if measured:
+        assert loudness is not None
+        assert -40 < loudness < 0
 
 
 async def test_a_failed_measurement_leaves_the_level_unknown(

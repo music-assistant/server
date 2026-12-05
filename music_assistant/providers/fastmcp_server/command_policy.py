@@ -409,6 +409,20 @@ EXACT_POLICIES: dict[str, CommandDecision] = {
     },
     # Declared as providers.read, but it mints a guest user and a join code.
     "party/url": _control(Capability.SYSTEM_ADMIN),
+    # Declared as players.read to be open to guests, but these regroup a player,
+    # set up the shared session or pair a client.
+    **{
+        command: _control(Capability.CONTROL_PLAYERS)
+        for command in (
+            "party/listen_in",
+            "party/stop_listen_in",
+            "party/can_listen_in",
+            "music_quiz/listen_in",
+            "music_quiz/stop_listen_in",
+            "music_quiz/can_listen_in",
+            "sendspin/pair_web_player",
+        )
+    },
     # Declared as players.control, but free text to Alice can drive every
     # device in the user's Yandex smart home, not only the Station.
     "yandex_station/command": CommandDecision(

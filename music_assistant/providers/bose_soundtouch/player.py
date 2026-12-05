@@ -245,7 +245,11 @@ class BoseSoundTouchPlayer(PlayerProtocol):
             # a slow start can outlast COMMAND_SETTLE_TIME, so the PLAY it causes must
             # still count as our own and not as a press on the remote
             self._last_command_at = time.monotonic()
+            self._attr_current_media = media
+            self._attr_elapsed_time = 0
+            self._attr_elapsed_time_last_updated = time.time()
             self._attr_poll_interval = PLAYBACK_POLL_INTERVAL
+        self.update_state()
 
     async def stop(self) -> None:
         """Stop command."""

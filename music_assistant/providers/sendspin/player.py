@@ -101,13 +101,19 @@ from music_assistant.constants import (
 from music_assistant.controllers.config.players import create_playback_quality_config_entry
 from music_assistant.controllers.streams.audio import bit_depth_of_source
 from music_assistant.controllers.streams.audio_analysis import SMART_FADES_ANALYSIS_DOMAIN
+from music_assistant.helpers.player import get_active_queue_or_source, get_playback_owner
 from music_assistant.helpers.util import is_valid_mac_address
 from music_assistant.models.player import (
     MEDIA_IDENTITY_KEYS,
     Player,
     PlayerMedia,
 )
-from music_assistant.models.player_protocol import AnnouncementFeature, PlayerProtocol
+from music_assistant.models.player_protocol import (
+    AnnouncementFeature,
+    PlayableFormat,
+    PlayerProtocol,
+    playable_formats_for,
+)
 from music_assistant.models.setup_flow import FINISH_STEP_SILENT, AbortFlow, StepExpiredError
 from music_assistant.models.troubleshoot import PROBLEM_OUT_OF_SYNC, TroubleshootProblem
 
@@ -495,12 +501,15 @@ class SendspinBasePlayer(PlayerProtocol):
         return True
 
     @property
-    def playback_quality_codecs(self) -> dict[PlaybackQuality, ContentType]:
-        """Return the codec of each playback quality level the client offers, while connected."""
-        if (player_role := self._player_role) is None:
-            return {}
-        codecs = [_content_type(fmt.codec) for fmt in player_role.get_supported_formats() or []]
-        return {PlaybackQuality.from_codec(codec): codec for codec in codecs}
+    def playable_formats(self) -> list[PlayableFormat]:
+        """Return the codecs the client offers while connected, in the order it lists them."""
+        codecs: list[ContentType] = []
+        if (player_role := self._player_role) is not None:
+            codecs = [_content_type(fmt.codec) for fmt in player_role.get_supported_formats() or []]
+        # without a codec of its own the player still has the sample rates it plays
+        return playable_formats_for(
+            codecs or [ContentType.UNKNOWN], self._played_sample_rates(player_role)
+        )
 
     @property
     def default_playback_quality(self) -> PlaybackQuality:
@@ -510,6 +519,11 @@ class SendspinBasePlayer(PlayerProtocol):
         ):
             return PlaybackQuality.from_codec(_content_type(formats[0].codec))
         return super().default_playback_quality
+
+    @property
+    def playback_methods(self) -> set[PlaybackMethod]:
+        """Return the playback methods, without track by track: the audio is pushed to it."""
+        return super().playback_methods - {PlaybackMethod.TRACK_BY_TRACK}
 
     @property
     def needs_setup(self) -> bool:
@@ -971,6 +985,14 @@ class SendspinBasePlayer(PlayerProtocol):
             if isinstance(role, PlayerRoleProtocol):
                 return role
         return None
+
+    def _played_sample_rates(self, player_role: PlayerRoleProtocol | None) -> list[tuple[int, int]]:
+        """
+        Return the (sample_rate, bit_depth) pairs the player is streamed in.
+
+        :param player_role: The player role of this client, None while it has none.
+        """
+        return [(44100, 16)]
 
     def _on_group_changed(self, new_group: SendspinGroup) -> None:
         """
@@ -1480,16 +1502,9 @@ class SendspinPlayer(SendspinBasePlayer):
         return super().default_playback_quality
 
     @property
-    def supported_sample_rates(self) -> list[tuple[int, int]] | None:
-        """Return the (sample_rate, bit_depth) tuples of the Sendspin formats this player plays."""
-        # not cached: the player role / reported formats can change after the
-        # client (re)registers, so we always re-resolve from the live role state
-        if (player_role := self._player_role) is not None:
-            formats = self._codec_formats(player_role)
-            rates = sorted({(fmt.sample_rate, fmt.bit_depth) for fmt in formats})
-            if rates:
-                return rates
-        return [(44100, 16)]
+    def declares_supported_sample_rates(self) -> bool:
+        """Return True: the playable formats hold the Sendspin formats this player plays."""
+        return True
 
     @property
     def supports_static_delay(self) -> bool:
@@ -2657,7 +2672,14 @@ class SendspinPlayer(SendspinBasePlayer):
             await asyncio.wait_for(asyncio.shield(cast_app_ready), timeout=CAST_APP_READY_TIMEOUT)
         except BaseException as exc:
             task = asyncio.current_task()
-            if generation != self._play_generation and not (task and task.cancelling()):
+            # a stop or a newer play cancels the future; a failed launch is this call's
+            # to report, also when it already withdrew this output and so regrouped it
+            launch_failed = cast_app_ready.done() and not cast_app_ready.cancelled()
+            if (
+                generation != self._play_generation
+                and not launch_failed
+                and not (task and task.cancelling())
+            ):
                 # stopped or replaced while waiting; whoever did that owns the cleanup
                 return False
             if not cast_app_ready.done():
@@ -2840,6 +2862,19 @@ class SendspinPlayer(SendspinBasePlayer):
                     "a group's next session is predicted from their first choice"
                 )
             return None
+
+    def _played_sample_rates(self, player_role: PlayerRoleProtocol | None) -> list[tuple[int, int]]:
+        """
+        Return the (sample_rate, bit_depth) pairs of the client's formats in its streamed codec.
+
+        :param player_role: The player role of this client, None while it has none.
+        """
+        # not cached: the player role / reported formats can change after the
+        # client (re)registers, so we always re-resolve from the live role state
+        if player_role is None:
+            return [(44100, 16)]
+        formats = self._codec_formats(player_role)
+        return sorted({(fmt.sample_rate, fmt.bit_depth) for fmt in formats}) or [(44100, 16)]
 
     def _codec_formats(self, player_role: PlayerRoleProtocol) -> list[SupportedAudioFormat]:
         """
@@ -3254,24 +3289,13 @@ class SendspinPlayer(SendspinBasePlayer):
         """Return the sync leader of this player or the group that holds it, else the player."""
         if (player := self.player) is None:
             return None
-        owner = player
-        if player.synced_to and (sync_leader := self.mass.players.get_player(player.synced_to)):
-            owner = sync_leader
-        group_id = owner.active_group or player.active_group
-        if group_id and (group := self.mass.players.get_player(group_id)):
-            owner = group
-        return owner
+        return get_playback_owner(self.mass, player)
 
     def _active_queue_or_source(self) -> PlayerQueue | PlayerSource | None:
         """Return the queue the player plays, or else the source it plays."""
-        if (owner := self._playback_owner()) is None:
+        if (player := self.player) is None:
             return None
-        if queue := self.mass.players.get_active_queue(owner):
-            return queue
-        if owner.active_source == owner.player_id:
-            # the own queue of a player that is still registering
-            return None
-        return next((x for x in owner.source_list if x.id == owner.active_source), None)
+        return get_active_queue_or_source(self.mass, player)
 
     def _publish_source_controls(self) -> None:
         """Advertise the commands of what the player plays, with its repeat and shuffle state."""

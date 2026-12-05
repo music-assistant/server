@@ -9,8 +9,6 @@ import struct
 import urllib.parse
 from collections.abc import AsyncGenerator, Iterable, Iterator
 from contextlib import aclosing, suppress
-from io import BytesIO
-from math import isfinite
 from typing import TYPE_CHECKING, Final
 
 from music_assistant_models.enums import (
@@ -29,10 +27,9 @@ from music_assistant.constants import (
     MASS_USER_AGENT,
     VERBOSE_LOG_LEVEL,
 )
-from music_assistant.helpers.json import JSON_DECODE_EXCEPTIONS, json_loads
 
 from .ffmpeg import DEFAULT_MP3_BIT_RATE, get_ffmpeg_stream
-from .process import AsyncProcess, communicate
+from .process import communicate
 
 if TYPE_CHECKING:
     from music_assistant_models.streamdetails import StreamDetails
@@ -45,9 +42,14 @@ LOGGER = logging.getLogger(f"{MASS_LOGGER_NAME}.helpers.audio")
 HTTP_HEADERS = {"User-Agent": MASS_USER_AGENT}
 HTTP_HEADERS_ICY = {**HTTP_HEADERS, "Icy-MetaData": "1"}
 
-SLOW_PROVIDERS = ("tidal", "ytmusic", "apple_music")
-
 _CONTROL_CHARS_RE: Final = re.compile(r"[\x00-\x1f\x7f]")
+_EBUR128_INTEGRATED_RE: Final = re.compile(
+    r"Integrated loudness:.*?I:\s*(-?\d+(?:\.\d+)?)\s*LUFS", re.DOTALL
+)
+_EBUR128_LRA_RE: Final = re.compile(r"Loudness range:.*?LRA:\s*(-?\d+(?:\.\d+)?)\s*LU", re.DOTALL)
+_EBUR128_TRUE_PEAK_RE: Final = re.compile(
+    r"True peak:.*?Peak:\s*(-?\d+(?:\.\d+)?)\s*dBFS", re.DOTALL
+)
 
 # Size of the wave header in front of every WAV stream, see create_streaming_wave_header.
 WAVE_HEADER_SIZE: Final[int] = 44
@@ -57,6 +59,8 @@ WAVE_HEADER_SIZE: Final[int] = 44
 # Strict DLNA/UPnP devices reject non-standard MIME types (e.g. audio/mp3).
 _MIME_TYPE_OVERRIDES: Final[dict[str, str]] = {
     "mp3": "audio/mpeg",
+    # the playlist of an HLS stream
+    "m3u8": "application/vnd.apple.mpegurl",
 }
 
 DSD_CONTENT_TYPES: Final[frozenset[ContentType]] = frozenset(
@@ -75,31 +79,12 @@ def get_mime_type(format_str: str) -> str:
     Get the proper IANA MIME type for a given audio format string.
 
     :param format_str: The audio format string (e.g. "mp3", "flac",
-        "pcm;codec=pcm;rate=44100;bitrate=16;channels=2").
+        "pcm;codec=pcm;rate=44100;bitrate=16;channels=2"), or "m3u8" for an HLS playlist.
     """
     base_format = format_str.split(";", maxsplit=1)[0]
     if override := _MIME_TYPE_OVERRIDES.get(base_format):
         return override
     return f"audio/{format_str}"
-
-
-def parse_pcm_info(content_type: str) -> tuple[int, int, int]:
-    """
-    Parse PCM info from a codec/content_type string.
-
-    :param content_type: Content type string like "pcm;codec=pcm;rate=44100;bitrate=16;channels=2".
-    """
-    params = (
-        dict(urllib.parse.parse_qsl(content_type.replace(";", "&"))) if ";" in content_type else {}
-    )
-    sample_rate = int(params.get("rate", 44100))
-    sample_size = int(params.get("bitrate", 16))
-    channels = int(params.get("channels", 2))
-    return (sample_rate, sample_size, channels)
-
-
-CACHE_CATEGORY_RESOLVED_RADIO_URL: Final[int] = 100
-CACHE_PROVIDER: Final[str] = "audio"
 
 
 def iter_pcm_slices(
@@ -214,62 +199,6 @@ async def strip_silence(
     return stripped_data
 
 
-def create_wave_header(
-    samplerate: int = 44100,
-    channels: int = 2,
-    bitspersample: int = 16,
-    duration: int | None = None,
-) -> bytes:
-    """Generate a wave header from given params."""
-    file = BytesIO()
-
-    # Generate format chunk
-    format_chunk_spec = b"<4sLHHLLHH"
-    format_chunk = struct.pack(
-        format_chunk_spec,
-        b"fmt ",  # Chunk id
-        16,  # Size of this chunk (excluding chunk id and this field)
-        1,  # Audio format, 1 for PCM
-        channels,  # Number of channels
-        int(samplerate),  # Samplerate, 44100, 48000, etc.
-        int(samplerate * channels * (bitspersample / 8)),  # Byterate
-        int(channels * (bitspersample / 8)),  # Blockalign
-        bitspersample,  # 16 bits for two byte samples, etc.
-    )
-    # Generate data chunk
-    data_chunk_spec = b"<4sL"
-    if duration is None:
-        # use max value possible
-        datasize = 4254768000  # = 6,7 hours at 44100/16
-    else:
-        # calculate from duration
-        numsamples = samplerate * duration
-        datasize = int(numsamples * channels * (bitspersample / 8))
-    data_chunk = struct.pack(
-        data_chunk_spec,
-        b"data",  # Chunk id
-        int(datasize),  # Chunk size (excluding chunk id and this field)
-    )
-    sum_items = [
-        # "WAVE" string following size field
-        4,
-        # "fmt " + chunk size field + chunk size
-        struct.calcsize(format_chunk_spec),
-        # Size of data chunk spec + data size
-        struct.calcsize(data_chunk_spec) + datasize,
-    ]
-    # Generate main header
-    all_chunks_size = int(sum(sum_items))
-    main_header_spec = b"<4sL4s"
-    main_header = struct.pack(main_header_spec, b"RIFF", all_chunks_size, b"WAVE")
-    # Write all the contents in
-    file.write(main_header)
-    file.write(format_chunk)
-    file.write(data_chunk)
-
-    return file.getvalue()
-
-
 def create_streaming_wave_header(audio_format: AudioFormat, data_size: int | None = None) -> bytes:
     """
     Generate the wave header of a stream.
@@ -283,7 +212,7 @@ def create_streaming_wave_header(audio_format: AudioFormat, data_size: int | Non
     byte_rate = sample_rate * channels * (bits_per_sample // 8)
     block_align = channels * (bits_per_sample // 8)
     # RIFF size & data size both set to 0xFFFFFFFF so clients honoring the WAV
-    # length fields don't cut the stream off (create_wave_header hardcodes ~6.7h).
+    # length fields don't cut the stream off.
     riff_size = data_chunk_size = 0xFFFFFFFF
     if data_size is not None:
         # a size these fields can not hold leaves them as they are
@@ -337,14 +266,11 @@ def get_parts_from_position(
     """
     Get the remaining parts list from a timestamp.
 
-    Arguments:
-    parts: The list of  parts
-    seek_position: The seeking position in seconds of the tracklist
-
-    Returns:
-        In a tuple, A list of  parts, starting with the one at the requested
-        seek position and the position in seconds to seek to in the first
-        track.
+    :param parts: The list of parts.
+    :param seek_position: The seeking position in seconds of the tracklist.
+    :return: The list of parts starting with the one at the requested seek position, and
+        the position in seconds to seek to in the first part.
+    :raises InvalidDataError: When a part is not a MultiPartPath.
     """
     skipped_duration = 0.0
     for i, part in enumerate(parts):
@@ -411,7 +337,7 @@ async def realtime_pcm_pacer(
     (e.g. librespot's pipe backend) — without rate-limiting the consumer would
     buffer many seconds of audio ahead of playback, making skip/next laggy.
 
-    :param inner: Source generator yielding raw PCM bytes.
+    :param inner: Source generator yielding raw PCM bytes, closed when the pacer ends.
     :param pcm_format: PCM format the inner generator emits.
     :param initial_burst_s: Bounded head start (in seconds of audio) passed
         through unpaced, so downstream jitter does not immediately underrun.
@@ -419,21 +345,22 @@ async def realtime_pcm_pacer(
         deliver faster than realtime simply never use the allowance.
     """
     bytes_per_second = pcm_format.sample_rate * pcm_format.channels * (pcm_format.bit_depth // 8)
-    if bytes_per_second <= 0 or not pcm_format.content_type.is_pcm():
-        # non-PCM or malformed format: pass through unchanged
+    async with aclosing(inner):
+        if bytes_per_second <= 0 or not pcm_format.content_type.is_pcm():
+            # non-PCM or malformed format: pass through unchanged
+            async for chunk in inner:
+                yield chunk
+            return
+        loop = asyncio.get_running_loop()
+        start_time = loop.time()
+        total_bytes = 0
         async for chunk in inner:
             yield chunk
-        return
-    loop = asyncio.get_running_loop()
-    start_time = loop.time()
-    total_bytes = 0
-    async for chunk in inner:
-        yield chunk
-        total_bytes += len(chunk)
-        expected_elapsed = total_bytes / bytes_per_second - initial_burst_s
-        actual_elapsed = loop.time() - start_time
-        if actual_elapsed < expected_elapsed:
-            await asyncio.sleep(expected_elapsed - actual_elapsed)
+            total_bytes += len(chunk)
+            expected_elapsed = total_bytes / bytes_per_second - initial_burst_s
+            actual_elapsed = loop.time() - start_time
+            if actual_elapsed < expected_elapsed:
+                await asyncio.sleep(expected_elapsed - actual_elapsed)
 
 
 async def audio_source_silence_keepalive(
@@ -592,48 +519,6 @@ async def audio_source_head_start(
         producer_task.cancel()
         with suppress(asyncio.CancelledError):
             await producer_task
-
-
-async def get_silence(
-    duration: int,
-    output_format: AudioFormat,
-) -> AsyncGenerator[bytes]:
-    """Create stream of silence, encoded to format of choice."""
-    if output_format.content_type.is_pcm():
-        # pcm = just zeros
-        for _ in range(duration):
-            yield b"\0" * int(output_format.sample_rate * (output_format.bit_depth / 8) * 2)
-        return
-    if output_format.content_type == ContentType.WAV:
-        # wav silence = wave header + zero's
-        yield create_wave_header(
-            samplerate=output_format.sample_rate,
-            channels=2,
-            bitspersample=output_format.bit_depth,
-            duration=duration,
-        )
-        for _ in range(duration):
-            yield b"\0" * int(output_format.sample_rate * (output_format.bit_depth / 8) * 2)
-        return
-    # use ffmpeg for all other encodings
-    args = [
-        "ffmpeg",
-        "-hide_banner",
-        "-loglevel",
-        "quiet",
-        "-f",
-        "lavfi",
-        "-i",
-        f"anullsrc=r={output_format.sample_rate}:cl={'stereo'}",
-        "-t",
-        str(duration),
-        "-f",
-        output_format.output_format_str,
-        "-",
-    ]
-    async with AsyncProcess(args, stdout=True) as ffmpeg_proc:
-        async for chunk in ffmpeg_proc.iter_chunked():
-            yield chunk
 
 
 async def resample_pcm_audio(
@@ -944,27 +829,22 @@ def is_grouping_preventing_dsp(player: PlayerProtocol) -> bool:
     return is_multiple_devices and not multi_device_dsp_supported
 
 
-def parse_loudnorm(raw_stderr: bytes | str) -> float | None:
-    """Parse Loudness measurement from ffmpeg stderr output."""
-    stderr_data = raw_stderr.decode() if isinstance(raw_stderr, bytes) else raw_stderr
-    # the report is the last thing the filter logs, and ffmpeg prints it as a block of its
-    # own below the marker line, so the object is delimited rather than on a known line.
-    # the marker carries the filter's position in the chain, which is only zero when
-    # loudnorm runs on its own
-    marker = stderr_data.rfind("[Parsed_loudnorm_")
-    if marker < 0:
-        return None
-    start = stderr_data.find("{", marker)
-    if start < 0 or (end := stderr_data.find("}", start)) < 0:
-        return None
-    try:
-        loudness_data = json_loads(stderr_data[start : end + 1])
-        measurement = float(loudness_data["input_i"])
-    except (*JSON_DECODE_EXCEPTIONS, KeyError, ValueError):
-        return None
-    # digital silence reads as -inf, which is a report that the clip has no level rather
-    # than a level to correct against
-    return measurement if isfinite(measurement) else None
+def parse_ebur128_metrics(
+    log_lines: Iterable[str],
+) -> tuple[float | None, float | None, float | None]:
+    """
+    Read the summary that ffmpeg's ebur128 filter logs when its input ends.
+
+    :param log_lines: The lines ffmpeg logged while it ran the filter.
+    :returns: The integrated loudness in LUFS, the loudness range in LU and the true peak in
+        dBFS, each None when the summary does not hold it. With no audio above ebur128's
+        absolute gate (silence), the integrated loudness reads -70 LUFS.
+    """
+    log = "\n".join(log_lines)
+    integrated = _match_float(_EBUR128_INTEGRATED_RE, log)
+    lra = _match_float(_EBUR128_LRA_RE, log)
+    true_peak = _match_float(_EBUR128_TRUE_PEAK_RE, log)
+    return integrated, lra, true_peak
 
 
 def get_normalization_mode(
@@ -996,14 +876,17 @@ def get_normalization_mode(
         # that out loud - the audio is levelled, just not by us
         return VolumeNormalizationMode.SOURCE
     if streamdetails.media_type == MediaType.SOUND_EFFECT:
-        # never measured, and the dynamic fallback compresses short clips
+        # sound effects are never measured
         return VolumeNormalizationMode.DISABLED
     if streamdetails.target_loudness is None:
         # no target loudness set, disable normalization
         return VolumeNormalizationMode.DISABLED
 
-    # handle no measurement available but fallback to dynamic mode is allowed
-    if streamdetails.loudness is None and preference == VolumeNormalizationMode.FALLBACK_DYNAMIC:
+    # Automatic without a measurement: a gain from the best estimate
+    if streamdetails.loudness is None and preference in (
+        VolumeNormalizationMode.FALLBACK_DYNAMIC,
+        VolumeNormalizationMode.DYNAMIC,
+    ):
         return VolumeNormalizationMode.DYNAMIC
 
     # handle no measurement available and no fallback allowed
@@ -1018,7 +901,6 @@ def get_normalization_mode(
     if streamdetails.loudness is not None and preference not in (
         VolumeNormalizationMode.DISABLED,
         VolumeNormalizationMode.FIXED_GAIN,
-        VolumeNormalizationMode.DYNAMIC,
     ):
         return VolumeNormalizationMode.MEASUREMENT_ONLY
 
@@ -1049,3 +931,13 @@ async def _relay_to_queue(
         await queue.put(None if isinstance(err, asyncio.CancelledError) else err)
     else:
         await queue.put(None)
+
+
+def _match_float(pattern: re.Pattern[str], text: str) -> float | None:
+    match = pattern.search(text)
+    if not match:
+        return None
+    try:
+        return float(match.group(1))
+    except ValueError:
+        return None

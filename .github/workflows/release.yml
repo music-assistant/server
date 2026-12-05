@@ -44,6 +44,12 @@ on:
     secrets:
       MUSIC_ASSISTANT_BOT_PRIVATE_KEY:
         required: true
+      DISCORD_ANNOUNCEMENTS_WEBHOOK_URL:
+        required: false
+      DISCORD_BETA_WEBHOOK_URL:
+        required: false
+      ANTHROPIC_API_KEY:
+        required: false
 
 env:
   BASE_IMAGE_VERSION_STABLE: "1.7.3"
@@ -1812,3 +1818,66 @@ jobs:
         if: steps.dispatch.outcome != 'success'
         run: |
           echo "::warning title=Provider repository not notified::The community provider template or the unmaintained providers were not told about this release, so their server pin stays on the previous one until the next release. The failed step above says which and why."
+
+  announce_release:
+    name: Announce on Discord
+    runs-on: ubuntu-latest
+    # After the add-on update, so users can update when they read it. A run that finds the
+    # release already published does not announce it again.
+    needs: [resolve, update_addon]
+    if: >-
+      inputs.channel != 'nightly' &&
+      needs.resolve.outputs.release_state != 'published'
+    permissions:
+      contents: read
+    steps:
+      # A failed announcement must never fail the release.
+      - name: Check out release workflow
+        id: checkout
+        continue-on-error: true
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: .release-workflow
+          persist-credentials: false
+
+      - name: Set up Python
+        id: python
+        if: steps.checkout.outcome == 'success'
+        continue-on-error: true
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version-file: ".release-workflow/.python-version"
+          check-latest: true
+
+      # Without the SDK, the announcement uses its fixed texts instead of Claude's
+      - name: Install the Anthropic SDK
+        if: steps.python.outcome == 'success'
+        continue-on-error: true
+        run: python3 -m pip install anthropic==2.17.0
+
+      - name: Post announcement
+        id: announce
+        if: steps.checkout.outcome == 'success'
+        continue-on-error: true
+        working-directory: .release-workflow
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          CHANNEL: ${{ inputs.channel }}
+          DISCORD_ANNOUNCEMENTS_WEBHOOK_URL: ${{ secrets.DISCORD_ANNOUNCEMENTS_WEBHOOK_URL }}
+          DISCORD_BETA_TESTERS_ROLE_ID: ${{ vars.DISCORD_BETA_TESTERS_ROLE_ID }}
+          DISCORD_BETA_WEBHOOK_URL: ${{ secrets.DISCORD_BETA_WEBHOOK_URL }}
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          gh release view "$VERSION" --repo "$GITHUB_REPOSITORY" --json body --jq .body \
+            > "$RUNNER_TEMP/release-notes.md"
+          python3 -m scripts.release_announcement \
+            --version "$VERSION" \
+            --channel "$CHANNEL" \
+            --notes-file "$RUNNER_TEMP/release-notes.md"
+
+      - name: Warn when the release was not announced
+        if: steps.announce.outcome != 'success'
+        run: |
+          echo "::warning title=Release not announced::Discord did not get the announcement of this release. The failed step above says why; to post it by hand, python3 -m scripts.release_announcement with --dry-run prints the message."

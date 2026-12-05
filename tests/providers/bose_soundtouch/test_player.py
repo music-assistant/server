@@ -6,13 +6,13 @@ import asyncio
 import time
 from types import SimpleNamespace
 from typing import cast
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch
 
 import pytest
 from music_assistant_models.config_entries import PlayerConfig
-from music_assistant_models.enums import PlaybackState, PlayerFeature
+from music_assistant_models.enums import MediaType, PlaybackState, PlayerFeature
 
-from music_assistant.models.player import Player
+from music_assistant.models.player import Player, PlayerMedia
 from music_assistant.providers.bose_soundtouch import player as player_module
 from music_assistant.providers.bose_soundtouch.client.schema.enums import (
     Key,
@@ -78,6 +78,51 @@ def test_pause_withheld_while_music_assistant_streams() -> None:
         NowPlaying(play_status=PlayStatus.PLAY_STATE, content_item=ContentItem(source="BLUETOOTH"))
     )
     assert PlayerFeature.PAUSE in protocol._attr_supported_features
+
+
+async def test_music_assistant_stream_names_its_queue_item_from_the_start() -> None:
+    """A started stream names the queue item it plays at position 0, until a native source."""
+    player, protocol = _make_player()
+    queue = MagicMock(current_item=MagicMock())
+    protocol.mass.player_queues.get = MagicMock(  # type: ignore[method-assign]
+        side_effect=lambda queue_id: queue if queue_id == player.player_id else None
+    )
+    stream_url = f"http://mass.local:8097/single/session_a/{player.player_id}/item_a/kitchen.mp3"
+    protocol.mass.streams.resolve_stream_url = AsyncMock(  # type: ignore[method-assign]
+        return_value=stream_url
+    )
+    # the position of what played before
+    protocol._attr_elapsed_time = 120.0
+    media = PlayerMedia(
+        uri="library://track/1",
+        media_type=MediaType.TRACK,
+        source_id=player.player_id,
+        queue_item_id="item_a",
+    )
+    avt = MagicMock(stop=AsyncMock(), set_url=AsyncMock(), play=AsyncMock())
+
+    with patch.object(BoseSoundTouchPlayer, "avt", new_callable=PropertyMock, return_value=avt):
+        await protocol.play_media(media)
+    protocol._update_state_from_now_playing(
+        NowPlaying(play_status=PlayStatus.PLAY_STATE, content_item=ContentItem(source="UPNP"))
+    )
+
+    assert protocol.playback_state == PlaybackState.PLAYING
+    assert protocol.current_media is not None
+    assert protocol.current_media.uri == stream_url
+    assert protocol.current_media.source_id == player.player_id
+    assert protocol.current_media.queue_item_id == "item_a"
+    assert protocol.elapsed_time == 0
+
+    protocol._update_state_from_now_playing(
+        NowPlaying(
+            play_status=PlayStatus.PLAY_STATE,
+            track="Song",
+            content_item=ContentItem(source="BLUETOOTH"),
+        )
+    )
+    assert protocol.current_media is not None
+    assert protocol.current_media.uri == "soundtouch://BLUETOOTH"
 
 
 async def test_aux_and_the_product_inputs_are_marked_as_inputs() -> None:
@@ -331,7 +376,9 @@ async def test_resume_after_remote_play_yields_to_own_command() -> None:
 async def test_slow_stream_start_is_not_a_remote_press(monkeypatch: pytest.MonkeyPatch) -> None:
     """A stream start that outlasts the settle time still counts as our own PLAY."""
     clock = [1000.0]
-    monkeypatch.setattr(player_module, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    monkeypatch.setattr(
+        player_module, "time", SimpleNamespace(monotonic=lambda: clock[0], time=time.time)
+    )
     avt = _mock_avt(monkeypatch)
     avt.set_url = AsyncMock()
     avt.play = AsyncMock()
@@ -347,7 +394,10 @@ async def test_slow_stream_start_is_not_a_remote_press(monkeypatch: pytest.Monke
     await protocol.play_media(MagicMock())
     protocol._update_state_from_now_playing(_now_playing(PlayStatus.PLAY_STATE))
 
-    mass.call_later.assert_not_called()
+    assert all(
+        call.args[1] != protocol._resume_after_remote_play
+        for call in mass.call_later.call_args_list
+    )
 
 
 async def test_resume_after_remote_play_publishes_settled_pause(

@@ -427,6 +427,12 @@ def test_parse_album_with_null_artists(provider: YoutubeMusicProvider) -> None:
     assert not album.artists
 
 
+def test_parse_album_year_is_int(provider: YoutubeMusicProvider) -> None:
+    """The year YouTube Music reports as a string is stored as an int."""
+    album = provider._parse_album({"title": "Test", "year": "2023"}, "MPREb_test")
+    assert album.year == 2023
+
+
 def test_parse_thumbnails_skips_zero_height(provider: YoutubeMusicProvider) -> None:
     """A thumbnail reporting a zero height is skipped instead of crashing the parse."""
     thumbnails = [

@@ -192,7 +192,7 @@ The Sendspin provider registers these API commands for WebRTC signaling:
 
 | Command | Parameters | Description |
 |---------|------------|-------------|
-| `sendspin/ice_servers` | None | Get ICE server configurations (STUN/TURN). Returns HA Cloud TURN servers if available. |
+| `sendspin/ice_servers` | None | Get ICE server configurations (STUN/TURN). Returns HA Link TURN servers if available. |
 | `sendspin/connect` | `offer: {sdp, type}` | Initiate WebRTC connection with SDP offer. Returns `{session_id, answer, ice_candidates}`. |
 | `sendspin/ice` | `session_id, candidate` | Exchange ICE candidates for NAT traversal. |
 | `sendspin/disconnect` | `session_id` | Clean up WebRTC session. |
@@ -201,7 +201,7 @@ The Sendspin provider registers these API commands for WebRTC signaling:
 
 The provider automatically provides optimal ICE servers:
 
-1. **Home Assistant Cloud TURN servers** (if HA Cloud is available with active subscription)
+1. **Home Assistant Link TURN servers** (if HA Link is available with active subscription)
    - Provides reliable connections through firewalls and symmetric NAT
    - Requires HA 2025.12.0b6 or later
 
@@ -346,16 +346,23 @@ clip as a stream.
   itself: a volume that goes through another control (an amplifier, a Home Assistant
   entity) is set at the time of the audio, and the music is not turned down further for
   it. A player without a volume to set gets the clip at the level it plays at.
+- **Bridged players.** A bridge takes the timed clear only when it can take back audio it
+  handed its player: the AirPlay bridge does (see the Sendspin Bridge section of the AirPlay
+  README), the squeezelite and Chromecast bridges do not. A group with an AirPlay speaker
+  gets the mix on all its members; the cut is no closer than the bridge needs (its replace
+  lead, how far ahead its speaker was sent audio already, next to its start lead). A
+  session with a bridge that takes no timed clear offers no mix, and its players announce
+  through the output they ride on. So does a bridged player that plays alone, when that
+  output mixes announcements itself (AirPlay): it needs no cut, so the clip starts sooner.
 - **The offer, and when it cannot be mixed in.** A player offers the announcement while
-  its session plays, for a player that plays alone or whose group player announces. Not
-  with a bridged player in the session, which takes no timed clear and announces through
-  the output it rides on. The offer is part of the features of the player, which are read
-  all the time, also by the session while it resolves the channel of a player. So it only
-  looks at what is at hand, and whether the mix can start is checked when the
-  announcement is asked for: the lead of the players, the audio that can be replaced and
-  how long the announcement would wait. When it cannot, or the mix is lost before any of
-  it was sent (the playback ended or changed its audio format while the clip was
-  rendered, or the players refused the cut), the call raises
+  its session plays, for a player that plays alone or whose group player announces, with
+  the exceptions for bridged players above. The offer is part of the features of the
+  player, which are read all the time, also by the session while it resolves the channel
+  of a player. So it only looks at what is at hand, and whether the mix can start is
+  checked when the announcement is asked for: the lead of the players, the audio that can
+  be replaced and how long the announcement would wait. When it cannot, or the mix is lost
+  before any of it was sent (the playback ended or changed its audio format while the clip
+  was rendered, or the players refused the cut), the call raises
   `NativeAnnouncementUnavailable` and the players controller plays the announcement with
   its default implementation.
 - **End.** The volume is put back and the call returns by the audio as it was sent: when
@@ -545,6 +552,46 @@ their channels in order.
 - Taking a set apart is removing its player: its speakers register as clients of their own again,
   one that is away once it connects again. A speaker belongs to one set; a second request for it
   is refused.
+- The set is also stored on each of its speakers that lets a server store its multichannel group
+  (`set_multichannel_group` of the Sendspin spec), so another Sendspin server finds it too: the
+  group id, the name of the set (at most 64 bytes) and the channel of that speaker. A speaker
+  gets it when the set takes it, also when it connects again, after a change of the channels or
+  the name, and when it reports another group or none: the record of the set wins. A speaker
+  gets a group at most once per connection, so one that answers late gets no second copy, and
+  one that reports another group after it got the group of its set (another server stored its
+  own) gets it again only on its next connection; two servers never store theirs in turn. A
+  speaker that reports the group of its set gets nothing, and one that does not let a server
+  store its group plays in its set all the same.
+- A speaker that leaves its set, as the set is taken apart or it is removed from it, is let go
+  of its group for good. The provider keeps each group a speaker was let go of
+  (`multi_channel_released_speakers` in its stored values: by client id, each group id with its
+  state; at most 8 per speaker, the oldest dropped first; read leaving out what is damaged). A
+  group starts as to clear: the speaker gets it removed, whatever it reports at that moment, as
+  it may not have answered the group it got yet, and again once per connection while it reports
+  it, so one that is away
+  at that moment, also over a restart, has it removed once it is connected. The first report
+  after that of no group or another one moves the group to let go, and from then on the group
+  is left alone on that speaker: when another server stores it on the speaker again, nothing is
+  sent. A connected speaker that can not store a group and reports no group or another one is
+  let go of at once. Adding the speaker to that same set by hand forgets the group again. The
+  provider follows the groups every client reports from its first state on, also while it has
+  no protocol, and once more after each connection, as a client that reports the group it
+  reported before reports no change.
+- Speakers that report a group the provider holds no set for, as another Sendspin server or the
+  speakers themselves set it up, become the multi-channel player of that group by themselves, as
+  combining makes it, with the group id, the name (else the names of the speakers) and the
+  channels they report. That happens only when every connected speaker that reports the group
+  reports one channel, can go up in a set and was never let go of that group here (in either
+  state), and their channels make up a layout. So a set taken apart here stays apart, also when
+  another server that still holds it stores its group on the speakers again. A speaker whose
+  partner is not connected stays a player of its own until it is, and speakers whose reports
+  make up no layout stay as they are, with nothing stored on them. A speaker that reports the
+  group of a set the provider holds joins it on the same terms when its channel makes up a
+  layout with the speakers of the set, such as a subwoofer that connects later. A
+  group reported by speakers that do not let a server store it is combined all the same, and
+  never written to them. When combining such a group fails, its speakers are players of their
+  own again with their group untouched and nothing kept of them, and the group is not tried
+  again before a restart.
 
 ## Related Documentation
 

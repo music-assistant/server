@@ -71,7 +71,7 @@ PLAYLIST_MEDIA_TYPES: Final[tuple[MediaType, ...]] = (
 # a new enum value or error code, a change in what an existing field holds, or a command that
 # only the bundled frontend uses: the frontend ships in lockstep with the server and never
 # gates on this.
-API_SCHEMA_VERSION: Final[int] = 130
+API_SCHEMA_VERSION: Final[int] = 131
 
 # MIN_SCHEMA_VERSION is the minimum API schema version that the current server
 # version can work with. Only bump when there are breaking changes to existing
@@ -754,7 +754,8 @@ CONF_ENTRY_CROSSFADE_DIFFERENT_SAMPLE_RATES = ConfigEntry(
     advanced=True,
     requires_reload=True,
     depends_on=CONF_PLAYBACK_METHOD,
-    depends_on_value_not=PlaybackMethod.CONTINUOUS.value,
+    # the player queue is the one playback method that mixes item streams into each other
+    depends_on_value=PlaybackMethod.PLAYER_QUEUE.value,
 )
 
 CONF_ENTRY_WARN_PREVIEW = ConfigEntry(

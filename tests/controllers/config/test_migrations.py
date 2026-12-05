@@ -35,7 +35,9 @@ from music_assistant.controllers.config.migrations import (
     _migrate_drop_fixed_content_length,
     _migrate_drop_flow_mode_sample_rate,
     _migrate_drop_http_profile,
+    _migrate_drop_smart_shuffle_optimize_smart_fades,
     _migrate_drop_ugp_output_format,
+    _migrate_dynamic_volume_normalization_to_automatic,
     _migrate_emby_album_artists_heal,
     _migrate_flow_mode_to_playback_method,
     _migrate_milkdrop_drop_color_tint,
@@ -2390,6 +2392,52 @@ def test_migrate_artist_catalogue_selection_leaves_other_data_alone() -> None:
         assert data == before
 
 
+async def test_migrate_drops_the_smart_fades_ordering_switch_of_every_queue_config() -> None:
+    """The removed switch is dropped from the global and every per-queue config, nothing else."""
+    data: dict[str, Any] = {
+        "core": {
+            "player_queues": {
+                "values": {"smart_shuffle_optimize_smart_fades": "enabled", "other": "kept"}
+            }
+        },
+        "player_queues": {
+            "q1": {
+                "queue_id": "q1",
+                "values": {
+                    "smart_shuffle_optimize_smart_fades": "global",
+                    "smart_shuffle_enabled": "enabled",
+                },
+            },
+            "q2": {"queue_id": "q2", "values": {"smart_shuffle_optimize_smart_fades": "disabled"}},
+            "q3": {"queue_id": "q3", "values": {"crossfade_mode": "smart_crossfade"}},
+        },
+    }
+
+    assert await migrate(data) is True
+
+    assert data["core"]["player_queues"]["values"] == {"other": "kept"}
+    assert data["player_queues"]["q1"]["values"] == {"smart_shuffle_enabled": "enabled"}
+    assert data["player_queues"]["q2"]["values"] == {}
+    assert data["player_queues"]["q3"]["values"] == {"crossfade_mode": "smart_crossfade"}
+    assert _migrate_drop_smart_shuffle_optimize_smart_fades(data) is False
+
+
+def test_migrate_drop_smart_fades_ordering_switch_tolerates_malformed_data() -> None:
+    """A missing or malformed queue config is left as it is."""
+    cases: list[dict[str, Any]] = [
+        {},
+        {"core": "broken", "player_queues": "broken"},
+        {"core": {"player_queues": "broken"}, "player_queues": None},
+        {"core": {"player_queues": {"values": None}}},
+        {"core": {"player_queues": {"values": ["smart_shuffle_optimize_smart_fades"]}}},
+        {"player_queues": {"q1": "broken", "q2": {"queue_id": "q2"}, "q3": {"values": "x"}}},
+    ]
+    for data in cases:
+        before = deepcopy(data)
+        assert _migrate_drop_smart_shuffle_optimize_smart_fades(data) is False
+        assert data == before
+
+
 def test_migrate_raumfeld_icy_basic_noop_without_raumfeld() -> None:
     """Installs without a Raumfeld player are left untouched."""
     data: dict[str, Any] = {"players": {"sonos_kitchen": {"provider": "sonos"}}}
@@ -3069,3 +3117,43 @@ def test_migrate_smart_fades_below_recommended_survives_malformed_data(
         "smart_fades": "broken",
         "smart_fades--x": {"domain": "smart_fades", "enabled": False},
     }
+
+
+def test_migrate_dynamic_volume_normalization_to_automatic() -> None:
+    """A stored Dynamic method becomes Automatic, once; other stored values stay."""
+    data: dict[str, Any] = {
+        "core": {
+            "streams": {
+                "values": {
+                    "volume_normalization_tracks": "dynamic",
+                    "volume_normalization_radio": "fixed_gain",
+                    "buffer_size": "dynamic",
+                }
+            }
+        }
+    }
+
+    assert _migrate_dynamic_volume_normalization_to_automatic(data) is True
+    assert data["core"]["streams"]["values"] == {
+        "volume_normalization_tracks": "fallback_dynamic",
+        "volume_normalization_radio": "fixed_gain",
+        "buffer_size": "dynamic",
+    }
+    assert _migrate_dynamic_volume_normalization_to_automatic(data) is False
+
+
+def test_migrate_dynamic_volume_normalization_tolerates_malformed_data() -> None:
+    """A missing or malformed streams config is left as it is."""
+    cases: list[dict[str, Any]] = [
+        {},
+        {"core": "broken"},
+        {"core": {"streams": None}},
+        {"core": {"streams": {"values": ["volume_normalization_tracks"]}}},
+        {"core": {"streams": {"values": {"volume_normalization_tracks": None}}}},
+        {"core": {"streams": {"values": {"volume_normalization_radio": 3}}}},
+        {"core": {"streams": {"values": {"volume_normalization_radio": "fallback_dynamic"}}}},
+    ]
+    for data in cases:
+        before = deepcopy(data)
+        assert _migrate_dynamic_volume_normalization_to_automatic(data) is False
+        assert data == before

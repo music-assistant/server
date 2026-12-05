@@ -16,6 +16,7 @@ from music_assistant.controllers.streams.audio_analysis import (
     AudioAnalysisController,
 )
 from music_assistant.controllers.streams.audio_buffer import AudioBuffer
+from music_assistant.helpers.audio import parse_ebur128_metrics
 from music_assistant.helpers.datetime import utc
 from music_assistant.models.audio_analysis import AudioAnalysisData, AudioAnalysisError
 from music_assistant.models.audio_analysis_provider import AnalysisSessionData
@@ -26,7 +27,6 @@ from music_assistant.providers.loudness_analysis.provider import (
     MIN_DURATION_SECONDS,
     LoudnessAnalysisProvider,
     LoudnessSessionData,
-    _parse_ebur128_metrics,
 )
 
 PCM_FORMAT = AudioFormat(
@@ -92,9 +92,9 @@ async def test_finalize_returns_analysis_on_success(monkeypatch: pytest.MonkeyPa
         audio_format=MagicMock(),
     )
 
-    # Patch _parse_ebur128_metrics to return a valid result above the threshold
+    # Patch parse_ebur128_metrics to return a valid result above the threshold
     monkeypatch.setattr(
-        "music_assistant.providers.loudness_analysis.provider._parse_ebur128_metrics",
+        "music_assistant.providers.loudness_analysis.provider.parse_ebur128_metrics",
         lambda _log: (-14.5, 7.2, -1.2),
     )
 
@@ -123,7 +123,7 @@ async def test_finalize_sets_streamdetails_loudness_when_unset(
         audio_format=MagicMock(),
     )
     monkeypatch.setattr(
-        "music_assistant.providers.loudness_analysis.provider._parse_ebur128_metrics",
+        "music_assistant.providers.loudness_analysis.provider.parse_ebur128_metrics",
         lambda _log: (-14.5, 7.2, -1.2),
     )
 
@@ -149,7 +149,7 @@ async def test_finalize_replaces_stale_analyzer_loudness(monkeypatch: pytest.Mon
         audio_format=MagicMock(),
     )
     monkeypatch.setattr(
-        "music_assistant.providers.loudness_analysis.provider._parse_ebur128_metrics",
+        "music_assistant.providers.loudness_analysis.provider.parse_ebur128_metrics",
         lambda _log: (-14.5, 7.2, -1.2),
     )
 
@@ -176,7 +176,7 @@ async def test_finalize_raises_when_below_threshold(monkeypatch: pytest.MonkeyPa
 
     # ebur128 reports ~-70 LUFS on near-silent tracks, below the reliability floor.
     monkeypatch.setattr(
-        "music_assistant.providers.loudness_analysis.provider._parse_ebur128_metrics",
+        "music_assistant.providers.loudness_analysis.provider.parse_ebur128_metrics",
         lambda _log: (-70.0, 5.0, -1.0),
     )
 
@@ -271,7 +271,7 @@ async def test_finalize_raises_when_no_metrics_were_produced(
     )
 
     monkeypatch.setattr(
-        "music_assistant.providers.loudness_analysis.provider._parse_ebur128_metrics",
+        "music_assistant.providers.loudness_analysis.provider.parse_ebur128_metrics",
         lambda _log: (None, None, None),
     )
 
@@ -456,7 +456,7 @@ _FFMPEG_SUMMARY_WITH_PEAK = [
 
 def test_parse_metrics_extracts_true_peak_from_ffmpeg_summary() -> None:
     """All three metrics must be parsed from a real ebur128 summary."""
-    integrated, lra, true_peak = _parse_ebur128_metrics(_FFMPEG_SUMMARY_WITH_PEAK)
+    integrated, lra, true_peak = parse_ebur128_metrics(_FFMPEG_SUMMARY_WITH_PEAK)
 
     assert integrated == -21.8
     assert lra == 0.0
@@ -551,7 +551,7 @@ async def test_process_pcm_chunk_stores_the_measurement_at_the_cap(
         streamdetails=streamdetails, audio_format=MagicMock()
     )
     monkeypatch.setattr(
-        "music_assistant.providers.loudness_analysis.provider._parse_ebur128_metrics",
+        "music_assistant.providers.loudness_analysis.provider.parse_ebur128_metrics",
         lambda _log: (-14.5, 7.2, -1.2),
     )
     ffmpeg = cast("MagicMock", session_data.ffmpeg)
@@ -593,7 +593,7 @@ def _wire_playback_analysis(
         MagicMock(return_value=ffmpeg),
     )
     monkeypatch.setattr(
-        "music_assistant.providers.loudness_analysis.provider._parse_ebur128_metrics",
+        "music_assistant.providers.loudness_analysis.provider.parse_ebur128_metrics",
         lambda _log: (-19.0, 4.0, -3.0),
     )
     return controller, provider, mass.streams.audio_analysis.set_audio_analysis
@@ -689,7 +689,7 @@ async def test_replaygain_tag_waits_for_the_end_of_a_session_stored_at_the_cap(
         streamdetails=streamdetails, audio_format=MagicMock()
     )
     monkeypatch.setattr(
-        "music_assistant.providers.loudness_analysis.provider._parse_ebur128_metrics",
+        "music_assistant.providers.loudness_analysis.provider.parse_ebur128_metrics",
         lambda _log: (-14.0, 7.2, -1.2),
     )
     write_mock = AsyncMock(return_value=True)

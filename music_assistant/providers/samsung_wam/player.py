@@ -6,12 +6,12 @@ import asyncio
 from collections.abc import Callable
 from typing import TYPE_CHECKING
 
-from music_assistant_models.enums import IdentifierType, PlaybackState
+from music_assistant_models.enums import ContentType, IdentifierType, PlaybackState
 from music_assistant_models.player import DeviceInfo, PlayerMedia
 
 from music_assistant.constants import CONF_ENTRY_ENABLE_ICY_METADATA_HIDDEN
 from music_assistant.helpers.util import is_valid_mac_address
-from music_assistant.models.player_protocol import PlayerProtocol
+from music_assistant.models.player_protocol import PlayableFormat, PlayerProtocol
 
 from .consts import (
     MANUFACTURER_NAME,
@@ -67,9 +67,6 @@ class WamPlayer(PlayerProtocol):
 
         self.logger = self.prov.logger.getChild(self.protocol_id)
         self._attr_supported_features = set(PLAYER_FEATURES_BASE)
-        self._attr_supported_sample_rates = [
-            (sr, bd) for sr in (44100, 48000, 88200, 96000, 176400, 192000) for bd in (16, 24)
-        ]
         self._attr_can_group_with = {prov.instance_id}
         self._attr_needs_poll = True
         self._attr_poll_interval = POLL_INTERVAL
@@ -89,8 +86,31 @@ class WamPlayer(PlayerProtocol):
     # --- Properties ---
 
     @property
+    def playable_formats(self) -> list[PlayableFormat]:
+        """Return WAV, FLAC and MP3 in up to 192 kHz/24 bit."""
+        return [
+            PlayableFormat(codec, (44100, 48000, 88200, 96000, 176400, 192000), (16, 24))
+            for codec in (ContentType.WAV, ContentType.FLAC, ContentType.MP3)
+        ]
+
+    @property
+    def declares_supported_sample_rates(self) -> bool:
+        """Return True: the playable formats hold the sample rates the speaker plays."""
+        return True
+
+    @property
     def requires_content_length(self) -> bool:
         """Return if the speaker needs a Content-Length on a stream that has no length."""
+        return True
+
+    @property
+    def fetches_files(self) -> bool:
+        """Return True: a track played on its own gets its exact length as a file."""
+        return True
+
+    @property
+    def requires_complete_files(self) -> bool:
+        """Return True: the speaker drops the audio it holds when a body ends short."""
         return True
 
     @property

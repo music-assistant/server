@@ -6,7 +6,7 @@ from collections.abc import AsyncGenerator
 from functools import partial
 from types import SimpleNamespace
 from typing import Any, cast
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import pytest
 from aiosendspin.models import AudioCodec
@@ -24,13 +24,15 @@ from music_assistant_models.errors import QueueEmpty
 from music_assistant_models.media_items import AudioFormat
 from music_assistant_models.streamdetails import StreamDetails
 
-from music_assistant.constants import CONF_PLAYBACK_QUALITY
+from music_assistant.constants import CONF_PLAYBACK_QUALITY, PlaybackQuality
 from music_assistant.controllers.streams.audio import StreamsAudio
 from music_assistant.models.player import PlayerMedia
+from music_assistant.providers.sendspin.multi_channel import SendspinMultiChannelPlayer
 from music_assistant.providers.sendspin.playback import SendspinPlaybackSession
 from music_assistant.providers.sendspin.player import SendspinPlayer
 from music_assistant.providers.sendspin.provider import SendspinProvider
 from music_assistant.providers.squeezelite.bridge_role import SlimprotoBridgeRole
+from tests.common import offered_formats, pairs_of_every_codec
 
 PLAYER_ID = "client-1"
 MEMBER_ID = "client-2"
@@ -165,8 +167,8 @@ def test_supported_rates_follow_the_codec_in_use() -> None:
     by_default, _ = _player([OPUS_48K, FLAC_44K])
     lossless, _ = _player([OPUS_48K, FLAC_44K], playback_quality="lossless_compressed")
 
-    assert by_default.supported_sample_rates == [(48000, 16)]
-    assert lossless.supported_sample_rates == [(44100, 16)]
+    assert by_default.get_supported_sample_rates() == [(48000, 16)]
+    assert lossless.get_supported_sample_rates() == [(44100, 16)]
 
 
 async def test_session_without_queue_item_returns_to_client_default() -> None:
@@ -187,7 +189,112 @@ async def test_level_the_client_does_not_offer_reports_its_top_codec_rates() -> 
     """A level whose codec the client does not offer reports the rates of the client's codec."""
     player, _ = _player([FLAC_48K, FLAC_44K], playback_quality="compressed")
 
-    assert player.supported_sample_rates == [(44100, 16), (48000, 16)]
+    assert player.get_supported_sample_rates() == [(44100, 16), (48000, 16)]
+
+
+@pytest.mark.parametrize(
+    ("formats", "playback_quality", "levels", "default", "pairs"),
+    [
+        (
+            [OPUS_48K, FLAC_44K],
+            None,
+            [
+                (PlaybackQuality.COMPRESSED, ContentType.OPUS),
+                (PlaybackQuality.LOSSLESS_COMPRESSED, ContentType.FLAC),
+            ],
+            PlaybackQuality.COMPRESSED,
+            [(48000, 16)],
+        ),
+        (
+            [OPUS_48K, FLAC_44K],
+            "lossless_compressed",
+            [
+                (PlaybackQuality.COMPRESSED, ContentType.OPUS),
+                (PlaybackQuality.LOSSLESS_COMPRESSED, ContentType.FLAC),
+            ],
+            PlaybackQuality.COMPRESSED,
+            [(44100, 16)],
+        ),
+        (
+            [FLAC_96K, FLAC_48K, PCM_96K, OPUS_48K],
+            "lossless_compressed",
+            [
+                (PlaybackQuality.LOSSLESS_COMPRESSED, ContentType.FLAC),
+                (PlaybackQuality.LOSSLESS_UNCOMPRESSED, ContentType.PCM),
+                (PlaybackQuality.COMPRESSED, ContentType.OPUS),
+            ],
+            PlaybackQuality.LOSSLESS_COMPRESSED,
+            [(48000, 16), (96000, 24)],
+        ),
+        (
+            [FLAC_48K, FLAC_44K],
+            "compressed",
+            [(PlaybackQuality.LOSSLESS_COMPRESSED, ContentType.FLAC)],
+            PlaybackQuality.LOSSLESS_COMPRESSED,
+            [(44100, 16), (48000, 16)],
+        ),
+    ],
+)
+def test_formats_of_a_connected_client(
+    formats: list[SupportedAudioFormat],
+    playback_quality: str | None,
+    levels: list[tuple[PlaybackQuality, ContentType]],
+    default: PlaybackQuality,
+    pairs: list[tuple[int, int]],
+) -> None:
+    """A client offers the levels of its codecs, each in the pairs of the codec it is streamed in."""
+    player, _ = _player(formats, playback_quality=playback_quality)
+
+    assert offered_formats(player) == {
+        "levels": levels,
+        "default": default,
+        "declares_rates": True,
+        "pairs": pairs_of_every_codec(pairs),
+    }
+
+
+def test_formats_of_a_disconnected_client() -> None:
+    """A client that is not connected offers no levels, in 44.1 kHz/16 bit."""
+    player, _ = _player([FLAC_48K])
+    cast("MagicMock", player.api).roles_by_family.return_value = []
+
+    assert offered_formats(player) == {
+        "levels": [],
+        "default": PlaybackQuality.LOSSLESS_COMPRESSED,
+        "declares_rates": True,
+        "pairs": pairs_of_every_codec([(44100, 16)]),
+    }
+
+
+@pytest.mark.parametrize(
+    ("speaker_formats", "pairs"),
+    [
+        ([[FLAC_48K], [FLAC_44K, FLAC_96K]], [(44100, 16), (48000, 16), (96000, 24)]),
+        ([], [(44100, 16)]),
+    ],
+)
+def test_formats_of_a_multi_channel_player(
+    speaker_formats: list[list[SupportedAudioFormat]], pairs: list[tuple[int, int]]
+) -> None:
+    """A multi channel player plays the pairs its speakers play in the codec they are streamed in."""
+    player, _ = _player([FLAC_48K, OPUS_48K])
+    multi_channel = SendspinMultiChannelPlayer.__new__(SendspinMultiChannelPlayer)
+    multi_channel.__dict__.update(player.__dict__)
+    speaker_roles = [
+        (f"speaker-{index}", _player(formats, player_id=f"speaker-{index}")[1])
+        for index, formats in enumerate(speaker_formats)
+    ]
+
+    with patch.object(SendspinMultiChannelPlayer, "_speaker_roles", return_value=speaker_roles):
+        assert offered_formats(multi_channel) == {
+            "levels": [
+                (PlaybackQuality.LOSSLESS_COMPRESSED, ContentType.FLAC),
+                (PlaybackQuality.COMPRESSED, ContentType.OPUS),
+            ],
+            "default": PlaybackQuality.LOSSLESS_COMPRESSED,
+            "declares_rates": True,
+            "pairs": pairs_of_every_codec(pairs),
+        }
 
 
 async def test_late_joining_member_follows_session_rate() -> None:

@@ -60,6 +60,7 @@ from music_assistant.controllers.player_queues.helpers import (
     origin_for,
     played_from_album,
 )
+from music_assistant.controllers.streams.inband_titles import apply_heard_inband_title
 from music_assistant.controllers.webserver.helpers.auth_middleware import (
     set_current_user,
     set_impersonated_user,
@@ -306,6 +307,14 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
             queue.current_item
             and (streamdetails := queue.current_item.streamdetails)
             and streamdetails.stream_metadata_update_callback
+            and apply_heard_inband_title(streamdetails, queue.corrected_elapsed_time)
+        ):
+            # the listener reached a new song, the provider shows it now
+            streamdetails.stream_metadata_last_updated = None
+        if (
+            queue.current_item
+            and (streamdetails := queue.current_item.streamdetails)
+            and streamdetails.stream_metadata_update_callback
             and (
                 streamdetails.stream_metadata_last_updated is None
                 or (
@@ -459,6 +468,9 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
 
     def _get_flow_position(self, queue: PlayerQueue, player: Player) -> tuple[int | None, float]:
         """Return the queue index and elapsed time the player's flow stream position maps to."""
+        if self._queue_data[queue.queue_id].session_id is None:
+            # without a session the queue has no flow stream a report could be a position in
+            return queue.current_index, queue.elapsed_time
         current_index, elapsed_time = self._get_flow_queue_stream_index(queue, player)
         if self._flow_started_over(queue, player, current_index):
             return queue.current_index, queue.elapsed_time

@@ -29,6 +29,7 @@ from music_assistant.constants import (
     CONF_PROTOCOL_KEY_SPLITTER,
     CONF_RADIO_PLAYBACK_QUALITY,
     CONF_SYNC_ADJUST,
+    PlaybackMethod,
     PlaybackQuality,
 )
 from music_assistant.controllers.config.troubleshoot.ai import (
@@ -49,6 +50,7 @@ from music_assistant.controllers.config.troubleshoot.player import (
     CONF_VIA,
 )
 from music_assistant.controllers.players.controller import PlayerController
+from music_assistant.models.player_protocol import PlayableFormat
 from music_assistant.models.troubleshoot import PROBLEM_OUT_OF_SYNC, TroubleshootProblem
 from scripts.build_translations import build_translations_source
 from tests.common import MockProtocol, use_player_registry
@@ -80,9 +82,20 @@ class _AirPlayLikeProtocol(MockProtocol):
     """A protocol that streams one lossless compressed level only."""
 
     @property
-    def playback_quality_codecs(self) -> dict[PlaybackQuality, ContentType]:
-        """Return its one level."""
-        return {PlaybackQuality.LOSSLESS_COMPRESSED: ContentType.ALAC}
+    def playable_formats(self) -> list[PlayableFormat]:
+        """Return the codec of its one level."""
+        return [
+            PlayableFormat(ContentType.ALAC, (44100,), (16,)),
+        ]
+
+
+class _OneStreamProtocol(MockProtocol):
+    """A protocol that gets a queue as one stream pushed to it, so leaves track by track out."""
+
+    @property
+    def playback_methods(self) -> set[PlaybackMethod]:
+        """Return the methods of the base without track by track."""
+        return super().playback_methods - {PlaybackMethod.TRACK_BY_TRACK}
 
 
 class _UncompressedLiveProtocol(MockProtocol):
@@ -206,21 +219,31 @@ def _setting_entries(step: SetupFlowStep) -> dict[str, ConfigValueType]:
 
 
 @pytest.mark.parametrize(
-    ("features", "problems"),
+    ("protocol_class", "features", "problems"),
     [
-        (FEATURES, ["dropouts", "pause_between_tracks", "not_listed"]),
-        # a player that takes no queue offers the continuous stream only
+        (MockProtocol, FEATURES, ["dropouts", "pause_between_tracks", "not_listed"]),
+        # a player that takes no queue plays track by track or a continuous stream
         (
+            MockProtocol,
+            {PlayerFeature.VOLUME_SET, PlayerFeature.PLAY_MEDIA},
+            ["dropouts", "pause_between_tracks", "not_listed"],
+        ),
+        # a player that gets one stream offers the continuous stream only
+        (
+            _OneStreamProtocol,
             {PlayerFeature.VOLUME_SET, PlayerFeature.PLAY_MEDIA},
             ["dropouts", "not_listed"],
         ),
     ],
 )
 async def test_problems_offered_per_player(
-    mass: MusicAssistant, features: set[PlayerFeature], problems: list[str]
+    mass: MusicAssistant,
+    protocol_class: type[MockProtocol],
+    features: set[PlayerFeature],
+    problems: list[str],
 ) -> None:
     """The first step asks for the problem, offering the ones that apply to the player."""
-    _, protocol = _attach_player(mass, features=features)
+    _, protocol = _attach_player(mass, protocol_class, features=features)
 
     step = await mass.config.troubleshoot_player(PLAYER_ID)
 

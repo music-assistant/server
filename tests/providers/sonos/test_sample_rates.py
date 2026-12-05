@@ -11,7 +11,7 @@ from music_assistant_models.enums import ContentType
 
 from music_assistant.constants import CONF_SAMPLE_RATES
 from music_assistant.models.player import DeviceInfo
-from music_assistant.models.player_protocol import PlayableFormat
+from music_assistant.models.player_protocol import Delivery, PlayableFormat
 from music_assistant.providers.sonos.player import SonosPlayer
 
 HI_RES_MODEL = "Era 300"
@@ -23,7 +23,6 @@ def _make_player(model: str, config_value: Any = None) -> SonosPlayer:
     """Create a SonosPlayer for the given model, with an optional stored rate selection."""
     player = SonosPlayer.__new__(SonosPlayer)
     player._attr_device_info = DeviceInfo(model=model, manufacturer="Sonos")
-    player._attr_supported_sample_rates = None
     player._cache = {}
     config = MagicMock()
     config.get_value = lambda key, default=None: (
@@ -94,7 +93,7 @@ async def test_wav_plays_in_16_bit_only() -> None:
 
     assert player.playable_formats == [
         PlayableFormat(ContentType.WAV, (44100, 48000), (16,)),
-        PlayableFormat(ContentType.FLAC, (44100, 48000), (16, 24)),
+        PlayableFormat(ContentType.FLAC, (44100, 48000), (16, 24), (Delivery.HLS,)),
         PlayableFormat(ContentType.MP3, (44100, 48000), (16,)),
     ]
     assert player.get_supported_sample_rates(ContentType.WAV) == [(44100, 16), (48000, 16)]
@@ -104,6 +103,15 @@ async def test_wav_plays_in_16_bit_only() -> None:
         (48000, 16),
         (48000, 24),
     ]
+
+
+def test_flac_goes_out_as_hls_and_wav_and_mp3_as_a_file() -> None:
+    """A speaker gets FLAC only as an HLS stream, a track in WAV or MP3 as a file."""
+    player = _make_player(HI_RES_MODEL)
+
+    assert player.deliveries_for(ContentType.FLAC) == (Delivery.HLS,)
+    assert player.deliveries_for(ContentType.WAV) == (Delivery.FILE, Delivery.STREAM)
+    assert player.deliveries_for(ContentType.MP3) == (Delivery.FILE, Delivery.STREAM)
 
 
 async def test_non_hi_res_model_plays_every_codec_in_16_bit() -> None:
@@ -117,5 +125,4 @@ async def test_player_no_longer_declares_its_rates() -> None:
     """Declaring them would make the config controller skip the setting entirely."""
     player = _make_player(HI_RES_MODEL)
 
-    assert player.supported_sample_rates is None
     assert player.declares_supported_sample_rates is False

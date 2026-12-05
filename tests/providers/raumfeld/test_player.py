@@ -169,7 +169,7 @@ def test_sample_rates_are_chosen_per_room() -> None:
 
 def test_a_room_plays_the_rates_chosen_for_it() -> None:
     """The player declares no rates of its own, so the room's sample rate setting applies."""
-    assert _host_room_player().supported_sample_rates is None
+    assert _host_room_player().declares_supported_sample_rates is False
 
 
 def test_continuous_stream_is_the_default_playback_method() -> None:
@@ -177,7 +177,11 @@ def test_continuous_stream_is_the_default_playback_method() -> None:
     player = _host_room_player()
 
     assert player.default_playback_method is PlaybackMethod.CONTINUOUS
-    assert player.playback_methods == {PlaybackMethod.PLAYER_QUEUE, PlaybackMethod.CONTINUOUS}
+    assert player.playback_methods == {
+        PlaybackMethod.TRACK_BY_TRACK,
+        PlaybackMethod.PLAYER_QUEUE,
+        PlaybackMethod.CONTINUOUS,
+    }
     # the core adds the setting, with this default
     assert CONF_PLAYBACK_METHOD not in {entry.key for entry in PLAYER_CONFIG_ENTRIES}
 

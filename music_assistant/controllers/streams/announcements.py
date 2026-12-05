@@ -104,15 +104,19 @@ class AnnouncementRender:
         :param output_format: The format to deliver the audio in.
         """
         if output_format == ANNOUNCEMENT_PCM_FORMAT:
-            async for chunk in self._read():
-                yield chunk
+            async with aclosing(self._read()) as pcm_stream:
+                async for chunk in pcm_stream:
+                    yield chunk
             return
-        async for chunk in get_ffmpeg_stream(
-            audio_input=self._read(),
-            input_format=ANNOUNCEMENT_PCM_FORMAT,
-            output_format=output_format,
-        ):
-            yield chunk
+        async with aclosing(
+            get_ffmpeg_stream(
+                audio_input=self._read(),
+                input_format=ANNOUNCEMENT_PCM_FORMAT,
+                output_format=output_format,
+            )
+        ) as stream:
+            async for chunk in stream:
+                yield chunk
 
     async def wait_ready(self, timeout: float = DEFAULT_RENDER_TIMEOUT) -> bool:
         """

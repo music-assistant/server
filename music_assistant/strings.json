@@ -99,12 +99,12 @@
         "continuous": "Continuous stream"
       },
       "option_descriptions": {
-        "track_by_track": "Music Assistant starts each track when the previous one has ended. There is a short silence between tracks and no crossfade. Each track plays in its own sample rate.",
+        "track_by_track": "Music Assistant starts each track when the previous one has ended. There is a silence between tracks and no crossfade. Each track plays in its own sample rate.",
         "player_queue": "The player gets its next track ahead of time and moves on by itself. The player shows each track and its progress. Gapless and crossfade where the player supports them.",
         "continuous": "The whole queue as one stream, in the sample rate of its first track. Gapless and crossfade on every player, and needed for the audio overlay. The player itself may not show which track plays."
       },
       "disabled_reasons": {
-        "track_by_track": "Not available for this kind of player.",
+        "track_by_track": "This player gets one stream from Music Assistant that carries every track.",
         "player_queue": "This player cannot be handed its next track."
       }
     },
@@ -571,6 +571,7 @@
     "crossfade": "Crossfade",
     "volume_normalization": "Volume normalization",
     "smart_shuffle": "Smart shuffle",
+    "avoid_repeats": "Avoid repeats",
     "protocol_settings": "Output Protocol(s)",
     "protocol_output_settings": "Enable {0} support",
     "protocol_output_settings_via": "Enable {0} support (over {1})",

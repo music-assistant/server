@@ -7,7 +7,7 @@ import contextlib
 import time
 from collections.abc import Awaitable, Callable
 from ipaddress import AddressValueError, IPv4Address
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING, Final, cast
 
 import pyatv
 from music_assistant_models.config_entries import ConfigEntry, ConfigValueType
@@ -55,6 +55,8 @@ from music_assistant.models.player import PlayerMedia
 from music_assistant.models.setup_flow import AbortFlow
 
 from .constants import (
+    AIRPLAY_ARTWORK_SIZE,
+    CONF_AIRPLAY_CREDENTIALS,
     CONF_COMPANION_CREDENTIALS,
     CONF_COMPANION_PAIRING_PIN,
     CONF_IGNORE_VOLUME,
@@ -67,8 +69,10 @@ from .constants import (
     PAIRING_PIN_FORMAT,
 )
 from .helpers import (
+    convert_hap_credentials,
     get_decoded_property,
     is_homepod,
+    is_homeview,
     supports_companion_pairing,
     supports_mrp_service,
     supports_mrp_tunnel,
@@ -195,6 +199,8 @@ class AirPlayControlPlayer(AirPlayPlayer):
         self._reconnect_wakeup = asyncio.Event()
         self._power_on_event = asyncio.Event()
         self._volume_before_mute: int | None = None
+        # the streaming pairing a HomeView refused for playback monitoring
+        self._refused_mrp_credentials: str | None = None
         self._disconnecting = False
         self._restart_connections = False
         self._unloading = False
@@ -219,6 +225,8 @@ class AirPlayControlPlayer(AirPlayPlayer):
             return allow_pairing.lower() == "yes"
         return bool(
             not self._uses_transient_mrp
+            # a HomeView shows no PIN for it: its tunnel reuses the streaming pairing
+            and not self._is_homeview
             and protocol == Protocol.AirPlay
             and self._is_airplay2_capable
             and discovery_info.decoded_properties.get("acl", "0") != "1"
@@ -455,8 +463,11 @@ class AirPlayControlPlayer(AirPlayPlayer):
             or device.metadata.artwork_id != artwork_id
         ):
             raise MediaNotFoundError("External AirPlay artwork is unavailable")
+        # pyatv fills an open height into an artwork URL template as 999999, which Apple's
+        # image server refuses; in a square box the artwork keeps its aspect ratio
+        height = AIRPLAY_ARTWORK_SIZE if "{h}" in artwork_id else None
         try:
-            artwork = await device.metadata.artwork()
+            artwork = await device.metadata.artwork(width=AIRPLAY_ARTWORK_SIZE, height=height)
         except _COMMAND_ERRORS as err:
             raise MediaNotFoundError("Unable to retrieve external AirPlay artwork") from err
         if (
@@ -627,6 +638,9 @@ class AirPlayControlPlayer(AirPlayPlayer):
             return False
         discovery_info, protocol = endpoint
         credentials = self._mrp_credentials
+        reused_credentials: str | None = None
+        if credentials is None and protocol == Protocol.AirPlay:
+            credentials = reused_credentials = self._reused_mrp_credentials
         if protocol == Protocol.AirPlay and credentials is None and not self._uses_transient_mrp:
             return False
         config = self._build_config(
@@ -644,6 +658,9 @@ class AirPlayControlPlayer(AirPlayPlayer):
             pyatv_exceptions.AuthenticationError,
             pyatv_exceptions.InvalidCredentialsError,
         ) as err:
+            if reused_credentials:
+                self._refuse_reused_mrp_credentials(reused_credentials, err)
+                return False
             self.logger.warning(
                 "Unable to authenticate playback monitoring for %s: %s", self.name, err
             )
@@ -651,6 +668,12 @@ class AirPlayControlPlayer(AirPlayPlayer):
                 self._clear_stored_credentials(self._mrp_credentials_key)
             return False
         except _CONNECTION_ERRORS as err:
+            # pyatv raises a refused pair-verify of the tunnel as the cause of a ProtocolError
+            if reused_credentials and isinstance(
+                err.__cause__, pyatv_exceptions.AuthenticationError
+            ):
+                self._refuse_reused_mrp_credentials(reused_credentials, err.__cause__)
+                return False
             self.logger.debug("Unable to connect playback monitoring for %s: %s", self.name, err)
             return True
 
@@ -863,6 +886,7 @@ class AirPlayControlPlayer(AirPlayPlayer):
             (
                 self.carries_home_theater
                 or is_homepod(self.device_info.manufacturer, self.device_info.model)
+                or self._is_homeview
             )
             and not any(endpoint.volume_echo_pending for endpoint in self.endpoints)
             and not self.settings.get_value(CONF_IGNORE_VOLUME)
@@ -910,6 +934,27 @@ class AirPlayControlPlayer(AirPlayPlayer):
         return str(credentials) if credentials else None
 
     @property
+    def _reused_mrp_credentials(self) -> str | None:
+        """Return the streaming pairing of a HomeView for its MRP tunnel, None once refused."""
+        if not self._is_homeview or self.airplay_discovery_info is None:
+            return None
+        airplay_credentials = self.get_setup_value(CONF_AIRPLAY_CREDENTIALS)
+        # the HAP identifier the device answers pair-verify with: `psi` on Apple
+        # devices, `pi` on receivers that advertise no `psi`
+        discovery_info = self.airplay_discovery_info
+        accessory_id = get_decoded_property(discovery_info, "psi") or get_decoded_property(
+            discovery_info, "pi"
+        )
+        if not airplay_credentials or not accessory_id:
+            return None
+        credentials = convert_hap_credentials(
+            str(airplay_credentials),
+            cast("AirPlayProvider", self.provider).dacp_id,
+            accessory_id,
+        )
+        return None if credentials == self._refused_mrp_credentials else credentials
+
+    @property
     def _uses_transient_mrp(self) -> bool:
         """Return whether playback monitoring uses transient AirPlay credentials."""
         # Mirrors pyatv's device rules: Apple TVs only accept real (paired) HAP
@@ -917,8 +962,9 @@ class AirPlayControlPlayer(AirPlayPlayer):
         # showing the on-screen AirPlay pairing dialog, so they must never take
         # this path - not even while the Companion record is still undiscovered.
         # HomePods (and tunnel-capable third-party receivers) accept the
-        # transient handshake silently.
-        if self._is_apple_tv_device:
+        # transient handshake silently. A HomeView refuses it (HTTP 470); its
+        # tunnel reuses the streaming pairing instead.
+        if self._is_apple_tv_device or self._is_homeview:
             return False
         return supports_transient_mrp(self.airplay_discovery_info)
 
@@ -930,6 +976,11 @@ class AirPlayControlPlayer(AirPlayPlayer):
         ):
             return model.startswith("AppleTV")
         return "apple tv" in self.device_info.model.lower()
+
+    @property
+    def _is_homeview(self) -> bool:
+        """Return whether the underlying device is a HomeView."""
+        return is_homeview(self.device_info.manufacturer, self.device_info.model)
 
     def _device_for_feature(self, feature: FeatureName) -> AppleTV | None:
         """Return the preferred connected device facade for a feature."""
@@ -962,7 +1013,8 @@ class AirPlayControlPlayer(AirPlayPlayer):
         transient tunnel - the only control channel current HomePod firmware offers -
         cannot act on them, and derives its power state from ``logicalDeviceCount``,
         which does not count AirPlay audio sessions. Trusting it would leave a playing
-        HomePod stranded as "off".
+        HomePod stranded as "off". The tunnel of a HomeView, which plays like a HomePod, is
+        treated the same way.
 
         :param feature: The power feature to look for.
         """
@@ -971,6 +1023,7 @@ class AirPlayControlPlayer(AirPlayPlayer):
         if (
             self._mrp_device
             and not self._uses_transient_mrp
+            and not self._is_homeview
             and self._feature_available(self._mrp_device, feature)
         ):
             return self._mrp_device
@@ -1325,6 +1378,22 @@ class AirPlayControlPlayer(AirPlayPlayer):
         """Clear credentials that the receiver rejected."""
         self._update_setup_data(credentials_key, None)
         self.update_state()
+
+    def _refuse_reused_mrp_credentials(self, credentials: str, error: Exception) -> None:
+        """
+        Stop trying the streaming pairing a HomeView refused for its MRP tunnel.
+
+        The streaming credentials themselves stay: the device still streams with them.
+
+        :param credentials: The refused credentials, in pyatv's format.
+        :param error: The error pyatv refused them with.
+        """
+        self._refused_mrp_credentials = credentials
+        self.logger.warning(
+            "Unable to reuse the AirPlay pairing of %s for playback monitoring: %s",
+            self.name,
+            error,
+        )
 
     def _handle_playing_update(self, playing: Playing) -> None:
         """Apply external playback state received over the MRP tunnel."""

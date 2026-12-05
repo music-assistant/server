@@ -573,6 +573,57 @@ async def test_all_pairings_reoffered_and_skippable_when_already_paired() -> Non
     assert step_ids == ["streaming_repair_offer", "control_offer"]
 
 
+async def test_a_homeview_is_offered_its_streaming_pairing_only() -> None:
+    """A HomeView pairs its streaming PIN only: its MRP tunnel reuses that pairing."""
+    collected: dict[str, Any] = {}
+
+    async def finish(_session: SetupSession, values: dict[str, Any]) -> dict[str, str]:
+        collected.update(values)
+        return {"player_id": "aphv"}
+
+    session, mass = _make_session(finish, player_id="aphv")
+    provider = MagicMock()
+    provider.dacp_id = "0123456789ABCDEF"
+    provider.logger = logging.getLogger("test.airplay.flow")
+    _stub_setup_data(provider, "aphv", {})
+    player = AirPlayControlPlayer(
+        provider=provider,
+        protocol_id="aphv",
+        raop_discovery_info=None,
+        airplay_discovery_info=_service_info(
+            AIRPLAY_DISCOVERY_TYPE,
+            {
+                "deviceid": "AA:BB:CC:DD:EE:01",
+                "features": "0x4A7FDE55,0x3C177BDE",
+                "model": "HomeAccessory17,1",
+                "pi": "2e388006-13ba-4041-9a67-25dd4a43d536",
+                "flags": "0x8",  # require streaming PIN pairing
+            },
+        ),
+        companion_discovery_info=None,
+        mrp_discovery_info=None,
+        address="192.168.1.11",
+        display_name="Test HomeView",
+        manufacturer="Apple",
+        model="HomeView",
+        initial_volume=25,
+    )
+    streaming = AsyncMock()
+    streaming.finish_pairing = AsyncMock(return_value=FAKE_AP2_CREDS)
+
+    with (
+        patch(_PAIRING_TARGET, return_value=streaming),
+        patch(_PYATV_PAIR_TARGET) as pyatv_pair,
+    ):
+        task = asyncio.create_task(player.run_setup_flow(session))
+        await _pump(session, task, lambda _step: {CONF_PAIRING_PIN: "1234"})
+
+    assert collected[CONF_AIRPLAY_CREDENTIALS] == FAKE_AP2_CREDS
+    pyatv_pair.assert_not_called()
+    step_ids = [step.step_id for step in _published_steps(mass) if step.type == FlowStepType.FORM]
+    assert step_ids == ["pair_pin"]
+
+
 async def test_cancelled_pairing_closes_the_session_it_starts() -> None:
     """A cancelled pairing start still closes the session it ends up with."""
     player = _control_player()

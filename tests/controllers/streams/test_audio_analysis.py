@@ -1733,6 +1733,7 @@ def _make_aa_provider_with_domain(
     provider.domain = domain
     provider.available = available
     provider.analysis_version = analysis_version
+    provider.media_types = AudioAnalysisProvider.media_types
     return provider
 
 

@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, cast
 from music_assistant_models.config_entries import ConfigEntry
 from music_assistant_models.enums import (
     ConfigEntryType,
+    ContentType,
     IdentifierType,
     MediaType,
     PlaybackState,
@@ -27,7 +28,7 @@ from music_assistant.constants import (
     PlaybackQuality,
 )
 from music_assistant.models.player import PlayerMedia
-from music_assistant.models.player_protocol import PlayerProtocol
+from music_assistant.models.player_protocol import PlayableFormat, PlayerProtocol
 from music_assistant.providers.heos.helpers import media_uri_from_now_playing_media
 
 from .constants import (
@@ -87,6 +88,25 @@ class HeosPlayer(PlayerProtocol):
     def default_playback_quality(self) -> PlaybackQuality:
         """Return the playback quality level to use when the user picked none."""
         return PlaybackQuality.LOSSLESS_UNCOMPRESSED
+
+    @property
+    def playable_formats(self) -> list[PlayableFormat]:
+        """Return WAV, FLAC and MP3 in the sample rates and bit depths of the model."""
+        # Gen 1 HEOS hardware is capped at 48kHz/16-bit; HS2 and newer models
+        # are hi-res capable up to 192kHz/24-bit
+        sample_rates: tuple[int, ...] = (44100, 48000)
+        bit_depths: tuple[int, ...] = (16,)
+        if self._device.model not in NON_HIRES_HEOS_MODELS:
+            sample_rates, bit_depths = (44100, 48000, 88200, 96000, 176400, 192000), (16, 24)
+        return [
+            PlayableFormat(codec, sample_rates, bit_depths)
+            for codec in (ContentType.WAV, ContentType.FLAC, ContentType.MP3)
+        ]
+
+    @property
+    def declares_supported_sample_rates(self) -> bool:
+        """Return True: the playable formats hold the sample rates the player plays."""
+        return True
 
     def __init__(self, provider: HeosPlayerProvider, device: PyHeosPlayer) -> None:
         """Initialize the Player."""
@@ -168,15 +188,6 @@ class HeosPlayer(PlayerProtocol):
         self._attr_device_info = _device_info
         self._attr_available = self._device.available
         self._attr_name = self._device.name
-
-        # Gen 1 HEOS hardware is capped at 48kHz/16-bit; HS2 and newer models
-        # are hi-res capable up to 192kHz/24-bit
-        if self._device.model in NON_HIRES_HEOS_MODELS:
-            self._attr_supported_sample_rates = [(44100, 16), (48000, 16)]
-        else:
-            self._attr_supported_sample_rates = [
-                (sr, bd) for sr in (44100, 48000, 88200, 96000, 176400, 192000) for bd in (16, 24)
-            ]
 
     async def build_group_list(self) -> None:
         """Build group list based on group info from controller."""

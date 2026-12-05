@@ -11,9 +11,9 @@ from music_assistant_models.errors import MusicAssistantError
 from music_assistant_models.player import DeviceInfo, PlayerMedia
 from propcache import under_cached_property as cached_property
 
-from music_assistant.constants import PlaybackQuality
+from music_assistant.constants import PlaybackMethod, PlaybackQuality
 from music_assistant.helpers.util import is_valid_mac_address
-from music_assistant.models.player_protocol import PlayerProtocol
+from music_assistant.models.player_protocol import PlayableFormat, PlayerProtocol
 from music_assistant.providers.snapcast.constants import (
     SNAPCLIENT_LIVENESS_POLL_INTERVAL,
     SNAPCLIENT_STALE_THRESHOLD,
@@ -74,10 +74,6 @@ class SnapCastPlayer(PlayerProtocol):
         self.snap_client = snap_client
         super().__init__(provider, protocol_id)
 
-        # Snapcast stream format is fixed for a provider instance (from advanced settings)
-        stream_format = provider.stream_audio_format
-        self._attr_supported_sample_rates = [(stream_format.sample_rate, stream_format.bit_depth)]
-
         self._snap_ma_stream: SnapcastMAStream | None = None
         self._announcement_clip_playing = False
 
@@ -100,22 +96,34 @@ class SnapCastPlayer(PlayerProtocol):
         return True
 
     @property
-    def playback_quality_codecs(self) -> dict[PlaybackQuality, ContentType]:
+    def playable_formats(self) -> list[PlayableFormat]:
         """
-        Return the playback quality level of the codec of the built-in Snapserver.
+        Return the codec of the built-in Snapserver, in the format of the stream it is sent.
 
         The codec is a setting of the Snapcast provider. With an external Snapserver, Music
-        Assistant does not know it, so there are no levels.
+        Assistant does not know it, so there are no playback quality levels.
         """
-        codec = SNAPSERVER_CODEC_CONTENT_TYPES.get(self.snap_provider.transport_codec or "")
-        if codec is None:
-            return {}
-        return {PlaybackQuality.from_codec(codec): codec}
+        codec = SNAPSERVER_CODEC_CONTENT_TYPES.get(
+            self.snap_provider.transport_codec or "", ContentType.UNKNOWN
+        )
+        # the stream format is fixed for a provider instance (from advanced settings)
+        stream_format = self.snap_provider.stream_audio_format
+        return [PlayableFormat(codec, (stream_format.sample_rate,), (stream_format.bit_depth,))]
+
+    @property
+    def declares_supported_sample_rates(self) -> bool:
+        """Return True: the player plays the format of the stream."""
+        return True
 
     @property
     def default_playback_quality(self) -> PlaybackQuality:
         """Return the playback quality level of the codec of the built-in Snapserver."""
         return next(iter(self.playback_quality_codecs), super().default_playback_quality)
+
+    @property
+    def playback_methods(self) -> set[PlaybackMethod]:
+        """Return the playback methods, without track by track: the audio is one stream."""
+        return super().playback_methods - {PlaybackMethod.TRACK_BY_TRACK}
 
     @property
     def synced_to(self) -> str | None:

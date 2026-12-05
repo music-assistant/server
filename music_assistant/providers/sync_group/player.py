@@ -14,6 +14,7 @@ from music_assistant_models.config_entries import ConfigEntry, ConfigValueOption
 from music_assistant_models.constants import PLAYER_CONTROL_FAKE
 from music_assistant_models.enums import (
     ConfigEntryType,
+    ContentType,
     PlaybackState,
     PlayerFeature,
     PlayerType,
@@ -37,7 +38,11 @@ from music_assistant.constants import (
 from music_assistant.controllers.players.constants import PlayerLockPurpose
 from music_assistant.helpers.config_entries import PLAYBACK_TARGET_TYPES
 from music_assistant.models.player import DeviceInfo, PlayerMedia
-from music_assistant.models.player_protocol import PlayerProtocol
+from music_assistant.models.player_protocol import (
+    PlayableFormat,
+    PlayerProtocol,
+    playable_formats_for,
+)
 
 from .constants import (
     CONF_ALLOWED_MEMBERS,
@@ -210,13 +215,22 @@ class SyncGroupPlayer(PlayerProtocol):
         return {PlaybackMethod.PLAYER_QUEUE, PlaybackMethod.CONTINUOUS}
 
     @property
-    def supported_sample_rates(self) -> list[tuple[int, int]] | None:
-        """Return supported sample rates as defined by the sync leader."""
+    def playable_formats(self) -> list[PlayableFormat]:
+        """Return WAV, FLAC and MP3 in the sample rates of the sync leader."""
         # not cached: sync_leader can change during dynamic group reforms,
         # so we always re-resolve to stay in sync with the current leader
         if session := self._active_session_protocol():
-            return session.get_supported_sample_rates()
-        return [(44100, 16), (48000, 16)]
+            sample_rates = session.get_supported_sample_rates()
+        else:
+            sample_rates = [(44100, 16), (48000, 16)]
+        return playable_formats_for(
+            (ContentType.WAV, ContentType.FLAC, ContentType.MP3), sample_rates
+        )
+
+    @property
+    def declares_supported_sample_rates(self) -> bool:
+        """Return True: the group plays the sample rates of its sync leader."""
+        return True
 
     def resolve_output_protocol(self) -> PlayerProtocol:
         """Return the protocol of the sync leader that plays the stream, else the group itself."""
@@ -833,6 +847,44 @@ class SyncGroupPlayer(PlayerProtocol):
         :param player_id: Id of the player.
         """
         return self.is_active_session and player_id in self._attr_group_members
+
+    def lets_out_for_announcement(self, player_id: str) -> bool:
+        """
+        Return whether this group plays on without a member while that plays an announcement.
+
+        It does for a member that follows its leader: the group keeps it, as a member that
+        dropped off, and takes it back afterwards.
+
+        :param player_id: Id of the member.
+        """
+        return (
+            (leader := self.sync_leader) is not None
+            and player_id != leader.player_id
+            and player_id in leader.group_members
+        )
+
+    async def take_out_for_announcement(self, player_id: str) -> None:
+        """
+        Take a member off the sync leader, while the group plays on without it.
+
+        :param player_id: Id of the member.
+        """
+        leader = self._require_sync_leader()
+        async with self.mass.players.get_player_lock(leader.player_id, PlayerLockPurpose.PLAYBACK):
+            await self.mass.players._handle_set_members(leader, player_ids_to_remove=[player_id])
+
+    async def take_back_after_announcement(self, player_id: str) -> None:
+        """
+        Add a member that was taken out for an announcement back to the sync leader.
+
+        When this fails, the group takes the member back as any member that dropped off.
+
+        :param player_id: Id of the member.
+        """
+        if (leader := self.sync_leader) is None or player_id in leader.group_members:
+            return
+        async with self.mass.players.get_player_lock(leader.player_id, PlayerLockPurpose.PLAYBACK):
+            await self.mass.players._handle_set_members(leader, player_ids_to_add=[player_id])
 
     def on_group_member_updated(
         self, member_player: Player, changed_values: dict[str, tuple[Any, Any]]

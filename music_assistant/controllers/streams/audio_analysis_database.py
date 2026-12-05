@@ -28,6 +28,7 @@ from music_assistant.constants import (
 from music_assistant.controllers.streams.constants import (
     AA_DB_FILENAME,
     AA_DB_SCHEMA_VERSION,
+    AA_TABLE_RELATIONS,
     AA_TABLE_SETTINGS,
 )
 from music_assistant.helpers.database import DatabaseConnection
@@ -97,6 +98,20 @@ async def create_analysis_tables(database: DatabaseConnection, schema: str = "ma
                 [next_retry] INTEGER,
                 [timestamp_created] INTEGER DEFAULT (cast(strftime('%s','now') as int)),
                 UNIQUE(item_id,provider,aa_provider_domain,media_type));"""
+    )
+    await database.execute(
+        f"""CREATE TABLE IF NOT EXISTS {schema}.{AA_TABLE_RELATIONS}(
+                [media_type] TEXT NOT NULL,
+                [item_id] TEXT NOT NULL,
+                [provider] TEXT NOT NULL,
+                [relation] TEXT NOT NULL,
+                [related_item_id] TEXT NOT NULL,
+                [related_provider] TEXT NOT NULL,
+                UNIQUE(item_id,provider,media_type,relation,related_item_id,related_provider));"""
+    )
+    await database.execute(
+        f"CREATE INDEX IF NOT EXISTS {schema}.{AA_TABLE_RELATIONS}_related_idx "
+        f"ON {AA_TABLE_RELATIONS}(relation,related_item_id,related_provider);"
     )
     await database.commit()
     return prev_version

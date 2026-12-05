@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from typing import Any
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, PropertyMock, patch
 
 import pytest
 from music_assistant_models.enums import ContentType, MediaType
+from music_assistant_models.player import DeviceInfo
 
 from music_assistant.constants import (
     CONF_PLAYBACK_METHOD,
@@ -84,7 +86,13 @@ DEFAULTS: list[Any] = [
     ),
     pytest.param(
         HomeAssistantPlayer,
-        {"_entity_data": {"esphome_supported_audio_formats": [{"format": "flac", "purpose": 0}]}},
+        {
+            "_entity_data": {
+                "esphome_supported_audio_formats": [
+                    {"format": "flac", "purpose": 0, "sample_rate": 48000, "sample_bytes": 2}
+                ]
+            }
+        },
         LOSSLESS,
         FLAC,
         FLAC,
@@ -92,7 +100,16 @@ DEFAULTS: list[Any] = [
         FLAC,
         id="hass_players_esphome",
     ),
-    pytest.param(HeosPlayer, {}, UNCOMPRESSED, WAV, WAV, MP3, WAV, id="heos"),
+    pytest.param(
+        HeosPlayer,
+        {"_device": MagicMock(model="HEOS 3")},
+        UNCOMPRESSED,
+        WAV,
+        WAV,
+        MP3,
+        WAV,
+        id="heos",
+    ),
     pytest.param(MPDPlayer, {}, COMPRESSED, MP3, MP3, MP3, WAV, id="mpd"),
     pytest.param(MSXPlayer, {}, COMPRESSED, MP3, MP3, MP3, MP3, id="msx_bridge"),
     pytest.param(MusicCastPlayer, {}, UNCOMPRESSED, WAV, WAV, MP3, WAV, id="musiccast"),
@@ -103,7 +120,7 @@ DEFAULTS: list[Any] = [
     pytest.param(SendspinPlayer, {"api": MagicMock()}, LOSSLESS, *[FLAC] * 4, id="sendspin"),
     pytest.param(
         SendspinMultiChannelPlayer,
-        {"api": MagicMock()},
+        {"api": MagicMock(), "_speaker_listeners": {}},
         LOSSLESS,
         *[FLAC] * 4,
         id="sendspin_multi_channel",
@@ -140,9 +157,31 @@ DEFAULTS: list[Any] = [
         *[FLAC] * 4,
         id="snapcast_external_server",
     ),
-    pytest.param(SonosPlayer, {}, UNCOMPRESSED, WAV, WAV, MP3, WAV, id="sonos"),
+    pytest.param(SonosPlayer, {}, LOSSLESS, FLAC, FLAC, MP3, WAV, id="sonos"),
     pytest.param(SonosS1Player, {}, UNCOMPRESSED, WAV, WAV, MP3, WAV, id="sonos_s1"),
-    pytest.param(SqueezelitePlayer, {}, UNCOMPRESSED, WAV, WAV, MP3, WAV, id="squeezelite"),
+    pytest.param(
+        SqueezelitePlayer,
+        {"_sample_rates": (44100, 48000), "client": MagicMock(device_type="squeezeplay")},
+        UNCOMPRESSED,
+        WAV,
+        WAV,
+        MP3,
+        WAV,
+        id="squeezelite",
+    ),
+    pytest.param(
+        SqueezelitePlayer,
+        {
+            "_sample_rates": (44100, 48000),
+            "client": MagicMock(device_type="boom", supported_codecs=["flc", "pcm", "mp3"]),
+        },
+        COMPRESSED,
+        MP3,
+        MP3,
+        MP3,
+        WAV,
+        id="squeezebox_logitech_firmware",
+    ),
     pytest.param(WiimPlayer, {}, UNCOMPRESSED, WAV, WAV, MP3, WAV, id="wiim"),
     pytest.param(YandexStationPlayer, {}, UNCOMPRESSED, WAV, WAV, MP3, WAV, id="yandex_station"),
     # no playback quality setting and never streamed in a codec of their own
@@ -151,6 +190,20 @@ DEFAULTS: list[Any] = [
     pytest.param(LinkPlayPlayer, {}, UNCOMPRESSED, WAV, WAV, MP3, WAV, id="wiim_linkplay"),
     pytest.param(DemoPlayer, {}, UNCOMPRESSED, WAV, WAV, MP3, WAV, id="demo"),
 ]
+
+
+@pytest.fixture(autouse=True)
+def _airplay_without_hires() -> Iterator[None]:
+    """Keep AirPlay players at 16 bit: their codec does not depend on hi-res playback."""
+    with (
+        patch.object(
+            AirPlayPlayer, "hires_playback_enabled", new_callable=PropertyMock, return_value=False
+        ),
+        patch.object(
+            AirPlaySpeaker, "hires_playback_enabled", new_callable=PropertyMock, return_value=False
+        ),
+    ):
+        yield
 
 
 @pytest.mark.parametrize(
@@ -197,18 +250,15 @@ def test_a_picked_playback_quality_wins(
     assert protocol.output_codec_for(MediaType.AUDIO_SOURCE) == codec
 
 
-@pytest.mark.parametrize(
-    ("method", "codec"),
-    [(PlaybackMethod.CONTINUOUS, FLAC), (PlaybackMethod.TRACK_BY_TRACK, WAV)],
-)
-def test_a_picked_flac_plays_on_bluesound_with_the_continuous_stream_only(
-    method: PlaybackMethod, codec: ContentType
+@pytest.mark.parametrize("method", [PlaybackMethod.CONTINUOUS, PlaybackMethod.TRACK_BY_TRACK])
+def test_a_picked_flac_plays_on_bluesound_with_every_playback_method(
+    method: PlaybackMethod,
 ) -> None:
-    """FLAC picked for a Bluesound player plays on the continuous stream, else WAV."""
+    """FLAC picked for a Bluesound player plays as HLS, with every playback method."""
     protocol = _protocol(BluesoundPlayer, {"_cache": {}}, "lossless_compressed", method.value)
 
-    assert protocol.output_codec_for(MediaType.TRACK) == codec
-    assert protocol.output_codec_for(MediaType.AUDIO_SOURCE) == codec
+    assert protocol.output_codec_for(MediaType.TRACK) == FLAC
+    assert protocol.output_codec_for(MediaType.AUDIO_SOURCE) == FLAC
 
 
 def _protocol(
@@ -226,8 +276,10 @@ def _protocol(
     :param playback_method: The stored playback method.
     """
     # the protocol's __init__ depends on a full provider/mass wiring; the playback quality
-    # only reads the config and the given state
+    # only reads the config, the given state and the attributes the base class sets
     protocol = object.__new__(protocol_class)
+    protocol._attr_group_members = []
+    protocol._attr_device_info = DeviceInfo()
     for name, value in state.items():
         setattr(protocol, name, value)
     values = {CONF_PLAYBACK_QUALITY: stored, CONF_PLAYBACK_METHOD: playback_method}
