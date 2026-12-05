@@ -54,6 +54,13 @@ ROUTES: Final[tuple[Route, ...]] = (
         app_key_headers=frozenset({"api-key"}),
         user_credential_headers=frozenset({"client_key"}),
     ),
+    Route(
+        key="applemusic",
+        hosts=frozenset({"api.music.apple.com"}),
+        path_prefixes=("/v1/catalog/",),
+        app_key_headers=frozenset({"Authorization"}),
+        user_credential_headers=frozenset({"Music-User-Token"}),
+    ),
 )
 
 # a request that carries one of these headers or query parameters, the usual carriers of a

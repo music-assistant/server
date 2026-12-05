@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
+from unittest.mock import MagicMock
 
 import aiohttp
 import pytest
+from aiohttp import hdrs
 from multidict import CIMultiDict
 from yarl import URL
 
@@ -17,6 +19,9 @@ from music_assistant.controllers.provider_proxy.routes import (
     proxied_headers,
     proxied_url,
 )
+from music_assistant.helpers.throttle_retry import ThrottlerManager
+from music_assistant.providers.apple_music.api_client import AppleMusicAPIClient
+from music_assistant.providers.apple_music.live_radio import LIVE_RADIO_FILTER
 from music_assistant.providers.lrclib import DEFAULT_API_URL as LRCLIB_API_URL
 
 if TYPE_CHECKING:
@@ -39,6 +44,7 @@ LYRICS_QUERY = {
 FANART_URL = "https://webservice.fanart.tv/v3/music"
 ARTIST_MBID = "056e4f3e-d505-4dad-8ec1-d04f521cbb56"
 RELEASE_GROUP_MBID = "aa997ea0-2936-40bd-884d-3af8a0e064dc"
+APPLE_CATALOG_URL = "https://api.music.apple.com/v1/catalog/us"
 
 
 class _Matched(Exception):
@@ -85,6 +91,71 @@ async def test_fanarttv_lookup_with_personal_key_stays_direct() -> None:
     assert await _route_of(f"{FANART_URL}/{ARTIST_MBID}", headers=headers) is None
 
 
+@pytest.mark.parametrize(
+    ("endpoint", "params"),
+    [
+        ("catalog/us/search", {"term": "daft punk", "types": "artists,songs", "limit": 5}),
+        ("catalog/us/artists/5468295", {"views": "similar-artists"}),
+        ("catalog/us/albums/617154241", {"include": "artists"}),
+        ("catalog/us/songs", {"include": "artists,albums", "filter[isrc]": "USQX91300104"}),
+        ("catalog/us/artists/5468295/albums", {"limit": 100, "offset": 0}),
+        ("catalog/us/playlists/pl.f4d106fed2bd41149aaacabb233eb5eb", {}),
+        ("catalog/us/stations", {"filter[featured]": LIVE_RADIO_FILTER}),
+    ],
+)
+async def test_apple_music_catalog_request_is_routed(endpoint: str, params: dict[str, Any]) -> None:
+    """A catalog request of the Apple Music client, with the app's developer token, is routed."""
+    route = await _apple_route_of(hdrs.METH_GET, endpoint, **params)
+    assert route is not None
+    assert route.key == "applemusic"
+
+
+@pytest.mark.parametrize(
+    ("method", "endpoint", "params"),
+    [
+        (hdrs.METH_GET, "me/storefront", {"l": "en"}),
+        (hdrs.METH_GET, "me/library/songs", {"limit": 100, "offset": 0}),
+        (hdrs.METH_GET, "me/ratings/songs", {"ids": "617154366"}),
+        (hdrs.METH_GET, "play/assets", {"keyFormat": "web", "id": "ra.1740613859"}),
+        (hdrs.METH_POST, "me/stations/next-tracks/ra.617154366", {"include": "artists"}),
+        (hdrs.METH_POST, "me/library", {"ids[songs]": "617154366"}),
+    ],
+)
+async def test_apple_music_account_request_stays_direct(
+    method: str, endpoint: str, params: dict[str, Any]
+) -> None:
+    """A library, station or stream request of the Apple Music client stays direct."""
+    assert await _apple_route_of(method, endpoint, **params) is None
+
+
+async def test_apple_music_catalog_request_with_user_token_stays_direct() -> None:
+    """A catalog request that carries the user's Music-User-Token stays direct."""
+    headers = {"Authorization": "Bearer app-token", "Music-User-Token": "user-token"}
+    assert await _route_of(f"{APPLE_CATALOG_URL}/songs/617154366", headers=headers) is None
+
+
+@pytest.mark.parametrize(
+    ("method", "url"),
+    [
+        (hdrs.METH_POST, "https://play.music.apple.com/WebObjects/MZPlay.woa/wa/webPlayback"),
+        (
+            hdrs.METH_POST,
+            "https://play.itunes.apple.com/WebObjects/MZPlay.woa/wa/acquireWebPlaybackLicense",
+        ),
+        (
+            hdrs.METH_GET,
+            "https://aod-ssl.itunes.apple.com/itunes-assets/x/mzaf_A397010985.cphq.aac.wa.m3u8",
+        ),
+        # the check whether Apple still accepts the app's developer token
+        (hdrs.METH_GET, "https://api.music.apple.com/v1/test"),
+    ],
+)
+async def test_apple_music_playback_and_token_check_stay_direct(method: str, url: str) -> None:
+    """Playback, license and HLS requests and the developer token check stay direct."""
+    headers = {"Authorization": "Bearer app-token"}
+    assert await _route_of(url, method=method, headers=headers) is None
+
+
 def test_url_keeps_path_and_query_byte_for_byte() -> None:
     """Path and query reach the proxy exactly as encoded, without the app's key."""
     url = URL("https://api.example.org/v2/a%2Fb/c+d?q=x%2By+z&api_key=k&n=%C3%A9", encoded=True)
@@ -128,13 +199,30 @@ def test_headers_carry_only_the_token_and_cache_headers() -> None:
     }
 
 
-async def _route_of(url: str, **kwargs: Any) -> Route | None:
-    """Return the route of a GET as aiohttp builds it, without sending it."""
-
-    async def _match(req: ClientRequest, _handler: ClientHandlerType) -> ClientResponse:
-        raise _Matched(match_route(ROUTES, req))
-
-    async with aiohttp.ClientSession(middlewares=(_match,)) as session:
+async def _route_of(url: str, method: str = hdrs.METH_GET, **kwargs: Any) -> Route | None:
+    """Return the route of a request as aiohttp builds it, without sending it."""
+    async with aiohttp.ClientSession(middlewares=(_raise_matched,)) as session:
         with pytest.raises(_Matched) as matched:
-            await session.get(url, **kwargs)
+            await session.request(method, url, **kwargs)
     return matched.value.route
+
+
+async def _apple_route_of(method: str, endpoint: str, **params: Any) -> Route | None:
+    """Return the route of an Apple Music API request as the provider's client builds it."""
+    provider = MagicMock()
+    provider.music_app_token = "app-token"
+    provider.music_user_token = "user-token"
+    async with aiohttp.ClientSession(middlewares=(_raise_matched,)) as session:
+        provider.mass.http_session = session
+        client = AppleMusicAPIClient(provider)
+        # its own throttler, so a cooldown another test left on the shared one does not wait
+        client.throttler = ThrottlerManager(rate_limit=1, period=0.25)
+        send = client.post_data if method == hdrs.METH_POST else client.get_data
+        with pytest.raises(_Matched) as matched:
+            await send(endpoint, **params)
+    return matched.value.route
+
+
+async def _raise_matched(req: ClientRequest, _handler: ClientHandlerType) -> ClientResponse:
+    """End a request with the route it matched, before it connects."""
+    raise _Matched(match_route(ROUTES, req))
