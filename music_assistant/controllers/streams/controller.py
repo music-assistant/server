@@ -1429,13 +1429,14 @@ class StreamsController(CoreController):
             # the item before may have mixed (or be mixing) a fade into this one,
             # which only the smart fade stream plays
             fade_in_pending = self.audio.fade_into_pending(queue_id, queue_item.queue_item_id)
+            mix_mode = _item_mix_mode(crossfade_mode, fade_in_pending)
 
             mix_overlay = overlay_mixed_in(queue, queue_item, flow_mode=False)
             # pick output format based on the streamdetails and player capabilities
             pcm_format = await self.audio.select_pcm_format(
                 player=player,
                 streamdetails=queue_item.streamdetails,
-                crossfade_enabled=crossfade_mode != CrossfadeMode.DISABLED or fade_in_pending,
+                crossfade_enabled=mix_mode is not None,
                 overlay_active=mix_overlay,
             )
             output_format = await self.audio.get_output_format(
@@ -1473,11 +1474,6 @@ class StreamsController(CoreController):
                 "Content-Type": get_mime_type(output_format.output_format_str),
             }
 
-            mix_mode = (
-                crossfade_mode
-                if crossfade_mode != CrossfadeMode.DISABLED or fade_in_pending
-                else None
-            )
             if hls_part is not None:
                 return await self._serve_hls(
                     request,
@@ -1544,7 +1540,6 @@ class StreamsController(CoreController):
                 crossfade_mode,
                 fade_in_pending,
                 mix_overlay,
-                standard_crossfade_duration,
                 session_id,
                 player_id,
                 _player_connected,
@@ -2287,35 +2282,17 @@ class StreamsController(CoreController):
             # the item before may have mixed (or be mixing) a fade into this one,
             # which only the smart fade stream plays
             fade_in_pending = self.audio.fade_into_pending(queue_id, queue_item.queue_item_id)
-            inner_stream: AsyncGenerator[bytes]
-            if protocol_player is not None and (
-                crossfade_mode != CrossfadeMode.DISABLED or fade_in_pending
-            ):
-                inner_stream = self.audio.get_queue_item_stream_with_smartfade(
-                    player=protocol_player,
-                    queue_item=queue_item,
-                    pcm_format=pcm_format,
-                    crossfade_mode=crossfade_mode,
-                    standard_crossfade_duration=get_standard_crossfade_duration(self.mass),
-                    session_id=queue_session_id,
-                    player_id=player_id,
-                )
-            else:
-                inner_stream = self.audio.get_queue_item_stream(
-                    queue_item=queue_item,
-                    pcm_format=pcm_format,
-                    seek_position=(
-                        int(queue_item.streamdetails.seek_position)
-                        if queue_item.streamdetails
-                        else 0
-                    ),
-                    playback_speed=cast(
-                        "float", queue_item.extra_attributes.get("playback_speed", 1.0)
-                    ),
-                    session_id=queue_session_id,
-                )
-            if mix_overlay:
-                inner_stream = self.audio.get_overlay_mixed_stream(queue, inner_stream, pcm_format)
+            inner_stream = self._item_audio_input(
+                queue,
+                queue_item,
+                protocol_player,
+                pcm_format,
+                crossfade_mode,
+                fade_in_pending,
+                mix_overlay,
+                queue_session_id,
+                player_id,
+            )
             # mirror the on_source_selected/unselected lifecycle the HTTP route
             # fires, so direct-PCM consumers (AirPlay, Snapcast, UGP) honour the
             # plugin contract too
@@ -3344,7 +3321,6 @@ class StreamsController(CoreController):
                 crossfade_mode,
                 fade_in_pending,
                 mix_overlay,
-                standard_crossfade_duration,
             )
         # kept under the id the url names: the protocol that renders it can change in between
         url_player_id = request.match_info["player_id"]
@@ -3356,9 +3332,7 @@ class StreamsController(CoreController):
                 player,
                 pcm_format,
                 output_format,
-                crossfade_mode
-                if crossfade_mode != CrossfadeMode.DISABLED or fade_in_pending
-                else None,
+                _item_mix_mode(crossfade_mode, fade_in_pending),
                 standard_crossfade_duration,
             )
             profile = pacing_profile(queue_item.media_type, queue_item.streamdetails.is_realtime)
@@ -3508,7 +3482,6 @@ class StreamsController(CoreController):
         crossfade_mode: CrossfadeMode,
         fade_in_pending: bool,
         mix_overlay: bool,
-        standard_crossfade_duration: int,
     ) -> web.StreamResponse:
         """
         Answer a request for a part of the live HLS stream of a queue item.
@@ -3526,7 +3499,6 @@ class StreamsController(CoreController):
         :param crossfade_mode: How a new stream mixes its end into the next item.
         :param fade_in_pending: Whether the item before mixed a fade into this one.
         :param mix_overlay: Whether an overlay is mixed into a new stream.
-        :param standard_crossfade_duration: Configured standard crossfade duration.
         """
         assert queue_item.streamdetails is not None
         # kept under the id the url names: the protocol that renders it can change in between
@@ -3563,7 +3535,6 @@ class StreamsController(CoreController):
                 crossfade_mode,
                 fade_in_pending,
                 mix_overlay,
-                standard_crossfade_duration,
                 session_id,
                 url_player_id,
                 live.wanted,
@@ -3957,38 +3928,36 @@ class StreamsController(CoreController):
             encoder_args=encoder_args(output_format.sample_rate, LIVE_SEGMENT_SECONDS),
         )
 
-    def _item_audio_input(  # noqa: PLR0913
+    def _item_audio_input(
         self,
         queue: PlayerQueue,
         queue_item: QueueItem,
-        player: PlayerProtocol,
+        player: PlayerProtocol | None,
         pcm_format: AudioFormat,
         crossfade_mode: CrossfadeMode,
         fade_in_pending: bool,
         mix_overlay: bool,
-        standard_crossfade_duration: int,
-        session_id: str,
-        player_id: str,
-        consumer_connected: Callable[[], bool],
+        session_id: str | None,
+        player_id: str | None,
+        consumer_connected: Callable[[], bool] | None = None,
     ) -> AsyncGenerator[bytes]:
         """
         Return the audio of the single item stream of a queue item, as PCM.
 
         :param queue: The queue the item plays on.
         :param queue_item: The queue item, with its stream details resolved.
-        :param player: The protocol that renders the stream for the player that fetches it.
+        :param player: The protocol that renders the stream for the player that fetches it,
+            or None for a stream without one, which is mixed with no neighbour.
         :param pcm_format: PCM format to read the audio in.
         :param crossfade_mode: How the stream mixes its end into the next item.
         :param fade_in_pending: Whether the item before mixed a fade into this one.
         :param mix_overlay: Whether an overlay is mixed into the stream.
-        :param standard_crossfade_duration: Configured standard crossfade duration.
         :param session_id: The playback session the stream belongs to.
         :param player_id: The id the player fetches the stream under.
         :param consumer_connected: Reports whether the consumer of the stream is still there.
         """
-        assert queue_item.streamdetails is not None
         audio_input: AsyncGenerator[bytes]
-        if crossfade_mode != CrossfadeMode.DISABLED or fade_in_pending:
+        if player is not None and _item_mix_mode(crossfade_mode, fade_in_pending) is not None:
             # crossfade is enabled (or a fade into this item waits), use special
             # crossfaded single item stream where the crossfade of the next track is
             # present in the stream of a single track. This only works if the player
@@ -3998,7 +3967,7 @@ class StreamsController(CoreController):
                 queue_item=queue_item,
                 pcm_format=pcm_format,
                 crossfade_mode=crossfade_mode,
-                standard_crossfade_duration=standard_crossfade_duration,
+                standard_crossfade_duration=get_standard_crossfade_duration(self.mass),
                 session_id=session_id,
                 consumer_connected=consumer_connected,
                 player_id=player_id,
@@ -4008,7 +3977,9 @@ class StreamsController(CoreController):
             audio_input = self.audio.get_queue_item_stream(
                 queue_item=queue_item,
                 pcm_format=pcm_format,
-                seek_position=int(queue_item.streamdetails.seek_position),
+                seek_position=(
+                    int(queue_item.streamdetails.seek_position) if queue_item.streamdetails else 0
+                ),
                 playback_speed=cast(
                     "float", queue_item.extra_attributes.get("playback_speed", 1.0)
                 ),
@@ -5140,6 +5111,21 @@ def _item_stream_mix_refusal(player: PlayerProtocol) -> str | None:
         return "does not play gapless"
     if not player.mixes_item_boundaries:
         return "does not mix tracks with its playback method"
+    return None
+
+
+def _item_mix_mode(crossfade_mode: CrossfadeMode, fade_in_pending: bool) -> CrossfadeMode | None:
+    """
+    Return the mode the stream of a single queue item is mixed with its neighbours in.
+
+    None for a stream that is only the track; DISABLED only plays the fade the item before
+    mixed into this one.
+
+    :param crossfade_mode: How the stream mixes its end into the next item.
+    :param fade_in_pending: Whether the item before mixed a fade into this one.
+    """
+    if crossfade_mode != CrossfadeMode.DISABLED or fade_in_pending:
+        return crossfade_mode
     return None
 
 
