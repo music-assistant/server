@@ -1173,7 +1173,8 @@ def _parse_ffprobe_stream_info(output: bytes) -> FFMpegStreamInfo | None:
 
 def _mask_source(word: str) -> str:
     """Return a placeholder for a url, file path or data uri, any other word unchanged."""
-    if word.startswith("http"):
+    # a path with a query is the url of an http request, which ffmpeg logs at its debug level
+    if word.startswith("http") or (word.startswith("/") and "?" in word):
         return "<URL>"
     if "/" in word and "." in word:
         return "<FILE>"

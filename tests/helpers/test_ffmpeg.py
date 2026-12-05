@@ -18,7 +18,7 @@ from music_assistant_models.errors import AudioError
 from music_assistant_models.helpers import get_global_cache_value
 from music_assistant_models.media_items import AudioFormat
 
-from music_assistant.constants import MASS_USER_AGENT
+from music_assistant.constants import MASS_USER_AGENT, VERBOSE_LOG_LEVEL
 from music_assistant.helpers.audio import create_streaming_wave_header
 from music_assistant.helpers.dsp import ComplexFilter, ComplexFilterInput
 from music_assistant.helpers.ffmpeg import (
@@ -1471,6 +1471,24 @@ async def test_log_reader_relays_opened_sources_masked_and_reconnects_as_is() ->
         "FFmpeg: [http @ 0x7a5d018000] Will reconnect at 0 in 1 second(s).",
         "FFmpeg: [http @ 0x7a5d018000] Will reconnect at 0 in 1 second(s), error='Connection refused'.",
     ]
+
+
+async def test_log_reader_masks_the_url_of_an_http_request_at_verbose(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The path and query of a url that ffmpeg requests are masked, also without a dot."""
+    ffmpeg = FFMpeg(audio_input="-", input_format=_PCM_FORMAT, output_format=_PCM_FORMAT)
+
+    async def fake_stderr() -> AsyncGenerator[str]:
+        yield "[http @ 0x74fac0c540] request: GET /universal?UserId=u1&api_key=abc123 HTTP/1.1"
+
+    ffmpeg.iter_stderr = fake_stderr  # type: ignore[method-assign]
+    caplog.set_level(VERBOSE_LOG_LEVEL, logger=ffmpeg.logger.name)
+
+    await ffmpeg._log_reader_task()
+
+    assert "request: GET <URL> " in caplog.text
+    assert "abc123" not in caplog.text
 
 
 # -- _log_reader_task (concat-demuxer demux-error gating) --
