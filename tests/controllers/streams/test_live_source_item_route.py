@@ -22,7 +22,7 @@ from music_assistant_models.enums import ContentType, MediaType, StreamType
 from music_assistant_models.errors import AudioError, MediaNotFoundError
 from music_assistant_models.streamdetails import StreamDetails
 
-from music_assistant.constants import DLNA_CONTENT_FEATURES_REALTIME
+from music_assistant.constants import DEFAULT_STREAM_HEADERS, DLNA_CONTENT_FEATURES_REALTIME
 from music_assistant.controllers.streams.controller import StreamsController
 from music_assistant.models.media_capabilities import AudioSourceMixin
 from tests.controllers.streams.test_file_stream_route import (
@@ -232,6 +232,27 @@ async def test_a_probe_of_a_source_whose_plugin_is_gone_is_refused(
         await rig.fetch("HEAD")
 
     assert rig.events == []
+
+
+async def test_a_probe_carries_the_stream_headers_of_a_live_source(source_rig: _SourceRig) -> None:
+    """A renderer that keys off the probe learns it gets a stream it can not seek in."""
+    resp, _body = await source_rig.fetch("HEAD")
+
+    for name, value in DEFAULT_STREAM_HEADERS.items():
+        if name != "icy-name":
+            assert resp.headers[name] == value
+
+
+async def test_a_probe_of_a_source_whose_plugin_is_gone_names_the_plugin(
+    source_rig: _SourceRig,
+) -> None:
+    """The refusal says which plugin is gone."""
+    source_rig.ctrl.mass.get_provider.return_value = None
+
+    with pytest.raises(web.HTTPNotFound) as refusal:
+        await source_rig.fetch("HEAD")
+
+    assert refusal.value.reason == f"AudioSource provider {SOURCE_PROVIDER} unavailable"
 
 
 async def test_a_get_selects_the_source_before_its_details_and_unselects_it_after_its_stream(
