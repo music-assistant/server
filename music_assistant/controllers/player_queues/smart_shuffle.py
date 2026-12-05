@@ -8,11 +8,11 @@ engine, and runs the pure ``_arrange`` algorithm. Plain (non-smart) shuffle stay
 shuffle in the controller.
 
 The algorithm always keeps recency tiers authoritative. Within each tier, duplicate copies are
-interleaved first. Regular Smart Shuffle then applies its bounded same-artist spacing pass. When
-Smart Fades ordering is enabled and Smart Fades is active, the local transition selector orders one
-batch of upcoming items at a time instead and handles their artist adjacency itself, reordering only
-inside that batch. A shuffle orders the first batch inside its recency tiers, and playback orders the
-next one when it gets close.
+interleaved first. Regular Smart Shuffle then applies its bounded same-artist spacing pass. While
+Smart Fades is active, the local transition selector orders one batch of upcoming items at a time
+instead and handles their artist adjacency itself, reordering only inside that batch. A shuffle
+orders the first batch inside its recency tiers, and playback orders the next one when it gets
+close.
 """
 
 from __future__ import annotations
@@ -33,7 +33,6 @@ from music_assistant.controllers.player_queues.constants import (
     CONF_SMART_SHUFFLE_ARTIST_RECENCY,
     CONF_SMART_SHUFFLE_DUPLICATE_GAP,
     CONF_SMART_SHUFFLE_ENABLED,
-    CONF_SMART_SHUFFLE_OPTIMIZE_SMART_FADES,
     CONF_SMART_SHUFFLE_SONG_RECENCY,
     SMART_FADE_ORDERING_BATCH,
     SMART_FADE_ORDERING_LEAD,
@@ -85,28 +84,13 @@ class SmartShuffle:
             == CONF_VALUE_ENABLED
         )
 
-    # Only run this extra ordering when the option is on and Smart Crossfade is active.
-    # Turning it off leaves normal Smart Shuffle alone.
-
-    def is_smart_fade_ordering_enabled(self, queue: PlayerQueue) -> bool:
-        """Return whether Smart Fades-aware ordering should run for this queue."""
-        return bool(
-            queue.smart_fades_active
-            and self.mass.config.get_effective_player_queue_config_value(
-                queue.queue_id,
-                CONF_SMART_SHUFFLE_OPTIMIZE_SMART_FADES,
-                CONF_VALUE_DISABLED,
-            )
-            == CONF_VALUE_ENABLED
-        )
-
     async def arrange(
         self, queue: PlayerQueue, items: list[QueueItem], *, preceding_item: QueueItem | None = None
     ) -> list[QueueItem]:
         """
         Return the items reordered with recency-aware smart shuffle.
 
-        With Smart Fades ordering only the first batch is ordered for its transitions; playback
+        While Smart Fades is active only the first batch is ordered for its transitions; playback
         orders the next batches.
 
         :param queue: The queue being (re)shuffled; its owner scopes the play history.
@@ -116,7 +100,7 @@ class SmartShuffle:
         queue_data = self.queues.queue_data(queue.queue_id)
         windows = self.windows()
         snapshot = await self.mass.music.recency.snapshot(windows, userid=queue_data.userid)
-        if self.is_smart_fade_ordering_enabled(queue):
+        if queue.smart_fades_active:
             arranged = await _arrange_for_smart_fades(
                 self.mass, items, snapshot, windows, preceding_item=preceding_item
             )
@@ -229,7 +213,7 @@ class SmartShuffle:
             queue.shuffle_enabled
             and not queue.is_dynamic
             and self.is_enabled(queue.queue_id)
-            and self.is_smart_fade_ordering_enabled(queue)
+            and queue.smart_fades_active
         )
 
 

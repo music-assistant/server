@@ -1,8 +1,8 @@
 {
   "config_entries": {
-    "live_source_playback_quality": {
+    "playback_method": {
       "disabled_reasons": {
-        "lossless_compressed": "At this level this speaker plays a live source several seconds behind."
+        "track_by_track": "A Sonos speaker reads its next tracks from Music Assistant and moves on to them by itself."
       }
     },
     "show_device_settings": {

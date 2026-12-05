@@ -24,13 +24,16 @@ from music_assistant_models.errors import MusicAssistantError
 
 from music_assistant.constants import (
     CONF_ENTRY_SYNC_ADJUST,
+    CONF_SYNC_ADJUST,
     VERBOSE_LOG_LEVEL,
+    PlaybackMethod,
     PlaybackQuality,
 )
 from music_assistant.helpers.audio import get_mime_type
 from music_assistant.models.player import DeviceInfo, PlayerMedia
-from music_assistant.models.player_protocol import PlayerProtocol
+from music_assistant.models.player_protocol import PlayableFormat, PlayerProtocol
 from music_assistant.models.player_state import POSITION_JUMP_THRESHOLD
+from music_assistant.models.troubleshoot import PROBLEM_OUT_OF_SYNC, TroubleshootProblem
 from music_assistant.providers.sendspin.bridge_manager import evaluate_bridge_of
 
 from .constants import (
@@ -119,14 +122,25 @@ class SqueezelitePlayer(PlayerProtocol):
         # the lower rates only for a player that cannot play 44.1 kHz: every other player
         # keeps getting lower rate sources resampled to 44.1 kHz and up
         sample_rates = SAMPLE_RATES if max_sr >= 44100 else LOW_SAMPLE_RATES
-        self._attr_supported_sample_rates = [
-            (sr, bd) for sr in sample_rates if sr <= max_sr for bd in (16, 24)
-        ]
+        self._sample_rates = tuple(sr for sr in sample_rates if sr <= max_sr)
 
     @property
     def default_playback_quality(self) -> PlaybackQuality:
         """Return the playback quality level to use when the user picked none."""
         return PlaybackQuality.LOSSLESS_UNCOMPRESSED
+
+    @property
+    def playable_formats(self) -> list[PlayableFormat]:
+        """Return WAV, FLAC and MP3 in 16 and 24 bit, up to the highest sample rate of the player."""
+        return [
+            PlayableFormat(codec, self._sample_rates, (16, 24))
+            for codec in (ContentType.WAV, ContentType.FLAC, ContentType.MP3)
+        ]
+
+    @property
+    def declares_supported_sample_rates(self) -> bool:
+        """Return True: the playable formats hold the sample rates the player plays."""
+        return True
 
     @property
     def default_live_source_quality(self) -> PlaybackQuality:
@@ -207,6 +221,10 @@ class SqueezelitePlayer(PlayerProtocol):
             CONF_ENTRY_DISPLAY,
             CONF_ENTRY_VISUALIZATION,
         ]
+
+    async def get_troubleshoot_problems(self) -> list[TroubleshootProblem]:
+        """Return the problems the troubleshooter offers for a player playing through Squeezelite."""
+        return [TroubleshootProblem(PROBLEM_OUT_OF_SYNC, settings={CONF_SYNC_ADJUST: None})]
 
     async def volume_set(self, volume_level: int) -> None:
         """Handle VOLUME_SET command on the player."""
@@ -404,7 +422,12 @@ class SqueezelitePlayer(PlayerProtocol):
         # immediately set this track as the next
         # this prevents race conditions with super short audio clips (on single repeat)
         # https://github.com/music-assistant/hass-music-assistant/issues/2059
-        if queue and queue.repeat_mode == RepeatMode.ONE:
+        # Track by track the queue starts each next track itself, also the repeat.
+        if (
+            queue
+            and queue.repeat_mode == RepeatMode.ONE
+            and self.playback_method is not PlaybackMethod.TRACK_BY_TRACK
+        ):
             self.mass.call_later(
                 0.2,
                 self.client.play_url(

@@ -338,7 +338,7 @@ class TestNativeCurrentMediaPosition:
         )
 
         assert player.current_media is not None
-        assert player.current_media.elapsed_time == 42
+        assert player.current_media.elapsed_time == 42.7
         assert player.current_media.elapsed_time_last_updated == player_anchor
 
     def test_no_position_reports_no_timestamp(self, mock_mass: MagicMock) -> None:
@@ -434,7 +434,7 @@ class TestStreamMetadataPosition:
 
         assert player.current_media is not None
         assert player.current_media.title == "Live Track"
-        assert player.current_media.elapsed_time == 300
+        assert player.current_media.elapsed_time == 300.5
         assert player.current_media.elapsed_time_last_updated == queue_anchor
 
     def test_a_song_duration_without_its_position_reports_no_position(

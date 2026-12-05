@@ -2757,11 +2757,16 @@ stops it again: the player stays paused, and a play after that plays the track o
 The Kitchen speaker is paused 5 s into a track of its queue, which it plays as one flow stream or
 track by track. Whether the stopped speaker reports no stream anymore, or still names the stream
 it stopped and reports its start as its position, the queue stays on that track at 5 s, and play
-plays it on from there.
+plays it on from there. A Voice PE paused 5 s into the second track of its flow stream plays over
+Sendspin and reports over its Home Assistant media player, which flickers to playing at 0 s after
+the pause timeout: the queue stays on the second track at 5 s, and play plays it on from there.
 
 - End-to-end: **possible with** a check of the lab that reads the queue of its paused Sendspin
-  player, in flow mode and track by track.
-- Proven by: `test_queue_paused_by_a_stop.py::test_a_queue_paused_with_a_stop_keeps_its_position`
+  player, in flow mode and track by track; **not possible** for the Voice PE, as the lab has no
+  Home Assistant media player.
+- Proven by:
+  - `test_queue_paused_by_a_stop.py::test_a_queue_paused_with_a_stop_keeps_its_position`
+  - `test_queue_paused_by_a_stop.py::test_a_flow_queue_stopped_in_its_second_track_resumes_that_track`
 
 ### PAUSE-19 · A stop, a clear, other music or an announcement ends the pause of a player that can not pause
 
@@ -2820,6 +2825,18 @@ and shows as paused as a speaker without a pause of its own does; play plays the
   - `tests/providers/sonos/test_player.py::test_a_speaker_stops_on_a_pause_it_could_not_resume`
   - `tests/providers/dlna/test_lifecycle.py::test_a_renderer_set_to_stop_for_a_pause_stops_on_a_pause`
   - `tests/providers/musiccast/test_player.py::test_a_zone_that_plays_from_music_assistant_stops_on_a_pause`
+
+### PAUSE-23 · A playing player stays playing through an announcement until its music is back
+
+A speaker plays a track of its queue with a sleep timer to the end of the track, and an
+announcement plays on it. The speaker takes a second and a half to start the music again after the
+clip. The player and its queue stay playing all along: clients never see them go idle, not for the
+clip and not while the music starts again, and the sleep timer stays set.
+
+- End-to-end: **possible with** a player of the lab that plays an announcement while it plays a
+  track of its queue.
+- Proven by:
+  `test_announcements.py::test_a_player_stays_playing_while_its_music_starts_again_after_an_announcement`
 
 ## A live source that pauses
 

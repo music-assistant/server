@@ -26,6 +26,17 @@
         "stable": "Stable",
         "fast": "Fast (experimental)"
       }
+    },
+    "troubleshoot_problem": {
+      "options": {
+        "tracks_do_not_start": "Tracks do not start, or take long to start"
+      },
+      "option_descriptions": {
+        "tracks_do_not_start": "A track stays silent or fails to play, while other tracks may play fine."
+      }
+    },
+    "troubleshoot_tracks_do_not_start": {
+      "label": "The Fast stream resolver profile is experimental and skips requests that some tracks need to play. Stable is the proven default."
     }
   },
   "errors": {

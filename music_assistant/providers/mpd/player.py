@@ -26,7 +26,7 @@ from music_assistant.constants import (
     CONF_PASSWORD,
     PlaybackQuality,
 )
-from music_assistant.models.player_protocol import PlayerProtocol
+from music_assistant.models.player_protocol import PlayableFormat, PlayerProtocol
 from music_assistant.models.setup_flow import SetupFlowError
 
 from .constants import (
@@ -126,13 +126,10 @@ class MPDPlayer(PlayerProtocol):
         return HEALTHCHECK_POLL_INTERVAL
 
     @property
-    def playback_quality_codecs(self) -> dict[PlaybackQuality, ContentType]:
-        """Return the codec for each playback quality level the player can play."""
+    def playable_formats(self) -> list[PlayableFormat]:
+        """Return the codecs the player plays, WAV and MP3."""
         # FLAC does not work for infinite HTTP streams - MPD cannot probe the header.
-        return {
-            PlaybackQuality.LOSSLESS_UNCOMPRESSED: ContentType.WAV,
-            PlaybackQuality.COMPRESSED: ContentType.MP3,
-        }
+        return [fmt for fmt in super().playable_formats if fmt.codec != ContentType.FLAC]
 
     @property
     def default_playback_quality(self) -> PlaybackQuality:
@@ -179,6 +176,84 @@ class MPDPlayer(PlayerProtocol):
     async def poll(self) -> None:
         """Fetch current MPD state to update elapsed time."""
         await self._fetch_and_sync_state()
+
+    def reconnect(self) -> None:
+        """Schedule a reconnect attempt, deduplicating any pending reconnect tasks."""
+        self.mass.call_later(RECONNECT_DELAY, self._connect, task_id=self._reconnect_task_id)
+
+    # ------------------------------------------------------------------
+    # Player commands
+    # ------------------------------------------------------------------
+
+    async def play_media(self, media: PlayerMedia) -> None:
+        """
+        Send a play command to MPD using the MA stream URL.
+
+        :param media: Details of the media item to play.
+        """
+        if self._client is None:
+            return
+        url = await self.mass.streams.resolve_stream_url(self.protocol_id, media)
+        self.logger.debug("Sending stream URL to MPD: %s", url)
+        async with self._command("play_media"):
+            await self._client.clear()
+            await self._client.add(url)
+            await self._client.play(0)
+        self._attr_current_media = media
+        self._attr_playback_state = PlaybackState.PLAYING
+        self.update_state()
+
+    async def play(self) -> None:
+        """Resume playback."""
+        if self._client is None:
+            return
+        async with self._command("play"):
+            await self._client.pause(0)
+        self._attr_playback_state = PlaybackState.PLAYING
+        self.update_state()
+
+    async def stop(self) -> None:
+        """Stop playback and clear current media."""
+        if self._client is None:
+            return
+        async with self._command("stop"):
+            await self._client.stop()
+        self._attr_playback_state = PlaybackState.IDLE
+        self._attr_current_media = None
+        self.update_state()
+
+    async def pause(self) -> None:
+        """Pause playback."""
+        if self._client is None:
+            return
+        async with self._command("pause"):
+            await self._client.pause(1)
+        self._attr_playback_state = PlaybackState.PAUSED
+        self.update_state()
+
+    async def volume_set(self, volume_level: int) -> None:
+        """
+        Set the player volume.
+
+        :param volume_level: Volume level (0-100).
+        """
+        if self._client is None:
+            return
+        async with self._command("volume_set"):
+            await self._client.setvol(volume_level)
+        self._attr_volume_level = volume_level
+        self.update_state()
+
+    async def seek(self, position: int) -> None:
+        """
+        Seek to a position in the current track.
+
+        :param position: Position in seconds.
+        """
+        if self._client is None:
+            return
+        async with self._command("seek"):
+            await self._client.seekcur(position)
 
     # ------------------------------------------------------------------
     # Connection helpers
@@ -281,10 +356,6 @@ class MPDPlayer(PlayerProtocol):
         self._client = None
         self._idle_client = None
 
-    def reconnect(self) -> None:
-        """Schedule a reconnect attempt, deduplicating any pending reconnect tasks."""
-        self.mass.call_later(RECONNECT_DELAY, self._connect, task_id=self._reconnect_task_id)
-
     def _handle_connection_lost(self, err: Exception) -> None:
         """
         Mark the player unavailable and schedule a reconnect after a connection loss.
@@ -345,11 +416,10 @@ class MPDPlayer(PlayerProtocol):
         if self._idle_client is None:
             return
         try:
-            # MPD's idle command blocks until a subsystem changes, then yields
-            # the subsystem name. We act on player/mixer/playlist changes.
-            async for subsystem in self._idle_client.idle():
-                if subsystem in ("player", "mixer", "playlist"):
-                    await self._fetch_and_sync_state()
+            # MPD's idle command blocks until one of these subsystems changes, then
+            # yields the list of subsystems that changed.
+            async for _changed in self._idle_client.idle(("player", "mixer", "playlist")):
+                await self._fetch_and_sync_state()
         except (MPDError, OSError) as err:
             self._handle_connection_lost(err)
 
@@ -403,77 +473,3 @@ class MPDPlayer(PlayerProtocol):
             self._attr_elapsed_time_last_updated = time.time()
         else:
             self._attr_elapsed_time = 0
-
-    # ------------------------------------------------------------------
-    # Player commands
-    # ------------------------------------------------------------------
-
-    async def play_media(self, media: PlayerMedia) -> None:
-        """
-        Send a play command to MPD using the MA stream URL.
-
-        :param media: Details of the media item to play.
-        """
-        if self._client is None:
-            return
-        url = await self.mass.streams.resolve_stream_url(self.protocol_id, media)
-        self.logger.debug("Sending stream URL to MPD: %s", url)
-        async with self._command("play_media"):
-            await self._client.clear()
-            await self._client.add(url)
-            await self._client.play(0)
-        self._attr_current_media = media
-        self._attr_playback_state = PlaybackState.PLAYING
-        self.update_state()
-
-    async def play(self) -> None:
-        """Resume playback."""
-        if self._client is None:
-            return
-        async with self._command("play"):
-            await self._client.pause(0)
-        self._attr_playback_state = PlaybackState.PLAYING
-        self.update_state()
-
-    async def stop(self) -> None:
-        """Stop playback and clear current media."""
-        if self._client is None:
-            return
-        async with self._command("stop"):
-            await self._client.stop()
-        self._attr_playback_state = PlaybackState.IDLE
-        self._attr_current_media = None
-        self.update_state()
-
-    async def pause(self) -> None:
-        """Pause playback."""
-        if self._client is None:
-            return
-        async with self._command("pause"):
-            await self._client.pause(1)
-        self._attr_playback_state = PlaybackState.PAUSED
-        self.update_state()
-
-    async def volume_set(self, volume_level: int) -> None:
-        """
-        Set the player volume.
-
-        :param volume_level: Volume level (0-100).
-        """
-        if self._client is None:
-            return
-        async with self._command("volume_set"):
-            await self._client.setvol(volume_level)
-        self._attr_volume_level = volume_level
-        self.update_state()
-
-    async def seek(self, position: int) -> None:
-        """
-        Seek to a position in the current track.
-
-        :param position: Position in seconds.
-        """
-        if self._client is None:
-            return
-        async with self._command("seek"):
-            await self._client.seekcur(position)

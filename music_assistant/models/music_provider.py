@@ -1060,19 +1060,49 @@ class MusicProvider(MediaCatalogMixin, RecommendationsMixin, AudioStreamMixin, P
     async def get_track_by_external_id(
         self, external_id: str, external_id_type: ExternalID
     ) -> Track | None:
-        """Retrieve track by external ID (ISRC, MusicBrainz, etc.)."""
+        """
+        Retrieve a track by an external ID (ISRC, MusicBrainz, etc.).
+
+        Return None when the service does not have the track, and raise when it could not
+        answer (rate limit, timeout, outage) so it is asked again. Keep the answer, None
+        included, for a week with use_cache: an ID the service does not have then costs no
+        request the next time.
+
+        :param external_id: The external ID to look up.
+        :param external_id_type: The type of the external ID.
+        """
         raise NotImplementedError
 
     async def get_album_by_external_id(
         self, external_id: str, external_id_type: ExternalID
     ) -> Album | None:
-        """Retrieve album by external ID (MusicBrainz, Discogs, etc.)."""
+        """
+        Retrieve an album by an external ID (barcode/UPC, etc.).
+
+        Return None when the service does not have the album, and raise when it could not
+        answer (rate limit, timeout, outage) so it is asked again. Keep the answer, None
+        included, for a week with use_cache: an ID the service does not have then costs no
+        request the next time.
+
+        :param external_id: The external ID to look up.
+        :param external_id_type: The type of the external ID.
+        """
         raise NotImplementedError
 
     async def get_artist_by_external_id(
         self, external_id: str, external_id_type: ExternalID
     ) -> Artist | None:
-        """Retrieve artist by external ID (MusicBrainz, etc.)."""
+        """
+        Retrieve an artist by an external ID (MusicBrainz, etc.).
+
+        Return None when the service does not have the artist, and raise when it could not
+        answer (rate limit, timeout, outage) so it is asked again. Keep the answer, None
+        included, for a week with use_cache: an ID the service does not have then costs no
+        request the next time.
+
+        :param external_id: The external ID to look up.
+        :param external_id_type: The type of the external ID.
+        """
         raise NotImplementedError
 
     async def get_resume_position(
@@ -2316,10 +2346,18 @@ class MusicProvider(MediaCatalogMixin, RecommendationsMixin, AudioStreamMixin, P
                             prov_map.in_library = True
                         library_item = await self.mass.music.podcasts.add_item_to_library(prov_item)
                         db_id = int(library_item.item_id)
-                    elif self._library_item_needs_update(sync_details, prov_item) or (
+                    elif (
+                        self._library_item_needs_update(sync_details, prov_item)
                         # the genre scan drops any genre link missing from the saved
                         # genres, so new provider genres must be saved to keep their links
-                        not set(prov_item.metadata.genres or ()) <= sync_details.genres
+                        or not set(prov_item.metadata.genres or ()) <= sync_details.genres
+                        # the service's episode count changed
+                        or self.mass.music.podcasts.episode_count_to_store(
+                            sync_details.total_episodes,
+                            prov_item.total_episodes,
+                            sync_details.provider_mappings,
+                        )
+                        != sync_details.total_episodes
                     ):
                         library_item = await self.mass.music.podcasts.update_item_in_library(
                             sync_details.item_id, prov_item

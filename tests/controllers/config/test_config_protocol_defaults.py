@@ -5,7 +5,7 @@ Reproduces music-assistant/support#5685: for a player that streams via an audio
 protocol (e.g. a Sonos player whose audio output is its DLNA protocol), the config
 UI exposes protocol-specific entries as virtual entries keyed
 ``<protocol_id>||protocol||<actual_key>``. Setting such an entry (e.g.
-``flow_mode_sample_rate`` / ``crossfade_different_sample_rates``) to a non-default
+``enable_icy_metadata`` / ``crossfade_different_sample_rates``) to a non-default
 value saved fine, but setting it back to the default did not stick.
 
 The config of the protocol is the canonical store for these values. A redundant
@@ -23,16 +23,14 @@ from music_assistant_models.enums import PlayerFeature, PlayerType, ProtocolRole
 
 from music_assistant.constants import (
     CONF_DEVICE_INFO,
+    CONF_ENABLE_ICY_METADATA,
     CONF_ENABLED,
-    CONF_FLOW_MODE_SAMPLE_RATE,
     CONF_LAST_SEEN,
     CONF_LIVE_SOURCE_PLAYBACK_QUALITY,
     CONF_PLAYER_PROTOCOLS,
     CONF_PLAYERS,
     CONF_PROTOCOL_KEY_SPLITTER,
     CONF_UNDERLYING_PLAYER_ID,
-    FLOW_MODE_SAMPLE_RATE_BIT_PERFECT,
-    FLOW_MODE_SAMPLE_RATE_SMART,
 )
 from music_assistant.mass import MusicAssistant
 from music_assistant.models.player import Player
@@ -45,7 +43,10 @@ NATIVE_ID = "sonos_123"
 CHILD_ID = "dlna_AABBCCDDEEFF"
 AIRPLAY_ID = "ap_AABBCCDDEEFF"
 SENDSPIN_ID = "spb_AABBCCDDEEFF"
-PREFIXED_KEY = f"{CHILD_ID}{CONF_PROTOCOL_KEY_SPLITTER}{CONF_FLOW_MODE_SAMPLE_RATE}"
+PREFIXED_KEY = f"{CHILD_ID}{CONF_PROTOCOL_KEY_SPLITTER}{CONF_ENABLE_ICY_METADATA}"
+# the default value of that protocol entry, and another one it offers
+DEFAULT_VALUE = "disabled"
+OTHER_VALUE = "full"
 
 # PLAY_MEDIA is required for the audio/protocol config entries to be emitted.
 FEATURES = {PlayerFeature.VOLUME_SET, PlayerFeature.PLAY_MEDIA}
@@ -195,45 +196,39 @@ async def test_protocol_prefixed_reset_to_default_sticks(mass_minimal: MusicAssi
     """Resetting a protocol-prefixed value to its default must stick on read-back."""
     _setup_parent_with_protocol_child(mass_minimal)
 
-    # sanity: the virtual prefixed entry is exposed and defaults to "smart"
+    # sanity: the virtual prefixed entry is exposed and defaults to "disabled"
     config = await mass_minimal.config.get_player_config(PARENT_ID)
-    assert config.values[PREFIXED_KEY].value == FLOW_MODE_SAMPLE_RATE_SMART
+    assert config.values[PREFIXED_KEY].value == DEFAULT_VALUE
 
     # set the prefixed value to a non-default, alongside an unrelated parent change
     await mass_minimal.config.save_player_config(
         PARENT_ID,
-        {PREFIXED_KEY: FLOW_MODE_SAMPLE_RATE_BIT_PERFECT, "tts_pre_announce": False},
+        {PREFIXED_KEY: OTHER_VALUE, "tts_pre_announce": False},
     )
     config = await mass_minimal.config.get_player_config(PARENT_ID)
-    assert config.values[PREFIXED_KEY].value == FLOW_MODE_SAMPLE_RATE_BIT_PERFECT
+    assert config.values[PREFIXED_KEY].value == OTHER_VALUE
     # canonical store is the child protocol player; the parent must not carry a copy
-    assert (
-        mass_minimal.config.get_protocol_value(CHILD_ID, CONF_FLOW_MODE_SAMPLE_RATE)
-        == FLOW_MODE_SAMPLE_RATE_BIT_PERFECT
-    )
+    assert mass_minimal.config.get_protocol_value(CHILD_ID, CONF_ENABLE_ICY_METADATA) == OTHER_VALUE
     assert PREFIXED_KEY not in _parent_stored_values(mass_minimal)
 
     # set the prefixed value back to its default: the child keeps it as the user's choice
-    await mass_minimal.config.save_player_config(
-        PARENT_ID, {PREFIXED_KEY: FLOW_MODE_SAMPLE_RATE_SMART}
-    )
+    await mass_minimal.config.save_player_config(PARENT_ID, {PREFIXED_KEY: DEFAULT_VALUE})
 
     assert (
-        mass_minimal.config.get_protocol_value(CHILD_ID, CONF_FLOW_MODE_SAMPLE_RATE)
-        == FLOW_MODE_SAMPLE_RATE_SMART
+        mass_minimal.config.get_protocol_value(CHILD_ID, CONF_ENABLE_ICY_METADATA) == DEFAULT_VALUE
     )
     assert PREFIXED_KEY not in _parent_stored_values(mass_minimal)
     config = await mass_minimal.config.get_player_config(PARENT_ID)
-    assert config.values[PREFIXED_KEY].value == FLOW_MODE_SAMPLE_RATE_SMART
+    assert config.values[PREFIXED_KEY].value == DEFAULT_VALUE
 
     # reset the prefixed value to its default
     await mass_minimal.config.save_player_config(PARENT_ID, {PREFIXED_KEY: None})
 
     # the child drops the value, and the parent retains no shadowing copy
-    assert mass_minimal.config.get_protocol_value(CHILD_ID, CONF_FLOW_MODE_SAMPLE_RATE) is None
+    assert mass_minimal.config.get_protocol_value(CHILD_ID, CONF_ENABLE_ICY_METADATA) is None
     assert PREFIXED_KEY not in _parent_stored_values(mass_minimal)
     config = await mass_minimal.config.get_player_config(PARENT_ID)
-    assert config.values[PREFIXED_KEY].value == FLOW_MODE_SAMPLE_RATE_SMART
+    assert config.values[PREFIXED_KEY].value == DEFAULT_VALUE
 
 
 async def test_stale_prefixed_copy_does_not_shadow_default(mass_minimal: MusicAssistant) -> None:
@@ -247,16 +242,14 @@ async def test_stale_prefixed_copy_does_not_shadow_default(mass_minimal: MusicAs
     _setup_parent_with_protocol_child(mass_minimal)
 
     # simulate a stale copy as written by older versions
-    mass_minimal.config.set(
-        f"{CONF_PLAYERS}/{PARENT_ID}/values/{PREFIXED_KEY}", FLOW_MODE_SAMPLE_RATE_BIT_PERFECT
-    )
+    mass_minimal.config.set(f"{CONF_PLAYERS}/{PARENT_ID}/values/{PREFIXED_KEY}", OTHER_VALUE)
     assert PREFIXED_KEY in _parent_stored_values(mass_minimal)
     # child protocol player is at its default (nothing stored)
-    assert mass_minimal.config.get_protocol_value(CHILD_ID, CONF_FLOW_MODE_SAMPLE_RATE) is None
+    assert mass_minimal.config.get_protocol_value(CHILD_ID, CONF_ENABLE_ICY_METADATA) is None
 
     # read-back must reflect the protocol player's default, not the stale parent copy
     config = await mass_minimal.config.get_player_config(PARENT_ID)
-    assert config.values[PREFIXED_KEY].value == FLOW_MODE_SAMPLE_RATE_SMART
+    assert config.values[PREFIXED_KEY].value == DEFAULT_VALUE
 
 
 async def test_full_form_save_does_not_persist_prefixed_copy_on_parent(
@@ -267,7 +260,7 @@ async def test_full_form_save_does_not_persist_prefixed_copy_on_parent(
 
     await mass_minimal.config.save_player_config(
         PARENT_ID,
-        {PREFIXED_KEY: FLOW_MODE_SAMPLE_RATE_BIT_PERFECT, "tts_pre_announce": False},
+        {PREFIXED_KEY: OTHER_VALUE, "tts_pre_announce": False},
     )
 
     stored = _parent_stored_values(mass_minimal)
@@ -278,10 +271,7 @@ async def test_full_form_save_does_not_persist_prefixed_copy_on_parent(
     own_values = mass_minimal.config.get_protocol_record(NATIVE_ID) or {}
     for values in (stored, own_values.get("values") or {}):
         assert not any(CONF_PROTOCOL_KEY_SPLITTER in key for key in values)
-    assert (
-        mass_minimal.config.get_protocol_value(CHILD_ID, CONF_FLOW_MODE_SAMPLE_RATE)
-        == FLOW_MODE_SAMPLE_RATE_BIT_PERFECT
-    )
+    assert mass_minimal.config.get_protocol_value(CHILD_ID, CONF_ENABLE_ICY_METADATA) == OTHER_VALUE
 
 
 async def test_injected_protocol_entry_resolves_under_origin_provider(
@@ -294,13 +284,13 @@ async def test_injected_protocol_entry_resolves_under_origin_provider(
     config = await mass_minimal.config.get_player_config(PARENT_ID)
     entry = config.values[PREFIXED_KEY]
     assert entry.translation_owner == "provider.dlna"
-    assert entry.translation_key == CONF_FLOW_MODE_SAMPLE_RATE
+    assert entry.translation_key == CONF_ENABLE_ICY_METADATA
 
     # config/players/get_entries (raw entries) path
     entries = await mass_minimal.config.get_player_config_entries(PARENT_ID)
     proto_entry = next(entry for entry in entries if entry.key == PREFIXED_KEY)
     assert proto_entry.translation_owner == "provider.dlna"
-    assert proto_entry.translation_key == CONF_FLOW_MODE_SAMPLE_RATE
+    assert proto_entry.translation_key == CONF_ENABLE_ICY_METADATA
 
 
 async def test_player_entries_resolve_under_their_own_provider(

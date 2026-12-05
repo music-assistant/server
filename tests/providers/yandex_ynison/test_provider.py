@@ -2283,7 +2283,7 @@ class TestPlayerRateSnap:
         player, protocol = attach_mock(
             MockProvider("airplay", mass=registry), "ap_1", player_id="p1"
         )
-        protocol._attr_supported_sample_rates = rates
+        protocol.declared_sample_rates = rates
         player.update_state()
         provider._active_player_id = "p1"
         provider.mass.players.get_player = registry.players.get_player  # type: ignore[method-assign]
@@ -2324,7 +2324,7 @@ class TestPlayerRateSnap:
             player=player,
             role=ProtocolRole.AUDIO,
         )
-        airplay._attr_supported_sample_rates = [(44100, 16), (48000, 24)]
+        airplay.declared_sample_rates = [(44100, 16), (48000, 24)]
         player._active_output_protocol = "ap_2"
         provider._update_normalized_format(hint=self._hint(96000))
         assert provider._normalized_format.sample_rate == 48000
@@ -3354,6 +3354,16 @@ class TestSyncProgress:
         # 30000ms + 2000ms = 32000ms → 32s
         assert provider._stream_metadata.elapsed_time == 32
         assert provider._streaming_progress_ms == 32000
+
+    async def test_progress_keeps_its_fraction(self) -> None:
+        """Progress is published with its fraction of a second."""
+        provider = _make_provider()
+        provider._actual_duration_ms = 200000
+        provider._ynison = _mock_ynison()
+
+        await provider._sync_progress(30250, 0, "player1")
+
+        assert provider._stream_metadata.elapsed_time == 30.25
 
     async def test_no_player_id_skips_trigger(self) -> None:
         """When player_id is None, does not trigger player update."""

@@ -78,7 +78,9 @@ from music_assistant.constants import (
     UNKNOWN_ARTIST,
 )
 from music_assistant.controllers.cache import use_cache
+from music_assistant.controllers.tasks.context import report_current_task_failure
 from music_assistant.helpers.compare import compare_strings
+from music_assistant.helpers.playlists import playlist_block_move_steps
 from music_assistant.helpers.tags import async_parse_tags, clean_mbid
 from music_assistant.helpers.util import parse_title_and_version
 from music_assistant.models.music_provider import MusicProvider
@@ -154,7 +156,7 @@ __all__ = [
 ]
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, Callable, Coroutine
+    from collections.abc import AsyncGenerator, Callable, Coroutine, Sequence
 
     from music_assistant_models.event import MassEvent
     from music_assistant_models.playback_progress_report import MediaItemPlaybackProgressReport
@@ -178,6 +180,10 @@ CHAPTER_PREFIX = "Chapter"
 EPISODE_PREFIX = "Episode"
 PLEX_LOUDNESS_REFERENCE_LUFS = -18.0
 THUMB_PATH_PATTERN = re.compile(r"/library/metadata/[0-9]+/thumb/[0-9]+")
+# every artwork path the provider stores: item thumbnails and playlist or collection composites
+ARTWORK_PATH_PATTERN = re.compile(
+    r"/(?:library/metadata|library/collections|playlists)/[0-9]+/(?:thumb|composite)/[0-9]+"
+)
 
 
 async def setup(
@@ -476,8 +482,10 @@ class PlexProvider(RecommendationPayloadMixin, MusicProvider):
             return PODCAST_FEATURES.copy()
         return self._supported_features.copy()
 
-    async def resolve_image(self, path: str) -> str | bytes:
-        """Return the full image URL including the auth token."""
+    async def resolve_image(self, path: str) -> str | bytes | None:
+        """Return the full image URL including the auth token, or None for non-artwork paths."""
+        if ARTWORK_PATH_PATTERN.fullmatch(path) is None:
+            return None
         return str(self._plex_server.url(path, True))
 
     def accepts_stored_image_path(self, path: str) -> bool:
@@ -1005,11 +1013,15 @@ class PlexProvider(RecommendationPayloadMixin, MusicProvider):
         plex_playlist: PlexPlaylist = await self._get_data(prov_playlist_id, PlexPlaylist)
         if not (playlist_items := await self._run_async(plex_playlist.items)):
             return result
+        plex_position = 0
         async for plex_track in self._load_full_metadata(playlist_items):
+            plex_position += 1
             if (
                 track := await self._parse_or_skip(self._parse_track, plex_track, MediaType.TRACK)
             ) is not None:
-                track.position = len(result) + 1
+                # the place in the Plex playlist, not a count of parsed tracks: the edit
+                # methods address entries by it, so a skipped entry must not shift the rest
+                track.position = plex_position
                 result.append(track)
         return result
 
@@ -1216,6 +1228,85 @@ class PlexProvider(RecommendationPayloadMixin, MusicProvider):
             plex_item.ratingKey,
         )
 
+    async def add_playlist_tracks(self, prov_playlist_id: str, prov_track_ids: list[str]) -> None:
+        """
+        Add tracks to the end of a playlist.
+
+        :param prov_playlist_id: The Plex key of the playlist.
+        :param prov_track_ids: The Plex keys of the tracks, in the order to add them.
+        :raises InvalidDataError: The playlist is a smart playlist, collection or mix.
+        """
+        plex_playlist = await self._get_editable_playlist(prov_playlist_id)
+        if plex_tracks := await self._get_tracks_to_add(prov_track_ids):
+            await self._run_async(plex_playlist.addItems, plex_tracks)
+
+    async def remove_playlist_tracks(
+        self, prov_playlist_id: str, positions_to_remove: tuple[int, ...]
+    ) -> None:
+        """
+        Remove the tracks at the given positions from a playlist.
+
+        :param prov_playlist_id: The Plex key of the playlist.
+        :param positions_to_remove: The positions of the tracks to remove, 1-based.
+        :raises InvalidDataError: A position is outside the playlist, or the playlist is a
+            smart playlist, collection or mix.
+        """
+        plex_playlist, entries = await self._get_editable_playlist_entries(prov_playlist_id)
+        positions = sorted(set(positions_to_remove))
+        if positions and not 1 <= positions[0] <= positions[-1] <= len(entries):
+            msg = f"Position out of range for a playlist of {len(entries)} item(s)"
+            raise InvalidDataError(msg)
+        for position in positions:
+            await self._run_async(
+                self._plex_server.query,
+                f"{plex_playlist.key}/items/{entries[position - 1].playlistItemID}",
+                method=self._plex_server._session.delete,
+            )
+
+    async def move_playlist_track(
+        self, prov_playlist_id: str, from_position: int, to_position: int
+    ) -> None:
+        """
+        Move one track of a playlist to another position.
+
+        :param prov_playlist_id: The Plex key of the playlist.
+        :param from_position: The current position of the track, 1-based.
+        :param to_position: The position the track ends up at after the move, 1-based.
+        :raises InvalidDataError: A position is outside the playlist, or the playlist is a
+            smart playlist, collection or mix.
+        """
+        await self.move_playlist_tracks(prov_playlist_id, [from_position], to_position)
+
+    async def move_playlist_tracks(
+        self, prov_playlist_id: str, positions: Sequence[int], to_position: int | None = None
+    ) -> None:
+        """
+        Move tracks of a playlist as one block to another position.
+
+        :param prov_playlist_id: The Plex key of the playlist.
+        :param positions: The current positions of the tracks, 1-based.
+        :param to_position: The position the block's first track ends up at, 1-based. None
+            moves the tracks to the end of the playlist.
+        :raises InvalidDataError: A position is outside the playlist, the block does not fit,
+            or the playlist is a smart playlist, collection or mix.
+        """
+        plex_playlist, entries = await self._get_editable_playlist_entries(prov_playlist_id)
+        if to_position is None:
+            to_position = len(entries) - len(positions) + 1
+        order = list(entries)
+        for from_position, step_to_position in playlist_block_move_steps(
+            len(entries), positions, to_position
+        ):
+            entry = order.pop(from_position - 1)
+            order.insert(step_to_position - 1, entry)
+            # Plex puts an entry at the top when it is not told what to put it after
+            move_key = f"{plex_playlist.key}/items/{entry.playlistItemID}/move"
+            if step_to_position > 1:
+                move_key += f"?after={order[step_to_position - 2].playlistItemID}"
+            await self._run_async(
+                self._plex_server.query, move_key, method=self._plex_server._session.put
+            )
+
     def _get_library_type(self) -> str:
         """Return the configured library type, defaulting to music."""
         return str(self.get_setup_value(CONF_LIBRARY_TYPE) or LIBRARY_TYPE_MUSIC)
@@ -1421,6 +1512,75 @@ class PlexProvider(RecommendationPayloadMixin, MusicProvider):
                 # this it would still reload each item on the first attribute it lacks
                 full_item._autoReload = False
                 yield full_item
+
+    async def _get_editable_playlist(self, prov_playlist_id: str) -> PlexPlaylist:
+        """
+        Return the Plex playlist with the given id, if its tracks can be edited.
+
+        :param prov_playlist_id: The playlist id on this provider.
+        :raises InvalidDataError: The id is a smart playlist, collection or mix.
+        """
+        if prov_playlist_id.startswith((COLLECTION_ID_PREFIX, MIX_ITEM_PREFIX)):
+            msg = f"Plex playlist {prov_playlist_id} is a collection or mix and can not be edited"
+            raise InvalidDataError(msg)
+        plex_playlist: PlexPlaylist = await self._get_data(prov_playlist_id, PlexPlaylist)
+        if plex_playlist.smart:
+            msg = f"Plex playlist {prov_playlist_id} is a smart playlist and can not be edited"
+            raise InvalidDataError(msg)
+        return plex_playlist
+
+    async def _get_editable_playlist_entries(
+        self, prov_playlist_id: str
+    ) -> tuple[PlexPlaylist, list[PlexTrack]]:
+        """
+        Return an editable Plex playlist with its entries in playlist order.
+
+        The entry at index n is the track get_playlist_tracks lists at position n + 1.
+
+        :param prov_playlist_id: The playlist id on this provider.
+        :raises InvalidDataError: The id is a smart playlist, collection or mix.
+        """
+        plex_playlist = await self._get_editable_playlist(prov_playlist_id)
+        # Edits address an entry by its playlistItemID. A ratingKey names the track, and
+        # plexapi's removeItems and moveItem resolve it to the first entry holding that
+        # track, which is the wrong one when a playlist holds the same track twice.
+        entries = cast("list[PlexTrack]", await self._run_async(plex_playlist.items))
+        return plex_playlist, entries
+
+    async def _get_tracks_to_add(self, prov_track_ids: list[str]) -> list[PlexTrack]:
+        """
+        Return the Plex tracks with the given ids, in the given order.
+
+        An id Plex does not know is left out and reported as a failure of the current task.
+
+        :param prov_track_ids: The Plex keys of the tracks.
+        """
+        rating_keys: dict[str, int] = {}
+        for prov_track_id in prov_track_ids:
+            rating_key = prov_track_id.rsplit("/", 1)[-1]
+            if rating_key.isdecimal():
+                rating_keys[prov_track_id] = int(rating_key)
+        wanted = list(dict.fromkeys(rating_keys.values()))
+        found: dict[int, PlexTrack] = {}
+        for start in range(0, len(wanted), METADATA_BATCH_SIZE):
+            try:
+                plex_tracks = await self._run_async(
+                    self._plex_library.fetchItems,
+                    wanted[start : start + METADATA_BATCH_SIZE],
+                    PlexTrack,
+                )
+            except plexapi.exceptions.NotFound:
+                # Plex answers a request in which no key is known with a 404
+                continue
+            found.update((int(plex_track.ratingKey), plex_track) for plex_track in plex_tracks)
+        result: list[PlexTrack] = []
+        for prov_track_id in prov_track_ids:
+            if (plex_track := found.get(rating_keys.get(prov_track_id, -1))) is None:
+                self.logger.warning("Can't add %s to playlist - item not found", prov_track_id)
+                report_current_task_failure(f"Can't add {prov_track_id} to playlist: not found")
+                continue
+            result.append(plex_track)
+        return result
 
     def _get_item_mapping(self, media_type: MediaType, key: str, name: str) -> ItemMapping:
         """Get item mapping for a given media type, key, and name."""

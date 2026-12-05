@@ -24,7 +24,12 @@ from music_assistant.helpers.upnp import create_didl_metadata
 from music_assistant.models.player import DeviceInfo, Player
 from music_assistant.models.player_protocol import PlayerProtocol
 
-from .constants import COMMAND_REFRESH_DELAYS, PLAYER_CONFIG_ENTRIES
+from .constants import (
+    COMMAND_REFRESH_DELAYS,
+    FILE_START_CHECK_INTERVAL,
+    FILE_START_CHECK_TIMEOUT,
+    PLAYER_CONFIG_ENTRIES,
+)
 
 if TYPE_CHECKING:
     from async_upnp_client.client import UpnpDevice, UpnpService, UpnpStateVariable
@@ -107,6 +112,8 @@ class DLNAPlayer(PlayerProtocol):
         self._position_moved = False
         # a position the device was polled at before this time predates a stop or new media
         self._position_valid_from = 0.0
+        # the check of where a LinkPlay device starts the file it was just handed
+        self._file_start_check: asyncio.Task[None] | None = None
 
         # Track BOOTID in SSDP advertisements for device changes
         self.bootid: int | None = None
@@ -119,6 +126,11 @@ class DLNAPlayer(PlayerProtocol):
         return True
 
     @property
+    def can_seek_in_file(self) -> bool:
+        """Return whether the renderer offers a seek in what it plays now."""
+        return self.device is not None and self.device.can_seek_rel_time
+
+    @property
     def default_playback_quality(self) -> PlaybackQuality:
         """Return the playback quality level to use when the user picked none."""
         return PlaybackQuality.LOSSLESS_UNCOMPRESSED
@@ -126,9 +138,10 @@ class DLNAPlayer(PlayerProtocol):
     @property
     def stops_on_pause(self) -> bool:
         """Return whether a pause stops the renderer, as its user set it to."""
+        # having the Stop action suffices: stop() gets through with stale transport actions too
         return (
             self.device is not None
-            and self.device.can_stop
+            and self.device.has_stop
             and self.get_config_value("replace_pause_with_stop", return_type=bool)
         )
 
@@ -281,6 +294,7 @@ class DLNAPlayer(PlayerProtocol):
     async def stop(self) -> None:
         """Send STOP command to given player."""
         assert self.device is not None  # for type checking
+        self._cancel_file_start_check()
         if self.device.can_stop:
             await self.device.async_stop()
             return
@@ -300,6 +314,7 @@ class DLNAPlayer(PlayerProtocol):
     async def play_media(self, media: PlayerMedia) -> None:
         """Handle PLAY MEDIA on given player."""
         assert self.device is not None  # for type checking
+        self._cancel_file_start_check()
         # always clear queue (by sending stop) first
         if self.device.can_stop:
             await self.stop()
@@ -307,9 +322,8 @@ class DLNAPlayer(PlayerProtocol):
         # into that one when this media ends
         await self._clear_next_media()
         url = await self.provider.mass.streams.resolve_stream_url(self.protocol_id, media)
-        didl_metadata = create_didl_metadata(
-            media, url, self.mass.streams.stream_url_serves_as_file(url)
-        )
+        serves_as_file = self.mass.streams.stream_url_serves_as_file(url)
+        didl_metadata = create_didl_metadata(media, url, serves_as_file)
         title = media.title or media.uri
         # optimistically set the state here to help in case of a player
         # that is slow or failing to report state changes.
@@ -321,6 +335,7 @@ class DLNAPlayer(PlayerProtocol):
         self._attr_playback_state = PlaybackState.PLAYING
         self._attr_elapsed_time = 0
         self._attr_elapsed_time_last_updated = time.time()
+        sent_at = time.time()
         try:
             await self.device.async_set_transport_uri(url, title, didl_metadata)
             await self.device.async_wait_for_can_play(10)
@@ -328,12 +343,19 @@ class DLNAPlayer(PlayerProtocol):
         except Exception:
             self._attr_playback_state = prev_state
             raise
+        if serves_as_file and self._runs_linkplay_firmware():
+            self._file_start_check = self.mass.create_task(
+                self._check_file_start(url, title, didl_metadata, sent_at)
+            )
         self.update_state()
 
     @catch_request_errors
     async def enqueue_next_media(self, media: PlayerMedia) -> None:
         """Handle enqueuing of the next queue item on the player."""
         assert self.device is not None  # for type checking
+        if (check := self._file_start_check) is not None and not check.done():
+            # a second handover of the current file must not come after the next track
+            await asyncio.wait([check])
         url = await self.provider.mass.streams.resolve_stream_url(self.protocol_id, media)
         didl_metadata = create_didl_metadata(
             media, url, self.mass.streams.stream_url_serves_as_file(url)
@@ -476,6 +498,7 @@ class DLNAPlayer(PlayerProtocol):
     async def on_detach(self) -> None:
         """Handle logic when the protocol is detached from its player."""
         await super().on_detach()
+        self._cancel_file_start_check()
         await self._device_disconnect()
 
     async def _device_connect(self) -> None:
@@ -612,9 +635,9 @@ class DLNAPlayer(PlayerProtocol):
         # Passive speakers (like stereo pair satellites) don't have play capability
         if self.device.has_play_media:
             supported_features.add(PlayerFeature.PLAY_MEDIA)
-            # a renderer without the action to set its next track plays a queue in flow mode.
-            # One that lists it may still refuse it or stop at the end of a track: the queue
-            # then starts the next track on it (see end_of_item_advance_delay)
+            # a renderer without the action to set its next track plays a queue in flow mode
+            # by default. One that lists it may still refuse it or stop at the end of a track:
+            # the queue then starts the next track on it (see end_of_item_advance_delay)
             if self.device.has_next_transport_uri:
                 supported_features.add(PlayerFeature.ENQUEUE)
                 supported_features.add(PlayerFeature.GAPLESS_PLAYBACK)
@@ -648,6 +671,14 @@ class DLNAPlayer(PlayerProtocol):
             "RaumfeldGenerator" in service.service_type
             for service in self.device.profile_device.root_device.all_services
         )
+
+    def _runs_linkplay_firmware(self) -> bool:
+        """Check if the renderer runs LinkPlay firmware (e.g. WiiM or Audio Pro)."""
+        if not self.device:
+            return False
+        manufacturer = (self.device.manufacturer or "").lower()
+        # WiiM and most other LinkPlay based devices report "Linkplay Technology Inc."
+        return "linkplay" in manufacturer or "audio pro" in manufacturer
 
     async def _is_sonos_passive_speaker(self) -> bool:
         """
@@ -749,6 +780,9 @@ class DLNAPlayer(PlayerProtocol):
             and position_updated_at is not None
             and position_updated_at.timestamp() < self._position_valid_from
         ):
+            media_position = None
+        if (check := self._file_start_check) is not None and not check.done():
+            # a device can report a new file at an old seek target until its start is checked
             media_position = None
         if media_position is not None and not self._position_moved:
             # some renderers (e.g. LinkPlay) keep reporting 00:00:00 while they play, which
@@ -899,3 +933,71 @@ class DLNAPlayer(PlayerProtocol):
             await self.device.async_set_next_transport_uri("", "", "")
         except UpnpError as err:
             self.logger.debug("%s did not clear its next track: %s", self.display_name, err)
+
+    async def _check_file_start(self, url: str, title: str, metadata: str, sent_at: float) -> None:
+        """
+        Hand a LinkPlay device its file again when it does not load it at its first byte.
+
+        :param url: The URL of the file the device was handed.
+        :param title: The title the file was handed with.
+        :param metadata: The DIDL-Lite metadata the file was handed with.
+        :param sent_at: The time the file was handed over.
+        """
+        position = await self._read_file_start(url, sent_at)
+        if position is None or (device := self.device) is None:
+            return
+        # The firmware loads a new file where an earlier seek on the device went, and drops
+        # it when that is past its end. It does so once, so a second handover starts right.
+        self.logger.debug(
+            "%s loads its new file at %s s, handing it over again", self.display_name, position
+        )
+        # the position read so far is that of the first handover
+        self._first_position = None
+        self._position_moved = False
+        self._position_valid_from = time.time()
+        self._attr_elapsed_time = 0
+        self._attr_elapsed_time_last_updated = time.time()
+        try:
+            await device.async_set_transport_uri(url, title, metadata)
+            await device.async_wait_for_can_play(10)
+            await device.async_play()
+        except UpnpError as err:
+            self.logger.warning("%s did not take its file again: %s", self.display_name, err)
+        self.update_state()
+
+    async def _read_file_start(self, url: str, sent_at: float) -> int | None:
+        """
+        Read where a device starts a file until it plays it.
+
+        :param url: The URL of the file the device was handed.
+        :param sent_at: The time the file was handed over.
+        :return: The position the device loads the file at, None when it starts at the beginning
+            or no longer has the file.
+        """
+        while (device := self.device) is not None:
+            try:
+                await device._async_poll_state_variables(
+                    "AVT", ["GetTransportInfo", "GetPositionInfo"], InstanceID=0
+                )
+            except UpnpError as err:
+                self.logger.debug("%s did not report its position: %s", self.display_name, err)
+                return None
+            if device.current_track_uri != url:
+                return None
+            position = device.media_position
+            # a file the device has yet to load is reported as being at its end
+            if position is not None and position != device.media_duration:
+                if position > time.time() - sent_at:
+                    return position
+                if device.transport_state == TransportState.PLAYING:
+                    return None
+            if time.time() - sent_at > FILE_START_CHECK_TIMEOUT:
+                return None
+            await asyncio.sleep(FILE_START_CHECK_INTERVAL)
+        return None
+
+    def _cancel_file_start_check(self) -> None:
+        """Call off the check of where a LinkPlay device starts its file."""
+        if (check := self._file_start_check) is not None:
+            self._file_start_check = None
+            check.cancel()

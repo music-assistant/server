@@ -351,6 +351,15 @@ class SoloistBackend(SpotifyConnectBackend):
             extra_input_args=["-readrate", "1", "-readrate_initial_burst", "0.5"],
         )
 
+    async def discard_unread_audio(self) -> None:
+        """Empty the capture sink's FIFO of the audio left from before this stream."""
+        sink = self._sink
+        server = self._server
+        if sink is None or server is None or self._sink_generation != server.generation:
+            return
+        if discarded := await sink.discard_unread_audio():
+            self.logger.debug("Discarded %d unread bytes from the capture sink", discarded)
+
     def get_audio_reader(self) -> AudioChunkReader | None:
         """Return None: the audio is delivered through the NAMED_PIPE stream source."""
         return None
@@ -954,7 +963,7 @@ class SoloistBackend(SpotifyConnectBackend):
             return self._make_event(BackendEventType.METADATA, metadata=_entity_metadata(data.item))
         if isinstance(data, SoloistPositionSync):
             return self._make_event(
-                BackendEventType.POSITION, position=data.position.position_ms // 1000
+                BackendEventType.POSITION, position=data.position.position_ms / 1000
             )
         if isinstance(data, SoloistErrorMessage):
             return self._make_event(BackendEventType.ERROR, error=data.message)
@@ -1014,7 +1023,7 @@ def _entity_metadata(item: SoloistEntity) -> BackendTrackMetadata:
         artist=_creator_name(decorations.get("creators")),
         album=_nested_entity_name(decorations.get("parent")),
         image_url=_cover_url(decorations),
-        duration=int(duration_ms) // 1000 if isinstance(duration_ms, int | float) else None,
+        duration=duration_ms / 1000 if isinstance(duration_ms, int | float) else None,
     )
 
 

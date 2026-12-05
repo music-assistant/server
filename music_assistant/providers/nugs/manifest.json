@@ -4,7 +4,7 @@
   "stage": "stable",
   "name": "Nugs.net",
   "description": "Stream official live concert audio & video — new shows added regularly to a rich archive.",
-  "codeowners": ["@brian10048"],
+  "codeowners": ["@brian10048", "@jonesy827"],
   "provides": ["artist", "album", "track", "playlist"],
   "requirements": [],
   "documentation": "https://music-assistant.io/music-providers/nugs/",

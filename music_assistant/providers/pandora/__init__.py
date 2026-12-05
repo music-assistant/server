@@ -16,7 +16,8 @@ if TYPE_CHECKING:
     from music_assistant.models import ProviderInstanceType
 
 # Supported Features - stations are exposed as dynamic radio stations; a like or dislike on a
-# station track is sent to Pandora as thumbs up/down
+# station track is sent to Pandora as thumbs up/down; search covers Pandora's catalogue too when
+# the account can play on demand
 SUPPORTED_FEATURES = {
     ProviderFeature.BROWSE,
     ProviderFeature.SEARCH,

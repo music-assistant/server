@@ -100,6 +100,7 @@ class StateSyncMapper:
             player._attr_active_source = player.protocol_id
         else:
             player._attr_active_source = speaker_attrs.source
+            player._attr_current_media = None
 
         new_sources: list[PlayerSource] = []
         for source_name in speaker_attrs.source_list:

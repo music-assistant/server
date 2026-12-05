@@ -15,6 +15,7 @@ from music_assistant_models.queue_item import QueueItem
 from music_assistant_models.streamdetails import StreamDetails
 
 from music_assistant.controllers.streams.audio import StreamsAudio
+from music_assistant.controllers.streams.errors import RadioStreamRefusedError
 from tests.common import set_music_source_access
 
 PLS_BODY = b"[playlist]\nNumberOfEntries=1\nFile1=http://radio.example.com/stream\n"
@@ -319,3 +320,21 @@ async def test_resumed_station_keeps_its_stored_details_when_the_check_fails(
     assert result is stored
     assert result.stream_type == StreamType.HTTP
     assert result.path == _RADIO_URL
+
+
+@pytest.mark.asyncio
+async def test_refusal_is_reported_when_resolving(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A station refusing the connection passes its answer on, not bad data."""
+    audio = _streams_audio()
+    ctx = _FakeConnCtx({})
+    ctx._resp.raise_for_status.side_effect = aiohttp.ClientResponseError(
+        MagicMock(), (), status=403, message="Too many clients connected"
+    )
+    monkeypatch.setattr(audio, "_connect_radio_stream", lambda *_a, **_k: ctx)
+
+    with pytest.raises(RadioStreamRefusedError) as exc_info:
+        await audio.resolve_radio_stream("http://radio.example.com/stream")
+
+    assert exc_info.value.translation_args == ["403 Too many clients connected"]
+
+    cast("AsyncMock", audio.mass.cache.set).assert_not_awaited()

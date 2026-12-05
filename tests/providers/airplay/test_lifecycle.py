@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import logging
 import socket
 from typing import TYPE_CHECKING, cast
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -26,6 +28,7 @@ from music_assistant.providers.airplay.constants import (
     RAOP_DISCOVERY_TYPE,
 )
 from music_assistant.providers.airplay.control_player import AirPlayControlPlayer
+from music_assistant.providers.airplay.helpers import ReceiverInfo
 from music_assistant.providers.airplay.player import AirPlayPlayer, GenericAirPlayPlayer
 from music_assistant.providers.airplay.provider import AirPlayProvider
 from music_assistant.providers.airplay.stream import AirPlayStream
@@ -314,6 +317,208 @@ async def test_an_apple_device_taken_off_its_player_connects_its_controls_again(
 
         assert _player_of(protocol).player_id == new_player_id != old_player_id
         connect.assert_awaited()
+
+
+# Devices that answer for the host name of the receiver as well (ids and addresses made up).
+OTHER_DEVICE_ID = "00:11:22:33:44:99"
+OTHER_ADDRESS = "192.168.1.11"
+SECOND_OTHER_DEVICE_ID = "00:11:22:33:44:98"
+NEW_ADDRESS = "192.168.1.52"
+THIRD_ADDRESS = "192.168.1.53"
+PROBE = "music_assistant.providers.airplay.player.probe_receiver_info"
+ALAC_44100_24 = 1 << 19
+ALAC_48000_24 = 1 << 21
+
+
+def _resolving_to(*addresses: str) -> AsyncServiceInfo:
+    """Return the record of the receiver, its host name resolving to the addresses, newest first."""
+    info = _service()
+    info.addresses = [socket.inet_aton(address) for address in addresses]
+    return info
+
+
+def _probe(
+    answers: dict[str, ReceiverInfo], held: dict[str, asyncio.Event] | None = None
+) -> AsyncMock:
+    """
+    Return an /info probe that gets the given answer at each address.
+
+    :param answers: What the device at each address says about itself.
+    :param held: Addresses whose answer waits for an event.
+    """
+
+    async def probe(_mass: object, host: str, _port: int) -> ReceiverInfo:
+        if held and host in held:
+            await held[host].wait()
+        return answers[host]
+
+    return AsyncMock(side_effect=probe)
+
+
+@pytest.mark.parametrize(
+    ("answer", "expected_address"),
+    [
+        (ReceiverInfo(OTHER_DEVICE_ID, ALAC_48000_24), ADDRESS),
+        (ReceiverInfo(DEVICE_ID), NEW_ADDRESS),
+        # a refused request (as Apple devices answer) or no answer at all
+        (ReceiverInfo(), NEW_ADDRESS),
+        (ReceiverInfo(audio_formats=ALAC_48000_24), NEW_ADDRESS),
+    ],
+    ids=["another device", "the device itself", "refused or no answer", "no device id"],
+)
+async def test_a_new_address_is_taken_unless_another_device_answers_there(
+    scenario: Scenario,
+    provider: AirPlayProvider,
+    answer: ReceiverInfo,
+    expected_address: str,
+) -> None:
+    """A record with a new address moves the player there, unless another device answers."""
+    protocol = await _announce(scenario, provider, _service())
+
+    with patch(PROBE, _probe({NEW_ADDRESS: answer})) as probe:
+        await _announce(scenario, provider, _resolving_to(NEW_ADDRESS))
+
+    assert protocol is not None
+    assert protocol.address == expected_address
+    assert (IdentifierType.IP_ADDRESS, expected_address) in protocol.identifiers
+    probe.assert_awaited_once_with(scenario.mass, NEW_ADDRESS, 7000)
+
+
+async def test_the_first_address_where_the_device_answers_as_itself_is_taken(
+    scenario: Scenario, provider: AirPlayProvider
+) -> None:
+    """Another device on the preferred address of a record is passed over for the next one."""
+    protocol = await _announce(scenario, provider, _service())
+    answers = {
+        OTHER_ADDRESS: ReceiverInfo(OTHER_DEVICE_ID),
+        NEW_ADDRESS: ReceiverInfo(DEVICE_ID),
+    }
+
+    with patch(PROBE, _probe(answers)):
+        await _announce(scenario, provider, _resolving_to(OTHER_ADDRESS, NEW_ADDRESS))
+
+    assert protocol is not None
+    assert protocol.address == NEW_ADDRESS
+
+
+async def test_the_address_is_kept_when_another_device_answers_at_every_new_one(
+    scenario: Scenario, provider: AirPlayProvider, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The player stays where it is and says which devices answer at the addresses it skipped."""
+    protocol = await _announce(scenario, provider, _service())
+    caplog.set_level(logging.DEBUG, logger=provider.logger.name)
+    answers = {
+        NEW_ADDRESS: ReceiverInfo(OTHER_DEVICE_ID),
+        OTHER_ADDRESS: ReceiverInfo(SECOND_OTHER_DEVICE_ID),
+    }
+
+    with patch(PROBE, _probe(answers)):
+        await _announce(scenario, provider, _resolving_to(NEW_ADDRESS, OTHER_ADDRESS))
+
+    assert protocol is not None
+    assert protocol.address == ADDRESS
+    assert [message for message in caplog.messages if message.startswith("Not using")] == [
+        f"Not using {NEW_ADDRESS} for {protocol.display_name}: "
+        f"another device answers there ({OTHER_DEVICE_ID})",
+        f"Not using {OTHER_ADDRESS} for {protocol.display_name}: "
+        f"another device answers there ({SECOND_OTHER_DEVICE_ID})",
+    ]
+
+
+async def test_a_record_back_on_the_current_address_stops_a_pending_check(
+    scenario: Scenario, provider: AirPlayProvider
+) -> None:
+    """A check for an earlier record never moves the player once a record names its address."""
+    protocol = await _announce(scenario, provider, _service())
+    answered = asyncio.Event()
+    # the new address would be taken: the device there does not say who it is
+    answers = {NEW_ADDRESS: ReceiverInfo(), ADDRESS: ReceiverInfo(DEVICE_ID)}
+
+    with patch(PROBE, _probe(answers, held={NEW_ADDRESS: answered})):
+        await _announce(scenario, provider, _resolving_to(NEW_ADDRESS, ADDRESS))
+        await _announce(scenario, provider, _resolving_to(ADDRESS, NEW_ADDRESS))
+        answered.set()
+        await scenario.settle()
+
+    assert protocol is not None
+    assert protocol.address == ADDRESS
+
+
+async def test_the_latest_record_decides_the_address(
+    scenario: Scenario, provider: AirPlayProvider
+) -> None:
+    """A newer record with another address replaces the check of the record before it."""
+    protocol = await _announce(scenario, provider, _service())
+    answered = asyncio.Event()
+    answers = {NEW_ADDRESS: ReceiverInfo(), THIRD_ADDRESS: ReceiverInfo(DEVICE_ID)}
+
+    with patch(PROBE, _probe(answers, held={NEW_ADDRESS: answered})):
+        await _announce(scenario, provider, _resolving_to(NEW_ADDRESS))
+        await _announce(scenario, provider, _resolving_to(THIRD_ADDRESS))
+        answered.set()
+        await scenario.settle()
+
+    assert protocol is not None
+    assert protocol.address == THIRD_ADDRESS
+
+
+async def test_a_new_receiver_moves_to_where_it_answers_as_itself_and_learns_its_formats(
+    scenario: Scenario, provider: AirPlayProvider
+) -> None:
+    """
+    A new player is registered on the preferred address without waiting for an answer.
+
+    It then moves to the first address where its own device answers, and takes the audio
+    formats from that answer, not from the one of the other device.
+    """
+    answered = asyncio.Event()
+    answers = {
+        OTHER_ADDRESS: ReceiverInfo(OTHER_DEVICE_ID, ALAC_48000_24),
+        ADDRESS: ReceiverInfo(DEVICE_ID, ALAC_44100_24),
+    }
+
+    with patch(PROBE, _probe(answers, held={OTHER_ADDRESS: answered})):
+        protocol = await _announce(scenario, provider, _resolving_to(OTHER_ADDRESS, ADDRESS))
+        assert protocol is not None
+        assert protocol.address == OTHER_ADDRESS
+        answered.set()
+        await scenario.settle()
+
+    assert protocol.address == ADDRESS
+    assert protocol.advertised_audio_formats == ALAC_44100_24
+
+
+async def test_a_new_receiver_takes_no_formats_from_another_device(
+    scenario: Scenario, provider: AirPlayProvider
+) -> None:
+    """Where only another device answers, the new player keeps its address and learns nothing."""
+    with patch(PROBE, _probe({OTHER_ADDRESS: ReceiverInfo(OTHER_DEVICE_ID, ALAC_48000_24)})):
+        protocol = await _announce(scenario, provider, _resolving_to(OTHER_ADDRESS))
+
+    assert protocol is not None
+    assert protocol.address == OTHER_ADDRESS
+    assert protocol.advertised_audio_formats == 0
+
+
+async def test_a_record_that_confirms_the_address_does_not_stop_the_check_of_a_new_receiver(
+    scenario: Scenario, provider: AirPlayProvider
+) -> None:
+    """The other record of the device, arriving during the check of a new player, keeps it."""
+    answered = asyncio.Event()
+    answers = {
+        OTHER_ADDRESS: ReceiverInfo(OTHER_DEVICE_ID, ALAC_48000_24),
+        ADDRESS: ReceiverInfo(DEVICE_ID, ALAC_44100_24),
+    }
+
+    with patch(PROBE, _probe(answers, held={OTHER_ADDRESS: answered})):
+        protocol = await _announce(scenario, provider, _resolving_to(OTHER_ADDRESS, ADDRESS))
+        await _announce(scenario, provider, _resolving_to(OTHER_ADDRESS, ADDRESS))
+        answered.set()
+        await scenario.settle()
+
+    assert protocol is not None
+    assert protocol.address == ADDRESS
+    assert protocol.advertised_audio_formats == ALAC_44100_24
 
 
 # A home theater set: an Apple TV with a HomePod (or a stereo pair of them) as its speakers,

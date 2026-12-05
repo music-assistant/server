@@ -182,11 +182,10 @@ def parse_track(
     track.metadata.explicit = track_obj["explicit"]
     if "preview_url" in track_obj:
         track.metadata.preview = track_obj["preview_url"]
-    if "album" in track_obj:
-        track.album = parse_album(track_obj["album"], provider)
-        track.metadata.images = parse_images(
-            track_obj["album"].get("images", []), provider.instance_id
-        )
+    # Spotify can send a placeholder album without an id
+    if (album_obj := track_obj.get("album")) and album_obj.get("id"):
+        track.album = parse_album(album_obj, provider)
+        track.metadata.images = parse_images(album_obj.get("images", []), provider.instance_id)
     if track_obj.get("copyright"):
         track.metadata.copyright = track_obj["copyright"]
     if track_obj.get("explicit"):

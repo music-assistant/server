@@ -64,9 +64,11 @@ from music_assistant.controllers.streams.constants import PacingProfile
 from music_assistant.helpers.audio import get_mime_type
 from music_assistant.mass import MusicAssistant
 from music_assistant.models.player import Player
+from music_assistant.models.player_protocol import Delivery, PlayableFormat, PlayerProtocol
 from music_assistant.providers.universal_group.constants import UGP_STREAM_CODECS
 from music_assistant.providers.universal_group.player import UniversalGroupPlayer
 from tests.common import (
+    MockProtocol,
     MockProvider,
     attach_mock,
     make_player_state,
@@ -1483,7 +1485,11 @@ class TestMemberCodec:
         _set_playback_quality(member, PlaybackQuality.LOSSLESS_UNCOMPRESSED)
         ugp.stream = MagicMock(done=False, session_id="session-1")
         # the member plays this start through another protocol, set to the compressed level
-        linked_protocol = MagicMock(output_codec=ContentType.MP3)
+        linked_protocol = MagicMock(output_codec=ContentType.MP3, playable_formats=[])
+        linked_protocol.deliveries_for = partial(PlayerProtocol.deliveries_for, linked_protocol)
+        linked_protocol.deliverable_codec = partial(
+            PlayerProtocol.deliverable_codec, linked_protocol
+        )
 
         url = ugp.get_shared_stream_url(ugp._member_media(member), linked_protocol)
 
@@ -1493,6 +1499,29 @@ class TestMemberCodec:
         assert ugp.get_shared_stream_url(ugp._member_media(member), own_protocol) == (
             f"http://test/ugp/{GROUP_PROTOCOL_ID}.wav?player_id=m1"
         )
+
+    def test_a_protocol_that_takes_its_codec_only_as_hls_gets_the_stream_uncompressed(
+        self,
+    ) -> None:
+        """The stream of the group is one response without a length, which HLS is not."""
+        mass = _make_mock_mass()
+        ugp = _make_ugp(mass)
+        member = _make_member(mass, "m1")
+        _set_playback_quality(member, PlaybackQuality.LOSSLESS_COMPRESSED)
+        ugp.stream = MagicMock(done=False, session_id="session-1")
+        protocol = member.resolve_output_protocol()
+        assert protocol is not None
+        playable = [
+            PlayableFormat(ContentType.WAV, (44100,), (16,)),
+            PlayableFormat(ContentType.FLAC, (44100,), (16,), (Delivery.HLS,)),
+        ]
+
+        with patch.object(
+            type(protocol), "playable_formats", new_callable=PropertyMock, return_value=playable
+        ):
+            url = ugp.get_shared_stream_url(ugp._member_media(member), protocol)
+
+        assert url == f"http://test/ugp/{GROUP_PROTOCOL_ID}.wav?player_id=m1"
 
     def test_a_protocol_in_a_codec_the_group_does_not_serve_gets_mp3(self) -> None:
         """A codec without a route of the group, such as ALAC, keeps the url that asks MP3."""
@@ -1589,6 +1618,120 @@ class TestSharedStreamPlays:
         assert ugp.plays_shared_stream(replace(media, uri=other_group)) is False
 
 
+class TestTakenOverMember:
+    """A member that another app took over is let go, and the group plays on without it."""
+
+    @staticmethod
+    def _playing_group(
+        *states: PlaybackState,
+    ) -> tuple[MagicMock, UniversalGroupPlayer, list[Player]]:
+        """
+        Return a group that plays its stream to the members m1, m2, ..., as they play it.
+
+        :param states: The playback state of each member.
+        """
+        mass = _make_mock_mass()
+        # the members of the group, as its player publishes them
+        mass.players.iter_group_members = partial(PlayerController.iter_group_members, mass.players)
+        member_ids = [f"m{index}" for index in range(1, len(states) + 1)]
+        ugp = _make_ugp(mass, members=member_ids)
+        ugp._attr_static_group_members = member_ids.copy()
+        ugp._attr_group_members = member_ids.copy()
+        members = [
+            _make_member(mass, member_id, playback_state=state, active_group=GROUP_PLAYER_ID)
+            for member_id, state in zip(member_ids, states, strict=True)
+        ]
+        ugp.stream = MagicMock(done=False, session_id="session-1", stop=AsyncMock())
+        ugp._attr_playback_state = PlaybackState.PLAYING
+        ugp.update_state()
+        return mass, ugp, members
+
+    async def test_the_group_plays_on_without_the_member(self) -> None:
+        """The member is free at once, and nothing is sent to it, also not by the group's stop."""
+        mass, ugp, (taken_over, other) = self._playing_group(
+            PlaybackState.PLAYING, PlaybackState.PLAYING
+        )
+        media = ugp._member_media(taken_over)
+        taken_over.set_active_mass_source(GROUP_PLAYER_ID)
+
+        ugp.leave_shared_stream(media)
+
+        assert ugp.player is not None
+        assert ugp.player.group_members == ["m2"]
+        # the member no longer shows the group as what it plays
+        assert taken_over._active_mass_source is None
+        assert ugp._stream_members() == [other]
+        assert ugp.plays_shared_stream(media) is False
+        assert ugp._attr_playback_state == PlaybackState.PLAYING
+        assert ugp._idle_grace_task is None
+        # the players controller refreshes a member its group player no longer publishes
+        taken_over.refresh_state()
+        assert taken_over.active_group is None
+        mass.players._handle_cmd_stop.assert_not_called()
+        mass.players._handle_play_media.assert_not_called()
+
+        await ugp.stop()
+
+        mass.players._handle_cmd_stop.assert_awaited_once_with("m2")
+
+    async def test_the_group_is_idle_once_its_only_playing_member_was_taken_over(self) -> None:
+        """The group no longer plays by the member, and ends its stream after the idle grace."""
+        _, ugp, (taken_over, _) = self._playing_group(PlaybackState.PLAYING, PlaybackState.IDLE)
+
+        ugp.leave_shared_stream(ugp._member_media(taken_over))
+
+        assert ugp._attr_playback_state == PlaybackState.IDLE
+        assert ugp._idle_grace_task is not None
+        ugp._cancel_idle_grace_timer()
+
+    @pytest.mark.parametrize("media_of", ["older_session", "other_group", "stopped_group"])
+    async def test_media_of_another_stream_changes_nothing(self, media_of: str) -> None:
+        """
+        The member is let go only for the stream the group plays now.
+
+        :param media_of: What the media the member names belongs to.
+        """
+        _, ugp, (taken_over, _) = self._playing_group(PlaybackState.PLAYING, PlaybackState.IDLE)
+        media = ugp._member_media(taken_over)
+        if media_of == "older_session":
+            media = replace(media, queue_session_id="session-0")
+        elif media_of == "other_group":
+            media = replace(
+                media, uri=media.uri.replace(f"/ugp/{GROUP_PROTOCOL_ID}.", "/ugp/ugp_other.")
+            )
+        else:
+            await ugp.stop()
+        state_before = ugp._attr_playback_state
+
+        ugp.leave_shared_stream(media)
+
+        assert ugp._attr_group_members == ["m1", "m2"]
+        assert ugp._attr_playback_state == state_before
+        assert ugp._idle_grace_task is None
+
+    async def test_the_next_play_takes_the_member_back(self) -> None:
+        """The next play stops what the member plays meanwhile, and hands it the stream again."""
+        mass, ugp, (taken_over, _) = self._playing_group(
+            PlaybackState.PLAYING, PlaybackState.PLAYING
+        )
+        ugp.leave_shared_stream(ugp._member_media(taken_over))
+        # what took the member over still plays on it
+        taken_over.state.playback_state = PlaybackState.PLAYING
+        taken_over.state.active_group = None
+        taken_over.state.active_source = "other_app"
+
+        await ugp.play_media(
+            PlayerMedia(uri="track://x", media_type=MediaType.TRACK, source_id="src")
+        )
+
+        assert ugp._attr_group_members == ["m1", "m2"]
+        mass.players._handle_cmd_stop.assert_awaited_once_with("m1")
+        assert {call.args[0] for call in mass.players._handle_play_media.await_args_list} == {
+            "m1",
+            "m2",
+        }
+
+
 class TestMemberStream:
     """The stream a member fetches is processed for the protocol that renders it."""
 
@@ -1601,8 +1744,8 @@ class TestMemberStream:
         ugp = _make_ugp(mass, members=["m1"])
         member = _make_member(mass, "m1")
         protocol = member.resolve_output_protocol()
-        assert protocol is not None
-        protocol._attr_supported_sample_rates = [(48000, 24)]
+        assert isinstance(protocol, MockProtocol)
+        protocol.declared_sample_rates = [(48000, 24)]
 
         output_format, headers = await _serve_member(
             mass, ugp, f"/ugp/{GROUP_PROTOCOL_ID}.{codec.value}?player_id=m1"

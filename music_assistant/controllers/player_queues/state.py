@@ -125,6 +125,10 @@ class PlayerQueueData:
     # queue_item_id of the last upcoming item placed by Smart Fades ordering; playback orders the
     # next batch behind it
     fade_ordered_until: str | None = None
+    # queue_item_ids a "play next" placed right behind what the player holds; what an add mixes in,
+    # or a dynamic queue rebuilds, goes behind those still upcoming. May name items that went or
+    # played
+    play_next_item_ids: set[str] = field(default_factory=set)
     # queue_item_id whose audio the player last started fetching. Unlike index_in_buffer,
     # which the crossfade preload raises to a track the player was never given, this only
     # moves when audio actually goes out
@@ -150,6 +154,9 @@ class PlayerQueueData:
     # the significant part of the state last written to cache (volatile playback-progress fields
     # stripped); lets the debounced saver skip a redundant write when nothing meaningful changed
     last_saved_state: dict[str, Any] | None = None
+    # the position an announcement that stopped the queue holds it at, until the queue plays
+    # again or the announcement is over
+    announcement_position: float | None = None
 
     def to_cache(self) -> dict[str, Any]:
         """
@@ -169,8 +176,12 @@ class PlayerQueueData:
             "last_locked_index",
             "smart_fades_active",
             "smart_shuffle_active",
+            "crossfade_available",
         ):
             queue.pop(key, None)
+        # the hold of an announcement ends with the restart, so it is not worth a cache write
+        if isinstance(extra_attributes := queue.get("extra_attributes"), dict):
+            extra_attributes.pop(ATTR_ANNOUNCEMENT_IN_PROGRESS, None)
         return {
             "cache_format_version": CACHE_FORMAT_VERSION,
             "queue": queue,
@@ -231,7 +242,7 @@ class PlayerQueueData:
         queue = PlayerQueue.from_dict(wire)
         # reset the play-action-in-progress flag on restore (MA may have been killed mid-action)
         queue.extra_attributes[ATTR_PLAY_ACTION_IN_PROGRESS] = False
-        # and the hold of an announcement, which ended with the restart
+        # the hold of an announcement ended with the restart, also in a cache that still has it
         queue.extra_attributes.pop(ATTR_ANNOUNCEMENT_IN_PROGRESS, None)
         queue.sources = [
             item

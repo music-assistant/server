@@ -505,7 +505,7 @@ class SendspinSources:
         store = self.provider.server_api.pairing_store
         if await store.record_by_client_id(client.client_id) is not None:
             return True
-        trusted = await store.trusted_unpaired(client.client_id)
+        trusted = await store.unpaired_approval(client.client_id)
         return trusted is not None and "source" in trusted.approved_roles
 
     def _request_reclaim(self, client_id: str, playback_session_id: str | None) -> bool:

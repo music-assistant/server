@@ -15,6 +15,7 @@ from music_assistant_models.player import PlayerMedia
 
 from music_assistant.providers.sonos import player as player_module
 from music_assistant.providers.sonos.player import SonosPlayer
+from tests.providers.sonos.test_stream_item import _playing_group
 from tests.providers.sonos.test_stream_route import (
     GROUP_ID,
     _group_stream_media,
@@ -456,7 +457,7 @@ async def test_an_eviction_gives_up_the_live_source_without_commands(
     assert client.mock_calls == []
     # nothing loads the stream again
     assert player._stream_media is None
-    assert player._loaded_source is None
+    assert player._loaded_stream is None
 
 
 @pytest.mark.asyncio
@@ -494,20 +495,66 @@ async def test_an_eviction_keeps_a_live_source_selected_again_since_the_load(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("quality", "session_id"), SOURCE_ROUTES)
-async def test_an_eviction_keeps_a_universal_group_stream(
+async def test_an_eviction_leaves_the_stream_of_a_universal_group(
     monkeypatch: pytest.MonkeyPatch, quality: str | None, session_id: str
 ) -> None:
-    """A member taken over leaves the live source its universal group plays to the group."""
+    """A member taken over tells its universal group, and leaves the group its live source."""
     player, _ = _make_speaker(monkeypatch, quality)
-    _join_group(player)
+    group_protocol = _join_group(player)
     _select_live_source(player, selected_on=GROUP_ID)
-    await player.play_media(_group_stream_media())
-    stream_media = player._stream_media
+    media = _group_stream_media()
+    await player.play_media(media)
+    client = cast("MagicMock", player.client)
+    client.reset_mock()
 
     player._on_session_error(_session_error("ERROR_SESSION_EVICTED", session_id))
 
+    group_protocol.leave_shared_stream.assert_called_once_with(media)
     cast("MagicMock", player.mass).players.deselect_source.assert_not_called()
-    assert player._stream_media is stream_media
+    assert client.mock_calls == []
+    # nothing loads the stream again
+    assert player._stream_media is None
+    assert player._loaded_stream is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("quality", [quality for quality, _ in SOURCE_ROUTES])
+async def test_an_eviction_of_a_replaced_session_keeps_the_stream_of_a_universal_group(
+    monkeypatch: pytest.MonkeyPatch, quality: str | None
+) -> None:
+    """The session the stream of the group replaced being evicted does not end it."""
+    player, _ = _make_speaker(monkeypatch, quality)
+    group_protocol = _join_group(player)
+    media = _group_stream_media()
+    await player.play_media(media)
+
+    player._on_session_error(_session_error("ERROR_SESSION_EVICTED", "session1"))
+
+    group_protocol.leave_shared_stream.assert_not_called()
+    assert player._loaded_stream is media
+
+
+@pytest.mark.asyncio
+async def test_the_stream_of_a_universal_group_loaded_again_is_tied_to_its_new_session(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The speaker's own pause and play load the stream again, into the session it then has."""
+    speaker = await _playing_group(monkeypatch)
+    speaker.reports_state("PAUSED", was_playing=True)
+    speaker.reports_state("PLAYING", was_playing=False)
+
+    async def _load_again(*_args: object, **_kwargs: object) -> None:
+        speaker.group.active_session_id = "reloaded-session"
+
+    speaker.group.play_cloud_queue = AsyncMock(side_effect=_load_again)
+    await speaker.run_reloads()
+    speaker.player._on_session_error(_session_error("ERROR_SESSION_EVICTED", "loaded-session"))
+
+    speaker.group_protocol.leave_shared_stream.assert_not_called()
+
+    speaker.player._on_session_error(_session_error("ERROR_SESSION_EVICTED", "reloaded-session"))
+
+    speaker.group_protocol.leave_shared_stream.assert_called_once_with(speaker.media)
 
 
 def _clip_status(status: str) -> AudioClipStatusChangedEvent:
@@ -555,6 +602,7 @@ def _announcement() -> PlayerMedia:
     return PlayerMedia(uri="http://192.168.1.10:8097/announcement.mp3")
 
 
+@pytest.mark.usefixtures("virtual_clock")
 @pytest.mark.asyncio
 async def test_an_announcement_returns_when_the_speaker_reports_the_clip_done() -> None:
     """The wait ends on the speaker's DONE, not after a fixed sleep."""
@@ -574,6 +622,7 @@ async def test_an_announcement_returns_when_the_speaker_reports_the_clip_done() 
     assert client.subscribe.call_args.args[1:] == (SonosEventType.AUDIO_CLIP_STATUS, PLAYER)
 
 
+@pytest.mark.usefixtures("virtual_clock")
 @pytest.mark.asyncio
 async def test_an_announcement_without_clip_status_waits_its_duration_at_most() -> None:
     """A speaker that reports nothing still releases the announcement after its duration."""
@@ -585,6 +634,7 @@ async def test_an_announcement_without_clip_status_waits_its_duration_at_most() 
         await asyncio.wait_for(player.play_announcement(_announcement()), 1)
 
 
+@pytest.mark.usefixtures("virtual_clock")
 @pytest.mark.asyncio
 @pytest.mark.parametrize("status", ["DONE", "DISMISSED", "INTERRUPTED", "ERROR"])
 async def test_a_clip_already_done_when_played_ends_the_wait_at_once(status: str) -> None:
@@ -596,6 +646,7 @@ async def test_a_clip_already_done_when_played_ends_the_wait_at_once(status: str
     await asyncio.wait_for(player.play_announcement(_announcement()), 1)
 
 
+@pytest.mark.usefixtures("virtual_clock")
 @pytest.mark.asyncio
 async def test_a_clip_done_before_its_duration_is_known_ends_the_wait() -> None:
     """A clip reported done while its duration is still being looked up does not wait for that."""
@@ -622,6 +673,7 @@ async def test_a_clip_done_before_its_duration_is_known_ends_the_wait() -> None:
     assert lookup_cancelled.is_set()
 
 
+@pytest.mark.usefixtures("virtual_clock")
 @pytest.mark.asyncio
 async def test_a_done_status_already_replaced_by_the_next_one_still_ends_the_wait() -> None:
     """The DONE the listener is sent ends the wait though the speaker has moved on since."""
@@ -636,6 +688,7 @@ async def test_a_done_status_already_replaced_by_the_next_one_still_ends_the_wai
     await asyncio.wait_for(announcement, 1)
 
 
+@pytest.mark.usefixtures("virtual_clock")
 @pytest.mark.asyncio
 async def test_a_done_status_sent_before_the_clip_was_accepted_ends_the_wait() -> None:
     """A DONE that reaches the listener before the clip's id is known is kept for it."""
@@ -652,6 +705,7 @@ async def test_a_done_status_sent_before_the_clip_was_accepted_ends_the_wait() -
     await asyncio.wait_for(player.play_announcement(_announcement()), 1)
 
 
+@pytest.mark.usefixtures("virtual_clock")
 @pytest.mark.asyncio
 async def test_a_lookup_failing_after_the_clip_ended_is_only_logged(
     caplog: pytest.LogCaptureFixture,

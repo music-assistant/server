@@ -6,9 +6,8 @@ decks, their band profiles, the outgoing tail's energy/kick anchors and audible
 boundary, the chosen tier, the vocal-activity masks and the coda/fade-onset
 detections. None of it depends on a candidate's chosen overlap length or
 re-anchor - those anchor-DEPENDENT derivations (re-anchored grids, trims) are
-a candidate factory's job. Building this once, frozen, replaces the old
-planner's mutable ``self`` scratchpad (``_pristine_*`` snapshots, re-anchoring
-in place) with a value every candidate build reads from but never mutates.
+a candidate factory's job. It is built once, frozen: a value every candidate
+build reads from but never mutates.
 """
 
 from __future__ import annotations
@@ -86,7 +85,7 @@ _LOW_ANCHOR_BAR_FRACTION: float = 0.5
 # the low anchor is untrustworthy and the full-band anchor wins
 _LOW_ANCHOR_DIVERGENCE_BARS: int = 16
 
-# D2 mastered-fadeout gates: engineered fades run 5-15s past -10dB with a
+# Mastered-fadeout gates: engineered fades run 5-15s past -10dB with a
 # frozen spectrum (a post-mix gain ramp); musical decrescendos rarely
 # exceed ~6dB and re-orchestrate (band fractions move)
 _FADE_MIN_BARS: int = 4
@@ -96,7 +95,7 @@ _FADE_JITTER_DB: float = 0.5
 _FADE_FRAC_DRIFT: float = 0.15
 _FADE_AUDIBLE_FLOOR: float = 0.01
 _FADE_FRAC_FLOOR: float = 0.10
-# D4 coda gates: the bed must still carry audible program under an
+# Coda gates: the bed must still carry audible program under an
 # equal-power fade; one musical gesture minimum; designed outros sustain
 # while any fade halves across the zone
 _CODA_TOTAL_FLOOR: float = 0.15
@@ -149,9 +148,8 @@ class TransitionContext:
     buffer_duration: float
     buffer_offset: float
     audio_end: float
-    # the kick-folded, downbeat-snapped anchor (the old planner's pristine
-    # effective_end): the tier keyed on it, and it is where a candidate with
-    # no explicit anchor cues the tail
+    # the kick-folded, downbeat-snapped anchor: the tier keyed on it, and it is
+    # where a candidate with no explicit anchor cues the tail
     default_anchor: float
     # the pure full-band mix-out anchor, kept as a diagnostic fact only: no
     # generator anchors here (a full-band variant would defeat the kick fold;
@@ -318,9 +316,9 @@ def build_transition_context(
         logger.debug("both decks read near-continuous vocal; the collision guard abstains")
 
     incoming_opens_on_beat = _opens_on_beat(incoming_profile)
-    # the tier reads the kick-folded anchor (the old planner's effective_end),
-    # never the pure full-band mix_out_anchor: a kick-timed track's blendability
-    # window ends where its kick dies, exactly as the old masked grid did
+    # the tier reads the kick-folded anchor, never the pure full-band
+    # mix_out_anchor: a kick-timed track's blendability window ends where its
+    # kick dies
     cross_meter, tier, quick_fade_trigger = _choose_tier_with_trigger(
         outgoing, incoming, tier_anchor, incoming_opens_on_beat
     )
@@ -441,10 +439,10 @@ def _cue_outgoing_tail(
 
     Returns ``(buffer_offset, audio_end, tier_anchor, mix_out_anchor,
     kick_anchor, grid_beats, grid_downbeats)``. ``tier_anchor`` is the
-    kick-FOLDED anchor the old planner called ``effective_end``: applicability
-    and the tier decision key on it, so a kick-timed track keeps its original
-    (shorter) blendability window. ``mix_out_anchor`` (pure full-band) and
-    ``kick_anchor`` (low-band, ``None`` if ineligible) stay separate facts -
+    kick-FOLDED anchor: applicability and the tier decision key on it, so a
+    kick-timed track keeps its (shorter) blendability window.
+    ``mix_out_anchor`` (pure full-band) and ``kick_anchor`` (low-band, ``None``
+    if ineligible) stay separate facts -
     which one a candidate should start from is a candidate-factory decision.
     ``grid_beats``/``grid_downbeats`` are the unmasked (only dropping
     pre-buffer beats) buffer-local grids, for a later candidate to mask to
@@ -467,9 +465,9 @@ def _cue_outgoing_tail(
     )
     kick_anchor = _apply_low_mix_out(outgoing, outgoing_profile, raw_mix_out, buffer_offset)
 
-    # the old planner folded the kick anchor into effective_end BEFORE snapping
-    # and masking the grids, so applicability and the blendability window (and
-    # thus the tier) are kick-aware; the fold stays tier-decision-local here
+    # the kick anchor is folded in BEFORE snapping and masking the grids, so
+    # applicability and the blendability window (and thus the tier) are
+    # kick-aware; the fold stays tier-decision-local
     folded_mix_out = kick_anchor if kick_anchor is not None else raw_mix_out
     if silence_end < MIN_EFFECTIVE_FADE_BUFFER:
         raise SmartFadeNotApplicable(f"outgoing tail is mostly silent ({silence_end:.1f}s audible)")
@@ -856,10 +854,10 @@ def _choose_tier_with_trigger(
     if bpm_diff_percent > _OPENING_BEAT_GAP_PERCENT and not incoming_opens_on_beat:
         return cross_meter, TransitionTier.QUICK_FADE, QuickFadeTrigger.INTRO
     out_a, in_a = outgoing.analysis, incoming.analysis
-    # the 16-bar tier is earned by a verifiable energy anchor: without RMS data
+    # the full-blend tier is earned by a verifiable energy anchor: without RMS data
     # the blend could land on a mastered fade-out unnoticed
     if out_a.rms_energy is not None and keys_compatible(out_a.key, out_a.mode, in_a.key, in_a.mode):
-        # a non-4/4 meter has no corpus evidence to support a 16-bar blend
+        # a non-4/4 meter has no corpus evidence to support a full blend
         if outgoing.beats_per_bar != 4:
             return cross_meter, TransitionTier.TEMPO_BLEND, None
         return cross_meter, TransitionTier.FULL_BLEND, None

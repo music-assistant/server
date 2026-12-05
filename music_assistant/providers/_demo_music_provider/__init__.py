@@ -36,7 +36,8 @@ IMPORTANT NOTE:
 We strongly recommend developing on either macOS or Linux and start your development
 environment by running the setup.sh script in the scripts folder of the repository.
 This will create a virtual environment and install all dependencies needed for development.
-See also our general DEVELOPMENT.md guide in the repository for more information.
+See also our guide for more information:
+https://contributors.music-assistant.io/providers/music-provider/
 
 """
 
@@ -82,6 +83,7 @@ if TYPE_CHECKING:
 
     from music_assistant.mass import MusicAssistant
     from music_assistant.models import ProviderInstanceType
+    from music_assistant.models.troubleshoot import TroubleshootProblem
 
 
 SUPPORTED_FEATURES = {
@@ -172,6 +174,26 @@ class MyDemoMusicprovider(MusicProvider):
         Remove this method entirely when your provider declares no ACTION entries.
         """
         return await super().handle_config_action(action)
+
+    async def get_troubleshoot_problems(self) -> list[TroubleshootProblem]:
+        """
+        Return the problems the troubleshooter offers for this provider, as they apply right now.
+
+        Each problem shows as a card next to the ones the troubleshooter offers itself, such as
+        an error or something missing from the library. Picking it offers the settings it names,
+        set to the proposed values (None leaves the value to the user), and saves what the user
+        submits. Label the card in ``strings.json`` under
+        ``config_entries.troubleshoot_problem.options.<id>`` and explain the change under
+        ``config_entries.troubleshoot_<id>.label``. For the details, see
+        https://contributors.music-assistant.io/providers/troubleshooter-problems/
+
+        Remove this method entirely when your provider has no problems of its own to offer.
+        """
+        # example: a provider whose fast mode is experimental offers the stable one, as long as
+        # the fast one is in use
+        # if self.get_config_value("stream_mode") == "fast":
+        #     return [TroubleshootProblem("tracks_do_not_start", settings={"stream_mode": "stable"})]
+        return []
 
     async def loaded_in_mass(self) -> None:
         """Call after the provider has been loaded."""
@@ -519,7 +541,8 @@ class MyDemoMusicprovider(MusicProvider):
         # do not number the episodes by the order your API happens to return them in.
         # rank_episodes_by_date in music_assistant.helpers.podcast_parsers works the positions
         # out from the publication dates. Leave the position at 0 where it is unknown.
-        # See also DEVELOPMENT.md.
+        # See also:
+        # https://contributors.music-assistant.io/providers/music-provider/#podcast-episodes
         # NOTE: Episodes are not stored in the library, so they are fetched from the provider
         # whenever Music Assistant needs them. Always cache the listing, so the provider's
         # API is not called again for data Music Assistant already has.

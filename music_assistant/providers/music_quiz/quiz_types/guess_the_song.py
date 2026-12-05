@@ -200,15 +200,15 @@ class GuessTheSongQuizType(QuizType):
         :param correct: The correct answer candidate.
         """
         source_pool = self._iter_source_pool_distractors(track)
+        # search providers pad their hits with unrelated tracks, so hits without a shared
+        # artist only fill what the sources leave open
+        related_search, other_search = await self._get_search_distractors(correct)
         if self.config.difficulty == MusicQuizDifficulty.HARD:
             similar = filter_suggestion_candidates(
                 correct,
                 await self._get_similar_distractors(track),
             )
-            catalog = filter_suggestion_candidates(
-                correct,
-                [*similar, *(await self._get_search_distractors(correct))],
-            )
+            catalog = filter_suggestion_candidates(correct, [*similar, *related_search])
             if self.config.use_ai_distractors:
                 wrong_count = self.config.suggestion_count - 1
                 real_count = wrong_count - len(self._ai_distractor_kinds(wrong_count))
@@ -222,26 +222,31 @@ class GuessTheSongQuizType(QuizType):
                     return chain(
                         filter_suggestion_candidates(correct, [*mixed, *catalog]),
                         source_pool,
+                        other_search,
                     )
-            return chain(catalog, source_pool)
-        search = await self._get_search_distractors(correct)
+            return chain(catalog, source_pool, other_search)
         if self.config.difficulty == MusicQuizDifficulty.EASY:
-            return chain(source_pool, search)
-        return chain(search, source_pool)
+            return chain(source_pool, related_search, other_search)
+        return chain(related_search, source_pool, other_search)
 
     async def _get_search_distractors(
         self, correct: SuggestionCandidate
-    ) -> list[SuggestionCandidate]:
-        """Return distractors from a catalog search on the correct answer's label."""
+    ) -> tuple[list[SuggestionCandidate], list[SuggestionCandidate]]:
+        """Return the search hits on the answer's label: same-artist hits, and all other hits."""
         search_results = await self.mass.music.search(
             search_query=correct.label,
             media_types=[MediaType.TRACK],
             limit=max(self.config.suggestion_count * 8, 24),
             library_only=False,
         )
-        return [
-            _track_to_candidate(item) for item in search_results.tracks if isinstance(item, Track)
-        ]
+        related: list[SuggestionCandidate] = []
+        other: list[SuggestionCandidate] = []
+        for item in search_results.tracks:
+            if not isinstance(item, Track):
+                continue
+            candidate = _track_to_candidate(item)
+            (related if _shares_artist(candidate, correct) else other).append(candidate)
+        return related, other
 
     async def _get_similar_distractors(self, track: Track) -> list[SuggestionCandidate]:
         """Return plausible distractors from tracks and artists similar to the source track."""
@@ -555,6 +560,13 @@ def _align_round_candidates(
 def _candidate_artist_name(candidate: SuggestionCandidate) -> str | None:
     """Return the candidate's display artist when available."""
     return next((name.strip() for name in candidate.artist_names if name.strip()), None)
+
+
+def _shares_artist(first: SuggestionCandidate, second: SuggestionCandidate) -> bool:
+    """Return whether two candidates have at least one artist name in common."""
+    first_names = {normalize_answer_label(name) for name in first.artist_names}
+    second_names = {normalize_answer_label(name) for name in second.artist_names}
+    return bool((first_names & second_names) - {""})
 
 
 def _track_to_candidate(track: Track) -> SuggestionCandidate:

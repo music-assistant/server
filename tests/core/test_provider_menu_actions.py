@@ -227,7 +227,7 @@ async def test_action_on_a_player(mass: MusicAssistant, location: Path) -> None:
     """An action that requires a player gets the checked player; any other action gets none."""
     instance_id = (await _register(mass, location))[0]
     player_id = await _demo_player(mass)
-    token = await _token(mass, UserRole.GUEST)
+    token = await _token(mass, UserRole.USER)
 
     async with _client(mass, token) as client:
         play = await _invoke(client, instance_id, "play_on_frame", TRACK_URI, player_id)
@@ -235,6 +235,19 @@ async def test_action_on_a_player(mass: MusicAssistant, location: Path) -> None:
 
     assert play["result"]["message"].endswith(f" on {player_id}")
     assert show["result"]["message"].endswith(" on None")
+
+
+async def test_guest_refused_an_action_that_controls(mass: MusicAssistant, location: Path) -> None:
+    """A guest is refused a menu action that needs a scope to control players or queues."""
+    instance_id = (await _register(mass, location))[0]
+    player_id = await _demo_player(mass)
+    token = await _token(mass, UserRole.GUEST)
+
+    async with _client(mass, token) as client:
+        answer = await _invoke(client, instance_id, "play_on_frame", TRACK_URI, player_id)
+
+    assert answer == {"error_code": InsufficientPermissions.error_code}
+    assert _hook_calls() == []
 
 
 @pytest.mark.parametrize(
@@ -262,10 +275,13 @@ async def test_refused(
 ) -> None:
     """A call the user may not make, or that does not fit the action, is refused."""
     instance_ids = {FRAME: (await _register(mass, location))[0], PLAIN: PLAIN}
-    guest = await mass.webserver.auth.create_user(
-        username="guest", role=UserRole.GUEST, player_filter=["allowed_player"]
+    auth = mass.webserver.auth
+    # a custom role without extra scopes controls players, but can not change the library
+    role = await auth.create_role("Kids", scopes=[])
+    kid = await auth.create_user(
+        username="kid", role=role.role_id, player_filter=["allowed_player"]
     )
-    token = await mass.webserver.auth.create_token(guest, "test")
+    token = await auth.create_token(kid, "test")
 
     async with _client(mass, token) as client:
         answer = await _invoke(
