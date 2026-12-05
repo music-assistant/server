@@ -15,7 +15,7 @@ from aiosendspin.models.types import AudioCodec as SendspinAudioCodec
 from aiosendspin.server.audio import AudioFormat as SendspinAudioFormat
 from aiosendspin.server.push_stream import MAIN_CHANNEL, PushStream, StreamStoppedError
 from aiosendspin.server.roles.player.v1 import PlayerV1Role
-from music_assistant_models.enums import ContentType, MediaType, SpeakerChannel
+from music_assistant_models.enums import ContentType, CrossfadeMode, MediaType, SpeakerChannel
 from music_assistant_models.errors import MusicAssistantError
 from music_assistant_models.media_items.audio_format import AudioFormat
 
@@ -91,9 +91,9 @@ _PRODUCER_BACKLOG_SIZE = 64
 _PRODUCER_BUFFER_LIMIT_US = 30_000_000
 # A source that hands its audio over just-in-time (StreamDetails.is_realtime) delivers only a
 # little faster than it plays, and on a queue that crossfades the streams controller holds the
-# end of its track back out of what it delivered beyond what the session read. So the session
-# reads ahead of such a source at this lead for the hold, which then grows evenly to the limit
-# above over the ramp.
+# end of its track back out of what it delivered beyond what the session read. So on such a
+# queue the session reads ahead of such a source at this lead for the hold, which then grows
+# evenly to the limit above over the ramp.
 _REALTIME_START_LEAD_US = 5_000_000
 _REALTIME_LEAD_HOLD_US = 300_000_000
 _REALTIME_LEAD_RAMP_US = 600_000_000
@@ -1324,9 +1324,8 @@ class SendspinPlaybackSession:
             completed = False
             try:
                 await self._load_item_streamdetails(item_media)
-                streamdetails = self._get_item_streamdetails(item_media)
                 realtime_since_us = (
-                    push_stream.now_us() if streamdetails and streamdetails.is_realtime else None
+                    push_stream.now_us() if self._leaves_source_room_for_fade(item_media) else None
                 )
                 if starts_item is not None:
                     await _switch_to_item_format(item_media)
@@ -2182,6 +2181,17 @@ class SendspinPlaybackSession:
             return None
         queue_item = self.player.mass.player_queues.get_item(media.source_id, media.queue_item_id)
         return queue_item.streamdetails if queue_item else None
+
+    def _leaves_source_room_for_fade(self, media: PlayerMedia) -> bool:
+        """Return whether a queue item is a just-in-time source on a queue that crossfades."""
+        streamdetails = self._get_item_streamdetails(media)
+        if not media.source_id or streamdetails is None or not streamdetails.is_realtime:
+            return False
+        mass = self.player.mass
+        queue = mass.player_queues.get(media.source_id)
+        return (
+            queue is not None and mass.streams.get_crossfade_mode(queue) != CrossfadeMode.DISABLED
+        )
 
     async def _follow_later_item(self, client_ids: list[str], streamdetails: StreamDetails) -> None:
         """

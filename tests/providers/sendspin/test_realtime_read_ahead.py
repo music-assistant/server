@@ -9,10 +9,12 @@ from __future__ import annotations
 
 import asyncio
 from types import SimpleNamespace
-from typing import TYPE_CHECKING
+from typing import Any
 from unittest.mock import MagicMock
 
+import pytest
 from aiosendspin.server.push_stream import DEFAULT_INITIAL_DELAY_US
+from music_assistant_models.enums import CrossfadeMode
 
 from music_assistant.providers.sendspin import playback
 from music_assistant.providers.sendspin.playback import (
@@ -21,9 +23,6 @@ from music_assistant.providers.sendspin.playback import (
 )
 from tests.providers.sendspin.test_stream_start_queue import SLICE_US, _Start, _wait_for
 
-if TYPE_CHECKING:
-    import pytest
-
 # 50 seconds of audio, more than the session reads ahead of any source.
 SOURCE_SLICES = 500
 # A hold and ramp short enough to move the clock through without playing out what was sent.
@@ -31,10 +30,17 @@ HOLD_US = 1_000_000
 RAMP_US = 2_000_000
 
 
-async def _start(monkeypatch: pytest.MonkeyPatch, *, is_realtime: bool) -> _Start:
-    """Start a session on a source that holds SOURCE_SLICES slices."""
+async def _start(
+    monkeypatch: pytest.MonkeyPatch, *, is_realtime: bool, crossfade_mode: CrossfadeMode
+) -> _Start:
+    """Start a session on a source that holds SOURCE_SLICES slices, on a queue that fades so."""
     start = _Start(monkeypatch)
     session = start.harness.session
+    mass: Any = session.player.mass
+    queue = mass.player_queues.get.return_value
+    mass.streams.get_crossfade_mode.side_effect = lambda q: (
+        crossfade_mode if q is queue else CrossfadeMode.DISABLED
+    )
     monkeypatch.setattr(playback, "_REALTIME_LEAD_HOLD_US", HOLD_US)
     monkeypatch.setattr(playback, "_REALTIME_LEAD_RAMP_US", RAMP_US)
     monkeypatch.setattr(
@@ -70,7 +76,9 @@ async def test_send_ahead_of_a_just_in_time_source_grows_over_the_ramp(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The session reads 5 s ahead of a realtime source during the hold, and 30 s after the ramp."""
-    start = await _start(monkeypatch, is_realtime=True)
+    start = await _start(
+        monkeypatch, is_realtime=True, crossfade_mode=CrossfadeMode.STANDARD_CROSSFADE
+    )
     try:
         # before its first commit the session counts what it queued as its lead, and that
         # commit is scheduled the initial delay ahead
@@ -94,11 +102,18 @@ async def test_send_ahead_of_a_just_in_time_source_grows_over_the_ramp(
         await start.harness.close()
 
 
-async def test_session_reads_ahead_of_a_buffered_source_from_the_start(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize(
+    ("is_realtime", "crossfade_mode"),
+    [
+        pytest.param(False, CrossfadeMode.STANDARD_CROSSFADE, id="buffered-source"),
+        pytest.param(True, CrossfadeMode.DISABLED, id="queue-without-crossfade"),
+    ],
+)
+async def test_session_reads_ahead_from_the_start_when_no_fade_waits_on_the_source(
+    monkeypatch: pytest.MonkeyPatch, is_realtime: bool, crossfade_mode: CrossfadeMode
 ) -> None:
-    """A source that is not realtime is read as far ahead as it lets the session from the start."""
-    start = await _start(monkeypatch, is_realtime=False)
+    """Without a fade that needs the source ahead, the session reads ahead as far as it can."""
+    start = await _start(monkeypatch, is_realtime=is_realtime, crossfade_mode=crossfade_mode)
     try:
         await _wait_for(
             lambda: start.harness.source_reads > SOURCE_SLICES,
