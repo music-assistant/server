@@ -4057,7 +4057,7 @@ async def test_stats_are_sent_once_revealed_and_awards_once_finished() -> None:
 
     revealed = _broadcast_states(plugin)[-1]
     assert revealed["phase"] == MusicQuizPhase.REVEAL
-    assert revealed["current_round"]["fastest"] == {"player": "Alice", "seconds": 2.5}
+    assert revealed["current_round"]["fastest"] == {"name": "Alice", "seconds": 2.5}
     assert "awards" not in revealed
     assert all("stats" not in player for player in revealed["players"])
     assert "stats" not in (await plugin.get_player_state(player_ids["Alice"]))["you"]
@@ -4071,7 +4071,7 @@ async def test_stats_are_sent_once_revealed_and_awards_once_finished() -> None:
 
     finished = _broadcast_states(plugin)[-1]
     assert finished["phase"] == MusicQuizPhase.FINISHED
-    assert finished["current_round"]["fastest"] == {"player": "Bob", "seconds": 3.0}
+    assert finished["current_round"]["fastest"] == {"name": "Bob", "seconds": 3.0}
     alice_stats = {
         "rounds_played": 2,
         "rounds_correct": 1,
@@ -4083,9 +4083,9 @@ async def test_stats_are_sent_once_revealed_and_awards_once_finished() -> None:
         {"rounds_played": 2, "rounds_correct": 1, "fastest_seconds": 3.0, "longest_streak": 1},
     ]
     assert finished["awards"] == [
-        {"kind": "fastest", "players": ["Alice"], "value": 2.5},
-        {"kind": "most_correct", "players": ["Alice", "Bob"], "value": 1},
-        {"kind": "closest_call", "players": ["Bob"], "value": 27.0},
+        {"kind": "fastest", "names": ["Alice"], "value": 2.5},
+        {"kind": "most_correct", "names": ["Alice", "Bob"], "value": 1},
+        {"kind": "closest_call", "names": ["Bob"], "value": 27.0},
     ]
     assert (await plugin.get_player_state(player_ids["Alice"]))["you"]["stats"] == alice_stats
 

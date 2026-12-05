@@ -2573,11 +2573,9 @@ def _player_state(
             revealed=revealed,
         ),
     }
-    state = _public_state(game, answer_type, join_url=join_url)
     if game.phase == MusicQuizPhase.FINISHED:
-        # the public player list is in the order of _ordered_players
-        you["stats"] = state["players"][_ordered_players(game).index(player)]["stats"]
-    return {**state, "you": you}
+        you["stats"] = _game_stats(game, answer_type).players[player.player_id]
+    return {**_public_state(game, answer_type, join_url=join_url), "you": you}
 
 
 def _ordered_players(game: MusicQuizGame) -> list[MusicQuizPlayer]:

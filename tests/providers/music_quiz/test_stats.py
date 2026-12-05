@@ -60,10 +60,10 @@ def test_stats_count_rounds_from_join_and_build_awards() -> None:
         },
     }
     assert stats.awards == [
-        {"kind": "fastest", "players": ["Alice"], "value": 3.0},
-        {"kind": "most_correct", "players": ["Alice"], "value": 3},
-        {"kind": "streak", "players": ["Alice"], "value": 2},
-        {"kind": "closest_call", "players": ["Carol"], "value": 0.0},
+        {"kind": "fastest", "names": ["Alice"], "value": 3.0},
+        {"kind": "most_correct", "names": ["Alice"], "value": 3},
+        {"kind": "streak", "names": ["Alice"], "value": 2},
+        {"kind": "closest_call", "names": ["Carol"], "value": 0.0},
     ]
 
 
@@ -72,7 +72,7 @@ def test_round_fastest_names_the_quickest_correct_answer() -> None:
     players = [_player("Alice"), _player("Bob")]
 
     assert round_fastest(players, {"alice": _correct(5.0), "bob": _correct(3.0)}) == {
-        "player": "Bob",
+        "name": "Bob",
         "seconds": 3.0,
     }
     assert round_fastest(players, {"alice": _wrong(0.5)}) is None
@@ -89,10 +89,10 @@ def test_tied_players_share_awards_in_player_order() -> None:
     stats = build_game_stats(players, round_outcomes)
 
     assert stats.awards == [
-        {"kind": "fastest", "players": ["Alice", "Bob"], "value": 2.0},
-        {"kind": "most_correct", "players": ["Alice", "Bob"], "value": 2},
-        {"kind": "streak", "players": ["Alice", "Bob"], "value": 2},
-        {"kind": "closest_call", "players": ["Alice", "Bob"], "value": 4.0},
+        {"kind": "fastest", "names": ["Alice", "Bob"], "value": 2.0},
+        {"kind": "most_correct", "names": ["Alice", "Bob"], "value": 2},
+        {"kind": "streak", "names": ["Alice", "Bob"], "value": 2},
+        {"kind": "closest_call", "names": ["Alice", "Bob"], "value": 4.0},
     ]
 
 

@@ -24,7 +24,7 @@ class MusicQuizPlayerStats(TypedDict):
 class MusicQuizFastestAnswer(TypedDict):
     """The quickest correct answer of a round."""
 
-    player: str
+    name: str
     seconds: float
 
 
@@ -32,7 +32,7 @@ class MusicQuizAward(TypedDict):
     """An end-of-game award, shared by every player tied for it."""
 
     kind: str
-    players: list[str]
+    names: list[str]
     value: float
 
 
@@ -109,7 +109,7 @@ def round_fastest(
     if not correct:
         return None
     player, outcome = min(correct, key=lambda item: item[1].seconds)
-    return {"player": player.name, "seconds": outcome.seconds}
+    return {"name": player.name, "seconds": outcome.seconds}
 
 
 def _player_stats(
@@ -153,7 +153,7 @@ def _lowest_award(
         player.player_id for player, outcome in correct_outcomes if measure(outcome) == value
     }
     names = [player.name for player in players if player.player_id in winners]
-    return {"kind": kind, "players": names, "value": value}
+    return {"kind": kind, "names": names, "value": value}
 
 
 def _highest_award(
@@ -168,4 +168,4 @@ def _highest_award(
     if value < minimum:
         return None
     names = [player.name for player in players if measure(player) == value]
-    return {"kind": kind, "players": names, "value": value}
+    return {"kind": kind, "names": names, "value": value}
