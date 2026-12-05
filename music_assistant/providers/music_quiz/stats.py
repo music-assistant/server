@@ -10,7 +10,7 @@ from music_assistant.providers.music_quiz.answer_types.base import QuizAnswerOut
 from music_assistant.providers.music_quiz.models import MusicQuizPlayer
 
 MIN_STREAK_AWARD = 2
-# share of the round's answer window an answer may have left to count as a closest call
+# max share of the round's answer window left for a closest call
 CLOSEST_CALL_MAX_SHARE = 0.2
 
 
