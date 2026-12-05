@@ -1769,7 +1769,10 @@ class TracksController(MediaControllerBase[Track]):
             if (
                 skip_streaming_after_local_match
                 and provider.is_streaming_provider
-                and (has_local_copy or provider_matches)
+                and (
+                    has_local_copy
+                    or any(not prov.is_streaming_provider for prov, _ in provider_matches)
+                )
             ):
                 break
             if (

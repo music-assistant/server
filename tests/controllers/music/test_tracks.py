@@ -2095,6 +2095,54 @@ async def test_enrich_provider_mappings_skips_streaming_after_local_match(
     assert result.matches == (plex_match,)
 
 
+async def test_enrich_provider_mappings_searches_all_streaming_without_local_match(
+    music: MusicController,
+) -> None:
+    """Without a local match, every streaming provider is still searched."""
+    source = create_track("spotify_1", "source")
+    providers = _local_and_streaming_providers()
+    tidal_provider = MagicMock(spec=MusicProvider)
+    tidal_provider.name = "Tidal"
+    tidal_provider.instance_id = "tidal_1"
+    tidal_provider.domain = "tidal"
+    tidal_provider.available = True
+    tidal_provider.is_streaming_provider = True
+    providers["tidal_1"] = tidal_provider
+    searched: list[str] = []
+
+    async def find_match(
+        _track: Track, provider: MusicProvider, **_kwargs: object
+    ) -> TrackProviderMatchResult:
+        searched.append(provider.instance_id)
+        streaming_track = create_track(provider.instance_id, f"{provider.domain}-track")
+        return TrackProviderMatchResult(
+            match=TrackProviderMatch(
+                track=streaming_track,
+                mapping=next(iter(streaming_track.provider_mappings)),
+                confidence=TrackMatchConfidence.LIKELY,
+            )
+        )
+
+    with (
+        patch.object(music.tracks, "get_library_match", AsyncMock(return_value=None)),
+        patch.object(music.tracks, "_get_full_track_album", AsyncMock(return_value=None)),
+        patch.object(music.tracks, "find_provider_match", AsyncMock(side_effect=find_match)),
+        patch.object(
+            music.mass,
+            "get_provider",
+            side_effect=lambda instance_id, **_kwargs: providers[instance_id],
+        ),
+    ):
+        result = await music.tracks.enrich_provider_mappings(
+            source,
+            provider_instance_ids=set(providers),
+            skip_streaming_after_local_match=True,
+        )
+
+    assert sorted(searched) == ["deezer_1", "tidal_1"]
+    assert len(result.matches) == 2
+
+
 async def test_enrich_provider_mappings_skips_streaming_for_mapped_local_copy(
     music: MusicController,
 ) -> None:
