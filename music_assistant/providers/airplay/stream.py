@@ -997,17 +997,25 @@ class AirPlayStream:
                         artwork_file, artwork_render = await self._render_artwork_bounded(
                             artwork_url, metadata_generation
                         )
+                    # The commands to offer ride along when they changed: the
+                    # receiver takes them with the now-playing item, and an
+                    # Apple TV keeps those of the first one for the session,
+                    # whichever push gets to the binary first.
+                    controls = self._take_remote_controls()
+                    cmd = f"CONTROLS={controls}\n" if controls is not None else ""
                     # ITEMID gives the binary a stable per-track identity, so
                     # a later tag refinement for the same queue item (library
                     # enrichment can settle after playback starts) updates the
                     # receiver's now-playing item in place instead of
                     # presenting as a new track.
-                    cmd = f"TITLE={title}\nARTIST={artist}\nALBUM={album}\n"
+                    cmd += f"TITLE={title}\nARTIST={artist}\nALBUM={album}\n"
                     cmd += f"DURATION={duration}\nITEMID={item_id}\n"
                     if artwork_file:
                         cmd += f"ARTWORKFILE={artwork_file}\n"
                     cmd += "ACTION=SENDMETA\n"
                     if not await self.send_cli_command(cmd):
+                        if controls is not None:
+                            self._forget_remote_controls(controls)
                         if artwork_render is not None:
                             # the identity push never went out, so drop the
                             # render and let the next update retry from scratch
@@ -1067,17 +1075,10 @@ class AirPlayStream:
 
     async def send_remote_controls(self) -> None:
         """Tell the receiver which transport commands to offer for what plays, when they changed."""
-        prov = cast("AirPlayProvider", self.prov)
-        controls = ",".join(prov.get_remote_controls(self.player))
-        if controls == self._remote_controls:
+        if (controls := self._take_remote_controls()) is None:
             return
-        # taken before the write, so updates that arrive meanwhile do not send it again
-        self._remote_controls = controls
-        if not await self.send_cli_command(f"CONTROLS={controls}") and (
-            self._remote_controls == controls
-        ):
-            # not delivered: the next update sends it again
-            self._remote_controls = None
+        if not await self.send_cli_command(f"CONTROLS={controls}"):
+            self._forget_remote_controls(controls)
 
     def handle_stream_loss(self, *, rejoin: bool = True) -> bool:
         """
@@ -2000,6 +2001,28 @@ class AirPlayStream:
         ):
             return state_media
         return metadata
+
+    def _take_remote_controls(self) -> str | None:
+        """
+        Return the transport commands to tell the binary, None when it was told these already.
+
+        They count as told from here on, so a push that starts meanwhile leaves them out.
+        """
+        controls = ",".join(cast("AirPlayProvider", self.prov).get_remote_controls(self.player))
+        if controls == self._remote_controls:
+            return None
+        self._remote_controls = controls
+        return controls
+
+    def _forget_remote_controls(self, controls: str) -> None:
+        """
+        Have the next push tell the binary the transport commands again.
+
+        :param controls: The commands that did not arrive.
+        """
+        # a list taken meanwhile replaced these
+        if self._remote_controls == controls:
+            self._remote_controls = None
 
     async def _send_start_progress_anchor(self, audible_unix_ms: int, generation: int) -> None:
         """

@@ -3298,6 +3298,10 @@ async def test_initial_metadata_skips_artwork() -> None:
 async def test_metadata_line_breaks_are_replaced() -> None:
     """Line breaks in the metadata text never add lines to the SENDMETA command."""
     player = _make_player()
+    player.provider.get_remote_controls.return_value = [
+        AirPlayRemoteCommand.PLAY,
+        AirPlayRemoteCommand.PAUSE,
+    ]
     stream = AirPlayStream(player)
     stream._cli_proc = _make_cli_proc()
     metadata = MagicMock(
@@ -3314,6 +3318,7 @@ async def test_metadata_line_breaks_are_replaced() -> None:
         await stream.send_metadata(None, metadata, send_artwork=False)
 
     assert send_command.await_args_list[0].args[0].splitlines() == [
+        "CONTROLS=play,pause",
         "TITLE=Track ACTION=PAUSE",
         "ARTIST=Artist  VOLUME=0",
         "ALBUM=Album",
@@ -3321,6 +3326,95 @@ async def test_metadata_line_breaks_are_replaced() -> None:
         "ITEMID=item1",
         "ACTION=SENDMETA",
     ]
+
+
+def _track(title: str, image_url: str | None = None) -> MagicMock:
+    """Return media of a track of a queue, with the given title and artwork."""
+    return MagicMock(
+        title=title,
+        artist="Artist",
+        album="Album",
+        duration=180,
+        queue_item_id=title,
+        source_id=None,
+        image_url=image_url,
+    )
+
+
+@pytest.mark.asyncio
+async def test_now_playing_carries_the_remote_controls_when_they_changed() -> None:
+    """
+    An identity push tells the commands to offer only when they changed since they were told.
+
+    A push that does not arrive leaves them to the next one.
+    """
+    player = _make_player()
+    player.provider.get_remote_controls.return_value = [
+        AirPlayRemoteCommand.PLAY,
+        AirPlayRemoteCommand.STOP,
+    ]
+    stream = AirPlayStream(player)
+    stream._cli_proc = _make_cli_proc()
+
+    with patch.object(
+        stream, "send_cli_command", new_callable=AsyncMock, side_effect=[False, True, True, True]
+    ) as send_command:
+        for title in ("Lost", "First", "Second"):
+            await stream.send_metadata(None, _track(title), send_artwork=False)
+        player.provider.get_remote_controls.return_value = [AirPlayRemoteCommand.PLAY]
+        await stream.send_metadata(None, _track("Third"), send_artwork=False)
+
+    bundles = [call.args[0] for call in send_command.await_args_list]
+    assert [bundle.startswith("CONTROLS=") for bundle in bundles] == [True, True, False, True]
+    assert bundles[1].startswith("CONTROLS=play,stop\n")
+    assert bundles[3].startswith("CONTROLS=play\n")
+
+
+@pytest.mark.asyncio
+async def test_a_push_in_flight_while_connecting_carries_the_remote_controls() -> None:
+    """
+    The first now-playing push the binary gets carries the commands to offer.
+
+    A media update can start a push while the stream connects. It waits out the artwork render
+    holding the metadata lock and reaches the binary before the connection path does.
+    """
+    player = _make_player()
+    player.provider.get_remote_controls.return_value = [
+        AirPlayRemoteCommand.PLAY,
+        AirPlayRemoteCommand.STOP,
+    ]
+    stream = AirPlayStream(player)
+    stream._cli_proc = _make_cli_proc()
+    render_started, render_done = asyncio.Event(), asyncio.Event()
+    commands: list[str] = []
+
+    async def render_artwork(_image_url: str, _generation: int) -> tuple[str, None]:
+        render_started.set()
+        await render_done.wait()
+        return "/ma-runtime/artwork.jpg", None
+
+    async def send_cli_command(command: str) -> bool:
+        commands.append(command)
+        return True
+
+    with (
+        patch.object(stream, "_render_artwork_bounded", side_effect=render_artwork),
+        patch.object(stream, "send_cli_command", side_effect=send_cli_command),
+        patch.object(stream.commands_pipe, "wait_for_reader", new=AsyncMock(return_value=True)),
+        patch.object(stream, "_send_current_metadata", new_callable=AsyncMock),
+    ):
+        push = asyncio.create_task(
+            stream.send_metadata(None, _track("Track", "http://example.com/art.jpg"))
+        )
+        await render_started.wait()
+        stream._connected.set()
+        connecting = asyncio.create_task(stream.wait_for_connection())
+        await asyncio.sleep(0)
+        render_done.set()
+        await asyncio.gather(push, connecting)
+
+    first_push = next(command for command in commands if "ACTION=SENDMETA" in command)
+    assert first_push.startswith("CONTROLS=play,stop\n")
 
 
 @pytest.mark.asyncio
