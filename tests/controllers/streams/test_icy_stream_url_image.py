@@ -28,7 +28,7 @@ def _parse(stream_url: str) -> tuple[StreamDetails, MagicMock]:
         duration=0,
     )
     meta = f"StreamTitle='Tinashe - Too Easy';StreamUrl='{stream_url}';StreamArtwork='';"
-    StreamsAudio(mass)._parse_icy_metadata(meta.encode(), sd)
+    StreamsAudio(mass)._radio._parse_icy_metadata(meta.encode(), sd)
     return sd, mass
 
 

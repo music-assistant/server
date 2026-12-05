@@ -391,6 +391,10 @@ STREAMDETAILS_INBAND_TITLE_HANDOFF_KEY: Final[str] = "inband_title_handoff"
 # stream title after an opted-in provider takes ownership of stream_metadata
 # (StreamDetails.stream_title is a derived view whose setter would overwrite it).
 STREAMDETAILS_INBAND_TITLE_KEY: Final[str] = "inband_stream_title"
+# StreamDetails.data key where the streams controller records how many seconds behind the
+# live edge an HLS radio stream started (None when its playlist gave no segment durations),
+# so the title shown follows what the listener hears.
+STREAMDETAILS_HLS_START_SECONDS_KEY: Final[str] = "hls_start_seconds"
 
 # The analysis tables live in their own SQLite file, on a connection of their own.
 AA_DB_FILENAME: Final[str] = "audio_analysis.db"

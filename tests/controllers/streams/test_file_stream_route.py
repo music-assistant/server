@@ -37,10 +37,10 @@ from music_assistant.controllers.streams.file_stream import (
     MAX_FILL_SECONDS,
     PRECISE_LENGTH_MARGIN,
     FileStream,
-    FileStreams,
     mp3_frame_count,
     mp3_frame_offset,
 )
+from music_assistant.controllers.streams.kept_streams import KeptStreams
 from music_assistant.helpers.ffmpeg import check_ffmpeg_version, get_ffmpeg_stream
 from music_assistant.models.player_protocol import PlayerProtocol
 
@@ -233,7 +233,7 @@ class _Rig:
         ctrl._active_output_streams = 0
         ctrl._requested_item_ids.return_value = set()
         ctrl._release_abandoned_item_sources = AsyncMock()
-        ctrl._file_streams = FileStreams()
+        ctrl._file_streams = KeptStreams()
         ctrl._delivery_choices = {}
         ctrl._lossy_sources = {}
         # bind the real methods: the mocked self would silently swallow them otherwise
@@ -292,7 +292,7 @@ class _Rig:
     @property
     def file(self) -> FileStream:
         """Return the file the player fetches the track as."""
-        (file,) = self.ctrl._file_streams._files[PLAYER_ID].values()
+        (file,) = self.ctrl._file_streams._streams[PLAYER_ID].values()
         assert isinstance(file, FileStream)
         return file
 
@@ -634,7 +634,7 @@ async def test_a_file_asked_under_a_group_id_outlives_a_change_of_its_leader(rig
     assert start == whole_file[:KIB_16]
     assert rig.encodes == 1
     assert rig.ctrl.audio.get_player_output_plan.call_args.kwargs["protocol_id"] == "old_leader"
-    assert list(rig.ctrl._file_streams._files) == [PLAYER_ID]
+    assert list(rig.ctrl._file_streams._streams) == [PLAYER_ID]
     old_leader.on_file_requested_again.assert_not_called()
     new_leader.on_file_requested_again.assert_called_once_with()
 

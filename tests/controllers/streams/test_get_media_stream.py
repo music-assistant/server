@@ -1415,7 +1415,7 @@ async def test_music_provider_slot_is_acquired_before_hls_resolution(
         assert not provider.has_available_stream_slot
         return SimpleNamespace(path="http://test.invalid/media.m3u8")
 
-    monkeypatch.setattr(audio, "get_hls_substream", _get_hls_substream)
+    monkeypatch.setattr(audio._radio, "get_hls_substream", _get_hls_substream)
     streamdetails = StreamDetails(
         provider=provider.instance_id,
         item_id="track-1",
@@ -1901,7 +1901,7 @@ async def test_get_media_stream_leaves_other_streams_alone(
             async def _get_hls_substream(_url: str) -> SimpleNamespace:
                 return SimpleNamespace(path="http://test.invalid/media.mp3")
 
-            monkeypatch.setattr(audio, "get_hls_substream", _get_hls_substream)
+            monkeypatch.setattr(audio._radio, "get_hls_substream", _get_hls_substream)
         case "multi-part":
             streamdetails = _multi_part_streamdetails()
             fake_stream, _ = _recording_multi_file_stream()
@@ -1971,7 +1971,7 @@ def _radio_refresh_setup(
     async def _resolve_radio_stream(url: str) -> tuple[str, StreamType]:
         return url.replace("fresh", "fresh-resolved"), StreamType.HLS
 
-    monkeypatch.setattr(audio, "resolve_radio_stream", _resolve_radio_stream)
+    monkeypatch.setattr(audio._radio, "resolve_radio_stream", _resolve_radio_stream)
     fake_media_stream, opened_paths = _radio_runs(*runs)
     monkeypatch.setattr(audio, "_get_media_stream", fake_media_stream)
     streamdetails = StreamDetails(
@@ -2067,8 +2067,8 @@ async def test_hls_radio_input_reads_ahead_of_realtime(monkeypatch: pytest.Monke
     async def _get_start(_url: str) -> tuple[int, float | None]:
         return 4, 20.0
 
-    monkeypatch.setattr(audio, "get_hls_substream", _get_hls_substream)
-    monkeypatch.setattr(audio, "_get_hls_radio_start", _get_start)
+    monkeypatch.setattr(audio._radio, "get_hls_substream", _get_hls_substream)
+    monkeypatch.setattr(audio._radio, "get_hls_radio_start", _get_start)
     streamdetails = StreamDetails(
         provider="test_provider",
         item_id="station-1",

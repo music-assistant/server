@@ -75,6 +75,7 @@ controllers/streams/
   hls_stream.py        - HlsStream: a track as an HLS stream with its length, FLAC segments in fragmented MP4
   live_hls_stream.py   - LiveHlsStream: a stream without a length as a live HLS stream
   mixed_track.py       - MixedTrack: the stream of a track with the mixes it starts and ends with, kept so a file can be cut from it
+  kept_streams.py      - KeptStreams: the files, HLS and live HLS streams players fetch in parts, a few per player between their requests
   item_claims.py       - ItemClaims: the queue items streams decided to play, held for the playback session of the stream that claims them
   item_gain.py         - ItemGain, GainStage, ItemGains: the gain an item plays at with Automatic volume normalization when it has no loudness value of its own, and the stage that applies it
   audio_analysis.py    - AudioAnalysisController: analysis storage (audio_analysis.db) and scheduling
@@ -84,6 +85,7 @@ controllers/streams/
   live_announcements.py - LiveAnnouncementManager: inbound WebSocket for spoken audio, played as an announcement
   constants.py         - Shared constants (buffer sizes, config keys)
   errors.py            - Error types raised while acquiring a stream (RadioStreamRefusedError)
+  radio.py             - RadioStreams: the stream a radio url points to, and reading its ICY, Shoutcast, HLS and plain streams with the titles they carry
   ogg_handler.py       - Chained OGG stream stitching for radio
   inband_titles.py     - Hands the title in a radio stream to its provider once it is heard
   smart_fades/         - Smart crossfade planning and mixing
@@ -191,7 +193,7 @@ their users and the streams that claim their items.
 
 `StreamsAudio` is the audio processing sub-controller, initialized as `self.audio` on the StreamsController. It handles all audio-related logic that needs access to the MusicAssistant instance:
 
-- **Stream acquisition**: `get_media_stream`, `get_stream_details`, radio/HTTP/file stream helpers
+- **Stream acquisition**: `get_media_stream`, `get_stream_details`, HTTP/file stream helpers; a radio station is read by `RadioStreams` (`radio.py`)
 - **Queue streaming**: `get_queue_item_stream`, `get_queue_item_stream_with_smartfade`, `get_queue_flow_stream`
 - **Format selection**: `get_output_format`, `item_output_format`, `select_pcm_format`, `select_flow_pcm_format`
 - **Output plans**: `get_player_output_plan`
