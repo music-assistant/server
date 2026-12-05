@@ -570,6 +570,9 @@ async def get_ffmpeg_stream(
         # the OS process has actually exited, leaving returncode as None if checked directly
         with suppress(TimeoutError):
             await ffmpeg_proc.wait_with_timeout(5)
+    # a failed input goes first: ffmpeg exits non-zero on a compressed input that broke off
+    if feeder_exception := ffmpeg_proc.stdin_feeder_exception:
+        _raise_feeder_error(feeder_exception)
     if ffmpeg_proc.returncode not in (None, 0) or ffmpeg_proc.concat_error:
         # unclean exit of ffmpeg - raise error with log tail
         log_lines = -20 if ffmpeg_proc.concat_error else -5
@@ -577,8 +580,6 @@ async def get_ffmpeg_stream(
             "\n".join(list(ffmpeg_proc.log_history)[log_lines:])
         )
         raise AudioError(log_tail)
-    if feeder_exception := ffmpeg_proc.stdin_feeder_exception:
-        _raise_feeder_error(feeder_exception)
 
 
 async def get_ffmpeg_overlay_stream(
@@ -625,12 +626,12 @@ async def get_ffmpeg_overlay_stream(
         # the OS process has actually exited, leaving returncode as None if checked directly
         with suppress(TimeoutError):
             await ffmpeg_proc.wait_with_timeout(5)
+    if feeder_exception := ffmpeg_proc.stdin_feeder_exception:
+        _raise_feeder_error(feeder_exception)
     if ffmpeg_proc.returncode not in (None, 0):
         # unclean exit of ffmpeg - raise error with log tail
         log_tail = "\n" + mask_sources_in_ffmpeg_log("\n".join(list(ffmpeg_proc.log_history)[-5:]))
         raise AudioError(log_tail)
-    if feeder_exception := ffmpeg_proc.stdin_feeder_exception:
-        _raise_feeder_error(feeder_exception)
 
 
 def get_ffmpeg_resample_filter(
