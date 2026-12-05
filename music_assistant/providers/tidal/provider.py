@@ -24,7 +24,7 @@ from music_assistant_models.media_items import (
 )
 
 from music_assistant.constants import CONF_ENTRY_UNOFFICIAL_PROVIDER
-from music_assistant.controllers.cache import use_cache
+from music_assistant.controllers.cache import forget_cached, use_cache
 from music_assistant.models.music_provider import MusicProvider
 from music_assistant.models.recommendation_payload import RecommendationPayloadMixin
 
@@ -246,10 +246,14 @@ class TidalProvider(RecommendationPayloadMixin, MusicProvider):
         """Get a list of 10 most popular tracks for the given artist."""
         return await self.media.get_artist_toptracks(prov_artist_id)
 
-    @use_cache(3600 * 3, allow_expired_cache=True)
     async def get_playlist_tracks(self, prov_playlist_id: str, page: int = 0) -> list[Track]:
         """Get playlist tracks."""
-        return await self.media.get_playlist_tracks(prov_playlist_id, page)
+        if prov_playlist_id.startswith("mix_"):
+            # Tidal replaces the tracks of a mix on its own schedule: a stale list would show
+            # other tracks than the ones that play, so a mix is only read from the cache of
+            # its feed, which is never served stale
+            return await self.media.get_playlist_tracks(prov_playlist_id, page)
+        return await self._get_cached_playlist_tracks(prov_playlist_id, page)
 
     async def get_stream_details(
         self, item_id: str, media_type: MediaType = MediaType.TRACK
@@ -342,6 +346,10 @@ class TidalProvider(RecommendationPayloadMixin, MusicProvider):
     ) -> None:
         """Move tracks of a playlist as one block to another position (all 1-based)."""
         await self.playlists.move_tracks(prov_playlist_id, positions, to_position)
+
+    async def forget_playlist_tracks(self, prov_playlist_id: str) -> None:
+        """Drop the cached tracks of a playlist, so the next read fetches them anew."""
+        await forget_cached(self._get_cached_playlist_tracks, prov_playlist_id)
 
     async def get_recommendations(self) -> list[RecommendationFolder]:
         """Get this provider's available recommendation rows, without items."""
@@ -473,6 +481,11 @@ class TidalProvider(RecommendationPayloadMixin, MusicProvider):
         )
         if lib_track:
             await self._heal_track_mapping(lib_track.item_id, stale_id, live_id)
+
+    @use_cache(3600 * 3, allow_expired_cache=True)
+    async def _get_cached_playlist_tracks(self, prov_playlist_id: str, page: int) -> list[Track]:
+        """Get the tracks of a playlist that is not a mix."""
+        return await self.media.get_playlist_tracks(prov_playlist_id, page)
 
     async def _fetch_recommendation_payload(self) -> list[RecommendationFolder]:
         """Fetch and parse the full recommendations payload (folders WITH items)."""
