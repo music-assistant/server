@@ -18,6 +18,7 @@ from music_assistant.controllers.provider_proxy.controller import ProxyBudgetUse
 from music_assistant.helpers.throttle_retry import (
     RequestPriority,
     ThrottlerManager,
+    is_rate_limit_error,
     request_priority,
     throttle_with_retries,
 )
@@ -455,6 +456,18 @@ async def test_budget_wait_arms_no_provider_cooldown(registered: Rig) -> None:
     # a direct call goes ahead, and so does a user request, which still asks the proxy
     assert await provider.get_json("/other") == DIRECT_BODY
     assert await provider.get_json("/api/get") == PROXIED_BODY
+
+
+async def test_short_budget_wait_keeps_the_rate_limit_message(registered: Rig) -> None:
+    """A budget wait that uses up the last attempt still ends in the rate limit message."""
+    rig = registered
+    provider = ThrottledProvider(rig)
+    provider.throttler = ThrottlerManager(rate_limit=10, low_priority_retry_attempts=1)
+    rig.proxy.answers.append(Answer(429, {"Retry-After": "30"}, BUDGET_429.body))
+    with request_priority(RequestPriority.LOW), pytest.raises(RetriesExhausted) as err:
+        await provider.get_json("/api/get")
+    assert is_rate_limit_error(err.value)
+    assert provider.throttler.cooldown_remaining == 0
 
 
 async def test_502_opens_the_route_breaker(registered: Rig, clock: ManualClock) -> None:
