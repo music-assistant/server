@@ -3,11 +3,12 @@
 import sqlite3
 from collections.abc import AsyncGenerator
 from typing import Any
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch
 
 import pytest
-from music_assistant_models.config_entries import ConfigActionResult
-from music_assistant_models.enums import MediaType
+from music_assistant_models.auth import User, UserRole
+from music_assistant_models.config_entries import ConfigActionResult, ProviderAccess
+from music_assistant_models.enums import MediaType, ProviderSharing, ProviderType
 from music_assistant_models.errors import (
     MediaNotFoundError,
     MusicAssistantError,
@@ -20,8 +21,11 @@ from music_assistant.constants import VACUUM_MIN_RECLAIM_RATIO
 from music_assistant.controllers.music import MusicController
 from music_assistant.controllers.music.constants import CONF_RESET_DB
 from music_assistant.controllers.music.database import MusicDatabaseSetupMixin
+from music_assistant.controllers.webserver.helpers.auth_middleware import set_current_user
 from music_assistant.helpers.database import DatabaseConnection
 from music_assistant.mass import MusicAssistant
+from music_assistant.models.music_provider import MusicProvider
+from tests.common import set_music_source_access
 
 
 @pytest.fixture
@@ -96,6 +100,42 @@ async def test_reset_db_action_reports_its_outcome(music: MusicController) -> No
     assert isinstance(result, ConfigActionResult)
     assert result.translation_key == f"{CONF_RESET_DB}.result"
     assert result.open_url is None
+
+
+@pytest.mark.parametrize(("role", "synced"), [(UserRole.ADMIN, True), (UserRole.USER, False)])
+async def test_sync_of_a_source_not_shared_with_the_user(
+    music: MusicController, role: UserRole, synced: bool
+) -> None:
+    """An admin can sync a music source of another user; a member can not."""
+    sources = [
+        MagicMock(spec=MusicProvider, type=ProviderType.MUSIC, instance_id=instance_id)
+        for instance_id in ("spotify--own", "spotify--other")
+    ]
+    set_music_source_access(
+        music.mass,
+        {
+            "spotify--own": ProviderAccess(owner="user-a", sharing=ProviderSharing.PRIVATE),
+            "spotify--other": ProviderAccess(owner="user-b", sharing=ProviderSharing.PRIVATE),
+        },
+    )
+    music.mass.tasks = MagicMock()
+    set_current_user(User(user_id="user-a", username="user-a", role=role))
+    try:
+        with (
+            patch.object(
+                type(music.mass), "providers", new_callable=PropertyMock, return_value=sources
+            ),
+            patch.object(music, "library_supported", return_value=True),
+            patch.object(music, "_schedule_provider_mediatype_sync", AsyncMock()),
+            patch.object(
+                music.mass.config, "get_provider_config_value", AsyncMock(return_value=True)
+            ),
+        ):
+            tasks = await music.start_sync([MediaType.TRACK], ["spotify--other"])
+    finally:
+        set_current_user(None)
+
+    assert bool(tasks) is synced
 
 
 async def test_reset_db_action_is_destructive(music: MusicController) -> None:
