@@ -817,13 +817,10 @@ class ChromecastPlayer(PlayerProtocol):
             self.type == PlayerType.PLAYER
             and self.active_cast_group is None
             and self._attr_active_source is not None
-            and status.app_id in (None, IDLE_APP_ID)
             and cast_idle
         ):
             # After reconnect the receiver may report that its external app is gone
             # without a final media status. A group member follows the group's app.
-            self.mass.cancel_timer(self._app_track_change_task_id)
-            self._app_track_change_ends = None
             self._reset_to_idle()
         else:
             self.update_state()
