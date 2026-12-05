@@ -54,6 +54,9 @@ CACHE_CATEGORY_MISSING_ALBUM_COPIES: Final[int] = 14
 MISSING_ALBUM_COPY_CACHE_EXPIRATION: Final[int] = 7 * 24 * 3600
 # how long an assembled listing is served without asking the providers again
 LISTING_CACHE_EXPIRATION: Final[int] = 15 * 60
+# how many next pages one request for a page of a listing may fetch from its source, so a page
+# that the filters empty does not end the scrolling early
+MAX_LISTING_EXTENSIONS: Final[int] = 2
 # a browse folder can show what is live right now, so it is kept just long enough to page
 # through it
 BROWSE_CACHE_EXPIRATION: Final[int] = 2 * 60

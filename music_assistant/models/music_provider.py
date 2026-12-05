@@ -93,7 +93,8 @@ DEFAULT_MAX_CONCURRENT_STREAMS: Final[int] = 5
 # next track, shorter than another queue's playback start waits for a slot
 STREAM_SLOT_RESERVATION: Final[float] = 5.0
 # a music service stops paging through an artist's discography at this many releases, so
-# one user action never costs a number of requests that grows with the catalogue (usage policy)
+# one user action never costs a number of requests that grows with the catalogue (usage policy);
+# someone scrolling on through the releases gets the next ones this many at a time
 ARTIST_ALBUMS_LIMIT: Final[int] = 100
 # a provider-wide payload change fails every single item, so only the first failures
 # of a sync run are logged in full to keep the (rotating) log file usable
@@ -717,6 +718,24 @@ class MusicProvider(MediaCatalogMixin, RecommendationsMixin, AudioStreamMixin, P
         Only called if provider supports ProviderFeature.ARTIST_ALBUMS.
         """
         raise NotImplementedError
+
+    async def get_artist_albums_page(
+        self, prov_artist_id: str, page_token: str | None
+    ) -> tuple[list[Album], str | None]:
+        """
+        Get one page of the albums of the given artist.
+
+        A music service overrides this to reach the releases beyond ARTIST_ALBUMS_LIMIT: pages
+        of about ARTIST_ALBUMS_LIMIT releases, newest first, the first page being what
+        get_artist_albums returns. The default returns get_artist_albums as the only page.
+        Only called if provider supports ProviderFeature.ARTIST_ALBUMS.
+
+        :param prov_artist_id: The artist's id on the provider.
+        :param page_token: Where to continue, as returned with the previous page; None for
+            the first page.
+        :return: The albums of the page and the token of the next page, None on the last page.
+        """
+        return await self.get_artist_albums(prov_artist_id), None
 
     async def get_artist_tracks(self, prov_artist_id: str) -> list[Track]:
         """

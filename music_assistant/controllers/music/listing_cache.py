@@ -2,8 +2,9 @@
 The cache of the listings assembled from the providers.
 
 A container's listing is assembled once and kept as a whole for a while, so paging, sorting
-and searching it never ask the providers again. Entries are grouped by the container's uri,
-which is what an edit or refresh of the container drops.
+and searching it never ask the providers again. A listing its source gives only the start of
+remembers where the source continues, so it can be extended a page at a time. Entries are
+grouped by the container's uri, which is what an edit or refresh of the container drops.
 """
 
 from __future__ import annotations
@@ -37,6 +38,9 @@ _fills: dict[str, asyncio.Future[Exception | None]] = {}
 # how often the listings of a container were dropped: a fill only keeps what it assembled
 # while that number stood still
 _generations: dict[str, int] = {}
+# the extensions in flight, keyed on the entry they extend, so concurrent requests fetch the
+# next page once
+_extensions: dict[str, asyncio.Future[None]] = {}
 
 
 @dataclass(slots=True)
@@ -47,10 +51,12 @@ class Listing[ItemT: MediaItem]:
     :param items: The items, in the order the sources list them.
     :param complete: Whether every source answered; an incomplete listing is served but
         not kept, so the next request asks the sources again.
+    :param next_page: Where the source continues a listing it gave only the start of.
     """
 
     items: list[ItemT]
     complete: bool = True
+    next_page: str | None = None
 
 
 async def cached_listing[ItemT: MediaItem](
@@ -82,9 +88,7 @@ async def cached_listing[ItemT: MediaItem](
         the assembly to, when they do.
     :param expiration: How many seconds the assembled listing is served from the cache.
     """
-    key = listing.value
-    if narrowed_to is not None:
-        key += f".{','.join(sorted(narrowed_to))}"
+    key = _key(listing, narrowed_to)
     entry = f"{uri}|{key}"
     while (items := await _read(mass, uri, key, item_type)) is None:
         if (fill := _fills.get(entry)) is None:
@@ -103,6 +107,69 @@ async def cached_listing[ItemT: MediaItem](
         if error is not None:
             raise error
     return cast("list[ItemT]", items)
+
+
+async def extend_listing[ItemT: MediaItem](
+    mass: MusicAssistant,
+    listing: ListingType,
+    uri: str,
+    fetch_next: Callable[[str], Awaitable[Listing[ItemT]]],
+    *,
+    item_type: Any,
+    loaded: int,
+    narrowed_to: Sequence[str] | None = None,
+    expiration: int = LISTING_CACHE_EXPIRATION,
+) -> list[ItemT] | None:
+    """
+    Extend a cached listing whose source holds more with the source's next page.
+
+    :param mass: The MusicAssistant instance.
+    :param listing: The listing being served.
+    :param uri: The uri of the container the listing belongs to.
+    :param fetch_next: Fetches the source's page at the given page token.
+    :param item_type: The type of the items, to rebuild them from the cache.
+    :param loaded: The number of items in the caller's copy of the listing; a listing that
+        grew beyond it meanwhile is returned without fetching more.
+    :param narrowed_to: The provider instances the listing is narrowed to, as passed to
+        `cached_listing`.
+    :param expiration: How many seconds the extended listing is served from the cache.
+    :return: The extended listing, carrying the calling user's favorites; None when the
+        source holds no more or the listing is no longer cached.
+    """
+    key = _key(listing, narrowed_to)
+    entry = f"{uri}|{key}"
+    while (pending := _extensions.get(entry)) is not None:
+        await asyncio.shield(pending)
+    done = _extensions[entry] = asyncio.get_running_loop().create_future()
+    try:
+        # the request that just assembled the listing may be a refresh: read what it kept
+        cached = await mass.cache.get(
+            key, provider=uri, category=CACHE_CATEGORY_LISTINGS, allow_bypass=False
+        )
+        if cached is None:
+            return None
+        items = await asyncio.to_thread(_rebuild, cached, item_type)
+        if len(items) <= loaded:
+            next_page = await mass.cache.get(
+                _next_page_key(key),
+                provider=uri,
+                category=CACHE_CATEGORY_LISTINGS,
+                allow_bypass=False,
+            )
+            if next_page is None:
+                return None
+            generation = _generations.get(uri, 0)
+            page = await fetch_next(next_page)
+            known = {item.uri for item in items}
+            items += [item for item in page.items if item.uri not in known]
+            if _generations.get(uri, 0) == generation:
+                await _keep(mass, uri, key, Listing(items, next_page=page.next_page), expiration)
+                if _generations.get(uri, 0) != generation:
+                    await mass.cache.delete(key, category=CACHE_CATEGORY_LISTINGS, provider=uri)
+        return cast("list[ItemT]", await _with_favorites(mass, items))
+    finally:
+        done.set_result(None)
+        _extensions.pop(entry, None)
 
 
 async def invalidate_listings(mass: MusicAssistant, item: MediaItem | ItemMapping) -> None:
@@ -182,18 +249,48 @@ async def _fill(
     generation = _generations.get(uri, 0)
     assembled = await assemble()
     if assembled.complete and _generations.get(uri, 0) == generation:
-        # the items are serialized off the event loop, as the cache does for provider results
-        await mass.cache.set(
-            key,
-            cast("SerializableType", assembled.items),
-            expiration=expiration,
-            provider=uri,
-            category=CACHE_CATEGORY_LISTINGS,
-        )
+        await _keep(mass, uri, key, assembled, expiration)
         if _generations.get(uri, 0) != generation:
             # an invalidation ran while the entry was being written
             await mass.cache.delete(key, category=CACHE_CATEGORY_LISTINGS, provider=uri)
     return assembled
+
+
+async def _keep(
+    mass: MusicAssistant, uri: str, key: str, assembled: Listing[Any], expiration: int
+) -> None:
+    """Keep a listing's items and where its source continues it."""
+    # the items are serialized off the event loop, as the cache does for provider results
+    await mass.cache.set(
+        key,
+        cast("SerializableType", assembled.items),
+        expiration=expiration,
+        provider=uri,
+        category=CACHE_CATEGORY_LISTINGS,
+    )
+    if assembled.next_page is None:
+        await mass.cache.delete(_next_page_key(key), category=CACHE_CATEGORY_LISTINGS, provider=uri)
+    else:
+        await mass.cache.set(
+            _next_page_key(key),
+            assembled.next_page,
+            expiration=expiration,
+            provider=uri,
+            category=CACHE_CATEGORY_LISTINGS,
+        )
+
+
+def _key(listing: ListingType, narrowed_to: Sequence[str] | None) -> str:
+    """Return the cache key of a listing, per set of provider instances it is narrowed to."""
+    key = listing.value
+    if narrowed_to is not None:
+        key += f".{','.join(sorted(narrowed_to))}"
+    return key
+
+
+def _next_page_key(key: str) -> str:
+    """Return the cache key of where the source continues the listing kept under a key."""
+    return f"{key}|next_page"
 
 
 def _rebuild(raw_items: list[dict[str, Any]], item_type: Any) -> list[Any]:
