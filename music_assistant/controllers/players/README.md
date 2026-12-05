@@ -718,9 +718,11 @@ and still waits for another one, holds that off.
   level. And when a protocol turns out unable to play the announcement natively after all: it raises
   `NativeAnnouncementUnavailable` before anything of it is heard, and the announcement is played as
   media instead, from the audio that is rendered already, by the group when none of its members
-  played it. A native announcement leaves the volume of the player as it is when the output that
-  plays it does not handle that volume itself, for example when a receiver behind a Home Assistant
-  entity does: it plays at the level the device plays at.
+  played it. The protocol that plays a native announcement applies the announcement volume
+  itself; the volume control of the player is not changed for it, as that control (a receiver
+  behind a Home Assistant entity, say) may serve other sources as well. A device with a static
+  volume (such as a fixed line-out), or a player without a volume control, plays it at the level
+  it plays at and adjusts no volume for announcements by default.
   An announcement to a player plays on that player alone, also when it is a member of a group
   or leads others: played as media, it takes the player out of its group, or the members off the
   leader, for the clip and puts them back afterwards. An announcement to a group player plays on all

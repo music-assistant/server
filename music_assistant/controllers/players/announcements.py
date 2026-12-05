@@ -18,7 +18,7 @@ from math import ceil
 from typing import TYPE_CHECKING, cast
 
 from music_assistant_models.auth import Scope
-from music_assistant_models.constants import PLAYER_CONTROL_NATIVE, PLAYER_CONTROL_NONE
+from music_assistant_models.constants import PLAYER_CONTROL_NONE
 from music_assistant_models.enums import (
     MediaType,
     PlaybackState,
@@ -285,7 +285,7 @@ class AnnouncementsMixin(_PlayerControllerBase):
         announce_player = self._resolve_announce_player(player)
         if announce_player is None:
             return True
-        return AnnouncementFeature.SUPPORTS_VOLUME in announce_player.announcement_features
+        return self._native_route_takes_volume(player, announce_player)
 
     async def _run_announcement(
         self,
@@ -730,20 +730,17 @@ class AnnouncementsMixin(_PlayerControllerBase):
                 for muted_player in muted_players:
                     tg.create_task(self._set_announcement_mute(muted_player, False))
             announcement_volume = self.get_announcement_volume(player.player_id, volume_level)
-            if (
-                announcement_volume is not None
-                and AnnouncementFeature.APPLIES_VOLUME not in announce_player.announcement_features
-                and not self._output_owns_volume(player, announce_player)
+            if announcement_volume is not None and not self._native_route_takes_volume(
+                player, announce_player
             ):
-                # The level is resolved on the scale of the control that owns the player's
-                # volume, so an output that does not own it cannot apply it: whatever it sets
-                # is discarded or stacks on that control. The control is left alone too, as it
-                # may serve other sources besides this player (such as a receiver a TV plays
-                # through), so the clip plays at the level the device plays at now.
-                self.logger.debug(
-                    "Announcement to player %s - the announcing output does not handle its "
-                    "volume, playing it at the current volume",
+                # the level is not applied through the player's volume control instead: that
+                # control may serve other sources besides this player (such as a receiver a TV
+                # plays through)
+                self.logger.info(
+                    "Announcement to player %s - its volume can not be adjusted for the "
+                    "announcement, ignoring volume %s",
                     player.name,
+                    announcement_volume,
                 )
                 announcement_volume = None
             await announce_player.play_announcement(announcement, announcement_volume)
@@ -1150,25 +1147,24 @@ class AnnouncementsMixin(_PlayerControllerBase):
         )
         await self._handle_cmd_volume_set(volume_player.player_id, announcement_volume)
 
-    def _output_owns_volume(self, player: Player, announce_player: PlayerProtocol) -> bool:
+    def _native_route_takes_volume(self, player: Player, announce_player: PlayerProtocol) -> bool:
         """
-        Return True if the announcing output can apply the announcement volume itself.
+        Return True if a protocol that announces natively plays the clip at a requested volume.
+
+        A device with a static volume (such as a fixed line-out), or a player set up without a
+        volume control, plays it at the level it plays at.
 
         :param player: The player the announcement is played on.
         :param announce_player: The protocol of the player that plays the announcement.
         """
-        volume_control = player.volume_control_for_output(announce_player.protocol_id)
-        if volume_control == PLAYER_CONTROL_NATIVE:
-            # A native volume lives on the player itself, so only its own output can
-            # apply it: an audio protocol rendering the audio has no way to reach it.
-            return announce_player is player.own_protocol
-        if volume_control == announce_player.protocol_id:
-            # the volume lives on the device the announcing output talks to
+        features = announce_player.announcement_features
+        if AnnouncementFeature.APPLIES_VOLUME in features:
             return True
-        # a bridge protocol riding on the announcing output forwards its volume to it
-        if control_protocol := player.attached_protocols.get(volume_control):
-            return control_protocol.underlying_protocol_id == announce_player.protocol_id
-        return False
+        return (
+            AnnouncementFeature.SUPPORTS_VOLUME in features
+            and PlayerFeature.VOLUME_SET in announce_player.supported_features
+            and player.volume_control_for_output(announce_player.protocol_id) != PLAYER_CONTROL_NONE
+        )
 
     async def _set_announcement_mute(self, player: Player, muted: bool) -> None:
         """
