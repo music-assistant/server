@@ -488,6 +488,14 @@ Handled in `_handle_dacp_request()` in [provider.py](provider.py):
 | `device-prevent-playback=1` | Device switched to another source or powered off |
 | `device-prevent-playback=0` | Device ready for playback again |
 
+### Receiver Transport Controls
+
+An Apple receiver (a HomePod, an Apple TV, the card for it in an iPhone's Control Center) shows the transport buttons the sender says it supports. The binary tells it over MediaRemote and reports what it sends on stdout: `[EVENT] remote command=<play|pause|play_pause|stop|next|previous>`, `seek position_ms=<ms>` for scrubbing and `skip interval_ms=<signed ms>` for a Siri skip forward or back. `handle_remote_command()` in [provider.py](provider.py) acts on these like on the DACP commands above, on the player whose playback they control: the one the Sendspin bridge names while it streams, else the player of the protocol (a speaker of a set acts for its set).
+
+`CONTROLS=<names>` on the command pipe tells the binary which of `play`, `pause`, `stop`, `next`, `previous` and `seek` to offer (`get_remote_controls()`). A queue offers play, pause, next and previous, and seek within an item with a known length; a source what its flags allow (`can_play_pause`, `can_next_previous`, `can_seek`, and play also for a source Music Assistant can start again). Where what plays cannot be paused, such a source or radio, stop takes the place of pause: a receiver shows one of the two. The list goes out when the connection is set up, again whenever it changes after a player update, and rides along with a now-playing push whenever it changed since it was last sent: an Apple TV's own screen keeps the list of the first now-playing push for the whole session, whichever path gets there first, while an iPhone follows the later changes.
+
+A receiver can echo a command Music Assistant just sent, so play and play/pause are not acted on while Music Assistant's own stream to it starts. A stop is always acted on. MediaRemote also re-sends a command it sees unfulfilled at about 10 Hz, and a stop about every 200 ms for as long as playback goes on: a command repeated within a short window counts once (two seconds for next/previous and stop, half a second for the others), but a seek to another position is a new command and every skip counts.
+
 ### Volume Ownership
 
 An AirPlay volume command sets the receiver's own volume, and that level stays behind on the device after the session ends. Music Assistant therefore only sends one when nothing else owns the volume of this output: on a device that is also reachable through a native provider or another protocol (a Sonos speaker, an AV receiver), the stream simply plays at the level the device is already set to, and volume stays with that provider.
@@ -558,6 +566,8 @@ and verify it against that release's `SHA256SUMS`. For local source development,
   `ACTION=FLUSH` flushes the live stream in place (acknowledged by
   `[STATUS] flushed`) so the same stdin can be refilled for a seek/next
 - Examples: `ACTION=PLAY`, `ACTION=PAUSE`, `VOLUME=50`, `TITLE=Song Name`
+- `CONTROLS=<names>` sets the transport commands the receiver offers (see
+  [Receiver Transport Controls](#receiver-transport-controls))
 - MA creates the pipe and sends text metadata immediately after process start;
   timeline-anchored metadata and artwork are refreshed once the receiver connects
 
@@ -569,6 +579,8 @@ and verify it against that release's `SHA256SUMS`. For local source development,
 **Output** (stdout):
 - `[STATUS] latency ...` line with the effective lead and the device's
   reported buffering window (parsed by `_stdout_reader()` for diagnostics)
+- `[EVENT] remote command=...` lines with the transport commands of the receiver
+  (see [Receiver Transport Controls](#receiver-transport-controls))
 
 The provider monitors stderr in a separate task (`_stderr_reader()` in [stream.py](stream.py)) to:
 - Update player state

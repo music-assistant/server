@@ -6,11 +6,15 @@ import time
 from collections.abc import Coroutine
 from contextlib import AbstractContextManager
 from ipaddress import ip_address
+from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from music_assistant_models.enums import PlaybackState
+from music_assistant_models.enums import EventType, MediaType, PlaybackState
+from music_assistant_models.event import MassEvent
+from music_assistant_models.player import PlayerMedia, PlayerSource
+from music_assistant_models.player_queue import PlayerQueue
 
 from music_assistant.constants import VERBOSE_LOG_LEVEL
 from music_assistant.helpers.timeline_clock import TimelineClock
@@ -1578,3 +1582,121 @@ def test_remote_skip_skips_within_what_plays(interval_ms: int, seconds: int) -> 
     prov.handle_remote_command(airplay_player, AirPlayRemoteCommand.SKIP, interval_ms=interval_ms)
 
     cast("MagicMock", prov.mass).players.cmd_skip.assert_called_once_with("plc43875e9e53a", seconds)
+
+
+@pytest.mark.parametrize(("position_ms", "seconds"), [(305_525, 306), (0, 0)])
+def test_remote_seek_goes_to_the_position_in_whole_seconds(position_ms: int, seconds: int) -> None:
+    """A scrub on the receiver seeks its player to that position, in whole seconds."""
+    prov, airplay_player = _remote_command_player(None)
+
+    prov.handle_remote_command(airplay_player, AirPlayRemoteCommand.SEEK, position_ms=position_ms)
+
+    cast("MagicMock", prov.mass).players.cmd_seek.assert_called_once_with("plc43875e9e53a", seconds)
+
+
+def test_remote_stop_stops_the_player() -> None:
+    """The stop button of the receiver stops its player."""
+    prov, airplay_player = _remote_command_player(None)
+    airplay_player.stream.start_pending = False
+
+    prov.handle_remote_command(airplay_player, AirPlayRemoteCommand.STOP)
+
+    cast("MagicMock", prov.mass).players.cmd_stop.assert_called_once_with("plc43875e9e53a")
+
+
+def test_remote_stop_is_acted_on_while_the_own_stream_starts() -> None:
+    """A stop is never taken for an echo, also not while the stream of Music Assistant starts."""
+    prov, airplay_player = _remote_command_player(None)
+    airplay_player.stream.running = True
+    airplay_player.stream.start_pending = True
+
+    prov.handle_remote_command(airplay_player, AirPlayRemoteCommand.STOP)
+
+    cast("MagicMock", prov.mass).players.cmd_stop.assert_called_once_with("plc43875e9e53a")
+
+
+def _playing_player(
+    player_id: str, source: PlayerSource | None = None, current_media: PlayerMedia | None = None
+) -> Any:
+    """Return a player that plays on its own: the given source, else its queue."""
+    return SimpleNamespace(
+        player_id=player_id,
+        synced_to=None,
+        active_group=None,
+        active_source=source.id if source else player_id,
+        source_list=[source] if source else [],
+        current_media=current_media,
+    )
+
+
+def test_receiver_offers_the_commands_of_the_sendspin_session() -> None:
+    """A bridged device offers what the player its Sendspin session acts on can do."""
+    prov, airplay_player = _remote_command_player("sendspin-session")
+    turntable = PlayerSource(id="source://turntable", name="Turntable")
+    players = cast("MagicMock", prov.mass).players
+    players.get_player.side_effect = {
+        "sendspin-session": _playing_player("sendspin-session", turntable)
+    }.get
+    players.get_active_queue.return_value = None
+
+    assert prov.get_remote_controls(airplay_player) == [
+        AirPlayRemoteCommand.PLAY,
+        AirPlayRemoteCommand.STOP,
+    ]
+
+
+def test_a_speaker_offers_the_commands_of_its_set() -> None:
+    """A HomePod of a set offers the commands of what its set plays."""
+    prov, airplay_set = _remote_command_player(None)
+    speaker = MagicMock(owner=airplay_set)
+    radio = PlayerMedia(uri="library://radio/1", media_type=MediaType.RADIO)
+    players = cast("MagicMock", prov.mass).players
+    players.get_player.side_effect = {
+        "plc43875e9e53a": _playing_player("plc43875e9e53a", current_media=radio)
+    }.get
+    players.get_active_queue.return_value = MagicMock(spec=PlayerQueue)
+
+    assert prov.get_remote_controls(speaker) == [
+        AirPlayRemoteCommand.PLAY,
+        AirPlayRemoteCommand.STOP,
+        AirPlayRemoteCommand.NEXT,
+        AirPlayRemoteCommand.PREVIOUS,
+    ]
+
+
+def test_a_group_member_offers_the_commands_of_what_its_group_plays() -> None:
+    """A member offers the commands of the media of its group, which its own follows later."""
+    prov, airplay_player = _remote_command_player(None)
+    radio = PlayerMedia(uri="library://radio/1", media_type=MediaType.RADIO)
+    member = _playing_player("plc43875e9e53a")
+    member.active_group = "group"
+    players = cast("MagicMock", prov.mass).players
+    players.get_player.side_effect = {
+        "plc43875e9e53a": member,
+        "group": _playing_player("group", current_media=radio),
+    }.get
+    players.get_active_queue.return_value = MagicMock(spec=PlayerQueue)
+
+    assert prov.get_remote_controls(airplay_player) == [
+        AirPlayRemoteCommand.PLAY,
+        AirPlayRemoteCommand.STOP,
+        AirPlayRemoteCommand.NEXT,
+        AirPlayRemoteCommand.PREVIOUS,
+    ]
+
+
+async def test_a_player_update_refreshes_the_commands_of_receivers_that_play() -> None:
+    """After any player update, every receiver that plays is told the commands it can offer."""
+    prov = _make_provider()
+    playing, idle, speaker = MagicMock(), MagicMock(), MagicMock()
+    for player, running in ((playing, True), (idle, False), (speaker, True)):
+        player.stream.running = running
+        player.stream.send_remote_controls = AsyncMock()
+    prov._speakers = {"speaker": speaker}
+
+    with patch.object(prov, "get_players", return_value=[playing, idle]):
+        await prov._on_player_updated(MassEvent(EventType.PLAYER_UPDATED, object_id="other"))
+
+    playing.stream.send_remote_controls.assert_awaited_once_with()
+    speaker.stream.send_remote_controls.assert_awaited_once_with()
+    idle.stream.send_remote_controls.assert_not_awaited()
