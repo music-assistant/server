@@ -33,8 +33,8 @@ from tests.controllers.streams.route_rig import (
     CrossfadeQueueRig,
     Download,
     SingleItemRig,
-    pair,
-    tone,
+    make_mixed_pair,
+    make_tone,
 )
 from tests.controllers.streams.test_hls_stream import _Clock
 
@@ -91,7 +91,7 @@ async def _hls_rig(seconds: float = 25, *, duration: int = 25) -> SingleItemRig:
     :param seconds: Length of the audio of the track.
     :param duration: The duration of the track as its provider gives it.
     """
-    rig = SingleItemRig(tone(seconds), duration=duration, output_format=FLAC_16)
+    rig = SingleItemRig(make_tone(seconds), duration=duration, output_format=FLAC_16)
     _bind_hls(rig.ctrl, rig.player)
     await rig.decode()
     return rig
@@ -109,7 +109,7 @@ async def _realtime_rig(delivered: int, paced: asyncio.Semaphore | None = None) 
     :param paced: Lets the source that is opened past them deliver at playback pace instead: a
         second at once, and then a second each time the test releases it.
     """
-    rig = SingleItemRig(tone(60), duration=60, output_format=FLAC_16)
+    rig = SingleItemRig(make_tone(60), duration=60, output_format=FLAC_16)
     _bind_hls(rig.ctrl, rig.player)
     assert rig.queue_item.streamdetails is not None
     rig.queue_item.streamdetails.is_realtime = True
@@ -493,7 +493,7 @@ async def test_the_hls_streams_of_a_session_go_when_the_queue_moves_past_it() ->
 async def test_an_episode_waits_for_the_length_of_its_source_once() -> None:
     """The first request for the HLS stream of an episode fixes its length: only it waits."""
     rig = SingleItemRig(
-        tone(12), duration=12, output_format=FLAC_16, media_type=MediaType.PODCAST_EPISODE
+        make_tone(12), duration=12, output_format=FLAC_16, media_type=MediaType.PODCAST_EPISODE
     )
     _bind_hls(rig.ctrl, rig.player)
     rig.ctrl.audio.get_audio_buffer = AsyncMock(return_value=rig.buffer)
@@ -514,7 +514,7 @@ async def test_a_mixed_track_is_cut_into_segments_from_its_mixes(
     """A track with crossfade is the same audio as its file: both are cut from its mixes."""
     clock = _Clock()
     monkeypatch.setattr(hls_stream, "time", clock)
-    tracks = pair(PCM_16, JOIN_SECONDS + 0.37)
+    tracks = make_mixed_pair(PCM_16, JOIN_SECONDS + 0.37)
 
     async def _rig(output_format: AudioFormat) -> CrossfadeQueueRig:
         rig = CrossfadeQueueRig(

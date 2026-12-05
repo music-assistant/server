@@ -49,9 +49,9 @@ from tests.controllers.streams.route_rig import (
     WINDOW,
     CrossfadeQueueRig,
     Download,
-    pair,
-    samples,
-    seeded_tone,
+    make_mixed_pair,
+    make_seeded_tone,
+    pcm_samples,
 )
 from tests.controllers.streams.test_crossfade_transition import (
     STANDARD_CROSSFADE_DURATION,
@@ -100,7 +100,7 @@ async def rig(request: pytest.FixtureRequest) -> CrossfadeQueueRig:
     """Return a rig with two decoded tracks, whose streams reach the player as they are made."""
     request.getfixturevalue("passthrough_encoder")
     await check_ffmpeg_version()
-    rig = CrossfadeQueueRig(pair(PCM_16), output_format=WAV_16, pcm_format=PCM_16)
+    rig = CrossfadeQueueRig(make_mixed_pair(PCM_16), output_format=WAV_16, pcm_format=PCM_16)
     await rig.decode()
     return rig
 
@@ -156,7 +156,7 @@ async def test_parts_of_two_mixed_tracks_join_into_one_download(name: str) -> No
     await check_ffmpeg_version()
     # a length that is no whole number of seconds, as tracks have
     length = JOIN_SECONDS + 0.37
-    tracks = pair(case.buffer_format, length)
+    tracks = make_mixed_pair(case.buffer_format, length)
 
     async def _rig() -> CrossfadeQueueRig:
         rig = CrossfadeQueueRig(
@@ -224,7 +224,7 @@ async def test_parts_of_two_mixed_tracks_join_into_one_download(name: str) -> No
         if case.tolerance == 0:
             assert joined == download
         else:
-            assert np.abs(samples(joined) - samples(download)).max() <= case.tolerance
+            assert np.abs(pcm_samples(joined) - pcm_samples(download)).max() <= case.tolerance
     assert joined_a[:HEADER_SIZE] == download_a[:HEADER_SIZE]
     assert joined_b[:HEADER_SIZE] == download_b[:HEADER_SIZE]
 
@@ -247,7 +247,7 @@ async def test_parts_of_two_mixed_mp3_tracks_join_into_one_download() -> None:
     """
     await check_ffmpeg_version()
     length = JOIN_SECONDS + 0.37
-    tracks = pair(seconds=length)
+    tracks = make_mixed_pair(seconds=length)
 
     async def _rig() -> CrossfadeQueueRig:
         rig = CrossfadeQueueRig(tracks, output_format=MP3)
@@ -301,7 +301,7 @@ async def test_a_mixed_mp3_file_declares_the_longest_its_stream_can_be(
 ) -> None:
     """The seconds a smart fade can add to a track are frames of the MP3 it is served as."""
     rig = CrossfadeQueueRig(
-        pair(PCM_16), output_format=MP3, pcm_format=PCM_16, crossfade_mode=crossfade_mode
+        make_mixed_pair(PCM_16), output_format=MP3, pcm_format=PCM_16, crossfade_mode=crossfade_mode
     )
     await rig.decode()
 
@@ -313,7 +313,7 @@ async def test_a_mixed_mp3_file_declares_the_longest_its_stream_can_be(
 
 async def test_a_file_is_the_stream_of_a_plain_playthrough(rig: CrossfadeQueueRig) -> None:
     """A track that is fetched in one go as a file is the stream a player gets without files."""
-    stream_rig = CrossfadeQueueRig(pair(PCM_16), output_format=WAV_16, pcm_format=PCM_16)
+    stream_rig = CrossfadeQueueRig(make_mixed_pair(PCM_16), output_format=WAV_16, pcm_format=PCM_16)
     await stream_rig.decode()
     stream_rig.player.fetches_files = False
     stream_rig.player.requires_content_length = False
@@ -496,7 +496,9 @@ async def test_a_request_into_the_end_of_a_track_makes_the_whole_mix(
     rig: CrossfadeQueueRig,
 ) -> None:
     """A player that seeks into the last seconds of a track gets the mix a playthrough makes."""
-    playthrough = CrossfadeQueueRig(pair(PCM_16), output_format=WAV_16, pcm_format=PCM_16)
+    playthrough = CrossfadeQueueRig(
+        make_mixed_pair(PCM_16), output_format=WAV_16, pcm_format=PCM_16
+    )
     await playthrough.decode()
     _, whole = await playthrough.fetch("a")
     seek = rig.offset(TRACK_SECONDS - 0.5)
@@ -533,7 +535,7 @@ def _trio(pcm_format: AudioFormat = PCM_16, seconds: float = JOIN_SECONDS) -> di
     :param seconds: Length of each track.
     """
     return {
-        item_id: seeded_tone(seconds, seed, pcm_format)
+        item_id: make_seeded_tone(seconds, seed, pcm_format)
         for seed, item_id in enumerate("abc", start=1)
     }
 
@@ -1140,7 +1142,7 @@ async def test_a_pass_waits_for_the_one_that_has_the_track_whatever_was_ended_in
 async def test_a_read_from_the_buffer_has_the_audio_of_the_pass(rig: CrossfadeQueueRig) -> None:
     """A part that is read beside or after the pass has the audio the pass had there."""
     rig.ctrl.get_crossfade_mode.return_value = CrossfadeMode.DISABLED
-    fade = seeded_tone(1.5, 9, PCM_16)
+    fade = make_seeded_tone(1.5, 9, PCM_16)
 
     async def _fade() -> AsyncGenerator[bytes]:
         yield fade
@@ -1502,7 +1504,7 @@ async def test_a_speaker_beside_another_in_a_track_seeked_into_its_tail() -> Non
     """A track that a player seeks into starts in its tail, where a second speaker joins it."""
     await check_ffmpeg_version()
     rig = CrossfadeQueueRig(
-        pair(PCM_16, LIVE_SECONDS),
+        make_mixed_pair(PCM_16, LIVE_SECONDS),
         output_format=WAV_16,
         pcm_format=PCM_16,
         crossfade_mode=CrossfadeMode.SMART_CROSSFADE,
@@ -1605,7 +1607,7 @@ async def test_two_speakers_get_the_audio_of_one_download(name: str) -> None:
         if case.tolerance == 0:
             assert body == expected
         else:
-            assert np.abs(samples(body) - samples(expected)).max() <= case.tolerance
+            assert np.abs(pcm_samples(body) - pcm_samples(expected)).max() <= case.tolerance
 
 
 async def test_a_pass_ends_with_the_request_that_drives_it(rig: CrossfadeQueueRig) -> None:
@@ -1694,7 +1696,7 @@ async def test_what_is_kept_goes_when_a_track_is_no_longer_playing_or_next() -> 
     """The audio of a mix is kept for the track that plays and the one after it."""
     await check_ffmpeg_version()
     second = PCM_16.pcm_sample_size
-    tracks = {**pair(PCM_16), "c": seeded_tone(TRACK_SECONDS, 3, PCM_16)}
+    tracks = {**make_mixed_pair(PCM_16), "c": make_seeded_tone(TRACK_SECONDS, 3, PCM_16)}
     rig = CrossfadeQueueRig(tracks, output_format=WAV_16, pcm_format=PCM_16)
     await rig.decode()
 
@@ -1750,7 +1752,7 @@ async def test_a_fade_into_a_track_of_a_queue_without_crossfade(rig: CrossfadeQu
     """A fade that waits for a track is its lead-in, whatever the queue does at its end."""
     rig.ctrl.get_crossfade_mode.return_value = CrossfadeMode.DISABLED
     second = PCM_16.pcm_sample_size
-    fade = seeded_tone(1.5, 9, PCM_16)
+    fade = make_seeded_tone(1.5, 9, PCM_16)
 
     async def _fade() -> AsyncGenerator[bytes]:
         yield fade
@@ -1805,7 +1807,7 @@ async def test_a_mixed_track_that_is_longer_than_its_item_lists_plays_to_its_end
 
     def _rig() -> CrossfadeQueueRig:
         rig = CrossfadeQueueRig(
-            pair(PCM_16, JOIN_SECONDS),
+            make_mixed_pair(PCM_16, JOIN_SECONDS),
             output_format=WAV_16,
             pcm_format=PCM_16,
             crossfade_mode=crossfade_mode,

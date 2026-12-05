@@ -30,7 +30,7 @@ from tests.controllers.streams.route_rig import (
     SESSION_ID,
     Download,
     SingleItemRig,
-    tone,
+    make_tone,
 )
 from tests.controllers.streams.test_hls_route import FLAC_16, _bind_hls, _body, _decode
 from tests.models.test_player_offered_formats import EVERY_OPTION, _protocol
@@ -216,7 +216,7 @@ async def _live_rig(seconds: float, duration: int) -> _LiveRig:
     :param seconds: Length of the audio of the track.
     :param duration: The duration of the track as its provider gives it.
     """
-    rig = SingleItemRig(tone(seconds), duration=duration, output_format=FLAC_16)
+    rig = SingleItemRig(make_tone(seconds), duration=duration, output_format=FLAC_16)
     await rig.decode()
     return _LiveRig(rig)
 

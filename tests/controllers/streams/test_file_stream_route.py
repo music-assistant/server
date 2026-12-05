@@ -51,11 +51,11 @@ from tests.controllers.streams.route_rig import (
     WAV_16,
     Download,
     SingleItemRig,
-    complete_files,
-    protocol,
-    repeat,
-    samples,
-    tone,
+    make_tone,
+    mock_protocol,
+    pcm_samples,
+    require_complete_files,
+    set_repeat,
 )
 
 if TYPE_CHECKING:
@@ -70,7 +70,7 @@ MP3_BLOCK_SIZE, MP3_BLOCK_MS = 51200, 1280
 @pytest.fixture
 def rig() -> SingleItemRig:
     """Return a rig with a track of twelve seconds, which is a little over two megabytes."""
-    return SingleItemRig(tone(12), duration=12)
+    return SingleItemRig(make_tone(12), duration=12)
 
 
 @pytest.fixture
@@ -296,13 +296,13 @@ async def test_a_file_asked_under_a_group_id_outlives_a_change_of_its_leader(
     """
     await rig.decode()
     _play(rig, rig.queue_item)
-    old_leader = protocol(
+    old_leader = mock_protocol(
         protocol_id="old_leader",
         group_members=[],
         fetches_files=True,
         requires_complete_files=False,
     )
-    new_leader = protocol(
+    new_leader = mock_protocol(
         protocol_id="new_leader",
         group_members=[],
         fetches_files=True,
@@ -331,13 +331,13 @@ async def test_the_parts_of_a_file_after_a_change_of_its_leader_get_the_dsp_of_t
     """A part encoded after the group got another leader is processed for that leader."""
     await rig.decode()
     _play(rig, rig.queue_item)
-    old_leader = protocol(
+    old_leader = mock_protocol(
         protocol_id="old_leader",
         group_members=[],
         fetches_files=True,
         requires_complete_files=False,
     )
-    new_leader = protocol(
+    new_leader = mock_protocol(
         protocol_id="new_leader",
         group_members=[],
         fetches_files=True,
@@ -523,7 +523,7 @@ async def test_an_encode_that_ends_for_another_reason_is_not_filled_up(
 @pytest.mark.usefixtures("passthrough_encoder")
 async def test_a_file_that_misses_too_much_is_not_filled_up() -> None:
     """A track that is far shorter than its item lists ends where its audio does."""
-    rig = SingleItemRig(tone(12), duration=12 + MAX_FILL_SECONDS)
+    rig = SingleItemRig(make_tone(12), duration=12 + MAX_FILL_SECONDS)
     rig.player.requires_complete_files = True
     await rig.decode(finished=False)
     declared = HEADER_SIZE + (13 + MAX_FILL_SECONDS) * BYTES_PER_SECOND
@@ -544,7 +544,7 @@ async def test_a_file_that_misses_too_much_is_not_filled_up() -> None:
 @pytest.mark.usefixtures("passthrough_encoder")
 async def test_a_file_that_misses_the_most_it_is_filled_up_with() -> None:
     """A file that misses exactly as much as is filled up still reaches its declared size."""
-    rig = SingleItemRig(tone(12), duration=11 + MAX_FILL_SECONDS)
+    rig = SingleItemRig(make_tone(12), duration=11 + MAX_FILL_SECONDS)
     rig.player.requires_complete_files = True
     await rig.decode(finished=False)
     declared = HEADER_SIZE + (12 + MAX_FILL_SECONDS) * BYTES_PER_SECOND
@@ -562,7 +562,7 @@ async def test_a_file_that_misses_the_most_it_is_filled_up_with() -> None:
 @pytest.mark.usefixtures("passthrough_encoder")
 async def test_more_audio_than_declared_is_cut_off() -> None:
     """A track that runs longer than its file declared ends at the declared length."""
-    rig = SingleItemRig(tone(12), duration=10)
+    rig = SingleItemRig(make_tone(12), duration=10)
     await rig.decode(finished=False)
     # its source reports no length, so the file declares the duration plus a second
     declared = HEADER_SIZE + 11 * BYTES_PER_SECOND
@@ -599,7 +599,7 @@ async def test_a_file_that_holds_all_of_its_audio_reports_nothing_cut_off(
 @pytest.mark.usefixtures("passthrough_encoder")
 async def test_a_track_that_is_longer_than_its_item_lists_plays_to_its_end() -> None:
     """A file is as long as the audio its source reports, whatever duration its item lists."""
-    rig = SingleItemRig(tone(12.4), duration=8)
+    rig = SingleItemRig(make_tone(12.4), duration=8)
     rig.buffer.source_duration = 12
     await rig.decode(finished=False)
     declared = HEADER_SIZE + 13 * BYTES_PER_SECOND
@@ -623,7 +623,7 @@ async def test_a_track_that_is_longer_than_its_item_lists_plays_to_its_end() -> 
 @pytest.mark.usefixtures("passthrough_encoder")
 async def test_a_track_whose_source_reports_a_fraction_declares_little_more_than_it_has() -> None:
     """A length with a fraction of a second gets a small margin instead of a second."""
-    rig = SingleItemRig(tone(12.4), duration=12)
+    rig = SingleItemRig(make_tone(12.4), duration=12)
     rig.buffer.source_duration = 12.4
     await rig.decode(finished=False)
     declared = HEADER_SIZE + round((12.4 + PRECISE_LENGTH_MARGIN) * 44100) * 4
@@ -643,7 +643,7 @@ async def test_a_track_whose_source_reports_a_fraction_declares_little_more_than
 @pytest.mark.usefixtures("passthrough_encoder")
 async def test_a_track_that_is_shorter_than_its_item_lists_ends_where_its_audio_ends() -> None:
     """Of the duration of an item and the length of its source the longer one is declared."""
-    rig = SingleItemRig(tone(8.4), duration=12)
+    rig = SingleItemRig(make_tone(8.4), duration=12)
     rig.buffer.source_duration = 8
     await rig.decode(finished=False)
     declared = HEADER_SIZE + 13 * BYTES_PER_SECOND
@@ -735,7 +735,7 @@ async def test_a_file_whose_source_failed_was_not_served_to_its_end(rig: SingleI
 @pytest.mark.usefixtures("unpaced_encoder")
 async def test_a_look_for_a_tag_at_the_end_of_an_mp3_is_no_end_of_the_track() -> None:
     """The last bytes of an MP3 that a renderer reads before it plays carry none of the audio."""
-    rig = SingleItemRig(tone(12), duration=12, output_format=MP3_44K)
+    rig = SingleItemRig(make_tone(12), duration=12, output_format=MP3_44K)
     size = mp3_frame_offset(mp3_frame_count(13 * 44100), 44100)
 
     await rig.fetch(f"bytes={size - 128}-")
@@ -790,7 +790,7 @@ async def test_a_source_that_fails_ends_the_body_and_leaves_the_declared_size(
 @pytest.mark.usefixtures("passthrough_encoder")
 async def test_a_file_of_an_item_that_starts_at_a_position() -> None:
     """After a seek by Music Assistant the file is the rest of the track."""
-    rig = SingleItemRig(tone(12), duration=12, seek_position=5)
+    rig = SingleItemRig(make_tone(12), duration=12, seek_position=5)
     await rig.decode()
     rest = rig.pcm[5 * BYTES_PER_SECOND :]
 
@@ -805,7 +805,7 @@ async def test_a_file_of_an_item_that_starts_at_a_position() -> None:
 @pytest.mark.usefixtures("passthrough_encoder")
 async def test_a_file_from_a_position_of_a_track_that_is_longer_than_its_item_lists() -> None:
     """After a seek by Music Assistant the file is what the source has left of the track."""
-    rig = SingleItemRig(tone(12.4), duration=8, seek_position=5)
+    rig = SingleItemRig(make_tone(12.4), duration=8, seek_position=5)
     rig.buffer.source_duration = 12
     await rig.decode(finished=False)
     rest = rig.pcm[5 * BYTES_PER_SECOND :]
@@ -865,7 +865,7 @@ async def test_a_speaker_that_asks_for_the_same_file_ends_no_encode_of_another(
 @pytest.fixture
 def long_rig() -> SingleItemRig:
     """Return a rig with a track of a hundred seconds."""
-    return SingleItemRig(tone(100), duration=100)
+    return SingleItemRig(make_tone(100), duration=100)
 
 
 class _Speakers:
@@ -1512,15 +1512,15 @@ async def test_a_stream_ends_when_its_session_is_no_longer_current(rig: SingleIt
         ),
         (lambda rig: setattr(rig.ctrl.audio.fade_into_pending, "return_value", True), True),
         # a track that repeats is a file, unless the play before it left its mixes in that file
-        (lambda rig: repeat(rig, RepeatMode.ONE, crossfade=False), True),
-        (lambda rig: repeat(rig, RepeatMode.ONE, crossfade=True), False),
-        (lambda rig: repeat(rig, RepeatMode.ALL, crossfade=True, items=2), False),
-        (lambda rig: repeat(rig, RepeatMode.ALL, crossfade=True, items=3), True),
+        (lambda rig: set_repeat(rig, RepeatMode.ONE, crossfade=False), True),
+        (lambda rig: set_repeat(rig, RepeatMode.ONE, crossfade=True), False),
+        (lambda rig: set_repeat(rig, RepeatMode.ALL, crossfade=True, items=2), False),
+        (lambda rig: set_repeat(rig, RepeatMode.ALL, crossfade=True, items=3), True),
         # a file with a mix ends early, which a player that needs complete files does not take
-        (complete_files, True),
-        (lambda rig: complete_files(rig, crossfade=True), True),
-        (lambda rig: complete_files(rig, gapless=True, crossfade=True), False),
-        (lambda rig: complete_files(rig, fade_pending=True), False),
+        (require_complete_files, True),
+        (lambda rig: require_complete_files(rig, crossfade=True), True),
+        (lambda rig: require_complete_files(rig, gapless=True, crossfade=True), False),
+        (lambda rig: require_complete_files(rig, fade_pending=True), False),
         # the fade-in of a resume gives way to the file
         (lambda rig: setattr(rig.queue_item.streamdetails, "fade_in", True), True),
         (lambda rig: setattr(rig.queue_item.streamdetails, "tail_overlap", Mock()), False),
@@ -1565,8 +1565,8 @@ def test_what_is_served_as_a_file(rig: SingleItemRig, change: Any, served_as_fil
 @pytest.mark.parametrize(
     "returns",
     [
-        lambda rig: repeat(rig, RepeatMode.ONE, crossfade=True),
-        lambda rig: repeat(rig, RepeatMode.ALL, crossfade=True, items=2),
+        lambda rig: set_repeat(rig, RepeatMode.ONE, crossfade=True),
+        lambda rig: set_repeat(rig, RepeatMode.ALL, crossfade=True, items=2),
     ],
     ids=["repeat-one", "repeat-of-two"],
 )
@@ -1754,7 +1754,7 @@ async def test_parts_fetched_like_a_sonos_join_into_one_download(case: str) -> N
     """
     pcm_format, output_format, filter_params, tolerance = JOIN_CASES[case]
     await check_ffmpeg_version()
-    pcm = tone(20, pcm_format)
+    pcm = make_tone(20, pcm_format)
     size = HEADER_SIZE + 20 * output_format.pcm_sample_size
     kept, ahead = 30 * KIB_16, 150 * KIB_16
     assert kept < ahead < size
@@ -1789,7 +1789,7 @@ async def test_parts_fetched_like_a_sonos_join_into_one_download(case: str) -> N
     if tolerance == 0:
         assert joined == download
         return
-    difference = np.abs(samples(joined[HEADER_SIZE:]) - samples(download[HEADER_SIZE:]))
+    difference = np.abs(pcm_samples(joined[HEADER_SIZE:]) - pcm_samples(download[HEADER_SIZE:]))
     assert difference.max() <= tolerance
 
 
@@ -1882,7 +1882,7 @@ async def test_an_mp3_file_declares_the_size_it_is_encoded_to(
     """The size of an MP3 is known up front: its frames at a constant bit rate, and no more."""
     rate = output_format.sample_rate
     rig = SingleItemRig(
-        tone(13, pcm_format)[: samples * 4],
+        make_tone(13, pcm_format)[: samples * 4],
         duration=samples // rate,
         pcm_format=pcm_format,
         output_format=output_format,
@@ -1910,7 +1910,7 @@ async def test_an_mp3_file_declares_the_size_it_is_encoded_to(
 
 async def test_a_part_from_the_middle_of_an_mp3(unpaced_encoder: list[list[str]]) -> None:
     """A part is the output of an encode that starts on a block of frames before it."""
-    rig = SingleItemRig(tone(12), duration=12, output_format=MP3_44K, seek_position=3)
+    rig = SingleItemRig(make_tone(12), duration=12, output_format=MP3_44K, seek_position=3)
     await rig.decode()
     encoded = await _encode_mp3(rig.pcm[3 * BYTES_PER_SECOND :])
     # in frame 287: the block that starts on frame 245 leaves it more than a second
@@ -1941,7 +1941,7 @@ async def test_the_last_bytes_of_an_mp3_are_answered_without_its_audio(
     unpaced_encoder: list[list[str]], byte_range: str, length: int
 ) -> None:
     """A renderer looks for a tag at the end of an MP3 before it plays or seeks."""
-    rig = SingleItemRig(tone(12), duration=12, output_format=MP3_44K)
+    rig = SingleItemRig(make_tone(12), duration=12, output_format=MP3_44K)
     # nothing of the track is decoded yet, so the file declares the duration plus a second
     size = mp3_frame_offset(mp3_frame_count(13 * 44100), 44100)
 
@@ -1961,7 +1961,7 @@ async def test_the_last_bytes_of_an_mp3_are_answered_without_its_audio(
 @pytest.mark.usefixtures("unpaced_encoder")
 async def test_an_mp3_that_ends_short_of_its_declared_length() -> None:
     """The body ends with the last frame of the audio, and from then on the file has that size."""
-    rig = SingleItemRig(tone(11.6), duration=12, output_format=MP3_44K)
+    rig = SingleItemRig(make_tone(11.6), duration=12, output_format=MP3_44K)
     # not decoded to its end yet, so the file declares the duration plus a second
     await rig.decode(finished=False)
     declared = mp3_frame_offset(mp3_frame_count(13 * 44100), 44100)
@@ -1988,7 +1988,7 @@ async def test_an_mp3_that_ends_short_of_its_declared_length() -> None:
 @pytest.mark.usefixtures("unpaced_encoder")
 async def test_a_look_for_a_tag_at_the_end_of_the_size_an_mp3_declared() -> None:
     """A renderer that got the declared size with the start looks for a tag at its end."""
-    rig = SingleItemRig(tone(11.6), duration=12, output_format=MP3_44K)
+    rig = SingleItemRig(make_tone(11.6), duration=12, output_format=MP3_44K)
     # not decoded to its end yet, so the file declares the duration plus a second
     await rig.decode(finished=False)
     declared = mp3_frame_offset(mp3_frame_count(13 * 44100), 44100)
@@ -2010,7 +2010,7 @@ async def test_a_look_for_a_tag_at_the_end_of_the_size_an_mp3_declared() -> None
 @pytest.mark.usefixtures("unpaced_encoder")
 async def test_a_part_past_the_real_end_of_an_mp3_finds_that_end() -> None:
     """An encode that starts further on ends on the same last frame as one from the start."""
-    rig = SingleItemRig(tone(11.6), duration=12, output_format=MP3_44K)
+    rig = SingleItemRig(make_tone(11.6), duration=12, output_format=MP3_44K)
     await rig.decode(finished=False)
     await rig.fetch(method="HEAD")
     await rig.buffer._set_eof()
@@ -2073,7 +2073,7 @@ async def _short_mp3(case: str, *, complete: bool) -> SingleItemRig:
     """
     pcm_format, output_format = MP3_FILL_CASES[case]
     rig = SingleItemRig(
-        tone(11.6, pcm_format), duration=12, pcm_format=pcm_format, output_format=output_format
+        make_tone(11.6, pcm_format), duration=12, pcm_format=pcm_format, output_format=output_format
     )
     rig.player.requires_complete_files = complete
     # not decoded to its end yet, so the file declares the duration plus a second
@@ -2185,7 +2185,7 @@ async def test_parts_of_an_mp3_join_into_one_download(case: str) -> None:
     """
     pcm_format, output_format, filter_params = MP3_JOIN_CASES[case]
     # a length that is no whole number of seconds, as tracks have
-    pcm = tone(20.37, pcm_format)
+    pcm = make_tone(20.37, pcm_format)
     kept, ahead = 8 * KIB_16, 30 * KIB_16
 
     async def _rig() -> SingleItemRig:

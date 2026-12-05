@@ -68,7 +68,7 @@ JOIN_SECONDS = 16
 DITHER = 3
 
 
-def protocol(**attributes: Any) -> MagicMock:
+def mock_protocol(**attributes: Any) -> MagicMock:
     """
     Return a player protocol with the given attributes, which picks its deliveries for real.
 
@@ -79,7 +79,7 @@ def protocol(**attributes: Any) -> MagicMock:
     return protocol
 
 
-def tone(seconds: float, pcm_format: AudioFormat = PCM_16) -> bytes:
+def make_tone(seconds: float, pcm_format: AudioFormat = PCM_16) -> bytes:
     """
     Make audio that differs from one moment to the next, with tones over the whole spectrum.
 
@@ -100,7 +100,7 @@ def tone(seconds: float, pcm_format: AudioFormat = PCM_16) -> bytes:
     return samples.view(np.uint8).reshape(-1, 4)[:, :3].tobytes()
 
 
-def seeded_tone(seconds: float, seed: int, pcm_format: AudioFormat = PCM_F32) -> bytes:
+def make_seeded_tone(seconds: float, seed: int, pcm_format: AudioFormat = PCM_F32) -> bytes:
     """
     Make audio that differs from one moment to the next, and from one track to the next.
 
@@ -132,7 +132,7 @@ async def no_audio() -> AsyncGenerator[bytes]:
         yield chunk
 
 
-def samples(pcm: bytes) -> np.ndarray[Any, np.dtype[np.int32]]:
+def pcm_samples(pcm: bytes) -> np.ndarray[Any, np.dtype[np.int32]]:
     """Return 16 bit audio as numbers."""
     return np.frombuffer(pcm, dtype="<i2").astype(np.int32)
 
@@ -243,7 +243,7 @@ class SingleItemRig:
             items=[self.queue_item],
             session_id=SESSION_ID,
         )
-        self.player = protocol(
+        self.player = mock_protocol(
             protocol_id=PLAYER_ID,
             group_members=[],
             fetches_files=True,
@@ -411,7 +411,7 @@ class SingleItemRig:
         )
 
 
-def complete_files(
+def require_complete_files(
     rig: SingleItemRig,
     *,
     gapless: bool = False,
@@ -433,7 +433,9 @@ def complete_files(
     rig.ctrl.audio.fade_into_pending.return_value = fade_pending
 
 
-def repeat(rig: SingleItemRig, repeat_mode: RepeatMode, *, crossfade: bool, items: int = 1) -> None:
+def set_repeat(
+    rig: SingleItemRig, repeat_mode: RepeatMode, *, crossfade: bool, items: int = 1
+) -> None:
     """
     Let the queue of a rig repeat.
 
@@ -508,7 +510,7 @@ class CrossfadeQueueRig:
             items=list(self.items.values()),
             session_id=SESSION_ID,
         )
-        self.player = protocol(
+        self.player = mock_protocol(
             protocol_id=PLAYER_ID,
             group_members=[],
             fetches_files=True,
@@ -711,14 +713,19 @@ class CrossfadeQueueRig:
         )
 
 
-def pair(pcm_format: AudioFormat = PCM_F32, seconds: float = TRACK_SECONDS) -> dict[str, bytes]:
+def make_mixed_pair(
+    pcm_format: AudioFormat = PCM_F32, seconds: float = TRACK_SECONDS
+) -> dict[str, bytes]:
     """
     Return the audio of two tracks that are mixed into each other.
 
     :param pcm_format: Format of the audio.
     :param seconds: Length of each track.
     """
-    return {"a": seeded_tone(seconds, 1, pcm_format), "b": seeded_tone(seconds, 2, pcm_format)}
+    return {
+        "a": make_seeded_tone(seconds, 1, pcm_format),
+        "b": make_seeded_tone(seconds, 2, pcm_format),
+    }
 
 
 def _run_as_task(target: Any, **_kwargs: Any) -> Any:
