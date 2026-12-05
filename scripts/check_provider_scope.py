@@ -7,8 +7,8 @@ fate to changes that belong in their own PR. This is intentionally **advisory** 
 warning annotations (never fails the build), because some cross-cutting changes are legitimate.
 
 Reads the changed file paths (one per line) from stdin, mirroring ``ci_test_scope``. Generated
-artifacts that naturally accompany a provider change (``requirements_all.txt`` and the
-``music_assistant/translations`` catalog) are not counted as out-of-scope.
+artifacts that naturally accompany a provider change (``requirements_all.txt``, the
+``music_assistant/translations`` catalog and its reference map) are not counted as out-of-scope.
 
 Usage:
     git diff --name-only origin/dev... | uv run -m scripts.check_provider_scope
@@ -21,9 +21,11 @@ import sys
 # ruff: noqa: T201
 
 # Generated files that are a legitimate by-product of a provider change (manifest deps -> the
-# requirements lock; provider strings.json -> the translations catalog).
+# requirements lock; provider strings.json -> the translations catalog and its reference map).
 GENERATED_PREFIXES = ("music_assistant/translations/",)
-GENERATED_FILES = frozenset({"requirements_all.txt"})
+GENERATED_FILES = frozenset(
+    {"requirements_all.txt", "music_assistant/controllers/translations/references.json"}
+)
 
 
 def provider_name(path: str) -> str | None:

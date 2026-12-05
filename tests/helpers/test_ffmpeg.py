@@ -18,7 +18,7 @@ from music_assistant_models.errors import AudioError
 from music_assistant_models.helpers import get_global_cache_value
 from music_assistant_models.media_items import AudioFormat
 
-from music_assistant.constants import MASS_USER_AGENT
+from music_assistant.constants import MASS_USER_AGENT, VERBOSE_LOG_LEVEL
 from music_assistant.helpers.audio import create_streaming_wave_header
 from music_assistant.helpers.dsp import ComplexFilter, ComplexFilterInput
 from music_assistant.helpers.ffmpeg import (
@@ -35,11 +35,13 @@ from music_assistant.helpers.ffmpeg import (
     get_ffmpeg_args,
     get_ffmpeg_overlay_stream,
     get_ffmpeg_stream,
+    mask_ffmpeg_log,
     parse_ffmpeg_duration,
     parse_ffmpeg_stream_info,
     probe_audio_stream,
     seeks_by_byte_offset,
 )
+from music_assistant.helpers.process import AsyncProcess
 from music_assistant.models.media_capabilities import AudioSourceRefusedError
 from music_assistant.models.music_provider import ProviderStreamLimitError
 
@@ -1471,6 +1473,100 @@ async def test_log_reader_relays_opened_sources_masked_and_reconnects_as_is() ->
         "FFmpeg: [http @ 0x7a5d018000] Will reconnect at 0 in 1 second(s).",
         "FFmpeg: [http @ 0x7a5d018000] Will reconnect at 0 in 1 second(s), error='Connection refused'.",
     ]
+
+
+async def test_log_reader_masks_the_url_of_an_http_request_at_verbose(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The path and query of a url that ffmpeg requests are masked, also without a dot."""
+    ffmpeg = FFMpeg(audio_input="-", input_format=_PCM_FORMAT, output_format=_PCM_FORMAT)
+
+    async def fake_stderr() -> AsyncGenerator[str]:
+        yield "[http @ 0x74fac0c540] request: GET /universal?UserId=u1&api_key=abc123 HTTP/1.1"
+
+    ffmpeg.iter_stderr = fake_stderr  # type: ignore[method-assign]
+    caplog.set_level(VERBOSE_LOG_LEVEL, logger=ffmpeg.logger.name)
+
+    await ffmpeg._log_reader_task()
+
+    assert "request: GET <URL> " in caplog.text
+    assert "abc123" not in caplog.text
+
+
+async def test_log_reader_masks_the_decryption_key_and_credential_headers_at_verbose(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The key and the credential headers that ffmpeg echoes or sends are masked."""
+    ffmpeg = FFMpeg(audio_input="-", input_format=_PCM_FORMAT, output_format=_PCM_FORMAT)
+
+    async def fake_stderr() -> AsyncGenerator[str]:
+        # the option echoes and the headers of a request, as ffmpeg logs them at debug level
+        yield "Reading option '-decryption_key' ... matched as AVOption 'decryption_key' with argument '00112233445566778899aabbccddeeff'."
+        yield "Reading option '-headers' ... matched as AVOption 'headers' with argument 'Cookie: domand_bid=secret1"
+        yield "Authorization: Bearer secret2"
+        yield "'."
+        yield "Accept: */*"
+        yield "cookie: domand_bid=secret1"
+
+    ffmpeg.iter_stderr = fake_stderr  # type: ignore[method-assign]
+    caplog.set_level(VERBOSE_LOG_LEVEL, logger=ffmpeg.logger.name)
+
+    await ffmpeg._log_reader_task()
+
+    assert [record.getMessage() for record in caplog.records] == [
+        "Reading option '-decryption_key' ... matched as AVOption 'decryption_key' with argument '<KEY>'.",
+        "Reading option '-headers' ... matched as AVOption 'headers' with argument 'Cookie: <SECRET>",
+        "Authorization: <SECRET>",
+        "'.",
+        "Accept: */*",
+        "cookie: <SECRET>",
+    ]
+
+
+def test_mask_ffmpeg_log_masks_a_credential_header_up_to_the_end_of_its_line() -> None:
+    """A credential header in a log tail of several lines leaves the lines after it intact."""
+    log_tail = "Cookie: domand_bid=secret1\n[http @ 0x7a5d018000] HTTP error 403 Forbidden"
+
+    assert mask_ffmpeg_log(log_tail) == (
+        "Cookie: <SECRET>\n[http @ 0x7a5d018000] HTTP error 403 Forbidden"
+    )
+
+
+async def test_start_logs_the_args_with_the_secret_option_values_masked(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The logged command line shows a placeholder for the decryption key and the headers."""
+
+    async def start_without_process(self: AsyncProcess) -> None:
+        """Leave the process unstarted."""
+
+    async def no_stderr() -> AsyncGenerator[str]:
+        return
+        yield
+
+    monkeypatch.setattr(AsyncProcess, "start", start_without_process)
+    ffmpeg = FFMpeg(
+        audio_input="https://example.com/track.mp4?token=abc",
+        input_format=AudioFormat(content_type=ContentType.MP4, codec_type=ContentType.AAC),
+        output_format=_PCM_FORMAT,
+        extra_input_args=[
+            "-decryption_key",
+            "00112233445566778899aabbccddeeff",
+            "-headers",
+            "User-Agent: test\r\nCookie: domand_bid=secret1\r\n",
+        ],
+    )
+    ffmpeg.iter_stderr = no_stderr  # type: ignore[method-assign]
+    caplog.set_level(VERBOSE_LOG_LEVEL, logger=ffmpeg.logger.name)
+
+    await ffmpeg.start()
+    assert ffmpeg._stderr_reader_task is not None
+    await ffmpeg._stderr_reader_task
+
+    assert " -decryption_key <KEY> -headers <HEADERS> " in caplog.text
+    assert " -i <URL> " in caplog.text
+    assert "00112233445566778899aabbccddeeff" not in caplog.text
+    assert "secret1" not in caplog.text
 
 
 # -- _log_reader_task (concat-demuxer demux-error gating) --

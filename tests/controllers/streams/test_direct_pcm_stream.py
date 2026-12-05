@@ -370,6 +370,24 @@ async def test_direct_pcm_stream_crossfades_on_a_gapless_player() -> None:
     audio.get_queue_item_stream.assert_not_called()
 
 
+def test_direct_pcm_stream_mixes_for_the_player_and_load_it_was_asked_for() -> None:
+    """The mixes of the item are made for the player and the load the stream was asked for."""
+    controller = _pcm_stream_controller()
+    cast("Any", controller.mass.players.get_output_protocol).return_value = _gapless_player(
+        supports_enqueue=True
+    )
+    audio = cast("Any", controller.audio)
+    audio.fade_into_pending.return_value = True
+    media = _media()
+    media.queue_session_id = "session-1"
+
+    controller.get_stream(media, PCM_FORMAT, player_id="sync-group")
+
+    smartfade_kwargs = audio.get_queue_item_stream_with_smartfade.call_args.kwargs
+    assert smartfade_kwargs["player_id"] == "sync-group"
+    assert smartfade_kwargs["session_id"] == "session-1"
+
+
 @pytest.mark.parametrize(
     ("supports_enqueue", "loaded"),
     [(True, True), (False, False)],
