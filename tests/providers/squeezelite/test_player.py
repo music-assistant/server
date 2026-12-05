@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, cast
 from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import pytest
-from aioslimproto.models import ButtonCode, RemoteCode, SlimEvent
+from aioslimproto.models import ButtonCode, MediaDetails, RemoteCode, SlimEvent
 from aioslimproto.models import EventType as SlimEventType
 from aioslimproto.models import PlayerState as SlimPlayerState
 from music_assistant_models.audio_processing import AudioOutputDetails, AudioProcessingChain
@@ -46,6 +46,7 @@ from music_assistant.providers.squeezelite.provider import SqueezelitePlayerProv
 from tests.common import use_real_create_task
 
 if TYPE_CHECKING:
+    from aioslimproto.models import MediaMetadata
     from music_assistant_models.config_entries import ConfigEntry
 
 # KB a second of a plain tone in FLAC at 44.1 kHz, 16 bit, stereo
@@ -769,6 +770,44 @@ async def test_play_media_plays_the_stream_of_the_player_itself() -> None:
         stream_threshold=64,
         output_threshold=20,
     )
+
+
+async def test_play_media_reports_the_new_item_once_it_returns() -> None:
+    """The queue reads the player's media as play_media returns, before the client's event."""
+    player, mass = _connected_player()
+    client = cast("MagicMock", player.client)
+    client.state = SlimPlayerState.PLAYING
+    client.volume_level = 20
+    client.muted = False
+    client.current_media = MediaDetails(
+        url="http://127.0.0.1:8097/single/s1/queue_1/q1/aa:bb:cc:dd:ee:ff.flac",
+        metadata=cast("MediaMetadata", {"source_id": "queue_1", "queue_item_id": "q1"}),
+    )
+    player.update_attributes()
+
+    async def _play_url(**kwargs: object) -> None:
+        # the client reports a flushed stream's replacement as current right away
+        client.current_media = MediaDetails(
+            url=cast("str", kwargs["url"]), metadata=cast("MediaMetadata", kwargs["metadata"])
+        )
+
+    client.play_url = AsyncMock(side_effect=_play_url)
+    mass.player_queues.get.return_value = None
+    mass.streams.resolve_stream_url = AsyncMock(
+        return_value="http://127.0.0.1:8097/single/s2/queue_1/q2/aa:bb:cc:dd:ee:ff.flac"
+    )
+
+    await player.play_media(
+        PlayerMedia(
+            uri="library://track/2",
+            media_type=MediaType.TRACK,
+            source_id="queue_1",
+            queue_item_id="q2",
+        )
+    )
+
+    assert player.current_media is not None
+    assert player.current_media.queue_item_id == "q2"
 
 
 # ---------------------------------------------------------------- Sendspin bridge

@@ -55,6 +55,7 @@ from music_assistant.models.player import PlayerMedia
 from music_assistant.models.setup_flow import AbortFlow
 
 from .constants import (
+    AIRPLAY_ARTWORK_SIZE,
     CONF_COMPANION_CREDENTIALS,
     CONF_COMPANION_PAIRING_PIN,
     CONF_IGNORE_VOLUME,
@@ -455,8 +456,11 @@ class AirPlayControlPlayer(AirPlayPlayer):
             or device.metadata.artwork_id != artwork_id
         ):
             raise MediaNotFoundError("External AirPlay artwork is unavailable")
+        # pyatv fills an open height into an artwork URL template as 999999, which Apple's
+        # image server refuses; in a square box the artwork keeps its aspect ratio
+        height = AIRPLAY_ARTWORK_SIZE if "{h}" in artwork_id else None
         try:
-            artwork = await device.metadata.artwork()
+            artwork = await device.metadata.artwork(width=AIRPLAY_ARTWORK_SIZE, height=height)
         except _COMMAND_ERRORS as err:
             raise MediaNotFoundError("Unable to retrieve external AirPlay artwork") from err
         if (

@@ -9,7 +9,7 @@ from collections.abc import Coroutine
 from datetime import UTC, datetime, timedelta
 from types import MethodType
 from typing import Any
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch
 
 import pytest
 from async_upnp_client.profiles.dlna import TransportState
@@ -816,6 +816,101 @@ async def test_transport_command_reads_the_new_state_back(
     assert player.current_media is not None
     assert player.current_media.title == "New Title"
     assert player.elapsed_time == 83.0
+
+
+@pytest.mark.parametrize(
+    ("command", "stops_on_pause", "state_before", "state_after", "expected"),
+    [
+        ("stop", False, TransportState.PLAYING, TransportState.STOPPED, PlaybackState.IDLE),
+        (
+            "pause",
+            False,
+            TransportState.PLAYING,
+            TransportState.PAUSED_PLAYBACK,
+            PlaybackState.PAUSED,
+        ),
+        ("pause", True, TransportState.PLAYING, TransportState.STOPPED, PlaybackState.IDLE),
+        (
+            "play",
+            False,
+            TransportState.PAUSED_PLAYBACK,
+            TransportState.PLAYING,
+            PlaybackState.PLAYING,
+        ),
+    ],
+)
+async def test_play_pause_and_stop_read_the_new_state_back(
+    command: str,
+    stops_on_pause: bool,
+    state_before: TransportState,
+    state_after: TransportState,
+    expected: PlaybackState,
+) -> None:
+    """
+    A subscribed device that sends no event for a play, pause or stop still reports its new state.
+
+    :param command: The command sent to the player.
+    :param stops_on_pause: Whether the player stops for a pause.
+    :param state_before: The transport state of the device before the command.
+    :param state_after: The transport state the command leaves the device in.
+    :param expected: The playback state the player reports after the command.
+    """
+    device = _mock_device(
+        transport_state=state_before,
+        can_stop=True,
+        can_pause=True,
+        async_stop=AsyncMock(),
+        async_pause=AsyncMock(),
+        async_play=AsyncMock(),
+    )
+
+    async def _async_update(do_ping: bool = True) -> None:
+        """Answer the poll like a subscribed device, which only reads its transport state on a ping."""
+        if do_ping:
+            device.transport_state = state_after
+
+    device.async_update = _async_update
+    player = _player(device)
+    await player.set_dynamic_attributes()
+    scheduled: list[tuple[float, Any]] = []
+
+    def _call_later(delay: float, target: Any, *_args: Any, **_kwargs: Any) -> None:
+        # the base player also schedules synchronous media callbacks, which are not polls
+        if inspect.iscoroutinefunction(target):
+            scheduled.append((delay, target))
+
+    player.mass.call_later = _call_later  # type: ignore[method-assign,assignment]
+
+    with patch.object(
+        DLNAPlayer, "stops_on_pause", new_callable=PropertyMock, return_value=stops_on_pause
+    ):
+        await getattr(player, command)()
+    assert scheduled
+    for delay, target in scheduled:
+        assert delay < player.poll_interval
+        await target()
+
+    assert player.playback_state == expected
+
+
+async def test_new_media_calls_off_the_state_read_back_of_the_command_before() -> None:
+    """A state read back after a stop does not show the renderer idle while it starts new media."""
+    device = _mock_device(can_stop=True, async_stop=AsyncMock())
+    player = _player(device)
+    mass = player.mass
+    mass.loop = asyncio.get_running_loop()
+    mass._tracked_timers = {}
+    mass.call_later = MethodType(MusicAssistant.call_later, mass)  # type: ignore[method-assign]
+    mass.cancel_timer = MethodType(MusicAssistant.cancel_timer, mass)  # type: ignore[method-assign]
+    player._refresh_state = AsyncMock()  # type: ignore[method-assign]
+
+    with patch("music_assistant.providers.dlna.player.COMMAND_REFRESH_DELAYS", (0.01, 0.02)):
+        await player.stop()
+        await _play_media(player, device)
+        create_task = mass.create_task = MagicMock()  # type: ignore[method-assign]
+        await asyncio.sleep(0.05)
+
+    create_task.assert_not_called()
 
 
 async def test_a_seek_on_the_device_reads_the_new_position_back() -> None:

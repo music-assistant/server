@@ -19,12 +19,13 @@ from music_assistant.providers.spotify.session import API_URL, SpotifySession
 QUOTA_BODY = {"error": {"status": 429, "message": "Quota exceeded", "reason": "QUOTA_EXCEEDED"}}
 
 
-def _make_session(personal: bool = False) -> SpotifySession:
+def _make_session(personal: bool = False, country: str | None = None) -> SpotifySession:
     """
     Return a session with a mocked http layer and a throttler that never holds back.
 
     :param personal: Return the session of a custom Client ID, which the shared client stands
         in for, instead of the shared client.
+    :param country: Country code of the signed-in account, None while it is not known.
     """
     mass = MagicMock()
     mass.metadata.locale = "en_US"
@@ -36,6 +37,7 @@ def _make_session(personal: bool = False) -> SpotifySession:
         ThrottlerManager(rate_limit=100, period=1),
         get_auth=AsyncMock(return_value={"access_token": "token"}),
         on_unauthorized=MagicMock(),
+        get_country=lambda: country,
         has_fallback=personal,
     )
 
@@ -128,6 +130,20 @@ async def test_get_stores_the_etag() -> None:
     assert kwargs["params"] == {"limit": 1, "market": "from_token", "country": "from_token"}
     assert kwargs["headers"]["Authorization"] == "Bearer token"
     assert kwargs["headers"]["Accept-Language"].startswith("en-US")
+
+
+@pytest.mark.parametrize(
+    ("country", "market"), [("NL", "NL"), (None, "from_token")], ids=["known", "unknown"]
+)
+async def test_get_asks_for_the_account_country(country: str | None, market: str) -> None:
+    """A GET names the country of the account, or lets Spotify take it from the token."""
+    session = _make_session(country=country)
+    request = _stub_response(session, payload={"items": []})
+
+    await session.get("browse/new-releases")
+    params = request.call_args.kwargs["params"]
+    assert params["market"] == market
+    assert params["country"] == market
 
 
 async def test_get_without_content_returns_an_empty_dict() -> None:

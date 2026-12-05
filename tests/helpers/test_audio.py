@@ -172,6 +172,30 @@ async def test_realtime_pcm_pacer_grants_bounded_initial_burst() -> None:
     assert 0.3 < elapsed < 0.9
 
 
+@pytest.mark.parametrize("content_type", [ContentType.PCM_S16LE, ContentType.MP3])
+@pytest.mark.asyncio
+async def test_realtime_pcm_pacer_closes_its_source_when_it_is_closed(
+    content_type: ContentType,
+) -> None:
+    """A closed pacer closes the stream it reads at once, also one it only passes through."""
+    closed: list[bool] = []
+
+    async def _source() -> AsyncGenerator[bytes]:
+        try:
+            while True:
+                yield b"\x00" * 1600
+        finally:
+            closed.append(True)
+
+    pcm_format = AudioFormat(content_type=content_type, sample_rate=8000, bit_depth=16, channels=1)
+    pacer = realtime_pcm_pacer(_source(), pcm_format)
+
+    assert await anext(pacer)
+    await pacer.aclose()
+
+    assert closed == [True]
+
+
 # 8 kHz 16 bit mono: 16000 bytes a second, in frames of 2 bytes
 _HEAD_START_FORMAT = AudioFormat(
     content_type=ContentType.PCM_S16LE, sample_rate=8000, bit_depth=16, channels=1

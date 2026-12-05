@@ -4031,6 +4031,7 @@ async def test_public_state_redacts_answer_data_before_reveal() -> None:
         "duration",
         "audio_started_at",
         "ended_at",
+        "fastest",
     }
     assert current_round["correct_suggestion_id"] == "correct_0"
     assert current_round["track_uri"] == "library://track/0"
@@ -4038,6 +4039,55 @@ async def test_public_state_redacts_answer_data_before_reveal() -> None:
     alice = next(player for player in state["players"] if player["name"] == "Alice")
     assert set(alice) == {*public_player_keys, "last_answer"}
     assert set(alice["last_answer"]) == {"suggestion_id", "correct", "points"}
+
+
+@pytest.mark.asyncio
+async def test_stats_are_sent_once_revealed_and_awards_once_finished() -> None:
+    """Send a round's fastest answer from its reveal, and stats and awards only when finished."""
+    plugin = _create_plugin()
+    clock = "music_assistant.providers.music_quiz.time.time"
+    with patch(clock, return_value=1000.0):
+        player_ids = await _create_started_game(plugin)
+    with patch(clock, return_value=1002.5):
+        await plugin.answer(player_ids["Alice"], "correct_0")
+    answering = _broadcast_states(plugin)[-1]
+    assert "fastest" not in answering["current_round"]
+    with patch(clock, return_value=1004.0):
+        await plugin.answer(player_ids["Bob"], "wrong_0_1")
+
+    revealed = _broadcast_states(plugin)[-1]
+    assert revealed["phase"] == MusicQuizPhase.REVEAL
+    assert revealed["current_round"]["fastest"] == {"name": "Alice", "seconds": 2.5}
+    assert "awards" not in revealed
+    assert all("stats" not in player for player in revealed["players"])
+    assert "stats" not in (await plugin.get_player_state(player_ids["Alice"]))["you"]
+
+    with patch(clock, return_value=1100.0):
+        await plugin.next_round()
+    with patch(clock, return_value=1103.0):
+        await plugin.answer(player_ids["Bob"], "correct_1")
+        await plugin.answer(player_ids["Alice"], "wrong_1_1")
+        await plugin.next_round()
+
+    finished = _broadcast_states(plugin)[-1]
+    assert finished["phase"] == MusicQuizPhase.FINISHED
+    assert finished["current_round"]["fastest"] == {"name": "Bob", "seconds": 3.0}
+    alice_stats = {
+        "rounds_played": 2,
+        "rounds_correct": 1,
+        "fastest_seconds": 2.5,
+        "longest_streak": 1,
+    }
+    assert [player["stats"] for player in finished["players"]] == [
+        alice_stats,
+        {"rounds_played": 2, "rounds_correct": 1, "fastest_seconds": 3.0, "longest_streak": 1},
+    ]
+    assert finished["awards"] == [
+        {"kind": "fastest", "names": ["Alice"], "value": 2.5},
+        {"kind": "most_correct", "names": ["Alice", "Bob"], "value": 1},
+        {"kind": "closest_call", "names": ["Bob"], "value": 27.0},
+    ]
+    assert (await plugin.get_player_state(player_ids["Alice"]))["you"]["stats"] == alice_stats
 
 
 @pytest.mark.asyncio
