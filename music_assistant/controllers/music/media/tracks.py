@@ -1134,6 +1134,7 @@ class TracksController(MediaControllerBase[Track]):
         evidence_provider_instances: set[str] | None = None,
         known_dead_mappings: frozenset[tuple[str, str]] | None = None,
         search_non_streaming_without_mapping: bool = False,
+        skip_streaming_after_local_match: bool = False,
     ) -> TrackProviderEnrichment:
         """
         Resolve missing provider mappings without updating the library.
@@ -1150,6 +1151,8 @@ class TracksController(MediaControllerBase[Track]):
             confirmed unresolvable.
         :param search_non_streaming_without_mapping: Search non-streaming targets even
             without an existing mapping. Only use with an explicit target set.
+        :param skip_streaming_after_local_match: Leave streaming providers out when the
+            track already has, or gets, a match on a non-streaming provider.
         """
         library_track = await self.get_library_match(track)
         enriched_track = deepcopy(track)
@@ -1192,6 +1195,7 @@ class TracksController(MediaControllerBase[Track]):
             failed_providers=failed_providers,
             known_dead_mappings=known_dead_mappings,
             search_non_streaming_without_mapping=search_non_streaming_without_mapping,
+            skip_streaming_after_local_match=skip_streaming_after_local_match,
         )
         (
             provider_matches,
@@ -1730,6 +1734,7 @@ class TracksController(MediaControllerBase[Track]):
         failed_providers: list[str],
         known_dead_mappings: frozenset[tuple[str, str]] | None = None,
         search_non_streaming_without_mapping: bool = False,
+        skip_streaming_after_local_match: bool = False,
     ) -> tuple[
         list[tuple[MusicProvider, TrackProviderMatch]],
         list[str],
@@ -1748,11 +1753,25 @@ class TracksController(MediaControllerBase[Track]):
         ambiguous_providers: list[str] = []
         ambiguous_confidence: TrackMatchConfidence | None = None
         rate_limited_providers: list[str] = []
+        has_local_copy = False
+        if skip_streaming_after_local_match:
+            # non-streaming providers first, so their matches are known before streaming ones
+            providers = sorted(providers, key=lambda provider: provider.is_streaming_provider)
+            has_local_copy = any(
+                not provider.is_streaming_provider and provider.domain in existing_domains
+                for provider in providers
+            )
         for provider in providers:
             if provider_failures.blocked(provider.instance_id):
                 continue
             if provider.domain in existing_domains:
                 continue
+            if (
+                skip_streaming_after_local_match
+                and provider.is_streaming_provider
+                and (has_local_copy or provider_matches)
+            ):
+                break
             if (
                 not provider.is_streaming_provider
                 and not search_non_streaming_without_mapping
