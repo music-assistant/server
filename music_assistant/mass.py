@@ -77,6 +77,10 @@ from music_assistant.controllers.config import ConfigController
 from music_assistant.controllers.config.filesystem_consolidation import (
     consolidate_filesystem_sources,
 )
+from music_assistant.controllers.config.playback_method_migration import (
+    migrate_bluesound_playback_method,
+    migrate_crossfade_overlay_playback_method,
+)
 from music_assistant.controllers.config.provider_access_migration import (
     migrate_provider_access,
 )
@@ -113,6 +117,7 @@ from music_assistant.helpers.catalog import (
 from music_assistant.helpers.datetime import utc
 from music_assistant.helpers.diagnostics import install_diagnostics_log_handler
 from music_assistant.helpers.images import detect_provider_icons
+from music_assistant.helpers.loop_watchdog import LoopWatchdog
 from music_assistant.helpers.provider_access import visible_music_sources
 from music_assistant.helpers.provider_manifest import read_manifest_file
 from music_assistant.helpers.runtime_dir import prepare_runtime_dir
@@ -326,6 +331,7 @@ class MusicAssistant:
         self._http_session: ClientSession | None = None
         self._http_session_no_ssl: ClientSession | None = None
         self.timeline_clock = TimelineClock()
+        self._loop_watchdog = LoopWatchdog(self)
 
     async def start(self) -> None:  # noqa: PLR0915
         """Start running the Music Assistant server."""
@@ -429,6 +435,12 @@ class MusicAssistant:
         # provider load so no provider is served a record that is still to be written.
         # TODO: remove after 2.11 release
         await migrate_provider_access(self)
+        # one-off: store the continuous stream as playback method of the players that played one
+        # for crossfade or the audio overlay. Needs the cached queues, so it cannot run with the
+        # settings migrations, and must precede the provider load so the players start with it.
+        # TODO: remove after 2.13 release
+        await migrate_crossfade_overlay_playback_method(self)
+        await migrate_bluesound_playback_method(self)
         # one-off: hand the favorites the library migration parked to their users. Needs the
         # owners of the music sources (migrated just above) and the users from the auth
         # database, neither of which is there while the library migrates.
@@ -456,12 +468,14 @@ class MusicAssistant:
         # at this point we are fully up and running,
         # set state to running to signal we're ready
         self._set_state(CoreState.RUNNING)
+        self._loop_watchdog.start()
 
     async def stop(self) -> None:
         """Stop running the music assistant server."""
         LOGGER.info("Stop called, cleaning up...")
         # set state to stopping to signal we're shutting down
         self._set_state(CoreState.STOPPING)
+        self._loop_watchdog.stop()
         # the queues are closed first: unloading a player provider removes the queues of its
         # players (and their pending state to persist), while stopping their playback still
         # needs the providers' running tasks and the pending player updates

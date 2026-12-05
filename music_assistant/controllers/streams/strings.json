@@ -47,31 +47,47 @@
     },
     "volume_normalization_radio": {
       "label": "Volume normalization method for radio streams",
+      "description": "How Music Assistant brings radio stations to the same volume level as the rest of your music.",
       "options": {
         "disabled": "Disabled",
-        "dynamic": "Dynamic",
         "measurement_only": "Measured loudness",
         "fallback_fixed_gain": "Fallback fixed gain",
         "fixed_gain": "Fixed gain",
-        "fallback_dynamic": "Fallback dynamic"
+        "fallback_dynamic": "Automatic"
+      },
+      "option_descriptions": {
+        "disabled": "Leave the volume level of every station as it is.",
+        "fallback_dynamic": "Use the measured loudness of a station. One you have not listened to yet starts at the level of other stations and can be corrected once, slowly, while it plays.",
+        "measurement_only": "Only adjust stations whose loudness is known. Any other station plays at its own level.",
+        "fallback_fixed_gain": "Use the measured loudness of a station, and the fixed gain below for one that is not measured yet.",
+        "fixed_gain": "Apply the fixed gain below to every station, whatever its loudness."
       }
     },
     "volume_normalization_tracks": {
       "label": "Volume normalization method for tracks",
+      "description": "How Music Assistant brings tracks, podcast episodes and audiobooks to the same volume level.",
       "options": {
         "disabled": "Disabled",
-        "dynamic": "Dynamic",
         "measurement_only": "Measured loudness",
         "fallback_fixed_gain": "Fallback fixed gain",
         "fixed_gain": "Fixed gain",
-        "fallback_dynamic": "Fallback dynamic"
+        "fallback_dynamic": "Automatic"
+      },
+      "option_descriptions": {
+        "disabled": "Leave the volume level of every item as it is.",
+        "fallback_dynamic": "Use the measured loudness of an item. One that is not measured yet starts at the level of related audio, such as its album, artist, podcast or music service. Its level can then be corrected once, slowly, while it plays.",
+        "measurement_only": "Only adjust items whose loudness is known. Anything else plays at its own level.",
+        "fallback_fixed_gain": "Use the measured loudness of an item, and the fixed gain below for one that is not measured yet.",
+        "fixed_gain": "Apply the fixed gain below to everything, whatever its loudness."
       }
     },
     "volume_normalization_fixed_gain_radio": {
-      "label": "Fixed/fallback gain for radio streams (dB)"
+      "label": "Fixed/fallback gain for radio streams (dB)",
+      "description": "Automatic also plays a station at this gain when nothing is known about its loudness yet."
     },
     "volume_normalization_fixed_gain_tracks": {
-      "label": "Fixed/fallback gain for tracks (dB)"
+      "label": "Fixed/fallback gain for tracks (dB)",
+      "description": "Used for tracks, podcast episodes and audiobooks. Automatic also plays one at this gain when nothing is known about its loudness yet."
     },
     "background_scan_concurrency": {
       "label": "Background analysis concurrency",

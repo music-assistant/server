@@ -450,13 +450,11 @@ async def test_a_queue_loaded_after_the_stream_item_is_a_cloud_queue_of_tracks_a
     assert [x.queue_item_id for x in window.items] == ["item0"]
 
 
-@pytest.mark.parametrize(
-    ("playback_quality", "extension"), [(None, "wav"), ("lossless_compressed", "flac")]
-)
+@pytest.mark.parametrize("playback_quality", [None, "lossless_uncompressed", "lossless_compressed"])
 async def test_the_stream_item_of_a_group_member_is_the_group_stream_in_its_own_codec(
-    monkeypatch: pytest.MonkeyPatch, playback_quality: str | None, extension: str
+    monkeypatch: pytest.MonkeyPatch, playback_quality: str | None
 ) -> None:
-    """The one item is the stream of the group in the speaker's lossless codec, without an end."""
+    """The one item is the stream of the group as WAV, without an end: FLAC is only HLS."""
     speaker = await _playing_group(monkeypatch, playback_quality)
 
     body = await speaker.read_window("load")
@@ -464,8 +462,8 @@ async def test_the_stream_item_of_a_group_member_is_the_group_stream_in_its_own_
     assert (body["includesBeginningOfQueue"], body["includesEndOfQueue"]) == (True, True)
     [item] = body["items"]
     assert item["id"] == speaker.wire_id
-    assert item["track"]["mediaUrl"] == f"{GROUP_STREAM_URL}.{extension}?player_id=sonos_member"
-    assert item["track"]["contentType"] == f"audio/{extension}"
+    assert item["track"]["mediaUrl"] == f"{GROUP_STREAM_URL}.wav?player_id=sonos_member"
+    assert item["track"]["contentType"] == "audio/wav"
     assert item["track"]["durationMillis"] == 0
     assert item["track"]["name"] == "Group"
     assert "policies" not in item

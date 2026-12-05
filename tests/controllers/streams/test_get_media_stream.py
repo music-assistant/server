@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections.abc import AsyncGenerator, Callable
 from contextlib import suppress
 from types import SimpleNamespace
@@ -25,7 +26,13 @@ from music_assistant.controllers.streams.constants import (
     RADIO_BUFFER_SIZE,
 )
 from music_assistant.controllers.streams.controller import StreamsController
+from music_assistant.controllers.streams.errors import RadioStreamRefusedError
 from music_assistant.controllers.streams.file_stream import PRECISE_LENGTH_MARGIN, declared_frames
+from music_assistant.controllers.streams.source_length import (
+    apply_measured_duration,
+    delivered_media_covers_item,
+    take_source_length,
+)
 from music_assistant.helpers.audio import (
     HTTP_HEADERS,
     get_measured_duration,
@@ -475,6 +482,32 @@ async def test_get_media_stream_closes_ffmpeg_that_already_exited(
 
 
 @pytest.mark.asyncio
+async def test_get_media_stream_masks_the_source_in_the_log_tail_of_a_failed_ffmpeg(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The ffmpeg log tail of a failed stream is logged and raised with its source masked."""
+
+    class _FailedWithLogFFMpeg(_AlreadyExitedFFMpeg):
+        def __init__(self, **kwargs: Any) -> None:
+            super().__init__(**kwargs)
+            self.log_history = [
+                "[in#0 @ 0x1] Opening 'https://test.invalid/track.mp3?token=abc' for reading",
+                "Error opening input file https://test.invalid/track.mp3?token=abc.",
+            ]
+
+    monkeypatch.setattr(audio_mod, "FFMpeg", _FailedWithLogFFMpeg)
+    audio = _make_audio_controller()
+
+    with caplog.at_level(logging.WARNING), pytest.raises(AudioError) as err:
+        await _drain(audio.get_media_stream(_flac_streamdetails(), _make_pcm_format()))
+
+    assert "<URL>" in str(err.value)
+    assert "token=abc" not in str(err.value)
+    assert "<URL>" in caplog.text
+    assert "token=abc" not in caplog.text
+
+
+@pytest.mark.asyncio
 async def test_get_media_stream_closes_ffmpeg_on_clean_end(
     patch_ffmpeg: type[_FakeFFMpeg],
 ) -> None:
@@ -850,6 +883,34 @@ async def test_get_media_stream_keeps_duration_when_a_seeked_source_serves_the_w
     assert streamdetails.duration == declared_duration
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("reported", "estimated", "length_read"),
+    [(387.67, False, True), (387.67, True, True), (None, False, False), (None, True, False)],
+    ids=["reported", "estimated", "not-reported", "no-size-to-estimate-from"],
+)
+async def test_get_media_stream_tells_its_buffer_whether_the_source_told_a_length(
+    monkeypatch: pytest.MonkeyPatch,
+    patch_two_minute_ffmpeg: type[_TwoMinuteFFMpeg],
+    reported: float | None,
+    estimated: bool,
+    length_read: bool,
+) -> None:
+    """A buffer knows whether ffmpeg read a length from its source, an estimate included."""
+    monkeypatch.setattr(patch_two_minute_ffmpeg, "reported_duration", reported)
+    monkeypatch.setattr(patch_two_minute_ffmpeg, "reported_duration_estimated", estimated)
+    audio_buffer = AudioBuffer(_make_pcm_format())
+    stream = _make_audio_controller().get_media_stream(
+        _seekable_streamdetails(), _make_pcm_format(), slot_holder=audio_buffer
+    )
+
+    assert audio_buffer.source_length_read is False
+    await anext(stream)
+    await stream.aclose()
+
+    assert audio_buffer.source_length_read is length_read
+
+
 async def _source_duration_at_first_audio(
     audio: StreamsAudio, streamdetails: StreamDetails, seek_position: int = 0
 ) -> float | None:
@@ -886,8 +947,9 @@ async def test_get_media_stream_tells_its_buffer_the_length_the_source_reports(
     """A buffer knows the length of its source from the first audio, unless ffmpeg guessed it."""
     monkeypatch.setattr(patch_two_minute_ffmpeg, "reported_duration", reported)
     monkeypatch.setattr(patch_two_minute_ffmpeg, "reported_duration_estimated", estimated)
-    # the item lists a shorter duration than its source has
+    # the track lists a shorter duration than its source has
     streamdetails = _seekable_streamdetails()
+    streamdetails.media_type = MediaType.TRACK
     streamdetails.duration = 266
 
     assert (
@@ -2053,7 +2115,7 @@ def test_delivered_media_covers_item(declared: int, delivered: float, covers: bo
     """A delivered length stands in for the item's own within a small tolerance."""
     streamdetails = SimpleNamespace(duration=declared)
 
-    assert audio_mod._delivered_media_covers_item(streamdetails, delivered) is covers  # type: ignore[arg-type]
+    assert delivered_media_covers_item(streamdetails, delivered) is covers  # type: ignore[arg-type]
 
 
 @pytest.mark.parametrize(
@@ -2075,7 +2137,7 @@ def test_delivered_media_covers_item_the_source_reports(
     streamdetails = SimpleNamespace(duration=declared)
 
     assert (
-        audio_mod._delivered_media_covers_item(streamdetails, delivered, reported)  # type: ignore[arg-type]
+        delivered_media_covers_item(streamdetails, delivered, reported)  # type: ignore[arg-type]
         is covers
     )
 
@@ -2096,10 +2158,10 @@ def test_delivered_media_covers_a_resumed_item_only_up_to_its_length(
     streamdetails = SimpleNamespace(duration=declared)
 
     assert (
-        audio_mod._delivered_media_covers_item(streamdetails, delivered, resumed=True)  # type: ignore[arg-type]
+        delivered_media_covers_item(streamdetails, delivered, resumed=True)  # type: ignore[arg-type]
         is covers
     )
-    assert audio_mod._delivered_media_covers_item(streamdetails, delivered) is True  # type: ignore[arg-type]
+    assert delivered_media_covers_item(streamdetails, delivered) is True  # type: ignore[arg-type]
 
 
 @pytest.mark.parametrize(
@@ -2118,7 +2180,7 @@ def test_delivered_media_covers_an_estimated_length_loosely(
     streamdetails = SimpleNamespace(duration=estimated)
 
     assert (
-        audio_mod._delivered_media_covers_item(
+        delivered_media_covers_item(
             streamdetails,  # type: ignore[arg-type]
             delivered,
             estimated,
@@ -2127,7 +2189,7 @@ def test_delivered_media_covers_an_estimated_length_loosely(
         is covers
     )
     assert (
-        audio_mod._delivered_media_covers_item(streamdetails, delivered, estimated)  # type: ignore[arg-type]
+        delivered_media_covers_item(streamdetails, delivered, estimated)  # type: ignore[arg-type]
         is False
     )
 
@@ -2141,11 +2203,41 @@ def test_a_source_length_that_ffmpeg_estimated_is_taken_in_whole_seconds(
     ffmpeg_proc = SimpleNamespace(parsed_duration=215.48, duration_estimated=estimated)
 
     assert (
-        audio_mod._take_source_length(streamdetails, ffmpeg_proc, approximate_seek=False)  # type: ignore[arg-type]
+        take_source_length(streamdetails, ffmpeg_proc, approximate_seek=False)  # type: ignore[arg-type]
         is estimated
     )
     assert streamdetails.duration == expected
     assert float(streamdetails.duration).is_integer() is estimated
+
+
+@pytest.mark.parametrize(
+    ("media_type", "probed", "estimated", "expected"),
+    [
+        # the ads a host adds make the audio longer than the feed lists
+        (MediaType.PODCAST_EPISODE, 834.5076, True, 834),
+        (MediaType.PODCAST_EPISODE, 4058.1747, False, 4058.1747),
+        # a source that reports less leaves the listed duration
+        (MediaType.PODCAST_EPISODE, 763.82, False, 765),
+        (MediaType.PODCAST_EPISODE, 765.4, True, 765),
+        (MediaType.AUDIOBOOK, 834.5076, True, 765),
+        (MediaType.TRACK, 834.5076, False, 765),
+    ],
+)
+def test_an_episode_takes_the_length_of_its_source_when_that_is_longer(
+    media_type: MediaType, probed: float, estimated: bool, expected: float
+) -> None:
+    """A podcast episode is as long as its audio, not as long as its feed lists."""
+    streamdetails = SimpleNamespace(duration=765, media_type=media_type)
+    ffmpeg_proc = SimpleNamespace(parsed_duration=probed, duration_estimated=estimated)
+
+    taken_is_estimate = take_source_length(
+        streamdetails,  # type: ignore[arg-type]
+        ffmpeg_proc,  # type: ignore[arg-type]
+        approximate_seek=False,
+    )
+
+    assert streamdetails.duration == expected
+    assert taken_is_estimate is (estimated and expected != 765)
 
 
 def test_a_measured_length_keeps_its_fraction() -> None:
@@ -2154,7 +2246,7 @@ def test_a_measured_length_keeps_its_fraction() -> None:
     queue_item = SimpleNamespace(duration=215)
     play_log_entry = SimpleNamespace(duration=215)
 
-    audio_mod._store_measured_duration(
+    apply_measured_duration(
         streamdetails,  # type: ignore[arg-type]
         215.48657,
         queue_item=queue_item,  # type: ignore[arg-type]
@@ -2266,3 +2358,25 @@ async def test_get_media_stream_keeps_the_declared_length_unless_the_seek_is_by_
     )
 
     assert streamdetails.duration == 3600
+
+
+@pytest.mark.asyncio
+async def test_full_radio_station_error_from_ffmpeg_feeder_remains_typed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A full radio station reported by the source survives the ffmpeg stage."""
+    provider = _limited_provider()
+    _FeederErrorFFMpeg.error = RadioStreamRefusedError(
+        "http://radio.example.com/stream", "403 Too many clients connected"
+    )
+    monkeypatch.setattr(audio_mod, "FFMpeg", _FeederErrorFFMpeg)
+    audio = _make_audio_controller()
+    cast("MagicMock", audio.mass).get_provider.return_value = MagicMock()
+
+    with pytest.raises(RadioStreamRefusedError):
+        await _drain(
+            audio.get_media_stream(
+                _provider_http_streamdetails(provider),
+                _make_pcm_format(),
+            )
+        )

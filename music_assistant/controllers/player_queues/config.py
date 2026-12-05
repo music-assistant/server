@@ -75,7 +75,6 @@ from music_assistant.controllers.player_queues.constants import (
     CONF_SMART_SHUFFLE_ARTIST_RECENCY,
     CONF_SMART_SHUFFLE_DUPLICATE_GAP,
     CONF_SMART_SHUFFLE_ENABLED,
-    CONF_SMART_SHUFFLE_OPTIMIZE_SMART_FADES,
     CONF_SMART_SHUFFLE_SONG_RECENCY,
     DEFAULT_AUTOPLAY_ENABLED,
     DEFAULT_CROSSFADE_ENABLED,
@@ -104,6 +103,7 @@ CATEGORY_ITEMS_TO_SELECT = "items_to_select"
 CATEGORY_DEFAULT_ENQUEUE_OPTION = "default_enqueue_option"
 CATEGORY_CLICK_ACTIONS = "click_actions"
 CATEGORY_SMART_SHUFFLE = "smart_shuffle"
+CATEGORY_AVOID_REPEATS = "avoid_repeats"
 CATEGORY_AUTOPLAY = "autoplay"
 CATEGORY_CROSSFADE = "crossfade"
 CATEGORY_VOLUME_NORMALIZATION = "volume_normalization"
@@ -169,7 +169,6 @@ def _onoff_entry(
     per_queue: bool,
     global_default: str,
     reload_on_change: bool = False,
-    advanced: bool = False,
 ) -> ConfigEntry:
     """
     Build an enabled/disabled select entry, adding the "global" option for the per-queue variant.
@@ -182,7 +181,6 @@ def _onoff_entry(
     :param reload_on_change: When True, changing the per-queue value restarts that queue's playback
         so the change applies immediately (a global change is left to apply on the next track, to
         avoid a disruptive reload of the whole queues core controller).
-    :param advanced: When True, the entry only shows with the advanced settings.
     """
     options = [ConfigValueOption(CONF_VALUE_ENABLED), ConfigValueOption(CONF_VALUE_DISABLED)]
     if per_queue:
@@ -194,7 +192,6 @@ def _onoff_entry(
         default_value=CONF_VALUE_GLOBAL if per_queue else global_default,
         category=category,
         requires_reload=per_queue and reload_on_change,
-        advanced=advanced,
     )
 
 
@@ -327,19 +324,12 @@ def _smart_shuffle_entries(*, per_queue: bool) -> list[ConfigEntry]:
             per_queue=per_queue,
             global_default=CONF_VALUE_DISABLED,
         ),
-        _onoff_entry(
-            CONF_SMART_SHUFFLE_OPTIMIZE_SMART_FADES,
-            CATEGORY_SMART_SHUFFLE,
-            per_queue=per_queue,
-            global_default=CONF_VALUE_DISABLED,
-            advanced=True,
-        ),
     ]
     if per_queue:
         # the recency windows are global-only tuning (not overridable per queue)
         return entries
-    # global tuning: shown unconditionally, since a per-queue override may enable smart shuffle
-    # even while it is off globally, and these windows still apply to it.
+    # global tuning in a section of its own, shown unconditionally: these windows also apply to
+    # Autoplay, dynamic playlists and a per-queue smart shuffle override while it is off globally
     entries += [
         _recency_entry(
             CONF_SMART_SHUFFLE_SONG_RECENCY,
@@ -372,7 +362,7 @@ def _recency_entry(
         type=ConfigEntryType.STRING,
         options=[ConfigValueOption(str(seconds)) for seconds in options],
         default_value=str(default),
-        category=CATEGORY_SMART_SHUFFLE,
+        category=CATEGORY_AVOID_REPEATS,
         advanced=advanced,
     )
 

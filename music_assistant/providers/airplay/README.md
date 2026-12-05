@@ -173,6 +173,21 @@ players controller, such as when a player is enabled or removed) offers exactly 
 have no attached protocol. A device whose services
 disappear from mDNS is unregistered: its player stays, unavailable, until the device returns.
 
+### Device Address
+
+A player gets its address from the mDNS records of its device. A record leads to an address only
+through its host name, and two devices can answer for one name (some announce a generic one such
+as `localhost.local`). So the device at an address decides (`AirPlayPlayer.select_address()`): a
+player takes the first address of its record where the device answers `/info` with the player's
+own id, or with no id at all (an Apple device refuses the request). When another device answers at
+every address, the player keeps the address it has. The same `/info` answer gives the audio
+formats of the device.
+
+A new player is registered on the preferred address without waiting and checked right after. A
+later record with another preferred address is checked in the background; a newer record replaces
+that check, and a record back on the current address stops it. A device without an
+`_airplay._tcp` record serves no `/info` and moves to a new address directly.
+
 ### Home Theater Sets
 
 An Apple TV can use one HomePod, or a stereo pair of them, as its speakers. It never passes a
@@ -708,6 +723,8 @@ keeps the way they are combined with the other protocols of the device stable.
 - **`sync_adjust`**: Per-player audio synchronization delay correction in milliseconds (default: 0; positive = play earlier, e.g. to compensate for a TV/AV receiver that adds latency). The playback lead is handled automatically by the binary.
 - **`buffer_depth`**: Advanced per-player override of how much audio the receiver keeps queued ahead of playback, in milliseconds. Defaults to the depth the device's family needs, or Automatic when no family matches; Automatic resolves through that same table at stream time, so it never downgrades an affected device. Receivers whose internal pipeline starves at the shallow default render nothing behind an otherwise healthy session, and deepening their queue is what makes them play. Applies to the AirPlay 2 route only - a player forced to RAOP keeps the binary's own depth. The cost is the delay under Known Issues below
 
+The troubleshooter of a player that plays through AirPlay offers `sync_adjust` for a player that is out of sync, for the user to set, and on the AirPlay 2 route the next deeper `buffer_depth` (Automatic counts as the 600 ms the binary queues) for one that is silent or drops out while it shows playing.
+
 ### Pairing
 - **`raop_credentials`**: Stored RAOP pairing credentials (hidden)
 - **`airplay_credentials`**: Stored AirPlay 2 pairing credentials (hidden)
@@ -812,6 +829,18 @@ The bridge consists of:
 - **`_BridgeTransport`**: The stream the bridge feeds one AirPlay device: the player itself, or
   each speaker and the Apple TV of a home theater set, each with its own anchor and writer
 - **`SendspinBridgeManager`**: Manages bridges for all AirPlay players
+
+### Replacing audio sent ahead
+
+A Sendspin group can replace audio it sent ahead from a timestamp on while the audio before it plays on: an announcement is mixed into the music, or the items coming up changed. Sendspin delivers the audio again from that timestamp, and the bridge takes that clear (`BridgePlayerRole.take_timed_clears`), which is what lets a group with AirPlay speakers have an announcement mixed into its music, in sync on every member.
+
+The bridge writes up to `MAX_DEVICE_BUFFER_SECONDS` ahead into each CLI, so the cut usually lies in audio the binary already holds. Each transport drops what is still in its own queue from the cut on and, when the cut lies before its write position, has the binary give back the rest with its `REPLACE` command (`AirPlayStream.replace_written_audio`): the tail to take back, and all the process was ever written, counted where the bytes are handed to stdin and read at the moment of the cut. That count tells the binary where the tail ends whichever of the command and the audio it reads first. The write position moves back to the cut and the writer goes on from there without waiting for the answer. Every device of a set gets its own command, with its own counts.
+
+The binary answers a command with a line that names none, so one command at a time waits for its answer. A command that is still waiting its turn when the stream is flushed or started again (a seek, a next track) is dropped: its counts are of audio the flush emptied, and the binary would take the tail for audio it sent already and drop as much from the audio of the new anchor.
+
+Audio the binary sent to the receiver already cannot be given back. How far ahead of the audible position that is, is the delivery lead of the stream (`AirPlayStream.delivery_lead_ms`, also what a native announcement is timed on): the playback lead plus what libraop adds on the RAOP routes, and the queue depth of a native realtime stream. A buffered stream reports no depth: it fills the buffer its receiver reported up to a margin, and without a reported one the standard buffer up to that margin, or the queue depth the binary was started with when that is deeper. The bridge reports the delivery lead to Sendspin with a margin for the command as its replace lead, and a session cuts no closer. A cut that still comes late leaves the part that was sent playing as it was (the binary keeps the rest in place, and the bridge logs it). A binary that refuses the command, or does not answer it within `AIRPLAY_REPLACE_ANSWER_TIMEOUT` because it does not know it, plays the audio written since late, so that transport starts over mid-stream, as after a lost transport.
+
+A bridged player that is addressed on its own keeps the announcement of its AirPlay protocol (above): the binary mixes the clip in at the point it sends audio, which needs no cut and starts sooner.
 
 ### Transport Loss
 

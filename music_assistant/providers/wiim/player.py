@@ -188,6 +188,11 @@ class WiimPlayer(PlayerProtocol):
         return True
 
     @property
+    def can_seek_in_file(self) -> bool:
+        """Return True: the device seeks in a track it plays as a file by asking for that part."""
+        return True
+
+    @property
     def default_playback_quality(self) -> PlaybackQuality:
         """Return the playback quality level to use when the user picked none."""
         return PlaybackQuality.LOSSLESS_UNCOMPRESSED
@@ -994,14 +999,20 @@ class WiimPlayer(PlayerProtocol):
         self._pending_join_resume = None
 
     async def _seek_after_join_restart(self, watch: _JoinRestartWatch, position: int) -> None:
-        """Seek the queue, which rebuilds the stream at a position the firmware keeps."""
+        """Play the queue's item again from a position, in a new stream the firmware keeps."""
         try:
             async with self.mass.players.get_group_and_player_lock(watch.queue_id):
                 # a command that waited behind the join ran first and dropped the resume
                 if self._pending_join_resume is not watch:
                     return
                 self._pending_join_resume = None
-                await self.mass.player_queues.seek(watch.queue_id, position)
+                queue = self.mass.player_queues.get(watch.queue_id)
+                if queue is None or queue.current_item is None:
+                    return
+                # a seek would go to the device, which is reloading the file from its start
+                await self.mass.player_queues.play_index(
+                    watch.queue_id, queue.current_item.queue_item_id, seek_position=position
+                )
         except MusicAssistantError as err:
             self.logger.warning(
                 "Failed to resume %s after the stream restart: %s", self._attr_name, err

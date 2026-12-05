@@ -114,8 +114,8 @@ The sync leader is the **source of truth** for the group's playback state:
 
 Players can only be grouped if they support the same sync protocol. This is enforced through the `can_group_with` mechanism:
 
-1. **First member added**: Its `can_group_with` set becomes the reference
-2. **Subsequent members**: Must be in the reference set to be added
+1. **First member added**: The first member that lists players to group with becomes the reference
+2. **Subsequent members**: Are added when the reference and the member can group, which is when either of the two lists the other. `can_group_with` holds what a player can take as a member right now: it leaves out a player that leads a playing group, and a player that follows another one lists nothing, so its sync leader's list stands in for it
 3. **Incompatible players**: Silently skipped during group formation
 
 ### Compatible Protocol Examples
@@ -297,7 +297,7 @@ A player can join the sync leader outside Music Assistant: a Sonos speaker that 
 
 1. Remove from the internal member list (static members cannot be removed)
 2. If removing the **sync leader** while playing:
-   - If the protocol that carries the session can hand it over (`can_hand_over_session` on the protocol — currently AirPlay, Snapcast and Sendspin, and Sonos while the leader plays a track that is served to it as a file), perform a **seamless handoff** at the protocol level: pick a new leader from the live session, then call `set_members(player_ids_to_remove=[old_session_protocol_id])` on the protocol that carries the session and `set_members(player_ids_to_add=[remaining_protocol_ids])` on the new leader's protocol of the same domain. Remaining members keep playing.
+   - If the protocol that carries the session can hand it over (`can_hand_over_session` on the protocol — currently AirPlay, Snapcast and Sendspin, and Sonos while the leader plays an item that is served to it in parts, as a file or an HLS stream with its length), perform a **seamless handoff** at the protocol level: pick a new leader from the live session, then call `set_members(player_ids_to_remove=[old_session_protocol_id])` on the protocol that carries the session and `set_members(player_ids_to_add=[remaining_protocol_ids])` on the new leader's protocol of the same domain. Remaining members keep playing.
      A provider may hand its session to another member than the one picked: Sonos chooses the member that coordinates the group itself. Once the old leader stepped out, the group follows the member whose protocol of the session lists the picked member in its group, and the second call goes to that member. Until then the group keeps reporting what it played: the member that was picked does not report for the session, and it gets the output back that it had.
      The protocol of the session becomes the active output of the new leader, as a play on it would have made it: a member that followed its leader on its own protocol has none, and a pause of the group would stop it instead.
      Other members removed in the same command are released by the old leader first, as the handoff only takes the leader itself out of the session.
@@ -317,7 +317,7 @@ A leader whose receiver another sender took over is ungrouped instead, as if the
 
 ### A Leader That Leaves by Itself
 
-A leader can leave the live session outside Music Assistant while the session plays on, held by a player that followed it: a Sonos speaker that is taken out of its group in the Sonos app. Its provider reports this through `on_session_moved` and names the player that holds the session. Sonos does so while the group plays a track that is served to the leader as a file; a group in any other state is stopped, and so is a group that does not follow that player.
+A leader can leave the live session outside Music Assistant while the session plays on, held by a player that followed it: a Sonos speaker that is taken out of its group in the Sonos app. Its provider reports this through `on_session_moved` and names the player that holds the session. Sonos does so while the group plays an item that is served to the leader in parts, as a file or an HLS stream with its length; a group in any other state is stopped, and so is a group that does not follow that player.
 
 1. The group follows that player: it becomes the sync leader and takes over the members that remain. The leader that left is not asked to step out, and it reports for itself again only once the group follows the player
 2. A dynamic group drops the leader that left. It follows any player it allows as a member, and takes one that joined its leader outside Music Assistant as a member

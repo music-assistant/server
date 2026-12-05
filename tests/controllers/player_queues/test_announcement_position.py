@@ -347,6 +347,7 @@ async def test_the_release_resyncs_a_queue_the_restore_did_not_play_again() -> N
         # the device plays the item on; its updates are ignored until the announcement is over
         player.playback_state = PlaybackState.PLAYING
         player.corrected_elapsed_time = SAVED_POSITION + 3
+        ctrl._queue_data[QUEUE_ID].session_id = "session"
 
     announcements._handle_cmd_resume = AsyncMock(side_effect=_resume)  # type: ignore[method-assign]
 

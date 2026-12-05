@@ -1495,8 +1495,9 @@ class AuthenticationManager:
         """
         Create a custom user role (requires the users.manage scope).
 
-        A custom role holds the scopes of a guest and those a granted scope is of no use
-        without as well, and is never granted the scopes that stay with the admin role.
+        A custom role always browses, plays and controls players and queues, holds the scopes
+        a granted scope is of no use without as well, and is never granted the scopes that
+        stay with the admin role.
 
         :param name: The name of the role, unique among all roles.
         :param scopes: The scopes the role grants.

@@ -11,6 +11,7 @@ from aiosendspin.models.types import ArtworkSource
 from music_assistant_models.enums import PlaybackState
 from music_assistant_models.player import PlayerMedia
 
+from music_assistant.constants import PlaybackMethod
 from music_assistant.providers.sendspin.player import SendspinPlayer
 
 _NOW_US = 50_000_000
@@ -103,18 +104,22 @@ async def test_the_next_item_takes_over_from_where_a_crossfade_starts_its_audio(
     assert scheduled == {"timestamp_us": _NEXT_START_US}
 
 
-@pytest.mark.parametrize("requires_flow_mode", [True, False])
+@pytest.mark.parametrize("takes_items", [True, False])
 def test_only_a_player_that_takes_items_one_by_one_schedules_the_next_item(
-    requires_flow_mode: bool,
+    takes_items: bool,
 ) -> None:
     """Legacy clients, which keep the flow stream, never get the next item's metadata ahead."""
     player = MagicMock()
     player.synced_to = None
-    player.requires_flow_mode = requires_flow_mode
+    player.playback_methods = (
+        {PlaybackMethod.PLAYER_QUEUE, PlaybackMethod.CONTINUOUS}
+        if takes_items
+        else {PlaybackMethod.CONTINUOUS}
+    )
 
     SendspinPlayer.on_upcoming_item_changed(player)
 
-    assert player.mass.create_task.called is not requires_flow_mode
+    assert player.mass.create_task.called is takes_items
 
 
 async def test_the_next_item_waits_until_the_playing_item_is_published() -> None:

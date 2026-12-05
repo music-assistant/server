@@ -12,6 +12,7 @@ from music_assistant_models.errors import PlayerUnavailableError
 from music_assistant_models.player import PlayerMedia
 from music_assistant_models.player_queue import PlayerQueue
 
+from music_assistant.constants import PlaybackMethod
 from music_assistant.providers.msx_bridge.http_server import MSXHTTPServer
 from music_assistant.providers.msx_bridge.player import MSXPlayer
 from music_assistant.providers.msx_bridge.provider import MSXBridgeProvider
@@ -41,7 +42,13 @@ def test_init_defaults(player: MSXPlayer) -> None:
     assert player._attr_available is True
     assert player._attr_powered is True
     assert player._attr_volume_level == 100
-    assert player.requires_flow_mode is False
+    assert player.default_playback_method is PlaybackMethod.TRACK_BY_TRACK
+
+
+def test_the_tv_app_asks_for_each_next_track_itself(player: MSXPlayer) -> None:
+    """The queue leaves the TV alone at the end of a track and hands it no next track."""
+    assert player.playback_method is PlaybackMethod.TRACK_BY_TRACK
+    assert player.requests_next_item is True
 
 
 def test_init_custom_params(provider: Any) -> None:

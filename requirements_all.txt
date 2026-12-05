@@ -13,7 +13,7 @@ aiohttp-socks==0.12.0
 aiojellyfin==0.14.1
 aiolibdatachannel @ git+https://github.com/music-assistant/aiolibdatachannel@feat/certpem-testdrive
 aiomusiccast==0.15.0
-aiosendspin[server]==12.0.0
+aiosendspin[server]==12.1.0
 aioslimproto==3.6.10
 aiosonos==0.5.2
 aiosqlite==0.22.1
@@ -52,8 +52,8 @@ lyricsgenius==3.12.2
 markdownify==1.2.3
 mashumaro==3.22
 modern_colorthief==0.3.0
-music-assistant-frontend @ https://github.com/music-assistant/frontend/releases/download/2.17.387/music_assistant_frontend-2.17.387-py3-none-any.whl#sha256=2f331ed94f627e6289c29f3bee97b8a162d178bef11e416f3c3df16dc9a797f1
-music-assistant-models==1.1.256
+music-assistant-frontend @ https://github.com/music-assistant/frontend/releases/download/2.17.389/music_assistant_frontend-2.17.389-py3-none-any.whl#sha256=20b643c3feda3b3e096ae19f68415090ccc6aac5a7059e5731be1376c1501ab5
+music-assistant-models==1.1.257
 mutagen==1.48.1
 niconico.py-ma==3.0.0
 nnAudio==0.3.4

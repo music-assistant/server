@@ -21,9 +21,10 @@ from music_assistant.providers.airplay.constants import (
     AIRPLAY_ANNOUNCE_DUCK_DB,
     AIRPLAY_ANNOUNCE_DUCK_LEAD_S,
     AIRPLAY_ANNOUNCE_DUCK_TAIL_S,
-    AIRPLAY_ANNOUNCE_FALLBACK_SPAN_MS,
     AIRPLAY_ANNOUNCE_VOLUME_BUMP_DELAY_MS,
     AIRPLAY_PCM_FORMAT,
+    AIRPLAY_RAOP_SEND_AHEAD_MS,
+    AIRPLAY_STANDARD_BUFFER_MS,
     AIRPLAY_VOLUME_ECHO_GRACE_S,
 )
 from music_assistant.providers.airplay.helpers import cli_clock_time
@@ -35,6 +36,8 @@ ANNOUNCE_DATA = {
     "announce_player_id": None,
 }
 HIRES_PCM_FORMAT = AudioFormat(content_type=ContentType.PCM_S32LE, sample_rate=48000, bit_depth=24)
+# how far ahead of the audible position a stream sends audio when it reported nothing
+UNREPORTED_SPAN_MS = AIRPLAY_STANDARD_BUFFER_MS + AIRPLAY_RAOP_SEND_AHEAD_MS
 CLOCK = TimelineClock()
 
 
@@ -66,8 +69,7 @@ def _make_stream(
     stream.running = True
     stream.connected = True
     stream.pcm_format = pcm_format
-    stream.warm_lead_ms = 0
-    stream.latency_lead_ms = 0
+    stream.delivery_lead_ms = UNREPORTED_SPAN_MS
     stream.announce = AsyncMock(return_value=True)
     stream.wait_announce_started = AsyncMock(return_value=ack)
     stream.wait_announce_done = AsyncMock(return_value=True)
@@ -180,42 +182,20 @@ def _timeline(player: MagicMock) -> Iterator[list[tuple[str, float]]]:
         yield events
 
 
-def test_member_span_prefers_the_warm_lead() -> None:
-    """A splice-timeline member's span is its warm lead, not the device lead."""
-    stream = _make_stream()
-    stream.warm_lead_ms = 600
-    stream.latency_lead_ms = 1900
-
-    assert announce._member_span_ms(stream) == 600
-
-
-def test_member_span_uses_the_device_lead_without_a_warm_lead() -> None:
-    """Without a warm lead, the reported device lead bounds the delivery head."""
-    stream = _make_stream()
-    stream.latency_lead_ms = 1900
-
-    assert announce._member_span_ms(stream) == 1900
-
-
-def test_member_span_falls_back_when_nothing_was_reported() -> None:
-    """Both leads at 0 mean unreported: assume the binary's default playback lead."""
-    assert announce._member_span_ms(_make_stream()) == AIRPLAY_ANNOUNCE_FALLBACK_SPAN_MS
-
-
 def test_shared_instant_covers_the_slowest_member() -> None:
     """The shared instant sits past the LARGEST member span plus the fan-out margin."""
     fast = _make_stream()
-    fast.warm_lead_ms = 600
+    fast.delivery_lead_ms = 600
     slow = _make_stream()
-    slow.latency_lead_ms = 1900
+    slow.delivery_lead_ms = 1900
     unreported = _make_stream()
 
     before_ms = int(cli_clock_time(CLOCK) * 1000)
     at_unix_ms = announce._shared_announce_instant([fast, slow, unreported], CLOCK)
     after_ms = cli_clock_time(CLOCK) * 1000
 
-    # the unreported member's fallback span (2000) is the largest of the three
-    expected_lead = AIRPLAY_ANNOUNCE_FALLBACK_SPAN_MS + AIRPLAY_ANNOUNCE_AT_MARGIN_MS
+    # the span of the member that reported nothing is the largest of the three
+    expected_lead = UNREPORTED_SPAN_MS + AIRPLAY_ANNOUNCE_AT_MARGIN_MS
     assert before_ms + expected_lead <= at_unix_ms <= after_ms + expected_lead
 
 
@@ -284,14 +264,14 @@ def test_ad_hoc_announcement_is_timed_on_the_player_alone(target: str) -> None:
     leader, member = _make_playing_group(_make_stream(), _make_stream())
     member.synced_to = leader.protocol_id
     player, other = (leader, member) if target == "leader" else (member, leader)
-    other.stream.latency_lead_ms = 60_000
+    other.stream.delivery_lead_ms = 60_000
 
     members = announce._live_members(player)
     with patch("music_assistant.providers.airplay.announce.cli_clock_time", return_value=100.0):
         at_unix_ms = announce._resolve_announce_instant(player, members, "clip")
 
     assert members == [player]
-    assert at_unix_ms == 100_000 + AIRPLAY_ANNOUNCE_FALLBACK_SPAN_MS + AIRPLAY_ANNOUNCE_AT_MARGIN_MS
+    assert at_unix_ms == 100_000 + UNREPORTED_SPAN_MS + AIRPLAY_ANNOUNCE_AT_MARGIN_MS
     assert player.provider._announce_plans == {}
 
 
@@ -649,8 +629,8 @@ async def test_group_entity_fanout_arms_each_member_at_one_shared_instant() -> N
         member.mass.streams.announcement_renderer.acquire = MagicMock(return_value=render)
     # the second member reports a span past the fallback the others assume:
     # the shared instant must clear the LARGEST one for every sibling arm
-    largest_span_ms = AIRPLAY_ANNOUNCE_FALLBACK_SPAN_MS + 1000
-    streams[1].latency_lead_ms = largest_span_ms
+    largest_span_ms = UNREPORTED_SPAN_MS + 1000
+    streams[1].delivery_lead_ms = largest_span_ms
     announcement = _make_announcement()
 
     before_ms = int(cli_clock_time(CLOCK) * 1000)
@@ -880,7 +860,7 @@ def test_the_apple_tv_of_a_set_takes_no_announcement() -> None:
     apple_tv.has_live_audio = True
     apple_tv.player.active_group = "syncgroup_1"
     # the Apple TV runs far ahead: its span must not move the instant of the speakers
-    apple_tv.stream.latency_lead_ms = 60_000
+    apple_tv.stream.delivery_lead_ms = 60_000
 
     members = announce._live_members(apple_tv)
     with patch("music_assistant.providers.airplay.announce.cli_clock_time", return_value=100.0):

@@ -655,6 +655,119 @@ def test_parse_latency_status_logs_the_warm_lead(caplog: pytest.LogCaptureFixtur
     assert "warm lead=1200ms" in caplog.text
 
 
+@pytest.mark.parametrize(
+    ("route", "latency", "queue_depth_ms", "expected_ms"),
+    [
+        # plain RAOP reports nothing: the standard buffer, plus what libraop sends ahead
+        (None, None, 0, 2250),
+        # the RAOP flow of AirPlay 2 reports its lead, and sends as much ahead of it
+        (
+            "protocol=airplay2 flow=raop-compat timing=ntp buffered=0",
+            "lead_ms=1500 device_min_frames=11025 device_max_frames=88200 warm_lead_ms=0",
+            0,
+            1750,
+        ),
+        # a native realtime stream keeps the receiver's queue at its warm lead
+        (
+            "protocol=airplay2 flow=native timing=ptp buffered=0",
+            "lead_ms=2000 device_min_frames=11025 device_max_frames=88200 warm_lead_ms=600",
+            0,
+            600,
+        ),
+        # a buffered stream reports no warm lead: it fills the buffer its receiver
+        # reported, up to the margin
+        (
+            "protocol=airplay2 flow=native timing=ptp buffered=1",
+            "lead_ms=2000 device_min_frames=11025 device_max_frames=132300 warm_lead_ms=0",
+            0,
+            2750,
+        ),
+        # that buffer also bounds a deeper queue that was asked for
+        (
+            "protocol=airplay2 flow=native timing=ptp buffered=1",
+            "lead_ms=2000 device_min_frames=11025 device_max_frames=88200 warm_lead_ms=0",
+            3000,
+            1750,
+        ),
+        # without a reported buffer it fills the standard one
+        (
+            "protocol=airplay2 flow=native timing=ptp buffered=1",
+            "lead_ms=2000 device_min_frames=0 device_max_frames=0 warm_lead_ms=0",
+            0,
+            1750,
+        ),
+        # or a deeper queue that was asked for
+        (
+            "protocol=airplay2 flow=native timing=ptp buffered=1",
+            "lead_ms=2000 device_min_frames=0 device_max_frames=0 warm_lead_ms=0",
+            2500,
+            2500,
+        ),
+        # a shallower one leaves the standard buffer
+        (
+            "protocol=airplay2 flow=native timing=ptp buffered=1",
+            "lead_ms=2000 device_min_frames=0 device_max_frames=0 warm_lead_ms=0",
+            500,
+            1750,
+        ),
+    ],
+    ids=[
+        "raop",
+        "raop-compat",
+        "realtime",
+        "buffered",
+        "buffered-deep-within-reported",
+        "buffered-unreported",
+        "buffered-unreported-deep",
+        "buffered-unreported-shallow",
+    ],
+)
+def test_delivery_lead_follows_the_route(
+    route: str | None, latency: str | None, queue_depth_ms: int, expected_ms: int
+) -> None:
+    """How far ahead of the audible position audio is sent depends on the route of the stream."""
+    stream = AirPlayStream(_make_player())
+    stream._queue_depth_ms = queue_depth_ms
+    if route is not None:
+        stream._parse_route_status(f"[STATUS] route {route}")
+    if latency is not None:
+        stream._parse_latency_status(f"[STATUS] latency {latency}")
+
+    assert stream.delivery_lead_ms == expected_ms
+
+
+@pytest.mark.asyncio
+async def test_delivery_lead_knows_the_queue_depth_the_binary_was_started_with() -> None:
+    """A buffered stream reports no depth, so the one handed to the binary is what counts."""
+    player = _make_player()
+    player.config.get_value = MagicMock(
+        side_effect=lambda key, default=None: 2500 if key == CONF_BUFFER_DEPTH else default
+    )
+    stream = AirPlayStream(player)
+    with patch(
+        "music_assistant.providers.airplay.stream.get_cli_binary",
+        return_value="/fake/cliairplay",
+    ):
+        args = await stream._build_cli_args()
+    assert _arg_value(args, "--latency") == "2500"
+    stream._parse_route_status("[STATUS] route protocol=airplay2 flow=native timing=ptp buffered=1")
+    stream._parse_latency_status(
+        "[STATUS] latency lead_ms=2000 device_min_frames=0 device_max_frames=0 warm_lead_ms=0"
+    )
+
+    assert stream.delivery_lead_ms == 2500
+
+
+def test_audio_bytes_written_reads_what_the_process_was_handed() -> None:
+    """The count is that of the running process, and zero before there is one."""
+    stream = AirPlayStream(_make_player())
+    assert stream.audio_bytes_written == 0
+
+    stream._cli_proc = MagicMock(stdin_bytes_written=176_400)
+
+    assert stream.audio_bytes_written == 176_400
+
+
 def test_mrp_push_accepted_is_not_logged_at_info(caplog: pytest.LogCaptureFixture) -> None:
     """A push the device accepted is bookkeeping, not something to act on."""
     stream = AirPlayStream(_make_player())
@@ -2171,6 +2284,171 @@ def test_announce_failed_is_routed_to_the_announce_waiter() -> None:
     assert stream._announce_error.detail == "not playing"
     # a command failure must not poison how a NEW connection is reported
     assert stream._connect_error is None
+
+
+def _replacing_stream(answer: str | None) -> tuple[AirPlayStream, AsyncMock]:
+    """
+    Build a connected stream whose binary answers a REPLACE with the given status line.
+
+    The binary was written 8 s of audio, and acks a FLUSH and a START at once.
+
+    :param answer: The status line the binary answers with, None when it stays silent.
+    :return: The stream and the mock its commands are written to.
+    """
+    stream = AirPlayStream(_make_player())
+    cli_proc = _make_cli_proc()
+    cli_proc.stdin_bytes_written = 1_411_200
+    stream._cli_proc = cli_proc
+    stream._connected.set()
+
+    async def write_command(command: str) -> bool:
+        if "ACTION=FLUSH" in command:
+            stream._handle_status_line("[STATUS] flushed")
+        elif "ACTION=START" in command:
+            stream._handle_status_line(
+                f"[STATUS] started requested_unix_ms={START_UNIX_MS} at_unix_ms={START_UNIX_MS}"
+            )
+        elif answer is not None:
+            stream._handle_status_line(answer)
+        return True
+
+    write = AsyncMock(side_effect=write_command)
+    stream._write_cli_command = write  # type: ignore[method-assign]
+    return stream, write
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("answer", "late_bytes"),
+    [
+        (
+            f"[STATUS] replaced requested_bytes=176400 late_bytes=0 head_unix_ms={START_UNIX_MS}",
+            0,
+        ),
+        ("[STATUS] replaced requested_bytes=176400 late_bytes=3528", 3528),
+    ],
+    ids=["all-of-it", "partly-sent-already"],
+)
+async def test_replace_sends_the_command_and_returns_what_was_late(
+    answer: str, late_bytes: int
+) -> None:
+    """REPLACE carries the tail and the bytes written, and its answer how much was sent."""
+    stream, write = _replacing_stream(answer)
+
+    assert await stream.replace_written_audio(176_400) == late_bytes
+
+    write.assert_awaited_once_with(
+        "REPLACE_TAIL_BYTES=176400\nREPLACE_WRITTEN_BYTES=1411200\nACTION=REPLACE"
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_refused_replace_returns_none_and_stays_off_the_connect_error() -> None:
+    """A refusal answers the command, and does not decide how a new connection is reported."""
+    stream, _ = _replacing_stream(
+        '[STATUS] error code=replace_failed http=0 detail="input is closed"'
+    )
+
+    assert await stream.replace_written_audio(176_400) is None
+
+    assert stream._replace_error is not None
+    assert stream._replace_error.detail == "input is closed"
+    assert stream._connect_error is None
+
+
+@pytest.mark.asyncio
+async def test_a_replace_the_binary_does_not_answer_returns_none() -> None:
+    """A binary without the command ignores it, which shows as no answer in time."""
+    stream, write = _replacing_stream(None)
+
+    assert await stream.replace_written_audio(176_400, timeout=0.01) is None
+
+    write.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_a_replace_does_not_read_the_answer_to_an_earlier_one() -> None:
+    """Each command waits for its own answer: what an earlier one left is cleared."""
+    stream, _ = _replacing_stream(None)
+    stream._handle_status_line("[STATUS] replaced requested_bytes=8 late_bytes=4")
+    stream._handle_status_line("[STATUS] error code=replace_failed")
+
+    assert await stream.replace_written_audio(176_400, timeout=0.01) is None
+
+    assert stream._replace_error is None
+    assert not stream._replaced.is_set()
+
+
+@pytest.mark.asyncio
+async def test_replace_requires_a_running_connected_stream() -> None:
+    """Without a connected binary there is nothing to take audio back from."""
+    stream, write = _replacing_stream("[STATUS] replaced requested_bytes=8 late_bytes=0")
+    stream._connected.clear()
+
+    assert await stream.replace_written_audio(8) is None
+
+    write.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_replace_counts_the_audio_written_when_it_is_asked_for() -> None:
+    """The tail ends where the audio ended at the call, whatever is written before it is sent."""
+    stream, write = _replacing_stream("[STATUS] replaced requested_bytes=176400 late_bytes=0")
+
+    take_back = stream.replace_written_audio(176_400)
+    # the audio that replaces the tail is written right away
+    cast("MagicMock", stream._cli_proc).stdin_bytes_written += 352_800
+
+    assert await take_back == 0
+    write.assert_awaited_once_with(
+        "REPLACE_TAIL_BYTES=176400\nREPLACE_WRITTEN_BYTES=1411200\nACTION=REPLACE"
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("anchored_again_by", ["flush", "start"])
+async def test_a_replace_that_waited_out_a_flush_or_a_start_is_not_sent(
+    anchored_again_by: str,
+) -> None:
+    """
+    A REPLACE held up behind an earlier one is dropped when the stream was anchored anew.
+
+    Its counts are of audio a FLUSH emptied: sent after it, the binary would take the
+    tail for audio it sent already and drop as much from the audio of the new anchor.
+    """
+    stream, write = _replacing_stream(None)
+    first = asyncio.create_task(stream.replace_written_audio(176_400))
+    await asyncio.sleep(0)
+    held_up = asyncio.create_task(stream.replace_written_audio(88_200))
+    await asyncio.sleep(0)
+    assert write.await_count == 1
+
+    if anchored_again_by == "flush":
+        assert await stream.flush() is True
+    else:
+        with patch.object(stream, "_send_current_metadata_without_progress", AsyncMock()):
+            await stream.start(START_UNIX_MS, join=True)
+    # only now the binary answers the first one
+    stream._handle_status_line("[STATUS] replaced requested_bytes=176400 late_bytes=0")
+
+    assert await first == 0
+    assert await held_up == 0
+    replaces = [call.args[0] for call in write.await_args_list if "REPLACE" in call.args[0]]
+    assert replaces == ["REPLACE_TAIL_BYTES=176400\nREPLACE_WRITTEN_BYTES=1411200\nACTION=REPLACE"]
+
+
+@pytest.mark.asyncio
+async def test_a_replace_asked_for_after_a_flush_is_sent() -> None:
+    """Audio written for the new anchor is taken back like any other."""
+    stream, write = _replacing_stream("[STATUS] replaced requested_bytes=88200 late_bytes=0")
+    assert await stream.flush() is True
+    cast("MagicMock", stream._cli_proc).stdin_bytes_written += 352_800
+
+    assert await stream.replace_written_audio(88_200) == 0
+
+    assert write.await_args_list[-1].args[0] == (
+        "REPLACE_TAIL_BYTES=88200\nREPLACE_WRITTEN_BYTES=1764000\nACTION=REPLACE"
+    )
 
 
 @pytest.mark.asyncio

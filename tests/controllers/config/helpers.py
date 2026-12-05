@@ -8,6 +8,10 @@ from unittest.mock import AsyncMock, MagicMock
 from music_assistant_models.enums import PlayerFeature, PlayerType, ProtocolRole
 
 from music_assistant.controllers.config.controller import ConfigController
+from music_assistant.controllers.config.troubleshoot import ai
+from music_assistant.controllers.diagnostics import DiagnosticsController
+from music_assistant.helpers.diagnostics import install_diagnostics_log_handler
+from music_assistant.models.plugin import AIEngine
 from tests.common import (
     MockProtocol,
     MockProvider,
@@ -17,8 +21,41 @@ from tests.common import (
 )
 
 if TYPE_CHECKING:
+    import pytest
+
     from music_assistant.mass import MusicAssistant
     from music_assistant.models.player import Player
+
+# the name the troubleshooter shows for the AI engine of use_ai_engine
+AI_ENGINE_NAME = "Home Assistant | AI Task"
+
+
+def use_ai_engine(
+    mass: MusicAssistant, monkeypatch: pytest.MonkeyPatch, reply: str | Exception
+) -> AsyncMock:
+    """
+    Set up a default AI engine for the troubleshooter, which gives the same reply to every query.
+
+    Also sets up the diagnostics the troubleshooter reads recent errors from, without the errors
+    that earlier tests logged.
+
+    :param mass: A server with a real config controller (the ``mass_minimal`` fixture).
+    :param monkeypatch: The monkeypatch fixture of the test.
+    :param reply: The reply of the engine, or the error it raises.
+    :return: The query of the engine.
+    """
+    provider = MagicMock()
+    provider.name = "Home Assistant"
+    provider.instance_id = "hass--ai"
+    provider.ai_query = AsyncMock(
+        side_effect=reply if isinstance(reply, Exception) else None,
+        return_value=reply,
+    )
+    engine = AIEngine(id="ai_task.test", name="AI Task", provider=provider)
+    monkeypatch.setattr(ai, "get_default_engine", AsyncMock(return_value=engine))
+    mass.diagnostics = DiagnosticsController(mass)
+    install_diagnostics_log_handler().clear()
+    return cast("AsyncMock", provider.ai_query)
 
 
 def build_bare_config_controller(mock_mass: MagicMock) -> ConfigController:

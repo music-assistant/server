@@ -107,6 +107,29 @@ async def test_play_media_sends_the_stream_with_its_details(
     assert player.elapsed_time == 0
 
 
+async def test_play_media_names_the_item_it_plays_from_the_start(
+    player: WamPlayer, speaker: MagicMock
+) -> None:
+    """The queue item is named, at position 0, before the speaker reports that it plays it."""
+    player._attr_active_source = "Wi-Fi"
+    # the position of what played before
+    player._attr_elapsed_time = 120.0
+    media = PlayerMedia(
+        uri="library://track/1",
+        media_type=MediaType.TRACK,
+        source_id="kitchen",
+        queue_item_id="item_a",
+    )
+    named_when_sent: list[PlayerMedia | None] = []
+    speaker.play_url.side_effect = lambda _item: named_when_sent.append(player.current_media)
+
+    await player.playback.play_media(media)
+
+    assert named_when_sent == [media]
+    assert player.current_media is media
+    assert player.elapsed_time == 0
+
+
 async def test_play_media_switches_to_wifi_first(player: WamPlayer, speaker: MagicMock) -> None:
     """A speaker on another input is switched to Wi-Fi before the stream is sent."""
     player._attr_active_source = "Bluetooth"

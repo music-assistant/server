@@ -71,7 +71,7 @@ PLAYLIST_MEDIA_TYPES: Final[tuple[MediaType, ...]] = (
 # a new enum value or error code, a change in what an existing field holds, or a command that
 # only the bundled frontend uses: the frontend ships in lockstep with the server and never
 # gates on this.
-API_SCHEMA_VERSION: Final[int] = 129
+API_SCHEMA_VERSION: Final[int] = 130
 
 # MIN_SCHEMA_VERSION is the minimum API schema version that the current server
 # version can work with. Only bump when there are breaking changes to existing
@@ -134,6 +134,10 @@ CONF_EMBY_ALBUM_ARTISTS_HEAL_PENDING: Final[str] = "emby_album_artists_heal_pend
 CONF_RETIRED_LOCAL_AUDIO_CLEANED: Final[str] = "retired_local_audio_cleaned"
 CONF_PROVIDER_ACCESS_MIGRATED: Final[str] = "provider_access_migrated"
 CONF_AI_DEFAULT_ENGINES_MIGRATED: Final[str] = "ai_default_engines_migrated"
+CONF_CROSSFADE_OVERLAY_PLAYBACK_METHOD_MIGRATED: Final[str] = (
+    "crossfade_overlay_playback_method_migrated"
+)
+CONF_BLUESOUND_PLAYBACK_METHOD_MIGRATED: Final[str] = "bluesound_playback_method_migrated"
 CONF_PLAYER_SPLIT_SESSION_ONLY: Final[str] = "player_split_session_only"
 CONF_PLAYER_SPLIT_TREE: Final[str] = "player_split_tree"
 # the rate correction the timeline clock runs on, as measured on this host
@@ -176,8 +180,7 @@ DEFAULT_CROSSOVER_FREQUENCY: Final[int] = 80
 DEFAULT_SUBWOOFER_LEVEL: Final[int] = 0
 DEFAULT_SUBWOOFER_OWN_CROSSOVER: Final[bool] = False
 DEFAULT_HIGH_PASS_MAIN_SPEAKERS: Final[bool] = True
-CONF_FLOW_MODE: Final[str] = "flow_mode"
-CONF_FLOW_MODE_SAMPLE_RATE: Final[str] = "flow_mode_sample_rate"
+CONF_PLAYBACK_METHOD: Final[str] = "playback_method"
 CONF_LOG_LEVEL: Final[str] = "log_level"
 CONF_HIDE_GROUP_CHILDS: Final[str] = "hide_group_childs"
 CONF_CROSSFADE_DURATION: Final[str] = "crossfade_duration"
@@ -465,41 +468,19 @@ CONF_ENTRY_MAX_CONCURRENT_TASKS = ConfigEntry(
 DEFAULT_PROVIDER_CONFIG_ENTRIES = (CONF_ENTRY_LOG_LEVEL,)
 DEFAULT_CORE_CONFIG_ENTRIES = (CONF_ENTRY_LOG_LEVEL,)
 
+
+class PlaybackMethod(StrEnum):
+    """How a player plays the tracks of a queue, the value of the playback method setting."""
+
+    # each track on its own, started by Music Assistant when the previous one ended
+    TRACK_BY_TRACK = "track_by_track"
+    # each track on its own, the next one handed to the player ahead of time
+    PLAYER_QUEUE = "player_queue"
+    # the whole queue as one stream (flow mode)
+    CONTINUOUS = "continuous"
+
+
 # some reusable player config entries
-
-CONF_ENTRY_FLOW_MODE = ConfigEntry(
-    key=CONF_FLOW_MODE,
-    type=ConfigEntryType.BOOLEAN,
-    default_value=False,
-    category="protocol_generic",
-    advanced=True,
-    requires_reload=True,
-)
-
-
-FLOW_MODE_SAMPLE_RATE_SMART: Final[str] = "smart"
-FLOW_MODE_SAMPLE_RATE_BIT_PERFECT: Final[str] = "bit_perfect"
-FLOW_MODE_SAMPLE_RATE_48000: Final[str] = "48000"
-FLOW_MODE_SAMPLE_RATE_96000: Final[str] = "96000"
-FLOW_MODE_SAMPLE_RATE_HIGHEST: Final[str] = "highest"
-
-CONF_ENTRY_FLOW_MODE_SAMPLE_RATE = ConfigEntry(
-    key=CONF_FLOW_MODE_SAMPLE_RATE,
-    type=ConfigEntryType.STRING,
-    options=[
-        ConfigValueOption(FLOW_MODE_SAMPLE_RATE_SMART),
-        ConfigValueOption(FLOW_MODE_SAMPLE_RATE_BIT_PERFECT),
-        ConfigValueOption(FLOW_MODE_SAMPLE_RATE_48000),
-        ConfigValueOption(FLOW_MODE_SAMPLE_RATE_96000),
-        ConfigValueOption(FLOW_MODE_SAMPLE_RATE_HIGHEST),
-    ],
-    default_value=FLOW_MODE_SAMPLE_RATE_SMART,
-    depends_on=CONF_FLOW_MODE,
-    category="protocol_generic",
-    advanced=True,
-    requires_reload=True,
-)
-
 
 CONF_ENTRY_AUTO_PLAY = ConfigEntry(
     key=CONF_AUTO_PLAY,
@@ -737,8 +718,8 @@ CONF_ENTRY_ENABLE_ICY_METADATA = ConfigEntry(
         ConfigValueOption("basic"),
         ConfigValueOption("full"),
     ],
-    depends_on=CONF_FLOW_MODE,
-    depends_on_value_not=False,
+    depends_on=CONF_PLAYBACK_METHOD,
+    depends_on_value=PlaybackMethod.CONTINUOUS.value,
     default_value="disabled",
     category="protocol_generic",
     advanced=True,
@@ -772,8 +753,9 @@ CONF_ENTRY_CROSSFADE_DIFFERENT_SAMPLE_RATES = ConfigEntry(
     category="protocol_generic",
     advanced=True,
     requires_reload=True,
-    depends_on=CONF_FLOW_MODE,
-    depends_on_value_not=True,
+    depends_on=CONF_PLAYBACK_METHOD,
+    # the player queue is the one playback method that mixes item streams into each other
+    depends_on_value=PlaybackMethod.PLAYER_QUEUE.value,
 )
 
 CONF_ENTRY_WARN_PREVIEW = ConfigEntry(

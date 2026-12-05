@@ -434,10 +434,12 @@ async def test_each_removed_member_is_checked_on_its_own() -> None:
 
 
 @pytest.mark.asyncio
-async def test_a_cancelled_refresh_is_still_cancelled() -> None:
+async def test_a_cancelled_refresh_is_still_cancelled(monkeypatch: pytest.MonkeyPatch) -> None:
     """Cancelling the refresh itself is not mistaken for a reconnect."""
     home = _Household()
     home.apis[MEMBER].groups.get_groups.side_effect = _never_answers
+    # the clock never moves: the refresh does not give up on the speaker by itself
+    _FrozenClock(monkeypatch)
     refresh = asyncio.ensure_future(home.member._refresh_groups())
     await _settle()
 

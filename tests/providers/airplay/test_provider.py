@@ -1401,8 +1401,8 @@ async def test_raop_first_setup_takes_the_airplay_record_of_the_device_itself(
             side_effect=lambda _type, name: cached_by_name[name],
         ),
         patch(
-            "music_assistant.providers.airplay.provider.get_primary_ip_address_from_zeroconf",
-            return_value="192.168.1.40",
+            "music_assistant.providers.airplay.provider.get_ip_addresses_from_zeroconf",
+            return_value=["192.168.1.40"],
         ),
         patch("music_assistant.providers.airplay.provider.AirPlayControlPlayer") as control_cls,
         patch("music_assistant.providers.airplay.provider.GenericAirPlayPlayer") as generic_cls,

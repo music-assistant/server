@@ -186,6 +186,25 @@ async def test_switching_to_bluetooth_ends_our_stream(
     assert set_source.call_args_list == [call("Bluetooth"), call("Bluetooth")]
 
 
+def test_the_named_item_lasts_as_long_as_our_stream(player: WamPlayer, speaker: MagicMock) -> None:
+    """The item stays named at the end of its track, and is dropped once our stream is not on."""
+    media = MagicMock()
+    player._attr_current_media = media
+    player.stream_active = True
+    speaker.attribute = speaker_attributes(_playstatus="stop")
+
+    player.state_sync.refresh_state()
+
+    assert player.playback_state == PlaybackState.IDLE
+    assert player.current_media is media
+
+    # a stop, or an input chosen on the speaker or in Music Assistant
+    player.stream_active = False
+    player.state_sync.refresh_state()
+
+    assert player.current_media is None
+
+
 def test_staying_on_wifi_keeps_our_stream(player: WamPlayer) -> None:
     """A refresh while the speaker stays on Wi-Fi changes nothing about our stream."""
     player.stream_active = True

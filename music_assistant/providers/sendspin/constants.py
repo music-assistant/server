@@ -16,6 +16,15 @@ CONF_SPEAKER_CHANNEL_SETTING = "speaker_{n}_channel_setting"
 CONF_SPEAKER_OUTPUT_DELAY = "speaker_{n}_output_delay"
 CONF_SPEAKER_STATE = "speaker_{n}_state"
 CONF_SPEAKER_DISPLAY_NAME = "speaker_{n}_display_name"
+# The groups of the multi-channel players each speaker was let go of, by its client id, with
+# the state of each: removed from the speaker until it confirms it holds it no more, then left
+# alone for good.
+CONF_RELEASED_SPEAKERS = "multi_channel_released_speakers"
+RELEASED_TO_CLEAR = "to_clear"
+RELEASED_LET_GO = "let_go"
+# The groups kept per speaker, the oldest dropped first: one only matters while another server
+# may still store it on the speaker.
+MAX_RELEASED_GROUPS = 8
 
 CONF_SENDSPIN_STATIC_DELAY = "sendspin_static_delay"
 # the static delays the user set for the protocols that do not carry the output now, by their id
@@ -23,7 +32,13 @@ CONF_SENDSPIN_BRIDGE_STATIC_DELAYS = "sendspin_bridge_static_delays"
 # the user switched the output on while a Cast protocol carried it
 CONF_SENDSPIN_CAST_OPT_IN = "sendspin_cast_opt_in"
 CONF_VIRTUAL_PLAYER_OWNER = "virtual_player_owner"
+# the troubleshooter step a client hands over to Sendspin Sync on, for the player in its result
+TROUBLESHOOT_SENDSPIN_SYNC_STEP_ID = "sendspin_sync"
 DEFAULT_SENDSPIN_STATIC_DELAY = 0
+# The protocol carries a static delay as an unsigned millisecond offset, so it can only
+# advance a player, never hold it back.
+MIN_SENDSPIN_STATIC_DELAY = 0
+MAX_SENDSPIN_STATIC_DELAY = 5000
 
 CONF_ALLOW_LEGACY_CLIENTS = "allow_legacy_clients"
 

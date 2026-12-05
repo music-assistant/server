@@ -338,3 +338,13 @@ def test_cache_significant_ignores_playback_progress() -> None:
         "queue": {**state["queue"], "shuffle_enabled": not state["queue"]["shuffle_enabled"]},
     }
     assert PlayerQueueData.cache_significant(shuffled) != PlayerQueueData.cache_significant(state)
+
+
+def test_crossfade_available_is_not_cached() -> None:
+    """Whether crossfade can be switched on is derived at runtime, so a restore starts from the default."""
+    data = PlayerQueueData(queue=_queue(crossfade_available=False))
+
+    state = data.to_cache()
+
+    assert "crossfade_available" not in state["queue"]
+    assert PlayerQueueData.from_cache(state, []).queue.crossfade_available is True

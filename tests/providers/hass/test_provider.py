@@ -648,7 +648,7 @@ async def test_engines_are_listed_for_every_feature_entity() -> None:
     """Expose every Home Assistant TTS and AI Task entity as an engine."""
     states = [
         _state("tts.piper", "Piper"),
-        _state("tts.cloud", "Home Assistant Cloud"),
+        _state("tts.cloud", "Home Assistant Link"),
         _state("ai_task.openai", "OpenAI"),
         _state("sensor.example", "Example"),
     ]
@@ -661,7 +661,7 @@ async def test_engines_are_listed_for_every_feature_entity() -> None:
         # listing engines is a hot path for consumers: it must not touch Home Assistant
         assert hass.calls == calls_before
         assert [(engine.id, engine.name) for engine in tts_engines] == [
-            ("tts.cloud", "Home Assistant Cloud (tts.cloud)"),
+            ("tts.cloud", "Home Assistant Link (tts.cloud)"),
             ("tts.piper", "Piper (tts.piper)"),
         ]
         assert [(engine.id, engine.name) for engine in ai_engines] == [

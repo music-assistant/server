@@ -17,6 +17,7 @@ if TYPE_CHECKING:
 import pychromecast
 from music_assistant_models.enums import (
     ChannelLayout,
+    ContentType,
     EventType,
     IdentifierType,
     MediaType,
@@ -46,7 +47,7 @@ from music_assistant.constants import MASS_LOGO_ONLINE, VERBOSE_LOG_LEVEL, Playb
 from music_assistant.helpers.player import served_duration
 from music_assistant.helpers.util import is_valid_mac_address
 from music_assistant.models.player import DeviceInfo, Player, PlayerMedia
-from music_assistant.models.player_protocol import PlayerProtocol
+from music_assistant.models.player_protocol import Delivery, PlayableFormat, PlayerProtocol
 
 from .constants import (
     APP_LAUNCH_TIMEOUT,
@@ -185,9 +186,30 @@ class ChromecastPlayer(PlayerProtocol):
         return True
 
     @property
+    def can_seek_in_file(self) -> bool:
+        """Return whether a Google receiver, not a group, reports it can seek in what it plays."""
+        # the Samsung Music Frame reports a seek just past what it holds as done but plays on,
+        # other brands are untested, and any member of a Cast group may be the one that fetches
+        if self.cast_info.is_audio_group or not is_google_device(self.cast_info):
+            return False
+        return bool(self.cc.media_controller.status.supports_seek)
+
+    @property
     def requires_complete_files(self) -> bool:
         """Return True: a Nest Hub or Home Mini stops with an error on a file that ends early."""
         return True
+
+    @property
+    def playable_formats(self) -> list[PlayableFormat]:
+        """Return the codecs a receiver plays, with FLAC as an HLS stream in 16 bit up to 48 kHz."""
+        # FLAC has no size before it is encoded: as HLS a track declares its length, so a
+        # receiver pauses, resumes and seeks in it. Over HLS, FLAC in 24 bit stalls on a receiver
+        return [
+            PlayableFormat(ContentType.FLAC, (44100, 48000), (16,), (Delivery.HLS,))
+            if fmt.codec == ContentType.FLAC
+            else fmt
+            for fmt in super().playable_formats
+        ]
 
     @property
     def default_playback_quality(self) -> PlaybackQuality:
@@ -251,8 +273,19 @@ class ChromecastPlayer(PlayerProtocol):
         await asyncio.to_thread(self.cc.media_controller.queue_prev)
 
     async def seek(self, position: int) -> None:
-        """Handle SEEK command on the player."""
-        await asyncio.to_thread(self.cc.media_controller.seek, position)
+        """Handle SEEK command on the player, which keeps playing or stays paused."""
+        media_controller = self.cc.media_controller
+        # the library's seek asks the receiver to start playback, which unpauses it; a seek
+        # without a resume state keeps the state it has
+        await asyncio.to_thread(
+            media_controller.send_message,
+            data={
+                "type": "SEEK",
+                "currentTime": position,
+                "mediaSessionId": media_controller.status.media_session_id,
+            },
+            inc_session_id=True,
+        )
 
     async def power(self, powered: bool) -> None:
         """Send POWER command to given player (only for Cast Groups)."""
@@ -292,10 +325,15 @@ class ChromecastPlayer(PlayerProtocol):
         # an app the device is taken back from can still report itself until our app runs
         self._group_stream = None
         stream_url = await self.provider.mass.streams.resolve_stream_url(self.protocol_id, media)
-        queuedata = {
+        queuedata: dict[str, Any] = {
             "type": "LOAD",
             "media": self._create_cc_media_item(media, stream_url),
         }
+        if _is_hls(stream_url):
+            # a receiver starts a live HLS stream near its newest segment, or stalls in it
+            # (a Chromecast Audio), unless it is told to start at its beginning, where an
+            # HLS stream with a length starts anyway
+            queuedata["currentTime"] = 0
         # make sure that our media controller app is launched
         await self._launch_app()
         # send queue info to the CC
@@ -1223,14 +1261,22 @@ class ChromecastPlayer(PlayerProtocol):
             # after a seek the stream starts partway into the track
             skipped = media.duration - (media.stream_duration or media.duration)
             metadata |= _track_section(-skipped, media.duration)
-        file_ext = stream_url.split("?", maxsplit=1)[0].rsplit(".", maxsplit=1)[-1].lower()
+        if _is_hls(stream_url):
+            # the segments of an HLS stream hold FLAC in fragmented MP4
+            content_format = {
+                "contentType": "application/vnd.apple.mpegurl",
+                "hlsSegmentFormat": "fmp4",
+            }
+        else:
+            file_ext = stream_url.split("?", maxsplit=1)[0].rsplit(".", maxsplit=1)[-1].lower()
+            content_format = {"contentType": f"audio/{file_ext}"}
         return {
             "contentId": stream_url,
             "customData": {
                 "uri": media.uri,
                 "queue_item_id": media.queue_item_id or stream_url,
             },
-            "contentType": f"audio/{file_ext}",
+            **content_format,
             "streamType": STREAM_TYPE_BUFFERED if has_end else STREAM_TYPE_LIVE,
             "metadata": metadata,
             "duration": duration,
@@ -1274,6 +1320,11 @@ class ChromecastPlayer(PlayerProtocol):
         # other apps cast through the Default Media Receiver too, so only our own stream
         # (or nothing loaded yet, right after we launched it) makes the session ours
         return not status.content_id or status.content_id.startswith(self.mass.streams.base_url)
+
+
+def _is_hls(stream_url: str) -> bool:
+    """Return whether a stream url is the playlist of an HLS stream."""
+    return stream_url.split("?", maxsplit=1)[0].endswith(".m3u8")
 
 
 def _track_section(start: float, duration: float) -> dict[str, float]:

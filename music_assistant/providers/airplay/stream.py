@@ -30,10 +30,14 @@ from music_assistant.helpers.util import strip_control_characters
 from music_assistant.providers.airplay.constants import (
     AIRPLAY_ARTWORK_RENDER_TIMEOUT,
     AIRPLAY_ARTWORK_SIZE,
+    AIRPLAY_BUFFERED_PACING_MARGIN_MS,
     AIRPLAY_CONTENT_CUT_TOLERANCE_MS,
     AIRPLAY_DEFAULT_PORT,
     AIRPLAY_JOIN_START_ACK_TIMEOUT_MS,
     AIRPLAY_PCM_FORMAT,
+    AIRPLAY_RAOP_SEND_AHEAD_MS,
+    AIRPLAY_REPLACE_ANSWER_TIMEOUT,
+    AIRPLAY_STANDARD_BUFFER_MS,
     AIRPLAY_START_ACK_TIMEOUT_MS,
     AIRPLAY_STOP_ACK_TIMEOUT,
     CLI_PROBLEM_MARKERS,
@@ -60,7 +64,7 @@ from music_assistant.providers.airplay.helpers import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Coroutine, Mapping
 
     from music_assistant_models.media_items import AudioFormat
     from music_assistant_models.player import PlayerMedia
@@ -87,6 +91,7 @@ CLI_STATUS_REFUSED: Final[int] = 403
 CLI_ERROR_START_FAILED: Final[str] = "start_failed"
 CLI_ERROR_FLUSH_FAILED: Final[str] = "flush_failed"
 CLI_ERROR_ANNOUNCE_FAILED: Final[str] = "announce_failed"
+CLI_ERROR_REPLACE_FAILED: Final[str] = "replace_failed"
 CLI_NATIVE_CONTROL_FAILURE: Final[str] = "[ERROR] AirPlay 2 control channel failed"
 
 _CLI_ERROR_CODE_RE = re.compile(r"\bcode=(\S+)")
@@ -195,7 +200,9 @@ class AirPlayStream:
         # answer clears the other.
         self._started = asyncio.Event()
         self._start_ack: tuple[int, int] | None = None
-        self._progress_anchor_generation = 0
+        # Moves on with every stop, FLUSH and START: what was timed on the anchor before
+        # one, or counted of the audio written for it, no longer holds after it.
+        self._anchor_generation = 0
         self._start_error: CliError | None = None
         # The binary's answers to an ANNOUNCE arm: announce_started carries the
         # actual audible instant plus clip duration, a reported announce failure
@@ -207,6 +214,13 @@ class AirPlayStream:
         self._announce_ack: tuple[int, int] | None = None
         self._announce_error: CliError | None = None
         self._announce_done_cancelled = False
+        # The binary's answer to a REPLACE: how much of the tail it had sent already,
+        # or the failure it reported instead (each answer clears the other). The
+        # answer names no command, so the lock keeps one command waiting for it.
+        self._replaced = asyncio.Event()
+        self._replace_late_bytes: int = 0
+        self._replace_error: CliError | None = None
+        self._replace_lock = asyncio.Lock()
         # Whether the last commanded START was a late-join start: routes the
         # post-commit correction log level (a corrected join is the routine
         # landing path, a corrected origin start is a loud signal).
@@ -270,6 +284,9 @@ class AirPlayStream:
         self.latency_lead_ms: int = 0
         self.device_min_frames: int = 0
         self.device_max_frames: int = 0
+        # The receiver queue depth (ms) the binary was started with, 0 when it was left
+        # to the binary's own default.
+        self._queue_depth_ms: int = 0
         # Minimum lead (ms) a warm commanded START needs for exact placement.
         # Nonzero on the splice timeline, the default for every native AirPlay 2
         # session, where the receiver's queued audio plays out before the new
@@ -333,6 +350,35 @@ class AirPlayStream:
     def receiver_closed(self) -> bool:
         """Whether the receiver ended the session itself, e.g. when another sender took over."""
         return self._receiver_closed
+
+    @property
+    def audio_bytes_written(self) -> int:
+        """Return how many bytes of audio were written to the binary since it started."""
+        return self._cli_proc.stdin_bytes_written if self._cli_proc else 0
+
+    @property
+    def delivery_lead_ms(self) -> int:
+        """
+        Return how far ahead of the audible position audio is sent to the receiver (ms).
+
+        Audio closer to the audible position than this left the binary already and
+        can no longer be changed: an announcement is mixed into, and written audio
+        is replaced in, what lies beyond it.
+        """
+        if self.buffered_route:
+            # a buffered stream reports no warm lead, so this follows how the binary paces it
+            sample_rate = self.pcm_format.sample_rate
+            margin_frames = AIRPLAY_BUFFERED_PACING_MARGIN_MS * sample_rate // 1000
+            if self.device_max_frames > margin_frames:
+                # the buffer the receiver reported also bounds a deeper queue that was asked for
+                return (self.device_max_frames - margin_frames) * 1000 // sample_rate
+            return max(
+                self._queue_depth_ms,
+                AIRPLAY_STANDARD_BUFFER_MS - AIRPLAY_BUFFERED_PACING_MARGIN_MS,
+            )
+        if self.warm_lead_ms > 0:
+            return self.warm_lead_ms
+        return (self.latency_lead_ms or AIRPLAY_STANDARD_BUFFER_MS) + AIRPLAY_RAOP_SEND_AHEAD_MS
 
     async def connect(
         self,
@@ -451,7 +497,7 @@ class AirPlayStream:
         :param force: If True, kill the process once it confirmed the STOP (bounded)
             instead of waiting for it to exit.
         """
-        self._progress_anchor_generation += 1
+        self._anchor_generation += 1
         async with self._stop_lock:
             if self._cleanup_complete:
                 return
@@ -543,7 +589,7 @@ class AirPlayStream:
             return False
         if (cli_proc := self._cli_proc) is None:
             return False
-        self._progress_anchor_generation += 1
+        self._anchor_generation += 1
         # The FLUSH travels on the command pipe while audio travels on stdin, so
         # the binary can run its drain while bytes we already handed to stdin are
         # still in flight, and can read a write issued after it. Either would land
@@ -651,6 +697,31 @@ class AirPlayStream:
             return False
         return self._announce_error is None and not self._announce_done_cancelled
 
+    def replace_written_audio(
+        self, tail_bytes: int, timeout: float = AIRPLAY_REPLACE_ANSWER_TIMEOUT
+    ) -> Coroutine[Any, Any, int | None]:
+        """
+        Take back the audio written last, so that the audio written next plays in its place.
+
+        The tail is the audio written last as of this call, so the audio that replaces
+        it can be written right away: the coroutine this returns has the binary take
+        the tail back. Only audio the binary has not sent to the receiver yet is taken
+        back (see :attr:`delivery_lead_ms`). What it sent of the tail plays as it was
+        written, and the binary drops as much from the start of the audio written next,
+        which keeps that audio at its place on the timeline.
+
+        :param tail_bytes: How much audio to take back, counted back from the end of
+            what was written. A whole number of frames.
+        :param timeout: Seconds to wait for the answer of the binary.
+        :return: A coroutine that returns how many bytes of the tail had been sent
+            already, also 0 when a flush or a new start dropped the tail before the
+            command went out. None when the binary refused the command or did not
+            answer it (one that does not know the command ignores it).
+        """
+        return self._replace_written_audio(
+            tail_bytes, self.audio_bytes_written, self._anchor_generation, timeout
+        )
+
     async def wait_audio_present(self, timeout: float = 5.0) -> bool:
         """
         Wait until the binary reports the current start cycle's audio arriving.
@@ -720,8 +791,8 @@ class AirPlayStream:
         """
         if not self.running or not self.connected:
             raise RuntimeError("Cannot start playback without a connected cliairplay process")
-        self._progress_anchor_generation += 1
-        progress_generation = self._progress_anchor_generation
+        self._anchor_generation += 1
+        progress_generation = self._anchor_generation
         # A START re-anchors playout from scratch — the binary zeroes its own
         # re-anchor total on start/resume — so drop any shift accumulated against
         # the previous anchor (this also covers the warm-seek FLUSH->refill->START
@@ -1304,6 +1375,7 @@ class AirPlayStream:
                     self.player.device_info.model or "",
                     get_decoded_property(airplay_info, "fv") if airplay_info else None,
                 )
+            self._queue_depth_ms = depth_ms
             if depth_ms:
                 args += ["--latency", str(depth_ms)]
             shared_ptp = prov.ptp_daemon_ready if use_shared_ptp is None else use_shared_ptp
@@ -1585,10 +1657,11 @@ class AirPlayStream:
           [STATUS] receiver_closed (the receiver ended the session itself)
           [STATUS] announce_started at_unix_ms=<ms> duration_ms=<ms>
           [STATUS] announce_done [cancelled=1]
+          [STATUS] replaced requested_bytes=<n> late_bytes=<n> [head_unix_ms=<ms>]
           [STATUS] error code=<slug> http=<int> detail="<short text>"
             (auth_required/auth_failed/pairing_refused/connect_failed are terminal; the
-             start_failed/flush_failed/announce_failed command slugs answer
-             a pending ack)
+             start_failed/flush_failed/announce_failed/replace_failed command slugs
+             answer a pending ack)
           [ERROR] <message>
         """
         player = self.player
@@ -1751,6 +1824,11 @@ class AirPlayStream:
         elif "[STATUS] announce_done" in line:
             self._announce_done_cancelled = "cancelled=1" in line
             self._announce_done.set()
+        elif "[STATUS] replaced " in line:
+            fields = dict(part.split("=", 1) for part in line.split() if "=" in part)
+            self._replace_late_bytes = _status_int(fields, "late_bytes")
+            self._replace_error = None
+            self._replaced.set()
         elif "[STATUS] audio " in line:
             if "buffered_ms=" in line:
                 try:
@@ -1902,11 +1980,7 @@ class AirPlayStream:
         audible = audible_unix_ms / 1000 if audible_unix_ms > 0 else cli_clock_time(clock)
         await asyncio.sleep(max(0, audible - cli_clock_time(clock)) + 0.1)
         async with self._metadata_lock:
-            if (
-                generation != self._progress_anchor_generation
-                or not self.running
-                or not self.connected
-            ):
+            if generation != self._anchor_generation or not self.running or not self.connected:
                 return
             progress = int(self._start_position + max(0, cli_clock_time(clock) - audible))
             if await self.send_cli_command(f"PROGRESS={progress}"):
@@ -2007,6 +2081,47 @@ class AirPlayStream:
         self._announce_ack = None
         self._announce_error = None
         self._announce_done_cancelled = False
+
+    async def _replace_written_audio(
+        self, tail_bytes: int, written_bytes: int, anchor_generation: int, timeout: float
+    ) -> int | None:
+        """
+        Have the binary take back a tail of the audio it was written.
+
+        :param tail_bytes: How much audio to take back, counted back from its end.
+        :param written_bytes: What the binary had been written when the tail ended.
+        :param anchor_generation: The anchor generation the two counts were taken in.
+        :param timeout: Seconds to wait for the answer of the binary.
+        :return: See :meth:`replace_written_audio`.
+        """
+        if not self.running or not self.connected:
+            return None
+        async with self._replace_lock:
+            if anchor_generation != self._anchor_generation:
+                # A FLUSH emptied the audio the counts are of, and a START anchors what
+                # was written since: the binary would take the tail for audio it sent
+                # already, and drop as much of the audio written for the new anchor.
+                # Checked right before the command is handed to the pipe, which a FLUSH
+                # that comes after this then follows.
+                return 0
+            self._arm_replace_answer()
+            if not await self._write_cli_command(
+                f"REPLACE_TAIL_BYTES={tail_bytes}\n"
+                f"REPLACE_WRITTEN_BYTES={written_bytes}\n"
+                "ACTION=REPLACE"
+            ):
+                return None
+            try:
+                await asyncio.wait_for(self._replaced.wait(), timeout)
+            except TimeoutError:
+                return None
+            return None if self._replace_error is not None else self._replace_late_bytes
+
+    def _arm_replace_answer(self) -> None:
+        """Clear the slots the binary answers a REPLACE in, so only this one's answer is read."""
+        self._replaced.clear()
+        self._replace_late_bytes = 0
+        self._replace_error = None
 
     async def _write_cli_command(self, command: str) -> bool:
         """Write an interactive command regardless of stream teardown state."""
@@ -2163,6 +2278,10 @@ class AirPlayStream:
             self._announce_error = error
             self._announce_started.set()
             self._announce_done.set()
+            return
+        if error.code == CLI_ERROR_REPLACE_FAILED:
+            self._replace_error = error
+            self._replaced.set()
             return
         self._connect_error = error
         if (
