@@ -733,16 +733,7 @@ def _serve_the_clip_when_announced(harness: Harness) -> list[list[bytes]]:
 
 
 def _hold_the_clock_until_audio_arrives(monkeypatch: pytest.MonkeyPatch) -> None:
-    """
-    Hold the event loop's clock still until the first audio has reached the clip.
-
-    A session arms its bounds before its audio comes in, so on a running clock a stall of
-    the loop could let a short bound expire before that audio is read, ending the clip
-    without it. Held still, a bound only starts to run once the clip holds audio. No
-    timeout fires before then, the test's own included.
-
-    :param monkeypatch: Pytest monkeypatch fixture.
-    """
+    """Hold the event loop's clock still until the first audio has reached the clip."""
     arrived = False
     write = LiveAnnouncementSession.write
 
@@ -752,6 +743,7 @@ def _hold_the_clock_until_audio_arrives(monkeypatch: pytest.MonkeyPatch) -> None
         arrived = True
 
     monkeypatch.setattr(LiveAnnouncementSession, "write", _write)
+    # a session arms its bounds before its audio arrives: a stall could end the clip without it
     hold_loop_clock(monkeypatch, until=lambda: arrived)
 
 
