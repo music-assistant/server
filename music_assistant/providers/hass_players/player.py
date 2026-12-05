@@ -412,7 +412,7 @@ class HomeAssistantPlayer(PlayerProtocol):
         # Update the External source capabilities
         for source in self._attr_source_list:
             if source.id == "External":
-                source.can_play_pause = MediaPlayerEntityFeature.PAUSE in hass_supported_features
+                source.can_play_pause = PlayerFeature.PAUSE in self._attr_supported_features
                 source.can_next_previous = has_next_prev
                 source.can_seek = MediaPlayerEntityFeature.SEEK in hass_supported_features
                 break
