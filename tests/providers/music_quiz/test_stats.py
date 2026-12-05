@@ -4,7 +4,11 @@ from __future__ import annotations
 
 from music_assistant.providers.music_quiz.answer_types.base import QuizAnswerOutcome
 from music_assistant.providers.music_quiz.models import MusicQuizPlayer
-from music_assistant.providers.music_quiz.stats import build_game_stats, round_fastest
+from music_assistant.providers.music_quiz.stats import (
+    build_game_stats,
+    round_fastest,
+    round_result,
+)
 
 
 def _player(name: str, active_from_round: int = 0) -> MusicQuizPlayer:
@@ -76,6 +80,16 @@ def test_round_fastest_names_the_quickest_correct_answer() -> None:
         "seconds": 3.0,
     }
     assert round_fastest(players, {"alice": _wrong(0.5)}) is None
+
+
+def test_round_result_counts_correct_players_out_of_all_taking_part() -> None:
+    """Count wrong and unanswered players toward the total but not as correct."""
+    players = [_player("Alice"), _player("Bob"), _player("Carol")]
+
+    assert round_result(players, {"alice": _correct(5.0), "bob": _wrong()}) == {
+        "correct": 1,
+        "total": 3,
+    }
 
 
 def test_tied_players_share_awards_in_player_order() -> None:
