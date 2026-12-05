@@ -151,9 +151,11 @@ async def test_m3u_content_type_is_read_as_a_playlist(
         "http://radio.example.com/live": _FakeConnCtx({"content-type": content_type}, body),
         "http://radio.example.com/stream": _FakeConnCtx({"icy-metaint": "16000"}),
     }
-    monkeypatch.setattr(audio, "_connect_radio_stream", lambda url, **_kwargs: responses[url])
+    monkeypatch.setattr(
+        audio._radio, "_connect_radio_stream", lambda url, **_kwargs: responses[url]
+    )
 
-    result = await audio.resolve_radio_stream("http://radio.example.com/live")
+    result = await audio._radio.resolve_radio_stream("http://radio.example.com/live")
 
     assert result == expected
 
