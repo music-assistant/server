@@ -18,6 +18,7 @@ from music_assistant.providers.vrt_max.api_client import VrtMaxClient
 from music_assistant.providers.vrt_max.constants import TRACKLIST_EPISODES
 from music_assistant.providers.vrt_max.models import (
     VrtApiError,
+    VrtAuthError,
     VrtChapter,
     VrtEpisode,
     VrtNotFoundError,
@@ -26,7 +27,7 @@ from music_assistant.providers.vrt_max.models import (
 )
 from music_assistant.providers.vrt_max.provider import VrtMaxProvider
 
-from .conftest import async_gen, async_gen_then_raise
+from .conftest import _set_credentials, async_gen, async_gen_then_raise
 
 RADIO_PROGRAM_ID = "/vrtmax/luister/radio/s/show~1-2/"
 PODCAST_PROGRAM_ID = "/vrtmax/podcasts/radio-1/h/pod/"
@@ -388,3 +389,52 @@ async def test_chapter_without_an_end_runs_to_the_next_song() -> None:
         (60.0, 300.0),
         (300.0, None),
     ]
+
+
+async def test_a_transient_token_failure_is_not_cached_as_a_tracklist(
+    provider: VrtMaxProvider,
+) -> None:
+    """A tracklist that could not be aligned must raise rather than be cached for hours."""
+    _set_credentials(provider)
+    provider._auth.get_player_token = AsyncMock(  # type: ignore[method-assign]
+        side_effect=VrtApiError("VRT is down")
+    )
+    provider._client.get_episode_chapters = AsyncMock()  # type: ignore[method-assign]
+
+    with pytest.raises(VrtApiError):
+        await provider._fetch_chapters(f"{RADIO_PROGRAM_ID}show~1-3-0/")
+
+    provider._client.get_episode_chapters.assert_not_called()
+
+
+async def test_a_refused_account_still_shows_the_unaligned_tracklist(
+    provider: VrtMaxProvider,
+) -> None:
+    """VRT rejecting the credentials is not transient, so the tracklist is shown as timed."""
+    _set_credentials(provider)
+    provider._auth.get_player_token = AsyncMock(  # type: ignore[method-assign]
+        side_effect=VrtAuthError("bad password")
+    )
+    provider._client.get_episode_chapters = AsyncMock(  # type: ignore[method-assign]
+        return_value=[VrtChapter(1, "Song A", 0.0)]
+    )
+
+    chapters = await provider._fetch_chapters(f"{RADIO_PROGRAM_ID}show~1-3-0/")
+
+    assert [chapter.name for chapter in chapters] == ["Song A"]
+    # no token to align with, so the client is asked for the broadcast-timed tracklist
+    call = provider._client.get_episode_chapters.await_args
+    assert call is not None
+    assert call.args[1] is None
+
+
+async def test_an_unalignable_tracklist_is_retried_rather_than_shown_wrong(
+    provider: VrtMaxProvider,
+) -> None:
+    """The caller turns the raised failure into no tracklist, leaving nothing cached."""
+    _set_credentials(provider)
+    provider._auth.get_player_token = AsyncMock(  # type: ignore[method-assign]
+        side_effect=VrtApiError("VRT is down")
+    )
+
+    assert await provider._episode_chapters(f"{RADIO_PROGRAM_ID}show~1-3-0/") is None

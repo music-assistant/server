@@ -688,6 +688,7 @@ class VrtMaxProvider(MusicProvider):
 
         Cached because a past broadcast's tracklist is immutable, so re-opening a show
         (or switching between its episodes) reuses the result instead of re-querying.
+        Raises rather than return a tracklist it could not align, which would be cached.
         """
         # With an account the tracklist can be aligned to the audio that is actually
         # served, which usually has the opening news bulletin cut away. Without one
@@ -696,7 +697,11 @@ class VrtMaxProvider(MusicProvider):
         if self._auth.enabled:
             try:
                 player_token = await self._auth.get_player_token()
-            except (VrtAuthError, VrtApiError) as err:
+            except VrtAuthError as err:
+                # VRT refuses the account itself, so no later attempt would align this
+                # either until the user fixes it: show the tracklist as VRT timed it.
+                # A transient failure is left to raise instead, so this result is not
+                # cached misaligned for hours.
                 self.logger.debug("No player token to align the tracklist: %s", err)
         chapters = await self._client.get_episode_chapters(page_id, player_token)
         return [

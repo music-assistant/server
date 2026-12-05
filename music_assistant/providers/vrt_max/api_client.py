@@ -549,15 +549,14 @@ class VrtMaxClient:
         """
         Return the real length in seconds of the audio served for a stream.
 
+        None when the aggregator knows no length for it; a transient failure raises.
+
         :param stream_id: The `{pubId}${audId}` stream id from the episode's player.
         :param player_token: An authenticated vrtPlayerToken.
         """
-        try:
-            body = await self._aggregator_media(stream_id, player_token)
-        except VrtApiError as err:
-            # the tracklist is still worth showing unaligned
-            self._logger.debug("Could not read the audio length of %s: %s", stream_id, err)
-            return None
+        # A transient failure is left to raise. The caller keeps a tracklist for hours,
+        # and an unaligned one cached that long would show every song minutes out.
+        body = await self._aggregator_media(stream_id, player_token)
         duration_ms = body.get("duration")
         if not isinstance(duration_ms, (int, float)) or duration_ms <= 0:
             return None
