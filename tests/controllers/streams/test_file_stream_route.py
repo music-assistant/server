@@ -43,6 +43,7 @@ from music_assistant.controllers.streams.file_stream import (
 from music_assistant.controllers.streams.kept_streams import KeptStreams
 from music_assistant.helpers.ffmpeg import check_ffmpeg_version, get_ffmpeg_stream
 from music_assistant.models.player_protocol import PlayerProtocol
+from tests.common import hold_loop_clock
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, AsyncIterator, Iterator
@@ -1514,7 +1515,7 @@ async def test_a_restart_goes_on_when_the_request_before_it_ends(rig: _Rig) -> N
     assert rig.encodes == 2
 
 
-@pytest.mark.usefixtures("passthrough_encoder")
+@pytest.mark.usefixtures("passthrough_encoder", "virtual_clock")
 async def test_a_request_that_waits_after_the_start_leaves_the_file_to_a_newer_one(
     rig: _Rig,
 ) -> None:
@@ -1985,7 +1986,9 @@ def test_a_stream_url_of_an_unknown_player_or_item_is_no_file(rig: _Rig) -> None
     assert not rig.ctrl.stream_url_serves_as_file(url)
 
 
-async def test_a_renderer_fetches_a_file_over_a_real_connection(rig: _Rig) -> None:
+async def test_a_renderer_fetches_a_file_over_a_real_connection(
+    rig: _Rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """A renderer that hangs up, comes back for a part and asks again is answered as meant."""
     await rig.decode()
 
@@ -1997,6 +2000,12 @@ async def test_a_renderer_fetches_a_file_over_a_real_connection(rig: _Rig) -> No
                     yield chunk[start : start + KIB_16]
                     await asyncio.sleep(0.002)
 
+    async def _player_hangs_up(request: web.Request) -> bool:
+        # the server sees a renderer hang up some rounds of the loop later: the clock holds
+        # still until it has, so the probe cannot time out first, however long the loop stalls
+        hold_loop_clock(monkeypatch, until=lambda: not file_stream.is_connected(request))
+        return await file_stream.player_hangs_up(request)
+
     async def _route(request: web.Request) -> web.StreamResponse:
         return await StreamsController.serve_queue_item_stream(rig.ctrl, request)
 
@@ -2005,8 +2014,16 @@ async def test_a_renderer_fetches_a_file_over_a_real_connection(rig: _Rig) -> No
         "*", "/single/{session_id}/{queue_id}/{queue_item_id}/{player_id}.{fmt}", _route
     )
     path = f"/single/{SESSION_ID}/{QUEUE_ID}/{ITEM_ID}/{PLAYER_ID}.wav"
-    with patch("music_assistant.controllers.streams.controller.get_ffmpeg_stream", _encoder):
+    with (
+        patch("music_assistant.controllers.streams.controller.get_ffmpeg_stream", _encoder),
+        patch("music_assistant.controllers.streams.controller.player_hangs_up", _player_hangs_up),
+    ):
         async with TestServer(app) as server, aiohttp.ClientSession() as renderer:
+            # as on our own webserver, a renderer that hangs up leaves its request running:
+            # the probe has to notice it
+            assert server.runner is not None
+            assert server.runner.server is not None
+            server.runner.server.handler_cancellation = False
             url = str(server.make_url(path))
             async with renderer.get(url) as resp:
                 whole_file = await resp.read()
