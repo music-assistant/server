@@ -1079,7 +1079,7 @@ class SendspinPlaybackSession:
 
     # -- Playback pipeline -----------------------------------------------------
 
-    async def _run_playback(self, media: PlayerMedia) -> None:  # noqa: C901, PLR0915
+    async def _run_playback(self, media: PlayerMedia) -> None:  # noqa: C901, PLR0912, PLR0915
         """
         Run the playback pipeline for a single media session.
 
@@ -1122,6 +1122,8 @@ class SendspinPlaybackSession:
                 "Sendspin session PCM format: %d Hz / F32",
                 self._pcm_format.sample_rate,
             )
+            # the group this playback streams to, which stays behind when its leader leaves it
+            group = self.player.api.group
             push_stream = self._create_push_stream()
             push_stream.set_live_source(self._is_live_source(media))
             async with self._state_lock:
@@ -1820,10 +1822,9 @@ class SendspinPlaybackSession:
             self._wake_commit_loop = None
             await self._stop_dsp_refeed()
             with suppress(Exception):
-                # Same condition as the group.stop() below, so we snapshot on exactly the
-                # paths where a group STOP is already emitted. That stop resets the reported
-                # position to 0 (spec: stop rewinds), so the snapshot only carries the
-                # position if the stop below raises.
+                # Same condition as the group.stop() at a natural end below. That stop resets
+                # the reported position to 0 (spec: stop rewinds), so the snapshot only
+                # carries the position if the stop below raises.
                 self._stop_push_stream(
                     snapshot_progress=producer_stopped_cleanly and not self._cancel_requested,
                 )
@@ -1831,12 +1832,18 @@ class SendspinPlaybackSession:
             await self._clear_member_pipelines()
             await self._reset_session_state()
             self.player.on_upcoming_item_changed()
-            # Only emit a group STOP when MA stream playback reached natural EOF.
-            # Skip this on cancellation/error paths to avoid stop-event races with transitions.
             if producer_stopped_cleanly and not self._cancel_requested:
                 with suppress(Exception):
                     # the clip of an announcement ends where the held track stands still
-                    await self.player.api.group.stop(keep_progress=self.player.announcement_held())
+                    await group.stop(keep_progress=self.player.announcement_held())
+            elif not group.has_active_stream and (
+                not self._cancel_requested or group is not self.player.api.group
+            ):
+                # Nothing takes over from a playback that failed, or whose leader left the
+                # group, so its players would keep reporting playing without a stream. A cancel
+                # for new media, a seek or a stop leaves the group to its caller.
+                with suppress(Exception):
+                    await group.stop(keep_progress=True)
 
     # -- Join injection --------------------------------------------------------
 

@@ -40,8 +40,21 @@ class Route:
     direct_spends_shared_key: bool = True
 
 
-# empty until the first providers are routed
-ROUTES: Final[tuple[Route, ...]] = ()
+ROUTES: Final[tuple[Route, ...]] = (
+    Route(
+        key="lrclib",
+        hosts=frozenset({"lrclib.net"}),
+        path_prefixes=("/api/get",),
+        direct_spends_shared_key=False,
+    ),
+    Route(
+        key="fanarttv",
+        hosts=frozenset({"webservice.fanart.tv"}),
+        path_prefixes=("/v3/music/",),
+        app_key_headers=frozenset({"api-key"}),
+        user_credential_headers=frozenset({"client_key"}),
+    ),
+)
 
 # a request that carries one of these headers or query parameters, the usual carriers of a
 # user's own login or signature, stays direct unless the route names it as the app's key

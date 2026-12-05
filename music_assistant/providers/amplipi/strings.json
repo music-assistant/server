@@ -12,5 +12,8 @@
   },
   "errors": {
     "already_configured": "This AmpliPi controller is already set up in Music Assistant. Each controller can only be added once - enter the address of a different controller, or reconfigure the existing one instead."
+  },
+  "manifest": {
+    "description": "Control AmpliPi multi-zone audio controllers, exposing each zone as a Music Assistant player with native zone grouping and source management."
   }
 }
