@@ -102,7 +102,7 @@ def parse_album(album_obj: dict[str, Any], provider: SpotifyProvider) -> Album:
                 item_id=album_obj["id"],
                 provider_domain=provider.domain,
                 provider_instance=provider.instance_id,
-                audio_format=AudioFormat(content_type=ContentType.OGG, bit_rate=320),
+                audio_format=provider.catalog_audio_format,
                 url=album_obj["external_urls"]["spotify"],
             )
         },
@@ -159,7 +159,7 @@ def parse_track(
                 item_id=track_obj["id"],
                 provider_domain=provider.domain,
                 provider_instance=provider.instance_id,
-                audio_format=AudioFormat(content_type=ContentType.OGG, bit_rate=320),
+                audio_format=provider.catalog_audio_format,
                 url=track_obj["external_urls"]["spotify"],
                 available=not track_obj["is_local"] and track_obj["is_playable"],
             )
