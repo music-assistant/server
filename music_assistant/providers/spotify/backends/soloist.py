@@ -148,8 +148,8 @@ _REFUSED_DELIVERY_MS: Final[int] = 1000
 # holds well under a second, so the reader must keep draining it whenever the
 # consumer (the item's buffer, at its memory-tiered capacity) stops taking audio.
 _RUN_CUSHION_S: Final[float] = 10.0
-# A pause that lasts this long came from the Spotify app or Web API; a shorter
-# one is the engine on its way out.
+# A pause from the Spotify app or Web API stops the queue once it has lasted this
+# long: the app may take it straight back.
 _EXTERNAL_PAUSE_GRACE_S: Final[float] = 2.0
 # How long a run whose stream ended mid-item keeps the engine for a seek or
 # restart of that item, which then needs no new run (and no new sign-in).
