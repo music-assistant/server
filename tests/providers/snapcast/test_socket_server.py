@@ -14,7 +14,7 @@ from music_assistant.helpers.api import APICommandHandler
 from music_assistant.providers.snapcast.socket_server import SnapcastSocketServer
 
 
-def _fake_image_proxy_id(provider: str, path: str) -> str:
+def _fake_compute_image_id(provider: str, path: str) -> str:
     """Return a deterministic marker id so assertions can pin the (provider, path)."""
     return f"id::{provider}::{path}"
 
@@ -22,7 +22,7 @@ def _fake_image_proxy_id(provider: str, path: str) -> str:
 def _make_server(socket_path: Path) -> SnapcastSocketServer:
     """Build a socket server whose mass resolves image ids via the fake above."""
     mass = MagicMock()
-    mass.metadata.get_image_proxy_id = _fake_image_proxy_id
+    mass.metadata.compute_image_id = _fake_compute_image_id
     return SnapcastSocketServer(
         mass=mass,
         queue_id="queue-1",
