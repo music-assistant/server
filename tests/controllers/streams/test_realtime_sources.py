@@ -37,6 +37,7 @@ from music_assistant.controllers.streams.audio import (
     CrossfadeHandover,
     StreamsAudio,
     tail_hold_target,
+    tail_release_sizes,
 )
 from music_assistant.controllers.streams.audio_buffer import AudioBuffer
 from music_assistant.controllers.streams.constants import (
@@ -393,6 +394,31 @@ def test_nothing_is_held_back_until_the_source_has_delivered_it_all() -> None:
     # yielding above it, so only the last part of the item is retained
     narrow = 8 * pcm_format.pcm_sample_size
     assert tail_hold_target(_item(done), narrow, frame_size) == narrow
+
+
+def test_the_held_tail_is_released_down_to_exactly_its_target() -> None:
+    """Everything above the target goes, in whole frames and at most a second at a time."""
+    frame_size = 4
+    second = 32000
+    target = 8 * second
+
+    # 0.37s above the window comes out in one short slice instead of a whole second
+    assert list(tail_release_sizes(target + 11840, target, frame_size, second)) == [11840]
+    # more than a second above it: whole seconds first, the remainder last
+    above = 2 * second + 11840
+    assert list(tail_release_sizes(target + above, target, frame_size, second)) == [
+        second,
+        second,
+        11840,
+    ]
+    # a partial frame above the target stays held until the rest of its frame arrives
+    assert list(tail_release_sizes(target + 6, target, frame_size, second)) == [4]
+    assert list(tail_release_sizes(target + 3, target, frame_size, second)) == []
+    # at or below the target nothing is released
+    assert list(tail_release_sizes(target, target, frame_size, second)) == []
+    assert list(tail_release_sizes(second, target, frame_size, second)) == []
+    # a target of zero releases all of it
+    assert list(tail_release_sizes(second + 400, 0, frame_size, second)) == [second, 400]
 
 
 # -- StreamsAudio._select_buffered_crossfade --
