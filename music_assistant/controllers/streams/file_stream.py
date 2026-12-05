@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, Final, NamedTuple, Protocol
 
 from music_assistant_models.enums import ContentType, MediaType
 
+from music_assistant.controllers.streams.constants import ALLOWANCE_RATE, RUN_IN_SECONDS
 from music_assistant.helpers.audio import WAVE_HEADER_SIZE, create_streaming_wave_header
 from music_assistant.helpers.ffmpeg import DEFAULT_MP3_BIT_RATE
 
@@ -34,21 +35,6 @@ if TYPE_CHECKING:
 # Bytes of the start of a file that are kept in memory. Players ask for the start again
 # before they resume or seek, and mostly drop that request.
 HEAD_SIZE: Final[int] = 1024 * 1024
-
-# How fast the allowance of a file grows, in seconds of audio per second since its first
-# request. A file sends audio it never sent before no further ahead than its allowance, its
-# head start plus this rate times those seconds, and audio it sent before as fast as the
-# player takes it. An encode goes out at playback speed after its burst, so a tenth of a
-# second of credit builds per second of listening, for the next request that needs audio
-# the file never sent: a seek forward after a minute finds six seconds. However a player
-# asks for its parts, a file can never be pulled faster than (its length - its head start)
-# / 1.1. See the usage policy.
-ALLOWANCE_RATE: Final[float] = 1.1
-
-# Seconds an encode starts before the part it is asked for. Filters in the chain (DSP, a
-# resampler) need that audio to settle, so the part comes out as it would in one pass. An
-# MP3 encoder needs its first three frames for the same.
-RUN_IN_SECONDS: Final[int] = 1
 
 # The codecs a file can have: their size is known before the audio is encoded.
 FILE_CODECS: Final = (ContentType.WAV, ContentType.MP3)

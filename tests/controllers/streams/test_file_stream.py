@@ -15,6 +15,7 @@ from music_assistant_models.streamdetails import StreamDetails
 
 from music_assistant.controllers.streams import file_stream
 from music_assistant.controllers.streams.audio_buffer import AudioBuffer
+from music_assistant.controllers.streams.constants import ALLOWANCE_RATE
 from music_assistant.controllers.streams.controller import StreamsController
 from music_assistant.controllers.streams.file_stream import (
     HEAD_SIZE,
@@ -768,7 +769,7 @@ def test_new_audio_never_leaves_faster_than_the_allowance(
     first_request = clock.now
 
     def allowance() -> float:
-        return HEAD_START + file_stream.ALLOWANCE_RATE * (clock.now - first_request)
+        return HEAD_START + ALLOWANCE_RATE * (clock.now - first_request)
 
     for turn in range(200):
         furthest = max(player.got for player in players)
