@@ -11,10 +11,16 @@ from typing import Any
 from music_assistant.helpers.datetime import from_iso_string
 
 from .constants import _EPISODE_TILE_TYPES, _FAVOURITE_TILE_TYPES, IMAGE_RENDITION
-from .models import VrtEpisode, VrtProgramTile, VrtSeason
+from .models import VrtChapter, VrtEpisode, VrtProgramTile, VrtSeason
 
 # Matches the "orig" (full resolution) segment of a VRT image url.
 _ORIG_RENDITION_RE = re.compile(r"^(https://images\.vrt\.be)/orig/")
+
+# Below this the difference is rounding or a few seconds of trim, not a removed bulletin.
+_MIN_AUDIO_SHIFT = 30.0
+# Above this share of the slot the episode is not simply the broadcast minus its opening,
+# so shifting by the difference would move the songs to the wrong place.
+_MAX_AUDIO_SHIFT_RATIO = 0.25
 
 # Map the GraphQL `brand` slug to a human channel name (fallback: prettified slug).
 _BRAND_NAMES = {
@@ -126,14 +132,19 @@ def _parse_iso(value: Any) -> datetime | None:
         return None
 
 
-def _first_broadcast_start(player: Any) -> datetime | None:
-    """Return the AudioPlayerMode broadcastStartDate from a player payload."""
+def _audio_player_mode(player: Any) -> dict[str, Any]:
+    """Return the AudioPlayerMode of a player payload, empty when it has none."""
     if not isinstance(player, dict):
-        return None
+        return {}
     for mode in player.get("modes") or []:
         if isinstance(mode, dict) and mode.get("__typename") == "AudioPlayerMode":
-            return _parse_iso(mode.get("broadcastStartDate"))
-    return None
+            return mode
+    return {}
+
+
+def _first_broadcast_start(player: Any) -> datetime | None:
+    """Return the AudioPlayerMode broadcastStartDate from a player payload."""
+    return _parse_iso(_audio_player_mode(player).get("broadcastStartDate"))
 
 
 def _playlist_component_id(menu: Any) -> str | None:
@@ -191,6 +202,40 @@ def _first_node_type(paginated_items: Any) -> str | None:
         if isinstance(node, dict):
             return node.get("__typename")
     return None
+
+
+def align_chapters_to_audio(
+    chapters: list[VrtChapter], slot_seconds: int, audio_seconds: float
+) -> list[VrtChapter]:
+    """
+    Shift a broadcast tracklist onto the audio that is actually served.
+
+    VRT times every song against the broadcast, which starts on the hour with the news,
+    but the listen-back audio usually has that opening bulletin cut away. The audio is
+    then shorter than the slot by exactly what was removed from the front, so the
+    difference is the offset every song has to move back by. When nothing was cut the
+    two are equal and the tracklist is returned untouched.
+
+    :param chapters: The chapters as VRT timed them, relative to the broadcast start.
+    :param slot_seconds: The broadcast slot length VRT reports for the episode.
+    :param audio_seconds: The real length of the audio being served.
+    """
+    shift = slot_seconds - audio_seconds
+    if shift < _MIN_AUDIO_SHIFT or shift > slot_seconds * _MAX_AUDIO_SHIFT_RATIO:
+        # nothing worth shifting, or so much is missing that the slot is not a
+        # trustworthy baseline for this episode - leave the tracklist as VRT timed it
+        return chapters
+    shifted: list[VrtChapter] = []
+    for chapter in chapters:
+        start = chapter.start - shift
+        if start < 0:
+            # content that was cut away: the news bulletin the shift came from
+            continue
+        end = chapter.end - shift if chapter.end is not None else None
+        shifted.append(
+            VrtChapter(position=len(shifted) + 1, name=chapter.name, start=start, end=end)
+        )
+    return shifted
 
 
 def _image_url(image: Any) -> str | None:

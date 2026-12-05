@@ -10,7 +10,9 @@ from __future__ import annotations
 
 from typing import Any
 
-from music_assistant.providers.vrt_max.models import VrtSeason
+import pytest
+
+from music_assistant.providers.vrt_max.models import VrtChapter, VrtSeason
 from music_assistant.providers.vrt_max.parsers import (
     _brand_display_name,
     _collect_presenters,
@@ -25,6 +27,7 @@ from music_assistant.providers.vrt_max.parsers import (
     _parse_iso,
     _parse_program_tile,
     _presenters_from_header,
+    align_chapters_to_audio,
 )
 
 
@@ -301,3 +304,63 @@ def test_favourite_id_only_accepts_podcast_tiles() -> None:
     assert _favourite_id(node) == "/vrtmax/luister/radio/s/show~1-2/ep/"
     assert _favourite_id(_tile(__typename="AudioLivestreamTile")) is None
     assert _favourite_id(None) is None
+
+
+# --- aligning a broadcast tracklist to the audio that is served -----------------------
+
+
+def _chapters(*starts: float) -> list[VrtChapter]:
+    """Build a tracklist timed against the broadcast."""
+    return [
+        VrtChapter(
+            position=i + 1,
+            name=f"song {i + 1}",
+            start=s,
+            end=starts[i + 1] if i + 1 < len(starts) else None,
+        )
+        for i, s in enumerate(starts)
+    ]
+
+
+def test_align_drops_the_cut_opening_and_shifts_the_rest() -> None:
+    """The opening bulletin is gone from the audio, so it leaves and the songs move back."""
+    # a two hour slot served as 6938.8s of audio: 261.2s was cut from the front
+    aligned = align_chapters_to_audio(_chapters(0.1, 284.7, 538.5), 7200, 6938.8)
+
+    assert [c.name for c in aligned] == ["song 2", "song 3"]
+    assert aligned[0].start == pytest.approx(23.5, abs=0.1)
+    assert aligned[1].start == pytest.approx(277.3, abs=0.1)
+    # positions are renumbered so the tracklist still counts from one
+    assert [c.position for c in aligned] == [1, 2]
+
+
+def test_align_leaves_an_uncut_episode_alone() -> None:
+    """When the audio is as long as the slot nothing was removed, so nothing moves."""
+    original = _chapters(0.0, 300.0, 900.0)
+
+    assert align_chapters_to_audio(original, 7200, 7200) == original
+
+
+def test_align_ignores_a_difference_too_small_to_be_a_bulletin() -> None:
+    """A few seconds of trim is not a removed bulletin and must not shift the songs."""
+    original = _chapters(0.0, 300.0)
+
+    assert align_chapters_to_audio(original, 7200, 7190) == original
+
+
+def test_align_refuses_an_implausibly_large_difference() -> None:
+    """If most of the slot is missing the slot is no baseline, so the tracklist stands."""
+    original = _chapters(0.0, 300.0, 900.0)
+
+    # half the slot absent: an excerpt or a bad duration, not a trimmed opening
+    assert align_chapters_to_audio(original, 7200, 3600) == original
+
+
+def test_align_shifts_chapter_ends_too() -> None:
+    """A chapter's end moves with its start, so its length is preserved."""
+    aligned = align_chapters_to_audio(
+        [VrtChapter(position=1, name="a", start=400.0, end=500.0)], 7200, 6938.8
+    )
+
+    assert aligned[0].start == pytest.approx(138.8, abs=0.1)
+    assert aligned[0].end == pytest.approx(238.8, abs=0.1)
