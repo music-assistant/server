@@ -13,9 +13,9 @@ from music_assistant_models.streamdetails import StreamDetails, StreamMetadata
 
 from music_assistant.controllers.streams.constants import (
     HLS_RADIO_LIVE_START_SECONDS,
+    STREAMDETAILS_HLS_START_SECONDS_KEY,
     STREAMDETAILS_INBAND_TITLE_HANDOFF_KEY,
 )
-from music_assistant.controllers.streams.radio import STREAMDETAILS_HLS_START_SECONDS_KEY
 from music_assistant.helpers.throttle_retry import ThrottlerManager
 from music_assistant.providers.ard_audiothek import (
     SHOWN_NOW_PLAYING_KEY,

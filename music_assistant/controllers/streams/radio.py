@@ -37,6 +37,7 @@ from music_assistant.controllers.streams.constants import (
     HLS_RADIO_LIVE_START_SECONDS,
     HLS_RADIO_MIN_START_SEGMENTS,
     ICY_PLACEHOLDER_IMAGE_URLS,
+    STREAMDETAILS_HLS_START_SECONDS_KEY,
     STREAMDETAILS_INBAND_TITLE_HANDOFF_KEY,
 )
 from music_assistant.controllers.streams.errors import RadioStreamRefusedError
@@ -79,7 +80,6 @@ RADIO_MIRROR_FAILOVER_ERRORS = (
 )
 
 HLS_RADIO_PLAYLIST_TIMEOUT = 10
-STREAMDETAILS_HLS_START_SECONDS_KEY = "hls_start_seconds"
 _EXTINF_DURATION = re.compile(r"^#EXTINF:\s*(\d+(?:\.\d+)?)", re.MULTILINE)
 
 
