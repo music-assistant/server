@@ -15,13 +15,14 @@ from aiosendspin.models.types import AudioCodec as SendspinAudioCodec
 from aiosendspin.server.audio import AudioFormat as SendspinAudioFormat
 from aiosendspin.server.push_stream import MAIN_CHANNEL, PushStream, StreamStoppedError
 from aiosendspin.server.roles.player.v1 import PlayerV1Role
-from music_assistant_models.enums import ContentType, MediaType, SpeakerChannel
+from music_assistant_models.enums import ContentType, CrossfadeMode, MediaType, SpeakerChannel
 from music_assistant_models.errors import MusicAssistantError
 from music_assistant_models.media_items.audio_format import AudioFormat
 
 from music_assistant.constants import PlaybackMethod
 from music_assistant.controllers.streams.audio import overlay_mixed_in
 from music_assistant.controllers.streams.audio_processing import get_media_session_id
+from music_assistant.controllers.streams.constants import get_standard_crossfade_duration
 from music_assistant.helpers.audio import arriving_audio_format, iter_pcm_slices, resample_pcm_audio
 from music_assistant.helpers.ffmpeg import FFMpeg
 from music_assistant.helpers.util import import_module_in_thread
@@ -41,6 +42,7 @@ if TYPE_CHECKING:
 
     from music_assistant_models.streamdetails import StreamDetails
 
+    from music_assistant.controllers.streams.audio_buffer import AudioBuffer
     from music_assistant.controllers.streams.audio_processing import AudioOutputPlan
     from music_assistant.controllers.streams.controller import AudioSourceStream
     from music_assistant.helpers.dsp import ComplexFilter
@@ -89,6 +91,14 @@ _PRODUCER_SLICE_US = 100_000
 _PRODUCER_BACKLOG_SIZE = 64
 # Backpressure threshold: push stream sleeps when buffered audio exceeds this.
 _PRODUCER_BUFFER_LIMIT_US = 30_000_000
+# On a queue that crossfades, the end of a track from a source that hands its audio over
+# just-in-time (StreamDetails.is_realtime) is held back for the fade out of what that source
+# delivered beyond what the session read of it. Past this lead, the session reads on only while
+# the source holds a crossfade beyond it, so its send-ahead grows with the lead of the source,
+# up to the limit above.
+_FADE_BANK_MIN_LEAD_US = 5_000_000
+# How often a session that waits for its source to get a crossfade ahead looks again.
+_FADE_BANK_POLL_S = 0.5
 # PCM a buffered source queues before its first commit, which carries all of it. That schedules
 # this much audio ahead of real time at once, so neither a producer that lags right after the
 # start nor a slow first commit moves the play timeline.
@@ -1294,20 +1304,30 @@ class SendspinPlaybackSession:
             await _play_out(0)
             await asyncio.sleep(_LATE_HANDOVER_TIMEOUT_S)
 
+        def _lead_us() -> int:
+            anchor_us = self._timeline_start_us
+            # before the first commit, nothing played yet
+            if anchor_us is None:
+                return produced_us
+            return anchor_us + produced_us - push_stream.now_us()
+
         async def _play_out(lead_us: int) -> None:
             # Timed from the clock: a member's DSP holds back the last chunk until more
             # audio follows, so the commits never catch up while this waits.
-            while True:
-                anchor_us = self._timeline_start_us
-                # before the first commit, nothing played yet
-                remaining_us = (
-                    produced_us
-                    if anchor_us is None
-                    else anchor_us + produced_us - push_stream.now_us()
-                )
-                if remaining_us <= lead_us:
-                    return
+            while (remaining_us := _lead_us()) > lead_us:
                 await asyncio.sleep((remaining_us - lead_us) / 1_000_000)
+
+        async def _leave_crossfade_to_source(item_media: PlayerMedia) -> None:
+            # the players get the lead they need first
+            while (
+                self._source_short_of_crossfade(item_media)
+                and (
+                    excess_us := _lead_us()
+                    - max(_FADE_BANK_MIN_LEAD_US, self._announcement_lead_us())
+                )
+                > 0
+            ):
+                await asyncio.sleep(min(_FADE_BANK_POLL_S, excess_us / 1_000_000))
 
         async def _produce_item_chunks(item_media: PlayerMedia) -> None:
             starts_item = item_media if self._item_starts else None
@@ -1343,6 +1363,7 @@ class SendspinPlaybackSession:
                         )
                         starts_item = self._opening_item = None
                         await _queue_chunk(pending)
+                    await _leave_crossfade_to_source(item_media)
                 completed = True
             except MusicAssistantError as err:
                 # an item that fails after another one keeps that one's audio playing
@@ -2163,6 +2184,35 @@ class SendspinPlaybackSession:
             return None
         queue_item = self.player.mass.player_queues.get_item(media.source_id, media.queue_item_id)
         return queue_item.streamdetails if queue_item else None
+
+    def _source_short_of_crossfade(self, media: PlayerMedia) -> bool:
+        """
+        Return whether the track being streamed waits for its source to get a crossfade ahead.
+
+        :param media: The media the session streams.
+        """
+        mass = self.player.mass
+        if (
+            not media.source_id
+            or (queue_data := mass.player_queues.queue_data_or_none(media.source_id)) is None
+        ):
+            return False
+        queue = queue_data.queue
+        # a flow stream reads the items of the queue one after the other
+        item_id = queue.index_in_buffer if queue.flow_mode else media.queue_item_id
+        queue_item = mass.player_queues.get_item(media.source_id, item_id)
+        streamdetails = queue_item.streamdetails if queue_item is not None else None
+        if (
+            streamdetails is None
+            or streamdetails.media_type != MediaType.TRACK
+            or not streamdetails.is_realtime
+            or (buffer := cast("AudioBuffer | None", streamdetails.buffer)) is None
+            # once the source delivered all of it, the end is held back from what is left
+            or buffer.eof
+            or mass.streams.get_crossfade_mode(queue) == CrossfadeMode.DISABLED
+        ):
+            return False
+        return buffer.seconds_ahead < get_standard_crossfade_duration(mass)
 
     async def _follow_later_item(self, client_ids: list[str], streamdetails: StreamDetails) -> None:
         """

@@ -294,6 +294,18 @@ Sendspin players support:
 - **Playback control** - Play, pause, stop, next, previous
 - **Repeat/Shuffle** - Queue control from clients, or control of the external source that plays, such as Spotify Connect. Clients are not offered the commands that source cannot do
 
+## Sending ahead
+
+A session sends its audio up to 30 seconds ahead of play time, which carries a remote
+player through a stall of its network. A source that hands its audio over just-in-time
+(`StreamDetails.is_realtime`: Spotify on its Soloist backend, YouTube Music) delivers only a
+little faster than it plays, and on a queue that crossfades the streams controller holds the
+end of such a track back for the fade out of what that source delivered beyond what the
+session read of it. So past a lead of 5 seconds (or more when its players need more), the
+session reads on only while that source holds a standard crossfade beyond it. Its send-ahead
+then grows with the lead of the source, up to the 30 seconds, and the first track changes of
+a session fade the way they do on a player that reads at play time.
+
 ## Announcements
 
 While a session plays, an announcement is mixed into its audio: the music goes down, the
