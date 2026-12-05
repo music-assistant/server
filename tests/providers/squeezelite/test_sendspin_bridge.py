@@ -4272,8 +4272,8 @@ async def test_the_player_shows_the_track_of_the_group_and_keeps_it_on_a_stop(ri
         rig.protocol.player.current_media = _media("One")
         session = await rig.start_playing()
         url = f"{BASE_URL}{BRIDGE_STREAM_PATH}?player_id={PLAYER_ID}&sid={session.session_id}"
-        # nothing of the stream shows before the player started it
-        assert shown() is None
+        # as in LMS, the stream shows as soon as it is sent to the player
+        assert shown() == (url, _metadata("One"))
         await _player_reports(reader, b"STMs")
         assert shown() == (url, _metadata("One"))
 
