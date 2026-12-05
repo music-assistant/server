@@ -136,8 +136,11 @@ _CATCH_UP_RATE: Final[float] = 0.5
 _READ_CHUNK_SIZE: Final[int] = 32768
 # one wait slice on the FIFO read; state (process exit, errors) is checked between slices
 _READ_SLICE_S: Final[float] = 1.0
-# a suspended sink delivers nothing while soloist rebuffers; give recovery some room
+# soloist delivers nothing while it rebuffers; give recovery some room
 _STALL_TIMEOUT_S: Final[float] = 30.0
+# An engine that owed its item audio for this long when the item's stream let go of it
+# is not kept for the request that follows: it may never send any again.
+_STUCK_ENGINE_S: Final[float] = 5.0
 # waiting for the daemon's WS endpoint, events and the requested item to appear
 _STARTUP_TIMEOUT_S: Final[float] = 30.0
 # How long a jump on a live session is given to land. Generous against the
@@ -916,6 +919,10 @@ class _EngineRun:
     _previous: _Item | None = None
     # the capture is read below realtime until its readers are back at the lead limit
     _lead_held: bool = False
+    # the engine is loading audio: it only starts playing once the sink takes it
+    _engine_buffering: bool = False
+    # how long the engine has owed audio it is not sending
+    _stalled_for: float = 0.0
 
     def __init__(
         self,
@@ -1225,8 +1232,13 @@ class _EngineRun:
             self._release_item_waiters(item)
         current = self._item
         if item is current:
-            if not self._stopped and not self.busy:
-                await self._go_idle()
+            if self._stopped or self.busy:
+                return
+            if self._stalled_for >= _STUCK_ENGINE_S:
+                self.logger.debug("The Spotify session sent no audio, stopping it")
+                await self.stop()
+                return
+            await self._go_idle()
         elif current.media_key is None and current.unclaimed_since is None:
             # the queue asks for the next item once the one before it is done
             self._watch_unclaimed(current)
@@ -1798,7 +1810,6 @@ class _EngineRun:
         loop = asyncio.get_running_loop()
         pace_anchor: float | None = None
         paced_bytes, pace_rate = 0, _PACE_RATE
-        stalled_for = 0.0
         while not self._stopped:
             # once the engine is gone the FIFO only drains, so a short wait tells
             # an emptied pipe as well as the full slice would
@@ -1823,12 +1834,9 @@ class _EngineRun:
                     or not (self._sink_running or self._rebuffering())
                 ):
                     self._pace_reset = False
-                    stalled_for = 0.0
-                else:
-                    stalled_for += _READ_SLICE_S
-                    if stalled_for >= _STALL_TIMEOUT_S:
-                        self._fail("Spotify stopped sending audio")
-                        return
+                    self._stalled_for = 0.0
+                elif self._stalled(_READ_SLICE_S):
+                    return
                 # Restart the pacing clock rather than carry the gap: making up
                 # lost time would mean an unpaced burst, which over-demands the
                 # engine's fetch pipeline exactly when it is recovering.
@@ -1836,7 +1844,6 @@ class _EngineRun:
                 continue
             finally:
                 self._read_waiting = False
-            stalled_for = 0.0
             if not raw:
                 # writer end closed: the capture sink is gone (pulse restart)
                 self._fail("Spotify playback was interrupted")
@@ -1850,20 +1857,49 @@ class _EngineRun:
                 return
             if self._moving:
                 # rendered before a seek or jump: nobody's audio
+                self._stalled_for = 0.0
                 continue
             if self._pace_reset:
                 self._pace_reset = False
                 pace_anchor = None
+                self._stalled_for = 0.0
+            if (audio := self._without_padding(raw)) is None:
+                return
+            # only padding leaves audio owed here; it is paced without the burst of a
+            # start, which is left to the audio after it
+            padding = self._stalled_for > 0
             if pace_anchor is None:
-                pace_anchor = loop.time()
+                pace_anchor = loop.time() + (_PACE_BURST_S if padding else 0.0)
                 paced_bytes = 0
             if (rate := self._pace_rate()) != pace_rate:
                 # a change of pace starts a fresh clock, without the burst of a start
                 pace_rate, pace_anchor, paced_bytes = rate, loop.time() + _PACE_BURST_S, 0
             paced_bytes += len(raw)
-            if not await self._route(raw):
+            if audio and not await self._route(audio):
                 return
             pace_anchor = await _keep_pace(pace_anchor, paced_bytes, pace_rate)
+            if padding:
+                pace_anchor = None
+
+    def _without_padding(self, raw: bytes) -> bytes | None:
+        """Return a capture read without the sink's padding, or None when the run failed on it."""
+        # up to an ended item's cut the FIFO holds that item's own audio, silence included
+        if not self._engine_buffering or self._item.ended or raw.strip(b"\x00"):
+            self._stalled_for = 0.0
+            return raw
+        # The sink only pads while the engine loads: its audio is still owed. The padding
+        # is nobody's audio; dropped in whole frames, the item keeps its frame grid.
+        if self._stalled(len(raw) / _BYTES_PER_SECOND):
+            return None
+        return raw[len(raw) // _FRAME_BYTES * _FRAME_BYTES :]
+
+    def _stalled(self, seconds: float) -> bool:
+        """Count time the engine sent no audio it owed; return whether the run failed on it."""
+        self._stalled_for += seconds
+        if self._stalled_for < _STALL_TIMEOUT_S:
+            return False
+        self._fail("Spotify stopped sending audio")
+        return True
 
     def _pace_rate(self) -> float:
         """Return how fast to read the capture next, relative to realtime."""
@@ -1993,7 +2029,7 @@ class _EngineRun:
             # the room came from a release or a move, which hold the sink themselves
             return True
         # an item whose end is known is owed its tail even from a paused engine
-        await self._set_sink(running=self._engine_playing or item.ended)
+        await self._set_sink(running=self._engine_playing or self._engine_buffering or item.ended)
         return True
 
     def _let_go(self, item: _Item) -> bool:
@@ -2143,8 +2179,11 @@ class _EngineRun:
             if data.options is not None:
                 self._pin_options(data.options)
             playing = data.status == "playing"
+            buffering = data.status == "buffering"
             if data.item is not None and data.item.uri:
-                self._observe_engine_item(data.item.uri, announced=playing, details=data.item)
+                self._observe_engine_item(
+                    data.item.uri, announced=playing or buffering, details=data.item, exact=playing
+                )
                 if (
                     (fed := self._fed) is not None
                     and fed.left
@@ -2160,7 +2199,7 @@ class _EngineRun:
                     self._consume_fed(data.position.position_ms)
             if data.position is not None:
                 self._observe_position(data.position.position_ms)
-            self._engine_playing = playing
+            self._engine_playing, self._engine_buffering = playing, buffering
             was_paused, self._engine_paused = self._engine_paused, data.status == "paused"
             if self._engine_paused and data.position is not None and data.position.position_ms == 0:
                 await self._observe_rewound_pause()
@@ -2169,33 +2208,41 @@ class _EngineRun:
                 self._observe_external_pause()
             if self._capturing():
                 # pause silence stays out of the delivered PCM; the cushion gate
-                # takes priority over resuming
-                if playing and not self._item.chunks.full():
+                # takes priority over resuming. An engine that buffers for a stream
+                # keeps the sink: it only starts playing once its audio is taken.
+                wanted = playing or (buffering and self._item_live())
+                if wanted and not self._item.chunks.full():
                     await self._set_sink(running=True)
-                elif not playing and proc_running(self._proc):
+                elif not wanted and proc_running(self._proc):
                     await self._set_sink(running=False)
 
     def _observe_engine_item(
-        self, uri: str, *, announced: bool, details: SoloistEntity | None = None
+        self,
+        uri: str,
+        *,
+        announced: bool,
+        details: SoloistEntity | None = None,
+        exact: bool = False,
     ) -> None:
         """
         Record the engine reaching an item.
 
         :param uri: The Spotify URI the engine reports.
-        :param announced: Whether the report says the engine moved to (or plays) it.
+        :param announced: Whether the report says the engine moved to (or loads or plays) it.
         :param details: The engine's description of the item, when it sent one.
+        :param exact: Whether that description carries the item's exact length.
         """
         self._engine_uri = uri
         if details is not None and (duration_ms := _decorated_duration_ms(details)):
             # only a playing report carries the exact length, the others may round it
             # to whole seconds
-            if announced or self._engine_length is None or self._engine_length[0] != uri:
-                self._engine_length = (uri, duration_ms, announced)
+            if exact or self._engine_length is None or self._engine_length[0] != uri:
+                self._engine_length = (uri, duration_ms, exact)
             for candidate in (self._next, self._item):
                 if candidate is not None and candidate.spotify_uri == uri:
-                    if announced or candidate.engine_duration_ms is None:
+                    if exact or candidate.engine_duration_ms is None:
                         candidate.engine_duration_ms = duration_ms
-                        candidate.length_exact = announced
+                        candidate.length_exact = exact
                         self._report_length(candidate)
                     break
         if self._moving:

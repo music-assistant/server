@@ -96,8 +96,11 @@ audio prefs, wire models) is shared infrastructure owned by the Spotify Connect 
   Seeks, skips and jumps to an item that was not fed (an episode, which the engine will
   not take into its queue) move the same engine: sink suspended, FIFO drained, command confirmed, sink resumed. A fed
   item nobody claims within 10 s, or a run left serving nobody for 2 s, stops the
-  daemon; a request the running engine cannot serve (the player's normalization switch
-  changed, the engine died, a move that did not land) gets a fresh run.
+  daemon. So does a stream letting go of an item the engine owed audio for 5 s
+  (`_STUCK_ENGINE_S`): that engine may never send any again, and the next request
+  would fail on it too. A request the running engine cannot serve (the player's
+  normalization switch changed, the engine died, a move that did not land) gets a
+  fresh run.
 - **One stream slot**: a Spotify account supports a single active stream, and the run
   is it. A request for another item while a run is live is reported as
   `ProviderStreamLimitError` capacity: a speculative prepare gives up softly (or waits
@@ -164,6 +167,13 @@ audio prefs, wire models) is shared infrastructure owned by the Spotify Connect 
   sink, which pauses the engine; space resumes it. The engine's pause silence is kept
   out of the delivered PCM the same way, and leading infrastructure silence and the
   sink's tail padding are trimmed per run.
+- **A buffering engine keeps the sink**: Soloist 2 only goes from `buffering` to
+  `playing` once the sink takes its audio, and it reports `buffering` after a track
+  change, on a start and about 2 s before the end of the last item it was given.
+  Suspending the sink on that report leaves the two waiting on each other, so the sink
+  stays running while a stream waits for the item. The zeros it renders meanwhile are
+  dropped in whole frames and count towards the stall timeout, so an engine that never
+  recovers still fails the item.
 - **Delimiting**: an item ends at its cut, when the engine stops at the end of the last
   item it was given, or when it wanders on to something it was not given. A daemon exit
   fails the item it was on; whatever the sink renders after it is padding and is dropped. The
