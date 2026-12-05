@@ -246,19 +246,6 @@ async def test_unique_sinks_and_module_args(server: PulseCaptureServer) -> None:
         assert "format=s32le" in argument
         assert "rate=44100" in argument
         assert "channels=2" in argument
-        assert "use_system_clock_for_timing" not in argument
-    finally:
-        await server.release()
-
-
-async def test_realtime_sink_plays_on_the_system_clock(server: PulseCaptureServer) -> None:
-    """A realtime sink renders on the system clock rather than as fast as it is read."""
-    await server.acquire()
-    try:
-        await PipeSink.create(server, "soloist", realtime=True)
-
-        _module_name, argument = FakeVolumeController.instances[-1].load_module_calls[0]
-        assert argument.endswith(" use_system_clock_for_timing=yes")
     finally:
         await server.release()
 

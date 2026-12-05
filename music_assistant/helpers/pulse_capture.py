@@ -398,9 +398,7 @@ class PipeSink:
         self._generation = generation
 
     @classmethod
-    async def create(
-        cls, server: PulseCaptureServer, name_prefix: str, *, realtime: bool = False
-    ) -> PipeSink:
+    async def create(cls, server: PulseCaptureServer, name_prefix: str) -> PipeSink:
         """
         Create a new uniquely-named pipe sink on the given capture server.
 
@@ -409,8 +407,6 @@ class PipeSink:
         :param server: An acquired PulseCaptureServer.
         :param name_prefix: Prefix for the generated sink name (e.g. a provider
             instance id); a short unique suffix is appended.
-        :param realtime: Play at realtime whether or not the FIFO is read, dropping the
-            audio that does not fit in it, instead of rendering only as fast as it is read.
         """
         sink_name = f"{name_prefix}_{uuid.uuid4().hex[:8]}"
         fifo_path = server._base_dir / f"{sink_name}.pcm"
@@ -419,8 +415,6 @@ class PipeSink:
             f"format={CAPTURE_SAMPLE_FORMAT} rate={CAPTURE_SAMPLE_RATE} "
             f"channels={CAPTURE_CHANNELS}"
         )
-        if realtime:
-            argument += " use_system_clock_for_timing=yes"
         # snapshot before the load: a restart during the load would otherwise
         # pair a module index from the dead daemon with the new generation,
         # and a later unload could hit an unrelated module on the replacement

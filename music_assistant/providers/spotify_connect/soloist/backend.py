@@ -520,9 +520,7 @@ class SoloistBackend(SpotifyConnectBackend):
             if self._sink is not None:
                 # sinks do not survive a daemon restart; this only cleans up the FIFO
                 await self._sink.unload()
-            # a Connect device plays on whether or not a stream reads it: a sink paced
-            # by reads would block the daemon once its FIFO fills while no stream runs
-            self._sink = await PipeSink.create(self._server, self._sink_prefix, realtime=True)
+            self._sink = await PipeSink.create(self._server, self._sink_prefix)
             self._sink_generation = self._server.generation
             # the daemon plays into the sink named in its spawn env (PULSE_SINK),
             # so a running process must respawn against the recreated sink

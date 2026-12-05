@@ -404,6 +404,45 @@ async def test_playing_while_claimed_does_not_fire_play_media() -> None:
     assert daemon.pending_play_media_task is None
 
 
+@pytest.mark.parametrize(
+    "event_types",
+    [
+        (BackendEventType.BUFFERING, BackendEventType.SESSION_ACTIVE),
+        (BackendEventType.SESSION_ACTIVE, BackendEventType.BUFFERING),
+    ],
+    ids=["buffering_first", "session_active_first"],
+)
+async def test_buffering_of_the_active_session_fires_play_media(
+    monkeypatch: pytest.MonkeyPatch, event_types: tuple[BackendEventType, BackendEventType]
+) -> None:
+    """A session buffering until a stream reads its audio starts playback like 'playing'."""
+    monkeypatch.setattr(provider_mod, "PLAY_MEDIA_DEBOUNCE_S", 0.01)
+    backend = FakeBackend()
+    provider, daemon, mass = _make_provider(backend, active_player_id="player1")
+    _player_with_volume(mass, 40)
+
+    for event_type in event_types:
+        await provider._handle_backend_event(daemon, BackendEvent(event_type))
+
+    task = daemon.pending_play_media_task
+    assert task is not None
+    await task
+    mass.player_queues.play_media.assert_called_once_with("player1", _SOURCE_URI)
+
+
+async def test_buffering_ended_by_a_pause_fires_no_play_media() -> None:
+    """A session that paused after buffering starts no playback once it becomes active."""
+    backend = FakeBackend()
+    provider, daemon, mass = _make_provider(backend, active_player_id="player1")
+    _player_with_volume(mass, 40)
+
+    await provider._handle_backend_event(daemon, BackendEvent(BackendEventType.BUFFERING))
+    await provider._handle_backend_event(daemon, BackendEvent(BackendEventType.PAUSED))
+    await provider._handle_backend_event(daemon, BackendEvent(BackendEventType.SESSION_ACTIVE))
+
+    assert daemon.pending_play_media_task is None
+
+
 async def test_metadata_event_updates_stream_metadata_and_pushes() -> None:
     """A METADATA event updates the live StreamMetadata and pushes it to the active queue."""
     backend = FakeBackend()
@@ -537,6 +576,30 @@ async def test_stream_teardown_while_playing_releases_spotify(
     assert backend.calls == [("deactivate", None)]
 
 
+async def test_stream_teardown_while_buffering_releases_spotify(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A stop before a buffering session reports 'playing' releases the Spotify session too."""
+    monkeypatch.setattr(provider_mod, "STREAM_REOPEN_GRACE_S", 0)
+    backend = FakeBackend()
+    provider, daemon, _mass = _make_provider(
+        backend,
+        session_active=True,
+        in_use_by_queue="queue1",
+        active_session_id="sess1",
+    )
+    daemon.buffering = True
+
+    await provider.on_source_unselected(_PLAYER_ID, "queue1", "sess1")
+    release = daemon.pending_release_task
+    assert release is not None
+    await release
+
+    assert daemon.in_use_by_player is None
+    assert daemon.active_session_id is None
+    assert backend.calls == [("deactivate", None)]
+
+
 async def test_stream_reopened_within_grace_keeps_spotify() -> None:
     """A renderer that drops its stream and reopens it at once keeps the Spotify session."""
     backend = FakeBackend()
@@ -557,6 +620,35 @@ async def test_stream_reopened_within_grace_keeps_spotify() -> None:
     assert daemon.pending_release_task is None
     assert daemon.active_session_id == "sess2"
     assert daemon.in_use_by_player == "queue1"
+
+
+@pytest.mark.parametrize("buffering", [False, True], ids=["playing", "buffering"])
+async def test_reopened_stream_keeps_its_claim_and_unread_audio(buffering: bool) -> None:
+    """A renderer reopening its own stream (Sonos) keeps its claim and the audio waiting for it."""
+    backend = FakeBackend()
+    provider, daemon, mass = _make_provider(
+        backend,
+        playing=not buffering,
+        session_active=True,
+        active_player_id="queue1",
+        in_use_by_queue="queue1",
+        active_session_id="sess1",
+    )
+    _player_with_volume(mass, 25)
+    daemon.buffering = buffering
+    daemon.streamed_playback_session_id = "pb1"
+    _source_session(mass, "queue1", "pb1")
+    discard = AsyncMock()
+
+    with patch.object(backend, "discard_unread_audio", discard):
+        await provider.on_source_unselected(_PLAYER_ID, "queue1", "sess1")
+        await provider.on_source_selected(_PLAYER_ID, "proto1", "queue1", "sess2")
+
+    discard.assert_not_awaited()
+    assert daemon.pending_release_task is None
+    assert daemon.active_session_id == "sess2"
+    assert daemon.in_use_by_player == "queue1"
+    assert backend.calls == [("set_volume", 25)]
 
 
 async def test_stream_teardown_holds_claim_during_grace() -> None:
@@ -905,6 +997,40 @@ async def test_claim_discards_unread_audio_before_resuming() -> None:
 
     names = [name for name, _ in backend.calls]
     assert names.index("discard_unread_audio") < names.index("resume")
+
+
+@pytest.mark.parametrize("playing", [True, False], ids=["playing", "buffering"])
+async def test_external_claim_drains_only_audio_from_before_it(playing: bool) -> None:
+    """A claim keeps the unread start of a playing session and drains a buffering one's pipe."""
+    backend = FakeBackend()
+    provider, daemon, mass = _make_provider(backend, playing=playing, session_active=True)
+    _player_with_volume(mass, 25)
+    mass.loop = asyncio.get_running_loop()
+    daemon.buffering = not playing
+    discard = AsyncMock()
+
+    with patch.object(backend, "discard_unread_audio", discard):
+        async with asyncio.timeout(1):
+            await provider.on_source_selected(_PLAYER_ID, "proto1", "queue1", "sess1")
+
+    assert discard.await_count == (0 if playing else 1)
+    assert daemon.in_use_by_player == "queue1"
+
+
+async def test_claim_of_a_buffering_session_neither_resumes_nor_waits() -> None:
+    """A claim on a buffering session starts its stream without resuming or awaiting 'playing'."""
+    backend = FakeBackend()
+    provider, daemon, mass = _make_provider(backend, session_active=True)
+    _player_with_volume(mass, 25)
+    mass.loop = asyncio.get_running_loop()
+    daemon.buffering = True
+
+    async with asyncio.timeout(1):
+        await provider.on_source_selected(_PLAYER_ID, "proto1", "queue1", "sess1")
+
+    assert daemon.in_use_by_player == "queue1"
+    assert daemon.active_session_id == "sess1"
+    assert backend.calls == [("set_volume", 25)]
 
 
 async def test_session_inactive_clears_cached_options() -> None:

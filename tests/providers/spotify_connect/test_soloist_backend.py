@@ -269,16 +269,14 @@ async def test_start_wires_binary_capture_and_supervisors(
 
     server: Any = _FakeServer()
     sink: Any = _FakeSink()
-    create_sink = AsyncMock(return_value=sink)
     monkeypatch.setattr(soloist_backend, "SoloistBinaryManager", _FakeManager)
     monkeypatch.setattr(soloist_backend, "get_pulse_capture_server", lambda _mass: server)
-    monkeypatch.setattr(soloist_backend, "PipeSink", SimpleNamespace(create=create_sink))
+    monkeypatch.setattr(
+        soloist_backend, "PipeSink", SimpleNamespace(create=AsyncMock(return_value=sink))
+    )
 
     await backend.start()
 
-    # a Connect device plays at realtime whether or not a stream reads it
-    assert create_sink.await_args is not None
-    assert create_sink.await_args.kwargs == {"realtime": True}
     assert consents == [True]
     assert backend._binary == Path("/fake/bin/soloist")
     assert backend._sink_generation == server.generation
@@ -913,7 +911,7 @@ async def test_concurrent_ensure_fresh_sink_creates_single_sink(
     created: list[Any] = []
     gate = asyncio.Event()
 
-    async def _create(_server: Any, _prefix: str, **_options: Any) -> Any:
+    async def _create(_server: Any, _prefix: str) -> Any:
         await gate.wait()
         sink = _FakeSink("new")
         created.append(sink)
