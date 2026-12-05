@@ -1360,6 +1360,10 @@ def test_compare_track_album_stored_without_artists() -> None:
     )
     assert compare.compare_track(listed, copy, track_albums=[stored_album]) is True
 
+    # a strict album compare, as used to link albums, still needs the album artists
+    assert isinstance(copy.album, media_items.Album)
+    assert compare.compare_album(stored_album, copy.album) is False
+
     # the album name must still agree
     other = _provider_track(
         "3",
@@ -1372,7 +1376,6 @@ def test_compare_track_album_stored_without_artists() -> None:
 
     # a year difference still leaves the albums undecided
     stored_album.year = 1976
-    assert isinstance(copy.album, media_items.Album)
     copy.album.year = 2017
     assert compare.compare_track(listed, copy, track_albums=[stored_album]) is False
 
