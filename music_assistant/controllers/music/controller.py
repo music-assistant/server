@@ -638,11 +638,19 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         tasks: list[BackgroundTask] = []
         if media_types is None:
             media_types = MediaType.ALL
+        visible = self.providers
+        # an admin manages every music source, also one that is not shared with them
+        syncable = [
+            provider
+            for provider in self.mass.providers
+            if isinstance(provider, MusicProvider)
+            and (provider in visible or self.mass.config.can_manage_provider(provider.instance_id))
+        ]
         if providers is None:
-            providers = [x.instance_id for x in self.providers]
+            providers = [x.instance_id for x in syncable]
 
         for media_type in media_types:
-            for provider in self.providers:
+            for provider in syncable:
                 if provider.instance_id not in providers:
                     continue
                 if not self.library_supported(provider, media_type):
