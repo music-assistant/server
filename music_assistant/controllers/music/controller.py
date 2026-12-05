@@ -318,6 +318,19 @@ class _BrowseItem:
         return media_from_dict(raw)
 
 
+# a play is logged under the id it was started from, so a playlog row (alias p) is resolved to the
+# library item its provider id maps to; one item can otherwise show up twice
+_PLAYLOG_ENTRY_COLUMNS = (
+    "COALESCE(CAST(l.item_id AS TEXT), p.item_id) AS entry_item_id, "
+    "CASE WHEN l.item_id IS NULL THEN p.provider ELSE 'library' END AS entry_provider"
+)
+_PLAYLOG_ENTRY_JOIN = (
+    f"LEFT JOIN {DB_TABLE_PROVIDER_MAPPINGS} l ON p.provider != 'library' "
+    "AND l.media_type = p.media_type AND l.provider_instance = p.provider "
+    "AND l.provider_item_id = p.item_id"
+)
+
+
 # Selects pairs of library track rows that are likely the same recording held twice,
 # once per music provider. Both rows must carry the same normalized title, share a track
 # artist and sit within a few seconds of each other. The album term is the decisive one:
@@ -332,18 +345,6 @@ class _BrowseItem:
 # library connection, where anything slow holds up every other library query. The self-join
 # is therefore confined to titles held by more than one provider, shared by a bounded number
 # of rows, excluding titles whose normalized value is empty.
-# a play is logged under the id it was started from, so a playlog row (alias p) is resolved to the
-# library item its provider id maps to; one item can otherwise show up twice
-_PLAYLOG_ENTRY_COLUMNS = (
-    "COALESCE(CAST(l.item_id AS TEXT), p.item_id) AS entry_item_id, "
-    "CASE WHEN l.item_id IS NULL THEN p.provider ELSE 'library' END AS entry_provider"
-)
-_PLAYLOG_ENTRY_JOIN = (
-    f"LEFT JOIN {DB_TABLE_PROVIDER_MAPPINGS} l ON p.provider != 'library' "
-    "AND l.media_type = p.media_type AND l.provider_instance = p.provider "
-    "AND l.provider_item_id = p.item_id"
-)
-
 _DUPLICATE_TRACK_CANDIDATES_QUERY = f"""
 WITH candidate_titles AS (
     SELECT t.search_name

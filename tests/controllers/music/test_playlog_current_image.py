@@ -7,6 +7,7 @@ from music_assistant_models.enums import ImageType, MediaType
 from music_assistant_models.media_items import (
     Album,
     Artist,
+    Audiobook,
     MediaItemImage,
     MediaItemMetadata,
     ProviderMapping,
@@ -78,8 +79,9 @@ async def _add_playlog(
     *,
     provider: str = "library",
     timestamp: int = 2000,
+    fully_played: bool = True,
 ) -> None:
-    """Insert a fully played playlog row holding a stored image."""
+    """Insert a playlog row holding a stored image."""
     await mass.music.database.insert(
         DB_TABLE_MEDIA_PROGRESS,
         {
@@ -89,7 +91,7 @@ async def _add_playlog(
             "name": f"Item {item_id}",
             "image": serialize_to_json(_thumb(stored_path).to_dict()),
             "timestamp": timestamp,
-            "fully_played": True,
+            "fully_played": fully_played,
             "seconds_played": 180,
             "userid": USER_ID,
             "user_initiated": True,
@@ -176,3 +178,24 @@ async def test_recently_played_tracks_show_current_image(mass: MusicAssistant) -
     )
 
     assert [played.track.image.path for played in result if played.track.image] == [CURRENT_PATH]
+
+
+async def test_in_progress_items_show_current_image(
+    mass: MusicAssistant, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An audiobook in progress shows the image it has now."""
+    monkeypatch.setattr(mass.music, "get_active_provider_instances", lambda: [PROVIDER])
+    book = await mass.music.audiobooks.add_item_to_library(
+        Audiobook(
+            item_id="ab-5",
+            provider=PROVIDER,
+            name="Book 5",
+            provider_mappings=_mappings("ab-5"),
+            metadata=MediaItemMetadata(images=UniqueList([_thumb(CURRENT_PATH)])),
+        )
+    )
+    await _add_playlog(mass, MediaType.AUDIOBOOK, book.item_id, STALE_PATH, fully_played=False)
+
+    result = await mass.music.in_progress_items(limit=10)
+
+    assert [item.image.path for item in result if item.image] == [CURRENT_PATH]
