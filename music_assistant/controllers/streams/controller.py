@@ -2840,11 +2840,12 @@ class StreamsController(CoreController):
             try:
                 await prov.on_source_unselected(source_id, queue_id, stream_session_id)
             except Exception:
-                self.logger.exception(
+                self.logger.warning(
                     "on_source_unselected raised for provider %s source %s queue %s",
                     prov.instance_id,
                     source_id,
                     queue_id,
+                    exc_info=True,
                 )
 
     async def _count_as_output_stream(self, inner: AsyncGenerator[bytes]) -> AsyncGenerator[bytes]:
