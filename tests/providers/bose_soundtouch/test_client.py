@@ -247,11 +247,13 @@ async def test_websocket_notification_loop_reconnects() -> None:
             (WSMsgType.CLOSE, None),
         ),
         ClientError(),
-        _ws_connection((WSMsgType.TEXT, "c".encode("latin-1"))),
+        _ws_connection((WSMsgType.TEXT, "ç".encode("latin-1"))),
     ]
     messages: list[str] = []
     with (
-        patch.object(client.session_config.session, "ws_connect", side_effect=connections),
+        patch.object(
+            client.session_config.session, "ws_connect", side_effect=connections
+        ) as ws_connect,
         patch("asyncio.sleep", new_callable=AsyncMock),
     ):
         async with contextlib.aclosing(
@@ -262,7 +264,8 @@ async def test_websocket_notification_loop_reconnects() -> None:
                 if len(messages) == 3:
                     break
 
-    assert messages == ["a", "é", "c"]
+    assert messages == ["a", "é", "ç"]
+    assert ws_connect.call_args.kwargs["decode_text"] is False
     assert on_connect.call_count == 2
 
 
