@@ -2598,4 +2598,5 @@ def _game_stats(game: MusicQuizGame, answer_type: QuizAnswerType) -> MusicQuizSt
     return build_game_stats(
         _ordered_players(game),
         [_round_outcomes(game, game_round, answer_type) for game_round in game.rounds],
+        [_answer_window(game, game_round) for game_round in game.rounds],
     )

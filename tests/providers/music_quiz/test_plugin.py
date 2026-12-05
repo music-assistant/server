@@ -4085,7 +4085,6 @@ async def test_stats_are_sent_once_revealed_and_awards_once_finished() -> None:
     assert finished["awards"] == [
         {"kind": "fastest", "names": ["Alice"], "value": 2.5},
         {"kind": "most_correct", "names": ["Alice", "Bob"], "value": 1},
-        {"kind": "closest_call", "names": ["Bob"], "value": 27.0},
     ]
     assert (await plugin.get_player_state(player_ids["Alice"]))["you"]["stats"] == alice_stats
 
