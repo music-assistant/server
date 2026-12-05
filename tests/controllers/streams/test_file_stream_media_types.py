@@ -266,7 +266,7 @@ async def test_the_first_fetch_of_an_episode_waits_for_its_source() -> None:
     assert episode.ctrl.serves_as_file(episode.player, episode.queue_item, ContentType.WAV)
 
 
-@pytest.mark.usefixtures("passthrough_encoder")
+@pytest.mark.usefixtures("passthrough_encoder", "virtual_clock")
 async def test_the_wait_ends_once_the_source_told_its_length() -> None:
     """The answer does not wait for the audio the buffer of the source still has to take in."""
     episode = _Rig(_tone(12), duration=12, media_type=MediaType.PODCAST_EPISODE)

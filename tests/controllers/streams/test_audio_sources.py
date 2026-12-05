@@ -39,7 +39,7 @@ from music_assistant.mass import MusicAssistant
 from music_assistant.models.media_capabilities import AudioSourceMixin
 from music_assistant.models.player import Player
 from music_assistant.models.plugin import PluginProvider
-from tests.common import MockProtocol, MockProvider, attach_mock
+from tests.common import MockProtocol, MockProvider, attach_mock, virtual_loop_clock
 
 # -------------------------------------------------------------------- fixtures
 
@@ -735,6 +735,7 @@ class TestAudioSourceSilenceKeepalive:
         assert out == [b"chunk1", b"chunk2"]
 
     @pytest.mark.asyncio
+    @pytest.mark.usefixtures("virtual_clock")
     async def test_inserts_silence_during_idle_gap(self) -> None:
         """A producer that stalls longer than the threshold should see silence inserted."""
         from music_assistant.helpers.audio import (  # noqa: PLC0415
@@ -781,12 +782,16 @@ class TestAudioSourceSilenceKeepalive:
                 await asyncio.sleep(max(0.0, start + index * 0.02 - loop.time()))
                 yield chunk
 
-        asyncio.get_running_loop().call_later(0.3, time.sleep, stall_s)
-        out = [c async for c in audio_source_silence_keepalive(_inner(), pcm_format)]
+        # a callback that moves the clock on stalls the loop as one that blocks does, while
+        # the stalls of a busy machine leave this clock alone
+        with virtual_loop_clock() as stall_loop:
+            asyncio.get_running_loop().call_later(0.3, stall_loop, stall_s)
+            out = [c async for c in audio_source_silence_keepalive(_inner(), pcm_format)]
 
         assert out == [chunk] * 50
 
     @pytest.mark.asyncio
+    @pytest.mark.usefixtures("virtual_clock")
     async def test_idle_source_gets_realtime_silence(self) -> None:
         """Silence keeps pace with the idle time, also when each write costs the consumer time."""
         from music_assistant.helpers.audio import (  # noqa: PLC0415
@@ -815,6 +820,7 @@ class TestAudioSourceSilenceKeepalive:
         assert idle_s - 0.1 <= silence_s <= idle_s + 0.02
 
     @pytest.mark.asyncio
+    @pytest.mark.usefixtures("virtual_clock")
     async def test_queued_audio_goes_out_before_catch_up_silence(self) -> None:
         """Audio that arrived while the consumer was busy is relayed ahead of further silence."""
         from music_assistant.helpers.audio import (  # noqa: PLC0415
@@ -869,6 +875,7 @@ class TestAudioSourceSilenceKeepalive:
             await anext(stream)
 
     @pytest.mark.asyncio
+    @pytest.mark.usefixtures("virtual_clock")
     async def test_cancellation_with_full_queue_completes(self) -> None:
         """Cancelling the wrapper also closes a source blocked on a full queue."""
         from music_assistant.helpers.audio import (  # noqa: PLC0415
@@ -891,11 +898,15 @@ class TestAudioSourceSilenceKeepalive:
         assert await anext(stream) == b"audio"
         await asyncio.wait_for(queue_full.wait(), timeout=1)
 
-        await asyncio.wait_for(stream.aclose(), timeout=1)
+        async with asyncio.timeout(1) as guard:
+            await stream.aclose()
 
+        # the stream swallows the cancellation of the guard, so the guard tells whether it fired
+        assert not guard.expired()
         assert source_closed.is_set()
 
     @pytest.mark.asyncio
+    @pytest.mark.usefixtures("virtual_clock")
     async def test_cancellation_with_full_queue_propagates_cleanup_error(self) -> None:
         """Source cleanup errors propagate without blocking wrapper cancellation."""
         from music_assistant.helpers.audio import (  # noqa: PLC0415

@@ -24,6 +24,9 @@ from music_assistant.models.music_provider import MusicProvider
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Iterator
 
+# a wait of these tests ends only once nothing else can run, however busy the machine is
+pytestmark = pytest.mark.usefixtures("virtual_clock")
+
 QUEUE_ID = "q1"
 SESSION_ID = "sess1"
 PLAYER_ID = "player1"
