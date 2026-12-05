@@ -267,7 +267,7 @@ def test_get_translation_name_bare_fallback() -> None:
 
 
 def test_get_translation_follows_a_reference() -> None:
-    """A key that reuses another text resolves to that text, also over a stale translation."""
+    """A key that reuses another text resolves to that text, or else to a translation of its own."""
     ctrl = _make_controller()
     ctrl._source = {
         "common.config_entries.email.label": "Email",
@@ -278,7 +278,9 @@ def test_get_translation_follows_a_reference() -> None:
             "common.config_entries.email.label": "E-mail",
             "common.config_entries.username.label": "Gebruikersnaam",
             "provider.musicme.config_entries.username.label": "Gebruikersnaam",
-        }
+        },
+        "de": {"provider.musicme.config_entries.username.label": "E-Mail"},
+        "fr": {"common.config_entries.username.label": "Nom d'utilisateur"},
     }
     ctrl._references = {
         "provider.musicme.config_entries.username.label": "common.config_entries.email.label"
@@ -286,6 +288,9 @@ def test_get_translation_follows_a_reference() -> None:
     key = "config_entries.username.label"
     assert ctrl.get_translation(key, owner="musicme") == "Email"
     assert ctrl.get_translation(key, "nl", owner="musicme--abc") == "E-mail"
+    assert ctrl.get_translation(key, "de", owner="musicme") == "E-Mail"
+    # an untranslated reference keeps the English text it reuses, not the key's common text
+    assert ctrl.get_translation(key, "fr", owner="musicme") == "Email"
     # an owner without the reference keeps the common text of the key itself
     assert ctrl.get_translation(key, owner="spotify") == "Username"
 

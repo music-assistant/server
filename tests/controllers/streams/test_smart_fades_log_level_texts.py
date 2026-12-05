@@ -19,7 +19,7 @@ if TYPE_CHECKING:
 async def test_options_show_the_texts_of_the_log_level_setting(
     streams_controller: StreamsController,
 ) -> None:
-    """The options show the texts of the shared log level setting, in every language."""
+    """The options show the texts of the shared log level setting, in English and translated."""
     translations = streams_controller.mass.translations
     await translations.setup(None)  # type: ignore[arg-type]
     await translations.ensure_locale_loaded("nl")

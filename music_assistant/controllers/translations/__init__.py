@@ -240,15 +240,18 @@ class TranslationController(CoreController):
 
     def _lookup(self, key: str, locale: str | None) -> str | None:
         """Look up a single candidate key, locale bundle first then English source."""
-        # a referencing key takes the text it reuses, also over a stale translation of its own
-        key = self._references.get(key, key)
+        # a referencing key reads the text it reuses, falling back to a translation of its own
+        target = self._references.get(key, key)
         if locale:
             for candidate in _locale_candidates(locale):
                 if candidate == SOURCE_LANGUAGE:
                     break
-                if (bundle := self._locales.get(candidate)) and key in bundle:
-                    return bundle[key]
-        return self._source.get(key)
+                if bundle := self._locales.get(candidate):
+                    if target in bundle:
+                        return bundle[target]
+                    if key in bundle:
+                        return bundle[key]
+        return self._source.get(target)
 
     def _loaded_bundle(self, lang: str) -> dict[str, str] | None:
         """Return the in-memory bundle of a language, None when that locale is not loaded."""
