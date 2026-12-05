@@ -716,7 +716,6 @@ class _SingleTrackRun:
     _login_at: float | None = None
     _started_at: float | None = None
     _last_audio_at: float | None = None
-    _exited_at: float | None = None
 
     def __init__(
         self,
@@ -1328,7 +1327,6 @@ class _SingleTrackRun:
         being reaped to tell that silence from the item's own.
         """
         await proc.wait()
-        self._exited_at = asyncio.get_running_loop().time()
         self._engine_exited = True
 
     async def _read_capture(self) -> None:
@@ -1584,9 +1582,9 @@ class _SingleTrackRun:
             except asyncio.CancelledError:
                 raise
             except Exception as err:  # noqa: BLE001 - any connection loss is retried
-                if self._engine_exited or proc.returncode is not None:
-                    # the daemon exited (the item finished); the socket dying with
-                    # it is not an error
+                if self._engine_done() or proc.returncode is not None:
+                    # the daemon is on its way out (the item finished); the socket
+                    # dying with it is not an error
                     return
                 self.logger.debug("Soloist event connection lost, reconnecting: %s", err)
                 await asyncio.sleep(_CONNECT_POLL_S)
@@ -1745,20 +1743,14 @@ class _SingleTrackRun:
         )
 
     def _log_end_timing(self, delivery: _Delivery, owed: int | None) -> None:
-        """Log how the item's audio ended against its length and the engine's exit."""
+        """Log how the item's audio ended against its length."""
         now = asyncio.get_running_loop().time()
-
-        def ago(stamp: float | None) -> str:
-            return f"{now - stamp:.3f}s ago" if stamp is not None else "n/a"
-
         self.logger.debug(
-            "Spotify session ended for %s: %.3fs captured, %s short of its length, "
-            "last audio %s, exit %s",
+            "Spotify session ended for %s: %.3fs captured, %s short of its length, last audio %s",
             self.spotify_uri,
             delivery.read_bytes / _BYTES_PER_SECOND,
             f"{owed / _BYTES_PER_SECOND:.3f}s" if owed is not None else "n/a",
-            ago(self._last_audio_at),
-            ago(self._exited_at),
+            f"{now - self._last_audio_at:.3f}s ago" if self._last_audio_at is not None else "n/a",
         )
 
 
