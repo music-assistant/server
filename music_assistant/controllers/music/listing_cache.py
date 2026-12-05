@@ -14,6 +14,7 @@ from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, cast
 
+from music_assistant_models.enums import ListingType
 from music_assistant_models.helpers import create_uri
 from music_assistant_models.media_items import MediaItem
 
@@ -26,7 +27,6 @@ from music_assistant.controllers.webserver.helpers.auth_middleware import get_cu
 from music_assistant.helpers.api import parse_value
 
 if TYPE_CHECKING:
-    from music_assistant_models.enums import ListingType
     from music_assistant_models.media_items import ItemMapping
 
     from music_assistant import MusicAssistant
@@ -41,6 +41,8 @@ _generations: dict[str, int] = {}
 # the extensions in flight, keyed on the entry they extend, so concurrent requests fetch the
 # next page once
 _extensions: dict[str, asyncio.Future[None]] = {}
+# the listings a source can give a page at a time, which keep where the source continues
+_PAGED_LISTINGS: frozenset[ListingType] = frozenset({ListingType.ARTIST_ALBUMS})
 
 
 @dataclass(slots=True)
@@ -92,7 +94,9 @@ async def cached_listing[ItemT: MediaItem](
     entry = f"{uri}|{key}"
     while (items := await _read(mass, uri, key, item_type)) is None:
         if (fill := _fills.get(entry)) is None:
-            assembled = await _assemble(mass, entry, uri, key, assemble, expiration)
+            assembled = await _assemble(
+                mass, entry, uri, key, assemble, expiration, paged=listing in _PAGED_LISTINGS
+            )
             # the request that assembles the listing sees the state a cached one would carry
             return cast("list[ItemT]", await _with_favorites(mass, assembled))
         # a concurrent request is assembling the listing: what it keeps is read on the next
@@ -163,7 +167,9 @@ async def extend_listing[ItemT: MediaItem](
             known = {item.uri for item in items}
             items += [item for item in page.items if item.uri not in known]
             if _generations.get(uri, 0) == generation:
-                await _keep(mass, uri, key, Listing(items, next_page=page.next_page), expiration)
+                await _keep(
+                    mass, uri, key, Listing(items, next_page=page.next_page), expiration, paged=True
+                )
                 if _generations.get(uri, 0) != generation:
                     await mass.cache.delete(key, category=CACHE_CATEGORY_LISTINGS, provider=uri)
         return cast("list[ItemT]", await _with_favorites(mass, items))
@@ -219,11 +225,13 @@ async def _assemble(
     key: str,
     assemble: Callable[[], Awaitable[Listing[Any]]],
     expiration: int,
+    *,
+    paged: bool,
 ) -> list[Any]:
     """Assemble a listing in the calling task and keep it, for the requests waiting on it too."""
     fill = _fills[entry] = asyncio.get_running_loop().create_future()
     try:
-        assembled = await _fill(mass, uri, key, assemble, expiration)
+        assembled = await _fill(mass, uri, key, assemble, expiration, paged=paged)
     except asyncio.CancelledError:
         fill.cancel()
         raise
@@ -244,12 +252,14 @@ async def _fill(
     key: str,
     assemble: Callable[[], Awaitable[Listing[Any]]],
     expiration: int,
+    *,
+    paged: bool,
 ) -> Listing[Any]:
     """Assemble a listing and keep it, unless it is incomplete or an invalidation overtook it."""
     generation = _generations.get(uri, 0)
     assembled = await assemble()
     if assembled.complete and _generations.get(uri, 0) == generation:
-        await _keep(mass, uri, key, assembled, expiration)
+        await _keep(mass, uri, key, assembled, expiration, paged=paged)
         if _generations.get(uri, 0) != generation:
             # an invalidation ran while the entry was being written
             await mass.cache.delete(key, category=CACHE_CATEGORY_LISTINGS, provider=uri)
@@ -257,9 +267,15 @@ async def _fill(
 
 
 async def _keep(
-    mass: MusicAssistant, uri: str, key: str, assembled: Listing[Any], expiration: int
+    mass: MusicAssistant,
+    uri: str,
+    key: str,
+    assembled: Listing[Any],
+    expiration: int,
+    *,
+    paged: bool,
 ) -> None:
-    """Keep a listing's items and where its source continues it."""
+    """Keep a listing's items and, for a paged listing, where its source continues it."""
     # the items are serialized off the event loop, as the cache does for provider results
     await mass.cache.set(
         key,
@@ -268,7 +284,10 @@ async def _keep(
         provider=uri,
         category=CACHE_CATEGORY_LISTINGS,
     )
+    if not paged:
+        return
     if assembled.next_page is None:
+        # a refresh of a listing that has no next page anymore drops the one kept before
         await mass.cache.delete(_next_page_key(key), category=CACHE_CATEGORY_LISTINGS, provider=uri)
     else:
         await mass.cache.set(
