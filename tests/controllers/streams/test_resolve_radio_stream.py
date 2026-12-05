@@ -20,6 +20,7 @@ from tests.common import set_music_source_access
 
 PLS_BODY = b"[playlist]\nNumberOfEntries=1\nFile1=http://radio.example.com/stream\n"
 HLS_BODY = b"#EXTM3U\n#EXT-X-VERSION:3\n#EXTINF:10,\nsegment0.aac\n"
+HLS_MASTER_BODY = b"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=96000\nhttps://cdn.example.com/live.m3u8\n"
 
 
 class _FakeContent:
@@ -123,6 +124,38 @@ async def test_hls_playlist_resolves_as_hls(monkeypatch: pytest.MonkeyPatch) -> 
 
     assert result == ("http://radio.example.com/live", StreamType.HLS)
     cast("MagicMock", audio.mass).http_session.get.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("content_type", ["application/x-mpegURL", "audio/mpegurl"])
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        (HLS_MASTER_BODY, ("http://radio.example.com/live", StreamType.HLS)),
+        (
+            b"#EXTM3U\nhttp://radio.example.com/stream\n",
+            ("http://radio.example.com/stream", StreamType.ICY),
+        ),
+    ],
+    ids=["hls", "plain-m3u"],
+)
+async def test_m3u_content_type_is_read_as_a_playlist(
+    monkeypatch: pytest.MonkeyPatch,
+    content_type: str,
+    body: bytes,
+    expected: tuple[str, StreamType],
+) -> None:
+    """A station served under an m3u media type plays as HLS or as the stream its m3u lists."""
+    audio = _streams_audio()
+    responses = {
+        "http://radio.example.com/live": _FakeConnCtx({"content-type": content_type}, body),
+        "http://radio.example.com/stream": _FakeConnCtx({"icy-metaint": "16000"}),
+    }
+    monkeypatch.setattr(audio, "_connect_radio_stream", lambda url, **_kwargs: responses[url])
+
+    result = await audio.resolve_radio_stream("http://radio.example.com/live")
+
+    assert result == expected
 
 
 @pytest.mark.asyncio

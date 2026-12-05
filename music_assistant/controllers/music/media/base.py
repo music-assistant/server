@@ -122,6 +122,7 @@ from music_assistant.helpers.external_ids import (
     normalize_external_ids,
     parse_external_item_id,
 )
+from music_assistant.helpers.images import replace_provider_images
 from music_assistant.helpers.json import json_loads, serialize_to_json
 from music_assistant.helpers.provider_access import (
     exact_provider,
@@ -139,6 +140,7 @@ if TYPE_CHECKING:
         AsyncGenerator,
         Awaitable,
         Callable,
+        Collection,
         Coroutine,
         Iterator,
         Mapping,
@@ -243,6 +245,7 @@ class LibraryItemSyncDetails:
     item_id: int
     date_added: datetime
     provider_mappings: set[ProviderMapping]
+    images: list[MediaItemImage]
 
 
 @dataclass(slots=True)
@@ -1100,7 +1103,8 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
                         'in_library', pm.in_library,
                         'is_unique', pm.is_unique
                     )) FROM provider_mappings pm WHERE pm.item_id = {self.db_table}.item_id
-                        AND pm.media_type = '{self.media_type.value}') AS provider_mappings
+                        AND pm.media_type = '{self.media_type.value}') AS provider_mappings,
+                json_extract({self.db_table}.metadata, '$.images') AS images
                 {extra_columns}
             FROM {self.db_table}
             {extra_joins}
@@ -2028,6 +2032,39 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
             self.db_table,
             {"item_id": db_id},
             {"metadata": serialize_to_json(updated)},
+        )
+        if not SUPPRESS_MEDIA_ITEM_UPDATES.get():
+            item = await self.get_library_item(db_id)
+            self.mass.signal_event(EventType.MEDIA_ITEM_UPDATED, item.uri, item)
+
+    @final
+    async def replace_provider_images(
+        self,
+        item_id: str | int,
+        provider_ids: Collection[str],
+        images: Iterable[MediaItemImage],
+    ) -> None:
+        """
+        Swap a provider's images stored for a library item for the ones it supplies now.
+
+        Only the image types in the given images are swapped, in the place of the stored ones,
+        so the item keeps showing the provider's image where it did. Images of other
+        providers and of other types stay.
+
+        :param item_id: The library item ID.
+        :param provider_ids: The ids the provider's images are tagged with.
+        :param images: The images the provider supplies now.
+        """
+        db_id = int(item_id)  # ensure integer
+        metadata = await self._get_stored_metadata(db_id)
+        new_images = replace_provider_images(metadata.images or [], provider_ids, images)
+        if new_images is None:
+            return
+        metadata.images = new_images or None
+        await self.mass.music.database.update(
+            self.db_table,
+            {"item_id": db_id},
+            {"metadata": serialize_to_json(metadata)},
         )
         if not SUPPRESS_MEDIA_ITEM_UPDATES.get():
             item = await self.get_library_item(db_id)
@@ -3849,7 +3886,13 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
             item_id=db_row["item_id"],
             date_added=datetime.fromtimestamp(db_row["timestamp_added"], tz=UTC),
             provider_mappings=self._parse_sync_details_mappings(db_row),
+            images=self._parse_sync_details_images(db_row),
         )
+
+    @final
+    def _parse_sync_details_images(self, db_row: Mapping[str, Any]) -> list[MediaItemImage]:
+        """Parse the stored images of a sync-details db row."""
+        return [MediaItemImage.from_dict(x) for x in json_loads(db_row["images"] or "[]")]
 
     @final
     def _parse_sync_details_mappings(self, db_row: Mapping[str, Any]) -> set[ProviderMapping]:
