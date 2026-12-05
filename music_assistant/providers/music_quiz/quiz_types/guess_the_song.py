@@ -232,12 +232,7 @@ class GuessTheSongQuizType(QuizType):
     async def _get_search_distractors(
         self, correct: SuggestionCandidate
     ) -> tuple[list[SuggestionCandidate], list[SuggestionCandidate]]:
-        """
-        Return distractors from a catalog search on the correct answer's label.
-
-        :param correct: The correct answer candidate.
-        :return: The hits that share an artist with the correct answer, and all other hits.
-        """
+        """Return the search hits on the answer's label: same-artist hits, and all other hits."""
         search_results = await self.mass.music.search(
             search_query=correct.label,
             media_types=[MediaType.TRACK],
