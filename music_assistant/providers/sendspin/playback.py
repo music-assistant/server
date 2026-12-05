@@ -15,14 +15,13 @@ from aiosendspin.models.types import AudioCodec as SendspinAudioCodec
 from aiosendspin.server.audio import AudioFormat as SendspinAudioFormat
 from aiosendspin.server.push_stream import MAIN_CHANNEL, PushStream, StreamStoppedError
 from aiosendspin.server.roles.player.v1 import PlayerV1Role
-from music_assistant_models.enums import ContentType, CrossfadeMode, MediaType, SpeakerChannel
+from music_assistant_models.enums import ContentType, MediaType, SpeakerChannel
 from music_assistant_models.errors import MusicAssistantError
 from music_assistant_models.media_items.audio_format import AudioFormat
 
 from music_assistant.constants import PlaybackMethod
 from music_assistant.controllers.streams.audio import overlay_mixed_in
 from music_assistant.controllers.streams.audio_processing import get_media_session_id
-from music_assistant.controllers.streams.constants import get_standard_crossfade_duration
 from music_assistant.helpers.audio import arriving_audio_format, iter_pcm_slices, resample_pcm_audio
 from music_assistant.helpers.ffmpeg import FFMpeg
 from music_assistant.helpers.util import import_module_in_thread
@@ -42,7 +41,6 @@ if TYPE_CHECKING:
 
     from music_assistant_models.streamdetails import StreamDetails
 
-    from music_assistant.controllers.streams.audio_buffer import AudioBuffer
     from music_assistant.controllers.streams.audio_processing import AudioOutputPlan
     from music_assistant.controllers.streams.controller import AudioSourceStream
     from music_assistant.helpers.dsp import ComplexFilter
@@ -1320,7 +1318,10 @@ class SendspinPlaybackSession:
         async def _leave_crossfade_to_source(item_media: PlayerMedia) -> None:
             # the players get the lead they need first
             while (
-                self._source_short_of_crossfade(item_media)
+                item_media.source_id
+                and self.player.mass.streams.audio.source_short_of_crossfade(
+                    item_media.source_id, item_media.queue_item_id
+                )
                 and (
                     excess_us := _lead_us()
                     - max(_FADE_BANK_MIN_LEAD_US, self._announcement_lead_us())
@@ -2184,35 +2185,6 @@ class SendspinPlaybackSession:
             return None
         queue_item = self.player.mass.player_queues.get_item(media.source_id, media.queue_item_id)
         return queue_item.streamdetails if queue_item else None
-
-    def _source_short_of_crossfade(self, media: PlayerMedia) -> bool:
-        """
-        Return whether the track being streamed waits for its source to get a crossfade ahead.
-
-        :param media: The media the session streams.
-        """
-        mass = self.player.mass
-        if (
-            not media.source_id
-            or (queue_data := mass.player_queues.queue_data_or_none(media.source_id)) is None
-        ):
-            return False
-        queue = queue_data.queue
-        # a flow stream reads the items of the queue one after the other
-        item_id = queue.index_in_buffer if queue.flow_mode else media.queue_item_id
-        queue_item = mass.player_queues.get_item(media.source_id, item_id)
-        streamdetails = queue_item.streamdetails if queue_item is not None else None
-        if (
-            streamdetails is None
-            or streamdetails.media_type != MediaType.TRACK
-            or not streamdetails.is_realtime
-            or (buffer := cast("AudioBuffer | None", streamdetails.buffer)) is None
-            # once the source delivered all of it, the end is held back from what is left
-            or buffer.eof
-            or mass.streams.get_crossfade_mode(queue) == CrossfadeMode.DISABLED
-        ):
-            return False
-        return buffer.seconds_ahead < get_standard_crossfade_duration(mass)
 
     async def _follow_later_item(self, client_ids: list[str], streamdetails: StreamDetails) -> None:
         """
