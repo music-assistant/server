@@ -13,17 +13,20 @@ from fnmatch import fnmatchcase
 from typing import TYPE_CHECKING, Any
 
 from aiohttp import ClientError, ClientTimeout
-from music_assistant_models.enums import ContentType
+from music_assistant_models.enums import ContentType, MediaType
 from music_assistant_models.media_items import AudioFormat
+from music_assistant_models.player import PlayerSource
 
 from music_assistant.constants import CONF_SYNC_ADJUST
 from music_assistant.helpers.process import check_output
 from music_assistant.helpers.util import format_ip_for_url, is_valid_mac_address
 
-from .constants import AIRPLAY_BUFFER_DEPTH_DEFAULTS, AIRPLAY_DISCOVERY_TYPE
+from .constants import AIRPLAY_BUFFER_DEPTH_DEFAULTS, AIRPLAY_DISCOVERY_TYPE, AirPlayRemoteCommand
 
 if TYPE_CHECKING:
     from music_assistant_models.config_entries import PlayerConfig
+    from music_assistant_models.player import PlayerMedia
+    from music_assistant_models.player_queue import PlayerQueue
     from zeroconf.asyncio import AsyncServiceInfo
 
     from music_assistant.helpers.timeline_clock import TimelineClock
@@ -222,6 +225,11 @@ def is_homepod(manufacturer: str, model: str) -> bool:
     return manufacturer.lower().startswith("apple") and "homepod" in model.lower()
 
 
+def is_homeview(manufacturer: str, model: str) -> bool:
+    """Check if a device identifies as a HomeView."""
+    return manufacturer.lower().startswith("apple") and "homeview" in model.lower()
+
+
 def default_hires_enabled(manufacturer: str, model: str) -> bool:
     """
     Return whether 24-bit playback should be enabled by default for a device.
@@ -380,6 +388,31 @@ def supports_mrp_service(discovery_info: AsyncServiceInfo | None) -> bool:
     build = get_decoded_property(discovery_info, "SystemBuildVersion") or ""
     match = re.match(r"^(\d+)[A-Z]", build)
     return match is None or int(match.group(1)) < 19
+
+
+def convert_hap_credentials(
+    airplay_credentials: str, controller_id: str, accessory_id: str
+) -> str | None:
+    """
+    Return the credentials of a cliairplay streaming pairing in pyatv's HAP format.
+
+    :param airplay_credentials: The credentials cliairplay's pair-setup produced: 192 hex
+        characters holding the controller's Ed25519 key (seed, then public key) followed
+        by the accessory's long-term public key.
+    :param controller_id: The identifier the controller paired with (the DACP id).
+    :param accessory_id: The HAP pairing identifier of the accessory.
+    :return: The ``ltpk:ltsk:atv_id:client_id`` string pyatv connects with, None for
+        malformed input.
+    """
+    try:
+        raw = bytes.fromhex(airplay_credentials)
+    except ValueError:
+        return None
+    if len(raw) != 96 or not controller_id or not accessory_id:
+        return None
+    return ":".join(
+        part.hex() for part in (raw[64:], raw[:32], accessory_id.encode(), controller_id.encode())
+    )
 
 
 @dataclass(frozen=True)
@@ -542,6 +575,45 @@ def get_final_output_format(audio_format: AudioFormat) -> AudioFormat:
         bit_depth=audio_format.bit_depth,
         channels=audio_format.channels,
     )
+
+
+def supported_remote_commands(
+    playing: PlayerQueue | PlayerSource | None, media: PlayerMedia | None
+) -> list[AirPlayRemoteCommand]:
+    """
+    Return the transport commands a receiver can offer for what plays.
+
+    A queue offers them all, seek only within an item with a known length, and a source what
+    it supports. Where what plays cannot be paused, stop takes the place of pause: a receiver
+    shows one of the two.
+
+    :param playing: The queue that plays, else the source that plays; None when that is not
+        known, which offers what a queue does.
+    :param media: The media that plays.
+    """
+    # radio has nothing to resume where it was paused
+    radio = media is not None and media.media_type == MediaType.RADIO
+    if not isinstance(playing, PlayerSource):
+        commands = [
+            AirPlayRemoteCommand.PLAY,
+            AirPlayRemoteCommand.STOP if radio else AirPlayRemoteCommand.PAUSE,
+            AirPlayRemoteCommand.NEXT,
+            AirPlayRemoteCommand.PREVIOUS,
+        ]
+        if media is None or media.duration:
+            commands.append(AirPlayRemoteCommand.SEEK)
+        return commands
+    can_pause = playing.can_play_pause and not radio
+    supported = {
+        # a stopped player starts a source that cannot pause again, unless only its device can
+        AirPlayRemoteCommand.PLAY: playing.can_play_pause or not playing.passive,
+        AirPlayRemoteCommand.PAUSE: can_pause,
+        AirPlayRemoteCommand.STOP: not can_pause,
+        AirPlayRemoteCommand.NEXT: playing.can_next_previous,
+        AirPlayRemoteCommand.PREVIOUS: playing.can_next_previous,
+        AirPlayRemoteCommand.SEEK: playing.can_seek,
+    }
+    return [command for command, is_supported in supported.items() if is_supported]
 
 
 def _parse_format_tables(info: dict[str, Any]) -> int:

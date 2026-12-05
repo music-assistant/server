@@ -19,12 +19,14 @@ from music_assistant_models.config_entries import PlayerConfig
 from music_assistant_models.constants import PLAYER_CONTROL_NATIVE, PLAYER_CONTROL_NONE
 from music_assistant_models.enums import (
     IdentifierType,
+    ImageType,
     MediaType,
     PlaybackState,
     ProtocolRole,
     RepeatMode,
 )
 from music_assistant_models.errors import PlayerUnavailableError
+from music_assistant_models.media_items import MediaItemImage
 from music_assistant_models.player import DeviceInfo, OutputProtocol, PlayerMedia
 from music_assistant_models.player_queue import PlayerQueue
 from music_assistant_models.queue_item import QueueItem
@@ -1421,7 +1423,12 @@ def test_a_service_we_did_not_map_leaves_the_source_list_when_it_is_given_up_on(
 
 
 def _report_airplay(
-    player: SonosPlayer, client: MagicMock, state: SonosPlayBackState, *, our_output: bool
+    player: SonosPlayer,
+    client: MagicMock,
+    state: SonosPlayBackState,
+    *,
+    our_output: bool,
+    image_url: str = "http://192.168.1.20:1400/getaa?u=1",
 ) -> None:
     """Let the speaker report an AirPlay session, with or without our AirPlay output on it."""
     group = client.player.group
@@ -1434,7 +1441,7 @@ def _report_airplay(
         "currentItem": {
             "track": {
                 "name": "Shout",
-                "images": [{"url": "http://192.168.1.20:1400/getaa?u=1"}],
+                "images": [{"url": image_url}],
             }
         },
     }
@@ -1447,7 +1454,9 @@ def _report_airplay(
 
 def _speaker_on_airplay() -> tuple[SonosPlayer, MagicMock]:
     """Create a connected player that coordinates a group of its own."""
-    player, _, client = _connected_player()
+    player, mass, client = _connected_player()
+    mass.webserver.base_url = "http://192.168.1.10:8095"
+    mass.streams.base_url = "http://192.168.1.10:8097"
     client.player.is_coordinator = True
     client.player.group_members = ["sonos_player"]
     return player, client
@@ -1499,13 +1508,45 @@ def test_our_airplay_session_reports_no_artwork() -> None:
 
 
 def test_an_airplay_sender_of_its_own_reports_its_artwork() -> None:
-    """Test the artwork of a phone that plays over AirPlay is reported."""
+    """Test the speaker's own artwork URL of a phone that plays over AirPlay is proxied."""
     player, client = _speaker_on_airplay()
 
     _report_airplay(player, client, SonosPlayBackState.PLAYBACK_STATE_PLAYING, our_output=False)
 
+    get_image_url = cast("MagicMock", player.mass.metadata.get_image_url)
+    get_image_url.assert_called_once_with(
+        MediaItemImage(
+            type=ImageType.THUMB,
+            path="http://192.168.1.20:1400/getaa?u=1",
+            provider="sonos",
+            remotely_accessible=False,
+        )
+    )
     assert player._attr_current_media is not None
-    assert player._attr_current_media.image_url == "http://192.168.1.20:1400/getaa?u=1"
+    assert player._attr_current_media.image_url == get_image_url.return_value
+
+
+@pytest.mark.parametrize(
+    "image_url",
+    [
+        "https://i.scdn.co/image/ab67616d0000b273",
+        "http://192.168.1.10:8097/imageproxy/abc?size=512&fmt=jpeg",
+    ],
+)
+def test_artwork_a_client_can_load_is_reported_as_is(image_url: str) -> None:
+    """Test https artwork and our own imageproxy artwork are not proxied again."""
+    player, client = _speaker_on_airplay()
+
+    _report_airplay(
+        player,
+        client,
+        SonosPlayBackState.PLAYBACK_STATE_PLAYING,
+        our_output=False,
+        image_url=image_url,
+    )
+
+    assert player._attr_current_media is not None
+    assert player._attr_current_media.image_url == image_url
 
 
 def test_a_sender_that_takes_over_while_we_stream_keeps_the_session_ours() -> None:

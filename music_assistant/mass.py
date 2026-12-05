@@ -94,6 +94,7 @@ from music_assistant.controllers.metadata import MetaDataController
 from music_assistant.controllers.music import MusicController
 from music_assistant.controllers.player_queues import PlayerQueuesController
 from music_assistant.controllers.players import PlayerController
+from music_assistant.controllers.provider_proxy import ProviderProxyController
 from music_assistant.controllers.statistics import StatisticsController
 from music_assistant.controllers.storage import StorageController
 from music_assistant.controllers.streams import StreamsController
@@ -117,6 +118,7 @@ from music_assistant.helpers.catalog import (
 from music_assistant.helpers.datetime import utc
 from music_assistant.helpers.diagnostics import install_diagnostics_log_handler
 from music_assistant.helpers.images import detect_provider_icons
+from music_assistant.helpers.loop_watchdog import LoopWatchdog
 from music_assistant.helpers.provider_access import visible_music_sources
 from music_assistant.helpers.provider_manifest import read_manifest_file
 from music_assistant.helpers.runtime_dir import prepare_runtime_dir
@@ -124,10 +126,11 @@ from music_assistant.helpers.timeline_clock import TimelineClock, TimelineRateKe
 from music_assistant.helpers.uri import parse_uri
 from music_assistant.helpers.util import (
     TaskManager,
+    cpu_lacks_x86_64_v2,
     is_hass_supervisor,
     load_provider_module,
+    log_cpu_deprecation_warning,
     set_provider_tier,
-    warn_if_missing_x86_64_v2,
 )
 from music_assistant.models import ProviderInstanceType
 from music_assistant.models.audio_analysis_provider import AudioAnalysisProvider
@@ -289,6 +292,7 @@ class MusicAssistant:
     storage: StorageController
     community_catalog: CommunityCatalogController
     ai: AIController
+    provider_proxy: ProviderProxyController
     # the clock every audio timeline runs on (Sendspin, slimproto and AirPlay)
     timeline_clock: TimelineClock
 
@@ -320,6 +324,7 @@ class MusicAssistant:
         self._tracked_timers: dict[str, asyncio.TimerHandle] = {}
         self._provider_ready_events: dict[str, asyncio.Event] = {}
         self.running_as_hass_addon: bool = False
+        self.unsupported_cpu: bool = False
         self.version: str = "0.0.0"
         self.build_info: dict[str, str] | None = None
         self.logger = LOGGER
@@ -330,6 +335,7 @@ class MusicAssistant:
         self._http_session: ClientSession | None = None
         self._http_session_no_ssl: ClientSession | None = None
         self.timeline_clock = TimelineClock()
+        self._loop_watchdog = LoopWatchdog(self)
 
     async def start(self) -> None:  # noqa: PLR0915
         """Start running the Music Assistant server."""
@@ -368,7 +374,9 @@ class MusicAssistant:
                 "(see https://music-assistant.io/installation/). Some features may not work as "
                 "expected, and issues reported from it may be closed without support."
             )
-        await warn_if_missing_x86_64_v2(LOGGER)
+        self.unsupported_cpu = await cpu_lacks_x86_64_v2()
+        if self.unsupported_cpu:
+            log_cpu_deprecation_warning(LOGGER)
         # setup other core controllers
         await self._load_core_controllers()
 
@@ -398,6 +406,7 @@ class MusicAssistant:
             tg.create_task(setup_controller(self.storage))
             tg.create_task(setup_controller(self.community_catalog))
             tg.create_task(setup_controller(self.ai))
+            tg.create_task(setup_controller(self.provider_proxy))
 
         for controller_name in (
             "cache",
@@ -466,12 +475,14 @@ class MusicAssistant:
         # at this point we are fully up and running,
         # set state to running to signal we're ready
         self._set_state(CoreState.RUNNING)
+        self._loop_watchdog.start()
 
     async def stop(self) -> None:
         """Stop running the music assistant server."""
         LOGGER.info("Stop called, cleaning up...")
         # set state to stopping to signal we're shutting down
         self._set_state(CoreState.STOPPING)
+        self._loop_watchdog.stop()
         # the queues are closed first: unloading a player provider removes the queues of its
         # players (and their pending state to persist), while stopping their playback still
         # needs the providers' running tasks and the pending player updates
@@ -561,7 +572,9 @@ class MusicAssistant:
         NOTE: May only be called from the event loop.
         """
         if self._http_session is None:
-            self._http_session = create_clientsession(self, verify_ssl=True)
+            self._http_session = create_clientsession(
+                self, verify_ssl=True, middlewares=self.provider_proxy.session_middlewares
+            )
         return self._http_session
 
     @property
@@ -572,7 +585,9 @@ class MusicAssistant:
         NOTE: May only be called from the event loop thread.
         """
         if self._http_session_no_ssl is None:
-            self._http_session_no_ssl = create_clientsession(self, verify_ssl=False)
+            self._http_session_no_ssl = create_clientsession(
+                self, verify_ssl=False, middlewares=self.provider_proxy.session_middlewares
+            )
         return self._http_session_no_ssl
 
     @api_command("info")
@@ -589,6 +604,7 @@ class MusicAssistant:
             external_url=self.webserver.external_url,
             has_remote_access=self.webserver.remote_access.is_enabled,
             unsupported_install=self.unsupported_install,
+            unsupported_cpu=self.unsupported_cpu,
             homeassistant_addon=self.running_as_hass_addon,
             onboard_done=self.config.onboard_done,
             status=self._state,
@@ -1556,6 +1572,8 @@ class MusicAssistant:
 
     async def _load_core_controllers(self) -> None:
         """Instantiate the core controllers and register their manifests and icons."""
+        # first, as the shared http sessions take their middlewares from it
+        self.provider_proxy = ProviderProxyController(self)
         self.cache = CacheController(self)
         self.tasks = TasksController(self)
         self.webserver = WebserverController(self)

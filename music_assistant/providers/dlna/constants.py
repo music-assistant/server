@@ -5,8 +5,8 @@ from music_assistant_models.enums import ConfigEntryType
 
 from music_assistant.constants import create_sample_rates_config_entry
 
-# A device may acknowledge a skip before it has loaded the new track, so the state is
-# read back once quickly and once more after the track had time to load.
+# A device may acknowledge a transport command before it carried it out (e.g. loaded the
+# new track of a skip), so the state is read back once quickly and once more a bit later.
 COMMAND_REFRESH_DELAYS = (1, 5)
 
 # seconds between the reads of where a LinkPlay device starts a file it was just handed,

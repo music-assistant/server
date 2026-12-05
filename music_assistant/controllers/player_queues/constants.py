@@ -57,11 +57,11 @@ CONF_DEFAULT_CLICK_ACTION_ALBUM = "default_click_action_album"
 CONF_DEFAULT_CLICK_ACTION_TRACK = "default_click_action_track"
 CONF_DEFAULT_CLICK_ACTION_GENRE = "default_click_action_genre"
 CONF_DEFAULT_CLICK_ACTION_RADIO = "default_click_action_radio"
+CONF_DEFAULT_CLICK_ACTION_PODCAST_EPISODE = "default_click_action_podcast_episode"
 CONF_DEFAULT_CLICK_ACTION_PLAYLIST = "default_click_action_playlist"
 
 CLICK_ACTION_BROWSE = "browse"
 CLICK_ACTION_PLAY = "play"
-CLICK_ACTION_DEFAULT_VALUE = CLICK_ACTION_BROWSE
 
 CONF_DEFAULT_PLAY_ACTION_ALBUM_TRACK = "default_play_action_album_track"
 CONF_DEFAULT_PLAY_ACTION_PLAYLIST_TRACK = "default_play_action_playlist_track"

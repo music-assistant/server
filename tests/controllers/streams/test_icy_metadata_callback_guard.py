@@ -38,7 +38,7 @@ def test_opted_in_provider_callback_owns_stream_metadata() -> None:
     audio = StreamsAudio(MagicMock())
     sd = _stream_details(callback=True, opt_in=True)
 
-    audio._parse_icy_metadata(_META, sd)
+    audio._radio._parse_icy_metadata(_META, sd)
 
     assert sd.data is not None
     assert sd.data[STREAMDETAILS_INBAND_TITLE_KEY] == "Some Artist - Some Song"
@@ -54,7 +54,7 @@ def test_callback_without_opt_in_keeps_legacy_icy_metadata() -> None:
     audio = StreamsAudio(mass)
     sd = _stream_details(callback=True)
 
-    audio._parse_icy_metadata(_META, sd)
+    audio._radio._parse_icy_metadata(_META, sd)
 
     assert sd.data is None
     assert sd.stream_metadata is not None
@@ -71,7 +71,7 @@ def test_without_callback_icy_builds_stream_metadata() -> None:
     audio = StreamsAudio(mass)
     sd = _stream_details(callback=False)
 
-    audio._parse_icy_metadata(_META, sd)
+    audio._radio._parse_icy_metadata(_META, sd)
 
     assert sd.stream_metadata is not None
     assert sd.stream_metadata.title == "Some Song"

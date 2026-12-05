@@ -523,6 +523,49 @@ class UniversalGroupPlayer(PlayerProtocol):
                 await self.mass.players._handle_cmd_stop(player_id)
         self.update_state()
 
+    def lets_out_for_announcement(self, player_id: str) -> bool:
+        """
+        Return whether this group plays on without a member while that plays an announcement.
+
+        It does while another member plays its stream: the group keeps the member, and plays
+        its stream on it again afterwards.
+
+        :param player_id: Id of the member.
+        """
+        return (
+            self.stream is not None
+            and not self.stream.done
+            and player_id in self._attr_group_members
+            and any(
+                member.player_id != player_id and member.playback_state == PlaybackState.PLAYING
+                for member in self._stream_members()
+            )
+        )
+
+    async def take_out_for_announcement(self, player_id: str) -> None:
+        """
+        Stop the stream of this group on a member, while the other members play on.
+
+        :param player_id: Id of the member.
+        """
+        # Use internal handler to get protocol selection and avoid redirect
+        await self.mass.players._handle_cmd_stop(player_id)
+
+    async def take_back_after_announcement(self, player_id: str) -> None:
+        """
+        Play the stream of this group on a member again after its announcement.
+
+        :param player_id: Id of the member.
+        """
+        if (
+            self.stream is None
+            or self.stream.done
+            or player_id not in self._attr_group_members
+            or (member := self.mass.players.get_player(player_id)) is None
+        ):
+            return
+        await self._play_media_on_member(player_id, self._member_media(member))
+
     async def poll(self) -> None:
         """Poll player for state updates."""
         self._set_attributes()

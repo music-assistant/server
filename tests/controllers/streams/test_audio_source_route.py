@@ -26,6 +26,7 @@ from music_assistant.controllers.players.audio_sources import (
 )
 from music_assistant.controllers.players.state_updates import PLAYER_UPDATE_DEBOUNCE
 from music_assistant.controllers.streams import StreamsController
+from music_assistant.controllers.streams.constants import PacingProfile, output_pacing_args
 from music_assistant.helpers.audio import calculate_content_length
 from music_assistant.models.media_capabilities import AudioSourceRefusedError
 from music_assistant.models.player import PlayerMedia
@@ -341,6 +342,32 @@ async def test_a_live_source_declares_a_length_to_a_player_that_needs_one(
 
     never_reached = calculate_content_length(output_format, 12 * 3600)
     assert response.content_length == (never_reached if requires_content_length else None)
+
+
+async def test_the_encode_of_a_live_source_is_paced_for_low_latency(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The encode of a live source reads no further ahead than the low latency pacing allows."""
+    session = _session()
+    ctrl, provider, player, _store = _controller(session)
+    ctrl.audio = MagicMock()
+    output_format = AudioFormat(content_type=ContentType.FLAC, sample_rate=48000, bit_depth=24)
+    ctrl.audio.select_pcm_format = AsyncMock(return_value=output_format)
+    ctrl.audio.get_output_format = AsyncMock(return_value=output_format)
+    ctrl.audio.get_player_output_plan.return_value = SimpleNamespace(filter_params=[])
+    player.requires_content_length = False
+    response = SimpleNamespace(prepare=AsyncMock(), content_type=None, content_length=None)
+    monkeypatch.setattr(web, "StreamResponse", MagicMock(return_value=response))
+    encode = MagicMock(return_value="encoded-audio")
+    monkeypatch.setattr("music_assistant.controllers.streams.controller.get_ffmpeg_stream", encode)
+
+    await ctrl._prepare_audio_source_stream(
+        SimpleNamespace(match_info={"fmt": "flac"}), player, session, MagicMock(), provider, "tok-1"
+    )
+
+    assert encode.call_args.kwargs["extra_input_args"] == output_pacing_args(
+        PacingProfile.LOW_LATENCY
+    )
 
 
 def test_a_direct_pcm_request_from_a_superseded_session_is_refused() -> None:

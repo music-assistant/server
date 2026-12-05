@@ -21,7 +21,7 @@ from urllib.parse import urlparse
 from music_assistant_models.enums import ContentType
 from music_assistant_models.media_items import AudioFormat
 
-from music_assistant.controllers.streams.file_stream import ALLOWANCE_RATE, RUN_IN_SECONDS
+from music_assistant.controllers.streams.constants import ALLOWANCE_RATE, RUN_IN_SECONDS
 from music_assistant.helpers.ffmpeg import get_ffmpeg_stream
 
 if TYPE_CHECKING:
@@ -41,10 +41,11 @@ SEGMENT_SUFFIX: Final[str] = ".m4s"
 # Seconds of audio in a segment. A FLAC frame is a tenth of a second, so a segment is a whole
 # number of frames, and a fragment of the encode. A segment is answered once all of its audio
 # is encoded, and a Sonos speaker gives up on a segment after about 10 seconds. A source that
-# hands its audio over at playback pace takes as long as a segment lasts to deliver it, so its
-# stream has segments as short as those of a live HLS stream.
+# hands its audio over at playback pace takes as long as a segment lasts to deliver it, and a
+# new encode of such a source makes two segments before it answers the first (see
+# `HlsStream.segment`), so its stream has short segments.
 SEGMENT_SECONDS: Final[int] = 10
-REALTIME_SEGMENT_SECONDS: Final[int] = 3
+REALTIME_SEGMENT_SECONDS: Final[int] = 2
 _FLAC_FRAMES_PER_SECOND: Final[int] = 10
 
 # Seconds of audio kept in memory as the last segments made, for a player that asks for the
@@ -265,8 +266,9 @@ class HlsStream:
         :param head_start: Seconds of audio the stream may send ahead of playback.
         :param source_read_out: Reports whether the source of the item was read to its end.
         :param realtime: Whether the source of the item hands its audio over at playback
-            pace. The stream then has short segments, and a request never waits for an encode
-            to make the segments before its own.
+            pace. The stream then has short segments, a request never waits for an encode to
+            make the segments before its own, and a new encode answers its first segment once
+            it made the one after it as well.
         """
         self.pcm_format = pcm_format
         self.output_format = output_format
@@ -280,6 +282,11 @@ class HlsStream:
         # encode of a source at playback pace would keep a player waiting as long as the audio
         # in between lasts, so a request for any but its next segment starts a new encode there.
         self._run_reach = 1 if realtime else self._kept_segments
+        # whether a new encode makes the segment after the one asked before it answers: a player
+        # that starts in the middle of a segment holds only the rest of it, from a source at
+        # playback pace the next segment comes a whole segment later, and a Sonos speaker does
+        # not wait for it but plays on by its own clock
+        self._segment_in_hand = realtime
         # the stream it is cut from, for a track that is mixed with its neighbours
         self.mix: MixedTrack | None = None
         # the first listed segment past the end of the audio, once the audio ended before
@@ -294,10 +301,11 @@ class HlsStream:
         self._lock = asyncio.Lock()
         self._silence: tuple[bytes, bytes] | None = None
         self._silence_lock = asyncio.Lock()
-        # the pacing: the first request for a segment, the segments sent, the segment asked
-        # for last and where the player started to play the segments it asks for now
+        # the pacing: the first request for a segment, the segments sent with the moment their
+        # allowance lets them go, the segment asked for last and where the player started to
+        # play the segments it asks for now
         self._first_request: float | None = None
-        self._sent: set[int] = set()
+        self._sent: dict[int, float] = {}
         self._last_asked = -1
         self._play_start_segment = 0
         self._play_started = 0.0
@@ -364,10 +372,10 @@ class HlsStream:
 
         A segment the stream never sent counts against its allowance, as the audio of a file
         does: it is sent no further ahead than the head start of the stream plus
-        `ALLOWANCE_RATE` seconds for every second since the first request for a segment. A
-        segment sent before is free. Every segment also waits until it starts within
-        `LEAD_CAP_SECONDS` of where the player is estimated to play. From here on the segment
-        counts as sent. See the usage policy.
+        `ALLOWANCE_RATE` seconds for every second since the first request for a segment. From
+        here on the segment counts as sent, and a request for it again waits for what is left
+        of that hold. Every segment also waits until it starts within `LEAD_CAP_SECONDS` of
+        where the player is estimated to play. See the usage policy.
 
         :param index: Number of the segment, 0 for the first.
         """
@@ -383,12 +391,11 @@ class HlsStream:
         # a player that starts, resumes or seeks plays somewhere in the segment it asks first
         play_position = (self._play_start_segment + 1) * segment_seconds + now - self._play_started
         hold = max(index * segment_seconds - LEAD_CAP_SECONDS - play_position, 0.0)
-        if index in self._sent:
-            return hold
-        self._sent.add(index)
-        audio_sent = len(self._sent) * segment_seconds
-        allowed_at = (audio_sent - self._head_start) / ALLOWANCE_RATE
-        return max(hold, allowed_at - (now - self._first_request))
+        if (released_at := self._sent.get(index)) is None:
+            audio_sent = (len(self._sent) + 1) * segment_seconds
+            allowed_at = (audio_sent - self._head_start) / ALLOWANCE_RATE
+            released_at = self._sent[index] = self._first_request + allowed_at
+        return max(hold, released_at - now)
 
     async def segment(
         self,
@@ -399,9 +406,14 @@ class HlsStream:
         """
         Return a segment of the stream, once the pacing lets it go.
 
-        A segment that is not kept comes from the encode that runs, when it reaches it within
+        A listed segment past the end of the audio carries none, and is answered at once. A
+        segment that is not kept comes from the encode that runs, when it reaches it within
         the kept seconds (for a source at playback pace: when it is the next one it makes),
-        or else from a new encode that starts at the segment.
+        or else from a new encode that starts at the segment. For a source at playback pace
+        such a new encode makes the segment after it as well before the segment is returned,
+        unless the request starts a play of the item (the first request of the stream for its
+        first segment, or one for the first segment after the last): a player that starts in
+        the middle of the segment then has the next one in hand.
 
         :param index: Number of the segment, 0 for the first.
         :param open_encode: Opens an encode of the stream from the start of a segment, for as
@@ -415,8 +427,14 @@ class HlsStream:
             self._idle.cancel()
             self._idle = None
         try:
+            # a request for the first segment that starts a play of the item, as the first of
+            # the stream or after the last segment (a repeat), plays from the start of it
+            starts_play = index == 0 and self._last_asked in (-1, self.segment_count - 1)
             loop = asyncio.get_running_loop()
             deadline = loop.time() + self.hold_seconds(index)
+            if await self._past_audio_end(index, open_encode, connected):
+                # it carries no audio, so there is nothing to pace
+                deadline = loop.time()
             while connected() and (left := deadline - loop.time()) > 0:
                 await asyncio.sleep(min(left, _HOLD_CHECK_INTERVAL))
             if not connected():
@@ -424,7 +442,7 @@ class HlsStream:
             if (kept := self._kept.get(index)) is not None:
                 return kept
             async with self._lock:
-                return await self._make_segment(index, open_encode, connected)
+                return await self._make_segment(index, open_encode, connected, starts_play)
         finally:
             self._requests -= 1
             if not self._requests and self._run is not None and not self._closed:
@@ -449,6 +467,7 @@ class HlsStream:
         index: int,
         open_encode: Callable[[int, Callable[[], bool]], AsyncGenerator[bytes]],
         connected: Callable[[], bool],
+        starts_play: bool,
     ) -> bytes | None:
         """
         Make a segment, from the encode that runs or a new one.
@@ -456,6 +475,7 @@ class HlsStream:
         :param index: Number of the segment, 0 for the first.
         :param open_encode: Opens an encode of the stream from the start of a segment.
         :param connected: Reports whether the player that asks is still there.
+        :param starts_play: Whether the request starts a play of the item from its start.
         """
         if (kept := self._kept.get(index)) is not None:
             return kept
@@ -463,13 +483,16 @@ class HlsStream:
             return await self._end_segment(index)
         if self._closed or not connected():
             return None
+        until = index
         run = self._run
         if run is None or not run.next_segment <= index < run.next_segment + self._run_reach:
             await self._end_run()
             run = self._run = _EncodeRun(index)
             run.encoded = open_encode(index, run.wanted)
+            if self._segment_in_hand and not starts_play:
+                until = min(index + 1, self.segment_count - 1)
         try:
-            while run.next_segment <= index:
+            while run.next_segment <= until:
                 if (fragment := await run.next_fragment()) is None:
                     break
                 self._keep(
@@ -479,9 +502,12 @@ class HlsStream:
                     ),
                 )
                 run.next_segment += 1
-        except BaseException:
+        except BaseException as err:
             await self._end_run()
-            raise
+            # once the segment asked for is made, a failure is that of the segment after it,
+            # which a new encode makes when it is asked for
+            if run.next_segment <= index or not isinstance(err, Exception):
+                raise
         if (kept := self._kept.get(index)) is not None:
             return kept
         # the encode ended before the segment
@@ -496,6 +522,32 @@ class HlsStream:
                 fragment_samples(last)
             )
         return await self._end_segment(index)
+
+    async def _past_audio_end(
+        self,
+        index: int,
+        open_encode: Callable[[int, Callable[[], bool]], AsyncGenerator[bytes]],
+        connected: Callable[[], bool],
+    ) -> bool:
+        """
+        Return whether a listed segment lies past the end of the audio.
+
+        :param index: Number of the segment.
+        :param open_encode: Opens an encode of the stream from the start of a segment.
+        :param connected: Reports whether the player that asks is still there.
+        """
+        if (
+            self.audio_end is None
+            and (run := self._run) is not None
+            and run.next_segment == index
+            and self._source_read_out()
+        ):
+            # with the source read out, the encode that runs tells at once whether its next
+            # segment has audio: it makes it, or it ends and sets the end of the audio
+            async with self._lock:
+                if self._run is run and run.next_segment == index:
+                    await self._make_segment(index, open_encode, connected, starts_play=False)
+        return self.audio_end is not None and index >= self.audio_end
 
     async def _end_segment(self, index: int) -> bytes:
         """

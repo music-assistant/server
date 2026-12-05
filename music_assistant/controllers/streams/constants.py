@@ -3,16 +3,22 @@
 from __future__ import annotations
 
 from enum import StrEnum
-from typing import Final
+from typing import TYPE_CHECKING, Final, cast
 
 from music_assistant_models.enums import ContentType, MediaType, VolumeNormalizationMode
 
 from music_assistant.constants import (
+    CONF_CROSSFADE_DURATION,
+    CONF_ENTRY_CROSSFADE_DURATION,
+    CONF_PLAYER_QUEUES,
     DB_TABLE_AUDIO_ANALYSIS,
     DB_TABLE_AUDIO_ANALYSIS_FAILURES,
     DB_TABLE_SETTINGS,
 )
 from music_assistant.helpers.util import get_total_system_memory, meets_memory_target
+
+if TYPE_CHECKING:
+    from music_assistant.mass import MusicAssistant
 
 # What the volume normalization preference falls back to: Automatic.
 DEFAULT_VOLUME_NORMALIZATION_MODE: Final = VolumeNormalizationMode.FALLBACK_DYNAMIC
@@ -117,10 +123,9 @@ ICY_PLACEHOLDER_IMAGE_URLS: Final[frozenset[str]] = frozenset(
 )
 
 
-# Ceiling on how fast stream output is handed to a player, once it has had its opening
-# burst. Music Assistant serves audio for listening, not for collecting: barely above
-# playback speed the player's buffer still grows, while pulling a whole catalogue takes
-# about as long as listening to it would.
+# Ceiling on how fast stream output is handed to a player: a head start, then playback
+# speed. Music Assistant serves audio for listening, not for collecting: pulling a whole
+# catalogue takes as long as listening to it would.
 # Do not remove this pacing to "fix" slow buffering. See the usage policy.
 class PacingProfile(StrEnum):
     """The kind of source a stream to a player carries, which sets its head start."""
@@ -165,6 +170,21 @@ FILE_HEAD_START: Final[dict[PacingProfile, int]] = {
     PacingProfile.REALTIME: 12,
     PacingProfile.BUFFERED: 60,
 }
+
+# How fast the allowance of a file grows, in seconds of audio per second since its first
+# request. A file sends audio it never sent before no further ahead than its allowance, its
+# head start plus this rate times those seconds, and audio it sent before as fast as the
+# player takes it. An encode goes out at playback speed after its burst, so a tenth of a
+# second of credit builds per second of listening, for the next request that needs audio
+# the file never sent: a seek forward after a minute finds six seconds. However a player
+# asks for its parts, a file can never be pulled faster than (its length - its head start)
+# / 1.1. See the usage policy.
+ALLOWANCE_RATE: Final[float] = 1.1
+
+# Seconds an encode starts before the part it is asked for. Filters in the chain (DSP, a
+# resampler) need that audio to settle, so the part comes out as it would in one pass. An
+# MP3 encoder needs its first three frames for the same.
+RUN_IN_SECONDS: Final[int] = 1
 
 # Every stream goes out at playback speed once it has handed over its head start.
 _PACE: Final[str] = "1.0"
@@ -224,11 +244,12 @@ def output_pacing_args(
     ]
 
 
-# Longest time to keep the flow stream response open after the last audio byte of a queue.
+# Longest time to keep a stream response open after its last audio byte: the flow stream
+# at the end of a queue, and a single item stream to a player that requires a length.
 # Players buffer ahead of what they actually render; some of them drop that buffer the
-# moment the connection is closed, cutting off the end of the queue. Holding the (idle)
-# connection open until they played it out avoids that. The flow stream is paced slightly
-# faster than playback, so that buffer grows with the length of the session (about 2% of it).
+# moment the connection is closed, cutting off the end of the audio. Holding the (idle)
+# connection open until they played it out avoids that. What a player holds is about its
+# head start, as the stream goes out at playback speed after it.
 FLOW_STREAM_MAX_LEAD_OUT_SECONDS: Final[int] = 300
 
 # Write size for ICY-framed flow streams. Writes are sized independently of the
@@ -257,6 +278,22 @@ def get_available_buffer_sizes() -> list[BufferSize]:
     if meets_memory_target(TOTAL_SYSTEM_MEMORY_GB, MAXIMUM_MIN_RAM_GB):
         sizes.append(BufferSize.MAXIMUM)
     return sizes
+
+
+def get_standard_crossfade_duration(mass: MusicAssistant) -> int:
+    """
+    Return the configured duration of a standard crossfade, in seconds.
+
+    :param mass: The Music Assistant instance to read the setting from.
+    """
+    return cast(
+        "int",
+        mass.config.get_raw_core_config_value(
+            CONF_PLAYER_QUEUES,
+            CONF_CROSSFADE_DURATION,
+            CONF_ENTRY_CROSSFADE_DURATION.default_value,
+        ),
+    )
 
 
 def _get_default_buffer_size() -> str:
@@ -307,8 +344,9 @@ STREAM_SLOT_MATCH_TIMEOUT: Final[float] = 5.0
 # as unplayable, as nothing plays without a match.
 UNPLAYABLE_TRACK_MATCH_TIMEOUT: Final[float] = 10.0
 
-# Maximum seconds we wait for the buffer to catch up on a forward seek.
-# Beyond this, the stream is re-fetched at the seek position.
+# Seconds of audio a forward seek may lie beyond what the producer has made and still wait
+# on the same buffer (not for a realtime source). Beyond this, the stream is re-fetched at
+# the seek position.
 SEEK_WAIT_THRESHOLD: Final[int] = 20
 
 # Seconds of already-played audio a seekable buffer keeps within its window, so a skip
@@ -353,6 +391,10 @@ STREAMDETAILS_INBAND_TITLE_HANDOFF_KEY: Final[str] = "inband_title_handoff"
 # stream title after an opted-in provider takes ownership of stream_metadata
 # (StreamDetails.stream_title is a derived view whose setter would overwrite it).
 STREAMDETAILS_INBAND_TITLE_KEY: Final[str] = "inband_stream_title"
+# StreamDetails.data key where the streams controller records how many seconds behind the
+# live edge an HLS radio stream started (None when its playlist gave no segment durations),
+# so the title shown follows what the listener hears.
+STREAMDETAILS_HLS_START_SECONDS_KEY: Final[str] = "hls_start_seconds"
 
 # The analysis tables live in their own SQLite file, on a connection of their own.
 AA_DB_FILENAME: Final[str] = "audio_analysis.db"

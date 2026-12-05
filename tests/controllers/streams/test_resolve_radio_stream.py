@@ -20,6 +20,7 @@ from tests.common import set_music_source_access
 
 PLS_BODY = b"[playlist]\nNumberOfEntries=1\nFile1=http://radio.example.com/stream\n"
 HLS_BODY = b"#EXTM3U\n#EXT-X-VERSION:3\n#EXTINF:10,\nsegment0.aac\n"
+HLS_MASTER_BODY = b"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=96000\nhttps://cdn.example.com/live.m3u8\n"
 
 
 class _FakeContent:
@@ -100,9 +101,9 @@ async def test_playlist_is_unwrapped_from_the_probe_response(
         requested.append(url)
         return responses[url]
 
-    monkeypatch.setattr(audio, "_connect_radio_stream", _fake_connect)
+    monkeypatch.setattr(audio._radio, "_connect_radio_stream", _fake_connect)
 
-    result = await audio.resolve_radio_stream("http://radio.example.com/station.pls")
+    result = await audio._radio.resolve_radio_stream("http://radio.example.com/station.pls")
 
     assert result == ("http://radio.example.com/stream", StreamType.ICY)
     assert requested == [
@@ -117,12 +118,46 @@ async def test_hls_playlist_resolves_as_hls(monkeypatch: pytest.MonkeyPatch) -> 
     """An HLS station without a telling URL is recognised by its content type."""
     audio = _streams_audio()
     response = _FakeConnCtx({"content-type": "application/vnd.apple.mpegurl"}, HLS_BODY)
-    monkeypatch.setattr(audio, "_connect_radio_stream", lambda *_args, **_kwargs: response)
+    monkeypatch.setattr(audio._radio, "_connect_radio_stream", lambda *_args, **_kwargs: response)
 
-    result = await audio.resolve_radio_stream("http://radio.example.com/live")
+    result = await audio._radio.resolve_radio_stream("http://radio.example.com/live")
 
     assert result == ("http://radio.example.com/live", StreamType.HLS)
     cast("MagicMock", audio.mass).http_session.get.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("content_type", ["application/x-mpegURL", "audio/mpegurl"])
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        (HLS_MASTER_BODY, ("http://radio.example.com/live", StreamType.HLS)),
+        (
+            b"#EXTM3U\nhttp://radio.example.com/stream\n",
+            ("http://radio.example.com/stream", StreamType.ICY),
+        ),
+    ],
+    ids=["hls", "plain-m3u"],
+)
+async def test_m3u_content_type_is_read_as_a_playlist(
+    monkeypatch: pytest.MonkeyPatch,
+    content_type: str,
+    body: bytes,
+    expected: tuple[str, StreamType],
+) -> None:
+    """A station served under an m3u media type plays as HLS or as the stream its m3u lists."""
+    audio = _streams_audio()
+    responses = {
+        "http://radio.example.com/live": _FakeConnCtx({"content-type": content_type}, body),
+        "http://radio.example.com/stream": _FakeConnCtx({"icy-metaint": "16000"}),
+    }
+    monkeypatch.setattr(
+        audio._radio, "_connect_radio_stream", lambda url, **_kwargs: responses[url]
+    )
+
+    result = await audio._radio.resolve_radio_stream("http://radio.example.com/live")
+
+    assert result == expected
 
 
 @pytest.mark.asyncio
@@ -142,9 +177,9 @@ async def test_hls_without_version_tag_still_resolves_as_hls(
     audio = _streams_audio()
     body = b"#EXTM3U\n#EXT-X-TARGETDURATION:10\n#EXTINF:10.0,\nsegment0.aac\n"
     response = _FakeConnCtx({"content-type": content_type}, body)
-    monkeypatch.setattr(audio, "_connect_radio_stream", lambda *_args, **_kwargs: response)
+    monkeypatch.setattr(audio._radio, "_connect_radio_stream", lambda *_args, **_kwargs: response)
 
-    result = await audio.resolve_radio_stream(url)
+    result = await audio._radio.resolve_radio_stream(url)
 
     assert result == (url, StreamType.HLS)
 
@@ -156,9 +191,9 @@ async def test_content_type_is_matched_case_insensitively(
     """A server shouting its media type in mixed case is understood all the same."""
     audio = _streams_audio()
     response = _FakeConnCtx({"content-type": "Application/Vnd.Apple.Mpegurl"}, HLS_BODY)
-    monkeypatch.setattr(audio, "_connect_radio_stream", lambda *_args, **_kwargs: response)
+    monkeypatch.setattr(audio._radio, "_connect_radio_stream", lambda *_args, **_kwargs: response)
 
-    result = await audio.resolve_radio_stream("http://radio.example.com/live")
+    result = await audio._radio.resolve_radio_stream("http://radio.example.com/live")
 
     assert result == ("http://radio.example.com/live", StreamType.HLS)
 
@@ -170,12 +205,12 @@ async def test_trickling_playlist_body_gives_up_instead_of_stalling(
     """A server feeding the playlist a byte at a time cannot hold up resolving."""
     audio = _streams_audio()
     response = _FakeConnCtx({"content-type": "audio/x-scpls"}, PLS_BODY, chunk_size=1, delay=0.02)
-    monkeypatch.setattr(audio, "_connect_radio_stream", lambda *_args, **_kwargs: response)
+    monkeypatch.setattr(audio._radio, "_connect_radio_stream", lambda *_args, **_kwargs: response)
     # a byte at a time at that pace runs well past the budget
-    monkeypatch.setattr("music_assistant.controllers.streams.audio.PLAYLIST_READ_TIMEOUT", 0.05)
+    monkeypatch.setattr("music_assistant.controllers.streams.radio.PLAYLIST_READ_TIMEOUT", 0.05)
 
     with pytest.raises(InvalidDataError, match="Timeout"):
-        await audio.resolve_radio_stream("http://radio.example.com/station.pls")
+        await audio._radio.resolve_radio_stream("http://radio.example.com/station.pls")
 
     cast("MagicMock", audio.mass).cache.set.assert_not_called()
 
@@ -189,10 +224,10 @@ async def test_truncated_playlist_is_not_cached_as_a_direct_stream(
     response = _FakeConnCtx(
         {"content-type": "audio/x-scpls"}, aiohttp.ClientPayloadError("connection closed")
     )
-    monkeypatch.setattr(audio, "_connect_radio_stream", lambda *_args, **_kwargs: response)
+    monkeypatch.setattr(audio._radio, "_connect_radio_stream", lambda *_args, **_kwargs: response)
 
     with pytest.raises(InvalidDataError):
-        await audio.resolve_radio_stream("http://radio.example.com/station.pls")
+        await audio._radio.resolve_radio_stream("http://radio.example.com/station.pls")
 
     cast("MagicMock", audio.mass).cache.set.assert_not_called()
 
@@ -232,11 +267,11 @@ async def test_failed_connection_streams_directly_without_caching(
     """
     audio = _streams_audio()
     monkeypatch.setattr(
-        audio, "_connect_radio_stream", lambda *_args, **_kwargs: _FailingConnCtx(error)
+        audio._radio, "_connect_radio_stream", lambda *_args, **_kwargs: _FailingConnCtx(error)
     )
-    monkeypatch.setattr(audio, "_validate_shoutcast_stream", AsyncMock(return_value=False))
+    monkeypatch.setattr(audio._radio, "_validate_shoutcast_stream", AsyncMock(return_value=False))
 
-    result = await audio.resolve_radio_stream("http://radio.example.com/stream")
+    result = await audio._radio.resolve_radio_stream("http://radio.example.com/stream")
 
     assert result == ("http://radio.example.com/stream", StreamType.HTTP)
     assert cast("MagicMock", audio.mass).cache.set.called is cached
@@ -291,8 +326,10 @@ async def test_resumed_station_is_checked_again_after_a_failed_connection(
         _FailingConnCtx(aiohttp.ClientConnectorDNSError(MagicMock(), OSError("DNS timeout"))),
         _FakeConnCtx({"icy-metaint": "16000"}),
     ]
-    monkeypatch.setattr(audio, "_connect_radio_stream", lambda *_args, **_kwargs: responses.pop(0))
-    monkeypatch.setattr(audio, "_validate_shoutcast_stream", AsyncMock(return_value=False))
+    monkeypatch.setattr(
+        audio._radio, "_connect_radio_stream", lambda *_args, **_kwargs: responses.pop(0)
+    )
+    monkeypatch.setattr(audio._radio, "_validate_shoutcast_stream", AsyncMock(return_value=False))
 
     # the first start falls back to the plain stream, the start after DNS is back finds ICY
     first = await audio.get_stream_details(queue_item=queue_item)
@@ -312,7 +349,9 @@ async def test_resumed_station_keeps_its_stored_details_when_the_check_fails(
     queue_item = _resumable_radio_item(audio)
     stored = queue_item.streamdetails
     monkeypatch.setattr(
-        audio, "_connect_radio_stream", lambda *_args, **_kwargs: _FailingConnCtx(TimeoutError())
+        audio._radio,
+        "_connect_radio_stream",
+        lambda *_args, **_kwargs: _FailingConnCtx(TimeoutError()),
     )
 
     result = await audio.get_stream_details(queue_item=queue_item)
@@ -330,10 +369,10 @@ async def test_refusal_is_reported_when_resolving(monkeypatch: pytest.MonkeyPatc
     ctx._resp.raise_for_status.side_effect = aiohttp.ClientResponseError(
         MagicMock(), (), status=403, message="Too many clients connected"
     )
-    monkeypatch.setattr(audio, "_connect_radio_stream", lambda *_a, **_k: ctx)
+    monkeypatch.setattr(audio._radio, "_connect_radio_stream", lambda *_a, **_k: ctx)
 
     with pytest.raises(RadioStreamRefusedError) as exc_info:
-        await audio.resolve_radio_stream("http://radio.example.com/stream")
+        await audio._radio.resolve_radio_stream("http://radio.example.com/stream")
 
     assert exc_info.value.translation_args == ["403 Too many clients connected"]
 

@@ -162,5 +162,8 @@
   "config_categories": {
     "ai_preview": "AI cover preview",
     "ai": "AI covers and descriptions"
+  },
+  "manifest": {
+    "description": "Generates metadata for library playlists, including custom artwork with configurable layout templates or generated with AI, genres, and AI written descriptions."
   }
 }

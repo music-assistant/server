@@ -154,7 +154,7 @@ async def test_releases_are_split_into_albums_and_audiobooks(
     gql.check_audiobook_ids.return_value = {"2", "3"}
     manager = provider.media_manager
 
-    albums = await _unwrap(DeezerMediaManager.get_artist_albums)(manager, "75255")
+    albums, _ = await _unwrap(DeezerMediaManager.get_artist_albums_page)(manager, "75255", None)
     audiobooks = await _unwrap(DeezerMediaManager.get_author_audiobooks)(manager, "author_75255")
 
     assert albums == ["1"]
@@ -184,14 +184,19 @@ async def test_top_tracks_leave_out_chapters(
     assert top == ["song"]
 
 
-@pytest.mark.parametrize("method", ["get_artist_albums", "get_artist_toptracks"])
-async def test_author_has_no_music(provider: DeezerProvider, gql: AsyncMock, method: str) -> None:
+@pytest.mark.parametrize(
+    ("method", "args", "empty"),
+    [("get_artist_albums_page", (None,), ([], None)), ("get_artist_toptracks", (), [])],
+)
+async def test_author_has_no_music(
+    provider: DeezerProvider, gql: AsyncMock, method: str, args: tuple[Any, ...], empty: Any
+) -> None:
     """An author has no albums or top tracks of its own."""
     result = await _unwrap(getattr(DeezerMediaManager, method))(
-        provider.media_manager, "author_75255"
+        provider.media_manager, "author_75255", *args
     )
 
-    assert result == []
+    assert result == empty
     gql.get_artist.assert_not_called()
 
 

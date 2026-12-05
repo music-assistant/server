@@ -16,8 +16,8 @@ from music_assistant_models.player import PlayerMedia
 
 from music_assistant.controllers.streams import hls_stream
 from music_assistant.controllers.streams.controller import StreamsController
-from music_assistant.controllers.streams.file_stream import FileKey, FileStreams
 from music_assistant.controllers.streams.hls_stream import HlsStream, encode_silence
+from music_assistant.controllers.streams.kept_streams import KeptStreamKey, KeptStreams
 from music_assistant.helpers.ffmpeg import check_ffmpeg_version, get_ffmpeg_stream
 from music_assistant.models.player_protocol import Delivery, PlayableFormat
 from tests.controllers.streams import test_file_stream_crossfade as crossfade
@@ -55,6 +55,8 @@ _HLS_METHODS = (
     "_serve_hls",
     "_hls_segment",
     "_encode_hls",
+    "_part_audio_input",
+    "_player_encode",
     "_serve_live_item",
     "_serve_live_part",
     "_encode_live_item",
@@ -73,8 +75,8 @@ def _bind_hls(ctrl: MagicMock, player: MagicMock) -> None:
     player.output_codec_for.return_value = ContentType.FLAC
     player.flow_mode = False
     player.requires_content_length = False
-    ctrl._hls_streams = FileStreams()
-    ctrl._live_hls_streams = FileStreams()
+    ctrl._hls_streams = KeptStreams()
+    ctrl._live_hls_streams = KeptStreams()
     for name in _HLS_METHODS:
         setattr(ctrl, name, MethodType(getattr(StreamsController, name), ctrl))
 
@@ -92,7 +94,7 @@ async def _hls_rig(seconds: float = 25, *, duration: int = 25) -> _Rig:
     return rig
 
 
-async def _realtime_rig(delivered: int) -> _Rig:
+async def _realtime_rig(delivered: int, paced: asyncio.Semaphore | None = None) -> _Rig:
     """
     Return a rig with a track of a source at playback pace, for a player that takes HLS.
 
@@ -101,6 +103,8 @@ async def _realtime_rig(delivered: int) -> _Rig:
     source does, and that source delivers at once.
 
     :param delivered: Seconds of audio the source delivered.
+    :param paced: Lets the source that is opened past them deliver at playback pace instead: a
+        second at once, and then a second each time the test releases it.
     """
     rig = _Rig(_tone(60), duration=60, output_format=FLAC_16)
     _bind_hls(rig.ctrl, rig.player)
@@ -113,6 +117,8 @@ async def _realtime_rig(delivered: int) -> _Rig:
     async def _opened_at(seek_position_ms: int) -> AsyncGenerator[bytes]:
         audio = rig.pcm[seek_position_ms * second // 1000 :]
         for start in range(0, len(audio), second):
+            if paced is not None and start:
+                await paced.acquire()
             yield audio[start : start + second]
 
     def _item_stream(
@@ -188,7 +194,7 @@ async def _release(ctrl: MagicMock, current_session_id: str | None = None) -> No
     :param ctrl: The mocked streams controller of a rig.
     :param current_session_id: The session the queue plays in now.
     """
-    streams = [hls for files in ctrl._hls_streams._files.values() for hls in files.values()]
+    streams = [hls for files in ctrl._hls_streams._streams.values() for hls in files.values()]
     ctrl.release_file_streams(QUEUE_ID, current_session_id)
     for hls in streams:
         await asyncio.gather(*hls._tasks)
@@ -243,7 +249,7 @@ def _hls_stream(rig: _Rig) -> HlsStream:
 
     :param rig: The rig.
     """
-    hls = rig.ctrl._hls_streams.get(PLAYER_ID, FileKey(SESSION_ID, QUEUE_ID, ITEM_ID, 0))
+    hls = rig.ctrl._hls_streams.get(PLAYER_ID, KeptStreamKey(SESSION_ID, QUEUE_ID, ITEM_ID, 0))
     assert isinstance(hls, HlsStream)
     return hls
 
@@ -272,9 +278,7 @@ async def test_a_track_goes_out_as_hls_where_the_player_takes_its_codec_as_hls()
     assert rig.ctrl.item_delivery(rig.player, rig.queue_item, ContentType.FLAC) == Delivery.HLS
 
 
-@pytest.mark.parametrize(
-    "change", ["no duration", "another speed", "a source that can not seek", "a fade-in"]
-)
+@pytest.mark.parametrize("change", ["no duration", "another speed", "a source that can not seek"])
 async def test_an_item_without_a_length_to_declare_goes_out_as_a_live_hls_stream(
     change: str,
 ) -> None:
@@ -286,10 +290,8 @@ async def test_an_item_without_a_length_to_declare_goes_out_as_a_live_hls_stream
         rig.queue_item.duration = None
     elif change == "another speed":
         rig.queue_item.extra_attributes["playback_speed"] = 1.5
-    elif change == "a source that can not seek":
-        streamdetails.allow_seek = False
     else:
-        streamdetails.fade_in = True
+        streamdetails.allow_seek = False
 
     assert (
         rig.ctrl.item_delivery(rig.player, rig.queue_item, ContentType.FLAC, FLAC_16)
@@ -300,6 +302,26 @@ async def test_an_item_without_a_length_to_declare_goes_out_as_a_live_hls_stream
     assert not rig.ctrl.serves_in_parts(rig.player, rig.queue_item)
     # the live stream waits for the player while it pauses
     assert rig.ctrl.pauses_in_place(rig.player, rig.queue_item)
+
+
+@pytest.mark.parametrize(
+    ("playback_speed", "delivery"), [(1.0, Delivery.HLS), (1.5, Delivery.STREAM)]
+)
+async def test_the_fade_in_of_a_resume_gives_way_to_hls_with_its_length(
+    playback_speed: float, delivery: Delivery
+) -> None:
+    """An item that can go out with its length does so without its fade-in; a live one keeps it."""
+    rig = await _hls_rig()
+    streamdetails = rig.queue_item.streamdetails
+    assert streamdetails is not None
+    streamdetails.fade_in = True
+    rig.queue_item.extra_attributes["playback_speed"] = playback_speed
+
+    assert rig.ctrl.item_delivery(rig.player, rig.queue_item, ContentType.FLAC) == delivery
+    # a probe settles nothing
+    assert streamdetails.fade_in
+    assert rig.ctrl.item_delivery(rig.player, rig.queue_item, ContentType.FLAC, FLAC_16) == delivery
+    assert streamdetails.fade_in is (delivery == Delivery.STREAM)
 
 
 @pytest.mark.parametrize("change", ["a radio station", "a player that does not take HLS"])
@@ -392,6 +414,17 @@ async def test_every_part_allows_any_origin() -> None:
     await _release(rig.ctrl)
 
 
+async def test_every_part_names_the_item() -> None:
+    """A Bluesound player shows the title it reads from the playlist response."""
+    rig = await _hls_rig()
+    rig.queue_item.name = "Artist - Title"
+
+    parts = [await _fetch(rig.ctrl, part) for part in ("index.m3u8", "init.mp4", "0.m4s")]
+
+    assert all(part.headers["icy-name"] == "Artist - Title" for part in parts)
+    await _release(rig.ctrl)
+
+
 async def test_a_probe_of_a_segment_gets_no_audio() -> None:
     """A HEAD request for a segment is answered without an encode."""
     rig = await _hls_rig()
@@ -406,7 +439,7 @@ async def test_a_probe_of_a_segment_gets_no_audio() -> None:
 @pytest.mark.parametrize(
     "part",
     ["3.m4s", "init.mp4"],
-    ids=["a segment the playlist does not list", "an item that can not be hls"],
+    ids=["a segment the playlist does not list", "a live stream that is not there"],
 )
 async def test_a_part_that_is_not_there_is_refused(part: str) -> None:
     """A segment past the playlist, or the url of a position whose item has no end, is a 404."""
@@ -416,6 +449,19 @@ async def test_a_part_that_is_not_there_is_refused(part: str) -> None:
 
     with pytest.raises(web.HTTPNotFound):
         await _fetch(rig.ctrl, part, queue_index=0)
+
+
+async def test_a_queue_position_that_holds_an_item_in_no_hls_codec_is_refused() -> None:
+    """The url of a position whose item goes out in a codec HLS does not carry is a 404."""
+    rig = await _hls_rig()
+    rig.ctrl.audio.get_output_format = AsyncMock(
+        return_value=AudioFormat(content_type=ContentType.MP3, sample_rate=44100, bit_depth=16)
+    )
+
+    with pytest.raises(web.HTTPNotFound, match="can not be served as HLS"):
+        await _fetch(rig.ctrl, "init.mp4", queue_index=0)
+
+    assert rig.encodes == 0
 
 
 async def test_a_player_that_left_while_its_segment_was_held_gets_nothing() -> None:
@@ -437,7 +483,7 @@ async def test_the_hls_streams_of_a_session_go_when_the_queue_moves_past_it() ->
 
     await _release(rig.ctrl, "another session")
 
-    assert rig.ctrl._hls_streams._files == {}
+    assert rig.ctrl._hls_streams._streams == {}
     assert not hls.in_use
 
 
@@ -448,7 +494,9 @@ async def test_an_episode_waits_for_the_length_of_its_source_once() -> None:
     rig.ctrl.audio.get_audio_buffer = AsyncMock(return_value=rig.buffer)
 
     await rig.ctrl._wait_for_source_length(_request("index.m3u8"), rig.player, rig.queue_item)
-    rig.ctrl._hls_streams.add(PLAYER_ID, FileKey(SESSION_ID, QUEUE_ID, ITEM_ID, 0), MagicMock())
+    rig.ctrl._hls_streams.add(
+        PLAYER_ID, KeptStreamKey(SESSION_ID, QUEUE_ID, ITEM_ID, 0), MagicMock()
+    )
     await rig.ctrl._wait_for_source_length(_request("0.m4s"), rig.player, rig.queue_item)
 
     rig.ctrl.audio.get_audio_buffer.assert_awaited_once()
@@ -492,25 +540,26 @@ async def test_a_mixed_track_is_cut_into_segments_from_its_mixes(
         # the player plays each segment while it fetches the next
         clock.now += _target_duration(playlist)
 
-    hls = hls_rig.ctrl._hls_streams.get(PLAYER_ID, FileKey(SESSION_ID, QUEUE_ID, "a", 0))
+    hls = hls_rig.ctrl._hls_streams.get(PLAYER_ID, KeptStreamKey(SESSION_ID, QUEUE_ID, "a", 0))
     assert isinstance(hls, HlsStream)
     assert hls.mix is not None
-    assert hls.segment_seconds == (3 if realtime else 10)
+    assert hls.segment_seconds == (2 if realtime else 10)
     assert await _decode(init + b"".join(segments)) == file[HEADER_SIZE:]
     assert hls_rig.passes == [None]
     await _release(hls_rig.ctrl)
 
 
 async def test_the_first_segment_of_a_source_at_playback_pace_needs_a_few_seconds() -> None:
-    """A speaker gets the first segment of a just-in-time source once it delivered 4 seconds."""
-    rig = await _realtime_rig(4)
+    """A speaker gets the first segment of a just-in-time source once it delivered 3 seconds."""
+    rig = await _realtime_rig(3)
 
+    # the speaker plays it from its start: it does not wait for the segment after it
     segment = await asyncio.wait_for(_fetch(rig.ctrl, "0.m4s"), SONOS_SEGMENT_WAIT)
 
     init = await _fetch(rig.ctrl, "init.mp4")
     second = rig.pcm_format.pcm_sample_size
-    assert await _decode(_body(init) + _body(segment)) == rig.pcm[: 3 * second]
-    assert _target_duration(await _fetch(rig.ctrl, "index.m3u8")) == 3
+    assert await _decode(_body(init) + _body(segment)) == rig.pcm[: 2 * second]
+    assert _target_duration(await _fetch(rig.ctrl, "index.m3u8")) == 2
     await _release(rig.ctrl)
 
 
@@ -535,4 +584,36 @@ async def test_a_seek_past_a_source_at_playback_pace_does_not_wait_for_the_encod
     assert rig.encodes == 2
     assert rig.ctrl.audio.get_queue_item_stream.call_args.kwargs["seek_position_ms"] == 29000
     assert rig.buffer.users == ()
+    await _release(rig.ctrl)
+
+
+async def test_a_seek_past_a_source_at_playback_pace_keeps_the_next_segment_in_hand(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A speaker that seeks into the middle of a segment gets it once the next one is there."""
+    clock = _Clock()
+    monkeypatch.setattr(hls_stream, "time", clock)
+    passes = asyncio.Semaphore(0)
+    rig = await _realtime_rig(21, passes)
+    await _fetch(rig.ctrl, "0.m4s")
+    clock.now += 9
+    # the speaker seeks to 41 seconds: the source opens a second before segment 20, and
+    # delivers it and the second after it
+    asked = asyncio.ensure_future(_fetch(rig.ctrl, "20.m4s"))
+    for _ in range(3):
+        passes.release()
+
+    done, _ = await asyncio.wait({asked}, timeout=1)
+    assert not done
+    # the source delivers segment 21, and then nothing more for now
+    for _ in range(2):
+        passes.release()
+    segment = await asyncio.wait_for(asked, SONOS_SEGMENT_WAIT)
+    following = await asyncio.wait_for(_fetch(rig.ctrl, "21.m4s"), 1)
+
+    init = _body(await _fetch(rig.ctrl, "init.mp4"))
+    second = rig.pcm_format.pcm_sample_size
+    audio = await _decode(init + _body(segment) + _body(following))
+    assert audio == rig.pcm[40 * second : 44 * second]
+    assert rig.encodes == 2
     await _release(rig.ctrl)

@@ -101,6 +101,7 @@ from music_assistant.constants import (
 from music_assistant.controllers.config.players import create_playback_quality_config_entry
 from music_assistant.controllers.streams.audio import bit_depth_of_source
 from music_assistant.controllers.streams.audio_analysis import SMART_FADES_ANALYSIS_DOMAIN
+from music_assistant.helpers.player import get_active_queue_or_source, get_playback_owner
 from music_assistant.helpers.util import is_valid_mac_address
 from music_assistant.models.player import (
     MEDIA_IDENTITY_KEYS,
@@ -2671,7 +2672,14 @@ class SendspinPlayer(SendspinBasePlayer):
             await asyncio.wait_for(asyncio.shield(cast_app_ready), timeout=CAST_APP_READY_TIMEOUT)
         except BaseException as exc:
             task = asyncio.current_task()
-            if generation != self._play_generation and not (task and task.cancelling()):
+            # a stop or a newer play cancels the future; a failed launch is this call's
+            # to report, also when it already withdrew this output and so regrouped it
+            launch_failed = cast_app_ready.done() and not cast_app_ready.cancelled()
+            if (
+                generation != self._play_generation
+                and not launch_failed
+                and not (task and task.cancelling())
+            ):
                 # stopped or replaced while waiting; whoever did that owns the cleanup
                 return False
             if not cast_app_ready.done():
@@ -3281,24 +3289,13 @@ class SendspinPlayer(SendspinBasePlayer):
         """Return the sync leader of this player or the group that holds it, else the player."""
         if (player := self.player) is None:
             return None
-        owner = player
-        if player.synced_to and (sync_leader := self.mass.players.get_player(player.synced_to)):
-            owner = sync_leader
-        group_id = owner.active_group or player.active_group
-        if group_id and (group := self.mass.players.get_player(group_id)):
-            owner = group
-        return owner
+        return get_playback_owner(self.mass, player)
 
     def _active_queue_or_source(self) -> PlayerQueue | PlayerSource | None:
         """Return the queue the player plays, or else the source it plays."""
-        if (owner := self._playback_owner()) is None:
+        if (player := self.player) is None:
             return None
-        if queue := self.mass.players.get_active_queue(owner):
-            return queue
-        if owner.active_source == owner.player_id:
-            # the own queue of a player that is still registering
-            return None
-        return next((x for x in owner.source_list if x.id == owner.active_source), None)
+        return get_active_queue_or_source(self.mass, player)
 
     def _publish_source_controls(self) -> None:
         """Advertise the commands of what the player plays, with its repeat and shuffle state."""

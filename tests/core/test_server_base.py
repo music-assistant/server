@@ -87,6 +87,13 @@ async def test_server_info_reports_official_build(mass: MusicAssistant) -> None:
     assert mass.get_server_info().unsupported_install is False
 
 
+async def test_server_info_reports_unsupported_cpu(mass: MusicAssistant) -> None:
+    """Test that a CPU lacking x86-64-v2 is reported to clients."""
+    mass.unsupported_cpu = True
+
+    assert mass.get_server_info().unsupported_cpu is True
+
+
 async def test_events(mass: MusicAssistant) -> None:
     """Test that events sent by signal_event can be seen by subscribe."""
     filters: list[tuple[EventType | tuple[EventType, ...] | None, str | tuple[str, ...] | None]] = [

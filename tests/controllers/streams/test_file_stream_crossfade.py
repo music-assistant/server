@@ -31,12 +31,11 @@ from music_assistant.controllers.streams.audio import CrossfadeHandover, Streams
 from music_assistant.controllers.streams.audio_buffer import AudioBuffer
 from music_assistant.controllers.streams.controller import StreamsController
 from music_assistant.controllers.streams.file_stream import (
-    FileKey,
     FileStream,
-    FileStreams,
     mp3_frame_count,
     mp3_frame_offset,
 )
+from music_assistant.controllers.streams.kept_streams import KeptStreamKey, KeptStreams
 from music_assistant.controllers.streams.mixed_track import SMART_FADE_STRETCH, MixedTrack
 from music_assistant.controllers.streams.smart_fades.models import CrossfadeTimingInfo
 from music_assistant.helpers.ffmpeg import check_ffmpeg_version
@@ -219,7 +218,7 @@ class _Rig:
         ctrl._active_output_streams = 0
         ctrl._requested_item_ids.return_value = set()
         ctrl._release_abandoned_item_sources = AsyncMock()
-        ctrl._file_streams = FileStreams()
+        ctrl._file_streams = KeptStreams()
         ctrl._delivery_choices = {}
         # bind the real methods: the mocked self would silently swallow them otherwise
         for name in (
@@ -241,6 +240,8 @@ class _Rig:
             "_declared_length",
             "_send_file_part",
             "_encode_file",
+            "_part_audio_input",
+            "_player_encode",
         ):
             setattr(ctrl, name, MethodType(getattr(StreamsController, name), ctrl))
         ctrl.get_crossfade_mode.return_value = crossfade_mode
@@ -266,7 +267,9 @@ class _Rig:
 
         :param item_id: The queue item id of the track.
         """
-        file = self.ctrl._file_streams.get(PLAYER_ID, FileKey(SESSION_ID, QUEUE_ID, item_id, 0))
+        file = self.ctrl._file_streams.get(
+            PLAYER_ID, KeptStreamKey(SESSION_ID, QUEUE_ID, item_id, 0)
+        )
         assert isinstance(file, FileStream)
         return file
 
@@ -1810,7 +1813,7 @@ async def test_a_speaker_beside_another_in_a_track_seeked_into_its_tail() -> Non
     first_request, first = rig.request("a")
     first_task = _serve(rig, first_request)
     await _until(lambda: len(first.body) == rig.offset(LIVE_SECONDS - 8 - 4))
-    file = rig.ctrl._file_streams.get(PLAYER_ID, FileKey(SESSION_ID, QUEUE_ID, "a", 4))
+    file = rig.ctrl._file_streams.get(PLAYER_ID, KeptStreamKey(SESSION_ID, QUEUE_ID, "a", 4))
     assert file is not None
     mix = file.mix
     assert mix is not None
@@ -2001,7 +2004,9 @@ async def test_what_is_kept_goes_when_a_track_is_no_longer_playing_or_next() -> 
     # the player asks for the third track while the second plays
     await rig.fetch("c", method="HEAD")
 
-    assert rig.ctrl._file_streams.get(PLAYER_ID, FileKey(SESSION_ID, QUEUE_ID, "a", 0)) is None
+    assert (
+        rig.ctrl._file_streams.get(PLAYER_ID, KeptStreamKey(SESSION_ID, QUEUE_ID, "a", 0)) is None
+    )
     assert not file_a.mix._end
     assert rig.file("b") is file_b
     assert file_b.mix._lead_in
@@ -2228,12 +2233,12 @@ async def test_the_held_tail_is_cut_at_exactly_the_fade_window(
 
 def test_a_file_whose_track_start_moved_is_found_by_its_track() -> None:
     """A fade into a track moves the position it starts at, which a plain file is made of."""
-    files = FileStreams()
+    files = KeptStreams()
     mixed, plain = FileStream(PCM_16, WAV_16, RATE, 60), FileStream(PCM_16, WAV_16, RATE, 60)
     mixed.mix = MixedTrack(PCM_16, 1000, 0, MagicMock(), MagicMock())
-    files.add(PLAYER_ID, FileKey(SESSION_ID, QUEUE_ID, "a", 0), mixed)
-    files.add(PLAYER_ID, FileKey(SESSION_ID, QUEUE_ID, "b", 0), plain)
+    files.add(PLAYER_ID, KeptStreamKey(SESSION_ID, QUEUE_ID, "a", 0), mixed)
+    files.add(PLAYER_ID, KeptStreamKey(SESSION_ID, QUEUE_ID, "b", 0), plain)
 
-    assert files.get(PLAYER_ID, FileKey(SESSION_ID, QUEUE_ID, "a", 3)) is mixed
-    assert files.get(PLAYER_ID, FileKey(SESSION_ID, QUEUE_ID, "b", 3)) is None
-    assert files.get(PLAYER_ID, FileKey("sess2", QUEUE_ID, "a", 3)) is None
+    assert files.get(PLAYER_ID, KeptStreamKey(SESSION_ID, QUEUE_ID, "a", 3)) is mixed
+    assert files.get(PLAYER_ID, KeptStreamKey(SESSION_ID, QUEUE_ID, "b", 3)) is None
+    assert files.get(PLAYER_ID, KeptStreamKey("sess2", QUEUE_ID, "a", 3)) is None

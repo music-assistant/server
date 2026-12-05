@@ -371,6 +371,7 @@ def use_player_registry(mass: MagicMock | MusicAssistant) -> MagicMock:
         "iter_players",
         "iter_protocols",
         "get_audio_source_owner",
+        "get_audio_source_shown_owner",
         "get_audio_source_name",
         "may_use_audio_source",
     ):
@@ -913,11 +914,12 @@ def make_state_inputs(**values: Any) -> StateInputs:
         "mass_sources": frozenset(),
         "session": None,
         "session_image_url": None,
+        "session_owner_name": None,
         "followed_sessions": {},
-        "followed_source_names": {},
+        "followed_owner_names": {},
         "standing_sources": (),
         "input_sources": (),
-        "source_names": {},
+        "source_owner_ids": {},
     }
     return StateInputs(**(defaults | values))
 

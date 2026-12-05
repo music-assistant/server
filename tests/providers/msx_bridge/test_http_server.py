@@ -2169,7 +2169,7 @@ async def test_msx_audio_not_msx_player(provider: MSXBridgeProvider, mass_mock: 
 
 
 async def test_msx_audio_per_track_mode(provider: MSXBridgeProvider, mass_mock: Mock) -> None:
-    """GET /msx/audio should always use force_flow_mode=False (per-track)."""
+    """GET /msx/audio asks for a per-track stream: no player whose setting picks flow mode."""
     server = MSXHTTPServer(provider, 0)
     client = AiohttpTestClient(TestServer(server.app))
     await client.start_server()
@@ -2191,8 +2191,9 @@ async def test_msx_audio_per_track_mode(provider: MSXBridgeProvider, mass_mock: 
             assert resp.status == 200
 
         mass_mock.streams.get_stream.assert_called_once()
-        _args, _pos, kwargs = mass_mock.streams.get_stream.mock_calls[0]
-        assert kwargs.get("force_flow_mode") is False
+        args, kwargs = mass_mock.streams.get_stream.call_args
+        assert len(args) == 2
+        assert "player_id" not in kwargs
     finally:
         await client.close()
 

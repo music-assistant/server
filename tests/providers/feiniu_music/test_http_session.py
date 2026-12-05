@@ -122,6 +122,7 @@ async def http_environment(  # noqa: PLR0915
     monkeypatch.setattr(aiohttp_client, "_get_resolver", lambda _mass: LoopbackResolver())
     mass: Any = object.__new__(MusicAssistant)
     mass.version, mass._http_session = "test", None
+    mass.provider_proxy = SimpleNamespace(session_middlewares=())
     mass.cache, mass.create_task = provider.mass.cache, provider.mass.create_task
     instances = []
     async with TestServer(app) as server:

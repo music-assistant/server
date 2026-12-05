@@ -60,6 +60,10 @@ from music_assistant.controllers.music.listing_cache import (
     cached_listing,
     invalidate_listings,
 )
+from music_assistant.controllers.streams.stream_sources import (
+    StreamSourceMode,
+    read_stream_source_policy,
+)
 from music_assistant.controllers.tasks.context import (
     get_current_task,
     report_current_task_failure,
@@ -1384,6 +1388,11 @@ class PlaylistController(MediaControllerBase[Playlist]):
                     provider_instance_ids=allowed_provider_instances,
                     trust_track_mappings=trust_source_mappings,
                     provider_failures=provider_failures,
+                    # a local copy always plays first in this mode, so a streaming copy
+                    # is not worth the extra searches
+                    skip_streaming_after_local_match=(
+                        read_stream_source_policy(self.mass).mode == StreamSourceMode.PREFER_LOCAL
+                    ),
                 )
                 return _PlaylistMigrationTrackResult(
                     track=enrichment.track if enrichment.track.provider_mappings else None,
