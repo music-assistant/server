@@ -210,13 +210,14 @@ if TYPE_CHECKING:
     )
     from music_assistant_models.player_queue import PlayerQueue
     from music_assistant_models.queue_item import QueueItem
-    from music_assistant_models.streamdetails import StreamDetails
+    from music_assistant_models.streamdetails import StreamDetails, TailOverlap
 
     from music_assistant.controllers.players.audio_sources import AudioSourceSession
     from music_assistant.controllers.streams.audio_analysis import (
         AudioAnalysisController,
         RelatedLoudness,
     )
+    from music_assistant.controllers.streams.smart_fades.models import CrossfadeTimingInfo
     from music_assistant.mass import MusicAssistant
     from music_assistant.models.player_protocol import PlayerProtocol
     from music_assistant.models.provider import Provider
@@ -430,6 +431,95 @@ def tail_release_sizes(
         slice_size = min(excess, max_slice_bytes)
         yield slice_size
         excess -= slice_size
+
+
+def frame_aligned_pcm_size(seconds: float, pcm_format: AudioFormat) -> int:
+    """
+    Return the size in bytes of a duration of PCM audio, rounded down to whole frames.
+
+    :param seconds: The duration.
+    :param pcm_format: The PCM format of the audio.
+    """
+    frame_size = pcm_format.bit_depth // 8 * pcm_format.channels
+    return int(pcm_format.pcm_sample_size * seconds) // frame_size * frame_size
+
+
+def held_tail_seconds(
+    tail_overlap: TailOverlap | None,
+    crossfade_mode: CrossfadeMode,
+    standard_crossfade_duration: float,
+    item_duration: float | None,
+) -> float:
+    """
+    Return how many seconds of an item's tail to hold back for the fade into the next item.
+
+    A declared tail overlap is held exactly; otherwise the window of the crossfade mode,
+    at most half the item. Zero when that is too short to carry a fade.
+
+    :param tail_overlap: The overlap the item declares into the next item, when it is used.
+    :param crossfade_mode: The mode of the fade out of the item.
+    :param standard_crossfade_duration: The configured standard crossfade duration.
+    :param item_duration: The duration of the item, if known.
+    """
+    if tail_overlap is not None:
+        # a declared overlap is held back exactly
+        if tail_overlap.duration < MIN_VOICE_OVER_DURATION:
+            return 0
+        return tail_overlap.duration
+    window: float = (
+        SMART_CROSSFADE_DURATION
+        if crossfade_mode == CrossfadeMode.SMART_CROSSFADE
+        else standard_crossfade_duration
+    )
+    window = min(window, int(item_duration / 2) if item_duration else window)
+    # skip crossfade if buffer would be too small to be meaningful
+    if window < MIN_CROSSFADE_DURATION:
+        return 0
+    return window
+
+
+def min_fade_out_size(crossfade_mode: CrossfadeMode, pcm_format: AudioFormat) -> int:
+    """
+    Return the smallest held tail in bytes that a fade out of an item can be made from.
+
+    :param crossfade_mode: The mode of the fade out of the item.
+    :param pcm_format: The PCM format of the held tail.
+    """
+    return int(
+        pcm_format.pcm_sample_size
+        * (
+            MIN_VOICE_OVER_DURATION
+            if crossfade_mode == CrossfadeMode.VOICE_OVER
+            else MIN_CROSSFADE_DURATION
+        )
+    )
+
+
+def applied_crossfade_mode(smart_fade: SmartFade, requested_mode: CrossfadeMode) -> CrossfadeMode:
+    """
+    Return the crossfade mode a built fade really applies.
+
+    :param smart_fade: The fade the mixer built for the requested mode.
+    :param requested_mode: The mode the fade was built for.
+    """
+    # the mixer degrades to a standard fade when the smart one cannot be planned
+    if isinstance(smart_fade, StandardCrossFade):
+        return CrossfadeMode.STANDARD_CROSSFADE
+    return requested_mode
+
+
+def fade_out_share_size(timing: CrossfadeTimingInfo, pcm_format: AudioFormat) -> int:
+    """
+    Return how many bytes at the start of a mix's output belong to the outgoing track.
+
+    That is its pre-fade part and the overlap; what follows belongs to the incoming track.
+
+    :param timing: The timing of the mix.
+    :param pcm_format: The PCM format of the mix.
+    """
+    return frame_aligned_pcm_size(
+        timing.pre_crossfade_duration + timing.crossfade_duration, pcm_format
+    )
 
 
 def bit_depth_of_source(streamdetails: StreamDetails) -> int:
@@ -2003,33 +2093,14 @@ class StreamsAudio:
         crossfade_buffer_duration: float
         if crossfade_mode == CrossfadeMode.DISABLED:
             crossfade_buffer_duration = 0
-        elif tail_overlap is not None:
-            # a declared overlap is held back exactly
-            crossfade_buffer_duration = tail_overlap.duration
-            if crossfade_buffer_duration < MIN_VOICE_OVER_DURATION:
-                crossfade_buffer_duration = 0
         else:
-            crossfade_buffer_duration = (
-                SMART_CROSSFADE_DURATION
-                if crossfade_mode == CrossfadeMode.SMART_CROSSFADE
-                else standard_crossfade_duration
+            crossfade_buffer_duration = held_tail_seconds(
+                tail_overlap, crossfade_mode, standard_crossfade_duration, streamdetails.duration
             )
-            crossfade_buffer_duration = min(
-                crossfade_buffer_duration,
-                int(streamdetails.duration / 2)
-                if streamdetails.duration
-                else crossfade_buffer_duration,
-            )
-            # skip crossfade if buffer would be too small to be meaningful
-            if crossfade_buffer_duration < MIN_CROSSFADE_DURATION:
-                crossfade_buffer_duration = 0
-        # Ensure crossfade buffer size is aligned to frame boundaries
         # Frame size = bytes_per_sample * channels
         bytes_per_sample = pcm_format.bit_depth // 8
         frame_size = bytes_per_sample * pcm_format.channels
-        crossfade_buffer_size = int(pcm_format.pcm_sample_size * crossfade_buffer_duration)
-        # Round down to nearest frame boundary
-        crossfade_buffer_size = (crossfade_buffer_size // frame_size) * frame_size
+        crossfade_buffer_size = frame_aligned_pcm_size(crossfade_buffer_duration, pcm_format)
         fade_out_data: bytes | None = None
         uncredited_tail_bytes = 0
         # a declared overlap names the item it plays into, so its handoff is claimed
@@ -2180,14 +2251,7 @@ class StreamsAudio:
         fade_in_playback_speed = 1.0
         # a fade needs enough of the outgoing track to overlap with; a holdback that
         # armed late (or not at all) leaves less than that
-        min_fade_out_size = int(
-            pcm_format.pcm_sample_size
-            * (
-                MIN_VOICE_OVER_DURATION
-                if crossfade_mode == CrossfadeMode.VOICE_OVER
-                else MIN_CROSSFADE_DURATION
-            )
-        )
+        min_fade_out_bytes = min_fade_out_size(crossfade_mode, pcm_format)
         # Claim the handoff the moment the next item is known, before the awaits that
         # size the fade: the speaker can ask for that item's url during them, and a
         # marker registered afterwards would arrive too late to be waited for.
@@ -2203,7 +2267,7 @@ class StreamsAudio:
             )
         try:
             if (
-                len(tail_window) >= min_fade_out_size
+                len(tail_window) >= min_fade_out_bytes
                 and next_queue_item
                 and next_queue_item.streamdetails
             ):
@@ -2267,8 +2331,7 @@ class StreamsAudio:
                 # the remaining buffer is the fade-out tail of the current track
                 fade_out_data = bytes(tail_window)
                 tail_window = bytearray()
-                fade_in_buffer_size = int(pcm_format.pcm_sample_size * fade_in_buffer_duration)
-                fade_in_buffer_size = (fade_in_buffer_size // frame_size) * frame_size
+                fade_in_buffer_size = frame_aligned_pcm_size(fade_in_buffer_duration, pcm_format)
                 # initialized before the try block — the except handler reads it
                 first_part_written = 0
                 try:
@@ -2281,12 +2344,7 @@ class StreamsAudio:
                         fade_out_data=fade_out_data,
                         fade_in_bytes_len=fade_in_buffer_size,
                     )
-                    # the mixer degrades to a standard fade when the smart one cannot be planned
-                    applied_mode = (
-                        CrossfadeMode.STANDARD_CROSSFADE
-                        if isinstance(smart_fade, StandardCrossFade)
-                        else transition_mode
-                    )
+                    applied_mode = applied_crossfade_mode(smart_fade, transition_mode)
                     crossfade_timing = smart_fade.timing_info
                     next_handover = CrossfadeHandover(
                         stream=None,
@@ -2332,14 +2390,7 @@ class StreamsAudio:
 
                     # Split mix output at end-of-overlap: PRE+CF to this stream, POST is
                     # handed over live to the next item's request.
-                    fadeout_share_bytes = int(
-                        (
-                            crossfade_timing.pre_crossfade_duration
-                            + crossfade_timing.crossfade_duration
-                        )
-                        * pcm_format.pcm_sample_size
-                    )
-                    fadeout_share_bytes = (fadeout_share_bytes // frame_size) * frame_size
+                    fadeout_share_bytes = fade_out_share_size(crossfade_timing, pcm_format)
                     fade_in_part = _limited_fade_in()
                     mix_stream = self.smart_fades_mixer.mix(
                         smart_fade,
@@ -2661,34 +2712,18 @@ class StreamsAudio:
                     "float", queue_track.extra_attributes.get("playback_speed", 1.0)
                 )
                 # calculate crossfade buffer size: the ceiling for this item's holdback
-                crossfade_buffer_duration: float
-                if tail_overlap is not None:
-                    # a declared overlap is held back exactly
-                    crossfade_buffer_duration = tail_overlap.duration
-                    if crossfade_buffer_duration < MIN_VOICE_OVER_DURATION:
-                        crossfade_buffer_duration = 0
-                else:
-                    crossfade_buffer_duration = (
-                        SMART_CROSSFADE_DURATION
-                        if item_crossfade_mode == CrossfadeMode.SMART_CROSSFADE
-                        else standard_crossfade_duration
-                    )
-                    crossfade_buffer_duration = min(
-                        crossfade_buffer_duration,
-                        int(queue_track.streamdetails.duration / 2)
-                        if queue_track.streamdetails.duration
-                        else crossfade_buffer_duration,
-                    )
-                    # skip crossfade if buffer would be too small to be meaningful
-                    if crossfade_buffer_duration < MIN_CROSSFADE_DURATION:
-                        crossfade_buffer_duration = 0
-                # Ensure crossfade buffer size is aligned to frame boundaries
+                crossfade_buffer_duration = held_tail_seconds(
+                    tail_overlap,
+                    item_crossfade_mode,
+                    standard_crossfade_duration,
+                    queue_track.streamdetails.duration,
+                )
                 # Frame size = bytes_per_sample * channels
                 bytes_per_sample = pcm_format.bit_depth // 8
                 frame_size = bytes_per_sample * pcm_format.channels
-                crossfade_buffer_size = int(pcm_format.pcm_sample_size * crossfade_buffer_duration)
-                # Round down to nearest frame boundary
-                crossfade_buffer_size = (crossfade_buffer_size // frame_size) * frame_size
+                crossfade_buffer_size = frame_aligned_pcm_size(
+                    crossfade_buffer_duration, pcm_format
+                )
 
                 # raw_seek_position feeds the PCM buffer; streamdetails.seek_position
                 # (overwritten below) only drives reported elapsed time.
@@ -2761,14 +2796,10 @@ class StreamsAudio:
                         incoming_audio_buffer = cast(
                             "AudioBuffer", queue_track.streamdetails.buffer
                         )
-                        incoming_crossfade_size = int(
-                            pcm_format.pcm_sample_size * incoming_duration
+                        incoming_crossfade_size = frame_aligned_pcm_size(
+                            incoming_duration, pcm_format
                         )
-                        incoming_crossfade_size = (
-                            incoming_crossfade_size // frame_size
-                        ) * frame_size
                         collect_resident = incoming_audio_buffer.duration_available
-                        applied_mode = transition_mode
                         build_started = asyncio.get_event_loop().time()
                         crossfade_smart_fade = await self.smart_fades_mixer.build(
                             fade_in_streamdetails=queue_track.streamdetails,
@@ -2781,10 +2812,8 @@ class StreamsAudio:
                         )
                         build_seconds = asyncio.get_event_loop().time() - build_started
                         timing_info = crossfade_smart_fade.timing_info
+                        applied_mode = applied_crossfade_mode(crossfade_smart_fade, transition_mode)
                         if isinstance(crossfade_smart_fade, StandardCrossFade):
-                            # the mixer degrades to a standard fade when the smart one
-                            # cannot be planned, so that is what will really be applied
-                            applied_mode = CrossfadeMode.STANDARD_CROSSFADE
                             # A standard fade blends its overlap and passes everything after it
                             # through untouched, so only the overlap has to be in hand before
                             # the transition can start. Holding back the rest buys nothing and
@@ -2793,10 +2822,9 @@ class StreamsAudio:
                             blended_seconds = (
                                 timing_info.fadein_trimmed_duration + timing_info.crossfade_duration
                             )
-                            blended_size = int(pcm_format.pcm_sample_size * blended_seconds)
                             incoming_crossfade_size = min(
                                 incoming_crossfade_size,
-                                (blended_size // frame_size) * frame_size,
+                                frame_aligned_pcm_size(blended_seconds, pcm_format),
                             )
                         queue_track.streamdetails.seek_position = (
                             raw_seek_position
@@ -2943,12 +2971,7 @@ class StreamsAudio:
                             # for the whole (source-paced) duration of the blend. The
                             # pre-counted tail makes way for that live credit.
                             fadeout_timing = crossfade_smart_fade.timing_info
-                            fadeout_share_seconds = (
-                                fadeout_timing.pre_crossfade_duration
-                                + fadeout_timing.crossfade_duration
-                            )
-                            fadeout_share = int(fadeout_share_seconds * pcm_sample_size)
-                            fadeout_share = (fadeout_share // frame_size) * frame_size
+                            fadeout_share = fade_out_share_size(fadeout_timing, pcm_format)
                             assert last_play_log_entry.seconds_streamed is not None
                             last_play_log_entry.seconds_streamed -= (
                                 len(last_fadeout_part) / pcm_sample_size
@@ -3132,15 +3155,8 @@ class StreamsAudio:
                     last_fadeout_part = b""
                 # a fade needs enough of the outgoing track to overlap with; a holdback that
                 # armed late (or not at all) leaves less than that
-                min_fade_out_size = int(
-                    pcm_sample_size
-                    * (
-                        MIN_VOICE_OVER_DURATION
-                        if item_crossfade_mode == CrossfadeMode.VOICE_OVER
-                        else MIN_CROSSFADE_DURATION
-                    )
-                )
-                if len(crossfade_buffer) >= min_fade_out_size and self.crossfade_allowed(
+                min_fade_out_bytes = min_fade_out_size(item_crossfade_mode, pcm_format)
+                if len(crossfade_buffer) >= min_fade_out_bytes and self.crossfade_allowed(
                     queue_track,
                     crossfade_mode=item_crossfade_mode,
                     flow_mode=True,
