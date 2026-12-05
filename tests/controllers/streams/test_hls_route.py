@@ -20,18 +20,21 @@ from music_assistant.controllers.streams.hls_stream import HlsStream, encode_sil
 from music_assistant.controllers.streams.kept_streams import KeptStreamKey, KeptStreams
 from music_assistant.helpers.ffmpeg import check_ffmpeg_version, get_ffmpeg_stream
 from music_assistant.models.player_protocol import Delivery, PlayableFormat
-from tests.controllers.streams import test_file_stream_crossfade as crossfade
-from tests.controllers.streams.test_file_stream_route import (
+from tests.controllers.streams.route_rig import (
     BASE_URL,
     HEADER_SIZE,
     ITEM_ID,
+    JOIN_SECONDS,
     PCM_16,
     PLAYER_ID,
     QUEUE_ID,
     SESSION_ID,
-    _Download,
-    _Rig,
-    _tone,
+    WAV_16,
+    CrossfadeQueueRig,
+    Download,
+    SingleItemRig,
+    pair,
+    tone,
 )
 from tests.controllers.streams.test_hls_stream import _Clock
 
@@ -81,20 +84,20 @@ def _bind_hls(ctrl: MagicMock, player: MagicMock) -> None:
         setattr(ctrl, name, MethodType(getattr(StreamsController, name), ctrl))
 
 
-async def _hls_rig(seconds: float = 25, *, duration: int = 25) -> _Rig:
+async def _hls_rig(seconds: float = 25, *, duration: int = 25) -> SingleItemRig:
     """
     Return a rig with a track whose source was read to its end, for a player that takes HLS.
 
     :param seconds: Length of the audio of the track.
     :param duration: The duration of the track as its provider gives it.
     """
-    rig = _Rig(_tone(seconds), duration=duration, output_format=FLAC_16)
+    rig = SingleItemRig(tone(seconds), duration=duration, output_format=FLAC_16)
     _bind_hls(rig.ctrl, rig.player)
     await rig.decode()
     return rig
 
 
-async def _realtime_rig(delivered: int, paced: asyncio.Semaphore | None = None) -> _Rig:
+async def _realtime_rig(delivered: int, paced: asyncio.Semaphore | None = None) -> SingleItemRig:
     """
     Return a rig with a track of a source at playback pace, for a player that takes HLS.
 
@@ -106,7 +109,7 @@ async def _realtime_rig(delivered: int, paced: asyncio.Semaphore | None = None) 
     :param paced: Lets the source that is opened past them deliver at playback pace instead: a
         second at once, and then a second each time the test releases it.
     """
-    rig = _Rig(_tone(60), duration=60, output_format=FLAC_16)
+    rig = SingleItemRig(tone(60), duration=60, output_format=FLAC_16)
     _bind_hls(rig.ctrl, rig.player)
     assert rig.queue_item.streamdetails is not None
     rig.queue_item.streamdetails.is_realtime = True
@@ -149,7 +152,7 @@ def _request(
     :param queue_index: The queue position the url names the item by, None for its id.
     :param connected: Whether the player still holds the connection.
     """
-    download = _Download()
+    download = Download()
     item = f"pos/{queue_index}" if queue_index is not None else item_id
     match_info = {
         "session_id": SESSION_ID,
@@ -243,7 +246,7 @@ def _target_duration(playlist: web.StreamResponse) -> int:
     return int(text.split("#EXT-X-TARGETDURATION:")[1].split("\n")[0])
 
 
-def _hls_stream(rig: _Rig) -> HlsStream:
+def _hls_stream(rig: SingleItemRig) -> HlsStream:
     """
     Return the HLS stream the player fetches the track as.
 
@@ -489,7 +492,9 @@ async def test_the_hls_streams_of_a_session_go_when_the_queue_moves_past_it() ->
 
 async def test_an_episode_waits_for_the_length_of_its_source_once() -> None:
     """The first request for the HLS stream of an episode fixes its length: only it waits."""
-    rig = _Rig(_tone(12), duration=12, output_format=FLAC_16, media_type=MediaType.PODCAST_EPISODE)
+    rig = SingleItemRig(
+        tone(12), duration=12, output_format=FLAC_16, media_type=MediaType.PODCAST_EPISODE
+    )
     _bind_hls(rig.ctrl, rig.player)
     rig.ctrl.audio.get_audio_buffer = AsyncMock(return_value=rig.buffer)
 
@@ -509,13 +514,13 @@ async def test_a_mixed_track_is_cut_into_segments_from_its_mixes(
     """A track with crossfade is the same audio as its file: both are cut from its mixes."""
     clock = _Clock()
     monkeypatch.setattr(hls_stream, "time", clock)
-    tracks = crossfade._pair(crossfade.PCM_16, crossfade.JOIN_SECONDS + 0.37)
+    tracks = pair(PCM_16, JOIN_SECONDS + 0.37)
 
-    async def _rig(output_format: AudioFormat) -> crossfade._Rig:
-        rig = crossfade._Rig(
+    async def _rig(output_format: AudioFormat) -> CrossfadeQueueRig:
+        rig = CrossfadeQueueRig(
             tracks,
             output_format=output_format,
-            pcm_format=crossfade.PCM_16,
+            pcm_format=PCM_16,
             crossfade_mode=CrossfadeMode.STANDARD_CROSSFADE,
         )
         await rig.decode()
@@ -524,7 +529,7 @@ async def test_a_mixed_track_is_cut_into_segments_from_its_mixes(
     with patch(
         "music_assistant.controllers.streams.controller.output_pacing_args", return_value=[]
     ):
-        file_rig = await _rig(crossfade.WAV_16)
+        file_rig = await _rig(WAV_16)
         _, file = await file_rig.fetch("a")
     hls_rig = await _rig(FLAC_16)
     _bind_hls(hls_rig.ctrl, hls_rig.player)

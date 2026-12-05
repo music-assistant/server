@@ -25,15 +25,15 @@ from music_assistant_models.streamdetails import StreamDetails
 from music_assistant.constants import DLNA_CONTENT_FEATURES_REALTIME
 from music_assistant.controllers.streams.controller import StreamsController
 from music_assistant.models.media_capabilities import AudioSourceMixin
-from tests.controllers.streams.test_file_stream_route import (
+from tests.controllers.streams.route_rig import (
     HEADER_SIZE,
     ITEM_ID,
     PCM_16,
     PLAYER_ID,
     QUEUE_ID,
     SESSION_ID,
-    _Download,
-    _Rig,
+    Download,
+    SingleItemRig,
 )
 
 if TYPE_CHECKING:
@@ -50,7 +50,7 @@ class _SourceRig:
 
     def __init__(self) -> None:
         """Initialize the rig."""
-        self.rig = _Rig(b"", duration=0)
+        self.rig = SingleItemRig(b"", duration=0)
         self.ctrl = self.rig.ctrl
         self.events: list[str] = []
         # whether the request was still registered as open when the source was unselected
@@ -95,7 +95,7 @@ class _SourceRig:
         fmt: str = ContentType.WAV.value,
         hls_part: str | None = None,
         wanted: int | None = None,
-    ) -> tuple[web.Request, _Download]:
+    ) -> tuple[web.Request, Download]:
         """
         Build a request of the player for the queue item.
 
@@ -104,7 +104,7 @@ class _SourceRig:
         :param hls_part: The part of an HLS stream the url names, if it names one.
         :param wanted: The bytes after which the player hangs up, None for all it gets.
         """
-        download = _Download(wanted)
+        download = Download(wanted)
         match_info = {
             "session_id": SESSION_ID,
             "queue_id": QUEUE_ID,

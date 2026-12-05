@@ -21,16 +21,16 @@ from music_assistant.helpers.ffmpeg import check_ffmpeg_version
 from music_assistant.models.media_capabilities import AudioSourceMixin, AudioSourceRefusedError
 from music_assistant.models.player_protocol import Delivery, PlayableFormat
 from music_assistant.providers.bluesound.player import BluesoundPlayer
-from tests.controllers.streams.test_file_stream_route import (
+from tests.controllers.streams.route_rig import (
     BASE_URL,
     ITEM_ID,
     PCM_16,
     PLAYER_ID,
     QUEUE_ID,
     SESSION_ID,
-    _Download,
-    _Rig,
-    _tone,
+    Download,
+    SingleItemRig,
+    tone,
 )
 from tests.controllers.streams.test_hls_route import FLAC_16, _bind_hls, _body, _decode
 from tests.models.test_player_offered_formats import EVERY_OPTION, _protocol
@@ -56,7 +56,7 @@ _LIVE_METHODS = (
 class _LiveRig:
     """A streams controller that serves the audio of a decoded buffer as live HLS streams."""
 
-    def __init__(self, rig: _Rig) -> None:
+    def __init__(self, rig: SingleItemRig) -> None:
         """
         Initialize the rig.
 
@@ -143,7 +143,7 @@ def _part_request(route: str, part: str, method: str = "GET", **match_info: str)
     :param method: The method of the request.
     :param match_info: What the route makes of the url, beside its part.
     """
-    download = _Download()
+    download = Download()
     return make_mocked_request(
         method,
         f"/{route}/{part}",
@@ -216,7 +216,7 @@ async def _live_rig(seconds: float, duration: int) -> _LiveRig:
     :param seconds: Length of the audio of the track.
     :param duration: The duration of the track as its provider gives it.
     """
-    rig = _Rig(_tone(seconds), duration=duration, output_format=FLAC_16)
+    rig = SingleItemRig(tone(seconds), duration=duration, output_format=FLAC_16)
     await rig.decode()
     return _LiveRig(rig)
 
