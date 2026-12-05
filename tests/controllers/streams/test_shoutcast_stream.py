@@ -99,7 +99,7 @@ async def _read_all(
 ) -> list[bytes]:
     """Read the stream to its end; return the chunks, also collected in the given list."""
     chunks = [] if chunks is None else chunks
-    async for chunk in audio.get_shoutcast_stream(_URL, streamdetails):
+    async for chunk in audio._radio.get_shoutcast_stream(_URL, streamdetails):
         chunks.append(chunk)
     return chunks
 
@@ -152,7 +152,7 @@ async def test_shoutcast_stream_hands_on_a_title_change(
     streamdetails = _streamdetails()
     titles: list[str | None] = []
 
-    async for _chunk in StreamsAudio(mass).get_shoutcast_stream(_URL, streamdetails):
+    async for _chunk in StreamsAudio(mass)._radio.get_shoutcast_stream(_URL, streamdetails):
         titles.append(streamdetails.stream_title)
 
     # the title of a block is there once the audio after it is read

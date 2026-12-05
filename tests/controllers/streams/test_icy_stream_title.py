@@ -35,7 +35,7 @@ def test_html_entities_are_decoded(
         duration=0,
     )
 
-    StreamsAudio(mass)._parse_icy_metadata(f"StreamTitle='{stream_title}';".encode(), sd)
+    StreamsAudio(mass)._radio._parse_icy_metadata(f"StreamTitle='{stream_title}';".encode(), sd)
 
     assert sd.stream_title == f"{expected_artist} - {expected_title}"
     assert sd.stream_metadata is not None
