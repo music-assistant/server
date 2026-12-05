@@ -108,7 +108,8 @@ SUPPORTED_FEATURES = {
     # see the ProviderFeature enum for all available features
     # the 'provides' of manifest.json lists the media types a user looks for the provider
     # under, for discovery only, before the provider is loaded; these features decide what
-    # it does. leave out what depends on the config or account.
+    # it does. leave out what depends on the account; a provider the user points at one kind
+    # of content (such as a folder of music or audiobooks) lists every kind it can be set up for.
 }
 
 
