@@ -410,17 +410,12 @@ class SoloistBackend(SpotifyPlaybackBackend):
         *,
         continuation: bool,
     ) -> _SingleTrackRun:
-        """
-        Get this item served: by the run kept for a seek of it, or by a fresh one.
-
-        The engine allows one daemon per data directory (and Spotify one stream
-        per account), so a run still serving another stream is reported as
-        capacity: a speculative prepare gives up softly and the real request,
-        made once that stream has been released, gets the slot.
-
-        :raises StreamSupersededError: When a continuation finds a run for the
-            same item already started by the stream that replaced it.
-        """
+        """Get this item served: by the run kept for a seek of it, or by a fresh one."""
+        # The engine allows one daemon per data directory (and Spotify one stream per
+        # account), so a run still serving another stream is reported as capacity: a
+        # speculative prepare gives up softly and the real request, made once that stream
+        # has been released, gets the slot. A continuation that finds a run for its item
+        # already started by the stream that replaced it raises StreamSupersededError.
         media_key = streamdetails.uri if streamdetails is not None else None
         seek_ms = seek_position * 1000
         waited = False
@@ -626,12 +621,9 @@ class SoloistBackend(SpotifyPlaybackBackend):
             raise AudioError("Spotify Soloist audio settings could not be applied")
 
     def _session_args(self, spotify_uri: str) -> list[str]:
-        """
-        Build the argv for one single-track engine run.
-
-        SECURITY: the argv carries the user's API key — it must never be logged
-        or end up in any error message.
-        """
+        """Build the argv for one single-track engine run."""
+        # SECURITY: the argv carries the user's API key; it must never be logged or end up
+        # in any error message.
         assert self._binary is not None
         return [
             str(self._binary),
@@ -1077,14 +1069,10 @@ class _SingleTrackRun:
             delivery.chunks.put_nowait(None)
 
     def _validate_delivery(self, delivery: _Delivery) -> None:
-        """
-        Raise when the engine died on this item, or played none of it.
-
-        Audio that arrives and then stops belongs to something ending the item
-        early - a skip, a seek, the Spotify app moving on or the account playing
-        elsewhere - so a partial delivery is only a failure when the engine
-        itself did not end cleanly.
-        """
+        """Raise when the engine died on this item, or played none of it."""
+        # Audio that arrives and then stops belongs to something ending the item early (a
+        # skip, a seek, the Spotify app moving on or the account playing elsewhere), so a
+        # partial delivery is only a failure when the engine itself did not end cleanly.
         if self._stopped:
             return
         proc = self._proc
@@ -1219,12 +1207,9 @@ class _SingleTrackRun:
         raise AudioError(f"Spotify {detail}")
 
     async def _seek(self, client: SoloistClient, target_ms: int) -> None:
-        """
-        Seek the engine to the target position before any PCM of it is released.
-
-        The sink is suspended meanwhile, so no pre-seek audio enters the FIFO;
-        PCM demand only starts once a position report confirms the seek landed.
-        """
+        """Seek the engine to the target position before any PCM of it is released."""
+        # The sink is suspended meanwhile, so no pre-seek audio enters the FIFO; PCM demand
+        # only starts once a position report confirms the seek landed.
         self._seeking = True
         await self._set_sink(running=False)
         await self._drain()
@@ -1324,26 +1309,20 @@ class _SingleTrackRun:
         self._fail("Spotify is no longer signed in and has to be paired again")
 
     async def _watch_exit(self, proc: AsyncProcess) -> None:
-        """
-        Record the daemon's exit the moment it happens.
-
-        The engine exits when its item finishes, and the sink renders silence from
-        then on: the reader needs a signal that does not depend on the process
-        being reaped to tell that silence from the item's own.
-        """
+        """Record the daemon's exit the moment it happens."""
+        # The engine exits when its item finishes and the sink renders silence from then on:
+        # the reader needs a signal that does not depend on the process being reaped to tell
+        # that silence from the item's own.
         await proc.wait()
         self._engine_exited = True
 
     async def _read_capture(self) -> None:
-        """
-        Read the capture FIFO for the run's whole life and cushion it for the consumer.
-
-        The pace is the run's clock: the pipe sink applies no rate limit of its
-        own, so how fast this reads is how fast the engine plays. Reading
-        slightly above realtime is what banks the lead a boundary's crossfade
-        uses; reading unpaced makes PulseAudio render silence instead of
-        applying backpressure, and the engine runs off the end of its content.
-        """
+        """Read the capture FIFO for the run's whole life and cushion it for the consumer."""
+        # The pace is the run's clock: the pipe sink applies no rate limit of its own, so how
+        # fast this reads is how fast the engine plays. Reading slightly above realtime is what
+        # banks the lead a boundary's crossfade uses; reading unpaced makes PulseAudio render
+        # silence instead of applying backpressure, and the engine runs off the end of its
+        # content.
         reader = self._reader
         assert reader is not None
         loop = asyncio.get_running_loop()
@@ -1411,13 +1390,7 @@ class _SingleTrackRun:
         return self._engine_exited or self._item_over
 
     def _item_audio(self, raw: bytes, offset: int, *, silent: bool) -> bytes | None:
-        """
-        Return what of a capture read is the item's audio, or None when the run failed on it.
-
-        :param raw: The bytes just read from the capture FIFO.
-        :param offset: How many capture bytes were read before them.
-        :param silent: Whether they are digital silence throughout.
-        """
+        """Return what of a capture read is the item's audio, or None when the run failed on it."""
         if not self._started.is_set() or self._seeking or self._delivery.released:
             # rendered before the item started, before a seek landed or with no
             # stream to take it: nobody's audio
@@ -1434,12 +1407,7 @@ class _SingleTrackRun:
         return self._without_padding(raw, silent=silent)
 
     def _without_padding(self, raw: bytes, *, silent: bool) -> bytes | None:
-        """
-        Return a capture read without the sink's padding, or None when the run failed on it.
-
-        :param raw: The bytes just read from the capture FIFO.
-        :param silent: Whether they are digital silence throughout.
-        """
+        """Return a capture read without the sink's padding, or None when the run failed on it."""
         # in the item's last seconds the engine reports loading while its audio still renders
         loading = self._engine_buffering and not self._in_tail()
         if not silent or not (loading or self._engine_paused):
@@ -1479,11 +1447,7 @@ class _SingleTrackRun:
         return owed if owed >= _BYTES_PER_MS else 0
 
     async def _deliver(self, raw: bytes) -> bool:
-        """
-        Shape capture bytes and cushion them for the consumer.
-
-        :return: False when the run ended while waiting for cushion space.
-        """
+        """Shape capture bytes and cushion them; return False when the run ended meanwhile."""
         delivery = self._delivery
         if not (chunk := delivery.shaper.shape(raw)):
             return True
@@ -1505,11 +1469,7 @@ class _SingleTrackRun:
         return await self._hand_over(delivery, chunk)
 
     async def _hand_over(self, delivery: _Delivery, chunk: bytes) -> bool:
-        """
-        Cushion one chunk for the consumer, pausing the engine when it is full.
-
-        :return: False when the run ended while waiting for cushion space.
-        """
+        """Cushion a chunk, pausing the engine while full; False if the run ended meanwhile."""
         if not delivery.chunks.full():
             delivery.chunks.put_nowait(chunk)
             return True
@@ -1640,13 +1600,7 @@ class _SingleTrackRun:
     def _observe_item(
         self, item: SoloistEntity, *, exact: bool = False, starts: bool = True
     ) -> None:
-        """
-        Record the engine reaching an item.
-
-        :param item: The engine's description of the item.
-        :param exact: Whether that description carries the item's exact length.
-        :param starts: Whether the report shows the engine loading or playing the item.
-        """
+        """Record the engine reaching an item, and the item's start if the report says so."""
         if item.uri != self.spotify_uri:
             if self._started.is_set() and not self._item_over:
                 # The engine moved on by itself: this run's item is over, and what
@@ -1836,13 +1790,7 @@ async def _cancel_and_join(tasks: list[asyncio.Task[None]]) -> None:
 
 
 async def _keep_pace(anchor: float, paced_bytes: int) -> float:
-    """
-    Wait until the capture read since the pacing clock started is due.
-
-    :param anchor: Loop time the pacing clock started at.
-    :param paced_bytes: Capture bytes read since then.
-    :return: The start of the clock, moved up past any time that was lost.
-    """
+    """Wait until the capture read since `anchor` is due; return the anchor moved past lost time."""
     loop = asyncio.get_running_loop()
     paced_s = paced_bytes / (_BYTES_PER_SECOND * _PACE_RATE)
     # time lost without a read timeout (a stalled loop, a full cushion) is
@@ -1876,13 +1824,7 @@ async def _open_fifo_reader(
 
 
 def _trim_lead_silence(chunk: bytes, already_skipped: int) -> tuple[bytes, int]:
-    """
-    Drop leading digital silence from the head of an item (bounded).
-
-    :param chunk: The chunk read from the FIFO.
-    :param already_skipped: Silence bytes dropped from earlier chunks.
-    :return: The (possibly emptied/shortened) chunk and how many bytes were dropped.
-    """
+    """Drop bounded leading digital silence from a chunk; return the rest and the bytes dropped."""
     max_lead_trim = int(_MAX_LEAD_TRIM_S * _BYTES_PER_SECOND)
     stripped = chunk.lstrip(b"\x00")
     if not stripped:
