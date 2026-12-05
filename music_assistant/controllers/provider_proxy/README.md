@@ -1,6 +1,6 @@
 # Provider proxy
 
-Sends catalog and metadata requests of providers through the Music Assistant provider proxy: a caching proxy, run by the Open Home Foundation, that holds the app-level API keys of the providers. Each install signs in with its own key and spends points of its own budget on cache misses. Requests that carry a user's own login, and everything else, go to the provider directly as before.
+Sends catalog and metadata requests of providers through the Music Assistant provider proxy: a caching proxy, run by the Open Home Foundation, that holds the app-level API keys of the providers. Each install signs in with its own key and spends points of its own budget on cache misses. Everything else goes to the provider directly as before, and so does a request that carries a user's own login, unless it is made on the provider's shared app (see below).
 
 The proxy's side of the contract is its `docs/INTERFACE.md`.
 
@@ -31,9 +31,11 @@ A request goes through the proxy only when all of these hold:
 - its host (with the port when that is not the default) is one of the route's `hosts`, over http or https;
 - its raw path lies below one of the route's `path_prefixes`; a prefix without a trailing slash matches at a segment boundary, as on the proxy. A route always names its paths, never a whole host: some providers serve audio on their API host;
 - it carries none of the route's `user_credential_headers` or `user_credential_params`;
-- it carries no `Authorization`, `Proxy-Authorization` or `Cookie` header and no query parameter with a common name for a user's login or signature (`access_token`, `token`, `sk`, `api_sig`, `password` and the others in `routes.py`), unless the route lists it as the app's key in `app_key_headers` or `app_key_params`. A user's token therefore never reaches the proxy.
+- it carries no `Authorization`, `Proxy-Authorization` or `Cookie` header and no query parameter with a common name for a user's login or signature (`access_token`, `token`, `sk`, `api_sig`, `password` and the others in `routes.py`), unless the route lists it as the app's key in `app_key_headers` or `app_key_params`, or as a login to the shared app in `shared_app_login_headers` (below). A user's token therefore never reaches the proxy.
 
 Header and parameter names match in any letter case, as on the proxy.
+
+Some providers answer catalog requests the same for every user of one app, even when the request carries the user's login: Spotify's Web API does for Music Assistant's own app. The proxy holds a key of that app, the shared app, so it can answer such a request without the login. The provider marks the requests it makes on the shared app with `on_shared_app()`, and the route names the login in `shared_app_login_headers`. A marked request goes to the proxy without the login, and only the direct call carries it. A request with that login that is not marked, such as one on a user's own app, stays direct.
 
 ## Routed providers
 
@@ -43,8 +45,9 @@ The routing table `ROUTES` in `routes.py` names these:
 | --- | --- | --- |
 | `lrclib` | Lyrics lookups at `lrclib.net/api/get` | A lookup at a custom LRCLIB address, which is another host |
 | `fanarttv` | Artist and album artwork at `webservice.fanart.tv/v3/music/`, without the app's `api-key`, which the proxy replaces by its own | A lookup with the user's own fanart.tv key (`client_key`) |
+| `spotify` | Catalog requests of the shared client, Music Assistant's own Spotify app, at `api.spotify.com`: search, artists with their albums and top tracks, albums with their tracks, and tracks, without the user's login | Requests of a custom Client ID; the account's own data (`/v1/me`), playlists (the proxy's copy would hide a change to the user's own playlist), shows, episodes, audiobooks, browse and recommendations |
 
-LRCLIB takes no key, so while the budget is used up a user's lyrics lookup goes directly; a fanart.tv lookup waits, as its direct call spends the app's key.
+LRCLIB takes no key, so while the budget is used up a user's lyrics lookup goes directly. A fanart.tv lookup waits, as its direct call spends the app's key, and so does a Spotify request: its direct call carries the user's login, but spends the quota of Music Assistant's own app.
 
 ## Answers of the proxy
 
