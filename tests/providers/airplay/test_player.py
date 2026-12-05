@@ -581,6 +581,7 @@ async def test_streaming_mode_offered_for_non_apple_airplay2(
     entries = await airplay_player.get_config_entries()
     entry = next((entry for entry in entries if entry.key == CONF_STREAMING_MODE), None)
     assert entry is not None
+    assert not entry.hidden
     assert entry.default_value == STREAMING_MODE_AUTO
     # advanced-only: it is a workaround, not a routine protocol choice
     assert entry.advanced is True
