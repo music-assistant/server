@@ -372,21 +372,24 @@ class AudioSourceStream:
         players = self._streams.mass.players
         self._serving = True
         try:
-            async for chunk in self._streams.audio.get_audio_source_stream(
-                streamdetails=self.streamdetails,
-                pcm_format=pcm_format,
-                raise_on_error=False,
-                display_name=players.get_audio_source_name(session.source, session.player_id),
-                source_session=session,
-                stream_session_id=self._stream_session_id,
-            ):
-                if (
-                    players.get_audio_source_session(session.player_id) is not session
-                    or session.playback_session_id != self._playback_session_id
-                    or session.stream_session_id != self._stream_session_id
-                ):
-                    break
-                yield chunk
+            async with aclosing(
+                self._streams.audio.get_audio_source_stream(
+                    streamdetails=self.streamdetails,
+                    pcm_format=pcm_format,
+                    raise_on_error=False,
+                    display_name=players.get_audio_source_name(session.source, session.player_id),
+                    source_session=session,
+                    stream_session_id=self._stream_session_id,
+                )
+            ) as source_pcm:
+                async for chunk in source_pcm:
+                    if (
+                        players.get_audio_source_session(session.player_id) is not session
+                        or session.playback_session_id != self._playback_session_id
+                        or session.stream_session_id != self._stream_session_id
+                    ):
+                        break
+                    yield chunk
         finally:
             await self.aclose()
 
@@ -2810,8 +2813,9 @@ class StreamsController(CoreController):
         prov = self.mass.get_provider(media_item.provider)
         queue_id = queue_item.queue_id
         if not isinstance(prov, AudioSourceMixin):
-            async for chunk in inner:
-                yield chunk
+            async with aclosing(inner):
+                async for chunk in inner:
+                    yield chunk
             return
         source_id = media_item.item_id
         stream_session_id = uuid4().hex
@@ -2824,8 +2828,9 @@ class StreamsController(CoreController):
             except RuntimeError as err:
                 # provider intentionally aborts the request — surface as AudioError
                 raise AudioError(str(err)) from err
-            async for chunk in inner:
-                yield chunk
+            async with aclosing(inner):
+                async for chunk in inner:
+                    yield chunk
         finally:
             try:
                 await prov.on_source_unselected(source_id, queue_id, stream_session_id)
