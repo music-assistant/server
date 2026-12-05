@@ -200,7 +200,7 @@ from music_assistant.helpers.ffmpeg import (
     add_input_fflag,
     get_ffmpeg_overlay_stream,
     get_ffmpeg_stream,
-    mask_sources_in_ffmpeg_log,
+    mask_ffmpeg_log,
     seeks_by_byte_offset,
 )
 from music_assistant.helpers.mp3 import (
@@ -5604,9 +5604,7 @@ class StreamsAudio:
             if feeder_exception := ffmpeg_proc.stdin_feeder_exception:
                 raise feeder_exception  # noqa: TRY301 - handled by except below
             if ffmpeg_proc.returncode not in (0, None):
-                log_trail = mask_sources_in_ffmpeg_log(
-                    "\n".join(list(ffmpeg_proc.log_history)[-5:])
-                )
+                log_trail = mask_ffmpeg_log("\n".join(list(ffmpeg_proc.log_history)[-5:]))
                 raise AudioError(f"FFMpeg exited with code {ffmpeg_proc.returncode}: {log_trail}")  # noqa: TRY301 - handled by except below
             if bytes_sent == 0:
                 # edge case: no audio data was received at all
@@ -5624,9 +5622,7 @@ class StreamsAudio:
             if isinstance(err, ProviderStreamLimitError | RadioStreamRefusedError):
                 raise
             # dump the last 10 lines of the log in case of an unclean exit
-            logger.warning(
-                mask_sources_in_ffmpeg_log("\n".join(list(ffmpeg_proc.log_history)[-10:]))
-            )
+            logger.warning(mask_ffmpeg_log("\n".join(list(ffmpeg_proc.log_history)[-10:])))
             raise AudioError(f"Error while streaming: {err}") from err
         finally:
             for fd in pass_fds:
