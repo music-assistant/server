@@ -1,0 +1,102 @@
+"""
+Tests how far a Sendspin session reads ahead of a source that delivers just-in-time.
+
+A real playback session runs against a real PushStream on a manual clock that stands still
+unless a test moves it, so the lead of the session is the audio it committed.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from types import SimpleNamespace
+from typing import TYPE_CHECKING
+from unittest.mock import MagicMock
+
+from aiosendspin.server.push_stream import DEFAULT_INITIAL_DELAY_US
+
+from music_assistant.providers.sendspin import playback
+from music_assistant.providers.sendspin.playback import (
+    _PRODUCER_BUFFER_LIMIT_US,
+    _REALTIME_START_LEAD_US,
+)
+from tests.providers.sendspin.test_stream_start_queue import SLICE_US, _Start, _wait_for
+
+if TYPE_CHECKING:
+    import pytest
+
+# 50 seconds of audio, more than the session reads ahead of any source.
+SOURCE_SLICES = 500
+# A ramp short enough to move the clock through without playing out what was sent.
+RAMP_US = 2_000_000
+
+
+async def _start(monkeypatch: pytest.MonkeyPatch, *, is_realtime: bool) -> _Start:
+    """Start a session on a source that holds SOURCE_SLICES slices."""
+    start = _Start(monkeypatch)
+    session = start.harness.session
+    monkeypatch.setattr(playback, "_REALTIME_LEAD_RAMP_US", RAMP_US)
+    monkeypatch.setattr(
+        session,
+        "_get_item_streamdetails",
+        MagicMock(return_value=SimpleNamespace(is_realtime=is_realtime)),
+    )
+    start.harness.allow_source(SOURCE_SLICES)
+    await session.start(MagicMock(source_id="queue-1", queue_item_id="item-1"))
+    return start
+
+
+def _lead_us(start: _Start) -> int:
+    """Return how far the audio committed so far runs ahead of the clock."""
+    if not start.commit_starts_us:
+        return 0
+    committed_end_us = start.commit_starts_us[-1] + start.commit_durations_us[-1]
+    return committed_end_us - start.clock.now_us()
+
+
+async def _settled_lead_us(start: _Start, minimum_us: int) -> int:
+    """Wait until the session reached a lead past the minimum, and return the lead it holds."""
+    await _wait_for(
+        lambda: _lead_us(start) > minimum_us,
+        lambda: f"the session reached a lead of only {_lead_us(start) / 1000:.0f} ms",
+    )
+    # what the session still produces now runs past the minimum
+    await asyncio.sleep(0.05)
+    return _lead_us(start)
+
+
+async def test_send_ahead_of_a_just_in_time_source_grows_over_the_ramp(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The session reads 5 s ahead of a realtime source at first, and 30 s once the ramp is done."""
+    start = await _start(monkeypatch, is_realtime=True)
+    try:
+        # before its first commit the session counts what it queued as its lead, and that
+        # commit is scheduled the initial delay ahead
+        lead_us = await _settled_lead_us(start, _REALTIME_START_LEAD_US - SLICE_US)
+        assert lead_us <= _REALTIME_START_LEAD_US + SLICE_US + DEFAULT_INITIAL_DELAY_US
+
+        start.clock.advance_us(RAMP_US // 2)
+        halfway_us = (_REALTIME_START_LEAD_US + _PRODUCER_BUFFER_LIMIT_US) // 2
+        lead_us = await _settled_lead_us(start, halfway_us - SLICE_US)
+        assert lead_us <= halfway_us + SLICE_US
+
+        start.clock.advance_us(RAMP_US // 2)
+        lead_us = await _settled_lead_us(start, _PRODUCER_BUFFER_LIMIT_US - SLICE_US)
+        assert lead_us <= _PRODUCER_BUFFER_LIMIT_US + SLICE_US
+    finally:
+        await start.harness.close()
+
+
+async def test_session_reads_ahead_of_a_buffered_source_from_the_start(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A source that is not realtime is read as far ahead as it lets the session from the start."""
+    start = await _start(monkeypatch, is_realtime=False)
+    try:
+        await _wait_for(
+            lambda: start.harness.source_reads > SOURCE_SLICES,
+            lambda: f"the session read {start.harness.source_reads} of {SOURCE_SLICES} slices",
+        )
+        assert _lead_us(start) > _PRODUCER_BUFFER_LIMIT_US
+    finally:
+        await start.harness.close()

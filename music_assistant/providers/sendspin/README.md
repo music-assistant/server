@@ -301,10 +301,10 @@ player through a stall of its network. A source that hands its audio over just-i
 (`StreamDetails.is_realtime`: Spotify on its Soloist backend, YouTube Music) delivers only a
 little faster than it plays, and on a queue that crossfades the streams controller holds the
 end of such a track back for the fade out of what that source delivered beyond what the
-session read of it. So past a lead of 5 seconds (or more when its players need more), the
-session reads on only while that source holds a standard crossfade beyond it. Its send-ahead
-then grows with the lead of the source, up to the 30 seconds, and the first track changes of
-a session fade the way they do on a player that reads at play time.
+session read of it. So for an item from such a source the session starts with a send-ahead of
+5 seconds (or more when its players need more), which grows evenly to the 30 seconds over the
+first 10 minutes it streams that item. The source gets ahead of the session, and the first
+track changes fade the way they do on a player that reads at play time.
 
 ## Announcements
 

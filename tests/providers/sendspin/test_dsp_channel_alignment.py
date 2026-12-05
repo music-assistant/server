@@ -143,7 +143,6 @@ class _SessionHarness:
 
         player = MagicMock(protocol_id=LEADER_ID)
         player.mass.streams.get_stream = MagicMock(side_effect=lambda *_a, **_k: self._source())
-        player.mass.streams.audio.source_short_of_crossfade.return_value = False
         self.session = SendspinPlaybackSession(player)
         session = self.session
         monkeypatch.setattr(playback, "import_module_in_thread", AsyncMock())

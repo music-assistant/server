@@ -3792,36 +3792,6 @@ class StreamsAudio:
         """Return whether an item of the queue has mixed, or is mixing, a fade into the next one."""
         return queue_id in self._crossfade_handover or queue_id in self._crossfade_pending
 
-    def source_short_of_crossfade(self, queue_id: str, queue_item_id: str | None) -> bool:
-        """
-        Return whether a reader ahead of play time should wait for its source to bank a crossfade.
-
-        The end of a track from a source that hands its audio over just-in-time is only held back
-        for a crossfade once that source delivered all of it. A reader that runs ahead of play
-        time and pauses while this is True leaves room for the fade.
-
-        :param queue_id: The queue the stream plays.
-        :param queue_item_id: The item the stream serves (its first item, for a flow stream).
-        """
-        if (queue_data := self.mass.player_queues.queue_data_or_none(queue_id)) is None:
-            return False
-        queue = queue_data.queue
-        # a flow stream reads the items of the queue one after the other
-        item_id = queue.index_in_buffer if queue.flow_mode else queue_item_id
-        queue_item = self.mass.player_queues.get_item(queue_id, item_id)
-        streamdetails = queue_item.streamdetails if queue_item is not None else None
-        if (
-            streamdetails is None
-            or streamdetails.media_type != MediaType.TRACK
-            or not streamdetails.is_realtime
-            or (audio_buffer := cast("AudioBuffer | None", streamdetails.buffer)) is None
-            # once the source delivered all of it, the end is held back from what is left
-            or audio_buffer.eof
-            or self.mass.streams.get_crossfade_mode(queue) == CrossfadeMode.DISABLED
-        ):
-            return False
-        return audio_buffer.seconds_ahead < get_standard_crossfade_duration(self.mass)
-
     def clear_crossfade_handover(self, queue_id: str) -> None:
         """
         Clear any pending crossfade data for a queue.

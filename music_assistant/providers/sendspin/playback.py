@@ -89,14 +89,12 @@ _PRODUCER_SLICE_US = 100_000
 _PRODUCER_BACKLOG_SIZE = 64
 # Backpressure threshold: push stream sleeps when buffered audio exceeds this.
 _PRODUCER_BUFFER_LIMIT_US = 30_000_000
-# On a queue that crossfades, the end of a track from a source that hands its audio over
-# just-in-time (StreamDetails.is_realtime) is held back for the fade out of what that source
-# delivered beyond what the session read of it. Past this lead, the session reads on only while
-# the source holds a crossfade beyond it, so its send-ahead grows with the lead of the source,
-# up to the limit above.
-_FADE_BANK_MIN_LEAD_US = 5_000_000
-# How often a session that waits for its source to get a crossfade ahead looks again.
-_FADE_BANK_POLL_S = 0.5
+# A source that hands its audio over just-in-time (StreamDetails.is_realtime) delivers only a
+# little faster than it plays, and on a queue that crossfades the streams controller holds the
+# end of its track back out of what it delivered beyond what the session read. So the session
+# reads ahead of such a source from this lead, which grows to the limit above over the ramp.
+_REALTIME_START_LEAD_US = 5_000_000
+_REALTIME_LEAD_RAMP_US = 600_000_000
 # PCM a buffered source queues before its first commit, which carries all of it. That schedules
 # this much audio ahead of real time at once, so neither a producer that lags right after the
 # start nor a slow first commit moves the play timeline.
@@ -1302,33 +1300,20 @@ class SendspinPlaybackSession:
             await _play_out(0)
             await asyncio.sleep(_LATE_HANDOVER_TIMEOUT_S)
 
-        def _lead_us() -> int:
-            anchor_us = self._timeline_start_us
-            # before the first commit, nothing played yet
-            if anchor_us is None:
-                return produced_us
-            return anchor_us + produced_us - push_stream.now_us()
-
         async def _play_out(lead_us: int) -> None:
             # Timed from the clock: a member's DSP holds back the last chunk until more
             # audio follows, so the commits never catch up while this waits.
-            while (remaining_us := _lead_us()) > lead_us:
+            while True:
+                anchor_us = self._timeline_start_us
+                # before the first commit, nothing played yet
+                remaining_us = (
+                    produced_us
+                    if anchor_us is None
+                    else anchor_us + produced_us - push_stream.now_us()
+                )
+                if remaining_us <= lead_us:
+                    return
                 await asyncio.sleep((remaining_us - lead_us) / 1_000_000)
-
-        async def _leave_crossfade_to_source(item_media: PlayerMedia) -> None:
-            # the players get the lead they need first
-            while (
-                item_media.source_id
-                and self.player.mass.streams.audio.source_short_of_crossfade(
-                    item_media.source_id, item_media.queue_item_id
-                )
-                and (
-                    excess_us := _lead_us()
-                    - max(_FADE_BANK_MIN_LEAD_US, self._announcement_lead_us())
-                )
-                > 0
-            ):
-                await asyncio.sleep(min(_FADE_BANK_POLL_S, excess_us / 1_000_000))
 
         async def _produce_item_chunks(item_media: PlayerMedia) -> None:
             starts_item = item_media if self._item_starts else None
@@ -1337,6 +1322,10 @@ class SendspinPlaybackSession:
             completed = False
             try:
                 await self._load_item_streamdetails(item_media)
+                streamdetails = self._get_item_streamdetails(item_media)
+                realtime_since_us = (
+                    push_stream.now_us() if streamdetails and streamdetails.is_realtime else None
+                )
                 if starts_item is not None:
                     await _switch_to_item_format(item_media)
                 audio_source = (
@@ -1364,7 +1353,13 @@ class SendspinPlaybackSession:
                         )
                         starts_item = self._opening_item = None
                         await _queue_chunk(pending)
-                    await _leave_crossfade_to_source(item_media)
+                    if realtime_since_us is not None:
+                        await _play_out(
+                            max(
+                                _realtime_send_ahead_us(push_stream.now_us() - realtime_since_us),
+                                self._announcement_lead_us(),
+                            )
+                        )
                 completed = True
             except MusicAssistantError as err:
                 # an item that fails after another one keeps that one's audio playing
@@ -3019,6 +3014,18 @@ def later_item_sample_rate(sample_rate: int, session_sample_rate: int) -> int:
     :param session_sample_rate: The rate the session plays at now.
     """
     return max(sample_rate, session_sample_rate)
+
+
+def _realtime_send_ahead_us(streamed_us: int) -> int:
+    """
+    Return how far a session reads ahead of a just-in-time source it has streamed for a while.
+
+    :param streamed_us: How long the session has streamed the source.
+    """
+    ramp = min(streamed_us / _REALTIME_LEAD_RAMP_US, 1.0)
+    return _REALTIME_START_LEAD_US + int(
+        ramp * (_PRODUCER_BUFFER_LIMIT_US - _REALTIME_START_LEAD_US)
+    )
 
 
 def _session_pcm_formats(sample_rate: int) -> tuple[AudioFormat, SendspinAudioFormat]:
