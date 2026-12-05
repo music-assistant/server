@@ -238,7 +238,7 @@ class SnapcastSocketServer:
         """
         if not hasattr(obj, "to_dict"):
             return obj
-        token = IMAGE_PROXY_ID_RESOLVER.set(self.mass.metadata.compute_image_id)
+        token = IMAGE_PROXY_ID_RESOLVER.set(self.mass.metadata.get_image_proxy_id)  # type: ignore[arg-type]
         try:
             return obj.to_dict()
         finally:
