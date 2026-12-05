@@ -46,19 +46,23 @@ from .const import (
     ACTION_OVERWRITE_PRESET_4,
     ACTION_OVERWRITE_PRESET_5,
     ACTION_OVERWRITE_PRESET_6,
+    COMMAND_SETTLE_TIME,
     CONF_APP_KEY,
     IDLE_POLL_INTERVAL,
     INPUT_SOURCES,
     PLAYBACK_POLL_INTERVAL,
     PLAYER_ID_PREFIX,
     PRESET_IDS,
+    REMOTE_RESUME_DELAY,
+    REMOTE_SKIP_TIMEOUT,
+    SKIP_SETTLE_TIME,
     SOURCE_INVALID,
     SOURCE_STANDBY,
     UPNP_CONTROL_ENDPOINT,
     UPNP_PORT,
     PlayerOptionKeys,
 )
-from .helpers import extract_preset_id, source_id
+from .helpers import extract_preset_id, extract_skip_error, source_id
 
 if TYPE_CHECKING:
     from music_assistant.models.player import Player
@@ -90,6 +94,13 @@ class BoseSoundTouchPlayer(PlayerProtocol):
         self._listener_task: asyncio.Task[None] | None = None
 
         self._supported_player_options: set[PlayerOptionKeys] = set()
+        # source the speaker reports in now_playing (e.g. UPNP, BLUETOOTH, INVALID_SOURCE)
+        self._speaker_source: str | None = None
+        # monotonic time of the last command this provider sent to the speaker; state
+        # changes right after it are ours, not a press on the speaker's remote
+        self._last_command_at = 0.0
+        self._skip_forwarded_at = 0.0
+        self._remote_play_at = 0.0
 
     async def setup(self, info: Info) -> None:
         """Fetch the initial state of the speaker."""
@@ -211,7 +222,12 @@ class BoseSoundTouchPlayer(PlayerProtocol):
         self.update_state()
 
     async def play(self) -> None:
-        """Handle PLAY (resume) command on a native source."""
+        """Handle PLAY (resume) command."""
+        if self._streams_music_assistant() and (queue_id := self._queue_id()):
+            # the speaker resumes a paused stream with a Range request that a live stream
+            # can not answer, so let the queue start a new stream at the position instead
+            await self.mass.player_queues.resume(queue_id)
+            return
         await self._client.press_key(Key.PLAY)
         self._attr_playback_state = PlaybackState.PLAYING
         self.update_state()
@@ -219,12 +235,16 @@ class BoseSoundTouchPlayer(PlayerProtocol):
     async def play_media(self, media: PlayerMedia) -> None:
         """Play media."""
         async with self._update_lock:
+            self._last_command_at = time.monotonic()
             media.uri = await self.provider.mass.streams.resolve_stream_url(self.protocol_id, media)
             # clear any pending AVT state to avoid wedging on rapid play_media
             self.logger.debug("Starting to play %s.", media.title)
             await self.avt.stop()
             await self.avt.set_url(media)
             await self.avt.play()
+            # a slow start can outlast COMMAND_SETTLE_TIME, so the PLAY it causes must
+            # still count as our own and not as a press on the remote
+            self._last_command_at = time.monotonic()
             self._attr_current_media = media
             self._attr_elapsed_time = 0
             self._attr_elapsed_time_last_updated = time.time()
@@ -233,6 +253,15 @@ class BoseSoundTouchPlayer(PlayerProtocol):
 
     async def stop(self) -> None:
         """Stop command."""
+        self._last_command_at = time.monotonic()
+        if self._streams_music_assistant():
+            # the STOP key leaves the speaker in PAUSE_STATE on the old stream url, which
+            # routes the next play to an unpause of a stream that no longer exists; a UPnP
+            # Stop ends the stream so the next play starts a new one at the position
+            await self.avt.stop()
+            self._attr_playback_state = PlaybackState.IDLE
+            self.update_state()
+            return
         await self._client.press_key(Key.STOP)
 
     async def pause(self) -> None:
@@ -423,6 +452,8 @@ class BoseSoundTouchPlayer(PlayerProtocol):
             if not self._attr_available:
                 self._attr_available = True
                 self.update_state()
+            # updates pushed while we were disconnected are lost: catch up once
+            self.mass.create_task(self.poll())
 
         while True:
             try:
@@ -445,6 +476,9 @@ class BoseSoundTouchPlayer(PlayerProtocol):
 
     async def _handle_update_message(self, message: str) -> None:
         """Handle a single websocket notification message."""
+        if (skip_key := extract_skip_error(message)) is not None:
+            await self._handle_remote_skip(skip_key)
+            return
         # a physical preset button press maps to the configured Music Assistant media;
         # the bulk "presetsUpdated" notification (which lists all presets) is not a press
         if (
@@ -495,6 +529,63 @@ class BoseSoundTouchPlayer(PlayerProtocol):
             )
         except MusicAssistantError:
             self.logger.exception("Unable to play media for preset %s", preset_id)
+
+    async def _handle_remote_skip(self, skip_key: Key) -> None:
+        """Forward a NEXT/PREV press on the speaker's remote to the Music Assistant queue."""
+        if self._attr_active_source != self.protocol_id or (queue_id := self._queue_id()) is None:
+            # a native source is playing; its own skip failure is not ours to handle
+            return
+        self.logger.debug("Remote %s pressed on %s, forwarding to queue", skip_key, self.name)
+        self._skip_forwarded_at = self._last_command_at = time.monotonic()
+        try:
+            async with asyncio.timeout(REMOTE_SKIP_TIMEOUT):
+                if skip_key == Key.NEXT_TRACK:
+                    await self.mass.player_queues.next(queue_id)
+                else:
+                    await self.mass.player_queues.previous(queue_id)
+        except (MusicAssistantError, TimeoutError) as err:
+            self.logger.warning("Unable to forward remote %s on %s: %s", skip_key, self.name, err)
+
+    async def _resume_after_remote_play(self) -> None:
+        """Restart the queue stream after PLAY was pressed on the speaker's remote."""
+        if self._last_command_at > self._remote_play_at:
+            # a command of ours (e.g. a stream restart by the queue) already took over
+            return
+        async with self._update_lock:
+            try:
+                # a single press can flicker PAUSE/PLAY/PAUSE, so act on the settled state
+                await self._refresh_now_playing()
+            except (aiohttp.ClientError, TimeoutError, OSError) as err:
+                self.logger.debug("Failed to refresh state for %s: %s", self.name, err)
+                return
+        # publish the settled state, also when no restart follows (e.g. back on PAUSE)
+        self.update_state()
+        if (
+            self._attr_playback_state != PlaybackState.PLAYING
+            or not self._streams_music_assistant()
+            or (queue_id := self._queue_id()) is None
+        ):
+            return
+        self.logger.debug("Remote PLAY pressed on %s, restarting the queue stream", self.name)
+        self._last_command_at = time.monotonic()
+        try:
+            await self.mass.player_queues.resume(queue_id, fade_in=False)
+        except MusicAssistantError as err:
+            self.logger.warning("Unable to resume %s after remote PLAY: %s", self.name, err)
+
+    def _streams_music_assistant(self) -> bool:
+        """Return whether the speaker renders, or was stopped on, a Music Assistant stream."""
+        # a UPnP Stop leaves the speaker on INVALID_SOURCE while the queue still owns it
+        return self._attr_active_source == self.protocol_id and self._speaker_source in (
+            "UPNP",
+            SOURCE_INVALID,
+        )
+
+    def _queue_id(self) -> str | None:
+        """Return the id of the queue that feeds this speaker (None while unattached)."""
+        if (player := self.player) is None:
+            return None
+        return player.synced_to or player.player_id
 
     async def _refresh_volume(self) -> None:
         """Refresh volume state from the speaker."""
@@ -615,6 +706,15 @@ class BoseSoundTouchPlayer(PlayerProtocol):
         source = (
             now_playing.content_item.source if now_playing.content_item is not None else None
         ) or now_playing.source
+        if (
+            source == SOURCE_INVALID
+            and time.monotonic() - self._skip_forwarded_at < SKIP_SETTLE_TIME
+        ):
+            # a failed skip on the remote drops the speaker's source while the queue
+            # already starts the next track: not a stop
+            return
+        self._speaker_source = source
+        previous_state = self._attr_playback_state
         self._attr_powered = source != SOURCE_STANDBY
         if not self._attr_powered:
             self._attr_playback_state = PlaybackState.IDLE
@@ -646,6 +746,19 @@ class BoseSoundTouchPlayer(PlayerProtocol):
             # resuming a paused UPnP stream plays a few seconds and then stalls,
             # so let Music Assistant stop and restart the stream at the position instead
             self._attr_supported_features.discard(PlayerFeature.PAUSE)
+            if (
+                previous_state == PlaybackState.PAUSED
+                and self._attr_playback_state == PlaybackState.PLAYING
+                and time.monotonic() - self._last_command_at > COMMAND_SETTLE_TIME
+            ):
+                # PLAY on the speaker's own remote: the speaker can not resume the live
+                # stream itself (its Range request fails), so the queue restarts it
+                self._remote_play_at = time.monotonic()
+                self.mass.call_later(
+                    REMOTE_RESUME_DELAY,
+                    self._resume_after_remote_play,
+                    task_id=f"soundtouch_remote_resume_{self.protocol_id}",
+                )
             return
         self._attr_supported_features.add(PlayerFeature.PAUSE)
         if now_playing.content_item and now_playing.content_item.source:
