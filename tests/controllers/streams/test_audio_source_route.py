@@ -26,6 +26,7 @@ from music_assistant.controllers.players.audio_sources import (
 )
 from music_assistant.controllers.players.state_updates import PLAYER_UPDATE_DEBOUNCE
 from music_assistant.controllers.streams import StreamsController
+from music_assistant.controllers.streams.constants import PacingProfile, output_pacing_args
 from music_assistant.helpers.audio import calculate_content_length
 from music_assistant.models.media_capabilities import AudioSourceRefusedError
 from music_assistant.models.player import PlayerMedia
@@ -278,6 +279,43 @@ async def test_http_output_is_registered_to_the_source_session(
     )
 
 
+@pytest.mark.parametrize("head_start", [1, 0])
+async def test_a_player_that_needs_a_head_start_gets_the_live_source_with_one(
+    monkeypatch: pytest.MonkeyPatch, head_start: float
+) -> None:
+    """The head start goes on the source's PCM, before it is passed through; 0 leaves it be."""
+    session = _session()
+    ctrl, provider, player, _store = _controller(session)
+    ctrl.audio = MagicMock()
+    pcm_format = AudioFormat(content_type=ContentType.PCM_S16LE, sample_rate=44100, bit_depth=16)
+    output_format = AudioFormat(content_type=ContentType.WAV, sample_rate=44100, bit_depth=16)
+    ctrl.audio.select_pcm_format = AsyncMock(return_value=pcm_format)
+    ctrl.audio.get_output_format = AsyncMock(return_value=output_format)
+    ctrl.audio.get_audio_source_stream.return_value = "audio-input"
+    ctrl.audio.get_player_output_plan.return_value = SimpleNamespace(filter_params=[])
+    player.requires_content_length = False
+    player.live_stream_head_start.return_value = head_start
+    response = SimpleNamespace(prepare=AsyncMock(), content_type=None, content_length=None)
+    monkeypatch.setattr(web, "StreamResponse", MagicMock(return_value=response))
+    with_head_start = MagicMock(return_value="head-started")
+    passthrough = MagicMock(return_value="wav")
+    module = "music_assistant.controllers.streams.controller"
+    monkeypatch.setattr(f"{module}.audio_source_head_start", with_head_start)
+    monkeypatch.setattr(f"{module}._wav_passthrough_stream", passthrough)
+
+    await ctrl._prepare_audio_source_stream(
+        SimpleNamespace(match_info={"fmt": "wav"}), player, session, MagicMock(), provider, "tok-1"
+    )
+
+    player.live_stream_head_start.assert_called_once_with(ContentType.WAV)
+    if head_start:
+        with_head_start.assert_called_once_with("audio-input", pcm_format, head_start)
+        passthrough.assert_called_once_with("head-started", output_format)
+    else:
+        with_head_start.assert_not_called()
+        passthrough.assert_called_once_with("audio-input", output_format)
+
+
 @pytest.mark.parametrize("requires_content_length", [True, False])
 async def test_a_live_source_declares_a_length_to_a_player_that_needs_one(
     monkeypatch: pytest.MonkeyPatch, requires_content_length: bool
@@ -304,6 +342,32 @@ async def test_a_live_source_declares_a_length_to_a_player_that_needs_one(
 
     never_reached = calculate_content_length(output_format, 12 * 3600)
     assert response.content_length == (never_reached if requires_content_length else None)
+
+
+async def test_the_encode_of_a_live_source_is_paced_for_low_latency(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The encode of a live source reads no further ahead than the low latency pacing allows."""
+    session = _session()
+    ctrl, provider, player, _store = _controller(session)
+    ctrl.audio = MagicMock()
+    output_format = AudioFormat(content_type=ContentType.FLAC, sample_rate=48000, bit_depth=24)
+    ctrl.audio.select_pcm_format = AsyncMock(return_value=output_format)
+    ctrl.audio.get_output_format = AsyncMock(return_value=output_format)
+    ctrl.audio.get_player_output_plan.return_value = SimpleNamespace(filter_params=[])
+    player.requires_content_length = False
+    response = SimpleNamespace(prepare=AsyncMock(), content_type=None, content_length=None)
+    monkeypatch.setattr(web, "StreamResponse", MagicMock(return_value=response))
+    encode = MagicMock(return_value="encoded-audio")
+    monkeypatch.setattr("music_assistant.controllers.streams.controller.get_ffmpeg_stream", encode)
+
+    await ctrl._prepare_audio_source_stream(
+        SimpleNamespace(match_info={"fmt": "flac"}), player, session, MagicMock(), provider, "tok-1"
+    )
+
+    assert encode.call_args.kwargs["extra_input_args"] == output_pacing_args(
+        PacingProfile.LOW_LATENCY
+    )
 
 
 def test_a_direct_pcm_request_from_a_superseded_session_is_refused() -> None:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import cmath
+import logging
 import math
 from collections.abc import AsyncGenerator, Sequence
 from copy import deepcopy
@@ -65,6 +66,7 @@ from music_assistant.controllers.streams.audio_processing import (
 )
 from music_assistant.controllers.streams.controller import StreamsController
 from music_assistant.helpers.dsp import ComplexFilter
+from music_assistant.models.player_protocol import PlayableFormat
 from tests.common import MockProtocol, MockProvider, attach_mock, mock_player_mass
 
 
@@ -1478,7 +1480,7 @@ async def test_output_format_prefers_rendering_player_channels() -> None:
     _player, protocol = attach_mock(
         MockProvider("audio", mass=mass), "child-1", role=ProtocolRole.AUDIO, player=player
     )
-    protocol._attr_supported_sample_rates = [(48000, 24)]
+    protocol.declared_sample_rates = [(48000, 24)]
     mass.config.get_protocol_value.side_effect = lambda protocol_id, _key, default: {
         "child-1": "left",
         "native-1": "stereo",
@@ -1494,8 +1496,36 @@ def _hires_capable_audio() -> tuple[StreamsAudio, MockProtocol]:
     """Return a StreamsAudio and the protocol of a player that can take 96 kHz / 24 bit."""
     mass = mock_player_mass()
     _player, protocol = attach_mock(MockProvider("test", mass=mass), "protocol-1")
-    protocol._attr_supported_sample_rates = [(96000, 24)]
+    protocol.declared_sample_rates = [(96000, 24)]
     return StreamsAudio(cast("Any", mass)), protocol
+
+
+@pytest.mark.parametrize(("codec", "expected"), [("wav", 16), ("flac", 24)])
+@pytest.mark.asyncio
+async def test_output_format_takes_the_bit_depth_the_player_plays_the_codec_in(
+    codec: str, expected: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A 24 bit source goes out in the most bits the player takes in that codec."""
+    mass = mock_player_mass()
+    _player, protocol = attach_mock(MockProvider("test", mass=mass), "protocol-1")
+    protocol.declared_sample_rates = [(48000, 16), (48000, 24)]
+    monkeypatch.setattr(
+        type(protocol),
+        "playable_formats",
+        property(
+            lambda _self: [
+                PlayableFormat(ContentType.WAV, (48000,), (16,)),
+                PlayableFormat(ContentType.FLAC, (48000,), (16, 24)),
+            ]
+        ),
+    )
+    audio = StreamsAudio(cast("Any", mass))
+
+    fmt = await audio.get_output_format(
+        codec, protocol, 48000, 24, MediaType.TRACK, source_bit_depth=24
+    )
+
+    assert (fmt.sample_rate, fmt.bit_depth) == (48000, expected)
 
 
 @pytest.mark.parametrize(
@@ -1526,14 +1556,12 @@ async def test_output_format_defaults_non_track_media_to_16_bit() -> None:
     assert fmt.bit_depth == 16
 
 
-@pytest.mark.parametrize(
-    "media_type", [MediaType.TRACK, MediaType.AUDIO_SOURCE, MediaType.FLOW_STREAM]
-)
+@pytest.mark.parametrize("media_type", [MediaType.AUDIO_SOURCE, MediaType.FLOW_STREAM])
 @pytest.mark.asyncio
 async def test_output_format_ignores_source_depth_for_full_range_media(
     media_type: MediaType,
 ) -> None:
-    """Tracks and flow streams keep the full player depth whatever the source says."""
+    """Live sources and flow streams keep the full player depth whatever the source says."""
     audio, player = _hires_capable_audio()
 
     fmt = await audio.get_output_format("flac", player, 96000, 32, media_type, source_bit_depth=16)
@@ -1557,6 +1585,93 @@ async def test_single_stream_handler_uses_declared_source_bit_depth(
         await controller.serve_queue_item_stream(request)
 
     assert controller.audio.get_output_format.call_args.kwargs["source_bit_depth"] == 16
+
+
+@pytest.mark.parametrize(
+    ("audio_format", "decoded_audio_format", "content_bit_depth", "player_bit_depth", "expected"),
+    [
+        pytest.param(_format(ContentType.FLAC, 44100, 16), None, 32, 24, 16, id="16-bit-processed"),
+        # a lossy source its provider hands over as 32 bit PCM, and processing on top
+        pytest.param(
+            _format(ContentType.OGG, 44100, 16),
+            _format(ContentType.PCM_S32LE, 44100, 32),
+            32,
+            24,
+            16,
+            id="lossy-processed",
+        ),
+        pytest.param(_format(ContentType.FLAC, 96000, 24), None, 32, 24, 24, id="24-bit-processed"),
+        pytest.param(_format(ContentType.FLAC, 96000, 24), None, 32, 16, 16, id="16-bit-player"),
+        pytest.param(
+            _format(ContentType.FLAC, 44100, 16), None, 16, 24, 16, id="16-bit-unprocessed"
+        ),
+        # DSD is probed as 8 bit and decodes to more
+        pytest.param(_format(ContentType.DSF, 88200, 8), None, 32, 24, 24, id="dsd"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_single_stream_sends_no_more_bits_than_the_source_has(
+    monkeypatch: pytest.MonkeyPatch,
+    audio_format: AudioFormat,
+    decoded_audio_format: AudioFormat | None,
+    content_bit_depth: int,
+    player_bit_depth: int,
+    expected: int,
+) -> None:
+    """A player gets the bits of the source, also when processing works on it in float."""
+    controller, request, _ = _native_stream_handler_context(monkeypatch)
+    streamdetails = controller.mass.player_queues.get_item.return_value.streamdetails
+    streamdetails.audio_format = audio_format
+    streamdetails.decoded_audio_format = decoded_audio_format
+    controller.audio.select_pcm_format.return_value = _format(
+        ContentType.from_bit_depth(content_bit_depth), 48000, content_bit_depth
+    )
+    audio, protocol = _hires_capable_audio()
+    protocol.declared_sample_rates = [(48000, player_bit_depth)]
+    picked: list[AudioFormat] = []
+
+    async def _get_output_format(**kwargs: Any) -> AudioFormat:
+        picked.append(await audio.get_output_format(**{**kwargs, "player": protocol}))
+        return picked[-1]
+
+    controller.audio.get_output_format = _get_output_format
+    with pytest.raises(_OutputPlanRequested):
+        await controller.serve_queue_item_stream(request)
+
+    assert picked[0].bit_depth == expected
+
+
+class _FlowStreamRequested(Exception):
+    """Signal that a flow stream handler asked for the audio of its flow."""
+
+
+@pytest.mark.parametrize(("start_bit_depth", "output_bit_depth"), [(16, 16), (24, 24)])
+@pytest.mark.asyncio
+async def test_processed_flow_stream_carries_the_bits_of_its_first_item(
+    monkeypatch: pytest.MonkeyPatch,
+    start_bit_depth: int,
+    output_bit_depth: int,
+) -> None:
+    """A processed flow carries the bits of its first item."""
+    controller, request, _ = _native_stream_handler_context(monkeypatch)
+    streamdetails = controller.mass.player_queues.get_item.return_value.streamdetails
+    streamdetails.audio_format = _format(ContentType.FLAC, 48000, start_bit_depth)
+    audio, protocol = _hires_capable_audio()
+    protocol.declared_sample_rates = [(48000, 24)]
+    picked: list[AudioFormat] = []
+
+    async def _get_output_format(**kwargs: Any) -> AudioFormat:
+        picked.append(await audio.get_output_format(**{**kwargs, "player": protocol}))
+        return picked[-1]
+
+    controller.audio.get_output_format = _get_output_format
+    controller.audio.get_player_output_plan.side_effect = None
+    controller.audio.get_player_output_plan.return_value = SimpleNamespace(filter_params=[])
+    controller.audio.get_queue_flow_stream = MagicMock(side_effect=_FlowStreamRequested)
+    with pytest.raises(_FlowStreamRequested):
+        await controller.serve_queue_flow_stream(request)
+
+    assert [output_format.bit_depth for output_format in picked] == [output_bit_depth]
 
 
 @pytest.mark.asyncio
@@ -1643,6 +1758,40 @@ async def test_item_stream_handler_keeps_an_item_whose_provider_backs_off(
     assert queue_item.available is available
 
 
+@pytest.mark.parametrize(
+    ("method", "error", "level"),
+    [
+        ("HEAD", MediaNotFoundError("gone"), logging.DEBUG),
+        ("GET", RetriesExhausted("Not retrying, asked to wait 3600 seconds"), logging.WARNING),
+        ("GET", MediaNotFoundError("gone"), logging.ERROR),
+    ],
+    ids=["probe", "transient_on_get", "failure_on_get"],
+)
+@pytest.mark.asyncio
+async def test_item_stream_handler_logs_an_error_only_for_a_real_failure_on_a_get(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    method: str,
+    error: MusicAssistantError,
+    level: int,
+) -> None:
+    """A failed streamdetails lookup on a probe or with a transient error logs no error."""
+    controller, request, _ = _native_stream_handler_context(monkeypatch)
+    controller.logger = logging.getLogger("test.streams.item_stream_handler")
+    request.method = method
+    controller.mass.player_queues.get_item.return_value.streamdetails = None
+    controller.audio.get_stream_details = AsyncMock(side_effect=error)
+
+    with (
+        caplog.at_level(logging.DEBUG, logger=controller.logger.name),
+        pytest.raises(web.HTTPNotFound),
+    ):
+        await controller.serve_queue_item_stream(request)
+
+    logged = [r for r in caplog.records if "Failed to get streamdetails" in r.message]
+    assert [r.levelno for r in logged] == [level]
+
+
 @pytest.mark.asyncio
 async def test_flow_stream_handler_refuses_a_session_that_streamed_to_its_end(
     monkeypatch: pytest.MonkeyPatch,
@@ -1691,6 +1840,7 @@ def test_flow_get_stream_continues_a_repeat_call_at_the_current_item(
     controller.mass.player_queues.queue_data.return_value.flow_mode_stream_log = [
         PlayLogEntry("item-1")
     ]
+    controller.mass.players.get_output_protocol.return_value.flow_mode = True
 
     controller.get_stream(
         PlayerMedia(
@@ -1701,7 +1851,7 @@ def test_flow_get_stream_continues_a_repeat_call_at_the_current_item(
             queue_session_id="session-1",
         ),
         _format(ContentType.PCM_F32LE, 48000, 32),
-        force_flow_mode=True,
+        player_id="protocol-1",
     )
 
     controller.mass.player_queues.get_item.assert_called_once_with("queue-1", "item-2")
@@ -1906,6 +2056,54 @@ async def test_duplicate_flow_producer_does_not_interleave_the_play_log() -> Non
 
     await first.aclose()
     await second.aclose()
+
+
+@pytest.mark.parametrize(
+    ("second_finished_an_item", "first_still_runs", "hands_back"),
+    [(False, True, True), (True, True, False), (False, False, False)],
+    ids=["probe", "reconnect_that_played", "reconnect_after_first_ended"],
+)
+@pytest.mark.asyncio
+async def test_dropped_second_flow_producer_hands_back_the_play_log(
+    second_finished_an_item: bool, first_still_runs: bool, hands_back: bool
+) -> None:
+    """A second flow request that only probed the url hands the play log back when it drops."""
+    audio, mass, queue, _ = _consumer_flow_context()
+    items = {item_id: _flow_queue_item(item_id) for item_id in ("item-1", "item-2", "item-3")}
+
+    async def _load_next(_queue_id: str, current_id: str) -> Any:
+        if current_id == "item-1":
+            return items["item-2"]
+        if current_id == "item-2":
+            return items["item-3"]
+        raise QueueEmpty
+
+    mass.player_queues.load_next_queue_item = _load_next
+    queue_data = mass.player_queues.queue_data.return_value
+    pcm_format = _format(ContentType.PCM_F32LE, 48000, 32)
+
+    first = audio.get_queue_flow_stream(queue, items["item-1"], pcm_format, session_id="session-1")
+    await anext(first)
+    first_log = queue_data.flow_mode_stream_log
+
+    # a second connection opens the same url and drops again
+    second = audio.get_queue_flow_stream(queue, items["item-1"], pcm_format, session_id="session-1")
+    await anext(second)
+    if second_finished_an_item:
+        await anext(second)
+    second_log = queue_data.flow_mode_stream_log
+    if not first_still_runs:
+        await first.aclose()
+    await second.aclose()
+
+    if hands_back:
+        assert queue_data.flow_mode_stream_log is first_log
+        await anext(first)
+        assert [entry.queue_item_id for entry in first_log] == ["item-1", "item-2"]
+    else:
+        assert queue_data.flow_mode_stream_log is second_log
+
+    await first.aclose()
 
 
 @pytest.mark.parametrize("produces_audio", [True, False], ids=["audio", "no_audio"])
@@ -3148,7 +3346,6 @@ def _native_stream_handler_context(
     controller._log_request = MagicMock()
     controller._update_audio_processing_context = MagicMock()
     controller._active_output_streams = 0
-    controller._flow_mode_owners = {}
     controller._boundary_mix_owners = {}
 
     response = MagicMock()

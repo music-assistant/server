@@ -1877,6 +1877,19 @@ on, on both.
   natively, and a client that sends an announcement.
 - Proven by: `test_announcements.py::test_an_announcement_to_a_leader_plays_on_the_leader_alone`
 
+### GROUP-74 · An announcement to a member of a fixed group lets the group play on without it
+
+Downstairs is a group with a fixed member list, Kitchen, Office and Den, and plays: a sync group led
+by Kitchen, or a universal group. An announcement to Office takes Office out of the playback of
+Downstairs for the clip, while Kitchen and Den play on. Office returns to Downstairs after the clip,
+also when the clip fails. Downstairs plays all along.
+
+- End-to-end: **possible with** three speakers that group on their own protocol and do not announce
+  natively, and a client that sends an announcement.
+- Proven by:
+  - `test_announcements.py::test_an_announcement_to_a_member_of_a_fixed_group_leaves_the_group_playing`
+  - `test_announcements.py::test_a_member_of_a_fixed_group_returns_to_it_after_an_announcement_that_failed`
+
 ### GROUP-35 · A play, a next, a previous or a seek on a group that plays already switches no member on
 
 Downstairs plays on Kitchen and Office: Den's plug refused to switch on when it started, and
@@ -1923,10 +1936,10 @@ to switch on, and Den is a member again once it has stopped (GROUP-25).
 
 ### GROUP-38 · A group that only reads as playing is started on all its members
 
-Downstairs plays on Kitchen and Office, without Den, whose plug works again. Kitchen and Office
-play the track out, or Kitchen plays something of its own instead: Downstairs still reads as
-playing while its queue does not play. A resume of its queue switches Den's plug on, and
-Downstairs plays on all three once Den has started up.
+Downstairs plays on Kitchen and Office, without Den, whose plug works again. Kitchen plays
+something of its own instead, or, for a sync group, Kitchen and Office play the track out:
+Downstairs still reads as playing while its queue does not play. A resume of its queue switches
+Den's plug on, and Downstairs plays on all three once Den has started up.
 
 - End-to-end: **possible with** a power control the lab can switch and can make refuse.
 - Proven by: `test_group_power_on.py::test_a_resume_of_a_group_that_still_reads_as_playing_waits_for_its_members`
@@ -2085,19 +2098,20 @@ Den are free again. With fake power control, Downstairs is still on after the st
 and Den. A play on Downstairs plays on from where the music stopped.
 
 - End-to-end: **possible with** three speakers that group on a protocol without a hand-over of the
-  playing leader, such as Sonos.
+  playing leader, such as Sonos in a track the speakers do not get as a file.
 - Proven by:
   - `test_group_stop.py::test_a_sync_group_that_is_stopped_between_two_leaders_stays_silent`
   - `test_group_stop.py::test_a_powered_sync_group_that_is_stopped_between_two_leaders_stays_on_and_silent`
   - `test_group_stop.py::test_a_sync_group_stopped_between_two_leaders_plays_on_from_there_when_it_is_played`
 
-### GROUP-69 · A group whose music just ended lets its members go when it is stopped
+### GROUP-69 · A group whose speakers just stopped lets them go when it is stopped
 
-Downstairs, a sync group or a universal group of Kitchen and Office, plays its music to the end and
-holds its members for 10 s more. When Downstairs or Office is stopped in that time, or Downstairs
-is ungrouped, Kitchen and Office are free at once. Music that is played on Office in that time
-starts at once when Downstairs is a sync group with a fixed member list: Downstairs lets Office go
-first.
+Downstairs, a sync group or a universal group of Kitchen and Office, is idle as soon as both have
+stopped playing it, and holds them for 10 s more: a sync group once its music has ended, a
+universal group while its stream still runs. When Downstairs or Office is stopped in that time, or
+Downstairs is ungrouped, Kitchen and Office are free at once. Music that is played on Office in
+that time starts at once when Downstairs is a sync group with a fixed member list: Downstairs lets
+Office go first.
 
 - End-to-end: **yes**. Two virtual Squeezelite players.
 - Proven by:
@@ -2756,11 +2770,16 @@ stops it again: the player stays paused, and a play after that plays the track o
 The Kitchen speaker is paused 5 s into a track of its queue, which it plays as one flow stream or
 track by track. Whether the stopped speaker reports no stream anymore, or still names the stream
 it stopped and reports its start as its position, the queue stays on that track at 5 s, and play
-plays it on from there.
+plays it on from there. A Voice PE paused 5 s into the second track of its flow stream plays over
+Sendspin and reports over its Home Assistant media player, which flickers to playing at 0 s after
+the pause timeout: the queue stays on the second track at 5 s, and play plays it on from there.
 
 - End-to-end: **possible with** a check of the lab that reads the queue of its paused Sendspin
-  player, in flow mode and track by track.
-- Proven by: `test_queue_paused_by_a_stop.py::test_a_queue_paused_with_a_stop_keeps_its_position`
+  player, in flow mode and track by track; **not possible** for the Voice PE, as the lab has no
+  Home Assistant media player.
+- Proven by:
+  - `test_queue_paused_by_a_stop.py::test_a_queue_paused_with_a_stop_keeps_its_position`
+  - `test_queue_paused_by_a_stop.py::test_a_flow_queue_stopped_in_its_second_track_resumes_that_track`
 
 ### PAUSE-19 · A stop, a clear, other music or an announcement ends the pause of a player that can not pause
 
@@ -2819,6 +2838,18 @@ and shows as paused as a speaker without a pause of its own does; play plays the
   - `tests/providers/sonos/test_player.py::test_a_speaker_stops_on_a_pause_it_could_not_resume`
   - `tests/providers/dlna/test_lifecycle.py::test_a_renderer_set_to_stop_for_a_pause_stops_on_a_pause`
   - `tests/providers/musiccast/test_player.py::test_a_zone_that_plays_from_music_assistant_stops_on_a_pause`
+
+### PAUSE-23 · A playing player stays playing through an announcement until its music is back
+
+A speaker plays a track of its queue with a sleep timer to the end of the track, and an
+announcement plays on it. The speaker takes a second and a half to start the music again after the
+clip. The player and its queue stay playing all along: clients never see them go idle, not for the
+clip and not while the music starts again, and the sleep timer stays set.
+
+- End-to-end: **possible with** a player of the lab that plays an announcement while it plays a
+  track of its queue.
+- Proven by:
+  `test_announcements.py::test_a_player_stays_playing_while_its_music_starts_again_after_an_announcement`
 
 ## A live source that pauses
 

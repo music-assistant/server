@@ -43,7 +43,7 @@ if TYPE_CHECKING:
     from music_assistant_models.config_entries import PlayerConfig
     from music_assistant_models.enums import PlayerFeature, ProtocolRole, SourceControl
     from music_assistant_models.media_items import AudioSource
-    from music_assistant_models.player import OutputProtocol
+    from music_assistant_models.player import OutputProtocol, PlayerSource
     from music_assistant_models.player_queue import PlayerQueue
 
     from music_assistant.models.media_capabilities import AudioSourceMixin, SourceControlValue
@@ -604,7 +604,7 @@ class _PlayerControllerBase(CoreController):
         """
         Return the player that owns the given player's playback.
 
-        That is its sync leader, or the group player capturing that leader.
+        That is its sync leader, or the group player that holds that leader or the player.
         A player that is not synced or grouped owns its own playback.
 
         :param player: The player to resolve the playback owner for.
@@ -613,8 +613,10 @@ class _PlayerControllerBase(CoreController):
         if owner.synced_to and (sync_leader := self.get_player(owner.synced_to)):
             owner = sync_leader
         # a captured sync leader hands its playback on to its group, whose lock has
-        # to be taken first (see get_group_and_player_lock)
-        if owner.active_group and (group := self.get_player(owner.active_group)):
+        # to be taken first (see get_group_and_player_lock). Around a leader switch the
+        # new leader reports that group a moment later than its members do
+        group_id = owner.active_group or player.active_group
+        if group_id and (group := self.get_player(group_id)):
             owner = group
         return owner
 
@@ -768,6 +770,7 @@ class _PlayerControllerBase(CoreController):
         ) -> None: ...
         # output selection
         def schedule_active_output_protocol_clear(self, player: Player) -> None: ...
+        def get_playback_protocol(self, player: Player) -> PlayerProtocol | None: ...
         def _get_transport_protocol(self, player: Player) -> PlayerProtocol: ...
         def _check_external_source_takeover(self, player: Player) -> None: ...
         async def _activate_output_protocol(
@@ -798,6 +801,9 @@ class _PlayerControllerBase(CoreController):
         ) -> None: ...
         # sources
         async def select_source(self, player_id: str, source: str | None) -> None: ...
+        def get_audio_source_name(
+            self, source: AudioSource | PlayerSource, player_id: str | None = None
+        ) -> str: ...
         def _get_active_audio_source(
             self, player: Player
         ) -> tuple[AudioSource, AudioSourceMixin] | None: ...

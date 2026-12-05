@@ -1,27 +1,30 @@
 """
-A track served to a player as a file.
+A track, podcast episode or audiobook served to a player as a file.
 
 Some players are built around files: they want the length of a track up front, and they
 pause, resume and seek by asking for a part of the file. For such a player a track becomes
 a WAV or an MP3 file with a declared length. The file is virtual: every part is encoded
 while it is sent, and only the start of the file is kept in memory. A track that is mixed
-with its neighbours also keeps the audio of those mixes, see `MixedTrack`.
+with its neighbours also keeps the audio of those mixes, see `MixedTrack`. A podcast
+episode and an audiobook are served the same way.
 """
 
 from __future__ import annotations
 
 import asyncio
 import re
+import time
 from copy import copy
-from typing import TYPE_CHECKING, Final, NamedTuple
+from typing import TYPE_CHECKING, Final, NamedTuple, Protocol
 
-from music_assistant_models.enums import ContentType
+from music_assistant_models.enums import ContentType, MediaType
 
-from music_assistant.controllers.streams.constants import REALTIME_BURST
-from music_assistant.helpers.audio import create_streaming_wave_header
+from music_assistant.helpers.audio import WAVE_HEADER_SIZE, create_streaming_wave_header
 from music_assistant.helpers.ffmpeg import DEFAULT_MP3_BIT_RATE
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
+
     from aiohttp import web
     from music_assistant_models.media_items import AudioFormat
     from music_assistant_models.queue_item import QueueItem
@@ -32,12 +35,15 @@ if TYPE_CHECKING:
 # before they resume or seek, and mostly drop that request.
 HEAD_SIZE: Final[int] = 1024 * 1024
 
-# Seconds of audio a file hands over ahead of playback, and how much of that one encode
-# gets: the burst of any other stream. Every part a player asks for is paced like any
-# other stream, so a player that seeks often ends up at playback speed. See the usage
-# policy.
-HEAD_START_PER_FILE: Final[int] = 30
-HEAD_START_PER_ENCODE: Final[int] = REALTIME_BURST
+# How fast the allowance of a file grows, in seconds of audio per second since its first
+# request. A file sends audio it never sent before no further ahead than its allowance, its
+# head start plus this rate times those seconds, and audio it sent before as fast as the
+# player takes it. An encode goes out at playback speed after its burst, so a tenth of a
+# second of credit builds per second of listening, for the next request that needs audio
+# the file never sent: a seek forward after a minute finds six seconds. However a player
+# asks for its parts, a file can never be pulled faster than (its length - its head start)
+# / 1.1. See the usage policy.
+ALLOWANCE_RATE: Final[float] = 1.1
 
 # Seconds an encode starts before the part it is asked for. Filters in the chain (DSP, a
 # resampler) need that audio to settle, so the part comes out as it would in one pass. An
@@ -46,6 +52,12 @@ RUN_IN_SECONDS: Final[int] = 1
 
 # The codecs a file can have: their size is known before the audio is encoded.
 FILE_CODECS: Final = (ContentType.WAV, ContentType.MP3)
+
+# The kinds of media a file can hold: those that have an end.
+FILE_MEDIA_TYPES: Final = (MediaType.TRACK, MediaType.PODCAST_EPISODE, MediaType.AUDIOBOOK)
+
+# The most audio a WAV file holds, in bytes: its header counts its size in 32 bits.
+WAV_MAX_DATA_SIZE: Final[int] = 0xFFFFFFFF - (WAVE_HEADER_SIZE - 8)
 
 # An MP3 file is a row of frames at a constant bit rate, without a tag or a Xing header in
 # front of them. Without the bit reservoir no frame holds audio of another one, so a part
@@ -63,18 +75,40 @@ _MP3_FRAME_SLOTS: Final[int] = 144 * DEFAULT_MP3_BIT_RATE * 1000
 # 44.1 kHz and every 0.12 seconds (4800 bytes) at 48 kHz.
 MP3_BLOCK_FRAMES: Final[dict[int, int]] = {44100: 49, 48000: 5}
 
+# The bit rates in kbit/s and the sample rates a frame of an MP3 can have, each at the
+# number its header names it with.
+_MP3_BIT_RATES: Final = (0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320)
+_MP3_SAMPLE_RATES: Final = (44100, 48000, 32000)
+
 # The last bytes of an MP3 file, where a renderer looks for an ID3v1 tag.
 ID3V1_TAG_SIZE: Final[int] = 128
 
-# The track that plays and its neighbours.
+# Seconds a file declares on top of the length its source reports to a fraction of a second.
+# A source can decode to a little more audio than that: ffmpeg reports the length in
+# hundredths of a second, and what it decodes was measured up to 5 ms longer.
+PRECISE_LENGTH_MARGIN: Final[float] = 0.1
+
+# The most silence a file is filled up with, in seconds. Ending a file early costs a player
+# that needs its files complete the audio it still holds, which is about that much, so a file
+# that misses less is filled up. One that misses more ends where its audio does: its item
+# lists far more than the audio that plays has, as a preview of a track does.
+MAX_FILL_SECONDS: Final[int] = 10
+
+# The streams a player keeps of each kind (files, HLS streams, live HLS streams): the track
+# that plays and its neighbours.
 MAX_FILES_PER_PLAYER: Final[int] = 3
 
-# The track that plays and the one after it: the files that keep the audio of their mixes.
+# The track that plays and the one after it: the files and HLS streams that keep the audio of
+# their mixes.
 MAX_MIXED_FILES_PER_PLAYER: Final[int] = 2
 
 # Seconds a player gets to hang up, or to ask for another part, after the start of a file
 # was sent to it from memory.
 PROBE_GRACE: Final[float] = 0.3
+
+# Seconds the first request for the audio of a podcast episode waits for its source to
+# tell how long that audio is. A source that takes longer leaves the episode a stream.
+SOURCE_LENGTH_WAIT: Final[float] = 5.0
 
 _RANGE_HEADER: Final = re.compile(r"bytes=(\d*)-(\d*)")
 
@@ -102,9 +136,11 @@ def declared_frames(queue_item: QueueItem, sample_rate: int) -> int:
     """
     Return the length a file declares for a queue item, in frames.
 
-    Exact once the whole item has been decoded, else the item's duration plus one second:
-    durations are whole seconds, and a file that is declared too long only ends early
-    while one that is declared too short cuts music.
+    Exact once the whole item has been decoded. Else the length its source reports to a
+    fraction of a second plus a small margin, unless the item's duration or the one in its
+    stream details says there is more. Else the longest of the three plus one second: a
+    file that is declared too long only ends early while one that is declared too short
+    cuts music.
 
     :param queue_item: The queue item, with its stream details resolved.
     :param sample_rate: Sample rate of the file.
@@ -113,10 +149,64 @@ def declared_frames(queue_item: QueueItem, sample_rate: int) -> int:
     assert streamdetails is not None
     assert queue_item.duration is not None
     buffer = streamdetails.buffer
-    seconds: float = queue_item.duration + 1
+    seconds: float
     if buffer is not None and buffer.eof and not buffer.has_error:
         seconds = buffer.first_buffered_chunk + buffer.duration_available
+    else:
+        # the item can list a shorter duration than the audio that plays has
+        source_duration = buffer.source_duration if buffer is not None else None
+        longest = max(queue_item.duration, streamdetails.duration or 0, source_duration or 0)
+        # only the source reports the length of the audio that plays; the other two can be
+        # those of another version of the song. With a fraction it is precise, and it stands
+        # when neither of them is longer than rounding it to the nearest second explains
+        if source_duration and source_duration % 1 and source_duration >= longest - 0.5:
+            seconds = source_duration + PRECISE_LENGTH_MARGIN
+        else:
+            seconds = longest + 1
     return max(round((seconds - int(streamdetails.seek_position)) * sample_rate), 0)
+
+
+def source_length_is_known(queue_item: QueueItem) -> bool:
+    """
+    Return whether the source of a queue item has told how long its audio is.
+
+    It has once it was read to its end, or once it reported a length: one its provider
+    gave, one an earlier stream measured, or one ffmpeg read from it, be it an estimate.
+
+    :param queue_item: The queue item.
+    """
+    streamdetails = queue_item.streamdetails
+    buffer = streamdetails.buffer if streamdetails is not None else None
+    return buffer is not None and bool(
+        (buffer.eof and not buffer.has_error) or buffer.source_duration or buffer.source_length_read
+    )
+
+
+def source_length_is_pending(queue_item: QueueItem) -> bool:
+    """
+    Return whether the source of a queue item can still tell how long its audio is.
+
+    It can until it was opened: a source that delivers audio has told its length, or has
+    none to tell.
+
+    :param queue_item: The queue item.
+    """
+    streamdetails = queue_item.streamdetails
+    buffer = streamdetails.buffer if streamdetails is not None else None
+    return not source_length_is_known(queue_item) and (buffer is None or not buffer.ready.is_set())
+
+
+def fits_in_file(frames: int, output_format: AudioFormat) -> bool:
+    """
+    Return whether a file of a format can hold an amount of audio.
+
+    :param frames: Length of the audio in frames.
+    :param output_format: Format of the file.
+    """
+    if output_format.content_type != ContentType.WAV:
+        return True
+    data_size = frames * output_format.channels * (output_format.bit_depth // 8)
+    return data_size <= WAV_MAX_DATA_SIZE
 
 
 def mp3_frame_count(samples: int) -> int:
@@ -154,6 +244,32 @@ def mp3_frame_at(offset: int, sample_rate: int) -> int:
     return (offset * sample_rate + fraction) // _MP3_FRAME_SLOTS
 
 
+def mp3_silent_frame(frame: int, sample_rate: int, channels: int) -> bytes:
+    """
+    Return a frame of an MP3 file that holds silence.
+
+    :param frame: Number of the frame, 0 for the first.
+    :param sample_rate: Sample rate of the file.
+    :param channels: Number of channels of the file.
+    """
+    size = mp3_frame_offset(frame + 1, sample_rate) - mp3_frame_offset(frame, sample_rate)
+    padded = size - _MP3_FRAME_SLOTS // sample_rate
+    header = bytes(
+        (
+            # MPEG-1 layer 3 without a checksum
+            0xFF,
+            0xFB,
+            _MP3_BIT_RATES.index(DEFAULT_MP3_BIT_RATE) << 4
+            | _MP3_SAMPLE_RATES.index(sample_rate) << 2
+            | padded << 1,
+            # mono or joint stereo, marked as the encoder marks its own frames of silence
+            0xC4 if channels == 1 else 0x64,
+        )
+    )
+    # side information of zeros says the frame has no audio data, which decodes to silence
+    return header + bytes(size - len(header))
+
+
 def is_connected(request: web.Request) -> bool:
     """
     Return whether a player still holds the connection of its request.
@@ -186,16 +302,21 @@ class FileStream:
     asks for is cut from the same file.
     """
 
-    def __init__(self, pcm_format: AudioFormat, output_format: AudioFormat, frames: int) -> None:
+    def __init__(
+        self, pcm_format: AudioFormat, output_format: AudioFormat, frames: int, head_start: int
+    ) -> None:
         """
-        Initialize the file.
+        Initialize the file, on the first request for it.
 
         :param pcm_format: PCM format the audio is read in.
         :param output_format: Format of the file.
         :param frames: Length of the audio the file declares, in frames.
+        :param head_start: Seconds of audio the file may send ahead of playback.
         """
         self.pcm_format = pcm_format
         self.output_format = output_format
+        # the length of the audio the file declares, in seconds
+        self.seconds = frames / output_format.sample_rate
         self._is_mp3 = output_format.content_type == ContentType.MP3
         # the format an encode of the file is asked for, and the arguments of its encoder
         self.encode_format = copy(output_format)
@@ -218,11 +339,17 @@ class FileStream:
         self.size = self._size_of(frames)
         # the sizes the file had before its audio ended short of them
         self._earlier_sizes: list[int] = []
-        self._head_start = HEAD_START_PER_FILE
-        # the head start the latest encode took and has not handed to its player yet
-        self._head_start_held = 0
-        # the request an encode of this file runs for
-        self.request: web.Request | None = None
+        # where the audio ended, in a file that is silence from there up to its size
+        self.audio_end: int | None = None
+        self._head_start = head_start
+        self._first_request = time.monotonic()
+        # the request an encode of this file runs for, by the address it comes from
+        self.readers: dict[str | None, web.Request] = {}
+        # the offsets the file has handed to players, in order and apart from each other
+        self._sent: list[range] = []
+        # where the request that last took the file over starts: the encodes that run read
+        # in what was sent there
+        self._front: int | None = None
         # the stream the file is cut from, for a track that is mixed with its neighbours
         self.mix: MixedTrack | None = None
 
@@ -230,6 +357,11 @@ class FileStream:
     def has_audio_in_memory(self) -> bool:
         """Return whether the start that is kept in memory holds more than the header."""
         return len(self._head) > self.header_size
+
+    @property
+    def in_use(self) -> bool:
+        """Return whether an encode of the file runs for a player."""
+        return bool(self.readers)
 
     def head(self, part: range) -> bytes:
         """
@@ -252,22 +384,73 @@ class FileStream:
         if offset == len(self._head) < HEAD_SIZE:
             self._head += data[: HEAD_SIZE - offset]
 
-    def take_head_start(self) -> int:
+    def add_reader(self, request: web.Request, offset: int) -> None:
         """
-        Return the seconds of head start a new encode gets, out of what the file has left.
+        Let an encode of the file run for a request, which ends the one of its address.
 
-        The head start of the encode before it goes back to the file when that one handed
-        no audio to its player.
+        A request from another address is another player. It reads beside the encodes that
+        run when its part starts in the stretch of sent audio they read in: it gets audio
+        that left before, and then runs along. A request for any other part takes the file
+        over, which ends every encode that runs.
+
+        :param request: The request the encode runs for.
+        :param offset: Offset in the file of the first byte the encode delivers.
         """
-        self._head_start += self._head_start_held
-        seconds = min(HEAD_START_PER_ENCODE, self._head_start)
-        self._head_start -= seconds
-        self._head_start_held = seconds
-        return seconds
+        # audio that was not sent yet only leaves at the end of one stretch, through
+        # encodes that each keep to the allowance of the file: no two addresses read
+        # different parts of a track at once. See the usage policy
+        front = self._stretch_at(self._front) if self._front is not None else None
+        takes_over = front is None or not front.start <= offset <= front.stop
+        if takes_over:
+            self._front = offset
+        # a player that asks for another part has left the one it was reading. Aborted
+        # rather than closed, as a graceful close waits for the very send buffer the player
+        # stopped reading
+        for address, running in self.readers.items():
+            if (takes_over or address == request.remote) and running.transport is not None:
+                running.transport.abort()
+        self.readers[request.remote] = request
 
-    def head_start_handed_out(self) -> None:
-        """Mark that the latest encode handed audio to its player, so it keeps its head start."""
-        self._head_start_held = 0
+    def mark_sent(self, part: range) -> None:
+        """
+        Take note of bytes an encode handed to its player.
+
+        :param part: The offsets of those bytes in the file.
+        """
+        if not part:
+            return
+        start, stop = part.start, part.stop
+        apart: list[range] = []
+        for sent in self._sent:
+            if sent.stop < start or sent.start > stop:
+                apart.append(sent)
+            else:
+                start, stop = min(start, sent.start), max(stop, sent.stop)
+        self._sent = sorted([*apart, range(start, stop)], key=lambda sent: sent.start)
+
+    def burst(self, offset: int) -> float:
+        """
+        Return the seconds of audio an encode from an offset hands to its player at once.
+
+        That is the audio up to where the stretch the file sent there ends, which left
+        before, and the credit of the file for audio it never sent: what is left of its
+        allowance, at most its head start. After that the encode runs at playback speed.
+
+        :param offset: Offset in the file of the first byte the encode delivers.
+        """
+        new_audio = sum(len(sent) for sent in self._sent) / self.byte_rate
+        allowance = self._head_start + ALLOWANCE_RATE * (time.monotonic() - self._first_request)
+        credit = min(max(allowance - new_audio, 0), self._head_start)
+        return (self._stretch_at(offset).stop - offset) / self.byte_rate + credit
+
+    def remove_reader(self, request: web.Request) -> None:
+        """
+        Let go of a request whose encode ended.
+
+        :param request: The request the encode ran for.
+        """
+        if self.readers.get(request.remote) is request:
+            del self.readers[request.remote]
 
     def encode_start(self, offset: int) -> tuple[int, int]:
         """
@@ -327,10 +510,45 @@ class FileStream:
             self._earlier_sizes.append(self.size)
             self.size = size
 
+    def silence(self, offset: int) -> Iterator[bytes]:
+        """
+        Yield the file as silence, from an offset up to its size.
+
+        :param offset: Offset in the file of the first byte to yield.
+        """
+        rate = self.output_format.sample_rate
+        for start in range(offset, self.size, self.byte_rate):
+            length = min(self.byte_rate, self.size - start)
+            if not self._is_mp3:
+                yield bytes(length)
+                continue
+            # the frames the file has there, cut to the bytes that are asked
+            first = mp3_frame_at(start, rate)
+            frames = b"".join(
+                mp3_silent_frame(frame, rate, self.output_format.channels)
+                for frame in range(first, mp3_frame_at(start + length - 1, rate) + 1)
+            )
+            skip = start - mp3_frame_offset(first, rate)
+            yield frames[skip : skip + length]
+
     def close(self) -> None:
         """Give up what the file keeps of the stream it is cut from."""
         if self.mix is not None:
             self.mix.close()
+
+    def _stretch_at(self, offset: int) -> range:
+        """
+        Return the stretch of what the file has sent that an offset lies in.
+
+        A player asks again for the byte after the last one it got, so that byte counts as
+        well. An offset outside of what was sent lies in an empty stretch of its own.
+
+        :param offset: Offset in the file.
+        """
+        return next(
+            (sent for sent in self._sent if sent.start <= offset <= sent.stop),
+            range(offset, offset),
+        )
 
     def _size_of(self, frames: int) -> int:
         """
@@ -353,14 +571,30 @@ class FileKey(NamedTuple):
     start_position: int
 
 
-class FileStreams:
-    """The files of the tracks that players fetch."""
+class KeptItemStream(Protocol):
+    """The stream of a queue item that a player fetches in parts, kept between its requests."""
+
+    # the stream it is cut from, for a track that is mixed with its neighbours
+    mix: MixedTrack | None
+
+    @property
+    def in_use(self) -> bool:
+        """Return whether the stream is being sent to a player."""
+        ...
+
+    def close(self) -> None:
+        """Give up what the stream keeps."""
+        ...
+
+
+class FileStreams[StreamT: KeptItemStream = FileStream]:
+    """The files, or other streams in parts, of the tracks that players fetch."""
 
     def __init__(self) -> None:
         """Initialize instance."""
-        self._files: dict[str, dict[FileKey, FileStream]] = {}
+        self._files: dict[str, dict[FileKey, StreamT]] = {}
 
-    def get(self, player_id: str, key: FileKey) -> FileStream | None:
+    def get(self, player_id: str, key: FileKey) -> StreamT | None:
         """
         Return the file a player fetches a track as, if it exists.
 
@@ -380,7 +614,7 @@ class FileStreams:
             None,
         )
 
-    def add(self, player_id: str, key: FileKey, file: FileStream) -> None:
+    def add(self, player_id: str, key: FileKey, file: StreamT) -> None:
         """
         Add the file a player fetches a track as, in place of the oldest it has too many.
 
@@ -390,7 +624,7 @@ class FileStreams:
         """
         files = self._files.setdefault(player_id, {})
         # the track that plays has a request open, and keeps its file
-        unread = [known for known, other in files.items() if other.request is None]
+        unread = [known for known, other in files.items() if not other.in_use]
         files[key] = file
         for known in unread[: max(len(files) - MAX_FILES_PER_PLAYER, 0)]:
             files.pop(known).close()

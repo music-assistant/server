@@ -28,7 +28,6 @@ from music_assistant_models.errors import (
 from music_assistant_models.player import PlayerSource
 
 from music_assistant.constants import (
-    CONF_ENTRY_PREFER_WAV_FOR_LIVE_SOURCES_DEFAULT_ENABLED,
     EXTERNAL_PAUSE_IDLE_TIMEOUT,
     PlaybackQuality,
 )
@@ -315,12 +314,13 @@ class YandexStationPlayer(PlayerProtocol):
         # WAV for prompt queue playback
         return PlaybackQuality.LOSSLESS_UNCOMPRESSED
 
-    async def get_config_entries(self) -> list[ConfigEntry]:
-        """
-        Return player-specific config entries.
+    @property
+    def default_live_source_quality(self) -> PlaybackQuality:
+        """Return the uncompressed level, which plays a live source with the shortest delay."""
+        return PlaybackQuality.LOSSLESS_UNCOMPRESSED
 
-        Default to WAV for live-source playback.
-        """
+    async def get_config_entries(self) -> list[ConfigEntry]:
+        """Return player-specific config entries."""
         # List players that can receive a redirected track.  We dispatch
         # the handoff via ``mass.player_queues.play_media(queue_id=...)``
         # which routes through the per-player queue and works on any
@@ -345,7 +345,6 @@ class YandexStationPlayer(PlayerProtocol):
             key=lambda o: (o.title or "").lower(),
         )
         return [
-            CONF_ENTRY_PREFER_WAV_FOR_LIVE_SOURCES_DEFAULT_ENABLED,
             CONF_ENTRY_VOICE_CONTROL,
             ConfigEntry(
                 key=CONF_INTERCEPT_ENABLED,

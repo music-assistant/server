@@ -2,16 +2,31 @@
 
 from __future__ import annotations
 
+import asyncio
 from typing import TYPE_CHECKING
+from unittest.mock import patch
 
 import pytest
-from music_assistant_models.enums import MediaType, PlaybackState
+from music_assistant_models.enums import MediaType, PlaybackState, SleepTimerMode
+from music_assistant_models.errors import PlayerCommandFailed
 
-from .test_group_power_on import _announce
-from .test_grouping import _fixed_group_without_a_member, _player_id, _speakers, _state, _stop
+from music_assistant.controllers.streams.announcements import AnnouncementRender
+
+from .test_group_power_on import _announce, _rendered_clip
+from .test_grouping import (
+    _fixed_group_without_a_member,
+    _group,
+    _player_id,
+    _speakers,
+    _state,
+    _stop,
+)
 from .test_paused_queue import PLAYED_SECONDS, _play_in_flow_mode, _speaker
+from .test_queue_paused_by_a_stop import _watch_queue_states
 
 if TYPE_CHECKING:
+    from music_assistant_models.player import PlayerMedia
+
     from .harness import FakeProtocol, Scenario
 
 
@@ -80,6 +95,106 @@ async def test_an_announcement_to_a_member_that_dropped_off_leaves_its_group_pla
     await _stop(scenario, group_id)
 
 
+@pytest.mark.parametrize("group_type", ["sync_group", "universal_group"])
+async def test_an_announcement_to_a_member_of_a_fixed_group_leaves_the_group_playing(
+    scenario: Scenario, group_type: str
+) -> None:
+    """
+    An announcement to a member of a group with fixed members plays on that member alone.
+
+    Downstairs, a group of Kitchen, Office and Den with a fixed member list, plays. The
+    announcement to Office takes Office out of the playback of the group for the clip while
+    Kitchen and Den play on, and puts it back afterwards. Downstairs plays all along.
+
+    :param group_type: ``"sync_group"`` (led by Kitchen) or ``"universal_group"``.
+    """
+    _, speakers = await _speakers(scenario, "Kitchen", "Office", "Den")
+    kitchen, office, den = speakers
+    player_ids = [_player_id(scenario, speaker) for speaker in speakers]
+    office_id = player_ids[1]
+    group_id = await _group(scenario, group_type, *player_ids, dynamic=False)
+    await scenario.play(group_id)
+    await scenario.idle()
+    for speaker in speakers:
+        speaker.commands.clear()
+    scenario.clear_events()
+
+    await _announce(scenario, office_id, group_id, speakers)
+    await scenario.idle()
+
+    assert {state.playback_state for state in scenario.player_updates(group_id)} <= {
+        PlaybackState.PLAYING
+    }
+    assert _commands(den) == []
+    if group_type == "sync_group":
+        assert _commands(kitchen) == [
+            ("set_members", None, ["sonos_office"]),
+            ("set_members", ["sonos_office"], None),
+        ]
+        assert _commands(office) == [("play_media", MediaType.ANNOUNCEMENT), ("stop",)]
+        assert _state(scenario, office_id).synced_to == player_ids[0]
+    else:
+        assert _commands(kitchen) == []
+        assert _commands(office) == [
+            ("stop",),
+            ("play_media", MediaType.ANNOUNCEMENT),
+            ("stop",),
+            ("play_media", MediaType.FLOW_STREAM),
+        ]
+    assert _state(scenario, office_id).active_group == group_id
+    assert sorted(_state(scenario, group_id).group_members) == sorted(player_ids)
+    assert _state(scenario, group_id).playback_state == PlaybackState.PLAYING
+    await _stop(scenario, group_id)
+
+
+@pytest.mark.parametrize("group_type", ["sync_group", "universal_group"])
+async def test_a_member_of_a_fixed_group_returns_to_it_after_an_announcement_that_failed(
+    scenario: Scenario, group_type: str
+) -> None:
+    """
+    A member that a fixed group let out for an announcement returns to it when the clip fails.
+
+    :param group_type: ``"sync_group"`` (led by Kitchen) or ``"universal_group"``.
+    """
+    _, speakers = await _speakers(scenario, "Kitchen", "Office", "Den")
+    office, den = speakers[1:]
+    player_ids = [_player_id(scenario, speaker) for speaker in speakers]
+    office_id = player_ids[1]
+    group_id = await _group(scenario, group_type, *player_ids, dynamic=False)
+    await scenario.play(group_id)
+    await scenario.idle()
+    den.commands.clear()
+    play_media = office.play_media
+
+    async def _refuse_the_clip(media: PlayerMedia) -> None:
+        if media.media_type == MediaType.ANNOUNCEMENT:
+            raise PlayerCommandFailed("The speaker refuses the clip")
+        await play_media(media)
+
+    with (
+        patch.object(AnnouncementRender, "_render", new=_rendered_clip),
+        patch.object(office, "play_media", side_effect=_refuse_the_clip),
+    ):
+        clip = await scenario.command(
+            scenario.mass.players.play_announcement(
+                office_id, url="http://clip.invalid/announcement.wav", pre_announce=False
+            )
+        )
+        await scenario.advance(20)
+        with pytest.raises(PlayerCommandFailed):
+            await clip
+    await scenario.idle()
+
+    assert _commands(den) == []
+    assert _state(scenario, office_id).active_group == group_id
+    if group_type == "sync_group":
+        assert _state(scenario, office_id).synced_to == player_ids[0]
+    else:
+        assert _state(scenario, office_id).playback_state == PlaybackState.PLAYING
+    assert _state(scenario, group_id).playback_state == PlaybackState.PLAYING
+    await _stop(scenario, group_id)
+
+
 async def test_a_queue_paused_before_an_announcement_plays_on_from_its_pause(
     scenario: Scenario,
 ) -> None:
@@ -106,3 +221,48 @@ async def test_a_queue_paused_before_an_announcement_plays_on_from_its_pause(
     assert queue is not None
     assert queue.state == PlaybackState.PLAYING
     assert queue.elapsed_time == pytest.approx(PLAYED_SECONDS, abs=1)
+
+
+async def test_a_player_stays_playing_while_its_music_starts_again_after_an_announcement(
+    scenario: Scenario,
+) -> None:
+    """
+    A playing player and its queue stay playing until the music plays again after the clip.
+
+    Kitchen has a sleep timer to the end of its track and takes a second and a half to start
+    the music again after the announcement. Clients see neither the player nor its queue leave
+    playing in the meantime, and the sleep timer stays set.
+    """
+    speaker, player_id = await _speaker(scenario, can_pause=True)
+    await _play_in_flow_mode(scenario, speaker, player_id)
+    await scenario.advance(PLAYED_SECONDS)
+    scenario.mass.players.set_sleep_timer(player_id, mode=SleepTimerMode.END_OF_ITEM)
+    await scenario.advance(1)
+    play_media = speaker.play_media
+
+    async def _start_music_slowly(media: PlayerMedia) -> None:
+        if media.media_type == MediaType.ANNOUNCEMENT:
+            await play_media(media)
+            return
+        speaker.commands.append(("play_media", media))
+        asyncio.get_running_loop().call_later(
+            1.5,
+            lambda: speaker._apply(
+                "started",
+                playback_state=PlaybackState.PLAYING,
+                current_media=media,
+                elapsed_time=0,
+                elapsed_time_last_updated=scenario.wall_time(),
+            ),
+        )
+
+    scenario.clear_events()
+    queue_states = _watch_queue_states(scenario, player_id)
+    with patch.object(speaker, "play_media", side_effect=_start_music_slowly):
+        await _announce(scenario, player_id, None, [speaker])
+        await scenario.advance(5)
+
+    player_states = {state.playback_state for state in scenario.player_updates(player_id)}
+    assert player_states <= {PlaybackState.PLAYING}
+    assert set(queue_states()) <= {PlaybackState.PLAYING}
+    assert _state(scenario, player_id).sleep_timer_mode == SleepTimerMode.END_OF_ITEM

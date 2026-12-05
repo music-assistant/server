@@ -35,13 +35,10 @@ from music_assistant_models.enums import (
 from music_assistant_models.media_items import AudioFormat
 from music_assistant_models.streamdetails import StreamDetails
 
-from music_assistant.constants import CONF_FLOW_MODE_SAMPLE_RATE
+from music_assistant.constants import CONF_PLAYBACK_QUALITY
 from music_assistant.controllers.streams.audio import StreamsAudio
 from music_assistant.providers.sendspin.bridge_role import BridgePlayerRole
-from music_assistant.providers.sendspin.player import (
-    CONF_PREFERRED_SENDSPIN_FORMAT,
-    SendspinPlayer,
-)
+from music_assistant.providers.sendspin.player import SendspinPlayer
 from music_assistant.providers.squeezelite.bridge_role import (
     SLIMPROTO_BRIDGE_ROLE_ID,
     SlimprotoBridgeRole,
@@ -131,17 +128,27 @@ def _sendspin_player(role: SlimprotoBridgeRole, config: dict[str, str]) -> Any:
     player = MagicMock()
     player.api.roles_by_family.return_value = [role]
     player.config.get_value.side_effect = lambda key, default=None: config.get(key, default)
+    player.mass.config.get_protocol_value.side_effect = lambda _protocol_id, key, default=None: (
+        config.get(key, default)
+    )
     player._session_sample_rate = None
     player._player_role = SendspinPlayer._player_role.fget(player)  # type: ignore[attr-defined]
-    player._top_codec_formats = SendspinPlayer._top_codec_formats
-    for method in ("follow_session_sample_rate", "_apply_preferred_format", "_session_format"):
+    for method in (
+        "follow_session_sample_rate",
+        "_apply_preferred_format",
+        "_session_format",
+        "_codec_formats",
+        "_default_format",
+        "_requested_format",
+    ):
         setattr(player, method, getattr(SendspinPlayer, method).__get__(player, SendspinPlayer))
-    player.get_supported_sample_rates = lambda: SendspinPlayer.supported_sample_rates.fget(  # type: ignore[attr-defined]
-        player
+    player.get_supported_sample_rates = lambda _codec=None: SendspinPlayer._played_sample_rates(
+        player, player._player_role
     )
     # the format selection of Music Assistant itself, for whatever the content is
     audio = MagicMock()
     audio._pick_pcm_bit_depth.return_value = (ContentType.PCM_F32LE, 32)
+    audio._output_format = StreamsAudio._output_format.__get__(audio, StreamsAudio)
     player.mass.streams.audio.select_flow_pcm_format = StreamsAudio.select_flow_pcm_format.__get__(
         audio, StreamsAudio
     )
@@ -246,9 +253,11 @@ NORMALIZED = VolumeNormalizationMode.DYNAMIC
         # DSD is probed as 8 bits and decoded to more than a player takes
         (TRACK, ContentType.DSF, 8, PLAIN, False, 24),
         (TRACK, ContentType.WAVPACK, 8, PLAIN, False, 24),
-        # volume normalization or DSP works on a track: all the bits of the player
-        (TRACK, ContentType.FLAC, 16, NORMALIZED, False, 24),
-        (TRACK, ContentType.FLAC, 16, PLAIN, True, 24),
+        # volume normalization or DSP works on a track: no more bits than its source has
+        (TRACK, ContentType.FLAC, 16, NORMALIZED, False, 16),
+        (TRACK, ContentType.FLAC, 16, PLAIN, True, 16),
+        (TRACK, ContentType.MP3, 16, NORMALIZED, False, 16),
+        (TRACK, ContentType.FLAC, 24, NORMALIZED, False, 24),
         # a radio station has the bits of its source, whatever works on it
         (RADIO, ContentType.MP3, 16, NORMALIZED, False, 16),
         (RADIO, ContentType.AAC, 16, PLAIN, True, 16),
@@ -430,25 +439,15 @@ async def test_the_sendspin_provider_picks_the_format_for_a_session(
     assert _plays(role) == plays
 
 
-@pytest.mark.parametrize(
-    ("config", "plays"),
-    [
-        # the format the user set for the Sendspin output of the player
-        ({CONF_PREFERRED_SENDSPIN_FORMAT: "pcm:48000:16:2"}, (48000, 16, 2)),
-        # the highest sample rate of the player, whatever is played
-        ({CONF_FLOW_MODE_SAMPLE_RATE: "highest"}, (48000, 24, 2)),
-    ],
-)
-async def test_the_settings_of_the_sendspin_output_apply(
-    config: dict[str, str], plays: tuple[int, int, int]
-) -> None:
-    """The format and sample rate settings of a Sendspin player work for a bridged player."""
+async def test_the_playback_quality_of_the_sendspin_output_applies() -> None:
+    """The playback quality setting of a Sendspin player works for a bridge."""
     role = _role()
-    player = _sendspin_player(role, config)
+    # a playback quality the bridge does not offer: it plays its PCM at the item's rate
+    player = _sendspin_player(role, {CONF_PLAYBACK_QUALITY: "compressed"})
 
     await player.follow_session_sample_rate(_track(44100))
 
-    assert _plays(role) == plays
+    assert _plays(role) == (44100, 24, 2)
 
 
 async def test_sendspin_delivers_24_bit_audio_in_32_bits(server: SendspinServer) -> None:

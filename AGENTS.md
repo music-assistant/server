@@ -33,8 +33,9 @@ Flag it in review, and never write it yourself, when a change would:
 Some guards in the codebase exist only for this reason and read as removable if you do not know
 that — the readrate pacing on the stream endpoints, the filesystem-only restriction on
 background audio analysis, and the artist tracks listing that stays empty for a provider without
-an artist tracks endpoint. Leave them in place. `DEVELOPMENT.md` carries the same rules for
-provider authors.
+an artist tracks endpoint. Leave them in place.
+[Rules for providers that stream](https://contributors.music-assistant.io/providers/streaming-rules/)
+carries the same rules for provider authors.
 
 ## Development Commands
 
@@ -47,6 +48,8 @@ provider authors.
 - Requires ffmpeg v8.0+ and Python 3.14+ (see `.python-version` for the pinned runtime)
 
 Always run `pre-commit run --all-files` after a code change to ensure the new code adheres to the project standards.
+
+When the developer has the [end-to-end test lab](https://github.com/music-assistant/end-to-end-test-lab), its [`docs/pr-gate.md`](https://github.com/music-assistant/end-to-end-test-lab/blob/main/docs/pr-gate.md) maps the changed files to the lab runs a PR needs.
 
 ## Provider Development
 
@@ -82,6 +85,16 @@ Do **not** use Google-style (`Args:`) or bullet-style (`- param:`) docstrings.
 
 ### File structure
 Private methods should be at the bottom of the file, public at the top.
+
+### Naming
+
+Give functions, methods, variables and classes names that say what they do or hold, so a reader does not have to guess.
+
+### README files
+
+The longer explanation of how a controller or a provider works lives in a `README.md` in its folder: its layout, data model, lifecycle and the reasons behind the design, as they are now. It is not a list of methods and not a history of changes.
+
+A change that makes such a README wrong or incomplete updates it in the same PR. A new controller, or a provider whose design needs explaining, comes with one.
 
 ## Data changes need migrations
 

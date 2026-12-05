@@ -23,6 +23,7 @@ from music_assistant_models.errors import MusicAssistantError, ProviderUnavailab
 from music_assistant_models.helpers import create_safe_string
 
 from music_assistant.constants import (
+    DB_TABLE_ALBUM_TRACKS,
     DB_TABLE_ALBUMS,
     DB_TABLE_ARTISTS,
     DB_TABLE_AUDIO_ANALYSIS,
@@ -1443,6 +1444,31 @@ async def migrate_database(  # noqa: C901, PLR0912, PLR0915
             # create_tables makes a missing table with the column already in place
             if "duplicate column" not in str(err) and "no such table" not in str(err):
                 raise
+
+    if prev_version <= 74:
+        # optional disc title per album track
+        try:
+            await database.execute(
+                f"ALTER TABLE {DB_TABLE_ALBUM_TRACKS} ADD COLUMN disc_subtitle TEXT"
+            )
+        except Exception as err:
+            # create_tables makes a missing table with the column already in place
+            if "duplicate column" not in str(err) and "no such table" not in str(err):
+                raise
+        # sync skips files with an unchanged checksum, so clear it for the file tracks on
+        # multi-disc albums to have the next sync re-read their disc subtitles; on failure
+        # they only pick it up when the file changes, which is no reason to reset the library
+        try:
+            await database.execute(
+                f"UPDATE {DB_TABLE_PROVIDER_MAPPINGS} SET details = NULL "
+                "WHERE media_type = 'track' AND provider_domain IN ("
+                "'filesystem_local', 'filesystem_smb', 'filesystem_nfs', 'webdav', "
+                "'filesystem_google_drive', 'filesystem_onedrive', 'filesystem_yandex_disk') "
+                f"AND item_id IN (SELECT track_id FROM {DB_TABLE_ALBUM_TRACKS} WHERE album_id IN "
+                f"(SELECT album_id FROM {DB_TABLE_ALBUM_TRACKS} WHERE disc_number > 1))"
+            )
+        except sqlite3.Error as err:
+            logger.warning("Could not reset the checksums of multi-disc album files: %s", err)
 
     # (re)build the FTS search tables so they are in sync with the content tables;
     # this both populates them on first migration to the FTS-enabled schema and

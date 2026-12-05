@@ -13,6 +13,7 @@ from music_assistant.constants import CONF_PROVIDERS, DB_TABLE_PROVIDER_MAPPINGS
 from music_assistant.helpers.tags import AudioTags
 from music_assistant.mass import MusicAssistant
 from music_assistant.providers.filesystem_local import LocalFileSystemProvider
+from music_assistant.providers.filesystem_local.constants import CONF_REREAD_ALL_FILES_DUE
 
 INSTANCE_ID = "filesystem_local--podcasts"
 PARSE_TAGS_TARGET = "music_assistant.providers.filesystem_local.async_parse_tags"
@@ -189,6 +190,40 @@ async def test_a_podcast_without_a_stored_signature_resyncs_once(
 
     _, added = await _sync(provider)
     assert added == []
+
+
+async def test_reading_all_files_again_resyncs_every_podcast_once(
+    mass: MusicAssistant, tmp_path: Path
+) -> None:
+    """A sync that has to read all files again refreshes every unchanged podcast, the next none."""
+    folder = tmp_path / "podcasts"
+    _write_episodes(folder / "Show A", "ep1.mp3")
+    _write_episodes(folder / "Show B", "ep1.mp3")
+    provider = await _load_provider(mass, folder)
+    await _sync(provider)
+    mass.config.set_raw_provider_config_value(INSTANCE_ID, CONF_REREAD_ALL_FILES_DUE, True)
+
+    _, added = await _sync(provider)
+    assert added == ["Show A", "Show B"]
+
+    _, added = await _sync(provider)
+    assert added == []
+
+
+async def test_reading_all_files_again_parses_every_episode_again(
+    mass: MusicAssistant, tmp_path: Path
+) -> None:
+    """A sync that has to read all files again parses the episodes of an unchanged podcast."""
+    folder = tmp_path / "podcasts"
+    _write_episodes(folder / "Show A", "ep1.mp3", "ep2.mp3")
+    provider = await _load_provider(mass, folder)
+    await _sync(provider)
+    mass.config.set_raw_provider_config_value(INSTANCE_ID, CONF_REREAD_ALL_FILES_DUE, True)
+
+    parse_tags, _ = await _sync(provider)
+
+    parsed = sorted(Path(call.args[0]).relative_to(folder) for call in parse_tags.await_args_list)
+    assert parsed == [Path("Show A/ep1.mp3"), Path("Show A/ep2.mp3")]
 
 
 async def test_a_deleted_podcast_folder_leaves_the_library(

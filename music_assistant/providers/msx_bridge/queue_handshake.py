@@ -83,7 +83,7 @@ def queue_items_to_tracks(queue_items: Sequence[QueueItem]) -> list[PlaylistTrac
             PlaylistTrack(
                 name=mi.name if mi else qi.name,
                 uri=qi.uri,
-                duration=(mi.duration if mi else qi.duration) or 0,
+                duration=round((mi.duration if mi else qi.duration) or 0),
                 artist=mi.artist_str if isinstance(mi, Track) else "",
                 image=qi.image,
                 queue_item_id=qi.queue_item_id,

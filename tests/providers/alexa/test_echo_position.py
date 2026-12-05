@@ -357,6 +357,7 @@ def _flow_queue(scenario: Scenario, queue_id: str) -> PlayerQueue:
     queue.resume_pos = 120
     queue_data = PlayerQueueData(queue=queue, items=items)
     queue_data.flow_mode_stream_log = [PlayLogEntry("a", seconds_streamed=200), PlayLogEntry("b")]
+    queue_data.session_id = "session"
     queues._queue_data[queue_id] = queue_data
     return queue
 

@@ -24,10 +24,12 @@ def _controller(
     item_ids: tuple[str, ...] = ("a", "b", "c"),
     streamed_ids: tuple[str, ...] = ("a", "b", "c"),
     position: float = 2 * TRACK_S + 9,
+    first_track_s: int = TRACK_S,
 ) -> tuple[PlayerQueuesController, list[Coroutine[Any, Any, None]]]:
     """Return a flow-mode queue at `position` s into one session that streamed `streamed_ids`."""
+    track_s = dict.fromkeys(item_ids, TRACK_S) | {item_ids[0]: first_track_s}
     items = [
-        QueueItem(queue_id=QUEUE_ID, queue_item_id=item_id, name=item_id, duration=TRACK_S)
+        QueueItem(queue_id=QUEUE_ID, queue_item_id=item_id, name=item_id, duration=track_s[item_id])
         for item_id in item_ids
     ]
     ctrl = PlayerQueuesController.__new__(PlayerQueuesController)
@@ -56,7 +58,7 @@ def _controller(
     queue_data.session_id = queue_data.started_session_id = SESSION_ID
     queue_data.served_item_ids = dict.fromkeys(streamed_ids, SESSION_ID)
     queue_data.flow_mode_stream_log = [
-        PlayLogEntry(item_id, seconds_streamed=TRACK_S) for item_id in streamed_ids
+        PlayLogEntry(item_id, seconds_streamed=track_s[item_id]) for item_id in streamed_ids
     ]
     ctrl._queue_data = {QUEUE_ID: queue_data}
     ctrl._update_queue_from_player(_player(PlaybackState.PLAYING, position))
@@ -154,5 +156,16 @@ async def test_fully_streamed_session_still_follows_the_player_from_its_start() 
     ctrl.queue_buffer_completed(QUEUE_ID, queue_exhausted=True)
 
     for position, index in ((0.5, 0), (TRACK_S + 1, 1), (2 * TRACK_S + 1, 2)):
+        ctrl._update_queue_from_player(_player(PlaybackState.PLAYING, position))
+        assert queue.current_index == index
+
+
+async def test_fully_streamed_session_moves_past_a_short_first_track() -> None:
+    """A first track that ends within the start-over margin moves the queue on to the next one."""
+    ctrl, _tasks = _controller(position=0.5, first_track_s=1)
+    queue = ctrl._queue_data[QUEUE_ID].queue
+    ctrl.queue_buffer_completed(QUEUE_ID, queue_exhausted=True)
+
+    for position, index in ((1.6, 1), (3.5, 1), (TRACK_S + 2, 2)):
         ctrl._update_queue_from_player(_player(PlaybackState.PLAYING, position))
         assert queue.current_index == index

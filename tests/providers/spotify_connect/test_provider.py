@@ -37,7 +37,11 @@ from music_assistant.providers.spotify_connect.go_librespot.backend import (
 )
 from music_assistant.providers.spotify_connect.go_librespot.client import GoLibrespotClient
 from music_assistant.providers.spotify_connect.helpers import generate_device_id
-from music_assistant.providers.spotify_connect.models import BackendEvent, BackendEventType
+from music_assistant.providers.spotify_connect.models import (
+    BackendEvent,
+    BackendEventType,
+    BackendTrackMetadata,
+)
 from music_assistant.providers.spotify_connect.provider import (
     CONF_AUDIO_QUALITY,
     CONF_LOUDNESS_NORMALIZATION,
@@ -139,6 +143,29 @@ async def test_go_librespot_reports_an_active_session_once(
         await backend._handle_event(event_type, {})
 
     assert [call.args[0].type for call in event_callback.await_args_list] == expected
+
+
+async def test_go_librespot_reports_a_new_session_after_losing_one() -> None:
+    """After the daemon lost its Spotify session, the next playback is a new session."""
+    backend = object.__new__(GoLibrespotBackend)
+    backend.logger = MagicMock()
+    backend.name = "Spotify Test"
+    backend._session_active = False
+    backend._event_callback = event_callback = AsyncMock()
+
+    await backend._handle_event("active", {})
+    await backend._handle_event("playing", {})
+    await backend._handle_event("playback_error", {"stage": "session", "kind": "network"})
+    await backend._handle_event("playing", {})
+
+    assert [call.args[0].type for call in event_callback.await_args_list] == [
+        BackendEventType.SESSION_ACTIVE,
+        BackendEventType.PLAYING,
+        BackendEventType.CONNECTION_LOST,
+        BackendEventType.SESSION_ACTIVE,
+        BackendEventType.PLAYING,
+    ]
+    backend.logger.warning.assert_called_once()
 
 
 async def test_daemon_runner_reselects_api_port_when_taken(tmp_path: Path) -> None:
@@ -566,7 +593,10 @@ async def test_a_prompt_stop_after_pause_is_not_reported() -> None:
 
 
 async def _play_state_event(
-    provider: SpotifyConnectProvider, daemon: _PlayerDaemon, event_type: BackendEventType, now: int
+    provider: SpotifyConnectProvider,
+    daemon: _PlayerDaemon,
+    event_type: BackendEventType,
+    now: float,
 ) -> None:
     """Deliver a play state event from the backend at a given wall clock time."""
     with patch("music_assistant.providers.spotify_connect.provider.time.time", return_value=now):
@@ -585,6 +615,49 @@ async def test_a_resume_does_not_count_the_pause_as_play_time() -> None:
 
     assert daemon.stream_metadata.elapsed_time == 90
     assert daemon.stream_metadata.elapsed_time_last_updated == 1360
+
+
+def _at(now: float) -> Any:
+    """Patch the provider's wall clock to a fixed time."""
+    return patch("music_assistant.providers.spotify_connect.provider.time.time", return_value=now)
+
+
+@pytest.mark.parametrize(
+    "event",
+    [
+        BackendEvent(type=BackendEventType.POSITION, position=32.9),
+        BackendEvent(type=BackendEventType.METADATA, metadata=BackendTrackMetadata(position=32.9)),
+    ],
+    ids=["position", "metadata"],
+)
+async def test_a_reported_position_keeps_its_fraction_of_a_second(event: BackendEvent) -> None:
+    """32.9 s reported is 32.9 s shown, extrapolated from the exact moment it arrived."""
+    provider, daemon, _ = _tethered_provider()
+    daemon.playing = True
+
+    with _at(1000.25):
+        await provider._handle_backend_event(daemon, event)
+
+    assert daemon.stream_metadata.elapsed_time == 32.9
+    with _at(1001.25):
+        assert daemon.stream_metadata.corrected_elapsed_time == pytest.approx(33.9)
+
+
+async def test_a_pause_and_resume_keep_the_fraction_of_a_second() -> None:
+    """Pausing 5.4 s after 10.6 s holds 16.0 s, and resuming continues from there."""
+    provider, daemon, _ = _tethered_provider()
+    daemon.playing = True
+    with _at(100.0):
+        await provider._handle_backend_event(
+            daemon, BackendEvent(type=BackendEventType.POSITION, position=10.6)
+        )
+
+    await _play_state_event(provider, daemon, BackendEventType.PAUSED, now=105.4)
+    assert daemon.stream_metadata.elapsed_time == pytest.approx(16.0)
+    await _play_state_event(provider, daemon, BackendEventType.PLAYING, now=200.5)
+
+    with _at(201.5):
+        assert daemon.stream_metadata.corrected_elapsed_time == pytest.approx(17.0)
 
 
 async def test_a_repeated_pause_event_keeps_the_paused_position() -> None:

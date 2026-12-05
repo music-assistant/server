@@ -13,9 +13,9 @@ aiohttp-socks==0.12.0
 aiojellyfin==0.14.1
 aiolibdatachannel @ git+https://github.com/music-assistant/aiolibdatachannel@feat/certpem-testdrive
 aiomusiccast==0.15.0
-aiosendspin[server]==11.0.0
-aioslimproto==3.6.9
-aiosonos==0.5.1
+aiosendspin[server]==12.1.1
+aioslimproto==3.6.12
+aiosonos==0.5.2
 aiosqlite==0.22.1
 aiosxm==0.3.1
 aiovban==1.1.0
@@ -52,13 +52,13 @@ lyricsgenius==3.12.2
 markdownify==1.2.3
 mashumaro==3.22
 modern_colorthief==0.3.0
-music-assistant-frontend @ https://github.com/music-assistant/frontend/releases/download/2.17.383/music_assistant_frontend-2.17.383-py3-none-any.whl#sha256=1b0390f4e27bcd4d0c025e6948ed8ca19bc1d35362c9114dac743efad09e7d60
-music-assistant-models==1.1.254
+music-assistant-frontend @ https://github.com/music-assistant/frontend/releases/download/2.17.391/music_assistant_frontend-2.17.391-py3-none-any.whl#sha256=9a54568c53ff35780f7b18565bcacc04773a7f27692621e1b9a2a897a2b68da7
+music-assistant-models==1.1.258
 mutagen==1.48.1
 niconico.py-ma==3.0.0
 nnAudio==0.3.4
 numkong==7.8.7
-numpy==2.5.5
+numpy==2.3.5
 onedrive-personal-sdk==0.1.7
 orjson==3.11.6
 pillow==13.0.0
@@ -84,7 +84,6 @@ pywam==0.2.3
 pywidevine==1.9.0
 pywiim==2.3.0
 PyYAML==6.0.3
-qqmusic-api-python==0.8.2
 radios==0.3.2
 rokuecp==0.19.5
 segno==1.6.6
@@ -103,14 +102,14 @@ transformers==5.23.0
 usearch==2.26.6
 uv>=0.8.0
 websocket-client==1.9.2
-wiim==0.3.1
+wiim==0.4.1
 xmltodict==1.0.4
 ya-dialogs-api==2.4.0
 ya-passport-auth[ma]==2.2.0
 yadisk==3.4.1
 yandex-music[async]==3.2.1
 yappi @ git+https://github.com/sumerc/yappi@d6593ea0bce0a13c65bd44511c3cee858b5985e8
-yoto-api==4.5.1
+yoto-api==4.6.0
 ytmusicapi==1.12.3
 zeroconf==0.151.5
 zvuk-music[async]==0.6.3

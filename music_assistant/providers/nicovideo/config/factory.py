@@ -135,31 +135,6 @@ class ConfigFactory:
             ),
         )
 
-    def _create_entry(
-        self,
-        key: str,
-        entry_type: ConfigEntryType,
-        label: str,
-        default_value: ConfigValueType,
-        description: str,
-        value_range: tuple[int, int] | None = None,
-        entry_format: str | None = None,
-    ) -> ConfigEntry:
-        """Create and register a ConfigEntry."""
-        entry = ConfigEntry(
-            key=key,
-            type=entry_type,
-            label=label,
-            required=False,
-            default_value=default_value,
-            description=description,
-            category=self.category,
-            range=value_range,
-            format=entry_format,
-        )
-        _registry.append(entry)
-        return entry
-
     @classmethod
     def as_bool(cls, default: bool = False) -> Callable[[ConfigValueType], bool]:
         """Return a caster that converts a raw value to bool with default."""
@@ -210,6 +185,31 @@ class ConfigFactory:
             return [tag.strip() for tag in v.split(",") if tag.strip()]
 
         return _cast
+
+    def _create_entry(
+        self,
+        key: str,
+        entry_type: ConfigEntryType,
+        label: str,
+        default_value: ConfigValueType,
+        description: str,
+        value_range: tuple[int, int] | None = None,
+        entry_format: str | None = None,
+    ) -> ConfigEntry:
+        """Create and register a ConfigEntry."""
+        entry = ConfigEntry(
+            key=key,
+            type=entry_type,
+            label=label,
+            required=False,
+            default_value=default_value,
+            description=description,
+            category=self.category,
+            range=value_range,
+            format=entry_format,
+        )
+        _registry.append(entry)
+        return entry
 
 
 def get_setup_config_entries() -> tuple[ConfigEntry, ...]:

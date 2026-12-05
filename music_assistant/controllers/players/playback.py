@@ -199,8 +199,9 @@ class PlaybackMixin(_PlayerControllerBase):
         # handle command on player/source directly
         active_source = next((x for x in player.source_list if x.id == player.active_source), None)
         if active_source and not active_source.can_seek:
+            source_name = self.get_audio_source_name(active_source, player.player_id)
             msg = (
-                f"The active source ({active_source.name}) on player "
+                f"The active source ({source_name}) on player "
                 f"{player.name} does not support seeking"
             )
             raise PlayerCommandFailed(
@@ -525,6 +526,18 @@ class PlaybackMixin(_PlayerControllerBase):
 
         # forward to player
         await protocol.set_option(option_key=option_key, option_value=option_value)
+
+    def replaces_enqueued_media(self, player_id: str) -> bool:
+        """Return if the protocol that takes the player's next item can still replace it."""
+        if (player := self.get_player(player_id)) is None:
+            return False
+        target = (
+            self._get_control_target(
+                player, required_feature=PlayerFeature.ENQUEUE, require_active=True
+            )
+            or player.own_protocol
+        )
+        return target is not None and target.replaces_enqueued_media
 
     @handle_player_command(lock=PlayerLockPurpose.PLAYBACK)
     async def enqueue_next_media(self, player_id: str, media: PlayerMedia) -> None:
@@ -980,8 +993,9 @@ class PlaybackMixin(_PlayerControllerBase):
             )
             # raise if active source does not support play/pause
             if active_source and not active_source.can_play_pause:
+                source_name = self.get_audio_source_name(active_source, player.player_id)
                 msg = (
-                    f"The active source ({active_source.name}) on player "
+                    f"The active source ({source_name}) on player "
                     f"{player.name} does not support play/pause"
                 )
                 raise PlayerCommandFailed(
@@ -1048,8 +1062,9 @@ class PlaybackMixin(_PlayerControllerBase):
         active_source = next((x for x in player.source_list if x.id == player.active_source), None)
         if active_source and not active_source.can_play_pause:
             # raise if active source does not support play/pause
+            source_name = self.get_audio_source_name(active_source, player.player_id)
             msg = (
-                f"The active source ({active_source.name}) on player "
+                f"The active source ({source_name}) on player "
                 f"{player.name} does not support play/pause"
             )
             raise PlayerCommandFailed(
@@ -1116,7 +1131,7 @@ class PlaybackMixin(_PlayerControllerBase):
         :param player_id: player_id of the player.
         """
         self.mass.call_later(
-            self.mass.player_queues._get_pause_timeout(),
+            self.mass.player_queues.pause_timeout,
             self._end_fake_pause,
             player_id,
             task_id=f"fake_pause_{player_id}",

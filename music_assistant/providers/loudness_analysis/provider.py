@@ -4,8 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import re
-from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import timedelta
 from typing import TYPE_CHECKING
 
@@ -14,6 +13,7 @@ from music_assistant_models.enums import ConfigEntryType, MediaType, VolumeNorma
 
 from music_assistant.constants import LOUDNESS_MEASUREMENT_MIN_LUFS
 from music_assistant.controllers.streams.audio_analysis import PROVIDER_LOUDNESS_DOMAIN
+from music_assistant.helpers.audio import parse_ebur128_metrics
 from music_assistant.helpers.datetime import utc
 from music_assistant.helpers.ffmpeg import FFMpeg
 from music_assistant.helpers.tags import write_replaygain_track_gain
@@ -38,9 +38,34 @@ DECODE_FAILURE_RETRY_DELAY = timedelta(hours=24)
 
 CONF_WRITE_REPLAYGAIN_TAGS = "write_replaygain_tags"
 
-_INTEGRATED_RE = re.compile(r"Integrated loudness:.*?I:\s*(-?\d+(?:\.\d+)?)\s*LUFS", re.DOTALL)
-_LRA_RE = re.compile(r"Loudness range:.*?LRA:\s*(-?\d+(?:\.\d+)?)\s*LU", re.DOTALL)
-_TRUE_PEAK_RE = re.compile(r"True peak:.*?Peak:\s*(-?\d+(?:\.\d+)?)\s*dBFS", re.DOTALL)
+# a line ebur128 logs per 100 ms of audio: the seconds measured and the loudness so far
+_FRAME_MARKER = "TARGET:"
+_FRAME_RE = re.compile(r"\bt:\s*(\d+(?:\.\d+)?)\s.*?\bI:\s*(-?\d+(?:\.\d+)?)\s*LUFS")
+
+
+class RunningLoudness:
+    """The loudness of the audio a session has measured so far, read from ebur128's frame log."""
+
+    def __init__(self) -> None:
+        """Initialize with nothing measured."""
+        # integrated loudness in LUFS and the seconds it covers, once gated audio is measured
+        self.value: tuple[float, float] | None = None
+
+    def take_line(self, line: str) -> bool:
+        """
+        Take a frame line of the ebur128 log, keeping only its latest value.
+
+        :param line: A line of the ffmpeg log.
+        :returns: Whether the line was a frame line, which must not be kept or logged.
+        """
+        if _FRAME_MARKER not in line:
+            return False
+        if (match := _FRAME_RE.search(line)) is not None:
+            loudness = float(match.group(2))
+            # ebur128 reports -70 LUFS until it has measured audio above its gate
+            if loudness > LOUDNESS_MEASUREMENT_MIN_LUFS:
+                self.value = (loudness, float(match.group(1)))
+        return True
 
 
 @dataclass
@@ -48,6 +73,7 @@ class LoudnessSessionData:
     """Per-session state for a loudness analysis job."""
 
     ffmpeg: FFMpeg
+    running: RunningLoudness = field(default_factory=RunningLoudness)
     chunks_received: int = 0
     eof_sent: bool = False
 
@@ -71,6 +97,8 @@ class LoudnessAnalysisProvider(AudioAnalysisProvider):
         """Initialize the provider."""
         super().__init__(mass, manifest, config, supported_features)
         self._data: dict[str, LoudnessSessionData] = {}
+        # sessions stored at the cap whose stream is still read, with the result once stored
+        self._held_tags: dict[str, tuple[StreamDetails, AudioAnalysisData | None]] = {}
 
     async def get_config_entries(self) -> tuple[ConfigEntry, ...]:
         """Return config entries for this provider."""
@@ -110,8 +138,31 @@ class LoudnessAnalysisProvider(AudioAnalysisProvider):
             ) from err
         data.chunks_received += 1
         if data.chunks_received >= MAX_DURATION_SECONDS:
-            # cap the analysis window for very long streams
-            await self._send_eof(data)
+            # the measurement is complete at the cap: store it now instead of when the
+            # stream ends, which for a long item or a station may never come cleanly.
+            # The tag waits for the end of the session, as the file is still being read
+            if (session := self._sessions.get(session_id)) is not None:
+                self._held_tags[session_id] = (session.streamdetails, None)
+            await super().finalize(session_id)
+
+    async def finalize(self, session_id: str) -> None:
+        """
+        Finalize the session and write the ReplayGain tag held back for it.
+
+        :param session_id: The analysis session ID.
+        """
+        await super().finalize(session_id)
+        await self._write_held_tag(session_id)
+
+    def running_loudness(self, session_id: str) -> tuple[float, float] | None:
+        """
+        Return the loudness of the audio measured so far in a session.
+
+        :param session_id: The analysis session ID.
+        :returns: The integrated loudness in LUFS and the seconds of audio it covers, or None.
+        """
+        data = self._data.get(session_id)
+        return data.running.value if data is not None else None
 
     async def cancel(self, session_id: str) -> None:
         """Cancel an in-progress loudness analysis session and release its decoder."""
@@ -120,13 +171,36 @@ class LoudnessAnalysisProvider(AudioAnalysisProvider):
             with contextlib.suppress(OSError):
                 await data.ffmpeg.close()
         await super().cancel(session_id)
+        # the file may still be read (a seek starts another stream of it): no tag then
+        self._held_tags.pop(session_id, None)
 
     async def post_analysis(
         self,
         streamdetails: StreamDetails,
         analysis: AudioAnalysisData,
     ) -> None:
-        """Write the ReplayGain track-gain tag back to the source file when configured."""
+        """
+        Write the ReplayGain track-gain tag back to the source file when configured.
+
+        For a session stored at the cap, the tag is written only once its file was read to the
+        end.
+        """
+        for session_id, (held_streamdetails, _) in self._held_tags.items():
+            if held_streamdetails is streamdetails:
+                self._held_tags[session_id] = (streamdetails, analysis)
+                return
+        await self._write_replaygain_tag(streamdetails, analysis)
+
+    async def _write_held_tag(self, session_id: str) -> None:
+        """Write the ReplayGain tag held back for a session stored at the cap."""
+        streamdetails, analysis = self._held_tags.pop(session_id, (None, None))
+        if streamdetails is not None and analysis is not None:
+            await self._write_replaygain_tag(streamdetails, analysis)
+
+    async def _write_replaygain_tag(
+        self, streamdetails: StreamDetails, analysis: AudioAnalysisData
+    ) -> None:
+        """Write the ReplayGain track-gain tag of an analysis to the source file when configured."""
         if not isinstance(streamdetails.path, str) or not streamdetails.path:
             return
         if not self.config.get_value(CONF_WRITE_REPLAYGAIN_TAGS):
@@ -169,17 +243,19 @@ class LoudnessAnalysisProvider(AudioAnalysisProvider):
         )
         if provider_loudness is not None:
             return False
+        running = RunningLoudness()
         ffmpeg = FFMpeg(
             audio_input="-",
             input_format=audio_format,
             output_format=audio_format,
             audio_output="NULL",
-            filter_params=["ebur128=framelog=verbose:peak=true"],
+            filter_params=["ebur128=framelog=info:peak=true"],
             collect_log_history=True,
             loglevel="info",
+            log_line_handler=running.take_line,
         )
         await ffmpeg.start()
-        self._data[session_id] = LoudnessSessionData(ffmpeg=ffmpeg)
+        self._data[session_id] = LoudnessSessionData(ffmpeg=ffmpeg, running=running)
         return True
 
     async def _finalize(self, session_id: str) -> AudioAnalysisData | None:
@@ -202,7 +278,7 @@ class LoudnessAnalysisProvider(AudioAnalysisProvider):
                 retry_at=utc() + DECODE_FAILURE_RETRY_DELAY,
             ) from err
 
-        metrics = _parse_ebur128_metrics(data.ffmpeg.log_history)
+        metrics = parse_ebur128_metrics(data.ffmpeg.log_history)
         await data.ffmpeg.close()
 
         session = self._sessions.get(session_id)
@@ -233,8 +309,8 @@ class LoudnessAnalysisProvider(AudioAnalysisProvider):
             loudness_range=round(loudness_range, 2) if loudness_range is not None else None,
             true_peak=round(true_peak, 2) if true_peak is not None else None,
         )
-        # update in-memory streamdetails so subsequent seeks use the measurement
-        # instead of dynamic normalization
+        # update in-memory streamdetails so a gain chosen for the item from now on uses
+        # the measurement
         session.streamdetails.loudness = round(loudness, 2)
         self.logger.debug(
             "Loudness measurement for %s: %s LUFS (LRA=%s LU, peak=%s dBTP)",
@@ -252,24 +328,3 @@ class LoudnessAnalysisProvider(AudioAnalysisProvider):
         data.eof_sent = True
         with contextlib.suppress(OSError):
             await data.ffmpeg.write_eof()
-
-
-def _parse_ebur128_metrics(
-    log_lines: Iterable[str],
-) -> tuple[float | None, float | None, float | None]:
-    """Extract (integrated_loudness, loudness_range, true_peak) from an ebur128 log."""
-    log = "\n".join(log_lines)
-    integrated = _match_float(_INTEGRATED_RE, log)
-    lra = _match_float(_LRA_RE, log)
-    true_peak = _match_float(_TRUE_PEAK_RE, log)
-    return integrated, lra, true_peak
-
-
-def _match_float(pattern: re.Pattern[str], text: str) -> float | None:
-    match = pattern.search(text)
-    if not match:
-        return None
-    try:
-        return float(match.group(1))
-    except ValueError:
-        return None

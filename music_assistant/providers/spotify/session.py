@@ -57,6 +57,7 @@ class SpotifySession:
         throttler: ThrottlerManager,
         get_auth: Callable[[], Awaitable[dict[str, Any]]],
         on_unauthorized: Callable[[], None],
+        get_country: Callable[[], str | None],
         has_fallback: bool = False,
     ) -> None:
         """
@@ -69,6 +70,8 @@ class SpotifySession:
         :param throttler: Throttler that paces the requests of this session.
         :param get_auth: Returns a valid access token of this session.
         :param on_unauthorized: Called when Spotify rejects the access token of this session.
+        :param get_country: Returns the country code of the signed-in account, None while it
+            is not known.
         :param has_fallback: Whether another session serves user actions and playback while this
             one is rate limited, so such a request gives up on a limit at once.
         """
@@ -79,6 +82,7 @@ class SpotifySession:
         self.throttler = throttler
         self._get_auth = get_auth
         self._on_unauthorized = on_unauthorized
+        self._get_country = get_country
         self._has_fallback = has_fallback
         self._last_rate_limit_reason: str | None = None
         self._last_rate_limit_at: datetime | None = None
@@ -105,10 +109,13 @@ class SpotifySession:
         :param endpoint: API endpoint to call.
         :param auth_info: Access token to use instead of the one of this session.
         :param params: Query parameters of the request.
+        :return: The body of the answer, an empty dict when Spotify answers without content.
         :raises MediaNotFoundError: When Spotify does not have, or does not share, the item.
         """
-        params["market"] = "from_token"
-        params["country"] = "from_token"
+        # from_token makes Spotify use the country of the account behind the token
+        market = self._get_country() or "from_token"
+        params["market"] = market
+        params["country"] = market
         locale = self.mass.metadata.locale.replace("_", "-")
         language = locale.split("-")[0]
         headers = {"Accept-Language": f"{locale}, {language};q=0.9, *;q=0.5"}
@@ -139,6 +146,8 @@ class SpotifySession:
                 raise MediaNotFoundError(f"{endpoint} not found")
 
             response.raise_for_status()
+            if response.status == 204:
+                return {}
             result: dict[str, Any] = await response.json(loads=json_loads)
             if etag := response.headers.get("ETag"):
                 result["etag"] = etag

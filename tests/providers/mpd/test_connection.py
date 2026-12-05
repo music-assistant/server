@@ -395,10 +395,10 @@ async def test_idle_loop_socket_error_is_treated_as_a_lost_connection(
     """A raw socket error ending the idle loop must reconnect, like an MPDError does."""
     player = make_mpd_player()
 
-    async def _abort() -> str:
+    async def _abort() -> list[str]:
         raise ConnectionAbortedError(103, "Software caused connection abort")
 
-    async def _idle() -> AsyncIterator[str]:
+    async def _idle(_subsystems: tuple[str, ...] = ()) -> AsyncIterator[list[str]]:
         yield await _abort()
 
     idle_client = MagicMock()
@@ -410,6 +410,32 @@ async def test_idle_loop_socket_error_is_treated_as_a_lost_connection(
 
     assert player.available is False
     _assert_reconnect_scheduled(player)
+
+
+async def test_a_pushed_change_syncs_the_state_at_once(
+    make_mpd_player: Callable[..., MPDPlayer],
+) -> None:
+    """The end of a song that MPD pushes over the idle connection reaches the player at once."""
+    player = make_mpd_player()
+    player._attr_playback_state = PlaybackState.PLAYING
+    client = _mock_client()
+    player._client = client
+    watched: list[tuple[str, ...]] = []
+
+    async def _idle(subsystems: tuple[str, ...] = ()) -> AsyncIterator[list[str]]:
+        watched.append(subsystems)
+        # python-mpd2 yields the subsystems that changed in one idle cycle as a list
+        yield ["player"]
+
+    idle_client = MagicMock()
+    idle_client.idle = _idle
+    player._idle_client = idle_client
+
+    await player._idle_loop()
+
+    client.status.assert_awaited_once()
+    assert player.playback_state == PlaybackState.IDLE
+    assert watched == [("player", "mixer", "playlist")]
 
 
 async def test_bare_connection_error_is_logged_by_name(

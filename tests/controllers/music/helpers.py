@@ -26,7 +26,7 @@ def create_track(
     item_id: str,
     name: str = "Test Track",
     isrc: str = ISRC,
-    duration: int = 200,
+    duration: float = 200,
 ) -> Track:
     """
     Create a Track as it would be received from a music provider.

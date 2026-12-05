@@ -67,6 +67,7 @@ _CLIENT_CODE = (
     "_is_current_client_event",
     "_await_client_hello",
     "_apply_hass_esphome_enrichment",
+    "_look_for_set_of",
 )
 
 

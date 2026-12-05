@@ -13,6 +13,7 @@ from music_assistant_models.queue_item import QueueItem
 
 from music_assistant.controllers.player_queues import PlayerQueuesController
 from music_assistant.controllers.player_queues.state import PlayerQueueData, SleepTimerTarget
+from music_assistant.controllers.streams.errors import RadioStreamRefusedError
 from music_assistant.models.music_provider import MusicProvider, ProviderStreamLimitError
 
 QUEUE_ID = "q1"
@@ -199,6 +200,28 @@ async def test_play_index_stops_and_reports_a_source_capacity_failure() -> None:
     ctrl.stop = AsyncMock()  # type: ignore[method-assign]
 
     with pytest.raises(ProviderStreamLimitError):
+        await ctrl.play_index(QUEUE_ID, 1)
+
+    assert queue_item.available
+    assert ctrl._load_item.await_count == 1
+    ctrl.stop.assert_awaited_once_with(QUEUE_ID)
+
+
+@pytest.mark.asyncio
+async def test_play_index_stops_and_reports_a_full_radio_station() -> None:
+    """A full radio station stops the queue and reaches the user instead of a skip."""
+    ctrl, _queue, _signals = _controller_with_stale_queue()
+    queue_item = ctrl._queue_data[QUEUE_ID].items[1]
+    ctrl._load_item = AsyncMock(  # type: ignore[method-assign]
+        side_effect=RadioStreamRefusedError(
+            "http://radio.example.com/stream", "403 Too many clients connected"
+        )
+    )
+    # another item is available, so a skip would otherwise be attempted
+    ctrl._get_next_index = Mock(return_value=0)  # type: ignore[method-assign]
+    ctrl.stop = AsyncMock()  # type: ignore[method-assign]
+
+    with pytest.raises(RadioStreamRefusedError):
         await ctrl.play_index(QUEUE_ID, 1)
 
     assert queue_item.available

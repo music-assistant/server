@@ -154,6 +154,14 @@ class SpotifyConnectBackend(ABC):
         restart). None is returned when no audio pipe is available.
         """
 
+    async def discard_unread_audio(self) -> None:  # noqa: B027
+        """
+        Throw away audio the backend delivered while no stream read it.
+
+        Called when a player claims the source, before its stream starts reading, so the
+        stream does not open with audio from before it.
+        """
+
     @abstractmethod
     async def play(self, uri: str, *, skip_to_uri: str | None = None) -> None:
         """

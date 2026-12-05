@@ -694,9 +694,8 @@ def get_normalization_details(
         return AudioNormalizationDetails(mode=mode)
     measurement_source = AudioNormalizationMeasurementSource.UNKNOWN
     measured_lufs: float | None = None
-    if mode == VolumeNormalizationMode.DYNAMIC:
-        measurement_source = AudioNormalizationMeasurementSource.LIVE
-    elif mode == VolumeNormalizationMode.FIXED_GAIN:
+    if mode in (VolumeNormalizationMode.DYNAMIC, VolumeNormalizationMode.FIXED_GAIN):
+        # a fixed gain, or Automatic's gain from an estimate: no measurement of the item
         measurement_source = AudioNormalizationMeasurementSource.FALLBACK
     elif streamdetails.prefer_album_loudness and streamdetails.loudness_album is not None:
         measurement_source = AudioNormalizationMeasurementSource.ALBUM

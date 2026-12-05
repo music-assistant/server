@@ -830,18 +830,25 @@ async def test_a_queue_that_is_transferred_to_a_group_that_plays_waits_for_its_m
     await _stop(scenario, group_id)
 
 
-@pytest.mark.parametrize("group", ["fixed sync group", "universal group"])
-@pytest.mark.parametrize("after", ["its members played out", "a member plays something else"])
+@pytest.mark.parametrize(
+    ("group", "after"),
+    [
+        ("fixed sync group", "its members played out"),
+        ("fixed sync group", "a member plays something else"),
+        # a universal group whose members played out is idle at once
+        ("universal group", "a member plays something else"),
+    ],
+)
 async def test_a_resume_of_a_group_that_still_reads_as_playing_waits_for_its_members(
     scenario: Scenario, group: str, after: str
 ) -> None:
     """
     A resume of a group that reads as playing while its queue does not play waits for its members.
 
-    The group plays on Kitchen and Office, without Den. Kitchen and Office play the track
-    out, or Kitchen plays something of its own instead: the group still reads as playing. A
-    resume of its queue starts it: Den's plug is switched on, and the group plays its queue
-    on all three once Den has started up.
+    The group plays on Kitchen and Office, without Den. Kitchen plays something of its own
+    instead, or, for a sync group, Kitchen and Office play the track out: the group still reads
+    as playing. A resume of its queue starts it: Den's plug is switched on, and the group plays
+    its queue on all three once Den has started up.
 
     :param after: What happened to the playback of the group.
     """

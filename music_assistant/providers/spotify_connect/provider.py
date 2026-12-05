@@ -169,6 +169,9 @@ class _PlayerDaemon:
     # 'inactive' events; gates the resume kick in on_source_selected (skip if
     # already playing) and the play_media trigger in the event handler.
     playing: bool = False
+    # set by a 'buffering' report and cleared by every other play state: the session plays
+    # but waits for its audio, which may only flow once a stream reads it
+    buffering: bool = False
     # True while MA is the active Spotify Connect device (set on 'active',
     # cleared on 'inactive'); gates get_stream_details and transport commands.
     spotify_session_active: bool = False
@@ -206,11 +209,12 @@ class _PlayerDaemon:
             and metadata.elapsed_time is not None
             and metadata.elapsed_time_last_updated is not None
         ):
-            now = int(time.time())
+            now = time.time()
             if not playing:
-                metadata.elapsed_time += int(now - metadata.elapsed_time_last_updated)
+                metadata.elapsed_time += now - metadata.elapsed_time_last_updated
             metadata.elapsed_time_last_updated = now
         self.playing = playing
+        self.buffering = False
 
 
 class SpotifyConnectProvider(PluginProvider):
@@ -482,7 +486,7 @@ class SpotifyConnectProvider(PluginProvider):
             playback_session_id is not None
             and playback_session_id == daemon.streamed_playback_session_id
         )
-        if reopened and not daemon.playing:
+        if reopened and not daemon.playing and not daemon.buffering:
             self.logger.debug(
                 "Not resuming Spotify for %s: the player reopened its stream", active_player_id
             )
@@ -512,6 +516,11 @@ class SpotifyConnectProvider(PluginProvider):
             except Exception as err:  # noqa: BLE001 - player code, stopping is best effort
                 self.logger.debug("Failed to stop previous player %s: %s", prev_player_id, err)
 
+        # unread audio predates this claim, unless the backend already plays (then it starts
+        # this playback) or the player reopens its own stream; a resume also needs it emptied
+        if not reopened and not daemon.playing:
+            await daemon.backend.discard_unread_audio()
+
         # Push the options the session reported before this claim existed, so the
         # queue mirrors the session's shuffle/repeat state from the start.
         if daemon.last_playback_options is not None:
@@ -523,9 +532,10 @@ class SpotifyConnectProvider(PluginProvider):
                 repeat_mode=daemon.last_playback_options.repeat,
             )
 
-        # Externally triggered: the backend is already playing → nothing to do.
-        # Otherwise acquire playback, then confirm it actually started.
-        if not daemon.playing:
+        # Externally triggered: the backend is already playing, or buffering until this
+        # stream reads its audio → nothing to do (waiting for 'playing' here would hold up
+        # that stream). Otherwise acquire playback, then confirm it actually started.
+        if not daemon.playing and not daemon.buffering:
             try:
                 if daemon.spotify_session_active:
                     # Still the active Spotify device (just paused) → resume.
@@ -554,7 +564,7 @@ class SpotifyConnectProvider(PluginProvider):
         if daemon.active_session_id == stream_session_id:
             daemon.streamed_playback_session_id = playback_session_id
 
-        # The backend reports 100% volume until told otherwise; push the player's
+        # The backend reports its own volume until told otherwise; push the player's
         # volume so the Spotify app's absolute volume commands start from the
         # real level. Not awaited: go-librespot can only answer once something
         # reads its audio, and that reader is the stream this call holds up.
@@ -573,7 +583,7 @@ class SpotifyConnectProvider(PluginProvider):
         # the live claim of the new stream.
         if daemon.active_session_id != stream_session_id:
             return
-        if daemon.playing:
+        if daemon.playing or daemon.buffering:
             daemon.pending_release_task = self.mass.create_task(
                 self._deferred_release(daemon, owner_player_id, stream_session_id)
             )
@@ -615,7 +625,13 @@ class SpotifyConnectProvider(PluginProvider):
         if daemon is None:
             return
         if not daemon.playing and not daemon.spotify_session_active:
-            raise self._not_active_error(daemon)
+            if action != SourceControl.PLAY or not daemon.last_context_uri:
+                raise self._not_active_error(daemon)
+            # The session ended while the player kept this source (a backend restart or a lost
+            # connection): take playback back; the 'playing' event that follows restarts the stream.
+            self.logger.info("Taking Spotify playback back to Music Assistant")
+            await daemon.backend.play(daemon.last_context_uri, skip_to_uri=daemon.last_track_uri)
+            return
         try:
             if action == SourceControl.PLAY:
                 await daemon.backend.resume()
@@ -1020,7 +1036,7 @@ class SpotifyConnectProvider(PluginProvider):
     def _schedule_play_media(self, daemon: _PlayerDaemon) -> None:
         """Schedule playback when Spotify is active and no player owns the source."""
         if (
-            not daemon.playing
+            not (daemon.playing or daemon.buffering)
             or not daemon.spotify_session_active
             or daemon.in_use_by_player
             or (
@@ -1091,7 +1107,7 @@ class SpotifyConnectProvider(PluginProvider):
             await asyncio.sleep(PLAY_MEDIA_DEBOUNCE_S)
         except asyncio.CancelledError:
             return
-        if not daemon.playing or daemon.in_use_by_player:
+        if not (daemon.playing or daemon.buffering) or daemon.in_use_by_player:
             return
         # an explicitly selected player wins, else the daemon's own connected player
         target_player_id = daemon.active_player_id or self.mass.players.resolve_player_id(
@@ -1137,7 +1153,7 @@ class SpotifyConnectProvider(PluginProvider):
         daemon.active_session_id = None
         if daemon.in_use_by_player == owner_player_id:
             daemon.in_use_by_player = None
-        if daemon.playing:
+        if daemon.playing or daemon.buffering:
             # MA-side stop/queue-clear: release the Spotify session so the app
             # drops the device as its playback target — the daemon would
             # otherwise keep playing into a pipe nobody consumes and the app
@@ -1182,7 +1198,9 @@ class SpotifyConnectProvider(PluginProvider):
                 )
             )
 
-    async def _handle_backend_event(self, daemon: _PlayerDaemon, event: BackendEvent) -> None:
+    async def _handle_backend_event(  # noqa: PLR0915
+        self, daemon: _PlayerDaemon, event: BackendEvent
+    ) -> None:
         """Dispatch a single normalized event received from a daemon's backend."""
         if daemon.stop_called:
             # a deliberately stopped daemon (unload, rename restart, player removal)
@@ -1220,10 +1238,10 @@ class SpotifyConnectProvider(PluginProvider):
             daemon.spotify_session_active = True
             daemon.last_session_active_time = time.time()
             # A (re)activation supersedes any deferred play_media from a previous
-            # session. Reconcile afterwards because 'playing' may arrive first.
+            # session. Reconcile afterwards because 'playing' or 'buffering' may arrive first.
             self._cancel_pending_play_media(daemon)
             self.logger.info("Spotify Connect session active for %s", daemon.publish_name)
-            # A new session starts at the backend's 100% volume default; push the
+            # A new session starts at the backend's own volume, not the player's; push the
             # target player's volume so the Spotify app's slider is correct from
             # device selection, before any playback starts. (In the soloist
             # player_only mode the backend pins 100% and ignores the pushed
@@ -1242,8 +1260,13 @@ class SpotifyConnectProvider(PluginProvider):
             if prev_player_id:
                 self._schedule_pause_stop(daemon, prev_player_id)
             return
-        elif event.type is BackendEventType.PLAYING:
-            daemon.set_playing(True)
+        elif event.type in (BackendEventType.PLAYING, BackendEventType.BUFFERING):
+            if event.type is BackendEventType.PLAYING:
+                daemon.set_playing(True)
+            else:
+                # starts playback like 'playing': a backend whose audio only flows while
+                # a stream reads it stays buffering until that stream runs
+                daemon.buffering = True
             # A resume can arrive while the pause-stop is still in flight on a
             # slow player; cancel it so it doesn't kill the restarted stream.
             # (a stop that already completed is fine: play_media below restarts)
@@ -1287,7 +1310,7 @@ class SpotifyConnectProvider(PluginProvider):
             self._apply_metadata(daemon, event.metadata)
         elif event.type is BackendEventType.POSITION and event.position is not None:
             daemon.stream_metadata.elapsed_time = event.position
-            daemon.stream_metadata.elapsed_time_last_updated = int(time.time())
+            daemon.stream_metadata.elapsed_time_last_updated = time.time()
 
         if event.type is BackendEventType.VOLUME and event.volume is not None:
             await self._handle_volume_event(daemon, event.volume)
@@ -1366,7 +1389,7 @@ class SpotifyConnectProvider(PluginProvider):
         daemon.stream_metadata.description = None
         daemon.stream_metadata.duration = metadata.duration
         daemon.stream_metadata.elapsed_time = metadata.position
-        daemon.stream_metadata.elapsed_time_last_updated = int(time.time())
+        daemon.stream_metadata.elapsed_time_last_updated = time.time()
 
     async def _handle_volume_event(self, daemon: _PlayerDaemon, volume: int) -> None:
         """
@@ -1419,7 +1442,7 @@ class SpotifyConnectProvider(PluginProvider):
         volume = max(0, min(100, volume_level))
         # No dedupe against last_volume_sent here: it holds the last value
         # exchanged with the backend, not the backend's current volume, which
-        # resets to its 100% default on a new session or backend restart.
+        # starts over at its own default on a new session or backend restart.
         try:
             await self._push_volume_to_backend(daemon, volume)
         except Exception as err:  # noqa: BLE001 - volume sync is best effort

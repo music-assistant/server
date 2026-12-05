@@ -28,6 +28,7 @@ from music_assistant.constants import (
 from music_assistant.controllers.music import MusicController
 from music_assistant.controllers.player_queues.config import (
     CATEGORY_AUTOPLAY,
+    CATEGORY_AVOID_REPEATS,
     CATEGORY_CLICK_ACTIONS,
     CATEGORY_CROSSFADE,
     CATEGORY_DEFAULT_ENQUEUE_OPTION,
@@ -46,6 +47,7 @@ from music_assistant.controllers.player_queues.constants import (
     CONF_DEFAULT_CLICK_ACTION_ARTIST,
     CONF_DEFAULT_CLICK_ACTION_GENRE,
     CONF_DEFAULT_CLICK_ACTION_PLAYLIST,
+    CONF_DEFAULT_CLICK_ACTION_PODCAST_EPISODE,
     CONF_DEFAULT_CLICK_ACTION_RADIO,
     CONF_DEFAULT_CLICK_ACTION_TRACK,
     CONF_DEFAULT_ENQUEUE_OPTION_ALBUM,
@@ -63,7 +65,6 @@ from music_assistant.controllers.player_queues.constants import (
     CONF_SMART_SHUFFLE_ARTIST_RECENCY,
     CONF_SMART_SHUFFLE_DUPLICATE_GAP,
     CONF_SMART_SHUFFLE_ENABLED,
-    CONF_SMART_SHUFFLE_OPTIMIZE_SMART_FADES,
     CONF_SMART_SHUFFLE_SONG_RECENCY,
     PLAY_ACTION_PLAY_FROM_HERE,
     PLAY_ACTION_PLAY_TRACK,
@@ -133,23 +134,24 @@ def test_core_config_entries_artist_order() -> None:
 
 def test_core_config_entries_click_actions() -> None:
     """
-    The click actions clients read: browsing by default, and a track playing on from where it sits.
+    The click actions clients read: tracks, radio and podcast episodes play, the rest open.
 
     This is a cross-client contract rather than something the server itself reads, so the keys,
     their option values and their defaults are pinned here: a client resolving a value that is no
     longer offered would silently fall back to its own behaviour.
     """
     by_key = _by_key(core_config_entries(_mass(similar_tracks=True, smart_fades=True)))
-    click_keys = (
-        CONF_DEFAULT_CLICK_ACTION_ARTIST,
-        CONF_DEFAULT_CLICK_ACTION_ALBUM,
-        CONF_DEFAULT_CLICK_ACTION_TRACK,
-        CONF_DEFAULT_CLICK_ACTION_GENRE,
-        CONF_DEFAULT_CLICK_ACTION_RADIO,
-        CONF_DEFAULT_CLICK_ACTION_PLAYLIST,
-    )
-    for key in click_keys:
-        assert by_key[key].default_value == CLICK_ACTION_BROWSE
+    click_defaults = {
+        CONF_DEFAULT_CLICK_ACTION_ARTIST: CLICK_ACTION_BROWSE,
+        CONF_DEFAULT_CLICK_ACTION_ALBUM: CLICK_ACTION_BROWSE,
+        CONF_DEFAULT_CLICK_ACTION_TRACK: CLICK_ACTION_PLAY,
+        CONF_DEFAULT_CLICK_ACTION_GENRE: CLICK_ACTION_BROWSE,
+        CONF_DEFAULT_CLICK_ACTION_RADIO: CLICK_ACTION_PLAY,
+        CONF_DEFAULT_CLICK_ACTION_PODCAST_EPISODE: CLICK_ACTION_PLAY,
+        CONF_DEFAULT_CLICK_ACTION_PLAYLIST: CLICK_ACTION_BROWSE,
+    }
+    for key, default in click_defaults.items():
+        assert by_key[key].default_value == default
         assert {opt.value for opt in by_key[key].options} == {
             CLICK_ACTION_BROWSE,
             CLICK_ACTION_PLAY,
@@ -161,7 +163,7 @@ def test_core_config_entries_click_actions() -> None:
             PLAY_ACTION_PLAY_TRACK,
         }
     for key in (
-        *click_keys,
+        *click_defaults,
         CONF_DEFAULT_PLAY_ACTION_ALBUM_TRACK,
         CONF_DEFAULT_PLAY_ACTION_PLAYLIST_TRACK,
     ):
@@ -176,13 +178,6 @@ def test_core_config_entries_global_feature_defaults() -> None:
     smart_shuffle = by_key[CONF_SMART_SHUFFLE_ENABLED]
     assert smart_shuffle.default_value == CONF_VALUE_DISABLED
     assert {opt.value for opt in smart_shuffle.options} == {CONF_VALUE_ENABLED, CONF_VALUE_DISABLED}
-    # The ordering option is opt-in by default.
-    smart_fades_ordering = by_key[CONF_SMART_SHUFFLE_OPTIMIZE_SMART_FADES]
-    assert smart_fades_ordering.default_value == CONF_VALUE_DISABLED
-    assert {opt.value for opt in smart_fades_ordering.options} == {
-        CONF_VALUE_ENABLED,
-        CONF_VALUE_DISABLED,
-    }
     volume_normalization = by_key[CONF_VOLUME_NORMALIZATION]
     assert volume_normalization.default_value == CONF_VALUE_ENABLED
     assert CONF_VALUE_GLOBAL not in {opt.value for opt in volume_normalization.options}
@@ -204,11 +199,25 @@ def test_core_config_entries_section_order() -> None:
         CATEGORY_DEFAULT_ENQUEUE_OPTION,
         CATEGORY_ITEMS_TO_SELECT,
         CATEGORY_SMART_SHUFFLE,
+        CATEGORY_AVOID_REPEATS,
         CATEGORY_AUTOPLAY,
         CATEGORY_CROSSFADE,
         CATEGORY_VOLUME_NORMALIZATION,
         CATEGORY_PLAYBACK,
     ]
+
+
+def test_core_config_entries_recency_windows_avoid_repeats() -> None:
+    """The recency windows have a section of their own that shows without smart shuffle on."""
+    by_key = _by_key(core_config_entries(_mass(similar_tracks=True, smart_fades=True)))
+    for key in (
+        CONF_SMART_SHUFFLE_SONG_RECENCY,
+        CONF_SMART_SHUFFLE_ARTIST_RECENCY,
+        CONF_SMART_SHUFFLE_DUPLICATE_GAP,
+    ):
+        assert by_key[key].category == CATEGORY_AVOID_REPEATS
+        # they also apply to Autoplay and dynamic playlists
+        assert by_key[key].depends_on is None
 
 
 @pytest.mark.parametrize("per_queue", [False, True], ids=["global", "queue"])
@@ -232,16 +241,13 @@ def test_config_entries_fine_tuning_is_advanced() -> None:
         CONF_DEFAULT_ENQUEUE_OPTION_PLAYLIST,
         CONF_DEFAULT_ENQUEUE_SELECT_ARTIST,
         CONF_DEFAULT_ENQUEUE_SELECT_ALBUM,
-        CONF_SMART_SHUFFLE_OPTIMIZE_SMART_FADES,
         CONF_SMART_SHUFFLE_SONG_RECENCY,
         CONF_SMART_SHUFFLE_ARTIST_RECENCY,
         CONF_SMART_SHUFFLE_DUPLICATE_GAP,
         CONF_PAUSE_TIMEOUT,
     }
     queue = queue_config_entries(mass)
-    assert {entry.key for entry in queue if entry.advanced} == {
-        CONF_SMART_SHUFFLE_OPTIMIZE_SMART_FADES
-    }
+    assert {entry.key for entry in queue if entry.advanced} == set()
 
 
 def test_queue_config_entries_offer_global_option() -> None:
@@ -249,7 +255,6 @@ def test_queue_config_entries_offer_global_option() -> None:
     by_key = _by_key(queue_config_entries(_mass(similar_tracks=True, smart_fades=True)))
     for key in (
         CONF_SMART_SHUFFLE_ENABLED,
-        CONF_SMART_SHUFFLE_OPTIMIZE_SMART_FADES,
         CONF_VOLUME_NORMALIZATION,
         CONF_CROSSFADE_MODE,
         CONF_AUTOPLAY_MODE,

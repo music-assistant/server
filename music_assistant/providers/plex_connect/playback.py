@@ -37,22 +37,6 @@ class PlaybackMixin:
             self, player_id: str, keys: list[str] | None = None
         ) -> list[str]: ...
 
-    async def _seek_to_offset_after_playback(self, player_id: str, offset: int) -> None:
-        """
-        Seek to the specified offset after playback starts.
-
-        :param player_id: The player ID to seek on.
-        :param offset: The offset in milliseconds.
-        """
-        queue = self.provider.mass.player_queues.get(player_id)
-        if queue and queue.current_item:
-            try:
-                await self.provider.mass.players.cmd_seek(player_id, offset // 1000)
-            except Exception as e:  # noqa: BLE001 - player provider code, seeking is best effort
-                LOGGER.debug("Could not seek to offset %sms: %s", offset, e)
-        else:
-            LOGGER.warning("Queue not ready for seeking after timeout")
-
     async def handle_pause(self, request: web.Request) -> web.Response:
         """Handle pause command."""
         self._updating_from_plex = True
@@ -260,3 +244,19 @@ class PlaybackMixin:
             self._remember_synced_queue(self._ma_player_id)
 
         return web.Response(status=200)
+
+    async def _seek_to_offset_after_playback(self, player_id: str, offset: int) -> None:
+        """
+        Seek to the specified offset after playback starts.
+
+        :param player_id: The player ID to seek on.
+        :param offset: The offset in milliseconds.
+        """
+        queue = self.provider.mass.player_queues.get(player_id)
+        if queue and queue.current_item:
+            try:
+                await self.provider.mass.players.cmd_seek(player_id, offset // 1000)
+            except Exception as e:  # noqa: BLE001 - player provider code, seeking is best effort
+                LOGGER.debug("Could not seek to offset %sms: %s", offset, e)
+        else:
+            LOGGER.warning("Queue not ready for seeking after timeout")

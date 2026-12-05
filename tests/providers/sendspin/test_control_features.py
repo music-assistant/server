@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import Mock, PropertyMock
 
 import pytest
@@ -13,6 +13,7 @@ from aiosendspin.server import VolumeChangedEvent
 from music_assistant_models.enums import PlayerFeature
 
 import music_assistant.providers.sendspin.player as player_module
+from music_assistant.constants import PlaybackMethod
 from music_assistant.models.player_protocol import PlayerProtocol
 from music_assistant.providers.sendspin.player import SendspinBasePlayer, SendspinPlayer
 
@@ -61,7 +62,9 @@ def _player(
         buffer_capacity=1024,
         supported_commands=commands,
     )
-    client = SimpleNamespace(info=SimpleNamespace(player_support=support))
+    client = SimpleNamespace(
+        info=SimpleNamespace(player_support=support), group=SimpleNamespace(clients=[])
+    )
     provider = cast(
         "SendspinProvider",
         SimpleNamespace(
@@ -106,11 +109,59 @@ def test_a_server_that_allows_legacy_clients_keeps_the_flow_stream(
     """Players take a queue item by item only on a server for spec-compliant clients."""
     player = _player(None, allows_legacy_clients=allows_legacy_clients)
 
-    assert player.requires_flow_mode is allows_legacy_clients
+    assert player.playback_methods == (
+        {PlaybackMethod.CONTINUOUS}
+        if allows_legacy_clients
+        else {PlaybackMethod.PLAYER_QUEUE, PlaybackMethod.CONTINUOUS}
+    )
+    assert player.replaces_enqueued_media is not allows_legacy_clients
     takes_items = {PlayerFeature.ENQUEUE, PlayerFeature.GAPLESS_PLAYBACK}
     assert player.supported_features & takes_items == (
         set() if allows_legacy_clients else takes_items
     )
+
+
+@pytest.mark.usefixtures("player_role")
+@pytest.mark.parametrize(
+    ("allows_legacy_clients", "methods", "default"),
+    [
+        (True, {PlaybackMethod.CONTINUOUS}, PlaybackMethod.CONTINUOUS),
+        (
+            False,
+            {PlaybackMethod.PLAYER_QUEUE, PlaybackMethod.CONTINUOUS},
+            PlaybackMethod.PLAYER_QUEUE,
+        ),
+    ],
+)
+def test_the_legacy_clients_switch_decides_the_playback_methods(
+    allows_legacy_clients: bool, methods: set[PlaybackMethod], default: PlaybackMethod
+) -> None:
+    """With legacy clients allowed a player offers the continuous stream only."""
+    player = _player(None, allows_legacy_clients=allows_legacy_clients)
+
+    assert player.playback_methods == methods
+    assert player.default_playback_method is default
+
+
+@pytest.mark.usefixtures("player_role")
+@pytest.mark.parametrize("bridge_cuts", [True, False])
+def test_a_group_replaces_its_next_item_only_when_every_audio_role_can_cut(
+    bridge_cuts: bool,
+) -> None:
+    """A bridge without timestamped clears in the group keeps the queue's lock on the next item."""
+    player = _player(None, allows_legacy_clients=False)
+    cuts = Mock(supports_timestamped_clear=Mock(return_value=True))
+    bridge = Mock(supports_timestamped_clear=Mock(return_value=bridge_cuts))
+    no_audio = Mock(
+        get_audio_requirements=Mock(return_value=None),
+        supports_timestamped_clear=Mock(return_value=False),
+    )
+    cast("Any", player.api.group).clients = [
+        Mock(active_roles=(cuts, no_audio)),
+        Mock(active_roles=(bridge,)),
+    ]
+
+    assert player.replaces_enqueued_media is bridge_cuts
 
 
 def test_client_state_known_before_registration_seeds_the_features(

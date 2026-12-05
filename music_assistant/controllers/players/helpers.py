@@ -11,7 +11,7 @@ import asyncio
 import functools
 from collections.abc import Awaitable, Callable, Coroutine
 from contextlib import ExitStack
-from typing import TYPE_CHECKING, Any, Concatenate, TypedDict, overload
+from typing import TYPE_CHECKING, Any, Concatenate, NotRequired, TypedDict, overload
 
 from music_assistant_models.enums import PlaybackState, PlayerType
 from music_assistant_models.errors import (
@@ -50,6 +50,8 @@ class AnnounceData(TypedDict):
     # protocol that fetches the announcement stream when it is not the
     # own protocol of the player (e.g. one of its audio protocols)
     announce_player_id: str | None
+    # the group player that announces, for a member that plays the announcement of its group
+    group_player_id: NotRequired[str]
 
 
 @overload
