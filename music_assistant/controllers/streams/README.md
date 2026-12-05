@@ -77,6 +77,7 @@ controllers/streams/
   constants.py         - Shared constants (buffer sizes, config keys)
   errors.py            - Error types raised while acquiring a stream (RadioStreamRefusedError)
   ogg_handler.py       - Chained OGG stream stitching for radio
+  inband_titles.py     - Hands the title in a radio stream to its provider once it is heard
   smart_fades/         - Smart crossfade planning and mixing
     mixer.py           - SmartFadesMixer: loads both analysis rows, picks the fade, runs the mix
     fades.py           - SmartCrossFade, StandardCrossFade and VoiceOverFade: the ffmpeg mix per mode
@@ -191,6 +192,20 @@ their users and the streams that claim their items.
 `AudioProcessingManager`, initialized as `self.audio_processing` on the
 StreamsController, combines queue processing and per-player output plans into complete
 `AudioProcessingChain` snapshots attached to `StreamDetails`.
+
+### The Title in a Radio Stream
+
+A radio provider that shows what plays itself sets a metadata callback and
+`STREAMDETAILS_INBAND_TITLE_HANDOFF_KEY` in the data of its `StreamDetails`. The title the
+stream carries (ICY or chained Ogg) then goes to `STREAMDETAILS_INBAND_TITLE_KEY` instead of
+the stream metadata, for the callback to read. The reader is ahead of the listener: a
+station can send many seconds of audio at once when the stream opens, and the buffers of
+the server and the player add more. So `inband_titles.py` keeps a title with the second of
+the stream it was read at, and the playback tracker hands it over once the queue plays that
+second, and calls the callback at once. Some players (Sonos) start their position at 0 again
+when a new title reaches them, so a position that jumps back counts on from the last one. A
+stream played again gets a new buffer, and the count starts again with it. A title waits at
+most a minute, and one read without a buffer is handed over at once.
 
 ## Stream Source Selection
 
