@@ -68,6 +68,7 @@ def _controller(resolved: Any = None) -> tuple[Any, MagicMock, MagicMock]:
     player.active_source = None
     player.active_group = None
     player.synced_to = None
+    player.extra_data = {}
     # the code reads both player.<field> and the snapshot player.state: the mock is its own
     # state, so a value a test changes is the same for both
     player.state = player
