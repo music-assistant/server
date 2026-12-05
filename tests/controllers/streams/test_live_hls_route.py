@@ -257,7 +257,10 @@ async def test_a_radio_station_goes_out_as_a_live_stream_with_a_window(
     )
 
     playlist = _body(await _fetch_item(rig, "index.m3u8")).decode()
-    await asyncio.sleep(0.5)
+    # a station does not wait for its player, so it is cut to its end without more requests
+    live = rig.live(KeptStreamKey(SESSION_ID, QUEUE_ID, ITEM_ID, 0))
+    while not live.ended:
+        await asyncio.sleep(0.02)
     playlist = _body(await _fetch_item(rig, "index.m3u8")).decode()
     audio = await _decode(await _played(rig, _fetch_item, 7))
 
