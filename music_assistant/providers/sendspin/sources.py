@@ -82,6 +82,10 @@ OUTPUT_FORMAT = AudioFormat(
     channels=2,
 )
 
+# FFmpeg layout names for the FLAC channel order Sendspin audio wider than stereo uses.
+# Left unnamed, FFmpeg reads 3 and 4 channels in another order.
+FLAC_ORDER_CHANNEL_LAYOUTS = {3: "3.0", 4: "quad", 5: "5.0", 6: "5.1", 7: "6.1", 8: "7.1"}
+
 # Source audio the clock bridge buffers before playback starts, to absorb network jitter.
 TARGET_LATENCY_MS = 500
 
@@ -243,12 +247,14 @@ class SendspinSources:
                 async with asyncio.timeout(COLD_START_TIMEOUT_S):
                     await session.pcm_received.wait()
             audio_format = session.output_format or OUTPUT_FORMAT
+        layout = FLAC_ORDER_CHANNEL_LAYOUTS.get(audio_format.channels)
         return StreamDetails(
             provider=self.provider.instance_id,
             item_id=item_id,
             audio_format=audio_format,
             media_type=media_type,
             stream_type=StreamType.CUSTOM,
+            extra_input_args=["-channel_layout", layout] if layout else [],
         )
 
     async def on_source_selected(
