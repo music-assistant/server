@@ -15,7 +15,7 @@ from music_assistant_models.player import PlayerMedia
 
 from music_assistant.controllers.streams.constants import PacingProfile
 from music_assistant.controllers.streams.controller import AudioSourceStream, StreamsController
-from music_assistant.controllers.streams.file_stream import FileKey, FileStreams
+from music_assistant.controllers.streams.kept_streams import KeptStreamKey, KeptStreams
 from music_assistant.controllers.streams.live_hls_stream import LiveHlsStream
 from music_assistant.helpers.ffmpeg import check_ffmpeg_version
 from music_assistant.models.media_capabilities import AudioSourceMixin, AudioSourceRefusedError
@@ -69,7 +69,7 @@ class _LiveRig:
         _bind_hls(rig.ctrl, rig.player)
         for name in _LIVE_METHODS:
             setattr(rig.ctrl, name, MethodType(getattr(StreamsController, name), rig.ctrl))
-        rig.ctrl._live_source_streams = FileStreams()
+        rig.ctrl._live_source_streams = KeptStreams()
         rig.ctrl.mass.player_queues.queue_data_or_none.return_value = rig.queue_data
         rig.ctrl.mass.player_queues.flow_stream_finished.return_value = False
         rig.queue_data.queue.overlay_enabled = False
@@ -97,7 +97,7 @@ class _LiveRig:
             + self.ctrl.audio.get_queue_flow_stream.call_count
         )
 
-    def live(self, key: FileKey) -> LiveHlsStream:
+    def live(self, key: KeptStreamKey) -> LiveHlsStream:
         """
         Return the live stream the player fetches under a key.
 
@@ -112,7 +112,7 @@ class _LiveRig:
         streams = [
             live
             for registry in (self.ctrl._live_hls_streams, self.ctrl._live_source_streams)
-            for files in registry._files.values()
+            for files in registry._streams.values()
             for live in files.values()
         ]
         self.ctrl.release_file_streams(QUEUE_ID, None)

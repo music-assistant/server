@@ -16,8 +16,8 @@ from music_assistant_models.player import PlayerMedia
 
 from music_assistant.controllers.streams import hls_stream
 from music_assistant.controllers.streams.controller import StreamsController
-from music_assistant.controllers.streams.file_stream import FileKey, FileStreams
 from music_assistant.controllers.streams.hls_stream import HlsStream, encode_silence
+from music_assistant.controllers.streams.kept_streams import KeptStreamKey, KeptStreams
 from music_assistant.helpers.ffmpeg import check_ffmpeg_version, get_ffmpeg_stream
 from music_assistant.models.player_protocol import Delivery, PlayableFormat
 from tests.controllers.streams import test_file_stream_crossfade as crossfade
@@ -75,8 +75,8 @@ def _bind_hls(ctrl: MagicMock, player: MagicMock) -> None:
     player.output_codec_for.return_value = ContentType.FLAC
     player.flow_mode = False
     player.requires_content_length = False
-    ctrl._hls_streams = FileStreams()
-    ctrl._live_hls_streams = FileStreams()
+    ctrl._hls_streams = KeptStreams()
+    ctrl._live_hls_streams = KeptStreams()
     for name in _HLS_METHODS:
         setattr(ctrl, name, MethodType(getattr(StreamsController, name), ctrl))
 
@@ -194,7 +194,7 @@ async def _release(ctrl: MagicMock, current_session_id: str | None = None) -> No
     :param ctrl: The mocked streams controller of a rig.
     :param current_session_id: The session the queue plays in now.
     """
-    streams = [hls for files in ctrl._hls_streams._files.values() for hls in files.values()]
+    streams = [hls for files in ctrl._hls_streams._streams.values() for hls in files.values()]
     ctrl.release_file_streams(QUEUE_ID, current_session_id)
     for hls in streams:
         await asyncio.gather(*hls._tasks)
@@ -249,7 +249,7 @@ def _hls_stream(rig: _Rig) -> HlsStream:
 
     :param rig: The rig.
     """
-    hls = rig.ctrl._hls_streams.get(PLAYER_ID, FileKey(SESSION_ID, QUEUE_ID, ITEM_ID, 0))
+    hls = rig.ctrl._hls_streams.get(PLAYER_ID, KeptStreamKey(SESSION_ID, QUEUE_ID, ITEM_ID, 0))
     assert isinstance(hls, HlsStream)
     return hls
 
@@ -483,7 +483,7 @@ async def test_the_hls_streams_of_a_session_go_when_the_queue_moves_past_it() ->
 
     await _release(rig.ctrl, "another session")
 
-    assert rig.ctrl._hls_streams._files == {}
+    assert rig.ctrl._hls_streams._streams == {}
     assert not hls.in_use
 
 
@@ -494,7 +494,9 @@ async def test_an_episode_waits_for_the_length_of_its_source_once() -> None:
     rig.ctrl.audio.get_audio_buffer = AsyncMock(return_value=rig.buffer)
 
     await rig.ctrl._wait_for_source_length(_request("index.m3u8"), rig.player, rig.queue_item)
-    rig.ctrl._hls_streams.add(PLAYER_ID, FileKey(SESSION_ID, QUEUE_ID, ITEM_ID, 0), MagicMock())
+    rig.ctrl._hls_streams.add(
+        PLAYER_ID, KeptStreamKey(SESSION_ID, QUEUE_ID, ITEM_ID, 0), MagicMock()
+    )
     await rig.ctrl._wait_for_source_length(_request("0.m4s"), rig.player, rig.queue_item)
 
     rig.ctrl.audio.get_audio_buffer.assert_awaited_once()
@@ -538,7 +540,7 @@ async def test_a_mixed_track_is_cut_into_segments_from_its_mixes(
         # the player plays each segment while it fetches the next
         clock.now += _target_duration(playlist)
 
-    hls = hls_rig.ctrl._hls_streams.get(PLAYER_ID, FileKey(SESSION_ID, QUEUE_ID, "a", 0))
+    hls = hls_rig.ctrl._hls_streams.get(PLAYER_ID, KeptStreamKey(SESSION_ID, QUEUE_ID, "a", 0))
     assert isinstance(hls, HlsStream)
     assert hls.mix is not None
     assert hls.segment_seconds == (2 if realtime else 10)

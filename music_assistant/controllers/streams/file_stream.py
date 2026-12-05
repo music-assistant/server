@@ -15,7 +15,7 @@ import asyncio
 import re
 import time
 from copy import copy
-from typing import TYPE_CHECKING, Final, NamedTuple, Protocol
+from typing import TYPE_CHECKING, Final
 
 from music_assistant_models.enums import ContentType, MediaType
 
@@ -516,89 +516,3 @@ class FileStream:
         if self._is_mp3:
             return mp3_frame_offset(mp3_frame_count(frames), sample_rate)
         return self.header_size + frames * self.byte_rate // sample_rate
-
-
-class FileKey(NamedTuple):
-    """What makes a file: a track of a playback session, from the position it starts at."""
-
-    session_id: str
-    queue_id: str
-    queue_item_id: str
-    start_position: int
-
-
-class KeptItemStream(Protocol):
-    """The stream of a queue item that a player fetches in parts, kept between its requests."""
-
-    # the stream it is cut from, for a track that is mixed with its neighbours
-    mix: MixedTrack | None
-
-    @property
-    def in_use(self) -> bool:
-        """Return whether the stream is being sent to a player."""
-        ...
-
-    def close(self) -> None:
-        """Give up what the stream keeps."""
-        ...
-
-
-class FileStreams[StreamT: KeptItemStream = FileStream]:
-    """The files, or other streams in parts, of the tracks that players fetch."""
-
-    def __init__(self) -> None:
-        """Initialize instance."""
-        self._files: dict[str, dict[FileKey, StreamT]] = {}
-
-    def get(self, player_id: str, key: FileKey) -> StreamT | None:
-        """
-        Return the file a player fetches a track as, if it exists.
-
-        :param player_id: The id the player fetches the file under.
-        :param key: The track and the playback it belongs to.
-        """
-        files = self._files.get(player_id, {})
-        if (file := files.get(key)) is not None:
-            return file
-        # a fade into a track moves the position the track starts at
-        return next(
-            (
-                file
-                for known, file in files.items()
-                if file.mix is not None and known[:3] == key[:3]
-            ),
-            None,
-        )
-
-    def add(self, player_id: str, key: FileKey, file: StreamT) -> None:
-        """
-        Add the file a player fetches a track as, in place of the oldest it has too many.
-
-        :param player_id: The id the player fetches the file under.
-        :param key: The track and the playback it belongs to.
-        :param file: The file.
-        """
-        files = self._files.setdefault(player_id, {})
-        # the track that plays has a request open, and keeps its file
-        unread = [known for known, other in files.items() if not other.in_use]
-        files[key] = file
-        for known in unread[: max(len(files) - MAX_FILES_PER_PLAYER, 0)]:
-            files.pop(known).close()
-        # the audio of a mix is only kept for the track that plays and the one after it
-        for known in list(files)[:-MAX_MIXED_FILES_PER_PLAYER]:
-            if files[known].mix is not None and known in unread:
-                files.pop(known).close()
-
-    def release(self, queue_id: str, current_session_id: str | None) -> None:
-        """
-        Release the files of a queue that belong to a session it moved past.
-
-        :param queue_id: The queue whose files to release.
-        :param current_session_id: The session that owns playback now, if any.
-        """
-        for player_id, files in list(self._files.items()):
-            for key in list(files):
-                if key.queue_id == queue_id and key.session_id != current_session_id:
-                    files.pop(key).close()
-            if not files:
-                del self._files[player_id]
