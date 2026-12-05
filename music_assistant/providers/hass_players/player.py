@@ -395,7 +395,9 @@ class HomeAssistantPlayer(PlayerProtocol):
         # Update player supported features for PAUSE and NEXT_PREVIOUS
         if MediaPlayerEntityFeature.PAUSE in hass_supported_features:
             self._attr_supported_features.add(PlayerFeature.PAUSE)
-        else:
+        elif self._attr_playback_state != PlaybackState.PAUSED:
+            # some entities (e.g. a DLNA renderer) stop offering pause while they are
+            # paused; keep the pause they offered before, so a play unpauses them
             self._attr_supported_features.discard(PlayerFeature.PAUSE)
 
         has_next_prev = (
@@ -410,7 +412,7 @@ class HomeAssistantPlayer(PlayerProtocol):
         # Update the External source capabilities
         for source in self._attr_source_list:
             if source.id == "External":
-                source.can_play_pause = MediaPlayerEntityFeature.PAUSE in hass_supported_features
+                source.can_play_pause = PlayerFeature.PAUSE in self._attr_supported_features
                 source.can_next_previous = has_next_prev
                 source.can_seek = MediaPlayerEntityFeature.SEEK in hass_supported_features
                 break
