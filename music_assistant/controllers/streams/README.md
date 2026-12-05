@@ -75,6 +75,7 @@ controllers/streams/
   hls_stream.py        - HlsStream: a track as an HLS stream with its length, FLAC segments in fragmented MP4
   live_hls_stream.py   - LiveHlsStream: a stream without a length as a live HLS stream
   mixed_track.py       - MixedTrack: the stream of a track with the mixes it starts and ends with, kept so a file can be cut from it
+  kept_streams.py      - KeptStreams: the files, HLS and live HLS streams players fetch in parts, a few per player between their requests
   item_claims.py       - ItemClaims: the queue items streams decided to play, held for the playback session of the stream that claims them
   item_gain.py         - ItemGain, GainStage, ItemGains: the gain an item plays at with Automatic volume normalization when it has no loudness value of its own, and the stage that applies it
   audio_analysis.py    - AudioAnalysisController: analysis storage (audio_analysis.db) and scheduling

@@ -118,18 +118,13 @@ from music_assistant.controllers.streams.file_stream import (
     FILE_CODECS,
     FILE_MEDIA_TYPES,
     MAX_FILL_SECONDS,
-    MAX_MIXED_FILES_PER_PLAYER,
     SOURCE_LENGTH_WAIT,
-    FileKey,
     FileStream,
-    FileStreams,
     declared_frames,
     fits_in_file,
     is_connected,
     parse_range,
     player_hangs_up,
-    source_length_is_known,
-    source_length_is_pending,
 )
 from music_assistant.controllers.streams.hls_stream import (
     HLS_CODECS,
@@ -140,6 +135,11 @@ from music_assistant.controllers.streams.hls_stream import (
     encode_format_of,
     encoder_args,
 )
+from music_assistant.controllers.streams.kept_streams import (
+    MAX_KEPT_MIXES_PER_PLAYER,
+    KeptStreamKey,
+    KeptStreams,
+)
 from music_assistant.controllers.streams.live_announcements import (
     LIVE_ANNOUNCEMENT_STREAM_PATH,
     LiveAnnouncementManager,
@@ -147,6 +147,10 @@ from music_assistant.controllers.streams.live_announcements import (
 from music_assistant.controllers.streams.live_hls_stream import LIVE_SEGMENT_SECONDS, LiveHlsStream
 from music_assistant.controllers.streams.mixed_track import SMART_FADE_STRETCH, MixedTrack
 from music_assistant.controllers.streams.smart_fades.helpers import SMART_CROSSFADE_DURATION
+from music_assistant.controllers.streams.source_length import (
+    source_length_is_known,
+    source_length_is_pending,
+)
 from music_assistant.controllers.streams.stream_sources import StreamSourceMode, UpgradeQuality
 from music_assistant.helpers.api import api_command
 from music_assistant.helpers.audio import (
@@ -433,12 +437,12 @@ class StreamsController(CoreController):
         # on its own that its session is gone
         self._open_item_streams: dict[str, list[tuple[str, web.Request]]] = {}
         # The tracks that players fetch as a file, and as an HLS stream
-        self._file_streams: FileStreams[FileStream] = FileStreams()
-        self._hls_streams: FileStreams[HlsStream] = FileStreams()
+        self._file_streams: KeptStreams[FileStream] = KeptStreams()
+        self._hls_streams: KeptStreams[HlsStream] = KeptStreams()
         # The live HLS streams players fetch: of queue items and the flow stream of a queue,
         # which is kept under the item it starts with, and of live sources
-        self._live_hls_streams: FileStreams[LiveHlsStream] = FileStreams()
-        self._live_source_streams: FileStreams[LiveHlsStream] = FileStreams()
+        self._live_hls_streams: KeptStreams[LiveHlsStream] = KeptStreams()
+        self._live_source_streams: KeptStreams[LiveHlsStream] = KeptStreams()
         # Per queue, the session and what it decided once for its items: whether the
         # source of an item counts as lossy, and how an item goes out
         self._lossy_sources: dict[str, tuple[str | None, dict[str, bool]]] = {}
@@ -3665,7 +3669,7 @@ class StreamsController(CoreController):
         :param player: The player that fetches the stream.
         """
         url_player_id = request.match_info["player_id"]
-        key = FileKey(session.playback_session_id, session.player_id, session.source_id, 0)
+        key = KeptStreamKey(session.playback_session_id, session.player_id, session.source_id, 0)
         live = self._live_source_streams.get(url_player_id, key)
         if (
             (live is None or live.played_out)
@@ -4862,7 +4866,7 @@ class StreamsController(CoreController):
         :param queue_item: The queue item.
         """
         returns_soon = queue.repeat_mode == RepeatMode.ONE or (
-            queue.repeat_mode == RepeatMode.ALL and queue.items <= MAX_MIXED_FILES_PER_PLAYER
+            queue.repeat_mode == RepeatMode.ALL and queue.items <= MAX_KEPT_MIXES_PER_PLAYER
         )
         return returns_soon and (
             self._fades_into_next_item(queue, queue_item)
@@ -5149,7 +5153,7 @@ def _item_stream_mix_refusal(player: PlayerProtocol) -> str | None:
     return None
 
 
-def _file_key(request: web.Request, queue_item: QueueItem) -> FileKey:
+def _file_key(request: web.Request, queue_item: QueueItem) -> KeptStreamKey:
     """
     Return what makes the file or HLS stream a request for a queue item asks for.
 
@@ -5157,7 +5161,7 @@ def _file_key(request: web.Request, queue_item: QueueItem) -> FileKey:
     :param queue_item: The queue item, with its stream details resolved.
     """
     assert queue_item.streamdetails is not None
-    return FileKey(
+    return KeptStreamKey(
         request.match_info["session_id"],
         queue_item.queue_id,
         queue_item.queue_item_id,
@@ -5165,13 +5169,13 @@ def _file_key(request: web.Request, queue_item: QueueItem) -> FileKey:
     )
 
 
-def _flow_key(request: web.Request) -> FileKey:
+def _flow_key(request: web.Request) -> KeptStreamKey:
     """
     Return what makes the live HLS stream a request for the flow stream of a queue asks for.
 
     :param request: The request for a part of the flow stream.
     """
-    return FileKey(
+    return KeptStreamKey(
         request.match_info["session_id"],
         request.match_info["queue_id"],
         request.match_info["queue_item_id"],
