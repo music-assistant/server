@@ -1,0 +1,147 @@
+"""The routing table: which direct provider requests go through the proxy, and how."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Final
+from urllib.parse import unquote_plus
+
+from aiohttp import hdrs
+from yarl import URL
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping
+
+    from aiohttp import ClientRequest
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class Route:
+    """
+    A provider the proxy serves, and which of its requests go through it.
+
+    Header and query parameter names match in any letter case.
+    """
+
+    # the proxy's name for the provider, the first path segment after /v1/
+    key: str
+    # the hosts MA calls the provider at, with the port when it is not the default one
+    hosts: frozenset[str]
+    # the paths that go through the proxy; one without a trailing slash matches whole segments
+    path_prefixes: tuple[str, ...]
+    # the app's own key, which the proxy replaces by its own
+    app_key_headers: frozenset[str] = frozenset()
+    app_key_params: frozenset[str] = frozenset()
+    # a user's own credential: a request that carries one stays direct
+    user_credential_headers: frozenset[str] = frozenset()
+    user_credential_params: frozenset[str] = frozenset()
+    # whether the direct call spends a key that all installs share; only a route whose direct
+    # call does not (no key, or the user's own) may fall back to it once the budget is used up
+    direct_spends_shared_key: bool = True
+
+
+# empty until the first providers are routed
+ROUTES: Final[tuple[Route, ...]] = ()
+
+# a request that carries one of these headers or query parameters, the usual carriers of a
+# user's own login or signature, stays direct unless the route names it as the app's key
+_CREDENTIAL_HEADERS: Final = (hdrs.AUTHORIZATION, hdrs.PROXY_AUTHORIZATION, hdrs.COOKIE)
+_CREDENTIAL_PARAMS: Final = frozenset(
+    {
+        "access_token",
+        "api_sig",
+        "arl",
+        "oauth_token",
+        "password",
+        "request_sig",
+        "sig",
+        "signature",
+        "sk",
+        "token",
+        "user_auth_token",
+    }
+)
+# the proxy keys its cache on these; no other header of the request is sent to it
+_FORWARDED_HEADERS: Final = (hdrs.ACCEPT, hdrs.ACCEPT_LANGUAGE)
+
+
+def match_route(routes: tuple[Route, ...], req: ClientRequest) -> Route | None:
+    """
+    Return the route a request goes through the proxy by, or None when it goes directly.
+
+    :param routes: The routing table.
+    :param req: The request as the provider built it.
+    """
+    # a HEAD stays direct: some refusals of the proxy are told apart only by their body
+    if not routes or req.method != hdrs.METH_GET or req.body or hdrs.RANGE in req.headers:
+        return None
+    if req.url.scheme not in ("http", "https"):
+        return None
+    host = req.url.host_port_subcomponent
+    for route in routes:
+        if host in route.hosts and _is_routable(route, req):
+            return route
+    return None
+
+
+def proxied_url(base_url: str, route: Route, url: URL) -> URL:
+    """
+    Return the proxy's address of a provider URL, without the app's key.
+
+    Path and query keep their exact encoding, as the proxy's cache key depends on it.
+
+    :param base_url: The proxy's base URL, without a trailing slash.
+    :param route: The route of the request.
+    :param url: The provider URL.
+    """
+    query = _without_params(url.raw_query_string, route.app_key_params)
+    target = f"{base_url}/v1/{route.key}{url.raw_path}"
+    return URL(f"{target}?{query}" if query else target, encoded=True)
+
+
+def proxied_headers(headers: Mapping[str, str], token: str) -> dict[str, str]:
+    """
+    Return the headers of the proxy request: the proxy token and the cache-relevant headers.
+
+    :param headers: The headers of the provider request.
+    :param token: The proxy access token.
+    """
+    forwarded = {str(name): headers[name] for name in _FORWARDED_HEADERS if name in headers}
+    return {**forwarded, hdrs.AUTHORIZATION: f"Bearer {token}"}
+
+
+def _is_routable(route: Route, req: ClientRequest) -> bool:
+    """Return whether a request to one of the route's hosts may go through the proxy."""
+    if not any(_path_matches(req.url.raw_path, prefix) for prefix in route.path_prefixes):
+        return False
+    if any(name in req.headers for name in route.user_credential_headers):
+        return False
+    params = {name.lower() for name in req.url.query}
+    if not params.isdisjoint(name.lower() for name in route.user_credential_params):
+        return False
+    app_key_headers = {name.lower() for name in route.app_key_headers}
+    if any(
+        name in req.headers and name.lower() not in app_key_headers for name in _CREDENTIAL_HEADERS
+    ):
+        return False
+    app_key_params = {name.lower() for name in route.app_key_params}
+    return not (params & _CREDENTIAL_PARAMS) - app_key_params
+
+
+def _path_matches(path: str, prefix: str) -> bool:
+    """Return whether a raw path lies below a prefix, at a segment boundary."""
+    if prefix.endswith("/"):
+        return path.startswith(prefix)
+    return path == prefix or path.startswith(f"{prefix}/")
+
+
+def _without_params(raw_query: str, names: frozenset[str]) -> str:
+    """Return a raw query string without the named parameters, the rest left byte for byte."""
+    if not names or not raw_query:
+        return raw_query
+    lowered = {name.lower() for name in names}
+    return "&".join(
+        pair
+        for pair in raw_query.split("&")
+        if unquote_plus(pair.partition("=")[0]).lower() not in lowered
+    )

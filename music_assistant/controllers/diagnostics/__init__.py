@@ -59,6 +59,7 @@ CORE_CONTROLLER_ATTRS = (
     "music",
     "player_queues",
     "players",
+    "provider_proxy",
     "storage",
     "streams",
     "tasks",
