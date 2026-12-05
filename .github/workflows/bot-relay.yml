@@ -21,7 +21,6 @@ jobs:
     if: >-
       github.repository_owner == 'music-assistant' && (
         (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success' &&
-         github.event.workflow_run.name == 'PR review comment' &&
          github.event.workflow_run.event == 'pull_request_review_comment' &&
          github.event.workflow_run.actor.type == 'User' && github.event.workflow_run.actor.id != 344840164) ||
         (github.event_name == 'issue_comment' && github.event.issue.pull_request &&
@@ -51,10 +50,12 @@ jobs:
 
   push:
     name: Push
-    # A new PR, or new commits on one. The run name is the PR's to set, so it only wakes the gate, which looks itself
+    # A new PR, or new commits on one. The run name is the PR's to set, so it only wakes the gate, which looks itself.
+    # workflow_run.name holds the run name of "PR event" (actions/runner#4141), so match the file path.
     if: >-
       github.repository_owner == 'music-assistant' && github.event_name == 'workflow_run' &&
-      github.event.workflow_run.name == 'PR event' && github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.path == '.github/workflows/pr-event.yml' &&
+      github.event.workflow_run.event == 'pull_request' && github.event.workflow_run.conclusion == 'success' &&
       (startsWith(github.event.workflow_run.display_title, 'opened') ||
        startsWith(github.event.workflow_run.display_title, 'reopened') ||
        startsWith(github.event.workflow_run.display_title, 'synchronize') ||
