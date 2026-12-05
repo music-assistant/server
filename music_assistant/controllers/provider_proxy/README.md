@@ -8,7 +8,7 @@ The proxy's side of the contract is its `docs/INTERFACE.md`.
 
 The controller is active when `PROXY_BASE_URL` in `constants.py` holds the address of the hosted proxy, or when the `MASS_PROVIDER_PROXY_URL` environment variable names one (for developers). There is no config entry: the address decides, and a change takes a restart.
 
-While inactive, the shared http sessions get no middleware, no key is made, nothing is stored and no timer or request is started. `PROXY_BASE_URL` is empty and the routing table `ROUTES` in `routes.py` holds no routes yet, so for now the proxy routes nothing, active or not.
+While inactive, the shared http sessions get no middleware, no key is made, nothing is stored and no timer or request is started. `PROXY_BASE_URL` is empty, so for now the proxy is active only when a developer names one.
 
 ## Package layout
 
@@ -34,6 +34,17 @@ A request goes through the proxy only when all of these hold:
 - it carries no `Authorization`, `Proxy-Authorization` or `Cookie` header and no query parameter with a common name for a user's login or signature (`access_token`, `token`, `sk`, `api_sig`, `password` and the others in `routes.py`), unless the route lists it as the app's key in `app_key_headers` or `app_key_params`. A user's token therefore never reaches the proxy.
 
 Header and parameter names match in any letter case, as on the proxy.
+
+## Routed providers
+
+The routing table `ROUTES` in `routes.py` names these:
+
+| Route | Requests | Stays direct |
+| --- | --- | --- |
+| `lrclib` | Lyrics lookups at `lrclib.net/api/get` | A lookup at a custom LRCLIB address, which is another host |
+| `fanarttv` | Artist and album artwork at `webservice.fanart.tv/v3/music/`, without the app's `api-key`, which the proxy replaces by its own | A lookup with the user's own fanart.tv key (`client_key`) |
+
+LRCLIB takes no key, so while the budget is used up a user's lyrics lookup goes directly; a fanart.tv lookup waits, as its direct call spends the app's key.
 
 ## Answers of the proxy
 
