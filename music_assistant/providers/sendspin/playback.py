@@ -2183,9 +2183,14 @@ class SendspinPlaybackSession:
         return queue_item.streamdetails if queue_item else None
 
     def _leaves_source_room_for_fade(self, media: PlayerMedia) -> bool:
-        """Return whether a queue item is a just-in-time source on a queue that crossfades."""
+        """Return whether a queue item is a track from a just-in-time source on a queue that fades."""
         streamdetails = self._get_item_streamdetails(media)
-        if not media.source_id or streamdetails is None or not streamdetails.is_realtime:
+        if (
+            not media.source_id
+            or streamdetails is None
+            or not streamdetails.is_realtime
+            or streamdetails.media_type != MediaType.TRACK
+        ):
             return False
         mass = self.player.mass
         queue = mass.player_queues.get(media.source_id)

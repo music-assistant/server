@@ -14,7 +14,7 @@ from unittest.mock import MagicMock
 
 import pytest
 from aiosendspin.server.push_stream import DEFAULT_INITIAL_DELAY_US
-from music_assistant_models.enums import CrossfadeMode
+from music_assistant_models.enums import CrossfadeMode, MediaType
 
 from music_assistant.providers.sendspin import playback
 from music_assistant.providers.sendspin.playback import (
@@ -31,7 +31,11 @@ RAMP_US = 2_000_000
 
 
 async def _start(
-    monkeypatch: pytest.MonkeyPatch, *, is_realtime: bool, crossfade_mode: CrossfadeMode
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    is_realtime: bool,
+    crossfade_mode: CrossfadeMode,
+    media_type: MediaType = MediaType.TRACK,
 ) -> _Start:
     """Start a session on a source that holds SOURCE_SLICES slices, on a queue that fades so."""
     start = _Start(monkeypatch)
@@ -46,7 +50,7 @@ async def _start(
     monkeypatch.setattr(
         session,
         "_get_item_streamdetails",
-        MagicMock(return_value=SimpleNamespace(is_realtime=is_realtime)),
+        MagicMock(return_value=SimpleNamespace(is_realtime=is_realtime, media_type=media_type)),
     )
     start.harness.allow_source(SOURCE_SLICES)
     await session.start(MagicMock(source_id="queue-1", queue_item_id="item-1"))
@@ -103,17 +107,25 @@ async def test_send_ahead_of_a_just_in_time_source_grows_over_the_ramp(
 
 
 @pytest.mark.parametrize(
-    ("is_realtime", "crossfade_mode"),
+    ("is_realtime", "crossfade_mode", "media_type"),
     [
-        pytest.param(False, CrossfadeMode.STANDARD_CROSSFADE, id="buffered-source"),
-        pytest.param(True, CrossfadeMode.DISABLED, id="queue-without-crossfade"),
+        pytest.param(
+            False, CrossfadeMode.STANDARD_CROSSFADE, MediaType.TRACK, id="buffered-source"
+        ),
+        pytest.param(True, CrossfadeMode.DISABLED, MediaType.TRACK, id="queue-without-crossfade"),
+        pytest.param(True, CrossfadeMode.STANDARD_CROSSFADE, MediaType.RADIO, id="radio"),
     ],
 )
 async def test_session_reads_ahead_from_the_start_when_no_fade_waits_on_the_source(
-    monkeypatch: pytest.MonkeyPatch, is_realtime: bool, crossfade_mode: CrossfadeMode
+    monkeypatch: pytest.MonkeyPatch,
+    is_realtime: bool,
+    crossfade_mode: CrossfadeMode,
+    media_type: MediaType,
 ) -> None:
     """Without a fade that needs the source ahead, the session reads ahead as far as it can."""
-    start = await _start(monkeypatch, is_realtime=is_realtime, crossfade_mode=crossfade_mode)
+    start = await _start(
+        monkeypatch, is_realtime=is_realtime, crossfade_mode=crossfade_mode, media_type=media_type
+    )
     try:
         await _wait_for(
             lambda: start.harness.source_reads > SOURCE_SLICES,
