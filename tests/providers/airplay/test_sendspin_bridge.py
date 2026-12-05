@@ -3764,6 +3764,8 @@ def _make_rejoin_bridge(
     bridge._sendspin_client = client
     group = MagicMock()
     group.clients = [MagicMock()]
+    # the group plays on without the speaker
+    group.has_active_stream = True
     group.add_client = AsyncMock()
     return bridge, client, group
 
@@ -3879,6 +3881,22 @@ async def test_a_rejoin_is_abandoned_when_the_group_is_gone() -> None:
     """
     bridge, _, group = _make_rejoin_bridge()
     group.clients = []
+
+    with patch(_NO_REJOIN_DELAYS, (0,)):
+        await bridge._rejoin_attempts(group)
+
+    group.add_client.assert_not_awaited()
+
+
+async def test_a_rejoin_is_abandoned_when_the_group_stopped_streaming() -> None:
+    """
+    A group whose stream ended meanwhile has no playback to return to (support#7204).
+
+    Its other members keep it, so it still exists, and joining it would only show the
+    speaker as part of a playback that is over.
+    """
+    bridge, _, group = _make_rejoin_bridge()
+    group.has_active_stream = False
 
     with patch(_NO_REJOIN_DELAYS, (0,)):
         await bridge._rejoin_attempts(group)
