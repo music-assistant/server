@@ -181,6 +181,19 @@ async def test_unanswered_launch_stops_offering_sendspin() -> None:
     _assert_sendspin_offered(bridge, False)
 
 
+async def test_unanswered_launch_fails_the_waiting_command() -> None:
+    """The waiting command fails before the bridge is removed, which would cancel it instead."""
+    bridge, _ = _make_bridge("silence")
+    ready = bridge.reset_cast_app_ready()
+
+    with patch.object(bridge_module, "APP_LAUNCH_TIMEOUT", 0.05):
+        await bridge._launch_sendspin_app()
+
+    assert ready.done()
+    with pytest.raises(PlayerCommandFailed, match="did not answer the launch"):
+        ready.result()
+
+
 async def test_cancelled_launch_keeps_offering_sendspin() -> None:
     """A launch that gave way to the launch of another app says nothing about the device."""
     bridge, _ = _make_bridge("refuse", refusal_reason="CANCELLED")

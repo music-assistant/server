@@ -744,6 +744,13 @@ class SendspinChromecastBridge:
                 "Cast device %s did not answer the launch of the Sendspin Cast App",
                 self.cast_player.display_name,
             )
+            self._resolve_cast_app_ready(
+                PlayerCommandFailed(
+                    f"Sendspin could not start on {self.cast_player.display_name}: "
+                    f"the Cast receiver did not answer the launch within "
+                    f"{APP_LAUNCH_TIMEOUT:.0f} seconds."
+                )
+            )
             # a task of its own: removing the bridge cancels and awaits this launch
             self.mass.create_task(self._stop_offering_sendspin())
         except Exception as err:  # noqa: BLE001 - library code, a failed launch is only logged
