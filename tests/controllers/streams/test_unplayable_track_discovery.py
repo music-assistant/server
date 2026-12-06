@@ -202,6 +202,11 @@ async def _background_tasks() -> None:
         await asyncio.sleep(0)
 
 
+async def _hang(*_args: Any, **_kwargs: Any) -> None:
+    """Never answer within a test's time budget."""
+    await asyncio.sleep(30)
+
+
 async def test_an_unplayable_track_plays_from_a_copy_the_strict_match_found() -> None:
     """A track its sources list as unplayable is searched for and plays from the copy found."""
     spotify = _provider(SPOTIFY)
@@ -559,6 +564,23 @@ async def test_a_failed_musicbrainz_lookup_leaves_the_search() -> None:
 
     assert (streamdetails.provider, streamdetails.item_id) == (SPOTIFY, SPOTIFY_ID)
     mass.music.tracks.get_provider_item.assert_not_awaited()
+
+
+async def test_a_slow_musicbrainz_lookup_leaves_the_search_its_time() -> None:
+    """A MusicBrainz lookup takes at most half the time budget: the rest is the search's."""
+    spotify = _provider(SPOTIFY)
+    mass = _mass([_provider(IHEART), spotify])
+    musicbrainz = _musicbrainz_links_to_spotify(mass, spotify)
+    musicbrainz.resolve_recording.side_effect = _hang
+    mass.music.tracks.match_provider = AsyncMock(return_value=[_spotify_mapping()])
+    audio = StreamsAudio(mass)
+
+    found = await audio._source_selection.discover_alternative_provider_mappings(
+        _queue_item_by_artist(), set(), 0.5, None, [], "testing", no_playable_copy=True
+    )
+
+    assert found
+    mass.music.tracks.match_provider.assert_awaited_once()
 
 
 @pytest.mark.parametrize("failing", ["resolve_recording", "get_provider_item"])

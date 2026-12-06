@@ -340,9 +340,12 @@ class SourceSelection:
         try:
             # one time budget for the whole search, whatever the number of providers
             async with asyncio.timeout(remaining):
-                # only a track without a playable copy can spare the time the aggregate takes
+                # only a track without a playable copy can spare the time the aggregate takes,
+                # and at most half of the budget, so the search keeps time of its own
                 linked = (
-                    await self._musicbrainz_linked_tracks(media_item) if no_playable_copy else {}
+                    await self._musicbrainz_linked_tracks(media_item, remaining / 2)
+                    if no_playable_copy
+                    else {}
                 )
                 for provider in candidates:
                     found = await self._linked_copy(media_item, provider, linked, ref_albums)
@@ -598,7 +601,7 @@ class SourceSelection:
             providers, MediaType.TRACK, track.provider_mappings, allowed, preferred
         )
 
-    async def _musicbrainz_linked_tracks(self, track: Track) -> dict[str, str]:
+    async def _musicbrainz_linked_tracks(self, track: Track, timeout: float) -> dict[str, str]:
         """
         Return the tracks MusicBrainz links a track's recording to, from the aggregate only.
 
@@ -606,6 +609,7 @@ class SourceSelection:
         MusicBrainz request to the wait for the playback.
 
         :param track: The track to find copies of.
+        :param timeout: The longest the lookup may take, in seconds.
         :return: The item id of the linked track per provider domain.
         """
         if (
@@ -619,7 +623,8 @@ class SourceSelection:
         ):
             return {}
         try:
-            recording = await musicbrainz.resolve_recording(track, aggregate_only=True)
+            async with asyncio.timeout(timeout):
+                recording = await musicbrainz.resolve_recording(track, aggregate_only=True)
         except (MusicAssistantError, aiohttp.ClientError, TimeoutError) as err:
             self.logger.debug("Track %s not linked through MusicBrainz: %s", track.name, err)
             return {}
