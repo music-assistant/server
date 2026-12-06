@@ -509,18 +509,17 @@ class BoseSoundTouchPlayer(PlayerProtocol):
             self.logger.exception("Unable to play media for preset %s", preset_id)
 
     async def _handle_remote_skip(self, skip_key: Key) -> None:
-        """Forward a NEXT/PREV press on the speaker's remote to the Music Assistant queue."""
+        """Forward a NEXT/PREV press on the speaker's remote to the player in Music Assistant."""
         if self._attr_active_source != self.protocol_id or (player := self.player) is None:
             # a native source is playing; its own skip failure is not ours to handle
             return
-        self.logger.debug("Remote %s pressed on %s, forwarding to queue", skip_key, self.name)
+        self.logger.debug("Remote %s pressed on %s, forwarding it", skip_key, self.name)
         self._skip_forwarded_at = time.monotonic()
-        queue_id = player.synced_to or player.player_id
         try:
             if skip_key == Key.NEXT_TRACK:
-                await self.mass.player_queues.next(queue_id)
+                await self.mass.players.cmd_next_track(player.player_id)
             else:
-                await self.mass.player_queues.previous(queue_id)
+                await self.mass.players.cmd_previous_track(player.player_id)
         except MusicAssistantError as err:
             self.logger.warning("Unable to forward remote %s on %s: %s", skip_key, self.name, err)
 

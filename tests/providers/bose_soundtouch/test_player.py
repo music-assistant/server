@@ -179,8 +179,8 @@ def _streaming_protocol() -> tuple[Player, BoseSoundTouchPlayer, MagicMock, Magi
     mass.player_queues.get = MagicMock(
         side_effect=lambda queue_id: queue if queue_id == player.player_id else None
     )
-    mass.player_queues.next = AsyncMock()
-    mass.player_queues.previous = AsyncMock()
+    mass.players.cmd_next_track = AsyncMock()
+    mass.players.cmd_previous_track = AsyncMock()
     client.press_key = AsyncMock()
     protocol._update_state_from_now_playing(_now_playing(PlayStatus.PLAY_STATE))
     return player, protocol, mass, client
@@ -208,15 +208,16 @@ def test_extract_skip_error() -> None:
 
 
 @pytest.mark.parametrize(
-    ("message", "queue_method"), [(SKIP_NEXT_FAILED, "next"), (SKIP_PREV_FAILED, "previous")]
+    ("message", "command"),
+    [(SKIP_NEXT_FAILED, "cmd_next_track"), (SKIP_PREV_FAILED, "cmd_previous_track")],
 )
-async def test_remote_skip_forwarded_to_queue(message: str, queue_method: str) -> None:
-    """A NEXT/PREV press on the remote moves the queue of the player."""
+async def test_remote_skip_forwarded_to_player(message: str, command: str) -> None:
+    """A NEXT/PREV press on the remote is sent to the player as a skip command."""
     player, protocol, mass, _ = _streaming_protocol()
 
     await protocol._handle_update_message(message)
 
-    getattr(mass.player_queues, queue_method).assert_awaited_once_with(player.player_id)
+    getattr(mass.players, command).assert_awaited_once_with(player.player_id)
 
 
 async def test_remote_skip_ignored_for_native_source() -> None:
@@ -226,7 +227,7 @@ async def test_remote_skip_ignored_for_native_source() -> None:
 
     await protocol._handle_update_message(SKIP_NEXT_FAILED)
 
-    mass.player_queues.next.assert_not_awaited()
+    mass.players.cmd_next_track.assert_not_awaited()
 
 
 def test_invalid_source_after_forwarded_skip_keeps_state() -> None:
