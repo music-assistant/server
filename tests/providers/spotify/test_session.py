@@ -2,7 +2,7 @@
 
 import asyncio
 from typing import Any
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import DEFAULT, AsyncMock, MagicMock, patch
 
 import aiohttp
 import pytest
@@ -14,8 +14,13 @@ from music_assistant_models.errors import (
 )
 from orjson import JSONDecodeError
 
+from music_assistant.controllers.provider_proxy import ProxyUnavailableError
 from music_assistant.controllers.provider_proxy.routes import ROUTES, Route, match_route
-from music_assistant.helpers.throttle_retry import ThrottlerManager
+from music_assistant.helpers.throttle_retry import (
+    RequestPriority,
+    ThrottlerManager,
+    request_priority,
+)
 from music_assistant.providers.spotify.session import API_URL, SpotifySession
 
 QUOTA_BODY = {"error": {"status": 429, "message": "Quota exceeded", "reason": "QUOTA_EXCEEDED"}}
@@ -30,9 +35,18 @@ class _Matched(Exception):
         self.route = route
 
 
+async def _proxy_cannot_answer(
+    _req: aiohttp.ClientRequest, _handler: Any
+) -> aiohttp.ClientResponse:
+    """Stand in for the proxy-only middlewares of a provider proxy that cannot answer."""
+    raise ProxyUnavailableError("inactive")
+
+
 def _make_session(personal: bool = False, country: str | None = None) -> SpotifySession:
     """
     Return a session with a mocked http layer and a throttler that never holds back.
+
+    The provider proxy cannot answer the session's requests.
 
     :param personal: Return the session of a custom Client ID, which the shared client stands
         in for, instead of the shared client.
@@ -40,6 +54,7 @@ def _make_session(personal: bool = False, country: str | None = None) -> Spotify
     """
     mass = MagicMock()
     mass.metadata.locale = "en_US"
+    mass.provider_proxy.proxy_only_middlewares = (_proxy_cannot_answer,)
     return SpotifySession(
         mass,
         MagicMock(),
@@ -63,6 +78,8 @@ def _stub_response(
     """
     Answer every request of the session with a canned response, return the request mock.
 
+    A request only the provider proxy may answer is refused, as the proxy cannot answer it.
+
     :param session: The session whose requests to answer.
     :param status: HTTP status of the response.
     :param payload: JSON body of the response, an exception when the body is not JSON.
@@ -78,10 +95,17 @@ def _stub_response(
         else AsyncMock(return_value=payload)
     )
     response.text = AsyncMock(return_value="")
+
+    def _refuse_proxy_only(*_args: Any, middlewares: Any = None, **_kwargs: Any) -> Any:
+        if middlewares is not None:
+            raise ProxyUnavailableError("inactive")
+        return DEFAULT
+
     request = MagicMock(
         return_value=MagicMock(
             __aenter__=AsyncMock(return_value=response), __aexit__=AsyncMock(return_value=None)
-        )
+        ),
+        side_effect=_refuse_proxy_only,
     )
     session.mass.http_session.request = request  # type: ignore[method-assign]
     return request
@@ -172,6 +196,31 @@ async def test_only_the_shared_client_goes_through_the_provider_proxy(
             await session.get("tracks/abc")
     route = matched.value.route
     assert (route is not None and route.key == "spotify") is routed
+
+
+@pytest.mark.parametrize(
+    ("personal", "country", "priority", "tried"),
+    [
+        (False, "NL", RequestPriority.NORMAL, True),
+        (False, "NL", RequestPriority.HIGH, True),
+        (False, "NL", RequestPriority.LOW, False),
+        (True, "NL", RequestPriority.NORMAL, False),
+        (False, None, RequestPriority.NORMAL, False),
+    ],
+    ids=["user action", "playback", "background", "custom Client ID", "country unknown"],
+)
+async def test_only_user_requests_of_the_shared_client_try_the_proxy_alone(
+    personal: bool, country: str | None, priority: RequestPriority, tried: bool
+) -> None:
+    """A user request of the shared client that names the market first tries the proxy alone."""
+    session = _make_session(personal=personal, country=country)
+    request = _stub_response(session, payload={})
+
+    with request_priority(priority):
+        await session.get("tracks/abc")
+    middlewares = [call.kwargs.get("middlewares") for call in request.call_args_list]
+    proxy_only = session.mass.provider_proxy.proxy_only_middlewares
+    assert middlewares == ([proxy_only, None] if tried else [None])
 
 
 async def test_get_stores_the_etag() -> None:

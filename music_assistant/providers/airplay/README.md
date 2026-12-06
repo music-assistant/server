@@ -271,7 +271,7 @@ Apple TV and Mac devices require pairing before they can be used for streaming.
 ### Pairing Protocols
 
 1. **HAP (HomeKit Accessory Protocol)** - For AirPlay 2
-   - Delegated to the cliairplay binary: `cliairplay --pair-setup --port <port> --dacp <id> <ip>`
+   - Delegated to the cliairplay binary: `cliairplay --pair-setup --client-name <name> --port <port> --dacp <id> <ip>`
    - The binary POSTs `/pair-pin-start` (device shows its PIN), reads the PIN from stdin,
      performs the SRP/HomeKit exchange and prints `CREDENTIALS: <192 hex chars>` on stdout
    - Using the binary guarantees the pairing identity is byte-identical to what
