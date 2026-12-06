@@ -115,7 +115,6 @@ class AlbumInfo:
     item_id: str
     provider_instance: str
     version: str = ""
-    year: int | None = None
 
 
 @dataclass
@@ -475,8 +474,6 @@ def generate_m3u(
                 clean(item.album.provider_instance),
                 clean(item.album.version),
             ]
-            if item.album.year:
-                fields.append(str(item.album.year))
             lines.append(f"#EXTALBUM:{sep.join(fields)}")
         if item.podcast:
             fields = [
@@ -823,12 +820,13 @@ def _construct_track(
         ):
             album_provider = item.album.provider_domain
         album_item_id = item.album.item_id or item.album.name
+        album_year = metadata.get("album_year", "")
         album_mapping = ItemMapping(
             item_id=album_item_id,
             provider=album_provider,
             name=item.album.name,
             version=item.album.version,
-            year=item.album.year,
+            year=int(album_year) if album_year.isdecimal() else None,
             media_type=MediaType.ALBUM,
         )
     track = Track(
@@ -945,7 +943,6 @@ def collect_album_info(
         item_id=al_item_id,
         provider_instance=al_instance,
         version=getattr(album, "version", "") or "",
-        year=getattr(album, "year", None),
     )
 
 
@@ -1018,6 +1015,8 @@ def media_item_to_playlist_item(full_item: MediaItem) -> PlaylistItem:
         )
     if full_item.version:
         metadata["version"] = full_item.version
+    if isinstance(full_item, Track) and full_item.album and full_item.album.year:
+        metadata["album_year"] = str(full_item.album.year)
     if isrc := _unambiguous_external_id(full_item, ExternalID.ISRC):
         metadata["isrc"] = isrc
     if mbid := _unambiguous_external_id(full_item, ExternalID.MB_RECORDING):
@@ -1188,9 +1187,9 @@ def _parse_extartist_line(line: str) -> ArtistInfo | None:
 
 
 def _parse_extalbum_line(line: str) -> AlbumInfo | None:
-    """Parse #EXTALBUM (double-pipe-separated, 5 fields plus an optional year)."""
+    """Parse #EXTALBUM (double-pipe-separated, expects 5 fields)."""
     parts = line.split("#EXTALBUM:", 1)[1].strip().split(FIELD_SEPARATOR)
-    if len(parts) not in (5, 6) or not parts[0]:
+    if len(parts) != 5 or not parts[0]:
         return None
     return AlbumInfo(
         name=parts[0],
@@ -1198,7 +1197,6 @@ def _parse_extalbum_line(line: str) -> AlbumInfo | None:
         item_id=parts[2],
         provider_instance=parts[3],
         version=parts[4],
-        year=int(parts[5]) if len(parts) == 6 and parts[5].isdecimal() else None,
     )
 
 
