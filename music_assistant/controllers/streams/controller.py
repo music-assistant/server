@@ -2768,9 +2768,6 @@ class StreamsController(CoreController):
         )
 
         # all checks passed, start streaming!
-        # this final ffmpeg process in the chain will convert the raw, lossless PCM audio into
-        # the desired output format for the player including any player specific filter params
-        # such as channels mixing, DSP, resampling and, only if needed, encoding to lossy formats
         self.logger.debug("Start serving Queue flow audio stream for %s", queue.display_name)
 
         flow_stream = self._flow_audio_input(
