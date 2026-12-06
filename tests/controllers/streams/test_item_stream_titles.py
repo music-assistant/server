@@ -18,10 +18,10 @@ from music_assistant_models.enums import MediaType
 from music_assistant_models.streamdetails import StreamMetadata
 
 from music_assistant.controllers.streams import controller as controller_mod
-from tests.controllers.streams.test_realtime_sources import (
-    _FakeStreamResponse,
-    _flow_handler,
-    _single_item_handler,
+from tests.controllers.streams.route_rig import (
+    FakeStreamResponse,
+    flow_handler_stopping_at_encode,
+    single_item_handler_stopping_early,
 )
 
 if TYPE_CHECKING:
@@ -32,7 +32,7 @@ FULL_INTERVAL = 256000
 AUDIO = b"a" * (BASIC_INTERVAL + 1000)
 
 
-class _RecordingStreamResponse(_FakeStreamResponse):
+class _RecordingStreamResponse(FakeStreamResponse):
     """Keep the headers and the body the handler answers with."""
 
     def __init__(self, **kwargs: Any) -> None:
@@ -62,7 +62,9 @@ async def _serve_item(
     :param shows_stream_titles: Whether the player shows the titles sent inside a stream.
     :param asks_for_metadata: Whether the player asks for metadata in the stream.
     """
-    controller, request, _ = _single_item_handler(is_realtime=True, capture_ffmpeg=monkeypatch)
+    controller, request, _ = single_item_handler_stopping_early(
+        is_realtime=True, capture_ffmpeg=monkeypatch
+    )
     controller._active_output_streams = 0
     controller._audio_analysis = MagicMock()
     controller._audio_analysis.shown_stream_metadata.return_value = StreamMetadata(
@@ -156,7 +158,7 @@ async def test_a_flow_stream_follows_the_setting_alone(
     shows_stream_titles: bool,
 ) -> None:
     """A queue in flow mode carries titles by the ICY setting, whatever the player shows."""
-    controller, request, _ = _flow_handler(monkeypatch, is_realtime=False)
+    controller, request, _ = flow_handler_stopping_at_encode(monkeypatch, is_realtime=False)
     controller._audio_analysis = MagicMock()
     controller._audio_analysis.shown_stream_metadata.return_value = None
     controller.mass.config.get_protocol_value.return_value = icy_setting
