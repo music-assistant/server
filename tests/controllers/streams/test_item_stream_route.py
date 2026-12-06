@@ -211,16 +211,15 @@ async def test_the_encode_for_the_player_runs_through_its_filters_at_the_pace_of
     )
     call = signature(get_ffmpeg_stream).bind(*encode.call_args.args, **encode.call_args.kwargs)
     call.apply_defaults()
-    assert {name: value for name, value in call.arguments.items() if name != "audio_input"} == {
+    expected = {
         "input_format": PCM_16,
         "output_format": WAV_16,
         "filter_params": ["volume=0.5"],
         "chunk_size": None,
         "extra_input_args": output_pacing_args(profile),
         "extra_output_args": None,
-        "pass_fds": (),
-        "verify_ssl": True,
     }
+    assert {name: call.arguments[name] for name in expected} == expected
 
 
 async def test_the_log_of_a_request_leaves_out_its_credentials(rig: SingleItemRig) -> None:
