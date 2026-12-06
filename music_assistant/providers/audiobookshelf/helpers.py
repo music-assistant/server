@@ -51,8 +51,8 @@ class SessionHelper:
     """Helper class to store some session information."""
 
     abs_session_id: str
+    device_slot: int
     last_sync_time: float
-    failed_sync_count: int = 0
 
 
 @dataclass(kw_only=True)
@@ -80,19 +80,6 @@ class ProgressGuard:
         # abs updates every 10 s
         self._min_time_between_updates_ms = 8000
 
-    def _get_progress(self, item_id: str, episode_id: str | None = None) -> _ProgressHelper | None:
-        """Get a helper progress."""
-        for x in self._progresses:
-            if x.id_ == item_id and x.episode_id == episode_id:
-                return x
-        return None
-
-    def _remove_oldest(self) -> None:
-        """Remove oldest helper progress."""
-        progresses = sorted(self._progresses, key=lambda x: x.last_update_ms)
-        if len(progresses) > 0:
-            self._progresses.remove(progresses[0])
-
     def remove_progress(self, item_id: str, episode_id: str | None = None) -> None:
         """Remove a helper progress."""
         progress = self._get_progress(item_id=item_id, episode_id=episode_id)
@@ -117,6 +104,9 @@ class ProgressGuard:
         mass external updates. Here, we compare this property against a potential
         stored one.
         """
+        # abs sends no library item id for a progress it could not map to an item
+        if abs_progress.library_item_id is None:
+            return False
         return self.guard_ok_mass(abs_progress.library_item_id, abs_progress.episode_id)
 
     def guard_ok_mass(self, item_id: str, episode_id: str | None = None) -> bool:
@@ -132,3 +122,16 @@ class ProgressGuard:
             int(time.time() * 1000) - stored_progress.last_update_ms
             >= self._min_time_between_updates_ms
         )
+
+    def _get_progress(self, item_id: str, episode_id: str | None = None) -> _ProgressHelper | None:
+        """Get a helper progress."""
+        for x in self._progresses:
+            if x.id_ == item_id and x.episode_id == episode_id:
+                return x
+        return None
+
+    def _remove_oldest(self) -> None:
+        """Remove oldest helper progress."""
+        progresses = sorted(self._progresses, key=lambda x: x.last_update_ms)
+        if len(progresses) > 0:
+            self._progresses.remove(progresses[0])

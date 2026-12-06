@@ -1,1 +1,0 @@
-"""QQ Music provider tests."""

@@ -20,7 +20,7 @@ from music_assistant_models.api import (
     MessageType,
     SuccessResultMessage,
 )
-from music_assistant_models.auth import AuthProviderType, Scope, User
+from music_assistant_models.auth import Scope, User
 from music_assistant_models.enums import EventType
 from music_assistant_models.errors import (
     AuthenticationRequired,
@@ -36,21 +36,32 @@ from music_assistant_models.media_items.metadata import IMAGE_PROXY_ID_RESOLVER
 from music_assistant_models.translations import TRANSLATION_RESOLVER
 
 from music_assistant.constants import HOMEASSISTANT_SYSTEM_USER, VERBOSE_LOG_LEVEL
-from music_assistant.helpers.api import APICommandHandler, parse_arguments
+from music_assistant.helpers.api import (
+    APICommandHandler,
+    api_error_message,
+    parse_arguments,
+    redact_json_secrets,
+    redact_secrets,
+    run_api_command,
+)
 from music_assistant.helpers.provider_access import access_allows, with_derived_provider_filter
+from music_assistant.helpers.throttle_retry import RequestPriority, set_request_priority
 
 from .helpers.auth_middleware import (
+    INGRESS_CLIENT_KEY,
     has_scope,
     is_request_from_ingress,
+    is_request_from_ingress_proxy,
     player_access_filter,
     resolve_command_impersonation,
+    resolve_ingress_user,
     set_current_client_id,
     set_current_token,
     set_current_user,
     set_impersonated_user,
     set_sendspin_player_id,
 )
-from .helpers.auth_providers import get_ha_user_details, get_ha_user_role
+from .helpers.login_flow import AuthTransport
 
 if TYPE_CHECKING:
     from music_assistant.controllers.webserver import WebserverController
@@ -79,14 +90,24 @@ class WebsocketClientHandler:
         self._current_token: str | None = None  # Will be set after auth command
         self._token_id: str | None = None  # Will be set after auth for tracking revocation
         self._sendspin_player_id: str | None = None  # Set if client is a sendspin web player
-        self._sendspin_player_is_private = False  # whether that bound player is a private client
+        # id of the private client player the bound sendspin player is attached to
+        self._own_player_id: str | None = None
         self._locale: str | None = None  # UI locale declared by the client (auth arg / set_locale)
         self._is_ingress = is_request_from_ingress(request)
+        self._is_ingress_proxy = is_request_from_ingress_proxy(request)
+        # Home Assistant user and browser key an Ingress connection came in with
+        self._ingress_user_id: str | None = None
+        self._ingress_client_key: str | None = None
+        if self._is_ingress_proxy:
+            self._ingress_user_id = request.headers.get("X-Remote-User-ID") or None
+            self._ingress_client_key = request.query.get(INGRESS_CLIENT_KEY) or None
         self._events_unsub_callback: Any = None  # Will be set after authentication
         # uris of the personal playlists this client was told are gone
         self._hidden_playlists: set[str] = set()
         # Track WebRTC session ID if this is a WebRTC gateway connection
         self._webrtc_session_id: str | None = request.query.get("webrtc_session_id")
+        peername = request.transport.get_extra_info("peername") if request.transport else None
+        self._peer_address: str | None = peername[0] if peername else None
         # try to dynamically detect the base_url of a client if proxied or behind Ingress
         self.base_url: str | None = None
         if forward_host := request.headers.get("X-Forwarded-Host"):
@@ -109,6 +130,22 @@ class WebsocketClientHandler:
         """Return the id of the WebRTC session this client connected through, if any."""
         return self._webrtc_session_id
 
+    @property
+    def auth_transport(self) -> AuthTransport:
+        """Return how this client reaches the server."""
+        if self._is_ingress_proxy:
+            return AuthTransport.INGRESS
+        if self.webserver.remote_access.is_gateway_connection(
+            self._webrtc_session_id, self._peer_address
+        ):
+            return AuthTransport.REMOTE
+        return AuthTransport.DIRECT
+
+    @property
+    def request_host(self) -> str:
+        """Return the host (and any port) the client says it used to reach the server."""
+        return self.request.headers.get("X-Forwarded-Host") or self.request.host
+
     def matches_token(self, token: str) -> bool:
         """
         Return True if this client authenticated with the given access token.
@@ -117,6 +154,15 @@ class WebsocketClientHandler:
         """
         return self._current_token == token
 
+    def matches_ingress_client(self, ha_user_id: str, client_key: str) -> bool:
+        """
+        Return True if this client came in through Home Assistant Ingress from the given browser.
+
+        :param ha_user_id: Id of the Home Assistant user the browser is signed in as.
+        :param client_key: The key the browser identifies itself with.
+        """
+        return self._ingress_user_id == ha_user_id and self._ingress_client_key == client_key
+
     def bind_sendspin_player(self, player_id: str) -> None:
         """
         Bind a sendspin web player to this connection.
@@ -124,7 +170,7 @@ class WebsocketClientHandler:
         :param player_id: Id of the sendspin player this connection owns.
         """
         self._sendspin_player_id = player_id
-        self._sendspin_player_is_private = False
+        self._own_player_id = None
 
     async def disconnect(self) -> None:
         """Disconnect client and wait for its writer to finish."""
@@ -169,15 +215,15 @@ class WebsocketClientHandler:
             await wsock.close()
             return wsock
 
-        # For Ingress connections, auto-create/link user and subscribe to events immediately
-        # For regular connections, events will be subscribed after successful authentication
-        if self._is_ingress:
-            await self._handle_ingress_auth()
-            self._subscribe_to_events()
-
         disconnect_warn = None
 
         try:
+            # For Ingress connections, auto-create/link user and subscribe to events immediately
+            # For regular connections (and Ingress without a signed-in user), events will be
+            # subscribed after successful authentication
+            if self._is_ingress_proxy:
+                await self._handle_ingress_auth()
+
             while not wsock.closed:
                 msg = await wsock.receive()
 
@@ -187,12 +233,15 @@ class WebsocketClientHandler:
                 if msg.type != WSMsgType.TEXT:
                     continue
 
-                self._logger.log(VERBOSE_LOG_LEVEL, "Received: %s", msg.data)
+                if self._logger.isEnabledFor(VERBOSE_LOG_LEVEL):
+                    self._logger.log(
+                        VERBOSE_LOG_LEVEL, "Received: %s", redact_json_secrets(msg.data)
+                    )
 
                 try:
                     command_msg = CommandMessage.from_json(msg.data)
                 except ValueError:
-                    disconnect_warn = f"Received invalid JSON: {msg.data}"
+                    disconnect_warn = "Received invalid JSON"
                     break
 
                 await self._handle_command(command_msg)
@@ -268,6 +317,7 @@ class WebsocketClientHandler:
         set_current_user(self._authenticated_user)
         set_current_token(self._current_token)
         set_sendspin_player_id(self._sendspin_player_id)
+        set_request_priority(RequestPriority.NORMAL)
 
         # Check authentication if required
         if handler.authenticated or handler.required_scope:
@@ -306,10 +356,12 @@ class WebsocketClientHandler:
         try:
             # handle the optional impersonation argument for impersonation-enabled commands
             if handler.allow_impersonation and msg.args:
-                if impersonation_user := await resolve_command_impersonation(self.mass, msg.args):
+                if impersonation_user := await resolve_command_impersonation(
+                    self.mass, msg.args, handler.required_scope
+                ):
                     set_impersonated_user(impersonation_user)
             args = parse_arguments(handler.signature, handler.type_hints, msg.args)
-            result: Any = handler.target(**args)
+            result: Any = run_api_command(self.mass, handler, args)
             if hasattr(result, "__anext__"):
                 # handle async generator (for really large listings)
                 items: list[Any] = []
@@ -328,22 +380,15 @@ class WebsocketClientHandler:
             # Expected operational errors (player unavailable, queue empty, etc.)
             # Log at warning level since these are normal error responses, not crashes.
             self._logger.warning("%s: %s", msg.command, err)
-            err_msg = str(err) or err.__class__.__name__
-            # err_msg is the English fallback; the translation_key (per-type default or a
-            # provider override) localizes `details` to the connection locale at serialization.
-            await self._send_message(
-                ErrorResultMessage(
-                    msg.message_id,
-                    err.error_code,
-                    err_msg,
-                    translation_key=err.translation_key,
-                    translation_args=err.translation_args,
-                    translation_owner=err.translation_owner,
-                )
-            )
+            # the error's message is the English fallback; the translation_key (per-type default
+            # or a provider override) localizes `details` to the connection locale at
+            # serialization.
+            await self._send_message(api_error_message(msg.message_id, err))
         except Exception as err:
             if self._logger.isEnabledFor(logging.DEBUG):
-                self._logger.exception("Error handling message: %s", msg)
+                self._logger.exception(
+                    "Error handling message: %s", replace(msg, args=redact_secrets(msg.args))
+                )
             else:
                 self._logger.error("Error handling message: %s: %s", msg.command, str(err))
             err_msg = str(err) or err.__class__.__name__
@@ -363,7 +408,8 @@ class WebsocketClientHandler:
                     message: str = process()
                 else:
                     message = process
-                self._logger.log(VERBOSE_LOG_LEVEL, "Writing: %s", message)
+                if self._logger.isEnabledFor(VERBOSE_LOG_LEVEL):
+                    self._logger.log(VERBOSE_LOG_LEVEL, "Writing: %s", redact_json_secrets(message))
                 await self.wsock.send_str(message)
 
     async def _send_message(self, message: MessageType) -> None:
@@ -380,7 +426,7 @@ class WebsocketClientHandler:
         # ContextVars into the executor thread so that nested models can inject `proxy_id`
         # and localize human-readable fields via their `__post_serialize__` hooks.
         loop = asyncio.get_running_loop()
-        token = IMAGE_PROXY_ID_RESOLVER.set(self.mass.metadata.compute_image_id)
+        token = IMAGE_PROXY_ID_RESOLVER.set(self.mass.metadata.get_image_proxy_id)
         token_loc = TRANSLATION_RESOLVER.set(
             partial(self.mass.translations.get_translation, locale=self._locale)
         )
@@ -404,7 +450,7 @@ class WebsocketClientHandler:
 
         Serializes inline without executor overhead since events are typically small.
         """
-        token = IMAGE_PROXY_ID_RESOLVER.set(self.mass.metadata.compute_image_id)
+        token = IMAGE_PROXY_ID_RESOLVER.set(self.mass.metadata.get_image_proxy_id)
         token_loc = TRANSLATION_RESOLVER.set(
             partial(self.mass.translations.get_translation, locale=self._locale)
         )
@@ -517,76 +563,34 @@ class WebsocketClientHandler:
         await self._send_message(SuccessResultMessage(msg.message_id, {"locale": locale}))
 
     async def _handle_ingress_auth(self) -> None:
-        """Handle authentication for Ingress connections (auto-create/link user)."""
-        ingress_user_id = self.request.headers.get("X-Remote-User-ID")
-        ingress_username = self.request.headers.get("X-Remote-User-Name")
-        ingress_display_name = self.request.headers.get("X-Remote-User-Display-Name")
-
-        if ingress_user_id and ingress_username:
-            # Try to find existing user linked to this HA user ID
-            user = await self.webserver.auth.get_user_by_provider_link(
-                AuthProviderType.HOME_ASSISTANT, ingress_user_id
-            )
-
-            if not user:
-                # Check if a user with this username already exists
-                user = await self.webserver.auth.get_user_by_username(ingress_username)
-
-                if not user:
-                    # New user - fetch details from HA
-                    ha_username, ha_display_name, avatar_url = await get_ha_user_details(
-                        self.mass, ingress_user_id
-                    )
-                    # Auto-create user for Ingress (they're already authenticated by HA)
-                    role = await get_ha_user_role(self.mass, ingress_user_id)
-                    user = await self.webserver.auth.create_user(
-                        username=ha_username or ingress_username,
-                        role=role,
-                        display_name=ha_display_name or ingress_display_name,
-                        avatar_url=avatar_url,
-                    )
-
-                # Link to Home Assistant provider (or create the link if user already existed)
-                await self.webserver.auth.link_user_to_provider(
-                    user, AuthProviderType.HOME_ASSISTANT, ingress_user_id
-                )
-
-            # Update user with HA details if available (HA is source of truth)
-            # Fall back to ingress headers if API lookup doesn't return values
-            _, ha_display_name, avatar_url = await get_ha_user_details(self.mass, ingress_user_id)
-            final_display_name = ha_display_name or ingress_display_name
-            if final_display_name or avatar_url:
-                user = await self.webserver.auth.update_user(
-                    user,
-                    display_name=final_display_name,
-                    avatar_url=avatar_url,
-                )
-
+        """Handle authentication for Ingress connections (auto-create/link user, subscribe)."""
+        if user := await resolve_ingress_user(self.mass, self.request.headers):
             self._authenticated_user = user
             self._logger.debug("Ingress user authenticated: %s", user.username)
+            self._subscribe_to_events()
         else:
-            # No HA user headers - allow homeassistant system user to connect with token
+            # No (enabled) HA user - allow homeassistant system user to connect with token
             # This allows the Home Assistant integration to connect via the internal network
-            # The token authentication happens in _handle_auth_message
-            self._logger.debug("Ingress connection without user headers, expecting token auth")
+            # The token authentication happens in _handle_auth_command
+            self._logger.debug("Ingress connection without a signed-in user, expecting token auth")
 
     def _is_own_private_player(self, object_id: str | None) -> bool:
         """
         Return whether the object is the private client player this connection announced.
 
-        Binding can happen before the sendspin player registers, so the private status is
-        latched the first time an event for the bound id arrives while the player exists,
-        and kept afterwards so the owner still receives its player's removal event. A
-        shared speaker announced as the client id never latches, so it stays filtered.
+        Binding can happen before the sendspin player attaches, so its player is looked up
+        whenever an event arrives, and the last one found is kept so the owner still
+        receives its player's removal event. A shared speaker announced as the client id
+        is not private and never counts, so it stays filtered.
 
         :param object_id: The event's object id (a player or queue id), or None.
         """
-        if object_id is None or object_id != self._sendspin_player_id:
+        if object_id is None or self._sendspin_player_id is None:
             return False
-        if not self._sendspin_player_is_private:
-            player = self.mass.players.get_player(object_id)
-            self._sendspin_player_is_private = player is not None and player.private
-        return self._sendspin_player_is_private
+        protocol = self.mass.players.get_protocol(self._sendspin_player_id)
+        if protocol is not None and protocol.private and protocol.player is not None:
+            self._own_player_id = protocol.player.player_id
+        return object_id == self._own_player_id
 
     def _subscribe_to_events(self) -> None:
         """Subscribe to Mass events and forward them to the client."""
@@ -653,6 +657,12 @@ class WebsocketClientHandler:
                 or event.data.user_id != self._authenticated_user.user_id
             ):
                 # a like or dislike is the business of its own user only
+                return
+
+            if event.event == EventType.BOOKMARKS_UPDATED and (
+                self._authenticated_user is None or event.data != self._authenticated_user.user_id
+            ):
+                # as are bookmarks; the data is the id of the user they belong to
                 return
 
             if isinstance(event.data, MediaItem) and event.data.favorite is not None:

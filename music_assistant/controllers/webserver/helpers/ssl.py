@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import re
 import ssl
 import subprocess
 import tempfile
@@ -13,7 +14,12 @@ from pathlib import Path
 
 import aiofiles
 
+from music_assistant.helpers.process import get_subprocess_env
+
 LOGGER = logging.getLogger(__name__)
+
+_PEM_LINE_LENGTH = 64
+_PEM_BLOCK_PATTERN = re.compile(r"-----BEGIN ([A-Z0-9 ]+)-----(.*?)-----END \1-----")
 
 
 @dataclass
@@ -52,6 +58,9 @@ async def get_ssl_content(value: str) -> str:
             content: str = await f.read()
             return content
     # Otherwise, treat as raw PEM content
+    if "\n" not in value:
+        # a single-line input field drops the line breaks of pasted PEM content
+        return _restore_pem_line_breaks(value)
     return value
 
 
@@ -68,6 +77,7 @@ def _run_openssl_command(args: list[str]) -> subprocess.CompletedProcess[str]:
         text=True,
         timeout=10,
         check=False,
+        env=get_subprocess_env(),
     )
 
 
@@ -162,7 +172,7 @@ async def verify_ssl_certificate(certificate: str, private_key: str) -> SSLCerti
             is_expiring_soon=False,
             error_message=f"Certificate file not found: {e}",
         )
-    except Exception as e:
+    except (OSError, ValueError) as e:
         return SSLCertificateInfo(
             is_valid=False,
             key_type="Unknown",
@@ -185,7 +195,7 @@ async def verify_ssl_certificate(certificate: str, private_key: str) -> SSLCerti
             is_expiring_soon=False,
             error_message=f"Private key file not found: {e}",
         )
-    except Exception as e:
+    except (OSError, ValueError) as e:
         return SSLCertificateInfo(
             is_valid=False,
             key_type="Unknown",
@@ -209,7 +219,7 @@ async def verify_ssl_certificate(certificate: str, private_key: str) -> SSLCerti
             is_expiring_soon=False,
             error_message=_format_ssl_error(e),
         )
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 - any verification failure is reported to the user
         return SSLCertificateInfo(
             is_valid=False,
             key_type="Unknown",
@@ -369,3 +379,21 @@ def format_certificate_info(info: SSLCertificateInfo) -> str:
         lines.append(f"Expires: {info.expiry}")
 
     return "\n".join(lines)
+
+
+def _restore_pem_line_breaks(content: str) -> str:
+    """
+    Return PEM content that lost its line breaks in the standard PEM line layout.
+
+    Content without a PEM block is returned unchanged.
+
+    :param content: PEM content on a single line, the line breaks removed or replaced by spaces.
+    """
+    blocks = []
+    for label, body in _PEM_BLOCK_PATTERN.findall(content):
+        encoded = "".join(body.split())
+        lines = [
+            encoded[i : i + _PEM_LINE_LENGTH] for i in range(0, len(encoded), _PEM_LINE_LENGTH)
+        ]
+        blocks.append("\n".join([f"-----BEGIN {label}-----", *lines, f"-----END {label}-----"]))
+    return "\n".join(blocks) + "\n" if blocks else content

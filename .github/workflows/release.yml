@@ -44,11 +44,17 @@ on:
     secrets:
       MUSIC_ASSISTANT_BOT_PRIVATE_KEY:
         required: true
+      DISCORD_ANNOUNCEMENTS_WEBHOOK_URL:
+        required: false
+      DISCORD_BETA_WEBHOOK_URL:
+        required: false
+      ANTHROPIC_API_KEY:
+        required: false
 
 env:
-  BASE_IMAGE_VERSION_STABLE: "1.6.3"
-  BASE_IMAGE_VERSION_BETA: "1.7.0"
-  BASE_IMAGE_VERSION_NIGHTLY: "1.7.0"
+  BASE_IMAGE_VERSION_STABLE: "1.7.3"
+  BASE_IMAGE_VERSION_BETA: "1.7.3"
+  BASE_IMAGE_VERSION_NIGHTLY: "1.7.3"
   EXPECTED_APP_SLUG: musicassistant-bot
   EXPECTED_APP_INSTALLATION_ID: "146062122"
 
@@ -82,6 +88,17 @@ jobs:
       sdist_size: ${{ steps.state.outputs.sdist_size }}
       sdist_sha256: ${{ steps.state.outputs.sdist_sha256 }}
     steps:
+      # The dispatch ref picks the release tooling (github.workflow_sha), so keep it on dev.
+      # Under workflow_call, github.ref is the ref the calling workflow ran from.
+      - name: Require dispatch from dev
+        env:
+          DISPATCH_REF: ${{ github.ref }}
+        run: |
+          if [ "$DISPATCH_REF" != "refs/heads/dev" ]; then
+            echo "::error::Run this workflow from the dev branch, not $DISPATCH_REF. The channel still decides which branch gets released."
+            exit 1
+          fi
+
       - name: Check out release workflow
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
@@ -158,7 +175,7 @@ jobs:
 
       - name: Create immutable-settings token
         id: immutable_token
-        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           client-id: ${{ vars.MUSIC_ASSISTANT_BOT_CLIENT_ID }}
           private-key: ${{ secrets.MUSIC_ASSISTANT_BOT_PRIVATE_KEY }}
@@ -335,6 +352,7 @@ jobs:
     uses: ./.github/workflows/test.yml
     with:
       ref: ${{ needs.resolve.outputs.source_sha }}
+      base_image_version: ${{ needs.resolve.outputs.base_image_version }}
 
   build_artifacts:
     name: Build or recover release assets
@@ -364,6 +382,8 @@ jobs:
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
           ref: ${{ needs.resolve.outputs.source_sha }}
+          # the release tags tell which providers are new in this release line
+          fetch-depth: 0
           path: source
           persist-credentials: false
 
@@ -421,7 +441,7 @@ jobs:
       - name: Create appvars token
         if: needs.resolve.outputs.assets_ready != 'true'
         id: appvars_token
-        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           client-id: ${{ vars.MUSIC_ASSISTANT_BOT_CLIENT_ID }}
           private-key: ${{ secrets.MUSIC_ASSISTANT_BOT_PRIVATE_KEY }}
@@ -443,7 +463,7 @@ jobs:
 
       - name: Set up Python
         if: needs.resolve.outputs.assets_ready != 'true'
-        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version-file: "source/.python-version"
           check-latest: true
@@ -451,16 +471,6 @@ jobs:
       - name: Install build dependencies
         if: needs.resolve.outputs.assets_ready != 'true'
         run: python3 -m pip install build tomli tomli-w
-
-      - name: Provision app secrets
-        if: needs.resolve.outputs.assets_ready != 'true'
-        env:
-          GH_TOKEN: ${{ steps.appvars_token.outputs.token }}
-        run: |
-          gh api \
-            -H "Accept: application/vnd.github.raw" \
-            "repos/music-assistant/appvars/contents/app_secrets.json" \
-            > source/music_assistant/helpers/app_secrets.json
 
       - name: Set package version
         if: needs.resolve.outputs.assets_ready != 'true'
@@ -479,10 +489,42 @@ jobs:
           with open("pyproject.toml", "wb") as file_handle:
               tomli_w.dump(pyproject, file_handle)
 
-      - name: Build wheel and source distribution
+      # Without this file the Marketplace marks no provider as new, so a failure here
+      # never holds up a release.
+      - name: Record the providers that are new in this release line
+        if: needs.resolve.outputs.assets_ready != 'true'
+        continue-on-error: true
+        env:
+          SOURCE_SHA: ${{ needs.resolve.outputs.source_sha }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          python3 .release-workflow/scripts/release_workflow.py new-providers \
+            --version "$VERSION" \
+            --source-sha "$SOURCE_SHA" \
+            --repository source \
+            --output source/music_assistant/catalog_new.json
+
+      # The app secrets are not covered by the Apache-2.0 license (see NOTICE), so they ship in
+      # the wheel (and the image built from it) but never in the source distribution.
+      - name: Build source distribution
         if: needs.resolve.outputs.assets_ready != 'true'
         working-directory: source
-        run: python3 -m build
+        run: python3 -m build --sdist
+
+      - name: Provision app secrets
+        if: needs.resolve.outputs.assets_ready != 'true'
+        env:
+          GH_TOKEN: ${{ steps.appvars_token.outputs.token }}
+        run: |
+          gh api \
+            -H "Accept: application/vnd.github.raw" \
+            "repos/music-assistant/appvars/contents/app_secrets.json" \
+            > source/music_assistant/helpers/app_secrets.json
+
+      - name: Build wheel
+        if: needs.resolve.outputs.assets_ready != 'true'
+        working-directory: source
+        run: python3 -m build --wheel
 
       - name: Verify exact assets
         id: assets
@@ -500,8 +542,16 @@ jobs:
             "${extra_args[@]}" \
             --github-output "$GITHUB_OUTPUT"
 
+      - name: Verify bundled app secrets
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          python3 .release-workflow/scripts/release_workflow.py verify-app-secrets \
+            --version "$VERSION" \
+            --directory source/dist
+
       - name: Preserve release assets
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-dists-${{ github.run_id }}
           path: source/dist/
@@ -543,7 +593,7 @@ jobs:
           persist-credentials: false
 
       - name: Restore release assets
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: release-dists-${{ github.run_id }}
           path: source/dist/
@@ -835,13 +885,13 @@ jobs:
 
       - name: Restore release assets
         if: needs.resolve.outputs.release_state != 'published'
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: release-dists-${{ github.run_id }}
           path: source/dist/
 
       - name: Log in to GitHub Container Registry
-        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.repository_owner }}
@@ -897,6 +947,8 @@ jobs:
           provenance: true
           build-args: |
             MASS_VERSION=${{ inputs.version }}
+            MASS_REVISION=${{ needs.resolve.outputs.source_sha }}
+            MASS_WHEEL_SHA256=${{ needs.prepare_draft.outputs.wheel_sha256 }}
             BASE_IMAGE_VERSION=${{ needs.resolve.outputs.base_image_version }}
           labels: |
             org.opencontainers.image.version=${{ inputs.version }}
@@ -956,6 +1008,30 @@ jobs:
                .config.Labels["io.music-assistant.wheel.sha256"] == $wheel' \
               "$RUNNER_TEMP/image-config.json" > /dev/null
           done
+
+      # Runs the server's own official build check inside the image, without starting the
+      # server, so a release can never flag all of its installs as unsupported. A release
+      # source without that check has nothing to verify.
+      - name: Verify official build info
+        if: hashFiles('source/music_assistant/helpers/build_info.py') != ''
+        env:
+          DIGEST: ${{ steps.verify.outputs.digest }}
+          IMAGE_REPOSITORY: ghcr.io/${{ github.repository_owner }}/server
+          SOURCE_SHA: ${{ needs.resolve.outputs.source_sha }}
+          VERSION: ${{ inputs.version }}
+          WHEEL_SHA256: ${{ needs.resolve.outputs.release_state == 'published' && needs.resolve.outputs.wheel_sha256 || needs.prepare_draft.outputs.wheel_sha256 }}
+        run: |
+          docker run --rm --platform linux/amd64 --network none \
+            --entrypoint python "$IMAGE_REPOSITORY@$DIGEST" -c '
+          import asyncio, json
+          from music_assistant.helpers.build_info import get_official_build_info
+          print(json.dumps(asyncio.run(get_official_build_info())))
+          ' > "$RUNNER_TEMP/build-info.json"
+          python3 .release-workflow/scripts/release_workflow.py verify-build-info \
+            --build-info-json "$RUNNER_TEMP/build-info.json" \
+            --version "$VERSION" \
+            --source-sha "$SOURCE_SHA" \
+            --wheel-sha256 "$WHEEL_SHA256"
 
   publish_release:
     name: Publish and verify immutable release
@@ -1042,7 +1118,7 @@ jobs:
 
       - name: Restore draft assets
         if: steps.publication_state.outputs.already_published != 'true'
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: release-dists-${{ github.run_id }}
           path: source/dist/
@@ -1071,7 +1147,7 @@ jobs:
       - name: Create publication settings token
         if: steps.publication_state.outputs.already_published != 'true'
         id: immutable_token
-        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           client-id: ${{ vars.MUSIC_ASSISTANT_BOT_CLIENT_ID }}
           private-key: ${{ secrets.MUSIC_ASSISTANT_BOT_PRIVATE_KEY }}
@@ -1193,7 +1269,7 @@ jobs:
           done
 
       - name: Log in to GitHub Container Registry
-        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.repository_owner }}
@@ -1239,7 +1315,7 @@ jobs:
           persist-credentials: false
 
       - name: Log in to GitHub Container Registry
-        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.repository_owner }}
@@ -1380,7 +1456,7 @@ jobs:
 
       - name: Create add-on repository token
         id: addon_token
-        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           client-id: ${{ vars.MUSIC_ASSISTANT_BOT_CLIENT_ID }}
           private-key: ${{ secrets.MUSIC_ASSISTANT_BOT_PRIVATE_KEY }}
@@ -1432,7 +1508,6 @@ jobs:
         env:
           CHANNEL: ${{ inputs.channel }}
         run: |
-          dev_folder=""
           case "$CHANNEL" in
             stable)
               folder="music_assistant"
@@ -1442,12 +1517,9 @@ jobs:
               ;;
             nightly)
               folder="music_assistant_nightly"
-              # the dev add-on is built from the nightly image, so it follows this release
-              dev_folder="music_assistant_dev"
               ;;
           esac
           echo "folder=$folder" >> "$GITHUB_OUTPUT"
-          echo "dev_folder=$dev_folder" >> "$GITHUB_OUTPUT"
 
       - name: Update add-on release
         env:
@@ -1469,20 +1541,9 @@ jobs:
             --notes "$RUNNER_TEMP/release-notes.md" \
             --retain 3
 
-      - name: Update dev add-on version
-        if: steps.channel.outputs.dev_folder != ''
-        env:
-          DEV_FOLDER: ${{ steps.channel.outputs.dev_folder }}
-          VERSION: ${{ inputs.version }}
-        run: |
-          python3 .release-workflow/scripts/release_workflow.py set-addon-version \
-            --config "addon-repo/$DEV_FOLDER/config.yaml" \
-            --version "$VERSION"
-
       - name: Commit add-on update
         env:
           ADDON_FOLDER: ${{ steps.channel.outputs.folder }}
-          DEV_FOLDER: ${{ steps.channel.outputs.dev_folder }}
           APP_SLUG: ${{ steps.app.outputs.slug }}
           APP_USER_ID: ${{ steps.app.outputs.user_id }}
           ADDON_BRANCH: ${{ steps.addon_repository.outputs.default_branch }}
@@ -1491,9 +1552,6 @@ jobs:
         run: |
           cd addon-repo
           git add "$ADDON_FOLDER/config.yaml" "$ADDON_FOLDER/CHANGELOG.md"
-          if [ -n "$DEV_FOLDER" ]; then
-            git add "$DEV_FOLDER/config.yaml"
-          fi
           if git diff --cached --quiet; then
             echo "Add-on $ADDON_FOLDER already references $VERSION"
             exit 0
@@ -1542,15 +1600,17 @@ jobs:
         shell: python
         run: |
           import os
+          import re
           import tomllib
 
+          # Sources from before the frontend left PyPI pin it by version instead of URL
+          pin = re.compile(
+              r"music-assistant-frontend(?:==| @ "
+              r"https://github\.com/music-assistant/frontend/releases/download/)([^/\s]+)"
+          )
           with open("pyproject.toml", "rb") as file_handle:
               dependencies = tomllib.load(file_handle)["project"]["dependencies"]
-          matches = [
-              dependency.removeprefix("music-assistant-frontend==")
-              for dependency in dependencies
-              if dependency.startswith("music-assistant-frontend==")
-          ]
+          matches = [match[1] for dependency in dependencies if (match := pin.match(dependency))]
           if len(matches) != 1:
               raise RuntimeError("Expected one pinned music-assistant-frontend dependency")
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
@@ -1558,7 +1618,7 @@ jobs:
 
       - name: Create app repository token
         id: app_token
-        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           client-id: ${{ vars.MUSIC_ASSISTANT_BOT_CLIENT_ID }}
           private-key: ${{ secrets.MUSIC_ASSISTANT_BOT_PRIVATE_KEY }}
@@ -1628,3 +1688,196 @@ jobs:
           gh api --method POST \
             "repos/music-assistant/app.music-assistant.io/dispatches" \
             --input "$RUNNER_TEMP/dispatch.json"
+
+  notify_docs:
+    name: Notify music-assistant.io
+    runs-on: ubuntu-latest
+    needs: [resolve, publish_release]
+    if: inputs.channel != 'nightly'
+    permissions: {}
+    steps:
+      # The docs site also checks for new releases daily, so a failed dispatch only delays
+      # merging its waiting docs pull requests and must never fail the release.
+      - name: Create docs repository token
+        id: docs_token
+        continue-on-error: true
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.MUSIC_ASSISTANT_BOT_CLIENT_ID }}
+          private-key: ${{ secrets.MUSIC_ASSISTANT_BOT_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: music-assistant.io
+          permission-contents: write
+
+      - name: Verify GitHub App identity
+        id: identity
+        if: steps.docs_token.outcome == 'success'
+        continue-on-error: true
+        env:
+          APP_SLUG: ${{ steps.docs_token.outputs.app-slug }}
+          INSTALLATION_ID: ${{ steps.docs_token.outputs.installation-id }}
+        run: |
+          if [ "$APP_SLUG" != "$EXPECTED_APP_SLUG" ] || \
+             [ "$INSTALLATION_ID" != "$EXPECTED_APP_INSTALLATION_ID" ]; then
+            echo "Unexpected GitHub App installation: $APP_SLUG/$INSTALLATION_ID" >&2
+            exit 1
+          fi
+
+      - name: Dispatch server release
+        id: dispatch
+        if: steps.identity.outcome == 'success'
+        continue-on-error: true
+        env:
+          CHANNEL: ${{ inputs.channel == 'rc' && 'beta' || inputs.channel }}
+          GH_TOKEN: ${{ steps.docs_token.outputs.token }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          jq -n \
+            --arg channel "$CHANNEL" \
+            --arg server_version "$VERSION" \
+            '{
+              event_type: "server-release",
+              client_payload: {
+                channel: $channel,
+                server_version: $server_version
+              }
+            }' > "$RUNNER_TEMP/dispatch.json"
+          gh api --method POST \
+            "repos/music-assistant/music-assistant.io/dispatches" \
+            --input "$RUNNER_TEMP/dispatch.json"
+
+      - name: Warn when the docs site was not notified
+        if: steps.dispatch.outcome != 'success'
+        run: |
+          echo "::warning title=Docs site not notified::music-assistant.io was not told about this release; its daily check will merge the waiting docs pull requests instead. The failed step above says why."
+
+  notify_provider_repositories:
+    name: Notify the provider template and the unmaintained providers
+    runs-on: ubuntu-latest
+    needs: [resolve, publish_release]
+    # rc releases come from the stable branch; both repositories follow dev
+    if: >-
+      needs.resolve.outputs.is_current == 'true' &&
+      (inputs.channel == 'nightly' || inputs.channel == 'beta')
+    permissions: {}
+    steps:
+      # Both repositories move their server pin to the release once their checks pass there, so a
+      # failed dispatch only keeps them on the previous release until the next one and must never
+      # fail the release.
+      - name: Create provider repositories token
+        id: repositories_token
+        continue-on-error: true
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.MUSIC_ASSISTANT_BOT_CLIENT_ID }}
+          private-key: ${{ secrets.MUSIC_ASSISTANT_BOT_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: |
+            community-provider-template
+            unmaintained-providers
+          permission-contents: write
+
+      - name: Verify GitHub App identity
+        id: identity
+        if: steps.repositories_token.outcome == 'success'
+        continue-on-error: true
+        env:
+          APP_SLUG: ${{ steps.repositories_token.outputs.app-slug }}
+          INSTALLATION_ID: ${{ steps.repositories_token.outputs.installation-id }}
+        run: |
+          if [ "$APP_SLUG" != "$EXPECTED_APP_SLUG" ] || \
+             [ "$INSTALLATION_ID" != "$EXPECTED_APP_INSTALLATION_ID" ]; then
+            echo "Unexpected GitHub App installation: $APP_SLUG/$INSTALLATION_ID" >&2
+            exit 1
+          fi
+
+      - name: Dispatch server release
+        id: dispatch
+        if: steps.identity.outcome == 'success'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ steps.repositories_token.outputs.token }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          jq -n \
+            --arg server_version "$VERSION" \
+            '{
+              event_type: "server-release",
+              client_payload: {
+                server_version: $server_version
+              }
+            }' > "$RUNNER_TEMP/dispatch.json"
+          failed=0
+          for repo in community-provider-template unmaintained-providers; do
+            gh api --method POST "repos/music-assistant/$repo/dispatches" \
+              --input "$RUNNER_TEMP/dispatch.json" || failed=1
+          done
+          exit "$failed"
+
+      - name: Warn when a provider repository was not notified
+        if: steps.dispatch.outcome != 'success'
+        run: |
+          echo "::warning title=Provider repository not notified::The community provider template or the unmaintained providers were not told about this release, so their server pin stays on the previous one until the next release. The failed step above says which and why."
+
+  announce_release:
+    name: Announce on Discord
+    runs-on: ubuntu-latest
+    # After the add-on update, so users can update when they read it. A run that finds the
+    # release already published does not announce it again.
+    needs: [resolve, update_addon]
+    if: >-
+      inputs.channel != 'nightly' &&
+      needs.resolve.outputs.release_state != 'published'
+    permissions:
+      contents: read
+    steps:
+      # A failed announcement must never fail the release.
+      - name: Check out release workflow
+        id: checkout
+        continue-on-error: true
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: .release-workflow
+          persist-credentials: false
+
+      - name: Set up Python
+        id: python
+        if: steps.checkout.outcome == 'success'
+        continue-on-error: true
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version-file: ".release-workflow/.python-version"
+          check-latest: true
+
+      # Without the SDK, the announcement uses its fixed texts instead of Claude's
+      - name: Install the Anthropic SDK
+        if: steps.python.outcome == 'success'
+        continue-on-error: true
+        run: python3 -m pip install anthropic==2.17.0
+
+      - name: Post announcement
+        id: announce
+        if: steps.checkout.outcome == 'success'
+        continue-on-error: true
+        working-directory: .release-workflow
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          CHANNEL: ${{ inputs.channel }}
+          DISCORD_ANNOUNCEMENTS_WEBHOOK_URL: ${{ secrets.DISCORD_ANNOUNCEMENTS_WEBHOOK_URL }}
+          DISCORD_BETA_TESTERS_ROLE_ID: ${{ vars.DISCORD_BETA_TESTERS_ROLE_ID }}
+          DISCORD_BETA_WEBHOOK_URL: ${{ secrets.DISCORD_BETA_WEBHOOK_URL }}
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          gh release view "$VERSION" --repo "$GITHUB_REPOSITORY" --json body --jq .body \
+            > "$RUNNER_TEMP/release-notes.md"
+          python3 -m scripts.release_announcement \
+            --version "$VERSION" \
+            --channel "$CHANNEL" \
+            --notes-file "$RUNNER_TEMP/release-notes.md"
+
+      - name: Warn when the release was not announced
+        if: steps.announce.outcome != 'success'
+        run: |
+          echo "::warning title=Release not announced::Discord did not get the announcement of this release. The failed step above says why; to post it by hand, python3 -m scripts.release_announcement with --dry-run prints the message."

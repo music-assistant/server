@@ -10,9 +10,15 @@ import pytest
 from music_assistant_models.dashboard import DashboardDevice
 from music_assistant_models.enums import DashboardType
 from music_assistant_models.errors import PlayerUnavailableError
-from pychromecast.const import CAST_TYPE_CHROMECAST
+from pychromecast.const import CAST_TYPE_AUDIO, CAST_TYPE_CHROMECAST
+from pychromecast.models import CastInfo, HostServiceInfo, MDNSServiceInfo
+from zeroconf import ServiceInfo
+from zeroconf._cache import DNSCache
 
-from music_assistant.providers.chromecast.dashboard import ChromecastDashboards
+from music_assistant.providers.chromecast.dashboard import (
+    CAST_MDNS_SERVICE_TYPE,
+    ChromecastDashboards,
+)
 from music_assistant.providers.chromecast.player import ChromecastPlayer
 from music_assistant.providers.chromecast.provider import ChromecastProvider
 
@@ -27,7 +33,8 @@ def _make_dashboards() -> ChromecastDashboards:
     provider.mass.loop.run_in_executor = AsyncMock(
         side_effect=lambda _executor, func, *args: func(*args)
     )
-    provider.mass.players.get_player.return_value = None
+    provider.mass.players.get_protocol.return_value = None
+    provider.get_protocol = lambda pid: provider.mass.players.get_protocol(pid)
     return ChromecastDashboards(provider)
 
 
@@ -44,8 +51,8 @@ def _make_provider() -> ChromecastProvider:
     provider.mass = MagicMock()
     provider.mass.closing = False
     provider.mass.loop.call_soon_threadsafe = MagicMock(side_effect=lambda func, *args: func(*args))
-    provider.mass.players.get_player.return_value = None
-    provider.mass.config.get_raw_player_config_value.return_value = True
+    provider.mass.players.get_protocol.return_value = None
+    provider.mass.config.get_protocol_value.return_value = True
     provider.logger = MagicMock()
     provider._discover_lock = threading.Lock()
     provider._pending_discoveries = set()
@@ -84,6 +91,108 @@ def test_register_video_capable_device() -> None:
         },
         provider_domain_hint="chromecast",
     )
+
+
+@pytest.mark.parametrize(
+    ("model_name", "manufacturer", "registered"),
+    [
+        ("Chromecast Audio", "Google Inc.", False),
+        ("Google Home Mini", "Google Inc.", False),
+        ("Google Nest Hub", "Google Inc.", True),
+        ("WiiM Pro", "Unknown manufacturer", False),
+        ("BRAVIA 4K", "Sony", True),
+    ],
+)
+def test_register_host_discovered_device_by_known_model(
+    model_name: str, manufacturer: str, registered: bool
+) -> None:
+    """Host discovery reports cast type 'cast' when display_supported is missing."""
+    dashboards = _make_dashboards()
+    uuid = uuid4()
+    cast_info = CastInfo(
+        {HostServiceInfo("192.168.1.20", 8009)},
+        uuid,
+        model_name,
+        "Kitchen speaker",
+        "192.168.1.20",
+        8009,
+        CAST_TYPE_CHROMECAST,
+        manufacturer,
+    )
+
+    dashboards.register(uuid, cast_info)
+
+    assert dashboards.mass.dashboard.register_dashboard_handler.called is registered  # type: ignore[attr-defined]
+
+
+@pytest.mark.parametrize(
+    ("model_name", "manufacturer", "cast_type", "capabilities", "registered"),
+    [
+        ("Google Nest Hub", "Google Inc.", CAST_TYPE_CHROMECAST, "231941", True),
+        ("QN90F", "Unknown manufacturer", CAST_TYPE_CHROMECAST, "268293", True),
+        ("QN90F", None, None, "268293", True),
+        ("WiiM Pro Receiver", "Linkplay Technology Inc", CAST_TYPE_CHROMECAST, "199172", False),
+        ("Chromecast Audio", "Google Inc.", CAST_TYPE_AUDIO, "199172", False),
+    ],
+)
+def test_register_mdns_device_by_advertised_video_output(
+    model_name: str,
+    manufacturer: str | None,
+    cast_type: str | None,
+    capabilities: str,
+    registered: bool,
+) -> None:
+    """The video output a device advertises over mDNS decides, whatever its device info says."""
+    dashboards = _make_dashboards()
+    service_name = f"{model_name}-1234.{CAST_MDNS_SERVICE_TYPE}"
+    zeroconf = dashboards.mass.discovery.aiozc.zeroconf
+    zeroconf.cache = DNSCache()
+    zeroconf.cache.async_add_records(
+        [
+            ServiceInfo(
+                CAST_MDNS_SERVICE_TYPE,
+                service_name,
+                port=8009,
+                properties={"md": model_name, "ca": capabilities},
+            ).dns_text()
+        ]
+    )
+    uuid = uuid4()
+    cast_info = CastInfo(
+        {MDNSServiceInfo(service_name)},
+        uuid,
+        model_name,
+        "Living room",
+        "192.168.1.20",
+        8009,
+        cast_type,
+        manufacturer,
+    )
+
+    dashboards.register(uuid, cast_info)
+
+    assert dashboards.mass.dashboard.register_dashboard_handler.called is registered  # type: ignore[attr-defined]
+
+
+def test_register_mdns_device_without_cached_record_uses_device_info() -> None:
+    """An mDNS device whose record is no longer cached falls back to its device info."""
+    dashboards = _make_dashboards()
+    dashboards.mass.discovery.aiozc.zeroconf.cache = DNSCache()
+    uuid = uuid4()
+    cast_info = CastInfo(
+        {MDNSServiceInfo(f"WiiM-Pro-1234.{CAST_MDNS_SERVICE_TYPE}")},
+        uuid,
+        "WiiM Pro",
+        "Kitchen speaker",
+        "192.168.1.20",
+        8009,
+        CAST_TYPE_CHROMECAST,
+        "Unknown manufacturer",
+    )
+
+    dashboards.register(uuid, cast_info)
+
+    dashboards.mass.dashboard.register_dashboard_handler.assert_not_called()  # type: ignore[attr-defined]
 
 
 ### Unregistration on removal
@@ -134,7 +243,7 @@ async def test_on_show_reuses_connected_player_cc() -> None:
     castplayer = MagicMock(spec=ChromecastPlayer)
     castplayer.cc = connected_chromecast
     castplayer.app_quit_sent = False
-    dashboards.mass.players.get_player.return_value = castplayer  # type: ignore[attr-defined]
+    dashboards.mass.players.get_protocol.return_value = castplayer  # type: ignore[attr-defined]
     url = "https://mass.example.com?path=%2Fparty"
     dashboards.mass.dashboard.resolve_dashboard_url = AsyncMock(return_value=url)  # type: ignore[method-assign]
 
@@ -155,7 +264,7 @@ async def test_on_show_keeps_the_player_from_releasing_the_device() -> None:
     castplayer = MagicMock(spec=ChromecastPlayer)
     castplayer.cc = connected_chromecast
     castplayer.app_quit_sent = False
-    dashboards.mass.players.get_player.return_value = castplayer  # type: ignore[attr-defined]
+    dashboards.mass.players.get_protocol.return_value = castplayer  # type: ignore[attr-defined]
     dashboards.mass.dashboard.resolve_dashboard_url = AsyncMock(return_value="https://mass.test")  # type: ignore[method-assign]
 
     with patch("music_assistant.providers.chromecast.dashboard.send_show_dashboard"):
@@ -176,7 +285,7 @@ async def test_on_show_forces_a_launch_when_a_release_is_on_the_wire(
     castplayer = MagicMock(spec=ChromecastPlayer)
     castplayer.cc = connected_chromecast
     castplayer.app_quit_sent = app_quit_sent
-    dashboards.mass.players.get_player.return_value = castplayer  # type: ignore[attr-defined]
+    dashboards.mass.players.get_protocol.return_value = castplayer  # type: ignore[attr-defined]
     url = "https://mass.example.com?path=%2Fparty"
     dashboards.mass.dashboard.resolve_dashboard_url = AsyncMock(return_value=url)  # type: ignore[method-assign]
 
@@ -201,7 +310,7 @@ async def test_on_show_leaves_a_release_sent_while_it_was_launching() -> None:
     castplayer = MagicMock(spec=ChromecastPlayer)
     castplayer.cc = connected_chromecast
     castplayer.app_quit_sent = False
-    dashboards.mass.players.get_player.return_value = castplayer  # type: ignore[attr-defined]
+    dashboards.mass.players.get_protocol.return_value = castplayer  # type: ignore[attr-defined]
     dashboards.mass.dashboard.resolve_dashboard_url = AsyncMock(return_value="https://mass.test")  # type: ignore[method-assign]
 
     def _release_the_device(*_args: object, **_kwargs: object) -> None:
@@ -311,7 +420,7 @@ async def test_on_hide_keeps_registered_player_connection() -> None:
     connected_chromecast.socket_client.is_connected = True
     castplayer = MagicMock(spec=ChromecastPlayer)
     castplayer.cc = connected_chromecast
-    dashboards.mass.players.get_player.return_value = castplayer  # type: ignore[attr-defined]
+    dashboards.mass.players.get_protocol.return_value = castplayer  # type: ignore[attr-defined]
 
     with patch("music_assistant.providers.chromecast.dashboard.send_hide_dashboard"):
         await dashboards._on_hide(str(device_uuid))
@@ -327,7 +436,7 @@ async def test_on_hide_with_stale_cache_entry_spares_player_connection() -> None
     player_cc.socket_client.is_connected = True
     castplayer = MagicMock(spec=ChromecastPlayer)
     castplayer.cc = player_cc
-    dashboards.mass.players.get_player.return_value = castplayer  # type: ignore[attr-defined]
+    dashboards.mass.players.get_protocol.return_value = castplayer  # type: ignore[attr-defined]
     stale = MagicMock()
     dashboards._dashboard_connections[str(device_uuid)] = stale
 
@@ -410,12 +519,31 @@ def test_discovery_registers_device_with_dashboards() -> None:
     castplayer = MagicMock(spec=ChromecastPlayer)
     castplayer.available = True
     castplayer.cast_info = MagicMock(is_audio_group=False)
-    castplayer.cc = MagicMock()  # discovery fast-path reads castplayer.cc.socket_client
-    provider.mass.players.get_player.return_value = castplayer  # type: ignore[attr-defined]
+    # discovery fast-path reads castplayer.cc.socket_client of a connected protocol
+    castplayer.status_listener = MagicMock()
+    castplayer.cc = MagicMock()
+    provider.mass.players.get_protocol.return_value = castplayer  # type: ignore[attr-defined]
 
     provider._on_chromecast_discovered(uuid, "service")
 
     provider.dashboards.register.assert_called_once_with(uuid, disc_info)  # type: ignore[attr-defined]
+
+
+def test_discovery_of_a_device_still_attaching_leaves_its_client_alone() -> None:
+    """A record of a device whose attach has not connected it yet only updates its cast info."""
+    provider = _make_provider()
+    uuid = uuid4()
+    disc_info = _cast_info()
+    disc_info.uuid = uuid
+    provider.browser = MagicMock(devices={uuid: disc_info})
+    castplayer = MagicMock(spec=ChromecastPlayer)
+    castplayer.cast_info = MagicMock(is_audio_group=False)
+    castplayer.status_listener = None
+    provider.mass.players.get_protocol.return_value = castplayer  # type: ignore[attr-defined]
+
+    provider._on_chromecast_discovered(uuid, "service")
+
+    castplayer.cast_info.update.assert_called_once()
 
 
 def test_discovery_registers_device_even_when_player_disabled() -> None:
@@ -425,11 +553,13 @@ def test_discovery_registers_device_even_when_player_disabled() -> None:
     disc_info = _cast_info()
     disc_info.uuid = uuid
     provider.browser = MagicMock(devices={uuid: disc_info})
-    provider.mass.config.get_raw_player_config_value.return_value = False  # type: ignore[attr-defined]
+    provider.mass.players.wants_protocol.return_value = False  # type: ignore[attr-defined]
 
     provider._on_chromecast_discovered(uuid, "service")
 
     provider.dashboards.register.assert_called_once_with(uuid, disc_info)  # type: ignore[attr-defined]
+    provider.mass.players.wants_protocol.assert_called_once_with(str(uuid))  # type: ignore[attr-defined]
+    assert str(uuid) not in provider._pending_discoveries
 
 
 def test_removed_callback_unregisters_dashboard() -> None:

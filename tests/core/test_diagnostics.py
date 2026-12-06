@@ -6,7 +6,7 @@ import asyncio
 import logging
 import sys
 from typing import TYPE_CHECKING, Any
-from unittest.mock import patch
+from unittest.mock import MagicMock, PropertyMock, patch
 
 import pytest
 from music_assistant_models.auth import Scope, User, UserRole
@@ -18,7 +18,9 @@ from music_assistant_models.media_items import (
     Track,
     UniqueList,
 )
+from music_assistant_models.player_control import PlayerControl
 
+from music_assistant.constants import CONF_POWER_CONTROL, CONF_POWER_CONTROL_CUTS_POWER
 from music_assistant.controllers.diagnostics import DiagnosticsController
 from music_assistant.helpers.diagnostics import (
     LOG_RING_MAXLEN,
@@ -29,7 +31,7 @@ from music_assistant.helpers.diagnostics import (
     sanitize_text,
 )
 from music_assistant.helpers.json import json_dumps
-from tests.common import set_music_source_access
+from tests.common import MockProvider, attach_mock, mock_player_mass, set_music_source_access
 
 if TYPE_CHECKING:
     from music_assistant.mass import MusicAssistant
@@ -140,7 +142,7 @@ def _emit_exception(handler: DiagnosticsLogHandler, message: str = "it broke") -
     logger.propagate = False
     logger.addHandler(handler)
     try:
-        raise ValueError("boom")
+        raise ValueError("boom")  # noqa: TRY301 - simulates a failure
     except ValueError:
         logger.exception(message)
     finally:
@@ -169,8 +171,8 @@ def test_exception_lru_bound() -> None:
         # unique exception type per iteration -> unique fingerprint
         exc_type = type(f"CustomError{index}", (Exception,), {})
         try:
-            raise exc_type("boom")
-        except Exception:
+            raise exc_type("boom")  # noqa: TRY301 - simulates a failure
+        except Exception:  # noqa: BLE001 - catches the type made just above
             record = logging.LogRecord(
                 "test", logging.ERROR, __file__, 1, "failed", None, sys.exc_info()
             )
@@ -218,7 +220,7 @@ def test_emit_does_no_disk_io() -> None:
     """Test that capturing an exception never reads source files (linecache)."""
     handler = DiagnosticsLogHandler()
     try:
-        raise ValueError("boom")
+        raise ValueError("boom")  # noqa: TRY301 - simulates a failure
     except ValueError:
         record = logging.LogRecord(
             "test.diagnostics", logging.ERROR, __file__, 1, "it broke", None, sys.exc_info()
@@ -254,13 +256,16 @@ async def test_get_report(mass: MusicAssistant) -> None:
     # device identifiers embedded in logger names must be redacted too
     logging.getLogger("aiosendspin.server.connection.20:F8:3B:09:03:E2").warning("closed")
     try:
-        raise RuntimeError("report traceback probe")
+        raise RuntimeError("report traceback probe")  # noqa: TRY301 - simulates a failure
     except RuntimeError:
         logging.getLogger("music_assistant.test").exception("probe failed")
     report = await mass.diagnostics.get_report()
-    assert report["schema_version"] == 5
+    assert report["schema_version"] == 10
     assert "redaction_notice" in report
     assert report["system"]["python_version"]
+    assert report["system"]["unsupported_install"] is True
+    assert report["system"]["bundled_app_vars"] is False
+    assert report["system"]["build_info"] is None
     assert report["system"]["counts"]["threads"] > 0
     # child process counts by name (a dict on Linux, None where /proc is unavailable)
     assert "child_processes" in report["system"]["counts"]
@@ -281,6 +286,15 @@ async def test_get_report(mass: MusicAssistant) -> None:
     assert "by_status" in report["sections"]["core.tasks"]
     assert "db_size_mb" in report["sections"]["core.cache"]
     assert "mount_backends" in report["sections"]["core.storage"]
+    # a fresh server has no rate correction for its timeline clock, and no estimate yet
+    assert report["sections"]["core.timeline_clock"] == {
+        "active_rate_ppb": 0,
+        "stored_rate_ppb": None,
+        "estimated_rate_ppb": None,
+    }
+    # the event loop watchdog runs once the server has started
+    assert report["sections"]["core.loop_watchdog"]["threshold_ms"] == 500
+    assert isinstance(report["sections"]["core.loop_watchdog"]["stalls"], dict)
     # log tail is opt-in
     assert "log_tail" not in report
     report_with_tail = await mass.diagnostics.get_report(include_log_tail=True)
@@ -359,6 +373,76 @@ async def test_library_census_ignores_requesting_user_music_sources(
     assert census == unfiltered_census
 
 
+def test_player_census_counts_the_players_clients_can_use() -> None:
+    """
+    Test that the census counts a player as available when clients can use it.
+
+    That includes a player that is switched off at a power control that cuts its power, and
+    leaves out one whose device answers but still has to be set up.
+    """
+    mass = mock_player_mass()
+    control = PlayerControl(
+        id="switch.plug", provider="hass", name="Plug", supports_power=True, power_state=False
+    )
+    # the plug cuts the power of the player, as its setting says
+    switched_off = {CONF_POWER_CONTROL: control.id, CONF_POWER_CONTROL_CUTS_POWER: True}
+    mass.config.get_player_value = MagicMock(
+        side_effect=lambda player_id, key, default=None: (
+            switched_off.get(key, default) if player_id == "pl_switched_off" else default
+        )
+    )
+    mass.players.get_player_control = MagicMock(
+        side_effect=lambda control_id: control if control_id == control.id else None
+    )
+    provider = MockProvider("airplay", mass=mass)
+    attached = {
+        name: attach_mock(provider, name)
+        for name in ("ready", "unpaired", "unpaired_too", "switched_off", "away")
+    }
+    attached["unpaired"][1]._attr_needs_setup = True
+    attached["unpaired_too"][1]._attr_needs_setup = True
+    attached["switched_off"][1]._attr_available = False
+    attached["away"][1]._attr_available = False
+    for player, _ in attached.values():
+        player.update_state(signal_event=False)
+    diagnostics = DiagnosticsController.__new__(DiagnosticsController)
+    diagnostics.mass = mass
+
+    census = diagnostics._census_players()
+
+    assert census["total"] == 5
+    # the one that is ready and the one that is switched off
+    assert census["available"] == 2
+
+
+async def test_get_recent_exceptions(mass: MusicAssistant) -> None:
+    """
+    Test the recent exceptions of a logger: its children count, others not, sanitized.
+
+    :param mass: Full Music Assistant test instance.
+    """
+    for error_type, logger_name, message in (
+        (ValueError, "music_assistant.Alice", "first for john.doe@example.com"),
+        (KeyError, "music_assistant.Alice.stream", "second"),
+        (TypeError, "music_assistant.Alicia", "another logger"),
+    ):
+        try:
+            raise error_type(message)  # noqa: TRY301 - simulates a failure
+        except error_type:
+            logging.getLogger(logger_name).exception(message)
+
+    exceptions = mass.diagnostics.get_recent_exceptions(["music_assistant.Alice"], 5)
+
+    assert [(entry["type"], entry["count"]) for entry in exceptions] == [
+        ("KeyError", 1),
+        ("ValueError", 1),
+    ]
+    assert exceptions[0]["message"] == "second"
+    assert "john.doe@example.com" not in str(exceptions[1]["message"])
+    assert str(exceptions[1]["origin"]).endswith("in test_get_recent_exceptions")
+    assert mass.diagnostics.get_recent_exceptions(["music_assistant.Alice"], 1) == exceptions[:1]
+
+
 async def test_get_report_command_admin_only(mass: MusicAssistant) -> None:
     """
     Test that the diagnostics/get API command is registered with admin-only scope.
@@ -396,6 +480,27 @@ async def test_register_section(mass: MusicAssistant) -> None:
     unregister()
     report = await mass.diagnostics.get_report()
     assert report["sections"]["profiler"] == {"value": 2}
+
+
+async def test_provider_section_names_domain(mass: MusicAssistant) -> None:
+    """
+    Test that a provider section is named by the provider's domain and instance id.
+
+    :param mass: Full Music Assistant test instance.
+    """
+
+    class ConvertedSource:
+        domain = "filesystem_local"
+        instance_id = "filesystem_smb--fyQZakP3"
+
+        async def get_diagnostics(self) -> dict[str, Any]:
+            return {"value": 1}
+
+    with patch.object(
+        type(mass), "providers", new_callable=PropertyMock, return_value=[ConvertedSource()]
+    ):
+        report = await mass.diagnostics.get_report()
+    assert report["sections"]["provider.filesystem_local.filesystem_smb--fyQZakP3"] == {"value": 1}
 
 
 async def test_section_failure_isolation(mass: MusicAssistant) -> None:

@@ -9,7 +9,6 @@ from typing import TYPE_CHECKING, cast
 from music_assistant_models.config_entries import ConfigEntry, ConfigValueOption
 from music_assistant_models.enums import ConfigEntryType
 
-from music_assistant.constants import SENDSPIN_SERVER_PORT
 from music_assistant.helpers.util import format_ip_for_url
 from music_assistant.models.player_provider import PlayerProvider
 
@@ -41,8 +40,8 @@ class DemoSendspinClientsProvider(PlayerProvider):
     Runs fake Sendspin clients, one per pairing scenario.
 
     Each device connects to this server's own Sendspin endpoint, so the Sendspin provider
-    picks it up as an ordinary client and renders the real approval, pairing and device
-    management screens against it. The players themselves belong to the Sendspin provider,
+    picks it up as an ordinary client and renders the real approval and pairing
+    screens against it. The players themselves belong to the Sendspin provider,
     so this one registers none of its own.
     """
 
@@ -105,7 +104,9 @@ class DemoSendspinClientsProvider(PlayerProvider):
         await super().loaded_in_mass()
         storage_dir = Path(self.mass.storage_path) / self.domain
         await asyncio.to_thread(storage_dir.mkdir, parents=True, exist_ok=True)
-        server_url = self._server_url()
+        if (server_url := self._server_url()) is None:
+            self.logger.error("The Sendspin provider is not loaded, so no fake device can connect")
+            return
         for scenario in self._selected_scenarios():
             device = FakeSendspinDevice(scenario, storage_dir, server_url, self.mass.http_session)
             # registered before it starts, so a teardown that begins meanwhile can see it
@@ -144,8 +145,8 @@ class DemoSendspinClientsProvider(PlayerProvider):
             except ValueError:
                 # not connected, so the device cannot be told to forget its own credential
                 await store.remove_record(client_id)
-        if await store.trusted_unpaired(client_id) is not None:
-            await provider.set_trusted_unpaired(client_id, enabled=False)
+        if await store.unpaired_approval(client_id) is not None:
+            await provider.set_unpaired_approval(client_id, enabled=False)
 
     def _selected_scenarios(self) -> list[Scenario]:
         """Return the scenarios the user picked, in their declared order."""
@@ -159,17 +160,20 @@ class DemoSendspinClientsProvider(PlayerProvider):
             if scenario_id in SCENARIOS_BY_ID
         ]
 
-    def _server_url(self) -> str:
-        """Return the WebSocket URL of this server's own Sendspin endpoint."""
+    def _server_url(self) -> str | None:
+        """Return the WebSocket URL of this server's own Sendspin endpoint, if it runs."""
+        sendspin = cast("SendspinProvider | None", self.mass.get_provider(SENDSPIN_DOMAIN))
+        if sendspin is None:
+            return None
         bind_ip = self.mass.streams.bind_ip
-        if not bind_ip or bind_ip == "0.0.0.0":
+        if not bind_ip or bind_ip == "0.0.0.0":  # noqa: S104 - comparison, not a bind
             host = "127.0.0.1"
         elif bind_ip == "::":
             # an IPv6 wildcard bind may not accept IPv4-mapped connections at all
             host = "::1"
         else:
             host = bind_ip
-        return f"ws://{format_ip_for_url(host)}:{SENDSPIN_SERVER_PORT}/sendspin"
+        return f"ws://{format_ip_for_url(host)}:{sendspin.server_port}/sendspin"
 
     def _device_entries(self, scenario: Scenario) -> list[ConfigEntry]:
         """Return the status label and controls for one fake device."""

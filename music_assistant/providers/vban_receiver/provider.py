@@ -15,6 +15,7 @@ from music_assistant_models.media_items import AudioFormat, AudioSource, Provide
 from music_assistant_models.streamdetails import StreamDetails, StreamMetadata
 
 from music_assistant.constants import (
+    CONF_ALLOW_AUDIO_ANALYSIS,
     CONF_BIND_IP,
     CONF_BIND_PORT,
     CONF_ENTRY_WARN_PREVIEW,
@@ -66,7 +67,7 @@ class VBANReceiverProvider(PluginProvider):
         super().__init__(mass, manifest, config, SUPPORTED_FEATURES)
         # Setup values fall back to legacy option values for existing instances.
         self._bind_port: int = cast("int", self.get_setup_value(CONF_BIND_PORT) or DEFAULT_UDP_PORT)
-        self._bind_ip: str = cast("str", self.get_setup_value(CONF_BIND_IP) or "0.0.0.0")
+        self._bind_ip: str = cast("str", self.get_setup_value(CONF_BIND_IP) or "0.0.0.0")  # noqa: S104 - user-configurable bind address
         self._sender_host: str = cast("str", self.get_setup_value(CONF_SENDER_HOST) or "127.0.0.1")
         self._vban_stream_name: str = cast(
             "str", self.get_setup_value(CONF_VBAN_STREAM_NAME) or "Network AUX"
@@ -114,7 +115,7 @@ class VBANReceiverProvider(PluginProvider):
         self._audio_source = AudioSource(
             item_id=AUDIO_SOURCE_ID,
             provider=self.instance_id,
-            name=f"{self.manifest.name}: {self._vban_stream_name}",
+            name=self.name,
             provider_mappings={
                 ProviderMapping(
                     item_id=AUDIO_SOURCE_ID,
@@ -129,12 +130,19 @@ class VBANReceiverProvider(PluginProvider):
             exclusive=True,
             allow_external_trigger=False,
             can_initiate=True,
+            allow_audio_analysis=bool(self.config.get_value(CONF_ALLOW_AUDIO_ANALYSIS, True)),
         )
 
     async def get_config_entries(self) -> tuple[ConfigEntry, ...]:
         """Return runtime options for this provider."""
         return (
             CONF_ENTRY_WARN_PREVIEW,
+            ConfigEntry(
+                key=CONF_ALLOW_AUDIO_ANALYSIS,
+                type=ConfigEntryType.BOOLEAN,
+                default_value=True,
+                required=False,
+            ),
             ConfigEntry(
                 key=CONF_VBAN_QUEUE_STRATEGY,
                 type=ConfigEntryType.STRING,
@@ -210,7 +218,7 @@ class VBANReceiverProvider(PluginProvider):
             if self._udp_socket_fut:
                 try:
                     await self._udp_socket_fut
-                except Exception as err:
+                except OSError as err:
                     self.logger.debug("Error while closing UDP transport: %s", err)
                 else:
                     self.logger.debug("Closed UDP transport")

@@ -38,11 +38,9 @@ def build_band_profile(analysis: AudioAnalysisData) -> BandProfile | None:
     # numpy is imported here to keep it off the server startup path
     import numpy as np  # noqa: PLC0415
 
-    band_rms = (analysis.extra_data or {}).get("band_rms")
+    band_rms = {name: getattr(analysis, f"band_rms_{name}") for name in BAND_RMS_BANDS}
     if (
-        not band_rms
-        or set(band_rms) != set(BAND_RMS_BANDS)
-        or any(len(v) != 1800 for v in band_rms.values())
+        any(v is None or len(v) != 1800 for v in band_rms.values())
         or analysis.downbeats is None
         or len(analysis.downbeats) < 8
         or not analysis.duration
@@ -179,6 +177,54 @@ def detect_low_mix_out(profile: BandProfile, k: float) -> float | None:
     return float(profile.bar_starts[qualifying[-1]])
 
 
+def kick_runs(
+    profile: BandProfile, k: float, start_s: float, end_s: float
+) -> list[tuple[float, float]]:
+    """
+    Media-time runs of consecutive bars that carry a kick (low band), clipped to a window.
+
+    A bar carries a kick when its low-band power reaches ``k`` x the track's
+    reference low power.
+
+    :param profile: The track's band profile.
+    :param k: Reference multiplier a bar's low power must reach to count.
+    :param start_s: Window start in media seconds.
+    :param end_s: Window end in media seconds.
+    """
+    import numpy as np  # noqa: PLC0415
+
+    starts = profile.bar_starts
+    # the last bar ends one median bar after its downbeat, as in build_band_profile
+    ends = np.append(starts[1:], starts[-1] + float(np.median(np.diff(starts))))
+    kick = profile.bar_power["low"] >= k * profile.reference["low"]
+    runs: list[tuple[float, float]] = []
+    for bar_start, bar_end in zip(starts[kick], ends[kick], strict=True):
+        left, right = max(float(bar_start), start_s), min(float(bar_end), end_s)
+        if right <= left:
+            continue
+        if runs and left <= runs[-1][1]:
+            runs[-1] = (runs[-1][0], right)
+        else:
+            runs.append((left, right))
+    return runs
+
+
+def first_kick_bar(profile: BandProfile, k: float) -> int | None:
+    """
+    Index of the track's first bar that carries a kick (low band), or None when none does.
+
+    A bar carries a kick when its low-band power reaches ``k`` x the track's
+    reference low power.
+
+    :param profile: The track's band profile.
+    :param k: Reference multiplier a bar's low power must reach to count.
+    """
+    import numpy as np  # noqa: PLC0415
+
+    kick = np.nonzero(profile.bar_power["low"] >= k * profile.reference["low"])[0]
+    return int(kick[0]) if len(kick) else None
+
+
 def detect_low_groove_entry(profile: BandProfile, k: float) -> float | None:
     """
     Media time where the kick (low band) enters and holds.
@@ -220,7 +266,7 @@ def instrumental_claim_confirmed(
     True when no VAD-silent bar in ``[start_s, end_s)`` holds mid-band power at
     or above ``elevated_ratio`` of the track's own mid reference. A bar inside
     ``vocal_mask`` is exempt (it is not VAD-silent, so it carries no evidence
-    against the claim). (MIR cross-check, spec section Generators.)
+    against the claim).
 
     :param profile: The claimed-instrumental deck's band profile.
     :param vocal_mask: That deck's own vocal-activity mask, in the same time

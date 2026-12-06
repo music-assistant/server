@@ -9,6 +9,7 @@ multiple instances with each one feed must exist.
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncGenerator
 from typing import TYPE_CHECKING, Any
 
@@ -25,6 +26,7 @@ from music_assistant_models.helpers import create_safe_string
 from music_assistant_models.media_items import (
     AudioFormat,
     MediaItemImage,
+    MediaItemTranscriptCue,
     Podcast,
     PodcastEpisode,
     UniqueList,
@@ -36,6 +38,7 @@ from music_assistant.helpers.podcast_parsers import (
     enrich_episode_chapters,
     get_cached_podcast,
     get_episode_positions,
+    get_episode_transcript,
     get_stream_url_from_episode,
     parse_podcast,
     parse_podcast_episode,
@@ -67,6 +70,8 @@ async def setup(
 
 class PodcastMusicprovider(MusicProvider):
     """Podcast RSS Feed Music Provider."""
+
+    browse_group_translation_key = "rss_podcasts"
 
     async def get_config_entries(self) -> tuple[ConfigEntry, ...]:
         """Return Config entries to configure this provider."""
@@ -109,6 +114,10 @@ class PodcastMusicprovider(MusicProvider):
         """Return a (default) instance name postfix for this provider instance."""
         return self.parsed_podcast.get("title")
 
+    def get_browse_root_item(self) -> Podcast:
+        """Open the podcast directly from its Browse entry."""
+        return self._parse_podcast()
+
     async def get_library_podcasts(self) -> AsyncGenerator[Podcast]:
         """Retrieve library/subscribed podcasts from the provider."""
         """
@@ -122,14 +131,14 @@ class PodcastMusicprovider(MusicProvider):
             provider_instance_id=self.instance_id,
             feed_url=self.feed_url,
         )
-        yield await self._parse_podcast()
+        yield self._parse_podcast()
 
     @use_cache(3600 * 24 * 7)  # Cache for 7 days
     async def get_podcast(self, prov_podcast_id: str) -> Podcast:
         """Get full artist details by id."""
         if prov_podcast_id != self.podcast_id:
             raise MediaNotFoundError(f"Podcast id not in provider: {prov_podcast_id}")
-        return await self._parse_podcast()
+        return self._parse_podcast()
 
     @use_cache(3600)  # Cache for 1 hour
     async def get_podcast_episode(self, prov_episode_id: str) -> PodcastEpisode:
@@ -163,6 +172,22 @@ class PodcastMusicprovider(MusicProvider):
         for position, episode in zip(positions, episodes, strict=True):
             if mass_episode := self._parse_episode(episode, position):
                 yield mass_episode
+            # a feed can hold thousands of episodes and a caller that collects them all never
+            # suspends on its own
+            await asyncio.sleep(0)
+
+    async def get_podcast_episode_transcript(
+        self, prov_episode_id: str
+    ) -> tuple[str | None, list[MediaItemTranscriptCue] | None]:
+        """Get the transcript for a podcast episode."""
+        for episode in self.parsed_podcast.get("episodes", []):
+            if prov_episode_id == episode.get("guid"):
+                return await get_episode_transcript(
+                    mass=self.mass,
+                    provider_instance_id=self.instance_id,
+                    transcripts=episode.get("transcripts"),
+                )
+        return None, None
 
     async def get_stream_details(self, item_id: str, media_type: MediaType) -> StreamDetails:
         """Get streamdetails for a track/radio."""
@@ -182,10 +207,6 @@ class PodcastMusicprovider(MusicProvider):
                     path=stream_url,
                     can_seek=True,
                     allow_seek=True,
-                    extra_input_args=[
-                        "-user_agent",
-                        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
-                    ],
                 )
         raise MediaNotFoundError("Stream not found")
 
@@ -200,11 +221,11 @@ class PodcastMusicprovider(MusicProvider):
                 content_type = response.headers.get("content-type", "").lower()
                 if not content_type.startswith(("image/", "application/octet-stream")):
                     # Not an image - likely redirected to error page
-                    raise ClientError(f"Invalid content type: {content_type}")
+                    raise ClientError(f"Invalid content type: {content_type}")  # noqa: TRY301 - triggers cover fallback below
 
                 return await response.read()
 
-        except ClientError, Exception:
+        except ClientError, TimeoutError:
             # Try podcast cover fallback
             podcast_cover = self.parsed_podcast.get("cover_url")
             if podcast_cover and isinstance(podcast_cover, str) and podcast_cover != path:
@@ -215,7 +236,7 @@ class PodcastMusicprovider(MusicProvider):
 
             raise MediaNotFoundError(f"Episode image not found: {path}")
 
-    async def _parse_podcast(self) -> Podcast:
+    def _parse_podcast(self) -> Podcast:
         """Parse podcast information from podcast feed."""
         assert self.feed_url is not None
         return parse_podcast(

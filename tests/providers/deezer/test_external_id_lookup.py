@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 from collections.abc import AsyncGenerator
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
@@ -26,6 +25,7 @@ from music_assistant.helpers.throttle_retry import ThrottlerManager
 from music_assistant.providers.deezer import rest_client
 from music_assistant.providers.deezer.media import DeezerMediaManager
 from music_assistant.providers.deezer.rest_client import DeezerRESTClient
+from tests.common import wait_for_cache_writes
 
 if TYPE_CHECKING:
     from music_assistant.mass import MusicAssistant
@@ -82,7 +82,7 @@ async def client(
         result = DeezerRESTClient(mass_minimal)
         result.throttler = ThrottlerManager(rate_limit=100, period=1, retry_attempts=2)
         yield result
-        await _wait_for_cache(mass_minimal)
+        await wait_for_cache_writes(mass_minimal)
 
 
 @pytest.fixture
@@ -143,7 +143,7 @@ async def test_track_lookup_normalizes_and_caches(
 ) -> None:
     """Reuse equivalent ISRC lookups and preserve GraphQL availability and account mapping."""
     first = await lookup_provider.get_track_by_external_id("us-wb1-15-06516", ExternalID.ISRC)
-    await _wait_for_cache(lookup_provider.mass)
+    await wait_for_cache_writes(lookup_provider.mass)
     second = await lookup_provider.get_track_by_external_id(ISRC, ExternalID.ISRC)
 
     assert first is not None
@@ -173,7 +173,7 @@ async def test_track_lookup_accepts_missing_or_formatted_isrc(
     assert not track.available
     expected_isrc = gql_isrc or ISRC
     assert (ExternalID.ISRC, expected_isrc) in track.external_ids
-    await _wait_for_cache(lookup_provider.mass)
+    await wait_for_cache_writes(lookup_provider.mass)
     cached_track = await lookup_provider.get_track(TRACK_ID)
     assert cached_track.external_ids == ({(ExternalID.ISRC, gql_isrc)} if gql_isrc else set())
     gql_client.get_track.assert_awaited_once_with(track_id=TRACK_ID)
@@ -278,7 +278,7 @@ async def test_album_lookup_verifies_barcode(
     """Resolve equivalent barcode forms and attach the verified UPC to the GraphQL album."""
     responses[:] = [(200, {"id": ALBUM_ID, "upc": upc}, {})]
     album = await lookup_provider.get_album_by_external_id(barcode, ExternalID.BARCODE)
-    await _wait_for_cache(lookup_provider.mass)
+    await wait_for_cache_writes(lookup_provider.mass)
     await lookup_provider.get_album_by_external_id(upc, ExternalID.BARCODE)
 
     assert album is not None
@@ -321,7 +321,7 @@ async def test_missing_item_is_cached(
     """Treat Deezer's JSON no-data response as a cached miss without calling GraphQL."""
     responses[:] = [(status, {"error": {"code": 800, "message": "no data"}}, {})]
     assert await lookup_provider.get_track_by_external_id(ISRC, ExternalID.ISRC) is None
-    await _wait_for_cache(lookup_provider.mass)
+    await wait_for_cache_writes(lookup_provider.mass)
     assert await lookup_provider.get_track_by_external_id(ISRC, ExternalID.ISRC) is None
     assert len(requests) == 1
     gql_client.get_track.assert_not_awaited()
@@ -478,8 +478,3 @@ def test_lookup_features(lookup_provider: DeezerProvider) -> None:
     assert ProviderFeature.TRACK_BY_EXTERNAL_ID in lookup_provider.supported_features
     assert ProviderFeature.ALBUM_BY_EXTERNAL_ID in lookup_provider.supported_features
     assert ProviderFeature.ARTIST_BY_EXTERNAL_ID not in lookup_provider.supported_features
-
-
-async def _wait_for_cache(mass: MusicAssistant) -> None:
-    """Wait for background cache writes before checking a subsequent lookup."""
-    await asyncio.gather(*tuple(mass._tracked_tasks.values()))

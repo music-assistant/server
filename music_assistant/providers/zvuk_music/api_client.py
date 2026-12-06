@@ -13,9 +13,8 @@ from music_assistant_models.errors import (
     ResourceTemporarilyUnavailable,
 )
 from zvuk_music import Artist as ZvukArtist
-from zvuk_music import ClientAsync, Collection, StreamQuality
+from zvuk_music import ClientAsync, Collection
 from zvuk_music import CollectionItem as ZvukCollectionItem
-from zvuk_music import DirectStream as ZvukDirectStream
 from zvuk_music import Lyrics as ZvukLyrics
 from zvuk_music import Playlist as ZvukPlaylist
 from zvuk_music import Release as ZvukRelease
@@ -30,11 +29,12 @@ from zvuk_music.exceptions import (
     GraphQLError,
     NetworkError,
     NotFoundError,
+    RateLimitError,
     TimedOutError,
     UnauthorizedError,
 )
 
-from music_assistant.helpers.throttle_retry import Throttler
+from music_assistant.helpers.throttle_retry import MAX_RETRY_AFTER, ThrottlerManager
 
 from .constants import DEFAULT_LIMIT
 
@@ -43,13 +43,15 @@ LOGGER = logging.getLogger(__name__)
 _P = ParamSpec("_P")
 _R = TypeVar("_R")
 _NOT_FOUND_SENTINEL: Any = object()
+# seconds every request is held back after a rate limit response without a Retry-After
+_RATE_LIMIT_COOLDOWN = 60
 
 
 def handle_zvuk_errors(
     not_found_return: Any = _NOT_FOUND_SENTINEL,
 ) -> Callable[[Callable[_P, Awaitable[_R]]], Callable[_P, Awaitable[_R]]]:
     """
-    Decorate async methods to map Zvuk API exceptions to MA errors.
+    Decorate async ZvukMusicClient methods to map Zvuk API exceptions to MA errors.
 
     :param not_found_return: Value to return on NotFoundError (e.g. None or []).
         If not provided, NotFoundError is not caught.
@@ -62,9 +64,10 @@ def handle_zvuk_errors(
             except UnauthorizedError as err:
                 raise LoginFailed("Invalid Zvuk Music token") from err
             except NetworkError as err:
-                msg = str(err).lower()
-                if "429" in msg or "too many requests" in msg or "rate limit" in msg:
-                    raise RateLimited("Zvuk Music rate limit", backoff_time=60) from err
+                # the decorated functions are client methods, so args[0] is the client
+                client = cast("ZvukMusicClient", args[0])
+                if (wait := client._cool_down_if_rate_limited(err)) is not None:
+                    raise RateLimited("Zvuk Music rate limit", backoff_time=wait) from err
                 LOGGER.error("Zvuk API error: %s", err)
                 raise ResourceTemporarilyUnavailable("Zvuk Music request failed") from err
             except TimedOutError as err:
@@ -97,13 +100,11 @@ class ZvukMusicClient:
         self._token = token
         self._client: ClientAsync | None = None
         self._user_id: str | None = None
-        self._throttler = Throttler(rate_limit=5, period=1.0)
+        self._throttler = ThrottlerManager(rate_limit=5, period=1)
 
     @property
-    def user_id(self) -> str:
-        """Return the user ID."""
-        if self._user_id is None:
-            raise ProviderUnavailableError("Client not initialized, call connect() first")
+    def user_id(self) -> str | None:
+        """Return the user ID, or None when Zvuk does not expose the profile."""
         return self._user_id
 
     async def connect(self) -> None:
@@ -117,9 +118,11 @@ class ZvukMusicClient:
             self._client = await ClientAsync(token=self._token).init()
             if not await self._client.is_authorized():
                 raise LoginFailed("Invalid Zvuk Music token")
-            profile = await self._client.get_profile()
-            if profile and profile.result:
-                self._user_id = str(profile.result.id)
+            profile = self._client.profile
+            if profile is not None:
+                self._user_id = str(profile.id)
+            else:
+                LOGGER.warning("Zvuk profile is unavailable, user ID unknown")
             LOGGER.debug("Connected to Zvuk Music as user %s", self._user_id)
         except UnauthorizedError as err:
             raise LoginFailed("Invalid Zvuk Music token") from err
@@ -311,23 +314,6 @@ class ZvukMusicClient:
         return await client.get_stream_urls(track_id)
 
     @handle_zvuk_errors(not_found_return=None)
-    async def get_direct_stream_url(self, track_id: str, quality: str) -> str | None:
-        """
-        Get a direct (non-DRM) stream URL for a track.
-
-        :param track_id: Track ID.
-        :param quality: Quality string — "flac", "high", or "mid".
-        :return: Stream URL string, or None if not found.
-        """
-        client = await self._get_client()
-        result: ZvukDirectStream | None = await client.get_direct_stream_url(
-            track_id, StreamQuality(quality)
-        )
-        if not result:
-            return None
-        return result.stream or None
-
-    @handle_zvuk_errors(not_found_return=None)
     async def get_collection(self) -> Collection | None:
         """
         Get user's collection (liked items).
@@ -410,6 +396,7 @@ class ZvukMusicClient:
         try:
             return await client.like_track(track_id)
         except (BadRequestError, NetworkError, GraphQLError) as err:
+            self._cool_down_if_rate_limited(err)
             LOGGER.error("Error liking track %s: %s", track_id, err)
             return False
 
@@ -424,6 +411,7 @@ class ZvukMusicClient:
         try:
             return await client.unlike_track(track_id)
         except (BadRequestError, NetworkError, GraphQLError) as err:
+            self._cool_down_if_rate_limited(err)
             LOGGER.error("Error unliking track %s: %s", track_id, err)
             return False
 
@@ -438,6 +426,7 @@ class ZvukMusicClient:
         try:
             return await client.like_release(release_id)
         except (BadRequestError, NetworkError, GraphQLError) as err:
+            self._cool_down_if_rate_limited(err)
             LOGGER.error("Error liking release %s: %s", release_id, err)
             return False
 
@@ -452,6 +441,7 @@ class ZvukMusicClient:
         try:
             return await client.unlike_release(release_id)
         except (BadRequestError, NetworkError, GraphQLError) as err:
+            self._cool_down_if_rate_limited(err)
             LOGGER.error("Error unliking release %s: %s", release_id, err)
             return False
 
@@ -466,6 +456,7 @@ class ZvukMusicClient:
         try:
             return await client.like_artist(artist_id)
         except (BadRequestError, NetworkError, GraphQLError) as err:
+            self._cool_down_if_rate_limited(err)
             LOGGER.error("Error liking artist %s: %s", artist_id, err)
             return False
 
@@ -480,6 +471,7 @@ class ZvukMusicClient:
         try:
             return await client.unlike_artist(artist_id)
         except (BadRequestError, NetworkError, GraphQLError) as err:
+            self._cool_down_if_rate_limited(err)
             LOGGER.error("Error unliking artist %s: %s", artist_id, err)
             return False
 
@@ -494,6 +486,7 @@ class ZvukMusicClient:
         try:
             return await client.like_playlist(playlist_id)
         except (BadRequestError, NetworkError, GraphQLError) as err:
+            self._cool_down_if_rate_limited(err)
             LOGGER.error("Error liking playlist %s: %s", playlist_id, err)
             return False
 
@@ -508,6 +501,7 @@ class ZvukMusicClient:
         try:
             return await client.unlike_playlist(playlist_id)
         except (BadRequestError, NetworkError, GraphQLError) as err:
+            self._cool_down_if_rate_limited(err)
             LOGGER.error("Error unliking playlist %s: %s", playlist_id, err)
             return False
 
@@ -534,6 +528,7 @@ class ZvukMusicClient:
         try:
             return await client.delete_playlist(playlist_id)
         except (BadRequestError, NetworkError, GraphQLError) as err:
+            self._cool_down_if_rate_limited(err)
             LOGGER.error("Error deleting playlist %s: %s", playlist_id, err)
             return False
 
@@ -549,6 +544,7 @@ class ZvukMusicClient:
         try:
             return await client.add_tracks_to_playlist(playlist_id, track_ids)
         except (BadRequestError, NetworkError, GraphQLError) as err:
+            self._cool_down_if_rate_limited(err)
             LOGGER.error("Error adding tracks to playlist %s: %s", playlist_id, err)
             return False
 
@@ -564,6 +560,7 @@ class ZvukMusicClient:
         try:
             return await client.update_playlist(playlist_id, track_ids)
         except (BadRequestError, NetworkError, GraphQLError) as err:
+            self._cool_down_if_rate_limited(err)
             LOGGER.error("Error updating playlist %s: %s", playlist_id, err)
             return False
 
@@ -575,5 +572,18 @@ class ZvukMusicClient:
 
     async def _get_client(self) -> ClientAsync:
         """Acquire a throttle slot then return the connected client."""
-        await self._throttler.acquire()
-        return self._ensure_connected()
+        async with self._throttler.acquire():
+            return self._ensure_connected()
+
+    def _cool_down_if_rate_limited(self, err: Exception) -> int | None:
+        """
+        Hold back every further request when a request failed on a Zvuk rate limit.
+
+        :param err: The error the request failed with.
+        :return: Seconds the requests are held back, None when err is no rate limit.
+        """
+        if not isinstance(err, RateLimitError):
+            return None
+        wait = min(err.retry_after or _RATE_LIMIT_COOLDOWN, MAX_RETRY_AFTER)
+        self._throttler.set_cooldown(wait)
+        return wait

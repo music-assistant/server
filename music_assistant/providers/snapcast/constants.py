@@ -9,6 +9,7 @@ CONF_SERVER_HOST = "snapcast_server_host"
 CONF_SERVER_CONTROL_PORT = "snapcast_server_control_port"
 CONF_USE_EXTERNAL_SERVER = "snapcast_use_external_server"
 CONF_SERVER_BUFFER_SIZE = "snapcast_server_built_in_buffer_size"
+CONF_EXTERNAL_SERVER_BUFFER_SIZE = "snapcast_external_server_buffer_size"
 CONF_SERVER_CHUNK_MS = "snapcast_server_built_in_chunk_ms"
 CONF_SERVER_INITIAL_VOLUME = "snapcast_server_built_in_initial_volume"
 CONF_SERVER_TRANSPORT_CODEC = "snapcast_server_built_in_codec"
@@ -58,6 +59,14 @@ DEFAULT_SNAPCAST_FORMAT = AudioFormat(
     bit_depth=16,
     channels=2,
 )
+
+# The codecs of the built-in Snapserver, by the value of its codec setting.
+SNAPSERVER_CODEC_CONTENT_TYPES = {
+    "flac": ContentType.FLAC,
+    "ogg": ContentType.OGG,
+    "opus": ContentType.OPUS,
+    "pcm": ContentType.PCM_S16LE,
+}
 
 DEFAULT_SNAPCAST_PCM_FORMAT = AudioFormat(
     # the format that is used as intermediate pcm stream,

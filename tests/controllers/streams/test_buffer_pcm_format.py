@@ -12,7 +12,7 @@ from music_assistant_models.media_items import AudioFormat
 from music_assistant_models.streamdetails import MultiPartPath, StreamDetails
 
 if TYPE_CHECKING:
-    from music_assistant.models.player import Player
+    from music_assistant.models.player_protocol import PlayerProtocol
 
 
 def _streamdetails(
@@ -97,6 +97,27 @@ def test_the_buffer_normalizes_ffmpegs_dsd_decoder_output() -> None:
     assert pcm.sample_rate == 352800
     assert pcm.bit_depth == 32
     assert pcm.channels == 2
+
+
+def test_the_buffer_sizes_an_odd_source_depth_by_its_pcm_container() -> None:
+    """DSD inside WavPack probes as 8-bit but ffmpeg emits 32-bit PCM for it."""
+    from music_assistant.controllers.streams.audio_buffer import (  # noqa: PLC0415
+        _buffer_pcm_format,
+    )
+
+    advertised = AudioFormat(
+        content_type=ContentType.WAVPACK,
+        codec_type=ContentType.WAVPACK,
+        sample_rate=352800,
+        bit_depth=8,
+        channels=2,
+    )
+
+    pcm = _buffer_pcm_format(_streamdetails(advertised, None))
+
+    assert pcm.content_type == ContentType.PCM_S32LE
+    assert pcm.bit_depth == 32
+    assert pcm.pcm_sample_size == 352800 * 4 * 2
 
 
 def test_the_buffer_recognizes_dst_compressed_dff_by_path() -> None:
@@ -375,7 +396,7 @@ def test_the_audio_source_passthrough_follows_the_arriving_audio() -> None:
 
     pcm_format = StreamsAudio._select_audio_source_pcm_format(
         cast("StreamsAudio", SimpleNamespace()),
-        player=cast("Player", SimpleNamespace()),
+        player=cast("PlayerProtocol", SimpleNamespace()),
         streamdetails=_streamdetails(advertised, arriving, MediaType.AUDIO_SOURCE),
         supported_sample_rates=(44100, 48000),
     )

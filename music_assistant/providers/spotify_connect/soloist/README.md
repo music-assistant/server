@@ -31,6 +31,10 @@ changes — at the cost of a managed binary download and a per-user API key.
   playback backend reuses it rather than shipping a second copy.
 - **`prefs.py`** — `write_audio_prefs`: the classic desktop-client prefs stores the engine
   reads at startup (crossfade, normalization, quality tier).
+- **`api_key.py`** — `find_reusable_api_key`: the key and download consent a new Soloist
+  setup takes over from another one, as the server counts as one Soloist user. The
+  caller's own personal Spotify instances come first, then the shared setups; another
+  user's personal key is never taken.
 
 ## Binary management (`SoloistBinaryManager`)
 
@@ -75,6 +79,11 @@ a FIFO. The daemon is spawned with `PULSE_SERVER`/`PULSE_SINK` pointing at its s
   daemon holds its stream open and nothing at all once the daemon drops it, and suspending
   the sink does not produce an EOF either. A reader that outlives the pause blocks until
   the stall timeout, so MA must end the stream itself.
+- The sink renders **only as fast as its FIFO is read**. While no stream reads it, the
+  FIFO fills and holds the daemon back: it then reports `buffering`, not `playing`, so the
+  provider starts the stream on a `buffering` report as well. When a player claims the
+  source while the daemon is not `playing`, what the FIFO holds is from before the claim,
+  so the provider empties it with `discard_unread_audio()` before the stream opens.
 
 ## Volume modes
 

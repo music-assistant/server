@@ -28,12 +28,19 @@ HEOS_PLAY_STATE_TO_PLAYBACK_STATE: dict[HeosPlayState | None, PlaybackState] = {
 }
 
 HEOS_PASSIVE_SOURCES = [const.MUSIC_SOURCE_AUX_INPUT]
+# listed among the inputs of a device, but a radio built into it
+HEOS_TUNER_INPUTS = (const.INPUT_TUNER, const.INPUT_HD_RADIO)
+# the source id of an input: "<input id>@<id of its device>", one id on every device, so a
+# group member that follows its leader finds it in its own list
+INPUT_OF_DEVICE_SEPARATOR = "@"
 
 
 CONF_TIMEOUT: Final[str] = "timeout"
 DEFAULT_TIMEOUT: Final = 25.0
 CONF_PLAYBACK_TRANSITION_TIMEOUT: Final[str] = "playback_transition_timeout"
 DEFAULT_PLAYBACK_TRANSITION_TIMEOUT: Final = 5
+# HEOS can sit in stop for several seconds while it restarts on a new stream (e.g. a group skip)
+PLAYBACK_TRANSITION_STOP_GRACE: Final = 10
 
 CONNECT_MAX_ATTEMPTS: Final = 3
 CONNECT_INITIAL_RETRY_DELAY: Final = 5

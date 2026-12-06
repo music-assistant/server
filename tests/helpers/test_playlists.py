@@ -10,7 +10,9 @@ from music_assistant_models.enums import ContentType, ExternalID, ImageType, Med
 from music_assistant_models.errors import InvalidDataError
 from music_assistant_models.media_items import (
     Album,
+    Audiobook,
     AudioFormat,
+    AudioMetadata,
     ItemMapping,
     MediaItemImage,
     MediaItemMetadata,
@@ -42,6 +44,7 @@ from music_assistant.helpers.playlists import (
     parse_m3u_playlist_name,
     sanitize_m3u_value,
 )
+from music_assistant.models.media_capabilities import MediaCatalogMixin
 
 # --------------------------------------------------------------------------- #
 #  Existing tests (EXTINF parsing)                                             #
@@ -423,6 +426,28 @@ def test_generate_m3u_no_extinf_without_title() -> None:
     assert "spotify://track/abc123\n" in result
 
 
+@pytest.mark.parametrize(
+    ("album_year", "year"),
+    [("2000", 2000), (None, None), ("", None), ("unknown", None)],
+)
+def test_construct_track_album_year(album_year: str | None, year: int | None) -> None:
+    """The album year is read from the album_year #EXTMA key; anything but digits is ignored."""
+    mass = MagicMock()
+    mass.get_provider.return_value = None
+    extma = "#EXTMA:media_type=track||name=Song"
+    if album_year is not None:
+        extma += f"||album_year={album_year}"
+    album_line = "#EXTALBUM:Kid A||spotify||alb1||spotify--1||"
+    parsed = parse_m3u(f"#EXTM3U\n{extma}\n{album_line}\nspotify://track/abc123\n")
+
+    track = construct_media_item_from_playlist_item(parsed[0], mass)
+
+    assert isinstance(track, Track)
+    assert track.album is not None
+    assert track.album.name == "Kid A"
+    assert track.album.year == year
+
+
 # --------------------------------------------------------------------------- #
 #  Round-trip: generate -> parse                                               #
 # --------------------------------------------------------------------------- #
@@ -795,6 +820,46 @@ def test_media_item_to_playlist_item_track_round_trip_preserves_album_instance()
     assert reconstructed.album.provider == "spotify--2"
 
 
+@pytest.mark.parametrize("year", [2000, None])
+def test_media_item_to_playlist_item_track_round_trip_preserves_album_year(
+    year: int | None,
+) -> None:
+    """A round-tripped track keeps the year of its album; the album line stays 5 fields."""
+    mass = MagicMock()
+    mass.get_provider.return_value = None
+    album = Album(
+        item_id="alb1",
+        provider="spotify--1",
+        name="Kid A",
+        year=year,
+        provider_mappings={
+            ProviderMapping(
+                item_id="alb1", provider_domain="spotify", provider_instance="spotify--1"
+            )
+        },
+    )
+    track = Track(
+        item_id="abc123",
+        provider="spotify--1",
+        name="Everything In Its Right Place",
+        provider_mappings={
+            ProviderMapping(
+                item_id="abc123", provider_domain="spotify", provider_instance="spotify--1"
+            ),
+        },
+        album=album,
+    )
+
+    m3u = generate_m3u("Kid A", [media_item_to_playlist_item(track)])
+    reconstructed = construct_media_item_from_playlist_item(parse_m3u(m3u)[0], mass)
+
+    assert ("album_year=2000" in m3u) is (year is not None)
+    assert "#EXTALBUM:Kid A||spotify||alb1||spotify--1||\n" in m3u
+    assert isinstance(reconstructed, Track)
+    assert reconstructed.album is not None
+    assert reconstructed.album.year == year
+
+
 def test_media_item_to_playlist_item_track_round_trip_falls_back_to_album_domain() -> None:
     """An unknown album instance falls back to its domain on round-trip."""
 
@@ -1139,6 +1204,41 @@ def test_media_item_to_playlist_item_omits_multi_domain_mb_track() -> None:
     assert "mb_track" not in playlist_item.metadata
 
 
+def test_media_item_to_playlist_item_audiobook_with_item_mapping_authors() -> None:
+    """Library audiobooks carry authors/narrators as ItemMapping, exported by name."""
+    audiobook = Audiobook(
+        item_id="1",
+        provider="library",
+        name="Book 1",
+        provider_mappings={
+            ProviderMapping(
+                item_id="book_1", provider_domain="audible", provider_instance="audible_1"
+            )
+        },
+        authors=UniqueList(
+            [
+                ItemMapping(
+                    media_type=MediaType.ARTIST, item_id="1", provider="library", name="Author 1"
+                ),
+                "Author 2",
+            ]
+        ),
+        narrators=UniqueList(
+            [
+                ItemMapping(
+                    media_type=MediaType.ARTIST, item_id="2", provider="library", name="Narrator 1"
+                )
+            ]
+        ),
+    )
+
+    playlist_item = media_item_to_playlist_item(audiobook)
+
+    assert playlist_item.metadata is not None
+    assert playlist_item.metadata["authors"] == "Author 1; Author 2"
+    assert playlist_item.metadata["narrators"] == "Narrator 1"
+
+
 def test_media_item_to_playlist_item_omits_multi_instance_same_domain_mb_track() -> None:
     """Two instances of the same domain can still disagree on release, so MB_TRACK is omitted."""
     track = Track(
@@ -1460,6 +1560,35 @@ def test_media_item_to_playlist_item_ties_are_broken_deterministically() -> None
     assert result.path == "alpha://track/a1"
 
 
+def test_media_item_to_playlist_item_keeps_the_album_image_of_a_track() -> None:
+    """A track's entry holds the image of its album first, as that is the image it shows."""
+    album_thumb = MediaItemImage(type=ImageType.THUMB, path="Album/folder.jpg", provider="fs_1")
+    track_thumb = MediaItemImage(type=ImageType.THUMB, path="Album/track.mp3", provider="fs_1")
+    track = Track(
+        item_id="1",
+        provider="library",
+        name="Track",
+        duration=200,
+        provider_mappings={
+            ProviderMapping(
+                item_id="Album/track.mp3", provider_domain="filesystem", provider_instance="fs_1"
+            )
+        },
+        album=ItemMapping(
+            media_type=MediaType.ALBUM,
+            item_id="2",
+            provider="library",
+            name="Album",
+            image=album_thumb,
+        ),
+        metadata=MediaItemMetadata(images=UniqueList([track_thumb, album_thumb])),
+    )
+
+    result = media_item_to_playlist_item(track)
+
+    assert [image.path for image in result.images] == [album_thumb.path, track_thumb.path]
+
+
 def test_radio_entries_round_trip() -> None:
     """Test that radio entries survive generation and parsing unchanged."""
     items = [
@@ -1614,46 +1743,110 @@ def test_construct_keeps_the_provider_instance() -> None:
     assert media_item.provider == "radiobrowser--BBB"
 
 
+def test_construct_unloaded_instance_does_not_borrow_a_mapped_instance() -> None:
+    """An unloaded instance's mapping is not moved onto an instance the entry already maps."""
+
+    class DummyProvider:
+        domain = "opensubsonic"
+        instance_id = "opensubsonic--userA"
+
+    mass = MagicMock()
+    mass.get_provider.side_effect = lambda ref: (
+        DummyProvider() if ref in ("opensubsonic", "opensubsonic--userA") else None
+    )
+    item = PlaylistItem(
+        path="opensubsonic://track/20",
+        metadata={"media_type": MediaType.TRACK.value, "name": "Song"},
+        providers=[
+            ProviderMappingInfo("opensubsonic", "20", "opensubsonic--userA"),
+            ProviderMappingInfo("opensubsonic", "10", "opensubsonic--userB"),
+        ],
+    )
+
+    media_item = construct_media_item_from_playlist_item(item, cast("Any", mass))
+
+    assert media_item is not None
+    assert {
+        (m.provider_instance, m.item_id, m.available) for m in media_item.provider_mappings
+    } == {("opensubsonic--userA", "20", True), ("opensubsonic--userB", "10", False)}
+
+
 # --------------------------------------------------------------------------- #
-#  PlaylistController.tracks() — provider-driven pagination                    #
+#  PlaylistController.iter_tracks() — provider-driven pagination               #
 # --------------------------------------------------------------------------- #
 
 
-def _make_controller() -> PlaylistController:
-    """Return a PlaylistController with a minimal mock mass."""
+def _make_controller(pages: list[list[Any]]) -> tuple[PlaylistController, AsyncMock]:
+    """Return a PlaylistController whose single resolved provider serves the given pages."""
     controller = PlaylistController.__new__(PlaylistController)
     controller.mass = MagicMock()
-    return controller
+    provider = MagicMock(spec=MediaCatalogMixin)
+    provider.get_playlist_tracks = AsyncMock(side_effect=pages)
+    controller.mass.music.resolve_visible_provider.return_value = provider
+    return controller, provider.get_playlist_tracks
 
 
 @pytest.mark.asyncio
 async def test_tracks_relays_all_provider_pages() -> None:
-    """tracks() relays every non-empty provider page until exhausted (provider decides size)."""
-    controller = _make_controller()
+    """iter_tracks() relays every non-empty provider page until exhausted (provider decides size)."""
     page0 = [MagicMock(spec=Track) for _ in range(20)]
     page1 = [MagicMock(spec=Track) for _ in range(15)]
-    get_tracks = AsyncMock(side_effect=[page0, page1, []])
-    cast("Any", controller)._get_provider_playlist_tracks = get_tracks
+    controller, get_tracks = _make_controller([page0, page1, []])
 
-    result = [t async for t in controller.tracks("abc", "some_provider")]
+    result = [t async for t in controller.iter_tracks("abc", "some_provider")]
 
     # No controller-side cap: a multi-page (e.g. dynamic) list is relayed in full.
     assert len(result) == 35
     assert get_tracks.await_count == 3
+    # the provider is resolved once for the whole listing, not again per page
+    cast("Any", controller.mass).music.resolve_visible_provider.assert_called_once_with(
+        "some_provider", strict=False
+    )
 
 
 @pytest.mark.asyncio
 async def test_tracks_stops_on_empty_page() -> None:
-    """tracks() stops fetching once the provider yields an empty page."""
-    controller = _make_controller()
+    """iter_tracks() stops fetching once the provider yields an empty page."""
     page0 = [MagicMock(spec=Track) for _ in range(7)]
-    get_tracks = AsyncMock(side_effect=[page0, []])
-    cast("Any", controller)._get_provider_playlist_tracks = get_tracks
+    controller, get_tracks = _make_controller([page0, []])
 
-    result = [t async for t in controller.tracks("abc", "some_provider")]
+    result = [t async for t in controller.iter_tracks("abc", "some_provider")]
 
     assert len(result) == 7
     assert get_tracks.await_count == 2
+
+
+def _playlist_track(item_id: str, audio_metadata: AudioMetadata | None = None) -> Track:
+    return Track(
+        item_id=item_id,
+        provider="some_provider",
+        name=item_id,
+        provider_mappings=set(),
+        audio_metadata=audio_metadata,
+    )
+
+
+@pytest.mark.asyncio
+async def test_tracks_add_audio_metadata_per_page() -> None:
+    """Tracks without audio metadata get it from stored analysis, one lookup per page."""
+    from_provider = AudioMetadata(bpm=99.0)
+    page0 = [_playlist_track("a"), _playlist_track("b", from_provider)]
+    page1 = [
+        _playlist_track("c"),
+        Radio(item_id="r", provider="some_provider", name="r", provider_mappings=set()),
+    ]
+    controller, _ = _make_controller([page0, page1, []])
+    lookup = AsyncMock(side_effect=[[AudioMetadata(bpm=120.0)], [None]])
+    cast("Any", controller.mass).streams.audio_analysis.get_tracks_audio_metadata = lookup
+
+    result = [t async for t in controller.iter_tracks("abc", "some_provider")]
+
+    assert [cast("Track", t).audio_metadata for t in result[:3]] == [
+        AudioMetadata(bpm=120.0),
+        from_provider,
+        None,
+    ]
+    assert [call.args[0] for call in lookup.await_args_list] == [[page0[0]], [page1[0]]]
 
 
 # --------------------------------------------------------------------------- #
@@ -1978,3 +2171,300 @@ async def test_fetch_playlist_reads_only_the_head_of_the_body() -> None:
     # the entry sits past the read limit, so nothing is left to parse
     with pytest.raises(InvalidDataError, match="Empty playlist"):
         await fetch_playlist(mass, "http://example.com/station.m3u")
+
+
+# --------------------------------------------------------------------------- #
+#  EXTIMG provider trust on import                                             #
+# --------------------------------------------------------------------------- #
+
+
+def _spotify_mass() -> MagicMock:
+    """Return a mass mock with one loaded Spotify instance."""
+    spotify = MagicMock(domain="spotify", instance_id="spotify_1")
+    spotify.accepts_stored_image_path.return_value = False
+    mass = MagicMock()
+    mass.get_provider.side_effect = lambda ref: {
+        "spotify": spotify,
+        "spotify_1": spotify,
+    }.get(ref)
+    return mass
+
+
+def _spotify_item(images: list[ImageInfo]) -> PlaylistItem:
+    """Return a playlist item mapped to the Spotify instance with the given images."""
+    return PlaylistItem(
+        path="spotify://track/abc123",
+        title="Song",
+        metadata={"media_type": MediaType.TRACK.value, "name": "Song"},
+        providers=[
+            ProviderMappingInfo(domain="spotify", item_id="abc123", instance_id="spotify_1")
+        ],
+        images=images,
+    )
+
+
+def test_construct_media_item_drops_local_image_paths_from_a_file() -> None:
+    """A local image path from a playlist file is never imported, whatever provider it names."""
+    item = _spotify_item([ImageInfo(type="thumb", path="/data/cover.jpg", provider="spotify_1")])
+
+    result = construct_media_item_from_playlist_item(item, _spotify_mass())
+
+    assert result is not None
+    assert not result.metadata.images
+
+
+def test_construct_media_item_keeps_own_provider_and_builtin_remote_images() -> None:
+    """Images of the item's own provider (instance or domain) and builtin URLs are imported."""
+    item = _spotify_item(
+        [
+            ImageInfo(type="thumb", path="https://i.scdn.co/thumb.jpg", provider="spotify_1"),
+            ImageInfo(type="fanart", path="https://i.scdn.co/fanart.jpg", provider="spotify"),
+            ImageInfo(type="logo", path="https://example.com/logo.png", provider="builtin"),
+        ]
+    )
+
+    result = construct_media_item_from_playlist_item(item, _spotify_mass())
+
+    assert result is not None
+    assert result.metadata.images is not None
+    assert [(img.path, img.provider) for img in result.metadata.images] == [
+        ("https://i.scdn.co/thumb.jpg", "spotify_1"),
+        ("https://i.scdn.co/fanart.jpg", "spotify"),
+        ("https://example.com/logo.png", "builtin"),
+    ]
+
+
+@pytest.mark.parametrize("loaded", [True, False], ids=["loaded", "unloaded"])
+def test_construct_media_item_remote_image_of_another_provider(loaded: bool) -> None:
+    """A remote image of another provider is imported only when that provider is loaded."""
+    mass = _spotify_mass()
+    fanarttv = MagicMock(domain="fanarttv", instance_id="fanarttv") if loaded else None
+    spotify_lookup = mass.get_provider.side_effect
+    mass.get_provider.side_effect = lambda ref: (
+        fanarttv if ref == "fanarttv" else spotify_lookup(ref)
+    )
+    item = _spotify_item(
+        [ImageInfo(type="fanart", path="https://fanart.tv/x.jpg", provider="fanarttv")]
+    )
+
+    result = construct_media_item_from_playlist_item(item, mass)
+
+    assert result is not None
+    if loaded:
+        assert result.metadata.images is not None
+        assert [img.provider for img in result.metadata.images] == ["fanarttv"]
+    else:
+        assert not result.metadata.images
+
+
+@pytest.mark.parametrize(
+    ("path", "provider", "kept"),
+    [
+        ("al-0a1b2c_5f3e", "coverprov--abc", True),
+        ("https://example.com/cover.jpg", "coverprov--abc", True),
+        ("/data/x.png", "coverprov--abc", False),
+        ("al-0a1b2c_5f3e", "spotify_1", False),
+        ("al-0a1b2c_5f3e", "coverprov--gone", False),
+    ],
+    ids=["accepted-id", "remote", "refused-path", "not-opted-in", "unloaded"],
+)
+def test_construct_media_item_stored_image_path_needs_provider_opt_in(
+    path: str, provider: str, kept: bool
+) -> None:
+    """A non-URL image path is imported only when its loaded provider accepts it."""
+    mass = _spotify_mass()
+    cover_provider = MagicMock(domain="coverprov", instance_id="coverprov--abc")
+    cover_provider.accepts_stored_image_path.side_effect = lambda p: "/" not in p
+    spotify_lookup = mass.get_provider.side_effect
+    mass.get_provider.side_effect = lambda ref: (
+        cover_provider if ref == "coverprov--abc" else spotify_lookup(ref)
+    )
+    item = _spotify_item(
+        [ImageInfo(type="thumb", path=path, provider=provider, remotely_accessible=True)]
+    )
+
+    result = construct_media_item_from_playlist_item(item, mass)
+
+    assert result is not None
+    images = list(result.metadata.images or [])
+    assert [img.path for img in images] == ([path] if kept else [])
+    # only a URL may be handed to a client as is
+    assert all(img.remotely_accessible == img.path.startswith("https://") for img in images)
+
+
+def test_track_round_trip_preserves_image_id_its_provider_accepts() -> None:
+    """A cover id of a provider that accepts it survives export, generate and re-parse."""
+    image = MediaItemImage(
+        type=ImageType.THUMB,
+        path="al-0a1b2c_5f3e",
+        provider="opensubsonic--abc",
+        remotely_accessible=False,
+    )
+    track = Track(
+        item_id="tr-1",
+        provider="opensubsonic--abc",
+        name="Song",
+        duration=240,
+        provider_mappings={
+            ProviderMapping(
+                item_id="tr-1",
+                provider_domain="opensubsonic",
+                provider_instance="opensubsonic--abc",
+                audio_format=AudioFormat(content_type=ContentType.FLAC),
+            ),
+        },
+        metadata=MediaItemMetadata(images=UniqueList([image])),
+    )
+    subsonic = MagicMock(domain="opensubsonic", instance_id="opensubsonic--abc")
+    subsonic.accepts_stored_image_path.return_value = True
+    mass = MagicMock()
+    mass.get_provider.return_value = subsonic
+
+    parsed = parse_m3u(generate_m3u("Mix", [media_item_to_playlist_item(track)]))
+    reconstructed = construct_media_item_from_playlist_item(parsed[0], mass)
+
+    assert reconstructed is not None
+    assert reconstructed.metadata.images == [image]
+
+
+def test_media_item_to_playlist_item_track_round_trip_preserves_own_image() -> None:
+    """A track's own image survives export, generate and re-parse."""
+    image = MediaItemImage(
+        type=ImageType.THUMB,
+        path="https://i.scdn.co/abc.jpg",
+        provider="spotify_1",
+        remotely_accessible=True,
+    )
+    track = Track(
+        item_id="abc123",
+        provider="spotify_1",
+        name="Song",
+        duration=240,
+        provider_mappings={
+            ProviderMapping(
+                item_id="abc123",
+                provider_domain="spotify",
+                provider_instance="spotify_1",
+                audio_format=AudioFormat(content_type=ContentType.OGG),
+            ),
+        },
+        metadata=MediaItemMetadata(images=UniqueList([image])),
+    )
+
+    playlist_item = media_item_to_playlist_item(track)
+    parsed = parse_m3u(generate_m3u("Mix", [playlist_item]))
+    reconstructed = construct_media_item_from_playlist_item(parsed[0], _spotify_mass())
+
+    assert reconstructed is not None
+    assert reconstructed.metadata.images == UniqueList([image])
+
+
+def _apply_single_moves(items: list[int], steps: list[tuple[int, int]]) -> list[int]:
+    """Apply single-track moves, where each to_position is the track's final position."""
+    result = list(items)
+    for from_position, to_position in steps:
+        result.insert(to_position - 1, result.pop(from_position - 1))
+    return result
+
+
+@pytest.mark.parametrize(
+    ("positions", "to_position", "expected"),
+    [
+        pytest.param([2, 3], 4, [1, 4, 5, 2, 3], id="block-down"),
+        pytest.param([4, 5], 1, [4, 5, 1, 2, 3], id="block-to-top"),
+        pytest.param([1, 3], 4, [2, 4, 5, 1, 3], id="scattered-to-bottom"),
+        pytest.param([5, 2], 2, [1, 2, 5, 3, 4], id="unsorted-keeps-playlist-order"),
+        pytest.param([3], 1, [3, 1, 2, 4, 5], id="single"),
+    ],
+)
+def test_move_playlist_block(positions: list[int], to_position: int, expected: list[int]) -> None:
+    """The moved items keep their order and the block starts at to_position."""
+    assert playlists.move_playlist_block([1, 2, 3, 4, 5], positions, to_position) == expected
+
+
+@pytest.mark.parametrize(
+    ("positions", "to_position"),
+    [
+        pytest.param([], 1, id="nothing-to-move"),
+        pytest.param([2, 2], 1, id="duplicate"),
+        pytest.param([0], 1, id="below-the-first"),
+        pytest.param([6], 1, id="past-the-last"),
+        pytest.param([1, 2], 5, id="block-does-not-fit"),
+        pytest.param([1], 0, id="target-below-the-first"),
+    ],
+)
+def test_move_playlist_block_refuses_invalid_moves(positions: list[int], to_position: int) -> None:
+    """Positions outside the playlist, duplicates and a block that does not fit raise."""
+    with pytest.raises(InvalidDataError):
+        playlists.move_playlist_block([1, 2, 3, 4, 5], positions, to_position)
+    with pytest.raises(InvalidDataError):
+        playlists.playlist_block_move_steps(5, positions, to_position)
+
+
+def test_playlist_block_move_steps_match_the_block_move() -> None:
+    """For every block move in a short playlist, the single moves end in the same order."""
+    length = 6
+    items = list(range(1, length + 1))
+    for mask in range(1, 1 << length):
+        positions = [position for position in items if mask & (1 << (position - 1))]
+        for to_position in range(1, length - len(positions) + 2):
+            steps = playlists.playlist_block_move_steps(length, positions, to_position)
+            expected = playlists.move_playlist_block(items, positions, to_position)
+            assert _apply_single_moves(items, steps) == expected
+            assert len(steps) <= len(positions)
+            assert all(1 <= pos <= length for step in steps for pos in step)
+
+
+def test_playlist_block_move_steps_skip_a_block_already_in_place() -> None:
+    """Moving a block onto its own place needs no moves."""
+    assert playlists.playlist_block_move_steps(5, [2, 3], 2) == []
+
+
+def test_media_item_to_playlist_item_keeps_every_instance_of_a_domain() -> None:
+    """Each provider instance keeps its mapping, so every account that saved the track can play it."""
+    track = Track(
+        item_id="1",
+        provider="library",
+        name="Shared Library Track",
+        duration=200,
+        provider_mappings={
+            ProviderMapping(
+                item_id="song-1",
+                provider_domain="opensubsonic",
+                provider_instance=instance,
+                audio_format=AudioFormat(content_type=ContentType.FLAC),
+            )
+            for instance in ("opensubsonic--userA", "opensubsonic--userB")
+        },
+    )
+
+    result = media_item_to_playlist_item(track)
+
+    assert {p.instance_id for p in result.providers} == {
+        "opensubsonic--userA",
+        "opensubsonic--userB",
+    }
+
+
+@pytest.mark.parametrize(("duration", "length"), [(240, "240"), (240.0, "240"), (240.6, "241")])
+def test_media_item_to_playlist_item_writes_whole_seconds(duration: float, length: str) -> None:
+    """A playlist holds whole seconds: a whole duration as it is, a fraction rounded."""
+    track = Track(
+        item_id="abc123",
+        provider="spotify",
+        name="Everything In Its Right Place",
+        duration=duration,
+        provider_mappings={
+            ProviderMapping(
+                item_id="abc123",
+                provider_domain="spotify",
+                provider_instance="spotify_1",
+                audio_format=AudioFormat(content_type=ContentType.FLAC),
+            ),
+        },
+    )
+
+    playlist_item = media_item_to_playlist_item(track)
+
+    assert playlist_item.length == length
+    assert f"#EXTINF:{length}," in generate_m3u("Kid A", [playlist_item])

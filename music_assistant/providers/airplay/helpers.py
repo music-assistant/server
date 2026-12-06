@@ -7,21 +7,29 @@ import os
 import platform
 import plistlib
 import re
+from dataclasses import dataclass
+from enum import StrEnum
 from fnmatch import fnmatchcase
 from typing import TYPE_CHECKING, Any
 
 from aiohttp import ClientError, ClientTimeout
-from music_assistant_models.enums import ContentType
+from music_assistant_models.enums import ContentType, MediaType
 from music_assistant_models.media_items import AudioFormat
+from music_assistant_models.player import PlayerSource
 
+from music_assistant.constants import CONF_SYNC_ADJUST
 from music_assistant.helpers.process import check_output
-from music_assistant.helpers.util import format_ip_for_url
+from music_assistant.helpers.util import format_ip_for_url, is_valid_mac_address
 
-from .constants import AIRPLAY_BUFFER_DEPTH_DEFAULTS
+from .constants import AIRPLAY_BUFFER_DEPTH_DEFAULTS, AIRPLAY_DISCOVERY_TYPE, AirPlayRemoteCommand
 
 if TYPE_CHECKING:
+    from music_assistant_models.config_entries import PlayerConfig
+    from music_assistant_models.player import PlayerMedia
+    from music_assistant_models.player_queue import PlayerQueue
     from zeroconf.asyncio import AsyncServiceInfo
 
+    from music_assistant.helpers.timeline_clock import TimelineClock
     from music_assistant.mass import MusicAssistant
 
 _LOGGER = logging.getLogger(__name__)
@@ -32,9 +40,49 @@ _COMPANION_PAIRING_WITH_PIN = 0x4000
 # of an unsigned download), and a wedged binary would otherwise block provider load or
 # a stream start indefinitely.
 _CLI_BINARY_CHECK_TIMEOUT = 15.0
-# Bound the /info capability probe: it runs in the discovery path, and a receiver
+# Bound the /info probe: it runs in the discovery path, and a receiver
 # that is slow to answer must not hold up player registration.
 _INFO_PROBE_TIMEOUT = 5.0
+
+
+def cli_clock_time(clock: TimelineClock) -> float:
+    """
+    Return now on the cliairplay timeline, in unix-epoch seconds.
+
+    :param clock: The timeline clock of the server.
+    """
+    return (clock.now_ns() + clock.unix_offset_ns) / 1e9
+
+
+def cli_clock_args(clock: TimelineClock) -> list[str]:
+    """
+    Return the cliairplay arguments that put a process on the cliairplay timeline.
+
+    Every cliairplay process gets them, so the whole group plays on the timeline clock of
+    the server and host clock slews and steps move nothing. A process keeps the rate it
+    was started with.
+
+    :param clock: The timeline clock of the server.
+    """
+    return [
+        "--clock-offset-ns",
+        str(clock.offset_ns + clock.unix_offset_ns),
+        "--clock-rate-ppb",
+        str(clock.rate_ppb),
+    ]
+
+
+def get_sync_offset_ms(config: PlayerConfig) -> int:
+    """
+    Return how much later than the group an AirPlay player is commanded to play, in ms.
+
+    The sync adjust setting is the extra latency of the device's audio chain, so a
+    positive setting makes the player play earlier and returns a negative offset.
+
+    :param config: The config of the AirPlay player.
+    """
+    sync_adjust = config.get_value(CONF_SYNC_ADJUST, 0)
+    return -sync_adjust if isinstance(sync_adjust, int) else 0
 
 
 def convert_airplay_volume(value: float) -> int:
@@ -46,7 +94,7 @@ def convert_airplay_volume(value: float) -> int:
     return max(0, min(100, round(portion)))
 
 
-def get_model_info(info: AsyncServiceInfo) -> tuple[str, str]:  # noqa: PLR0911
+def get_model_info(info: AsyncServiceInfo) -> tuple[str, str]:  # noqa: PLR0911, C901
     """Return Manufacturer and Model name from mdns info."""
     manufacturer = info.decoded_properties.get("manufacturer")
     model = info.decoded_properties.get("model")
@@ -78,6 +126,8 @@ def get_model_info(info: AsyncServiceInfo) -> tuple[str, str]:  # noqa: PLR0911
         return ("Apple", "Apple TV 4K Gen2")
     if model == "AppleTV14,1":
         return ("Apple", "Apple TV 4K Gen3")
+    if model.startswith("HomeAccessory"):
+        return ("Apple", "HomeView")
     if model == "UPL-AMP":
         return ("Ubiquiti Inc.", "UPL-AMP")
     if "AirPort" in model:
@@ -144,13 +194,13 @@ def is_apple_device(manufacturer: str, model: str) -> bool:
     """
     Check if a device is a (standalone) Apple device with native AirPlay support.
 
-    Apple devices (HomePod, Apple TV) have native AirPlay support
-    and should be exposed as PlayerType.PLAYER.
+    Apple devices (HomePod, HomeView, Apple TV) have native AirPlay support
+    and a control plane of their own, so their AirPlay protocol is the native one.
     We don't include MacBooks etc. here as they are not standalone devices
     and may also be used for other protocols.
     """
     return manufacturer.lower().startswith("apple") and (
-        "homepod" in model.lower() or "apple tv" in model.lower()
+        any(name in model.lower() for name in ("homepod", "homeview", "apple tv"))
     )
 
 
@@ -170,6 +220,16 @@ def is_apple_tv(manufacturer: str, model: str) -> bool:
     return manufacturer.lower().startswith("apple") and "apple tv" in model.lower()
 
 
+def is_homepod(manufacturer: str, model: str) -> bool:
+    """Check if a device identifies as a HomePod."""
+    return manufacturer.lower().startswith("apple") and "homepod" in model.lower()
+
+
+def is_homeview(manufacturer: str, model: str) -> bool:
+    """Check if a device identifies as a HomeView."""
+    return manufacturer.lower().startswith("apple") and "homeview" in model.lower()
+
+
 def default_hires_enabled(manufacturer: str, model: str) -> bool:
     """
     Return whether 24-bit playback should be enabled by default for a device.
@@ -180,7 +240,7 @@ def default_hires_enabled(manufacturer: str, model: str) -> bool:
     # HomePods are WiFi-only receivers on the realtime (UDP) stream, whose
     # 24-bit audio packets regularly exceed the network MTU; on a lossy WiFi
     # link that surfaces as intermittent crackling, so they default to 16-bit.
-    return not (manufacturer.lower().startswith("apple") and "homepod" in model.lower())
+    return not is_homepod(manufacturer, model)
 
 
 def default_buffer_depth(manufacturer: str, model: str, fv: str | None) -> int:
@@ -223,6 +283,63 @@ def get_decoded_property(discovery_info: AsyncServiceInfo, key: str) -> str | No
         if prop_key.casefold() == folded_key:
             return prop_value
     return None
+
+
+class SetKind(StrEnum):
+    """The kind of set of AirPlay devices that plays as one player."""
+
+    # an Apple TV with one HomePod or a stereo pair of them as its speakers
+    HOME_THEATER = "home_theater"
+    # a stereo pair of HomePods without an Apple TV
+    STEREO_PAIR = "stereo_pair"
+
+
+@dataclass(frozen=True)
+class SetMembership:
+    """The place of an AirPlay device in a set of devices that plays as one player."""
+
+    # id of the set, shared by all of its devices
+    set_id: str
+    # 0 for the device that carries the set, above 0 for one of its speakers. A record of a
+    # stereo pair tells no role: there it is the digit of the idle pair form of its group id,
+    # None while a sender plays to the pair
+    position: int | None
+    # number of devices in the set, the one that carries it included
+    size: int
+    # name of the room the set is in
+    name: str | None
+    kind: SetKind = SetKind.HOME_THEATER
+
+
+def parse_set_membership(discovery_info: AsyncServiceInfo | None) -> SetMembership | None:
+    """
+    Return the place of a device in a set of devices that plays as one player, None outside one.
+
+    That is the home theater set of an Apple TV, read from the keys that stay the same while
+    any sender plays to it, or a stereo pair of HomePods. A HomePod in both belongs to the
+    set of its Apple TV.
+
+    :param discovery_info: The _airplay._tcp record of the device.
+    """
+    if discovery_info is None or discovery_info.type != AIRPLAY_DISCOVERY_TYPE:
+        return None
+    set_id = get_decoded_property(discovery_info, "psgid")
+    if not set_id or get_decoded_property(discovery_info, "psgtp") != "1":
+        return _parse_stereo_pair(discovery_info)
+    try:
+        position = int(get_decoded_property(discovery_info, "pgmid") or "")
+    except ValueError:
+        return None
+    try:
+        size = int(get_decoded_property(discovery_info, "psgsz") or 0)
+    except ValueError:
+        size = 0
+    return SetMembership(
+        set_id=set_id.upper(),
+        position=position,
+        size=size,
+        name=get_decoded_property(discovery_info, "gpn") or None,
+    )
 
 
 def supports_companion_pairing(discovery_info: AsyncServiceInfo | None) -> bool:
@@ -273,29 +390,73 @@ def supports_mrp_service(discovery_info: AsyncServiceInfo | None) -> bool:
     return match is None or int(match.group(1)) < 19
 
 
-async def probe_audio_formats(mass: MusicAssistant, host: str, port: int) -> int:
+def convert_hap_credentials(
+    airplay_credentials: str, controller_id: str, accessory_id: str
+) -> str | None:
     """
-    Return the audio formats an AirPlay 2 receiver advertises, as a bitmask.
+    Return the credentials of a cliairplay streaming pairing in pyatv's HAP format.
 
-    Zero when the device is unreachable or publishes no format tables.
+    :param airplay_credentials: The credentials cliairplay's pair-setup produced: 192 hex
+        characters holding the controller's Ed25519 key (seed, then public key) followed
+        by the accessory's long-term public key.
+    :param controller_id: The identifier the controller paired with (the DACP id).
+    :param accessory_id: The HAP pairing identifier of the accessory.
+    :return: The ``ltpk:ltsk:atv_id:client_id`` string pyatv connects with, None for
+        malformed input.
+    """
+    try:
+        raw = bytes.fromhex(airplay_credentials)
+    except ValueError:
+        return None
+    if len(raw) != 96 or not controller_id or not accessory_id:
+        return None
+    return ":".join(
+        part.hex() for part in (raw[64:], raw[:32], accessory_id.encode(), controller_id.encode())
+    )
+
+
+@dataclass(frozen=True)
+class ReceiverInfo:
+    """What an AirPlay receiver says about itself in its /info response."""
+
+    # the device id it answers with, None when it does not say who it is
+    device_id: str | None = None
+    # the audio formats it advertises, as a bitmask; zero when it publishes no format tables
+    audio_formats: int = 0
+
+
+async def probe_receiver_info(mass: MusicAssistant, host: str, port: int) -> ReceiverInfo:
+    """
+    Return what the AirPlay receiver at an address says about itself.
+
+    The device id is None when the receiver does not say who it is: it does not answer,
+    refuses (as Apple devices do), answers with no valid plist or names no valid device id.
 
     :param mass: The MusicAssistant instance.
     :param host: Address of the receiver.
     :param port: Port of the receiver's _airplay._tcp service.
     """
-    # The tables live in the receiver's /info response, which is served
-    # unauthenticated, so this needs no pairing or credentials.
+    # The /info response is served unauthenticated, so this needs no pairing or credentials.
     url = f"http://{format_ip_for_url(host)}:{port}/info"
     try:
         async with mass.http_session.get(
             url, timeout=ClientTimeout(total=_INFO_PROBE_TIMEOUT)
         ) as resp:
             if resp.status != 200:
-                return 0
+                return ReceiverInfo()
             info = plistlib.loads(await resp.read())
     except ClientError, TimeoutError, plistlib.InvalidFileException, ValueError:
-        return 0
-    return _parse_format_tables(info) if isinstance(info, dict) else 0
+        return ReceiverInfo()
+    if not isinstance(info, dict):
+        return ReceiverInfo()
+    # the same id the device advertises as deviceid in its _airplay._tcp record
+    device_id = info.get("deviceID")
+    return ReceiverInfo(
+        device_id=device_id
+        if isinstance(device_id, str) and is_valid_mac_address(device_id)
+        else None,
+        audio_formats=_parse_format_tables(info),
+    )
 
 
 async def get_cli_binary() -> str:
@@ -331,6 +492,27 @@ async def get_cli_binary() -> str:
 
     msg = f"Unable to locate {binary_name} for {system.lower()}/{architecture.lower()}"
     raise RuntimeError(msg)
+
+
+def get_protocol_id(device_id: str) -> str:
+    """
+    Return the protocol id of an AirPlay device.
+
+    :param device_id: The deviceid of its _airplay record, or the MAC address its RAOP
+        instance name starts with.
+    """
+    return f"ap{device_id.replace(':', '').lower()}"
+
+
+def is_airplay_record_of(discovery_info: AsyncServiceInfo, protocol_id: str) -> bool:
+    """
+    Return whether an _airplay record is advertised by the device with this protocol id.
+
+    :param discovery_info: The _airplay record.
+    :param protocol_id: The protocol id of the device.
+    """
+    device_id = discovery_info.decoded_properties.get("deviceid")
+    return device_id is not None and get_protocol_id(device_id) == protocol_id
 
 
 def player_id_to_mac_address(player_id: str) -> str:
@@ -395,6 +577,45 @@ def get_final_output_format(audio_format: AudioFormat) -> AudioFormat:
     )
 
 
+def supported_remote_commands(
+    playing: PlayerQueue | PlayerSource | None, media: PlayerMedia | None
+) -> list[AirPlayRemoteCommand]:
+    """
+    Return the transport commands a receiver can offer for what plays.
+
+    A queue offers them all, seek only within an item with a known length, and a source what
+    it supports. Where what plays cannot be paused, stop takes the place of pause: a receiver
+    shows one of the two.
+
+    :param playing: The queue that plays, else the source that plays; None when that is not
+        known, which offers what a queue does.
+    :param media: The media that plays.
+    """
+    # radio has nothing to resume where it was paused
+    radio = media is not None and media.media_type == MediaType.RADIO
+    if not isinstance(playing, PlayerSource):
+        commands = [
+            AirPlayRemoteCommand.PLAY,
+            AirPlayRemoteCommand.STOP if radio else AirPlayRemoteCommand.PAUSE,
+            AirPlayRemoteCommand.NEXT,
+            AirPlayRemoteCommand.PREVIOUS,
+        ]
+        if media is None or media.duration:
+            commands.append(AirPlayRemoteCommand.SEEK)
+        return commands
+    can_pause = playing.can_play_pause and not radio
+    supported = {
+        # a stopped player starts a source that cannot pause again, unless only its device can
+        AirPlayRemoteCommand.PLAY: playing.can_play_pause or not playing.passive,
+        AirPlayRemoteCommand.PAUSE: can_pause,
+        AirPlayRemoteCommand.STOP: not can_pause,
+        AirPlayRemoteCommand.NEXT: playing.can_next_previous,
+        AirPlayRemoteCommand.PREVIOUS: playing.can_next_previous,
+        AirPlayRemoteCommand.SEEK: playing.can_seek,
+    }
+    return [command for command, is_supported in supported.items() if is_supported]
+
+
 def _parse_format_tables(info: dict[str, Any]) -> int:
     """Return the union of the format tables in a receiver's /info response."""
     # Each stream advertises its formats either as a list of bit indices in
@@ -427,3 +648,31 @@ def _get_cli_binary_name(system: str, machine: str) -> str | None:
     if normalized_system not in ("linux", "macos"):
         return None
     return f"cliairplay-{normalized_system}-{architecture}"
+
+
+def _parse_stereo_pair(discovery_info: AsyncServiceInfo) -> SetMembership | None:
+    """
+    Return the membership of a HomePod in a stereo pair, None outside one.
+
+    Both speakers carry the id of the pair. While nobody plays to the pair, the group id has
+    its idle pair form ``<pair id>+<digit>+<id>``, which tells no role: both HomePods of a
+    settled pair read the same one. The position only tells whether the record is in that form.
+
+    :param discovery_info: The _airplay._tcp record of the device.
+    """
+    if not (pair_id := get_decoded_property(discovery_info, "tsid")):
+        return None
+    pair_id = pair_id.upper()
+    group_id = (get_decoded_property(discovery_info, "gid") or "").upper().split("+")
+    position = (
+        int(group_id[1])
+        if len(group_id) == 3 and group_id[0] == pair_id and group_id[1].isdigit()
+        else None
+    )
+    return SetMembership(
+        set_id=pair_id,
+        position=position,
+        size=2,
+        name=get_decoded_property(discovery_info, "gpn") or None,
+        kind=SetKind.STEREO_PAIR,
+    )

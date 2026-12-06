@@ -82,6 +82,10 @@ class StorageLocation(DataClassDictMixin):
     # location or a folder inside it, also inside a nested location; a location in use can not
     # be removed
     used_by: list[str] = field(default_factory=list)
+    # the names of the enabled music sources, loaded or not, whose folder contains this media
+    # location, so they read its files as part of their own folder; they do not keep the
+    # location from being removed
+    read_by: list[str] = field(default_factory=list)
 
     def __post_serialize__(self, d: dict[str, Any]) -> dict[str, Any]:
         """Localize the error when a resolver for the language of the client is active."""
@@ -108,6 +112,16 @@ class StorageInfo(DataClassDictMixin):
     # the version can not be chosen
     supported_share_versions: dict[ShareType, list[str]]
     can_add_local_folder: bool
+
+
+@dataclass
+class SourceFolder(DataClassDictMixin):
+    """The folder a music source reads its files from, and the storage location holding it."""
+
+    path: str
+    # the most specific storage location that contains the folder, as last seen; None when
+    # there is none or the caller may not see it
+    location: StorageLocation | None
 
 
 @dataclass

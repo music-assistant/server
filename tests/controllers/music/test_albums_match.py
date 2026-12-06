@@ -3,18 +3,20 @@
 from __future__ import annotations
 
 import logging
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, cast
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import AsyncMock, Mock, PropertyMock, patch
 
+import aiohttp
 import pytest
-from music_assistant_models.enums import ExternalID, MediaType, ProviderFeature
+from music_assistant_models.enums import AlbumType, ExternalID, MediaType, ProviderFeature
 from music_assistant_models.errors import (
     MediaNotFoundError,
     RetriesExhausted,
 )
+from music_assistant_models.helpers import set_global_cache_values
 from music_assistant_models.media_items import (
     Album,
     Artist,
@@ -23,11 +25,14 @@ from music_assistant_models.media_items import (
     UniqueList,
 )
 
+from music_assistant.controllers.music.constants import MATCH_SEARCH_LIMIT
 from music_assistant.controllers.music.media.albums import AlbumsController
 from music_assistant.helpers.compare import AlbumMatchEvidence
 from music_assistant.providers.musicbrainz.models import (
+    MusicBrainzBarcodeRelease,
     MusicBrainzRelation,
     MusicBrainzRelease,
+    MusicBrainzReleaseGroup,
     MusicBrainzUrl,
 )
 
@@ -38,6 +43,7 @@ if TYPE_CHECKING:
 
 MB_ALBUM_ID = "11111111-1111-1111-1111-111111111111"
 SPOTIFY_ALBUM_URL = "https://open.spotify.com/album/7eyQXxuf2nGj9d2367Gi5f"
+DEEZER_ALBUM_URL = "https://www.deezer.com/album/302127"
 BASE_BARCODE = "888072439412"
 OTHER_BARCODE = "075678643224"
 THIRD_BARCODE = "093624912514"
@@ -58,6 +64,12 @@ RETAIL_SUFFIX_NAMES = [
     "Stargazing [Single]",
     "Stargazing (single)",
 ]
+
+
+@pytest.fixture(name="mass")
+def mass_fixture(music_mass: MusicAssistant) -> MusicAssistant:
+    """Run on a library-only instance: these tests only touch the library."""
+    return music_mass
 
 
 # ---------------------------------------------------------------------------
@@ -257,6 +269,7 @@ def _harness(
 
     mass = Mock()
     mass.metadata.link_providers_via_musicbrainz = True
+    mass.provider_proxy.active = False
     mass.get_provider = Mock(side_effect=_get_provider)
     mass.music.providers = list(providers)
     ctrl = AlbumsController.__new__(AlbumsController)
@@ -318,7 +331,9 @@ async def test_search_string_combines_artist_and_album_name() -> None:
     with _harness(search_results=[], provider_items={}) as harness:
         await harness.match(_library_album())
 
-    harness.search.assert_awaited_once_with("Sigur Rós - ( )", "spotify_1")
+    harness.search.assert_awaited_once_with(
+        "Sigur Rós - ( )", "spotify_1", limit=MATCH_SEARCH_LIMIT
+    )
 
 
 async def test_album_without_artists_searches_on_name_only() -> None:
@@ -329,7 +344,7 @@ async def test_album_without_artists_searches_on_name_only() -> None:
         matches = await harness.match(base)
 
     assert matches == []
-    harness.search.assert_awaited_once_with("( )", "spotify_1")
+    harness.search.assert_awaited_once_with("( )", "spotify_1", limit=MATCH_SEARCH_LIMIT)
 
 
 async def test_insufficient_search_result_proceeds_to_one_full_fetch() -> None:
@@ -434,7 +449,9 @@ async def test_barcode_hit_without_match_evidence_falls_back_to_search() -> None
         matches = await harness.match(base)
 
     assert matches == []
-    harness.search.assert_awaited_once_with("Sigur Rós - ( )", "spotify_1")
+    harness.search.assert_awaited_once_with(
+        "Sigur Rós - ( )", "spotify_1", limit=MATCH_SEARCH_LIMIT
+    )
 
 
 async def test_unavailable_barcode_hit_falls_back_to_search() -> None:
@@ -507,6 +524,33 @@ async def test_barcode_lookup_failures_fall_back_to_search() -> None:
     assert matches == []
     assert harness.provider.get_album_by_external_id.await_count == 2
     harness.search.assert_awaited_once()
+
+
+async def test_barcode_lookup_transport_failure_falls_back_to_search() -> None:
+    """A barcode lookup that fails on the connection is skipped for the search."""
+    base = _library_album(barcodes=[BASE_BARCODE])
+    with _harness(
+        search_results=[],
+        provider_items={},
+        barcode_lookups={BASE_BARCODE: aiohttp.ClientConnectionError("connection reset")},
+    ) as harness:
+        matches = await harness.match(base)
+
+    assert matches == []
+    harness.search.assert_awaited_once()
+
+
+async def test_barcode_lookup_status_error_is_not_skipped() -> None:
+    """An HTTP status error the provider did not translate is not a lookup failure to skip."""
+    base = _library_album(barcodes=[BASE_BARCODE])
+    error = aiohttp.ClientResponseError(Mock(), (), status=500, message="Internal Server Error")
+    with (
+        _harness(
+            search_results=[], provider_items={}, barcode_lookups={BASE_BARCODE: error}
+        ) as harness,
+        pytest.raises(aiohttp.ClientResponseError),
+    ):
+        await harness.match(base)
 
 
 async def test_barcode_lookups_are_capped_per_provider() -> None:
@@ -594,6 +638,8 @@ async def test_match_providers_visits_a_matched_domain_once() -> None:
 def _musicbrainz_release(*urls: str) -> Mock:
     """Return a mock MusicBrainz provider resolving every album to a release linked to the URLs."""
     musicbrainz = Mock()
+    musicbrainz.aggregate_answer = Mock(return_value=nullcontext())
+    musicbrainz.digital_edition = AsyncMock(return_value=None)
     musicbrainz.resolve_release = AsyncMock(
         return_value=MusicBrainzRelease(
             id=MB_ALBUM_ID,
@@ -631,6 +677,86 @@ async def test_match_providers_links_musicbrainz_providers_before_searching() ->
     musicbrainz.resolve_release.assert_awaited_once_with(base)
     link.assert_awaited_once_with(base, [SPOTIFY_ALBUM_URL])
     assert [call.args[1].instance_id for call in match_provider.await_args_list] == ["deezer_1"]
+
+
+async def test_match_providers_links_the_digital_edition_after_the_release() -> None:
+    """With the proxy on, the release group's digital edition links what the release does not."""
+    base = _library_album()
+    musicbrainz = _musicbrainz_release(SPOTIFY_ALBUM_URL)
+    musicbrainz.digital_edition = AsyncMock(
+        return_value=MusicBrainzBarcodeRelease(
+            id="22222222-2222-2222-2222-222222222222",
+            release_group=MusicBrainzReleaseGroup(
+                id="33333333-3333-3333-3333-333333333333", title="( )"
+            ),
+            relations=[
+                MusicBrainzRelation(type="free streaming", url=MusicBrainzUrl(resource=url))
+                for url in (DEEZER_ALBUM_URL,)
+            ],
+        )
+    )
+    providers = [_streaming_provider("spotify_1"), _streaming_provider("deezer_1")]
+    link = AsyncMock(
+        side_effect=[
+            [
+                ProviderMapping(
+                    item_id="s1", provider_domain="spotify", provider_instance="spotify_1"
+                )
+            ],
+            [ProviderMapping(item_id="d1", provider_domain="deezer", provider_instance="deezer_1")],
+        ]
+    )
+    match_provider = AsyncMock(return_value=[])
+    db_tracks = [Mock(), Mock()]
+    with (
+        _harness(
+            search_results=[], provider_items={}, musicbrainz=musicbrainz, providers=providers
+        ) as harness,
+        patch.multiple(
+            harness.ctrl,
+            link_musicbrainz_mappings=link,
+            _match_provider=match_provider,
+            get_library_album_tracks=AsyncMock(return_value=db_tracks),
+        ),
+    ):
+        cast("Mock", harness.ctrl.mass).provider_proxy.active = True
+        await harness.ctrl.match_providers(base)
+
+    musicbrainz.digital_edition.assert_awaited_once_with(
+        musicbrainz.resolve_release.return_value, 2
+    )
+    musicbrainz.aggregate_answer.assert_called_once_with(
+        MediaType.ALBUM, musicbrainz.aggregate_evidence.return_value
+    )
+    assert [call.args[1] for call in link.await_args_list] == [
+        [SPOTIFY_ALBUM_URL],
+        [DEEZER_ALBUM_URL],
+    ]
+    match_provider.assert_not_awaited()
+
+
+async def test_match_providers_has_no_edition_step_with_the_proxy_off() -> None:
+    """With the proxy off the library tracks are not even read for an edition step."""
+    musicbrainz = _musicbrainz_release(SPOTIFY_ALBUM_URL)
+    library_tracks = AsyncMock(return_value=[])
+    with (
+        _harness(
+            search_results=[],
+            provider_items={},
+            musicbrainz=musicbrainz,
+            providers=[_streaming_provider("spotify_1")],
+        ) as harness,
+        patch.multiple(
+            harness.ctrl,
+            link_musicbrainz_mappings=AsyncMock(return_value=[]),
+            _match_provider=AsyncMock(return_value=[]),
+            get_library_album_tracks=library_tracks,
+        ),
+    ):
+        await harness.ctrl.match_providers(_library_album())
+
+    library_tracks.assert_not_awaited()
+    musicbrainz.digital_edition.assert_not_awaited()
 
 
 async def test_match_providers_searches_every_provider_with_linking_disabled() -> None:
@@ -676,6 +802,97 @@ async def test_match_providers_searches_every_provider_without_musicbrainz() -> 
         "spotify_1",
         "deezer_1",
     ]
+
+
+async def test_match_providers_merges_the_album_owning_a_confirmed_match(
+    mass: MusicAssistant,
+) -> None:
+    """
+    A confirmed match already owned by another library album merges, not duplicates.
+
+    Drives the real `AlbumsController.match_providers` -> `add_provider_mappings` path
+    end to end against a real (test) database, only stubbing the provider IO boundary
+    (search/full-item fetch).
+    """
+    artist = await mass.music.artists.add_item_to_library(
+        Artist(
+            item_id="0",
+            provider="library",
+            name="Sigur Rós",
+            provider_mappings={
+                ProviderMapping(
+                    item_id="artist", provider_domain="test", provider_instance="library"
+                )
+            },
+        )
+    )
+    target = await mass.music.albums.add_item_to_library(
+        Album(
+            item_id="0",
+            provider="library",
+            name="( )",
+            album_type=AlbumType.UNKNOWN,
+            artists=UniqueList([artist]),
+            provider_mappings={
+                ProviderMapping(
+                    item_id="qobuz-item", provider_domain="qobuz", provider_instance="qobuz_1"
+                )
+            },
+        )
+    )
+    duplicate = await mass.music.albums.add_item_to_library(
+        Album(
+            item_id="0",
+            provider="library",
+            name="( )",
+            album_type=AlbumType.ALBUM,
+            artists=UniqueList([artist]),
+            provider_mappings={
+                ProviderMapping(
+                    item_id="spotify-item",
+                    provider_domain="spotify",
+                    provider_instance="spotify_1",
+                )
+            },
+        )
+    )
+
+    provider = Mock()
+    provider.domain = "spotify"
+    provider.instance_id = "spotify_1"
+    provider.supported_features = {ProviderFeature.SEARCH}
+    provider.supported_media_types = {MediaType.ALBUM}
+    provider.is_streaming_provider = True
+
+    search_result = Album(
+        item_id="spotify-item",
+        provider="spotify_1",
+        name=target.name,
+        artists=UniqueList([artist]),
+        provider_mappings={
+            ProviderMapping(
+                item_id="spotify-item", provider_domain="spotify", provider_instance="spotify_1"
+            )
+        },
+    )
+
+    # both providers must be "available" for the match to be considered, and for
+    # add_provider_mappings' subsequent uniqueness check to see qobuz_1's own mapping
+    await set_global_cache_values({"available_providers": {"qobuz_1", "spotify_1"}})
+
+    with (
+        patch.object(mass.music.albums, "search", AsyncMock(return_value=[search_result])),
+        patch.object(mass.music.albums, "get_provider_item", AsyncMock(return_value=search_result)),
+        patch.object(type(mass.music), "providers", new_callable=PropertyMock) as providers_mock,
+    ):
+        providers_mock.return_value = [provider]
+        await mass.music.albums.match_providers(target)
+
+    # the duplicate row is gone: its mapping was transferred, not recreated
+    with pytest.raises(MediaNotFoundError):
+        await mass.music.albums.get_library_item(duplicate.item_id)
+    merged = await mass.music.albums.get_library_item(target.item_id)
+    assert {m.provider_instance for m in merged.provider_mappings} == {"qobuz_1", "spotify_1"}
 
 
 # ---------------------------------------------------------------------------
@@ -1036,10 +1253,20 @@ async def test_musicbrainz_unresolved_barcode_abstains() -> None:
         assert await harness.match(base) == []
 
 
-async def test_musicbrainz_transport_error_abstains() -> None:
+@pytest.mark.parametrize(
+    "error",
+    [
+        TimeoutError(),
+        aiohttp.ClientConnectionError("connection reset"),
+        # MusicBrainz has no account to fail, so even an untranslated HTTP status error
+        # only costs the optional evidence
+        aiohttp.ClientResponseError(Mock(), (), status=500, message="Internal Server Error"),
+    ],
+)
+async def test_musicbrainz_transport_error_abstains(error: Exception) -> None:
     """A MusicBrainz outage abstains rather than aborting the whole match."""
     musicbrainz = Mock()
-    musicbrainz.get_releases_by_barcode = AsyncMock(side_effect=TimeoutError())
+    musicbrainz.get_releases_by_barcode = AsyncMock(side_effect=error)
     with _mb_harness(musicbrainz) as (harness, base):
         assert await harness.match(base) == []
 

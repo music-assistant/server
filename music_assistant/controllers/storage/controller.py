@@ -34,6 +34,7 @@ from typing import TYPE_CHECKING
 from music_assistant_models.auth import Scope
 from music_assistant_models.errors import (
     ActionUnavailable,
+    InsufficientPermissions,
     InvalidDataError,
     MusicAssistantError,
     SetupFailedError,
@@ -79,12 +80,14 @@ from music_assistant.controllers.storage.constants import (
     SHARES_DOCS_URL,
     SHARES_SETUP_TASK_ID,
     SIZE_DECIMALS,
+    STORAGE_DOCS_URL,
 )
 from music_assistant.controllers.storage.helpers import is_within, share_key
 from music_assistant.controllers.storage.models import (
     MountBackend,
     NetworkShareSpec,
     ShareType,
+    SourceFolder,
     StorageInfo,
     StorageKind,
     StorageLocation,
@@ -95,13 +98,15 @@ from music_assistant.controllers.webserver.helpers.auth_middleware import (
     has_scope,
 )
 from music_assistant.helpers.api import api_command
+from music_assistant.helpers.provider_access import access_allows, source_access
 from music_assistant.helpers.security import is_safe_path
-from music_assistant.helpers.util import get_folder_size, get_ip_from_host
+from music_assistant.helpers.util import get_folder_size, get_ip_from_host, join_task
 from music_assistant.models.core_controller import CoreController
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterable
 
+    from music_assistant_models.auth import User
     from music_assistant_models.config_entries import CoreConfig
 
     from music_assistant.helpers.json import SerializableType
@@ -122,6 +127,7 @@ class StorageController(CoreController):
         self.manifest.name = "Storage"
         self.manifest.description = "Keeps track of the storage the server can use."
         self.manifest.icon = "harddisk"
+        self.manifest.documentation = STORAGE_DOCS_URL
         self._locations: list[StorageLocation] = []
         self._in_container = False
         # the data and cache directory of the server, as given until setup resolves them
@@ -130,8 +136,9 @@ class StorageController(CoreController):
             os.path.normpath(mass.cache_path),
         )
         self._probes: dict[str, _ProbeState] = {}
-        # every mountpoint the mount table showed since the start: an unmounted drive or share
-        # leaves an empty folder behind, which must not pass for the storage itself
+        # every mountpoint the mount table showed since the start, until its location is removed:
+        # an unmounted drive or share leaves an empty folder behind, which must not pass for the
+        # storage itself
         self._seen_mountpoints: set[str] = set()
         # the registered folders whose drive or share is not mounted, as of the last refresh
         self._unmounted_folders: set[str] = set()
@@ -139,6 +146,7 @@ class StorageController(CoreController):
         self._awaited_probes: set[str] = set()
         self._dir_sizes: dict[StorageUsage, float] = {}
         self._dir_sizes_requested: float | None = None
+        self._dir_sizes_task: asyncio.Task[None] | None = None
         # the mount backends this server can use, in the order of priority
         self._mounters: dict[MountBackend, ShareMounter] = {}
         # why a mount backend can not be used
@@ -168,7 +176,7 @@ class StorageController(CoreController):
         await self._resolve_server_folders()
         # the mount table only: a location is probed once a caller needs its state
         await self._periodic_refresh()
-        self._request_dir_sizes()
+        # the directories are measured once the Storage page asks, as they still fill up at start
         self.mass.create_task(self._setup_network_shares(), task_id=SHARES_SETUP_TASK_ID)
 
     async def close(self) -> None:
@@ -202,6 +210,9 @@ class StorageController(CoreController):
         # only a caller that can add a share makes the server look for a mount backend again
         mounter = await self._get_mounter() if manages_all_sources else self._find_mounter()
         share_versions = mounter.supported_versions if mounter is not None else {}
+        if manages_all_sources and not self._dir_sizes and self._dir_sizes_task is not None:
+            # the Storage page asks once, so its first answer waits for the first measurement
+            await join_task(self._dir_sizes_task)
         locations = self.get_locations(manages_all_sources)
         if not manages_all_sources:
             # a folder picker needs no connection details, nor the sources that use a location
@@ -225,6 +236,41 @@ class StorageController(CoreController):
         :param path: A media location the caller may see, or a folder inside one.
         """
         return await self.list_folders(path, _caller_manages_all_sources())
+
+    @api_command("storage/source_folder", required_scope=READ_SCOPES)
+    async def get_source_folder(self, instance_id: str) -> SourceFolder:
+        """
+        Return the folder a Local files music source reads from, and its storage location.
+
+        The location is not probed, so this answers right away: it is not available once its
+        drive or share is no longer mounted, or once the last probe found it not answering.
+
+        :param instance_id: The instance id of a Local files music source the caller may use.
+        :raises InsufficientPermissions: The caller may not use this music source.
+        :raises InvalidDataError: The instance is not a Local files music source.
+        """
+        manages_all_sources = _caller_manages_all_sources()
+        if not manages_all_sources and not access_allows(
+            source_access(self.mass, instance_id), get_current_user()
+        ):
+            raise InsufficientPermissions(f"{instance_id} is not a music source of this user")
+        conf = self.mass.config.get(f"{CONF_PROVIDERS}/{instance_id}", {})
+        folder = (
+            self.mass.config.get_provider_setup_value(instance_id, CONF_PATH)
+            if conf.get("domain") in FILESYSTEM_PROVIDER_DOMAINS
+            else None
+        )
+        if not isinstance(folder, str):
+            msg = f"{instance_id} is not a Local files music source"
+            raise self._error(InvalidDataError, msg, "not_a_folder_source")
+        path = os.path.normpath(folder)
+        # a drive or share unmounted since the last refresh shows as not available right away
+        await self.refresh()
+        location = self.get_location_for_path(path)
+        if location is not None and not manages_all_sources:
+            visible = self._is_visible(location, manages_all_sources)
+            location = _without_private_details(location) if visible else None
+        return SourceFolder(path=path, location=location)
 
     @api_command("storage/local_folders/add", required_scope=Scope.CONFIG_PROVIDERS_WRITE)
     async def add_local_folder(self, path: str) -> StorageLocation:
@@ -277,7 +323,8 @@ class StorageController(CoreController):
         """
         Remove a registered folder from the media locations.
 
-        Refused while a music source uses the folder.
+        Refused while a music source uses the folder, not while one only reads it as part of
+        its own folder.
 
         :param path: Path of the registered folder.
         """
@@ -292,6 +339,7 @@ class StorageController(CoreController):
         )
         # dropped after the folder, so a registered folder never goes without its record
         self.mass.config.set(CONF_STORAGE_FOLDER_MOUNTS, self._get_folder_mounts(), immediate=True)
+        self._seen_mountpoints.discard(path)
         await self.refresh()
 
     @api_command("storage/network_shares/add", required_scope=Scope.CONFIG_PROVIDERS_WRITE)
@@ -430,9 +478,9 @@ class StorageController(CoreController):
         """
         Unmount a network share and remove it from the media locations.
 
-        Refused while a music source uses the share, and when its mount can not be removed. A
-        mount that was changed into another share in Home Assistant is the user's: it stays, and
-        only the share is forgotten here.
+        Refused while a music source uses the share, not while one only reads it as part of its
+        own folder, and when its mount can not be removed. A mount that was changed into another
+        share in Home Assistant is the user's: it stays, and only the share is forgotten here.
 
         :param name: The name of the share.
         """
@@ -457,6 +505,7 @@ class StorageController(CoreController):
                 await mounter.remove(spec)
             self._share_errors.pop(name, None)
             self._changed_shares.discard(name)
+            self._seen_mountpoints.discard(spec.path)
             self.mass.config.remove(f"{CONF_STORAGE_SHARES}/{name}")
             self.mass.config.save(immediate=True)
         await self.refresh()
@@ -475,7 +524,7 @@ class StorageController(CoreController):
             try:
                 await mounter.reload(spec, self._get_password(spec))
                 if not await self._is_share_mounted(spec):
-                    raise self._share_not_mounted(spec)
+                    raise self._share_not_mounted(spec)  # noqa: TRY301 - recorded by except below
             except Exception as err:
                 self._share_errors[name] = _as_share_error(err)
                 await self.refresh()
@@ -525,6 +574,24 @@ class StorageController(CoreController):
             and self._is_visible(location, manages_all_sources)
         )
 
+    def get_overlapping_sources(
+        self, path: str, exclude: str | None = None, user: User | None = None
+    ) -> list[str]:
+        """
+        Return the sorted names of the enabled music sources that read files of a folder too.
+
+        That is every source whose folder is the same, contains it, or lies inside it.
+
+        :param path: An absolute path.
+        :param exclude: The instance id of a music source to leave out, such as the one being
+            reconfigured.
+        :param user: Only count the sources this user may use; None for every source.
+        """
+        sources = self._get_source_folders(exclude, user)
+        return sorted(
+            {*_sources_using(path, sources), *_sources_around(path, sources)}, key=str.casefold
+        )
+
     async def is_available(self, path: str) -> bool:
         """
         Return whether a folder can be used right now.
@@ -566,6 +633,44 @@ class StorageController(CoreController):
         ):
             self._request_remount(location)
         return False
+
+    async def get_unavailable_locations(self, path: str) -> list[str]:
+        """
+        Return the paths of the media locations below a folder that can not be used right now.
+
+        A folder reads the files of the locations below it, which look empty while they are gone.
+        A location counts until it is gone for good: one added in Music Assistant until it is
+        removed there, a share the mount backends list (such as one added in Home Assistant)
+        while they list it, and any other drive or share that was mounted since the start while
+        the folder it leaves behind is there.
+
+        :param path: An absolute path.
+        :raises ActionUnavailable: When a mount backend does not list its network shares.
+        """
+        path = os.path.normpath(path)
+        # a share of a mount backend counts also when it did not mount since the start
+        backend_paths = await self._get_backend_mount_paths()
+        media = {loc.path for loc in self._locations if loc.usage == StorageUsage.MEDIA}
+        # a discovered drive or share that went away is only remembered as a mountpoint
+        candidates = sorted(
+            candidate
+            for candidate in media | backend_paths | self._seen_mountpoints
+            if candidate != path and is_within(candidate, path)
+        )
+        await self._probe_outdated(candidates)
+        # the probes rebuilt the locations from the current mount table
+        media = {loc.path for loc in self._locations if loc.usage == StorageUsage.MEDIA}
+        unavailable: list[str] = []
+        for candidate in candidates:
+            if candidate in backend_paths and candidate not in media:
+                # the empty folder of a share that did not mount passes for an available folder
+                if not await asyncio.to_thread(_is_mountpoint, candidate):
+                    unavailable.append(candidate)
+            elif not await self.is_available(candidate) and (
+                candidate in media or await asyncio.to_thread(os.path.isdir, candidate)
+            ):
+                unavailable.append(candidate)
+        return unavailable
 
     async def list_folders(self, path: str, manages_all_sources: bool = True) -> list[str]:
         """
@@ -693,16 +798,21 @@ class StorageController(CoreController):
         sources = self._get_source_folders()
         for location in self._locations:
             location.used_by = _sources_using(location.path, sources)
+            if location.usage == StorageUsage.MEDIA:
+                location.read_by = _sources_around(location.path, sources)
 
     async def reconcile(self) -> None:
         """
         Mount the managed network shares that are not mounted, each through its own backend.
 
-        That includes a mount the backend has but reports as not working. A share that can not
-        be mounted stays a location that is not available and says why, until a reload or the
-        next start of the server mounts it. Never raises.
+        That includes a mount the backend has but reports as not working. The backends are
+        looked for again first when the backend of a share is not known. A share that can not
+        be mounted stays a location that is not available and says why, until a reload, the
+        next start of the server or a need for it (see is_available) mounts it. Never raises.
         """
         try:
+            if any(spec.backend not in self._mounters for spec in self._get_shares().values()):
+                await self._probe_backends()
             async with self._shares_lock:
                 shares = list(self._get_shares().values())
                 for backend in MountBackend:
@@ -774,7 +884,7 @@ class StorageController(CoreController):
 
     def _check_not_in_use(self, path: str) -> None:
         """
-        Raise when a music source reads its files from a location.
+        Raise when the folder of a music source is the location or lies inside it.
 
         :param path: The path of the location.
         """
@@ -947,7 +1057,9 @@ class StorageController(CoreController):
         ):
             return
         self._dir_sizes_requested = now
-        self.mass.create_task(self._update_dir_sizes(), task_id=DIR_SIZES_TASK_ID)
+        self._dir_sizes_task = self.mass.create_task(
+            self._update_dir_sizes(), task_id=DIR_SIZES_TASK_ID
+        )
 
     async def _update_dir_sizes(self) -> None:
         """Measure the data and cache directories and show the result on their rows."""
@@ -974,18 +1086,28 @@ class StorageController(CoreController):
         # anything else in the record, a leftover or a value that is no path, is ignored
         return [folder for folder in self._get_registered_folders() if folder in recorded]
 
-    def _get_source_folders(self) -> list[tuple[str, str]]:
+    def _get_source_folders(
+        self, exclude: str | None = None, user: User | None = None
+    ) -> list[tuple[str, str]]:
         """
         Return the name and folder of every enabled music source reading a folder of this server.
 
         Loaded or not: a source that failed to load, e.g. because its share is down, still
         reads from its folder.
+
+        :param exclude: The instance id of a music source to leave out.
+        :param user: Only return the sources this user may use; None for every source.
         """
         folders: list[tuple[str, str]] = []
         for instance_id, conf in self.mass.config.get(CONF_PROVIDERS, {}).items():
             if (
-                not conf.get("enabled", True)
+                instance_id == exclude
+                or not conf.get("enabled", True)
                 or conf.get("domain") not in FILESYSTEM_PROVIDER_DOMAINS
+                or (
+                    user is not None
+                    and not access_allows(source_access(self.mass, instance_id), user)
+                )
             ):
                 continue
             try:
@@ -995,7 +1117,7 @@ class StorageController(CoreController):
                     "Skipping music source %s, its folder can not be read", instance_id
                 )
                 continue
-            # the SMB and NFS sources mount their share themselves, and have no folder here
+            # a source whose folder was never stored reads none
             if isinstance(folder, str):
                 folders.append(
                     (conf.get("name") or conf.get("default_name") or instance_id, folder)
@@ -1007,9 +1129,14 @@ class StorageController(CoreController):
         await self._probe_backends()
         await self.reconcile()
 
-    async def _probe_backends(self) -> None:
-        """Find the mount backends this server can use."""
+    async def _probe_backends(self) -> set[MountBackend]:
+        """
+        Find the mount backends this server can use, after the probe that is running.
+
+        Returns the backends this probe found that were not available before.
+        """
         async with self._backends_lock:
+            available = set(self._mounters)
             mounters: dict[MountBackend, ShareMounter] = {}
             problems: dict[MountBackend, str] = {}
             candidates: list[tuple[MountBackend, Callable[[], Awaitable[ShareMounter]]]] = [
@@ -1034,6 +1161,7 @@ class StorageController(CoreController):
             ", ".join(mounters) or "nothing",
             ", ".join(f"{backend} ({problem})" for backend, problem in problems.items()),
         )
+        return set(mounters) - available
 
     async def _get_mounter(self, backend: MountBackend | None = None) -> ShareMounter | None:
         """
@@ -1043,9 +1171,7 @@ class StorageController(CoreController):
         """
         if (mounter := self._find_mounter(backend)) is not None:
             return mounter
-        available = set(self._mounters)
-        await self._probe_backends()
-        if set(self._mounters) - available:
+        if await self._probe_backends():
             # the shares of a backend that became available can be mounted now
             self.mass.create_task(self.reconcile(), task_id=RECONCILE_TASK_ID)
         return self._find_mounter(backend)
@@ -1085,7 +1211,7 @@ class StorageController(CoreController):
             return
         try:
             states = await mounter.get_states(specs)
-        except Exception as err:
+        except Exception as err:  # noqa: BLE001 - a failing backend must not stop the other backends
             self.logger.warning(
                 "Unable to check the network shares mounted by %s: %s", backend, err
             )
@@ -1117,7 +1243,7 @@ class StorageController(CoreController):
         operation = mounter.reload if state == ShareState.FAILED else mounter.add
         try:
             await operation(spec, self._get_password(spec))
-        except Exception as err:
+        except Exception as err:  # noqa: BLE001 - records any mount failure on the share, never raises
             self.logger.warning("Unable to mount network share %s: %s", spec.name, err)
             self._share_errors[spec.name] = _as_share_error(err)
             return False
@@ -1145,12 +1271,14 @@ class StorageController(CoreController):
         """
         Mount a managed share again when its backend has it missing or failed; never raises.
 
+        The backends are looked for again first when the backend of the share is not known.
+
         :param name: The name of the share.
         """
         try:
             async with self._shares_lock:
                 if (spec := self._get_shares().get(name)) is None or (
-                    mounter := self._mounters.get(spec.backend)
+                    mounter := await self._get_mounter(spec.backend)
                 ) is None:
                     return
                 state = (await mounter.get_states([spec]))[name]
@@ -1175,7 +1303,7 @@ class StorageController(CoreController):
                 try:
                     async with asyncio.timeout(SHARE_STATES_TIMEOUT):
                         states = await mounter.get_states(specs)
-                except Exception as err:
+                except Exception as err:  # noqa: BLE001 - a background remount must not kill the server
                     self.logger.debug(
                         "Unable to check the network shares mounted by %s: %s", backend, err
                     )
@@ -1185,6 +1313,25 @@ class StorageController(CoreController):
                         self._changed_shares.add(spec.name)
                     else:
                         self._changed_shares.discard(spec.name)
+
+    async def _get_backend_mount_paths(self) -> set[str]:
+        """
+        Return the paths of the network shares the mount backends have, working or not.
+
+        :raises ActionUnavailable: When a mount backend does not list its shares in time.
+        """
+        if self.mass.running_as_hass_addon:
+            # the Supervisor may not have answered yet when the server started
+            await self._get_mounter(MountBackend.SUPERVISOR)
+        paths: set[str] = set()
+        for backend, mounter in self._mounters.items():
+            try:
+                async with asyncio.timeout(SHARE_STATES_TIMEOUT):
+                    paths.update(await mounter.get_mount_paths())
+            except (TimeoutError, MusicAssistantError) as err:
+                msg = f"{backend} did not list its network shares: {str(err) or type(err).__name__}"
+                raise self._error(ActionUnavailable, msg, "shares_not_listed") from err
+        return paths
 
     async def _check_share(self, mounter: ShareMounter, spec: NetworkShareSpec) -> NetworkShareSpec:
         """
@@ -1294,7 +1441,7 @@ class StorageController(CoreController):
         """
         try:
             await mounter.remove(spec)
-        except Exception as err:
+        except Exception as err:  # noqa: BLE001 - cleanup after a failed mount must not raise
             self.logger.warning(
                 "Unable to remove the mount of network share %s: %s", spec.name, err
             )
@@ -1316,8 +1463,8 @@ class StorageController(CoreController):
             await operation(spec, self._get_password(spec))
             # the last probe of the path went to the settings that did not mount
             if not await self._is_share_mounted(spec):
-                raise self._share_not_mounted(spec)
-        except Exception as err:
+                raise self._share_not_mounted(spec)  # noqa: TRY301 - handled by except below
+        except Exception as err:  # noqa: BLE001 - restoring is best effort and must not raise
             self.logger.warning(
                 "Unable to mount network share %s with its previous settings: %s", spec.name, err
             )
@@ -1634,6 +1781,23 @@ def _sources_using(path: str, sources: list[tuple[str, str]]) -> list[str]:
     return sorted((name for name, folder in sources if is_within(folder, path)), key=str.casefold)
 
 
+def _sources_around(path: str, sources: list[tuple[str, str]]) -> list[str]:
+    """
+    Return the sorted names of the music sources whose folder contains a path, not being it.
+
+    :param path: The path of a location.
+    :param sources: The name and folder of each music source.
+    """
+    return sorted(
+        (
+            name
+            for name, folder in sources
+            if is_within(path, folder) and not is_within(folder, path)
+        ),
+        key=str.casefold,
+    )
+
+
 def _is_available(path: str, mountpoint: str | None) -> bool:
     """Return whether a folder is there, and its mount when it has one (blocking)."""
     if mountpoint is not None and not _is_mountpoint(mountpoint):
@@ -1650,10 +1814,10 @@ def _without_private_details(location: StorageLocation) -> StorageLocation:
     """
     Return a location as a caller that does not manage every music source may see it.
 
-    Without the music sources that use it, and without the connection details of a managed
-    network share.
+    Without the music sources that use or read it, and without the connection details of a
+    managed network share.
     """
-    location = replace(location, used_by=[])
+    location = replace(location, used_by=[], read_by=[])
     if location.share_name is None:
         return location
     # the error of a mount can name the server and the export

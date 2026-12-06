@@ -4,13 +4,20 @@ from __future__ import annotations
 
 # Configuration Keys
 CONF_CLIENT_ID = "client_id"
-CONF_REFRESH_TOKEN_DEPRECATED = "refresh_token"  # Legacy key for migration, will be removed
-CONF_REFRESH_TOKEN_GLOBAL = "refresh_token_global"  # Token authenticated with MA's client ID
-CONF_REFRESH_TOKEN_DEV = "refresh_token_dev"  # Token authenticated with user's custom client ID
+# Legacy key for migration, will be removed
+CONF_REFRESH_TOKEN_DEPRECATED = "refresh_token"  # noqa: S105 - config key
+# Token authenticated with MA's client ID
+CONF_REFRESH_TOKEN_GLOBAL = "refresh_token_global"  # noqa: S105 - config key
+# Token authenticated with user's custom client ID
+CONF_REFRESH_TOKEN_DEV = "refresh_token_dev"  # noqa: S105 - config key
 CONF_SYNC_PODCAST_PROGRESS = "sync_podcast_progress"
 CONF_SYNC_AUDIOBOOK_PROGRESS = "sync_audiobook_progress"
 CONF_LIBRESPOT_CREDENTIALS = "librespot_credentials"  # librespot's reusable stored credential
 CONF_ACCOUNT_ID = "account_id"  # Spotify user id this instance serves (one instance per account)
+# account details of the last successful login, so a load goes ahead while Spotify does not answer
+CONF_ACCOUNT_NAME = "account_name"
+CONF_ACCOUNT_COUNTRY = "account_country"
+CONF_AUDIOBOOKS_SUPPORTED = "audiobooks_supported"
 
 # Playback backend selection; configs predating the choice default to librespot
 CONF_PLAYBACK_BACKEND = "playback_backend"
@@ -34,6 +41,14 @@ CONF_AUDIO_QUALITY = "audio_quality"
 # Whether Spotify's own loudness normalization is used instead of MA's. Only
 # meaningful on the soloist backend: librespot hands over the untouched file.
 CONF_SPOTIFY_NORMALIZATION = "spotify_normalization"
+# Whether playback takes the account over from a device outside Music Assistant when no
+# other source can play the item. Only meaningful on the soloist backend: librespot
+# fetches each item on its own and never takes the account over.
+CONF_PLAYING_ELSEWHERE = "playing_elsewhere"
+PLAYING_ELSEWHERE_TAKE_OVER = "take_over"
+PLAYING_ELSEWHERE_LEAVE_PLAYING = "leave_playing"
+# seconds a playback start waits for Spotify to say where the account plays
+PLAYING_ELSEWHERE_TIMEOUT = 2
 # The playback session registers under this name, so it shows up as a device in
 # the user's Spotify apps for as long as Music Assistant is playing. Deliberately
 # not plain "Music Assistant": that is what the Spotify Connect provider calls
@@ -61,6 +76,13 @@ PAIRING_DEVICE_NAME = "Music Assistant Pairing"
 PAIRING_TIMEOUT = 300  # seconds the pairing step waits for the user to pick the device
 CHECK_AUTH_TIMEOUT = 30  # seconds
 CREDENTIALS_FILE = "credentials.json"
+# seconds a playlist search waits on the global session, leaving room for the fallback
+GLOBAL_SEARCH_TIMEOUT = 4
+# results per media type a search goes deep on the global session (every search without a
+# custom Client ID, and the playlist search with one): each page of 10 is a request on the
+# budget all installs without their own Client ID share (1 per 2 seconds), and it keeps the
+# playlist search within GLOBAL_SEARCH_TIMEOUT
+GLOBAL_SEARCH_LIMIT = 20
 
 # OAuth Settings
 SCOPE = [
@@ -86,3 +108,6 @@ SCOPE = [
 
 # Other Constants
 LIKED_SONGS_FAKE_PLAYLIST_ID_PREFIX = "liked_songs"
+
+# Item types requested from a playlist, so episodes come back as episode objects
+PLAYLIST_ITEM_TYPES = "track,episode"

@@ -17,6 +17,7 @@ from music_assistant.constants import (
 from music_assistant.controllers.streams.controller import StreamsController
 from music_assistant.controllers.tasks import TasksController
 from music_assistant.helpers.ffmpeg import LOGGER as FFMPEG_LOGGER
+from music_assistant.helpers.ffmpeg import check_ffmpeg_version
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Iterator
@@ -84,12 +85,13 @@ async def streams_controller(mass_minimal: MusicAssistant) -> AsyncGenerator[Str
     await mass_minimal.tasks.setup(await mass_minimal.config.get_core_config("tasks"))
     streams = StreamsController(mass_minimal)
     mass_minimal.streams = streams
-    # setup() overwrites the level of these process-global loggers with the controller
-    # level, so snapshot them and restore afterwards to keep a level a test raised out
-    # of unrelated tests
+    # setup() and a log level change overwrite the level of these process-global loggers,
+    # so snapshot them and restore afterwards to keep a level a test raised out of
+    # unrelated tests
     saved_levels = [
         (logger, logger.level)
         for logger in (
+            streams.logger,
             FFMPEG_LOGGER,
             streams.audio.logger,
             streams.logger.getChild("smart_fades_mixer"),
@@ -123,3 +125,19 @@ def streamserver_fallback(
 
     with patch.object(server, "setup", AsyncMock(side_effect=setup)) as setup_mock:
         yield setup_mock
+
+
+@pytest.fixture
+async def ffmpeg_version_checked() -> None:
+    """Check ffmpeg before an encode is started."""
+    await check_ffmpeg_version()
+
+
+@pytest.fixture
+def encoder_bypassed() -> Iterator[None]:
+    """Hand the item audio to the player as it comes, without an encoder in between."""
+    with patch(
+        "music_assistant.controllers.streams.controller.get_ffmpeg_stream",
+        side_effect=lambda audio_input, **_kwargs: audio_input,
+    ):
+        yield

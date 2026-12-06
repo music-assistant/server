@@ -8,7 +8,9 @@ https://docs.sonos.com/reference/cloud-queue-api
 
 from __future__ import annotations
 
+import logging
 from typing import TYPE_CHECKING, Any
+from urllib.parse import urlparse
 
 from aiohttp import web
 from music_assistant_models.errors import InvalidDataError
@@ -68,11 +70,8 @@ class SonosCloudQueue:
         path_parts = request.path.strip("/").split("/")
         if len(path_parts) != 4 or path_parts[0] != "sonos_queue":
             return web.Response(status=404)
-        player_id = path_parts[1]
-        if not (sonos_player := self.mass.players.get_player(player_id)):
+        if not (sonos_player := self._speaker_for(path_parts[1])):
             return web.Response(status=501)
-        if TYPE_CHECKING:
-            assert isinstance(sonos_player, SonosPlayer)
         endpoint = path_parts[3]
         if endpoint == "itemWindow":
             return await self._handle_sonos_queue_itemwindow(sonos_player, request)
@@ -100,6 +99,7 @@ class SonosCloudQueue:
         queue_version = player.cloud_queue_version
         wire_generation = player.cloud_queue_item_generation
         wire_center = request.query.get("itemId")
+        player.on_cloud_queue_read(request.query.get("reason"), wire_center)
         # built from the queue as it is right now: the speaker fetches on its own schedule and
         # plays out of what it cached, so only a live answer keeps a track added mid-playback
         # from being played over. The beginning/end flags must be honest - signalling
@@ -108,9 +108,10 @@ class SonosCloudQueue:
         unavailable: InvalidDataError | None = None
         try:
             window = await player.build_cloud_queue_window(
-                player.bare_item_id(wire_center) if wire_center else None,
+                wire_center or None,
                 max_previous=_requested_max(request.query.get("previousWindowSize")),
                 max_upcoming=_requested_max(request.query.get("upcomingWindowSize")),
+                generation=wire_generation,
             )
         except InvalidDataError as err:
             # the queue went away under us (a stop that never reached this speaker, so it keeps
@@ -126,7 +127,7 @@ class SonosCloudQueue:
             "queueVersion=%s -> %s begin=%s end=%s items=%s"
         )
         args: list[object] = [
-            player.player_id,
+            player.protocol_id,
             request.query.get("reason"),
             wire_center,
             request.query.get("previousWindowSize"),
@@ -150,7 +151,8 @@ class SonosCloudQueue:
             # label and Sonos never realises it changed.
             "queueVersion": str(queue_version),
             "items": [
-                self._parse_sonos_queue_item(player, x, wire_generation) for x in window.items
+                self._parse_sonos_queue_item(player, media, wire_id)
+                for media, wire_id in zip(window.items, window.wire_ids, strict=True)
             ],
         }
         return web.json_response(result)
@@ -166,7 +168,7 @@ class SonosCloudQueue:
         context_version = request.query.get("contextVersion") or "1"
         self.logger.debug(
             "Cloud queue version poll from %s: queueVersion=%s -> %s",
-            player.player_id,
+            player.protocol_id,
             request.query.get("queueVersion"),
             player.cloud_queue_version,
         )
@@ -210,7 +212,8 @@ class SonosCloudQueue:
                 "limitedSkips": True,
                 "canSkipToItem": True,  # unsure
                 "canSkipBack": True,
-                # seek needs to be disabled because we dont properly support range requests
+                # a seek asks for a part of the track, which only an item that is served
+                # in parts answers: such an item allows it in its own policies
                 "canSeek": False,
                 "canRepeat": False,  # handled by MA queue controller
                 "canRepeatOne": False,  # handled by MA queue controller
@@ -231,40 +234,39 @@ class SonosCloudQueue:
         json_body = await request.json()
         for item in json_body["items"]:
             if error := item.get("error"):
-                self._log_reported_playback_error(player, item, error)
+                self._handle_reported_playback_error(player, item, error)
                 continue
             if item["type"] != "update":
                 continue
             if "positionMillis" not in item:
                 continue
-            # only the current load's wire id (or a legacy bare id) may update the
+            # only a report on the playing item from the current load may update the
             # position: a report from before a same-track reload carries the old
-            # generation and its position, which the reload just seeked away from
-            if player.current_media and item["id"] in (
-                player.current_media.queue_item_id,
-                player.wire_item_id(player.current_media.queue_item_id),
-            ):
+            # generation and its position, which the reload just seeked away from.
+            # Neither does one of a speaker that took the session over, which counts what it
+            # played itself: the playback status of the speaker has its position
+            if player.reports_current_item(item["id"]) and not player.reports_own_play_time:
                 player.update_elapsed_time(item["positionMillis"] / 1000)
             break
         return web.Response(status=204)
 
     def _parse_sonos_queue_item(
-        self, player: SonosPlayer, media: PlayerMedia, wire_generation: int
+        self, player: SonosPlayer, media: PlayerMedia, wire_id: str
     ) -> dict[str, Any]:
         """Parse MusicAssistant PlayerMedia to a Sonos Media (queue) object."""
         # the speaker tracks its position within the audio we serve, which is
         # shorter than the media item when playback starts at a seek position
         duration = media.stream_duration or media.duration
-        return {
-            "id": player.wire_item_id(media.queue_item_id, wire_generation) or media.uri,
+        item: dict[str, Any] = {
+            "id": wire_id or media.uri,
             "track": {
                 "type": "track",
                 "mediaUrl": media.uri,
-                "contentType": get_mime_type(media.uri.split(".")[-1]),
+                "contentType": get_mime_type(urlparse(media.uri).path.rsplit(".", 1)[-1]),
                 "service": {"name": "Music Assistant", "id": "mass"},
                 "name": media.title,
                 "imageUrl": media.image_url,
-                "durationMillis": int(duration * 1000) if duration else 0,
+                "durationMillis": round(duration * 1000) if duration else 0,
                 "artist": {
                     "name": media.artist,
                 }
@@ -277,21 +279,42 @@ class SonosCloudQueue:
                 else None,
             },
         }
+        if player.is_served_in_parts(media.queue_item_id):
+            item["policies"] = {"canSeek": True}
+        return item
 
-    def _log_reported_playback_error(
+    def _speaker_for(self, path_id: str) -> SonosPlayer | None:
+        """
+        Return the speaker a cloud queue path is served for.
+
+        :param path_id: The id the path names: a speaker, or a group whose queue a speaker
+            has loaded.
+        """
+        return next(
+            (
+                speaker
+                for speaker in self.provider.protocols
+                if isinstance(speaker, SonosPlayer)
+                and path_id in (speaker.protocol_id, speaker.group_queue_id)
+            ),
+            None,
+        )
+
+    def _handle_reported_playback_error(
         self, player: SonosPlayer, item: dict[str, Any], error: dict[str, Any]
     ) -> None:
         """
-        Log a playback failure the speaker reported for one of its queue items.
+        Log a playback failure the speaker reported for one of its queue items and release it.
 
         :param player: The speaker that sent the report.
         :param item: The reported queue item the failure belongs to.
         :param error: The error object the speaker attached to it.
         """
         if error.get("type") == "http" and str(error.get("status")) == "404":
-            # our own stream server refused the item: a track the queue moved past or no
-            # longer holds, or one it failed to stream and logged there. The speaker tries
-            # each track it cached before reading the queue again, so these come in bursts
+            # our own stream server refused the item: a position past the end of the queue,
+            # a session the queue moved past or a track that failed to stream (logged there).
+            # The speaker tries each track it cached before reading the queue again, so
+            # these come in bursts
             self.logger.debug(
                 "Speaker %s was refused %s by the stream server",
                 player.display_name,
@@ -299,27 +322,34 @@ class SonosCloudQueue:
             )
             return
         report_id = item.get("reportId")
+        playing_on = item.get("type") == "update"
+        reported_before = False
         if report_id:
-            if report_id in player.reported_playback_errors:
+            # the speaker reports a failure in an update while it plays on in the item, and
+            # again under the same report id in its final report once it is done with it
+            if (report_id, playing_on) in player.reported_playback_errors:
                 return
-            player.reported_playback_errors.append(report_id)
+            reported_before = (report_id, not playing_on) in player.reported_playback_errors
+            player.reported_playback_errors.append((report_id, playing_on))
         wire_id = item.get("id", "")
         title = (
             player.current_media.title
-            if player.current_media
-            and wire_id
-            in (
-                player.current_media.queue_item_id,
-                player.wire_item_id(player.current_media.queue_item_id),
-            )
+            if player.current_media and player.reports_current_item(wire_id)
             else wire_id
         )
-        # nothing else tells us. Playback stops while Music Assistant still believes
-        # the track is playing
-        self.logger.warning(
-            "Speaker %s could not play %s and reported %s (%s)",
+        # nothing else tells us of a real failure. Playback stops while Music Assistant
+        # still believes the track is playing
+        self.logger.log(
+            logging.DEBUG
+            if reported_before
+            or player.lost_connection_to_item_in_parts(error.get("status"), wire_id)
+            else logging.WARNING,
+            "Speaker %s reported %s (%s) for %s",
             player.display_name,
-            title,
             error.get("status", "an unknown error"),
             error.get("type", "unknown"),
+            title,
         )
+        player.note_failure(error.get("status"), wire_id)
+        if wire_id:
+            player.release_failed_item(wire_id, playing_on=playing_on)

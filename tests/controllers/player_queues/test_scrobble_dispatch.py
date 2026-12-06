@@ -151,7 +151,11 @@ async def test_nothing_is_reported_while_the_server_is_closing() -> None:
 
 
 def test_the_event_and_the_hook_receive_the_same_report() -> None:
-    """A progress report reaches both the event bus and the scrobbler plugins."""
+    """
+    A progress report reaches the event bus, the scrobbler plugins and the streaming provider.
+
+    The play counts for the user who enqueued the item, not for the queue's owner.
+    """
     track = Track(
         item_id="1",
         provider="library",
@@ -172,21 +176,32 @@ def test_the_event_and_the_hook_receive_the_same_report() -> None:
         media_type=MediaType.TRACK,
         name="Track",
         extra_attributes={},
+        userid="user-1",
     )
     logger = MagicMock()
     logger.isEnabledFor.return_value = False
     tracker = SimpleNamespace(
         _queue_data={
             QUEUE_ID: SimpleNamespace(
-                userid="user-1", enqueued_media_items=[], credited_albums=set()
+                userid="owner-1",
+                enqueued_media_items=[],
+                credited_albums=set(),
+                served_item_ids={"qi-1": None},
             )
         },
         get_item=Mock(return_value=item),
         _apply_probed_duration=Mock(),
-        _should_mark_played=Mock(return_value=False),
+        _should_mark_played=Mock(return_value=True),
+        _is_user_initiated_play=Mock(return_value=True),
         _report_to_scrobblers=Mock(),
+        _report_to_streaming_provider=Mock(),
         logger=logger,
-        mass=SimpleNamespace(signal_event=Mock(), metadata=MagicMock()),
+        mass=SimpleNamespace(
+            signal_event=Mock(),
+            metadata=MagicMock(),
+            create_task=Mock(),
+            music=SimpleNamespace(mark_item_played=Mock()),
+        ),
     )
     queue = SimpleNamespace(queue_id=QUEUE_ID, display_name="Q", state=PlaybackState.PLAYING)
     state = CompareState(
@@ -215,5 +230,9 @@ def test_the_event_and_the_hook_receive_the_same_report() -> None:
     report = kwargs["data"]
     assert isinstance(report, MediaItemPlaybackProgressReport)
     assert report.userid == "user-1"
+    assert tracker.mass.music.mark_item_played.call_args.kwargs["userid"] == "user-1"
     assert report.player_id == QUEUE_ID
     tracker._report_to_scrobblers.assert_called_once_with(report)
+    tracker._report_to_streaming_provider.assert_called_once_with(
+        item, report, PlaybackState.PLAYING
+    )

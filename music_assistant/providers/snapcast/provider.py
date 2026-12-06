@@ -21,13 +21,14 @@ from snapcast.control.server import CONTROL_PORT, Snapserver
 from zeroconf import NonUniqueNameException
 from zeroconf.asyncio import AsyncServiceInfo
 
-from music_assistant.constants import CONF_ENABLED, CONF_LOG_LEVEL, VERBOSE_LOG_LEVEL
+from music_assistant.constants import CONF_LOG_LEVEL, VERBOSE_LOG_LEVEL
 from music_assistant.helpers.json import SerializableType
 from music_assistant.helpers.process import AsyncProcess, check_output
 from music_assistant.helpers.util import get_ip_pton
 from music_assistant.models.player_provider import PlayerProvider
 from music_assistant.providers.snapcast.constants import (
     CONF_CATEGORY_BUILT_IN,
+    CONF_EXTERNAL_SERVER_BUFFER_SIZE,
     CONF_HELP_LINK,
     CONF_SERVER_BUFFER_SIZE,
     CONF_SERVER_CHUNK_MS,
@@ -58,7 +59,6 @@ from music_assistant.providers.snapcast.constants import (
 )
 from music_assistant.providers.snapcast.ma_stream import SnapcastMAStream
 from music_assistant.providers.snapcast.player import SnapCastPlayer
-from music_assistant.providers.universal_group.constants import UGP_PREFIX
 
 if TYPE_CHECKING:
     from music_assistant_models.config_entries import ProviderConfig
@@ -103,6 +103,17 @@ class SnapCastProvider(PlayerProvider):
     def stream_audio_format(self) -> AudioFormat:
         """Return the configured PCM format for Music Assistant Snapcast TCP sources."""
         return getattr(self, "_snapcast_stream_format", DEFAULT_SNAPCAST_FORMAT)
+
+    @property
+    def transport_codec(self) -> str | None:
+        """
+        Return the codec the built-in Snapserver sends to its clients.
+
+        None when an external Snapserver is used: its codec is not set by Music Assistant.
+        """
+        if not self._use_builtin_server:
+            return None
+        return str(self._snapcast_server_transport_codec)
 
     @property
     def queue_control_available(self) -> bool:
@@ -224,6 +235,16 @@ class SnapCastProvider(PlayerProvider):
                 advanced=local_snapserver_present,
             ),
             ConfigEntry(
+                key=CONF_EXTERNAL_SERVER_BUFFER_SIZE,
+                type=ConfigEntryType.INTEGER,
+                range=(20, 6000),
+                default_value=1000,
+                required=False,
+                depends_on=CONF_USE_EXTERNAL_SERVER,
+                advanced=True,
+                help_link=CONF_HELP_LINK,
+            ),
+            ConfigEntry(
                 key=CONF_STREAM_IDLE_THRESHOLD,
                 type=ConfigEntryType.INTEGER,
                 default_value=DEFAULT_SNAPSTREAM_IDLE_THRESHOLD,
@@ -283,6 +304,9 @@ class SnapCastProvider(PlayerProvider):
             self._snapcast_server_control_port = int(
                 str(self.config.get_value(CONF_SERVER_CONTROL_PORT))
             )
+            self._snapcast_server_buffer_size = cast(
+                "int", self.config.get_value(CONF_EXTERNAL_SERVER_BUFFER_SIZE)
+            )
         self._snapcast_stream_idle_threshold = self.config.get_value(CONF_STREAM_IDLE_THRESHOLD)
         # Higher rates / 24-bit are only supported with an external Snapserver for now.
         # The built-in server always stays at the default 48 kHz / 16-bit format.
@@ -331,11 +355,17 @@ class SnapCastProvider(PlayerProvider):
         if f"values/{CONF_LOG_LEVEL}" in changed_keys:
             self._set_snapcast_log_level()
 
-    async def loaded_in_mass(self) -> None:
-        """Call after the provider has been loaded."""
-        await super().loaded_in_mass()
-        # initial load of players
-        self._handle_update()
+    async def discover_players(self) -> None:
+        """Attach the clients of the snapserver that have no attached protocol."""
+        for snap_client in self._snapserver.clients:
+            if not snap_client.identifier:
+                continue
+            protocol_id = self._generate_and_register_id(snap_client.identifier)
+            if self.get_protocol(protocol_id) is None and (
+                player := self._handle_player_init(snap_client)
+            ):
+                snap_client.set_callback(player._handle_player_update)
+        self._update_group_callbacks()
 
     async def unload(self, is_removed: bool = False) -> None:
         """Handle close/cleanup of the provider."""
@@ -344,7 +374,7 @@ class SnapCastProvider(PlayerProvider):
         for snap_client in self._snapserver.clients:
             if not (player_id := self._get_ma_id(snap_client.identifier)):
                 continue
-            if not (player := self.mass.players.get_player(player_id, raise_unavailable=False)):
+            if not (player := self.get_protocol(player_id)):
                 continue
             if player.playback_state != PlaybackState.PLAYING:
                 continue
@@ -393,6 +423,324 @@ class SnapCastProvider(PlayerProvider):
                 self._snapserver.synchronize(status)
         except Exception:
             self.logger.debug("Snapserver status refresh failed", exc_info=True)
+
+    def poke_group_members(self, snap_group: SnapgroupProto) -> None:
+        """Process Snapcast group callback."""
+        for snap_client_id in snap_group.clients:
+            if ma_player := self.get_snap_player(client_id=snap_client_id):
+                ma_player.poke_player_update()
+
+    async def remove_client(self, player_id: str) -> None:
+        """
+        Remove the client of a player from the snapserver.
+
+        :param player_id: ID of the protocol of the client.
+        """
+        success, error_msg = await self._snapserver.delete_client(
+            self._get_snapclient_id(player_id)
+        )
+        if success:
+            self.logger.debug("Snapclient removed %s", player_id)
+        else:
+            self.logger.warning("Unable to remove snapclient %s: %s", player_id, error_msg)
+
+    async def ensure_player_owned_group(
+        self, ma_player_id: str, set_stream_id: str | None = None
+    ) -> SnapgroupProto | None:
+        """
+        Ensure a Snapcast group is owned by the given player.
+
+        This method guarantees that the returned Snapcast group is *owned* by the
+        specified Music Assistant player, meaning the group name equals the
+        player's ID and the player is the group leader.
+
+        Behavior:
+        - If the player is already the leader of its current group, that group is
+        returned unchanged.
+        - If the player is a member of another group (but not the leader), the
+        player is removed from that group, which causes Snapcast to create a new
+        single-client group for the player.
+        - The resulting group is renamed to the player's ID.
+
+        If `set_stream_id` is provided and a new group is created, the group's
+        stream is updated accordingly.
+
+        Args:
+            ma_player_id: Music Assistant player ID.
+            set_stream_id: Optional Snapcast stream ID to assign to the player's group.
+
+        Returns:
+            The Snapcast group owned by the player, or ``None`` if the player is not
+            currently part of any group.
+        """
+        player_client = self.get_snap_client(player_id=ma_player_id)
+        if player_client is None:
+            return None
+
+        curr_group = player_client.group
+
+        if curr_group is None:
+            return None
+
+        if curr_group.name == ma_player_id:
+            return curr_group
+
+        group_members = list(curr_group.clients)
+        if len(group_members) > 1 and curr_group.name:
+            # player is member of other player group, remove it, which results in a new group
+            group_members.remove(player_client.identifier)
+            res = await self._snapserver.group_clients(curr_group.identifier, group_members)
+            if not (isinstance(res, dict) and "server" in res):
+                raise RuntimeError("Couldn't remove client from group")
+            self._snapserver.synchronize(res)
+            curr_group = player_client.group
+            if curr_group is None:
+                return None
+            if set_stream_id:
+                await curr_group.set_stream(set_stream_id)
+
+        await curr_group.set_name(ma_player_id)
+        return curr_group
+
+    async def isolate_player_to_dedicated_group(
+        self,
+        target_player_id: str,
+        target_stream_id: str | None = None,
+        others_stream_id: str | None = "default",
+    ) -> None:
+        """
+        Isolate a player into a dedicated Snapcast group.
+
+        Ensures that the target player ends up in a group where it is the sole
+        member and group leader.
+
+        Behavior:
+        - The target player is first ensured to own its group.
+        - All other members of that group are removed.
+        - Each removed player is placed into its own dedicated group.
+        - Removed players' groups are optionally assigned `others_stream_id`.
+        - The target group is optionally assigned `target_stream_id`.
+
+        Callbacks for affected clients and groups are temporarily disabled during
+        the operation to avoid intermediate state updates.
+
+        Args:
+            target_player_id: Music Assistant player ID to isolate.
+            target_stream_id: Optional stream ID to assign to the target player's group.
+            others_stream_id: Stream ID assigned to newly created groups for removed players.
+        """
+        this_client_id = self._get_snapclient_id(target_player_id)
+        target_group = await self.ensure_player_owned_group(
+            target_player_id, set_stream_id=target_stream_id
+        )
+
+        if target_group is None:
+            return
+
+        target_group.set_callback(None)
+        group_members = list(target_group.clients)
+        group_members.remove(this_client_id)
+        for client_id in group_members:
+            client = self._snapserver.client(client_id)
+            client.set_callback(None)
+        if group_members:
+            res = await self._snapserver.group_clients(target_group.identifier, [this_client_id])
+            if not (isinstance(res, dict) and "server" in res):
+                raise RuntimeError("Couldn't remove client from group")
+            self._snapserver.synchronize(res)
+            for client_id in group_members:
+                if (ma_player_id := self._get_ma_id(client_id)) is None:
+                    continue
+                if ma_player := cast("SnapCastPlayer", self.get_protocol(ma_player_id)):
+                    client = self._snapserver.client(client_id)
+                    if client is not None:
+                        if client.group is not None:
+                            await client.group.set_name(ma_player_id)
+                            if others_stream_id:
+                                await client.group.set_stream(others_stream_id)
+                        client.set_callback(ma_player._handle_player_update)
+
+        if target_stream_id is not None:
+            await target_group.set_stream(target_stream_id)
+
+    async def get_snapcast_media_stream(
+        self,
+        media: PlayerMedia,
+        filter_settings_owner: str | None = None,
+        existing_only: bool = False,
+    ) -> SnapcastMAStream | None:
+        """
+        Get or create a Snapcast Music Assistant stream for the given media.
+
+        Determines a deterministic Snapcast stream name based on the media type
+        and source, and either returns an existing stream or creates a new one.
+
+        Behavior:
+        - Announcement and generic media streams use a hashed name.
+        - Plugin and queue-backed sources reuse a stable stream name.
+        - Queue-backed streams may persist across playback sessions.
+        - If `existing_only` is True, no new stream will be created.
+
+        Newly created streams are registered with the Snapcast server and fully
+        set up before being returned.
+
+        Args:
+            media: Media item to stream.
+            filter_settings_owner: Optional player/entity ID used to resolve DSP filters.
+            existing_only: If True, only return an existing stream.
+
+        Returns:
+            A ``SnapcastMAStream`` instance, or ``None`` if no stream exists and
+            `existing_only` is True.
+        """
+        stream_name: str = ""
+        name_suffix: str = ""
+        queue_id: str | None = None
+        source_id: str | None = None
+        destroy_on_stop = True
+
+        if media.media_type == MediaType.ANNOUNCEMENT:
+            stream_name += hashlib.md5(media.uri.encode()).hexdigest()[:6]
+            name_suffix = MASS_ANNOUNCEMENT_POSTFIX
+        elif media.media_type == MediaType.AUDIO_SOURCE and media.source_id:
+            # AudioSource queue items: scope the stream to the queue (media.source_id).
+            # Append a short hash of the queue_item_id so a queue rapidly
+            # re-selecting the same source (AudioSource A → track → AudioSource A
+            # again) cannot collide with a half-torn-down stream of the same
+            # name (destroy_on_stop is async; the create lookup can run before
+            # the delete completes). queue_item_id is fresh per play_media so
+            # this gives us a unique key per selection.
+            uniq = (
+                hashlib.md5(media.queue_item_id.encode()).hexdigest()[:6]
+                if media.queue_item_id
+                else ""
+            )
+            stream_name += f"{media.source_id}_{uniq}" if uniq else media.source_id
+            source_id = media.source_id
+        elif media.source_id and await self._is_shared_group_stream(media):
+            stream_name += media.source_id
+        elif media.source_id and media.queue_item_id:
+            stream_name += media.source_id
+            queue_id = media.source_id
+            source_id = media.source_id
+            destroy_on_stop = False
+        else:
+            stream_name += hashlib.md5(media.uri.encode()).hexdigest()[:6]
+
+        stream_name = create_safe_string(stream_name, lowercase=False)
+        stream_name = f"{MASS_STREAM_PREFIX}{stream_name}{name_suffix}"
+        async with self._snapcast_ma_streams_lock:
+            if not (stream := self._snapcast_ma_streams.get(stream_name)):
+                if existing_only:
+                    return None
+
+                stream = SnapcastMAStream(
+                    provider=self,
+                    media=media,
+                    stream_name=stream_name,
+                    filter_settings_owner=filter_settings_owner,
+                    source_id=source_id,
+                    use_cntrl_script=bool(queue_id) and self.queue_control_available,
+                    destroy_on_stop=destroy_on_stop,
+                )
+                self._snapcast_ma_streams[stream_name] = stream
+            else:
+                stream.update_media(media)
+        await stream.setup()
+        return stream
+
+    def get_snap_ma_stream(self, stream_name: str) -> SnapcastMAStream | None:
+        """
+        Return an existing Music Assistant Snapcast stream by name.
+
+        Args:
+            stream_name: Snapcast stream name.
+
+        Returns:
+            The corresponding ``SnapcastMAStream`` instance, or ``None`` if not found.
+        """
+        return self._snapcast_ma_streams.get(stream_name)
+
+    async def delete_ma_stream(self, stream_name: str) -> None:
+        """
+        Remove and destroy a Music Assistant Snapcast stream.
+
+        The stream is removed from internal tracking and its resources are
+        destroyed asynchronously. Errors during destruction are logged but
+        otherwise ignored.
+
+        Args:
+            stream_name: Snapcast stream name to delete.
+        """
+        async with self._snapcast_ma_streams_lock:
+            stream = self._snapcast_ma_streams.pop(stream_name, None)
+
+        if not stream:
+            return
+
+        try:
+            await stream.destroy()
+        except Exception:
+            self.logger.exception("Failed to destroy stream session %s", stream_name)
+
+    def update_stream_usage(self) -> None:
+        """
+        Update usage state for all tracked Snapcast streams.
+
+        Marks streams as "in use" if they are currently assigned to any Snapcast
+        group, and schedules unused streams for delayed shutdown.
+
+        This method should be called whenever group or stream assignments change
+        on the Snapcast server.
+        """
+        unused_streams = set(self._snapcast_ma_streams.keys())
+        for grp in self._snapserver.groups:
+            stream_id = grp.stream
+            if stream_id in self._snapcast_ma_streams:
+                ma_stream = self._snapcast_ma_streams[stream_id]
+                ma_stream.set_in_use(True)
+                unused_streams.discard(stream_id)
+
+            if not unused_streams:
+                break
+
+        for stream_id in unused_streams:
+            self._snapcast_ma_streams[stream_id].set_in_use(False)
+
+    def get_snap_client(
+        self, *, client_id: str | None = None, player_id: str | None = None
+    ) -> SnapclientProto | None:
+        """Return the snapclient for either given client_id or player_id."""
+        if player_id is not None:
+            if client_id is not None and client_id != self._get_snapclient_id(client_id):
+                raise ValueError("provided client_id and player_id do not match")
+            client_id = self._get_snapclient_id(player_id)
+
+        if client_id:
+            with suppress(KeyError):
+                return self._snapserver.client(client_id)
+
+        return None
+
+    def get_snap_player(
+        self, *, client_id: str | None = None, player_id: str | None = None
+    ) -> SnapCastPlayer | None:
+        """Return the MA SnapCastPlayer for either given client_id or player_id."""
+        if client_id is not None:
+            if (mapped_id := self._get_ma_id(client_id)) is None:
+                return None
+            if player_id is not None and player_id != mapped_id:
+                raise ValueError("provided client_id and player_id do not match")
+            player_id = mapped_id
+
+        if player_id is None:
+            return None
+
+        if ma_player := self.get_protocol(player_id):
+            assert isinstance(ma_player, SnapCastPlayer)  # for type checking
+            return ma_player
+
+        return None
 
     async def _start_builtin_server(self) -> None:
         """Start the built-in Snapserver."""
@@ -541,9 +889,8 @@ class SnapCastProvider(PlayerProvider):
                 # Make sure to close socket servers before
                 # shutting down the snapcast server.
                 #
-                # The snapserver doesn't always cleanup the control script processes
-                # properly. We do it explicitly when closing a socket server.
-                # Should be fixed on the server side, though.
+                # Snapserver versions older than 0.35 don't always cleanup the control
+                # script processes properly. We do it explicitly when closing a socket server.
                 for stream_name in list(self._snapcast_ma_streams):
                     await self.delete_ma_stream(stream_name)
                 self._snapcast_ma_streams.clear()
@@ -557,7 +904,7 @@ class SnapCastProvider(PlayerProvider):
                 self._controlscript_available = False
 
     def _get_ma_id(self, snap_client_id: str) -> str | None:
-        """Return the MA player id for the given snapclient id, or None if not registered."""
+        """Return the MA protocol id for the given snapclient id, or None if not known."""
         return self._ids_map.inverse.get(snap_client_id)
 
     def _get_snapclient_id(self, player_id: str) -> str:
@@ -575,25 +922,23 @@ class SnapCastProvider(PlayerProvider):
         return search_dict[snap_client_id]
 
     def _handle_player_init(self, snap_client: SnapclientProto) -> SnapCastPlayer | None:
-        """Process Snapcast add to Player controller."""
-        player_id = self._generate_and_register_id(snap_client.identifier)
-        if not self.mass.config.get_raw_player_config_value(player_id, CONF_ENABLED, True):
-            self.logger.debug("Ignoring disabled snapcast player: %s", player_id)
+        """Register the protocol of a snapclient."""
+        protocol_id = self._generate_and_register_id(snap_client.identifier)
+        if not self.mass.players.wants_protocol(protocol_id):
+            self.logger.debug("Ignoring disabled snapcast player: %s", protocol_id)
             return None
-        player = self.mass.players.get_player(player_id, raise_unavailable=False)
+        player = self.get_protocol(protocol_id)
         if not player:
-            snap_client = self._snapserver.client(self._get_snapclient_id(player_id))
+            snap_client = self._snapserver.client(self._get_snapclient_id(protocol_id))
             player = SnapCastPlayer(
                 provider=self,
-                player_id=player_id,
+                protocol_id=protocol_id,
                 snap_client=snap_client,
             )
             player.setup()
         else:
             player = cast("SnapCastPlayer", player)  # for type checking
-        asyncio.run_coroutine_threadsafe(
-            self.mass.players.register_or_update(player), loop=self.mass.loop
-        )
+        asyncio.run_coroutine_threadsafe(self.mass.players.register(player), loop=self.mass.loop)
         return player
 
     def _handle_update(self) -> None:
@@ -610,12 +955,6 @@ class SnapCastProvider(PlayerProvider):
             if player := self.get_snap_player(client_id=snap_client.identifier):
                 snap_client.set_callback(player._handle_player_update)
         self._update_group_callbacks()
-
-    def poke_group_members(self, snap_group: SnapgroupProto) -> None:
-        """Process Snapcast group callback."""
-        for snap_client_id in snap_group.clients:
-            if ma_player := self.get_snap_player(client_id=snap_client_id):
-                ma_player.poke_player_update()
 
     def _handle_disconnect(self, exc: Exception) -> None:
         """Handle disconnect callback from snapserver."""
@@ -638,319 +977,11 @@ class SnapCastProvider(PlayerProvider):
             task_id=f"load_provider_{self.instance_id}",
         )
 
-    async def remove_player(self, player_id: str) -> None:
-        """Remove the client from the snapserver when it is deleted."""
-        success, error_msg = await self._snapserver.delete_client(
-            self._get_snapclient_id(player_id)
-        )
-        if success:
-            self.logger.debug("Snapclient removed %s", player_id)
-        else:
-            self.logger.warning("Unable to remove snapclient %s: %s", player_id, error_msg)
-
     def _update_group_callbacks(self, poke: bool = False) -> None:
         for grp in self._snapserver.groups:
             grp.set_callback(self.poke_group_members)
             if poke:
                 self.poke_group_members(grp)
-
-    async def ensure_player_owned_group(
-        self, ma_player_id: str, set_stream_id: str | None = None
-    ) -> SnapgroupProto | None:
-        """
-        Ensure a Snapcast group is owned by the given player.
-
-        This method guarantees that the returned Snapcast group is *owned* by the
-        specified Music Assistant player, meaning the group name equals the
-        player's ID and the player is the group leader.
-
-        Behavior:
-        - If the player is already the leader of its current group, that group is
-        returned unchanged.
-        - If the player is a member of another group (but not the leader), the
-        player is removed from that group, which causes Snapcast to create a new
-        single-client group for the player.
-        - The resulting group is renamed to the player's ID.
-
-        If `set_stream_id` is provided and a new group is created, the group's
-        stream is updated accordingly.
-
-        Args:
-            ma_player_id: Music Assistant player ID.
-            set_stream_id: Optional Snapcast stream ID to assign to the player's group.
-
-        Returns:
-            The Snapcast group owned by the player, or ``None`` if the player is not
-            currently part of any group.
-        """
-        player_client = self.get_snap_client(player_id=ma_player_id)
-        if player_client is None:
-            return None
-
-        curr_group = player_client.group
-
-        if curr_group is None:
-            return None
-
-        if curr_group.name == ma_player_id:
-            return curr_group
-
-        group_members = list(curr_group.clients)
-        if len(group_members) > 1 and curr_group.name:
-            # player is member of other player group, remove it, which results in a new group
-            group_members.remove(player_client.identifier)
-            res = await self._snapserver.group_clients(curr_group.identifier, group_members)
-            if not (isinstance(res, dict) and "server" in res):
-                raise RuntimeError("Couldn't remove client from group")
-            self._snapserver.synchronize(res)
-            curr_group = player_client.group
-            if curr_group is None:
-                return None
-            if set_stream_id:
-                await curr_group.set_stream(set_stream_id)
-
-        await curr_group.set_name(ma_player_id)
-        return curr_group
-
-    async def isolate_player_to_dedicated_group(
-        self,
-        target_player_id: str,
-        target_stream_id: str | None = None,
-        others_stream_id: str | None = "default",
-    ) -> None:
-        """
-        Isolate a player into a dedicated Snapcast group.
-
-        Ensures that the target player ends up in a group where it is the sole
-        member and group leader.
-
-        Behavior:
-        - The target player is first ensured to own its group.
-        - All other members of that group are removed.
-        - Each removed player is placed into its own dedicated group.
-        - Removed players' groups are optionally assigned `others_stream_id`.
-        - The target group is optionally assigned `target_stream_id`.
-
-        Callbacks for affected clients and groups are temporarily disabled during
-        the operation to avoid intermediate state updates.
-
-        Args:
-            target_player_id: Music Assistant player ID to isolate.
-            target_stream_id: Optional stream ID to assign to the target player's group.
-            others_stream_id: Stream ID assigned to newly created groups for removed players.
-        """
-        this_client_id = self._get_snapclient_id(target_player_id)
-        target_group = await self.ensure_player_owned_group(
-            target_player_id, set_stream_id=target_stream_id
-        )
-
-        if target_group is None:
-            return
-
-        target_group.set_callback(None)
-        group_members = list(target_group.clients)
-        group_members.remove(this_client_id)
-        for client_id in group_members:
-            client = self._snapserver.client(client_id)
-            client.set_callback(None)
-        if group_members:
-            res = await self._snapserver.group_clients(target_group.identifier, [this_client_id])
-            if not (isinstance(res, dict) and "server" in res):
-                raise RuntimeError("Couldn't remove client from group")
-            self._snapserver.synchronize(res)
-            for client_id in group_members:
-                if (ma_player_id := self._get_ma_id(client_id)) is None:
-                    continue
-                if ma_player := cast("SnapCastPlayer", self.mass.players.get_player(ma_player_id)):
-                    client = self._snapserver.client(client_id)
-                    if client is not None:
-                        if client.group is not None:
-                            await client.group.set_name(ma_player_id)
-                            if others_stream_id:
-                                await client.group.set_stream(others_stream_id)
-                        client.set_callback(ma_player._handle_player_update)
-
-        if target_stream_id is not None:
-            await target_group.set_stream(target_stream_id)
-
-    async def get_snapcast_media_stream(
-        self,
-        media: PlayerMedia,
-        filter_settings_owner: str | None = None,
-        existing_only: bool = False,
-    ) -> SnapcastMAStream | None:
-        """
-        Get or create a Snapcast Music Assistant stream for the given media.
-
-        Determines a deterministic Snapcast stream name based on the media type
-        and source, and either returns an existing stream or creates a new one.
-
-        Behavior:
-        - Announcement and generic media streams use a hashed name.
-        - Plugin and queue-backed sources reuse a stable stream name.
-        - Queue-backed streams may persist across playback sessions.
-        - If `existing_only` is True, no new stream will be created.
-
-        Newly created streams are registered with the Snapcast server and fully
-        set up before being returned.
-
-        Args:
-            media: Media item to stream.
-            filter_settings_owner: Optional player/entity ID used to resolve DSP filters.
-            existing_only: If True, only return an existing stream.
-
-        Returns:
-            A ``SnapcastMAStream`` instance, or ``None`` if no stream exists and
-            `existing_only` is True.
-        """
-        stream_name: str = ""
-        name_suffix: str = ""
-        queue_id: str | None = None
-        source_id: str | None = None
-        destroy_on_stop = True
-
-        if media.media_type == MediaType.ANNOUNCEMENT:
-            stream_name += hashlib.md5(media.uri.encode()).hexdigest()[:6]
-            name_suffix = MASS_ANNOUNCEMENT_POSTFIX
-        elif media.media_type == MediaType.AUDIO_SOURCE and media.source_id:
-            # AudioSource queue items: scope the stream to the queue (media.source_id).
-            # Append a short hash of the queue_item_id so a queue rapidly
-            # re-selecting the same source (AudioSource A → track → AudioSource A
-            # again) cannot collide with a half-torn-down stream of the same
-            # name (destroy_on_stop is async; the create lookup can run before
-            # the delete completes). queue_item_id is fresh per play_media so
-            # this gives us a unique key per selection.
-            uniq = (
-                hashlib.md5(media.queue_item_id.encode()).hexdigest()[:6]
-                if media.queue_item_id
-                else ""
-            )
-            stream_name += f"{media.source_id}_{uniq}" if uniq else media.source_id
-            source_id = media.source_id
-        elif media.source_id and media.source_id.startswith(UGP_PREFIX):
-            stream_name += media.source_id
-        elif media.source_id and media.queue_item_id:
-            stream_name += media.source_id
-            queue_id = media.source_id
-            source_id = media.source_id
-            destroy_on_stop = False
-        else:
-            stream_name += hashlib.md5(media.uri.encode()).hexdigest()[:6]
-
-        stream_name = create_safe_string(stream_name, lowercase=False)
-        stream_name = f"{MASS_STREAM_PREFIX}{stream_name}{name_suffix}"
-        async with self._snapcast_ma_streams_lock:
-            if not (stream := self._snapcast_ma_streams.get(stream_name)):
-                if existing_only:
-                    return None
-
-                stream = SnapcastMAStream(
-                    provider=self,
-                    media=media,
-                    stream_name=stream_name,
-                    filter_settings_owner=filter_settings_owner,
-                    source_id=source_id,
-                    use_cntrl_script=bool(queue_id) and self.queue_control_available,
-                    destroy_on_stop=destroy_on_stop,
-                )
-                self._snapcast_ma_streams[stream_name] = stream
-            else:
-                stream.update_media(media)
-        await stream.setup()
-        return stream
-
-    def get_snap_ma_stream(self, stream_name: str) -> SnapcastMAStream | None:
-        """
-        Return an existing Music Assistant Snapcast stream by name.
-
-        Args:
-            stream_name: Snapcast stream name.
-
-        Returns:
-            The corresponding ``SnapcastMAStream`` instance, or ``None`` if not found.
-        """
-        return self._snapcast_ma_streams.get(stream_name)
-
-    async def delete_ma_stream(self, stream_name: str) -> None:
-        """
-        Remove and destroy a Music Assistant Snapcast stream.
-
-        The stream is removed from internal tracking and its resources are
-        destroyed asynchronously. Errors during destruction are logged but
-        otherwise ignored.
-
-        Args:
-            stream_name: Snapcast stream name to delete.
-        """
-        async with self._snapcast_ma_streams_lock:
-            stream = self._snapcast_ma_streams.pop(stream_name, None)
-
-        if not stream:
-            return
-
-        try:
-            await stream.destroy()
-        except Exception:
-            self.logger.exception("Failed to destroy stream session %s", stream_name)
-
-    def update_stream_usage(self) -> None:
-        """
-        Update usage state for all tracked Snapcast streams.
-
-        Marks streams as "in use" if they are currently assigned to any Snapcast
-        group, and schedules unused streams for delayed shutdown.
-
-        This method should be called whenever group or stream assignments change
-        on the Snapcast server.
-        """
-        unused_streams = set(self._snapcast_ma_streams.keys())
-        for grp in self._snapserver.groups:
-            stream_id = grp.stream
-            if stream_id in self._snapcast_ma_streams:
-                ma_stream = self._snapcast_ma_streams[stream_id]
-                ma_stream.set_in_use(True)
-                unused_streams.discard(stream_id)
-
-            if not unused_streams:
-                break
-
-        for stream_id in unused_streams:
-            self._snapcast_ma_streams[stream_id].set_in_use(False)
-
-    def get_snap_client(
-        self, *, client_id: str | None = None, player_id: str | None = None
-    ) -> SnapclientProto | None:
-        """Return the snapclient for either given client_id or player_id."""
-        if player_id is not None:
-            if client_id is not None and client_id != self._get_snapclient_id(client_id):
-                raise ValueError("provided client_id and player_id do not match")
-            client_id = self._get_snapclient_id(player_id)
-
-        if client_id:
-            with suppress(KeyError):
-                return self._snapserver.client(client_id)
-
-        return None
-
-    def get_snap_player(
-        self, *, client_id: str | None = None, player_id: str | None = None
-    ) -> SnapCastPlayer | None:
-        """Return the MA SnapCastPlayer for either given client_id or player_id."""
-        if client_id is not None:
-            if (mapped_id := self._get_ma_id(client_id)) is None:
-                return None
-            if player_id is not None and player_id != mapped_id:
-                raise ValueError("provided client_id and player_id do not match")
-            player_id = mapped_id
-
-        if player_id is None:
-            return None
-
-        if ma_player := self.mass.players.get_player(player_id):
-            assert isinstance(ma_player, SnapCastPlayer)  # for type checking
-            return ma_player
-
-        return None
 
     def _set_snapcast_log_level(self) -> None:
         """Align snapcast's log level with the provider's log level."""
@@ -960,3 +991,15 @@ class SnapCastProvider(PlayerProvider):
             logging.getLogger("snapcast").setLevel(logging.DEBUG)
         else:
             logging.getLogger("snapcast").setLevel(self.logger.level + 10)
+
+    async def _is_shared_group_stream(self, media: PlayerMedia) -> bool:
+        """Return whether media is the one stream a group renders for all of its members."""
+        if not media.source_id or not (group := self.mass.players.get_player(media.source_id)):
+            return False
+        if (protocol := group.own_protocol) is None:
+            return False
+        if (shared_stream := protocol.get_shared_stream(media, self.stream_audio_format)) is None:
+            return False
+        # only asked to tell the media apart: the snapcast stream fetches the audio itself
+        await shared_stream.aclose()
+        return True

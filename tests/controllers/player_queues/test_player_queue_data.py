@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 import pytest
 from music_assistant_models.enums import AlbumType, RepeatMode
 from music_assistant_models.media_items import (
@@ -12,8 +14,9 @@ from music_assistant_models.media_items import (
     Track,
 )
 from music_assistant_models.player_queue import PlayerQueue
-from music_assistant_models.queue_item import QueueItem
+from music_assistant_models.queue_item import QueueItem, QueueItemOrigin
 
+from music_assistant.controllers.player_queues import PlayerQueuesController
 from music_assistant.controllers.player_queues.constants import CACHE_FORMAT_VERSION
 from music_assistant.controllers.player_queues.state import PlayerQueueData
 
@@ -83,7 +86,7 @@ def _data_with_dynamic_source() -> PlayerQueueData:
         items=[QueueItem.from_media_item("q1", _track("t1"))],
         source_items=[playlist],
         enqueued_media_items=[playlist, album],
-        credited_albums={album},
+        credited_albums={"library://album/a1"},
         userid="user-1",
         # runtime-only fields set to non-defaults to prove they do not survive the round-trip
         transitioning=True,
@@ -110,10 +113,8 @@ def test_cache_round_trip_restores_queue_items_and_sources() -> None:
         item.uri for item in data.enqueued_media_items
     ]
     assert restored.userid == "user-1"
-    # a credited album survives, so a restart does not re-credit the same enqueue
-    assert {item.uri for item in restored.credited_albums} == {
-        item.uri for item in data.credited_albums
-    }
+    # a credited album survives, so a restart does not re-credit the same album play
+    assert restored.credited_albums == {"library://album/a1"}
     # is_dynamic is recomputed from the restored source items (a dynamic playlist is present)
     assert restored.queue.is_dynamic is True
     # runtime-only fields are reset to their defaults, never persisted
@@ -121,6 +122,19 @@ def test_cache_round_trip_restores_queue_items_and_sources() -> None:
     assert restored.play_action_refcount == 0
     assert restored.last_counted_play is None
     assert restored.flow_buffer_completed is None
+
+
+def test_album_play_credited_before_a_restart_is_not_credited_again() -> None:
+    """A credited album play stays credited after a restart, though the album was not enqueued."""
+    item = QueueItem.from_media_item("q1", _track("t1"))
+    # played from the album's folder, so the album is not among the enqueued items
+    item.origin = QueueItemOrigin(container=ItemMapping.from_item(_album("a1")))
+    data = PlayerQueueData(queue=_queue(), items=[item], credited_albums={"library://album/a1"})
+
+    restored = PlayerQueueData.from_cache(data.to_cache(), data.items_to_cache())
+
+    tracker = PlayerQueuesController.__new__(PlayerQueuesController)
+    assert tracker._claim_album_credit(restored, restored.items[0]) is None
 
 
 def test_cache_round_trip_non_dynamic_has_no_sources() -> None:
@@ -196,11 +210,20 @@ def test_from_cache_legacy_without_toggle_overrides_yields_none() -> None:
     assert restored.crossfade_override is None
 
 
-def test_from_cache_keeps_settings_when_item_unreadable() -> None:
+@pytest.mark.parametrize(
+    "unreadable_item",
+    [
+        pytest.param({"sort_index": 0}, id="missing required fields"),
+        pytest.param(None, id="not a dict"),
+    ],
+)
+def test_from_cache_keeps_settings_when_item_unreadable(
+    unreadable_item: Any,
+) -> None:
     """One unreadable queue item is skipped without losing the other items or the settings."""
     queue = _queue(shuffle_enabled=True, crossfade_enabled=True)
     data = PlayerQueueData(queue=queue, items=[QueueItem.from_media_item("q1", _track("t1"))])
-    items_data = [*data.items_to_cache(), {"sort_index": 0}]  # 2nd entry misses required fields
+    items_data = [*data.items_to_cache(), unreadable_item]
 
     restored = PlayerQueueData.from_cache(data.to_cache(), items_data)
 
@@ -277,6 +300,28 @@ def test_from_cache_reads_legacy_flat_layout() -> None:
     assert restored.userid == "user-1"
 
 
+@pytest.mark.parametrize(
+    ("cached_user", "expected_userid"),
+    [
+        pytest.param({"userid": None}, None, id="anonymous item stays anonymous"),
+        pytest.param({"userid": "user-2"}, "user-2", id="item keeps its own user"),
+        pytest.param({}, "user-1", id="item cached without a user plays for the owner"),
+    ],
+)
+def test_cache_restores_the_user_of_each_item(
+    cached_user: dict[str, str | None], expected_userid: str | None
+) -> None:
+    """Items keep their user; ones cached before items carried a user get the queue's owner."""
+    data = _data_with_dynamic_source()
+    items_data = data.items_to_cache()
+    del items_data[0]["userid"]
+    items_data[0].update(cached_user)
+
+    restored = PlayerQueueData.from_cache(data.to_cache(), items_data)
+
+    assert restored.items[0].userid == expected_userid
+
+
 def test_cache_significant_ignores_playback_progress() -> None:
     """Change detection ignores volatile playback-progress fields but catches real changes."""
     data = _data_with_dynamic_source()
@@ -293,3 +338,13 @@ def test_cache_significant_ignores_playback_progress() -> None:
         "queue": {**state["queue"], "shuffle_enabled": not state["queue"]["shuffle_enabled"]},
     }
     assert PlayerQueueData.cache_significant(shuffled) != PlayerQueueData.cache_significant(state)
+
+
+def test_crossfade_available_is_not_cached() -> None:
+    """Whether crossfade can be switched on is derived at runtime, so a restore starts from the default."""
+    data = PlayerQueueData(queue=_queue(crossfade_available=False))
+
+    state = data.to_cache()
+
+    assert "crossfade_available" not in state["queue"]
+    assert PlayerQueueData.from_cache(state, []).queue.crossfade_available is True

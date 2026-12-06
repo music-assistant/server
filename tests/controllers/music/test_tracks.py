@@ -1,16 +1,27 @@
 """Tests for the tracks controller."""
 
+import pathlib
+import time
 from collections.abc import AsyncGenerator
 from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock, PropertyMock, call, patch
 
 import pytest
-from music_assistant_models.enums import ContentType, ExternalID, MediaType, ProviderFeature
+from music_assistant_models.enums import (
+    ContentType,
+    ExternalID,
+    ImageType,
+    MediaType,
+    ProviderFeature,
+)
 from music_assistant_models.errors import (
     InvalidDataError,
     InvalidProviderID,
+    LoginFailed,
     MediaNotFoundError,
+    ProviderPermissionDenied,
     ProviderUnavailableError,
+    RateLimited,
     ResourceTemporarilyUnavailable,
     RetriesExhausted,
 )
@@ -19,23 +30,61 @@ from music_assistant_models.media_items import (
     Artist,
     AudioFormat,
     ItemMapping,
+    MediaItemImage,
     ProviderMapping,
     SearchResults,
     Track,
     UniqueList,
 )
 
+from music_assistant.constants import DB_TABLE_TRACKS
 from music_assistant.controllers.music import MusicController
+from music_assistant.controllers.music.constants import MATCH_SEARCH_LIMIT
 from music_assistant.controllers.music.media.tracks import (
+    DEFAULT_RATE_LIMIT_PAUSE,
+    MAX_CONSECUTIVE_PROVIDER_FAILURES,
+    ProviderMatchFailures,
     TrackProviderMatch,
     TrackProviderMatchResult,
     TracksController,
 )
 from music_assistant.helpers.compare import TrackMatchConfidence
+from music_assistant.helpers.json import json_loads
+from music_assistant.helpers.throttle_retry import _give_up
 from music_assistant.mass import MusicAssistant
 from music_assistant.models.music_provider import MusicProvider
+from music_assistant.providers.builtin import BuiltinProvider
+from music_assistant.providers.builtin.constants import CONF_KEY_TRACKS, StoredItem
+from music_assistant.testing import full_mass_context
 
 from .helpers import ISRC, create_album, create_track
+
+ALBUM_THUMB = MediaItemImage(
+    type=ImageType.THUMB, path="http://images/album1.jpg", provider="spotify_1"
+)
+TRACK_THUMB = MediaItemImage(
+    type=ImageType.THUMB, path="http://images/track1.jpg", provider="spotify_1"
+)
+NEW_THUMB = MediaItemImage(type=ImageType.THUMB, path="http://images/new.jpg", provider="tidal_1")
+CUSTOM_THUMB = MediaItemImage(
+    type=ImageType.THUMB,
+    path="http://images/custom.jpg",
+    provider="builtin",
+    remotely_accessible=True,
+)
+
+
+@pytest.fixture(name="mass")
+def mass_fixture(music_mass: MusicAssistant) -> MusicAssistant:
+    """Run on a library-only instance: these tests only touch the library."""
+    return music_mass
+
+
+@pytest.fixture
+async def booted_mass(tmp_path: pathlib.Path) -> AsyncGenerator[MusicAssistant]:
+    """Run on a fully booted instance, for tests that need the builtin provider."""
+    async with full_mass_context(tmp_path) as mass_instance:
+        yield mass_instance
 
 
 @pytest.fixture
@@ -227,7 +276,7 @@ async def test_match_provider_isrc_hit_must_pass_track_comparison(
         mappings = await music.tracks.match_provider(base_track, provider, ref_albums=[])
 
     assert mappings == []
-    search.assert_awaited_once_with("Test Artist - Test Track", "qobuz")
+    search.assert_awaited_once_with("Test Artist - Test Track", "qobuz", limit=MATCH_SEARCH_LIMIT)
 
 
 async def test_match_provider_rejects_an_isrc_hit_for_another_song(
@@ -244,7 +293,7 @@ async def test_match_provider_rejects_an_isrc_hit_for_another_song(
         mappings = await music.tracks.match_provider(base_track, provider, ref_albums=[])
 
     assert mappings == []
-    search.assert_awaited_once_with("Test Artist - Test Track", "qobuz")
+    search.assert_awaited_once_with("Test Artist - Test Track", "qobuz", limit=MATCH_SEARCH_LIMIT)
 
 
 async def test_match_provider_skips_an_unavailable_isrc_hit(music: MusicController) -> None:
@@ -649,7 +698,11 @@ async def test_matches_compatible_reuses_hydrated_album_evidence(
 
 @pytest.mark.parametrize(
     "error",
-    [TimeoutError(), ResourceTemporarilyUnavailable("Provider temporarily unavailable")],
+    [
+        TimeoutError(),
+        ResourceTemporarilyUnavailable("Provider temporarily unavailable"),
+        RetriesExhausted("Not retrying, asked to wait 120 seconds"),
+    ],
 )
 async def test_full_track_album_falls_back_after_transient_failure(
     music: MusicController,
@@ -1392,6 +1445,48 @@ async def test_find_provider_match_keeps_fallback_after_later_timeout(
     assert search_provider.await_count == 2
 
 
+async def test_find_provider_match_raises_a_later_rate_limit(
+    music: MusicController,
+) -> None:
+    """A rate limit on a later artist query is raised even with a candidate in hand."""
+    base = create_track("spotify_1", "base")
+    base.artists.append(
+        ItemMapping(
+            item_id="other-artist",
+            provider="spotify_1",
+            name="Other Artist",
+            media_type=MediaType.ARTIST,
+        )
+    )
+    candidate = create_track("qobuz_1", "candidate")
+    provider = MagicMock()
+    provider.instance_id = "qobuz_1"
+    provider.domain = "qobuz"
+    provider.supported_features = {ProviderFeature.SEARCH}
+    provider.supported_media_types = {MediaType.TRACK}
+
+    with (
+        patch.object(
+            music,
+            "search_provider",
+            AsyncMock(
+                side_effect=(
+                    SearchResults(tracks=[candidate]),
+                    RateLimited("Qobuz rate limit", backoff_time=60),
+                )
+            ),
+        ),
+        patch.object(music.tracks, "get_provider_item", AsyncMock(return_value=candidate)),
+        patch.object(music.tracks, "_get_full_track_album", AsyncMock(return_value=None)),
+        pytest.raises(RateLimited),
+    ):
+        await music.tracks.find_provider_match(
+            base,
+            provider,
+            minimum_confidence=TrackMatchConfidence.LIKELY,
+        )
+
+
 async def test_find_provider_match_raises_on_later_hydration_failure(
     music: MusicController,
 ) -> None:
@@ -1833,6 +1928,37 @@ async def test_enrich_provider_mappings_skips_album_lookup_for_existing_domains(
     find_provider_match.assert_not_awaited()
 
 
+async def test_enrich_provider_mappings_ignores_a_pause_of_a_provider_it_does_not_ask(
+    music: MusicController,
+) -> None:
+    """A rate limited provider is not reported for an item that needs no lookup on it."""
+    source = create_track("spotify_1", "source")
+    provider = MagicMock(spec=MusicProvider)
+    provider.name = "Spotify"
+    provider.instance_id = "spotify_1"
+    provider.domain = "spotify"
+    provider.available = True
+    provider.is_streaming_provider = True
+    provider_failures = ProviderMatchFailures()
+    provider_failures.record_failure("spotify_1", RateLimited("Spotify rate limit"))
+    find_provider_match = AsyncMock()
+
+    with (
+        patch.object(music.tracks, "get_library_match", AsyncMock(return_value=None)),
+        patch.object(music.tracks, "find_provider_match", find_provider_match),
+        patch.object(music.mass, "get_provider", return_value=provider),
+    ):
+        result = await music.tracks.enrich_provider_mappings(
+            source,
+            provider_instance_ids={"spotify_1"},
+            provider_failures=provider_failures,
+        )
+
+    assert result.rate_limited_providers == ()
+    assert result.track.provider_mappings == source.provider_mappings
+    find_provider_match.assert_not_awaited()
+
+
 async def test_enrich_provider_mappings_skips_unmapped_non_streaming_provider_by_default(
     music: MusicController,
 ) -> None:
@@ -1897,6 +2023,151 @@ async def test_enrich_provider_mappings_searches_non_streaming_provider_when_opt
         )
 
     assert result.matches == (filesystem_match,)
+
+
+def _local_and_streaming_providers() -> dict[str, MagicMock]:
+    """Build a streaming provider that sorts before a local one by instance id."""
+    deezer_provider = MagicMock(spec=MusicProvider)
+    deezer_provider.name = "Deezer"
+    deezer_provider.instance_id = "deezer_1"
+    deezer_provider.domain = "deezer"
+    deezer_provider.available = True
+    deezer_provider.is_streaming_provider = True
+    plex_provider = MagicMock(spec=MusicProvider)
+    plex_provider.name = "Plex"
+    plex_provider.instance_id = "plex_1"
+    plex_provider.domain = "plex"
+    plex_provider.available = True
+    plex_provider.is_streaming_provider = False
+    return {"deezer_1": deezer_provider, "plex_1": plex_provider}
+
+
+@pytest.mark.parametrize(
+    ("skip_streaming_after_local_match", "searched_instances"),
+    [
+        pytest.param(True, ["plex_1"], id="skip"),
+        pytest.param(False, ["deezer_1", "plex_1"], id="search-all"),
+    ],
+)
+async def test_enrich_provider_mappings_skips_streaming_after_local_match(
+    music: MusicController,
+    skip_streaming_after_local_match: bool,
+    searched_instances: list[str],
+) -> None:
+    """A local match makes the streaming search unnecessary only when asked for."""
+    source = create_track("spotify_1", "source")
+    library_track = create_track("plex_1", "plex-track")
+    library_track.provider = "library"
+    library_track.item_id = "42"
+    plex_match = TrackProviderMatch(
+        track=library_track,
+        mapping=next(iter(library_track.provider_mappings)),
+        confidence=TrackMatchConfidence.LIKELY,
+    )
+    providers = _local_and_streaming_providers()
+    searched: list[str] = []
+
+    async def find_match(
+        _track: Track, provider: MusicProvider, **_kwargs: object
+    ) -> TrackProviderMatchResult:
+        searched.append(provider.instance_id)
+        if provider.instance_id == "plex_1":
+            return TrackProviderMatchResult(match=plex_match)
+        return TrackProviderMatchResult()
+
+    with (
+        patch.object(music.tracks, "get_library_match", AsyncMock(return_value=library_track)),
+        patch.object(music.tracks, "_get_full_track_album", AsyncMock(return_value=None)),
+        patch.object(music.tracks, "find_provider_match", AsyncMock(side_effect=find_match)),
+        patch.object(
+            music.mass,
+            "get_provider",
+            side_effect=lambda instance_id, **_kwargs: providers[instance_id],
+        ),
+    ):
+        result = await music.tracks.enrich_provider_mappings(
+            source,
+            provider_instance_ids=set(providers),
+            skip_streaming_after_local_match=skip_streaming_after_local_match,
+        )
+
+    assert sorted(searched) == searched_instances
+    assert result.matches == (plex_match,)
+
+
+async def test_enrich_provider_mappings_searches_all_streaming_without_local_match(
+    music: MusicController,
+) -> None:
+    """Without a local match, every streaming provider is still searched."""
+    source = create_track("spotify_1", "source")
+    providers = _local_and_streaming_providers()
+    tidal_provider = MagicMock(spec=MusicProvider)
+    tidal_provider.name = "Tidal"
+    tidal_provider.instance_id = "tidal_1"
+    tidal_provider.domain = "tidal"
+    tidal_provider.available = True
+    tidal_provider.is_streaming_provider = True
+    providers["tidal_1"] = tidal_provider
+    searched: list[str] = []
+
+    async def find_match(
+        _track: Track, provider: MusicProvider, **_kwargs: object
+    ) -> TrackProviderMatchResult:
+        searched.append(provider.instance_id)
+        streaming_track = create_track(provider.instance_id, f"{provider.domain}-track")
+        return TrackProviderMatchResult(
+            match=TrackProviderMatch(
+                track=streaming_track,
+                mapping=next(iter(streaming_track.provider_mappings)),
+                confidence=TrackMatchConfidence.LIKELY,
+            )
+        )
+
+    with (
+        patch.object(music.tracks, "get_library_match", AsyncMock(return_value=None)),
+        patch.object(music.tracks, "_get_full_track_album", AsyncMock(return_value=None)),
+        patch.object(music.tracks, "find_provider_match", AsyncMock(side_effect=find_match)),
+        patch.object(
+            music.mass,
+            "get_provider",
+            side_effect=lambda instance_id, **_kwargs: providers[instance_id],
+        ),
+    ):
+        result = await music.tracks.enrich_provider_mappings(
+            source,
+            provider_instance_ids=set(providers),
+            skip_streaming_after_local_match=True,
+        )
+
+    assert sorted(searched) == ["deezer_1", "tidal_1"]
+    assert len(result.matches) == 2
+
+
+async def test_enrich_provider_mappings_skips_streaming_for_mapped_local_copy(
+    music: MusicController,
+) -> None:
+    """A track that already has a local copy is not searched on streaming providers."""
+    source = create_track("plex_1", "source")
+    find_provider_match = AsyncMock()
+    providers = _local_and_streaming_providers()
+
+    with (
+        patch.object(music.tracks, "get_library_match", AsyncMock(return_value=None)),
+        patch.object(music.tracks, "find_provider_match", find_provider_match),
+        patch.object(
+            music.mass,
+            "get_provider",
+            side_effect=lambda instance_id, **_kwargs: providers[instance_id],
+        ),
+    ):
+        result = await music.tracks.enrich_provider_mappings(
+            source,
+            provider_instance_ids=set(providers),
+            skip_streaming_after_local_match=True,
+        )
+
+    find_provider_match.assert_not_awaited()
+    assert result.track.provider_mappings == source.provider_mappings
 
 
 async def test_enrich_provider_mappings_hydrates_evidence_from_wider_allowed_scope(
@@ -2890,10 +3161,18 @@ async def test_enrich_provider_mappings_drops_unavailable_source_mappings(
     assert result.track.provider_mappings == set()
 
 
-async def test_enrich_provider_mappings_stops_after_provider_failure(
+@pytest.mark.parametrize(
+    "error",
+    [
+        ResourceTemporarilyUnavailable("Search timed out"),
+        RetriesExhausted("Not retrying, asked to wait 3600 seconds"),
+    ],
+)
+async def test_enrich_provider_mappings_stops_after_consecutive_provider_failures(
     music: MusicController,
+    error: Exception,
 ) -> None:
-    """A timed-out provider is not queried again for every remaining migration track."""
+    """A temporarily failing provider keeps serving the next items until it fails one too many."""
     source = create_track("spotify_1", "source")
     provider = MagicMock(spec=MusicProvider)
     provider.name = "Qobuz"
@@ -2901,7 +3180,7 @@ async def test_enrich_provider_mappings_stops_after_provider_failure(
     provider.domain = "qobuz"
     provider.available = True
     provider.is_streaming_provider = True
-    failed_provider_instances: set[str] = set()
+    provider_failures = ProviderMatchFailures()
 
     with (
         patch.object(
@@ -2917,7 +3196,7 @@ async def test_enrich_provider_mappings_stops_after_provider_failure(
         patch.object(
             music.tracks,
             "find_provider_match",
-            AsyncMock(side_effect=ResourceTemporarilyUnavailable("Search timed out")),
+            AsyncMock(side_effect=error),
         ) as find_match,
         patch.object(
             music.mass,
@@ -2925,23 +3204,188 @@ async def test_enrich_provider_mappings_stops_after_provider_failure(
             return_value=provider,
         ),
     ):
-        first_result = await music.tracks.enrich_provider_mappings(
+        for _ in range(MAX_CONSECUTIVE_PROVIDER_FAILURES):
+            failed_result = await music.tracks.enrich_provider_mappings(
+                source,
+                provider_instance_ids={"qobuz_1"},
+                provider_failures=provider_failures,
+            )
+            assert failed_result.failed_providers == ("Qobuz",)
+        dropped_result = await music.tracks.enrich_provider_mappings(
             source,
             provider_instance_ids={"qobuz_1"},
-            failed_provider_instances=failed_provider_instances,
-        )
-        second_result = await music.tracks.enrich_provider_mappings(
-            source,
-            provider_instance_ids={"qobuz_1"},
-            failed_provider_instances=failed_provider_instances,
+            provider_failures=provider_failures,
         )
 
-    assert failed_provider_instances == {"qobuz_1"}
+    # every item is tried until the streak is full, the one after it is not
+    assert find_match.await_count == MAX_CONSECUTIVE_PROVIDER_FAILURES
+    assert provider_failures.unusable == {"qobuz_1"}
+    # the last call skips querying (already confirmed failed) but must still report
+    # the provider as failed, or this entry would be misattributed as "no match found"
+    assert dropped_result.failed_providers == ("Qobuz",)
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        pytest.param(RateLimited("Qobuz rate limit", backoff_time=90), id="rate-limited"),
+        # what a provider behind the retry helper reports for a long Retry-After
+        pytest.param(
+            _give_up(RateLimited("Qobuz rate limit", backoff_time=90), 90),
+            id="retries-exhausted",
+        ),
+    ],
+)
+async def test_enrich_provider_mappings_pauses_a_rate_limited_provider(
+    music: MusicController,
+    error: Exception,
+) -> None:
+    """A rate limited provider is left alone for the wait it asked for, not dropped."""
+    source = create_track("spotify_1", "source")
+    provider = MagicMock(spec=MusicProvider)
+    provider.name = "Qobuz"
+    provider.instance_id = "qobuz_1"
+    provider.domain = "qobuz"
+    provider.available = True
+    provider.is_streaming_provider = True
+    provider_failures = ProviderMatchFailures()
+    attempts = MAX_CONSECUTIVE_PROVIDER_FAILURES + 1
+
+    with (
+        patch.object(music.tracks, "get_library_match", AsyncMock(return_value=None)),
+        patch.object(music.tracks, "_get_full_track_album", AsyncMock(return_value=None)),
+        patch.object(
+            music.tracks, "find_provider_match", AsyncMock(side_effect=error)
+        ) as find_match,
+        patch.object(music.mass, "get_provider", return_value=provider),
+    ):
+        results = [
+            await music.tracks.enrich_provider_mappings(
+                source,
+                provider_instance_ids={"qobuz_1"},
+                provider_failures=provider_failures,
+            )
+            for _ in range(attempts)
+        ]
+
+    # only the item that ran into the limit costs a request, the rest are held back
     assert find_match.await_count == 1
-    assert first_result.failed_providers == ("Qobuz",)
-    # the second call skips querying (already confirmed failed) but must still report
-    # the instance as failed, or this entry would be misattributed as "no match found"
-    assert second_result.failed_providers == ("qobuz_1",)
+    # a rate limit is not a provider failure, so the breaker stays out of it
+    assert provider_failures.unusable == set()
+    assert all(result.failed_providers == () for result in results)
+    assert all(result.rate_limited_providers == ("Qobuz",) for result in results)
+
+
+async def test_enrich_provider_mappings_asks_again_once_the_wait_is_over(
+    music: MusicController,
+) -> None:
+    """A provider takes part in the run again once its rate limit has passed."""
+    source = create_track("spotify_1", "source")
+    provider = MagicMock(spec=MusicProvider)
+    provider.name = "Qobuz"
+    provider.instance_id = "qobuz_1"
+    provider.domain = "qobuz"
+    provider.available = True
+    provider.is_streaming_provider = True
+    provider_failures = ProviderMatchFailures()
+
+    with (
+        patch.object(music.tracks, "get_library_match", AsyncMock(return_value=None)),
+        patch.object(music.tracks, "_get_full_track_album", AsyncMock(return_value=None)),
+        patch.object(
+            music.tracks,
+            "find_provider_match",
+            AsyncMock(side_effect=RateLimited("Qobuz rate limit", backoff_time=90)),
+        ) as find_match,
+        patch.object(music.mass, "get_provider", return_value=provider),
+    ):
+        await music.tracks.enrich_provider_mappings(
+            source, provider_instance_ids={"qobuz_1"}, provider_failures=provider_failures
+        )
+        # the wait has passed by the time the next item is resolved
+        provider_failures.rate_limited_until["qobuz_1"] = time.monotonic() - 1
+        await music.tracks.enrich_provider_mappings(
+            source, provider_instance_ids={"qobuz_1"}, provider_failures=provider_failures
+        )
+
+    assert find_match.await_count == 2
+
+
+@pytest.mark.parametrize(
+    ("error", "pause"),
+    [
+        pytest.param(RateLimited("Qobuz rate limit", backoff_time=90), 90, id="retry-after"),
+        # a rate limit the retry helper gave up on names no wait of its own
+        pytest.param(
+            _give_up(RateLimited("Qobuz rate limit", backoff_time=90), 90),
+            DEFAULT_RATE_LIMIT_PAUSE,
+            id="given-up",
+        ),
+        # what Spotify raises itself for a rate limit
+        pytest.param(
+            RetriesExhausted("Rate limited", translation_key=RateLimited.translation_key),
+            DEFAULT_RATE_LIMIT_PAUSE,
+            id="no-retry-after",
+        ),
+    ],
+)
+def test_provider_match_failures_pauses_a_rate_limited_provider(
+    error: Exception, pause: int
+) -> None:
+    """A rate limit holds the provider back for its wait, also when another item succeeds."""
+    failures = ProviderMatchFailures()
+
+    failures.record_failure("qobuz_1", error)
+    # an item that was already under way answers after the limit
+    failures.record_success("qobuz_1")
+
+    assert failures.rate_limited("qobuz_1")
+    assert not failures.blocked("qobuz_1")
+    remaining = failures.rate_limited_until["qobuz_1"] - time.monotonic()
+    assert remaining == pytest.approx(pause, abs=1)
+
+
+@pytest.mark.parametrize(
+    "error",
+    [LoginFailed("Invalid token"), ProviderUnavailableError("Provider unavailable")],
+)
+def test_provider_match_failures_drops_a_provider_that_can_serve_nothing(
+    error: Exception,
+) -> None:
+    """A provider that can serve no item at all is dropped at once, without a streak."""
+    failures = ProviderMatchFailures()
+
+    failures.record_failure("qobuz_1", error)
+
+    assert failures.blocked("qobuz_1")
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        TimeoutError(),
+        # raised for a single item outside the account's scope
+        ProviderPermissionDenied("Track is outside this account's scope"),
+        # not a rate limit, so it counts like any other failure
+        RetriesExhausted("Retries exhausted, failed after 5 attempts"),
+    ],
+)
+def test_provider_match_failures_streak_is_reset_by_a_success(error: Exception) -> None:
+    """Failures have to follow each other to drop a provider."""
+    failures = ProviderMatchFailures()
+
+    for _ in range(MAX_CONSECUTIVE_PROVIDER_FAILURES - 1):
+        failures.record_failure("qobuz_1", error)
+    failures.record_success("qobuz_1")
+    for _ in range(MAX_CONSECUTIVE_PROVIDER_FAILURES - 1):
+        failures.record_failure("qobuz_1", error)
+
+    assert not failures.blocked("qobuz_1")
+    assert not failures.rate_limited("qobuz_1")
+
+    failures.record_failure("qobuz_1", error)
+
+    assert failures.blocked("qobuz_1")
 
 
 async def test_enrich_provider_mappings_reports_unavailable_allowed_provider(
@@ -2955,7 +3399,7 @@ async def test_enrich_provider_mappings_reports_unavailable_allowed_provider(
     provider.domain = "qobuz"
     provider.available = False
     provider.is_streaming_provider = True
-    failed_provider_instances: set[str] = set()
+    provider_failures = ProviderMatchFailures()
 
     with (
         patch.object(music.tracks, "get_library_match", AsyncMock(return_value=None)),
@@ -2966,13 +3410,13 @@ async def test_enrich_provider_mappings_reports_unavailable_allowed_provider(
         result = await music.tracks.enrich_provider_mappings(
             source,
             provider_instance_ids={"qobuz_1"},
-            failed_provider_instances=failed_provider_instances,
+            provider_failures=provider_failures,
         )
 
     # never queried - the caller should still learn this instance couldn't be tried
     find_match.assert_not_awaited()
     assert result.failed_providers == ("Qobuz",)
-    assert failed_provider_instances == {"qobuz_1"}
+    assert provider_failures.unusable == {"qobuz_1"}
 
 
 async def test_enrich_provider_mappings_reports_fully_unloaded_allowed_provider(
@@ -2980,7 +3424,7 @@ async def test_enrich_provider_mappings_reports_fully_unloaded_allowed_provider(
 ) -> None:
     """An allowed instance that has fully unloaded is reported, not silently skipped."""
     source = create_track("spotify_1", "source")
-    failed_provider_instances: set[str] = set()
+    provider_failures = ProviderMatchFailures()
 
     with (
         patch.object(music.tracks, "get_library_match", AsyncMock(return_value=None)),
@@ -2992,14 +3436,14 @@ async def test_enrich_provider_mappings_reports_fully_unloaded_allowed_provider(
         result = await music.tracks.enrich_provider_mappings(
             source,
             provider_instance_ids={"qobuz_1"},
-            failed_provider_instances=failed_provider_instances,
+            provider_failures=provider_failures,
         )
 
     # never queried - the caller should still learn this instance couldn't be tried,
     # using its instance id as display name since no provider object remains
     find_match.assert_not_awaited()
     assert result.failed_providers == ("qobuz_1",)
-    assert failed_provider_instances == {"qobuz_1"}
+    assert provider_failures.unusable == {"qobuz_1"}
 
 
 def test_get_provider_mapping_breaks_quality_ties_deterministically() -> None:
@@ -3101,3 +3545,125 @@ async def test_overwrite_update_replaces_artists(mass: MusicAssistant) -> None:
 
     refreshed = await mass.music.tracks.get_library_item(db_track.item_id)
     assert [artist.name for artist in refreshed.artists] == ["Other Artist"]
+
+
+async def _add_track_on_album_with_thumb(
+    mass: MusicAssistant, track_thumb: MediaItemImage
+) -> Track:
+    """Add a library track, holding the given thumb, on a library album with a thumb."""
+    album = create_album("spotify_1", "album1")
+    album.metadata.images = UniqueList([ALBUM_THUMB])
+    await mass.music.albums.add_item_to_library(album)
+    track = create_track("spotify_1", "track1")
+    track.metadata.images = UniqueList([track_thumb])
+    track.album = create_album("spotify_1", "album1")
+    return await mass.music.tracks.add_item_to_library(track)
+
+
+async def _stored_image_paths(mass: MusicAssistant, item_id: str) -> list[str]:
+    """Return the image paths stored in the track's own (raw) metadata."""
+    db_row = await mass.music.database.get_row(DB_TABLE_TRACKS, {"item_id": int(item_id)})
+    assert db_row is not None
+    return [image["path"] for image in json_loads(db_row["metadata"])["images"]]
+
+
+@pytest.mark.parametrize("from_library", [False, True])
+async def test_update_does_not_store_the_album_thumb(
+    mass: MusicAssistant, from_library: bool
+) -> None:
+    """A track update does not store the album thumb shown for the track."""
+    db_track = await _add_track_on_album_with_thumb(mass, TRACK_THUMB)
+    assert db_track.image == ALBUM_THUMB
+    assert db_track.metadata.images == [TRACK_THUMB]
+
+    # a provider sync, or a caller writing back the library track it read (as a metadata refresh)
+    update = db_track if from_library else create_track("spotify_1", "track1")
+    update.metadata.add_image(NEW_THUMB)
+    await mass.music.tracks.update_item_in_library(db_track.item_id, update)
+
+    assert await _stored_image_paths(mass, db_track.item_id) == [TRACK_THUMB.path, NEW_THUMB.path]
+
+
+async def test_stale_library_read_does_not_store_the_former_album_thumb(
+    mass: MusicAssistant,
+) -> None:
+    """A track read before its album thumb changed does not store the former album thumb."""
+    db_track = await _add_track_on_album_with_thumb(mass, TRACK_THUMB)
+    assert db_track.album is not None
+    album = await mass.music.albums.get_library_item(db_track.album.item_id)
+    album.metadata.images = UniqueList([NEW_THUMB])
+    await mass.music.albums.update_item_in_library(album.item_id, album, overwrite=True)
+
+    # a background metadata refresh writes back the track it read earlier
+    await mass.music.tracks.update_item_in_library(db_track.item_id, db_track)
+
+    assert await _stored_image_paths(mass, db_track.item_id) == [TRACK_THUMB.path]
+
+
+async def test_edit_stores_the_image_of_a_url_track_on_an_album(
+    booted_mass: MusicAssistant,
+) -> None:
+    """Editing a URL track that is on an album keeps the image picked for it, not the album's."""
+    db_track = await _add_track_on_album_with_thumb(booted_mass, TRACK_THUMB)
+    builtin = cast("BuiltinProvider", booted_mass.get_provider("builtin"))
+    url = "http://example.com/track1.mp3"
+    await booted_mass.music.tracks.add_provider_mappings(
+        db_track.item_id,
+        [
+            ProviderMapping(
+                item_id=url, provider_domain="builtin", provider_instance=builtin.instance_id
+            )
+        ],
+    )
+    booted_mass.config.set(CONF_KEY_TRACKS, [StoredItem(item_id=url, name=db_track.name)])
+
+    # the edit dialog sends the library track with the image picked for it
+    edited = await booted_mass.music.tracks.get_library_item(db_track.item_id)
+    edited.metadata.images = UniqueList([CUSTOM_THUMB])
+    await booted_mass.music.tracks.update_item_in_library(edited.item_id, edited, overwrite=True)
+
+    assert booted_mass.config.get(CONF_KEY_TRACKS) == [
+        StoredItem(item_id=url, name=db_track.name, image_url=CUSTOM_THUMB.path)
+    ]
+
+
+async def test_summary_shows_the_album_thumb_through_its_album(mass: MusicAssistant) -> None:
+    """A track summary shows its album thumb without carrying it among its own images."""
+    db_track = await _add_track_on_album_with_thumb(mass, TRACK_THUMB)
+
+    (summary,) = await mass.music.tracks.get_library_items_by_query(
+        in_library_only=False, summary=True
+    )
+
+    assert summary.image == ALBUM_THUMB
+    assert summary.metadata.images == [TRACK_THUMB]
+    # a client writing back the summary it listed
+    await mass.music.tracks.update_item_in_library(db_track.item_id, summary)
+    assert await _stored_image_paths(mass, db_track.item_id) == [TRACK_THUMB.path]
+
+
+async def test_library_overwrite_keeps_an_album_thumb_the_track_stores(
+    mass: MusicAssistant,
+) -> None:
+    """A track that stores its album's thumb as its own artwork keeps it."""
+    db_track = await _add_track_on_album_with_thumb(mass, ALBUM_THUMB)
+
+    await mass.music.tracks.update_item_in_library(db_track.item_id, db_track, overwrite=True)
+
+    assert await _stored_image_paths(mass, db_track.item_id) == [ALBUM_THUMB.path]
+
+
+async def test_merge_keeps_an_album_thumb_the_source_track_stores(mass: MusicAssistant) -> None:
+    """A merged duplicate's own artwork is kept, also when it is its album's thumb."""
+    target = await _add_track_on_album_with_thumb(mass, TRACK_THUMB)
+    source_album = create_album("tidal_1", "album2", name="Other Album")
+    source_album.metadata.images = UniqueList([NEW_THUMB])
+    await mass.music.albums.add_item_to_library(source_album)
+    track = create_track("tidal_1", "track2", name="Other Track", isrc="USRC17607840")
+    track.metadata.images = UniqueList([NEW_THUMB])
+    track.album = create_album("tidal_1", "album2", name="Other Album")
+    source = await mass.music.tracks.add_item_to_library(track)
+
+    await mass.music.tracks.merge_library_items(target.item_id, source.item_id)
+
+    assert await _stored_image_paths(mass, target.item_id) == [TRACK_THUMB.path, NEW_THUMB.path]

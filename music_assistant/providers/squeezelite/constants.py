@@ -2,9 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-
-from aioslimproto.client import PlayerState as SlimPlayerState
+from aioslimproto.models import PlayerState as SlimPlayerState
 from aioslimproto.models import VisualisationType as SlimVisualisationType
 from music_assistant_models.config_entries import ConfigEntry, ConfigValueOption
 from music_assistant_models.enums import ConfigEntryType, PlaybackState, RepeatMode
@@ -16,15 +14,27 @@ CONF_PORT = "port"
 DEFAULT_SLIMPROTO_PORT = 3483
 CONF_DISPLAY = "display"
 CONF_VISUALIZATION = "visualization"
+CONF_STORED_VOLUME = "stored_volume"
+CONF_STORED_POWER = "stored_power"
+CONF_STORED_MUTED = "stored_muted"
+# category for caching previous player state (bumped to invalidate old format)
+CACHE_CATEGORY_PREV_STATE = 1
 
 DEFAULT_PLAYER_VOLUME = 20
 DEFAULT_VISUALIZATION = SlimVisualisationType.NONE
+# The size of a cover the image proxy serves to a player: the one players are handed elsewhere,
+# so an app that shows the cover large gets a sharp one and a SqueezePlay scales it down itself.
+PLAYER_ARTWORK_SIZE = 512
 
-# sync constants
-MIN_DEVIATION_ADJUST = 8  # 5 milliseconds
-MIN_REQ_PLAYPOINTS = 8  # we need at least 8 measurements
-DEVIATION_JUMP_IGNORE = 500  # ignore a sudden unrealistic jump
-MAX_SKIP_AHEAD_MS = 800  # 0.8 seconds
+# Sample rates offered to a player, up to the MaxSampleRate it reports: 44.1 kHz and up, or the
+# lower rates of slimproto's strm command for a player that cannot play 44.1 kHz.
+SAMPLE_RATES = (44100, 48000, 88200, 96000, 176400, 192000)
+LOW_SAMPLE_RATES = (8000, 11025, 12000, 16000, 22050, 24000, 32000)
+
+# Players on Logitech firmware, which take the stream format only from the start command.
+LOGITECH_FIRMWARE_DEVICE_TYPES = frozenset(
+    {"squeezebox", "squeezebox2", "transporter", "receiver", "controller", "boom"}
+)
 
 STATE_MAP = {
     SlimPlayerState.BUFFERING: PlaybackState.PLAYING,
@@ -35,6 +45,7 @@ STATE_MAP = {
 }
 
 REPEATMODE_MAP = {RepeatMode.OFF: 0, RepeatMode.ONE: 1, RepeatMode.ALL: 2}
+REPEATMODE_BY_LMS_VALUE = {str(value): mode for mode, value in REPEATMODE_MAP.items()}
 
 CONF_ENTRY_DISPLAY = ConfigEntry(
     key=CONF_DISPLAY,
@@ -46,7 +57,7 @@ CONF_ENTRY_DISPLAY = ConfigEntry(
 CONF_ENTRY_VISUALIZATION = ConfigEntry(
     key=CONF_VISUALIZATION,
     type=ConfigEntryType.STRING,
-    default_value=DEFAULT_VISUALIZATION,
+    default_value=DEFAULT_VISUALIZATION.value,
     options=[
         ConfigValueOption(x.value, title=x.name.replace("_", " ").title())
         for x in SlimVisualisationType
@@ -55,12 +66,3 @@ CONF_ENTRY_VISUALIZATION = ConfigEntry(
     advanced=True,
     depends_on=CONF_DISPLAY,
 )
-
-
-@dataclass
-class SyncPlayPoint:
-    """Simple structure to describe a Sync Playpoint."""
-
-    timestamp: float
-    sync_master: str
-    diff: int

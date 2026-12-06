@@ -28,7 +28,7 @@ from yandex_music.exceptions import BadRequestError, NetworkError, UnauthorizedE
 from yandex_music.utils.sign_request import DEFAULT_SIGN_KEY
 
 from music_assistant.helpers.datetime import utc
-from music_assistant.helpers.throttle_retry import BYPASS_THROTTLER, Throttler
+from music_assistant.helpers.throttle_retry import ThrottlerManager
 
 if TYPE_CHECKING:
     from yandex_music import DownloadInfo
@@ -44,6 +44,9 @@ from .constants import DEFAULT_LIMIT, ROTOR_STATION_MY_MIX
 # get-file-info with quality=lossless returns FLAC; default /tracks/.../download-info often does not
 # Prefer flac-mp4/aac-mp4 (Kion API moved to these formats around 2025)
 GET_FILE_INFO_CODECS = "flac-mp4,flac,aac-mp4,aac,he-aac,mp3,he-aac-mp4"
+
+# seconds every request is held back after a rate limit response
+_RATE_LIMIT_COOLDOWN = 60
 
 LOGGER = logging.getLogger(__name__)
 
@@ -66,7 +69,7 @@ class KionMusicClient:
         self._user_id: int | None = None
         self._last_reconnect_at: float = -30.0  # allow first reconnect immediately
         self._reconnect_lock = asyncio.Lock()
-        self._throttler = Throttler(rate_limit=5, period=1.0)
+        self._throttler = ThrottlerManager(rate_limit=5, period=1)
 
     @property
     def user_id(self) -> int:
@@ -99,97 +102,6 @@ class KionMusicClient:
         """Disconnect the client."""
         self._client = None
         self._user_id = None
-
-    async def _ensure_connected(self) -> ClientAsync:
-        """Ensure the client is connected, attempting reconnect if needed."""
-        if self._client is not None:
-            return self._client
-        async with self._reconnect_lock:
-            # Re-check after acquiring lock — another task may have connected already
-            if self._client is not None:
-                return self._client  # type: ignore[unreachable]
-            LOGGER.info("Client disconnected, attempting to reconnect...")
-            try:
-                await self.connect()
-            except LoginFailed:
-                raise
-            except Exception as err:
-                raise ProviderUnavailableError("Client not connected and reconnect failed") from err
-        return cast("ClientAsync", self._client)
-
-    def _is_connection_error(self, err: Exception) -> bool:
-        """Return True if the exception indicates a connection or server drop."""
-        if isinstance(err, NetworkError) and not self._is_rate_limit_error(err):
-            return True
-        msg = str(err).lower()
-        return "disconnect" in msg or "connection" in msg or "timeout" in msg
-
-    def _is_rate_limit_error(self, err: Exception) -> bool:
-        """Return True if the exception indicates a rate-limit response from Kion."""
-        if not isinstance(err, NetworkError):
-            return False
-        msg = str(err).lower()
-        return "429" in msg or "too many requests" in msg or "rate limit" in msg
-
-    async def _reconnect(self) -> None:
-        """
-        Disconnect and connect again to recover from Server disconnected / connection errors.
-
-        Enforces a 30-second cooldown between reconnect attempts to avoid hammering Kion
-        and triggering rate limiting. A lock ensures concurrent callers don't bypass the cooldown.
-        """
-        async with self._reconnect_lock:
-            now = time.monotonic()
-            if now - self._last_reconnect_at < 30.0:
-                raise ProviderUnavailableError("Reconnect cooldown active, skipping")
-            self._last_reconnect_at = now
-            await self.disconnect()
-            await self.connect()
-
-    async def _call_with_retry(self, func: Callable[[ClientAsync], Awaitable[_T]]) -> _T:
-        """
-        Execute an async API call with throttling and one reconnect attempt on connection error.
-
-        :param func: Async callable that takes a ClientAsync and returns a result.
-        :return: The result of the API call.
-        """
-        if not BYPASS_THROTTLER.get():
-            await self._throttler.acquire()
-        client = await self._ensure_connected()
-        try:
-            return await func(client)
-        except Exception as err:
-            if self._is_rate_limit_error(err):
-                raise RateLimited("KION Music rate limit", backoff_time=60) from err
-            if not self._is_connection_error(err):
-                raise
-            LOGGER.warning("Connection error, reconnecting and retrying: %s", err)
-            try:
-                await self._reconnect()
-            except Exception as recon_err:
-                raise ProviderUnavailableError("Reconnect failed") from recon_err
-            client = cast("ClientAsync", self._client)
-            return await func(client)
-
-    async def _call_no_retry(self, func: Callable[[ClientAsync], Awaitable[_T]]) -> _T:
-        """
-        Execute an async API call without reconnect retry on call failure.
-
-        Used for fire-and-forget calls (e.g. rotor feedback) where a failed request
-        should be silently dropped rather than triggering a reconnect cycle that
-        could cause rate limiting. Note: _ensure_connected() is still called to
-        establish the initial connection if needed; only the reconnect-on-error
-        path is skipped.
-
-        :param func: Async callable that takes a ClientAsync and returns a result.
-        :return: The result of the API call.
-        """
-        if not BYPASS_THROTTLER.get():
-            await self._throttler.acquire()
-        client = await self._ensure_connected()
-        return await func(client)
-
-    # Rotor (radio station) methods
 
     async def get_rotor_station_tracks(
         self,
@@ -338,11 +250,9 @@ class KionMusicClient:
         except BadRequestError as err:
             LOGGER.warning("Rotor feedback %s failed: %s", feedback_type, err)
             return False
-        except (NetworkError, ProviderUnavailableError) as err:
+        except (NetworkError, ProviderUnavailableError, RateLimited) as err:
             LOGGER.warning("Rotor feedback %s failed: %s", feedback_type, err)
             return False
-
-    # Library methods
 
     async def get_liked_tracks(self) -> list[TrackShort]:
         """
@@ -387,8 +297,6 @@ class KionMusicClient:
             LOGGER.error("Error fetching liked albums: %s", err)
             raise ResourceTemporarilyUnavailable("Failed to fetch liked albums") from err
 
-        if result is None:
-            return []
         album_ids = [
             str(like.album.id) for like in result if like.album is not None and like.album.id
         ]
@@ -421,8 +329,6 @@ class KionMusicClient:
         """
         try:
             result = await self._call_with_retry(lambda c: c.users_likes_artists())
-            if result is None:
-                return []
             return [like.artist for like in result if like.artist is not None]
         except BadRequestError as err:
             LOGGER.error("Error fetching liked artists: %s", err)
@@ -439,8 +345,6 @@ class KionMusicClient:
         """
         try:
             result = await self._call_with_retry(lambda c: c.users_playlists_list())
-            if result is None:
-                return []
             return list(result)
         except BadRequestError as err:
             LOGGER.error("Error fetching playlists: %s", err)
@@ -457,8 +361,6 @@ class KionMusicClient:
         """
         try:
             result = await self._call_with_retry(lambda c: c.users_likes_playlists())
-            if result is None:
-                return []
             playlists = []
             for like in result:
                 if like.playlist is not None:
@@ -470,8 +372,6 @@ class KionMusicClient:
         except (NetworkError, ProviderUnavailableError) as err:
             LOGGER.error("Error fetching liked playlists: %s", err)
             raise ResourceTemporarilyUnavailable("Failed to fetch liked playlists") from err
-
-    # Search
 
     async def search(
         self,
@@ -497,8 +397,6 @@ class KionMusicClient:
         except (NetworkError, ProviderUnavailableError) as err:
             LOGGER.error("Search error: %s", err)
             raise ResourceTemporarilyUnavailable("Search failed") from err
-
-    # Get single items
 
     async def get_track(self, track_id: str) -> KionTrack | None:
         """
@@ -538,7 +436,7 @@ class KionMusicClient:
         except (BadRequestError, NetworkError, ProviderUnavailableError) as err:
             LOGGER.debug("Error fetching lyrics for track %s: %s", track_id, err)
             return None, False
-        except Exception as err:
+        except Exception as err:  # noqa: BLE001 - lyrics are optional, service errors vary
             # Catch any other errors (e.g., geo-restrictions, API changes)
             LOGGER.debug("Unexpected error fetching lyrics for track %s: %s", track_id, err)
             return None, False
@@ -559,12 +457,12 @@ class KionMusicClient:
                 LOGGER.debug("Lyrics not available for track %s", track_id)
                 return None, False
 
-            track_lyrics = await track.get_lyrics_async()
+            track_lyrics = await self._call_no_retry(lambda _c: track.get_lyrics_async())
             if not track_lyrics:
                 LOGGER.debug("Failed to get lyrics metadata for track %s", track_id)
                 return None, False
 
-            lyrics_text = await track_lyrics.fetch_lyrics_async()
+            lyrics_text = await self._call_no_retry(lambda _c: track_lyrics.fetch_lyrics_async())
             if not lyrics_text:
                 return None, False
 
@@ -576,7 +474,7 @@ class KionMusicClient:
         except (BadRequestError, NetworkError, ProviderUnavailableError) as err:
             LOGGER.debug("Error fetching lyrics for track %s: %s", track_id, err)
             return None, False
-        except Exception as err:
+        except Exception as err:  # noqa: BLE001 - lyrics are optional, service errors vary
             # Catch any other errors (e.g., geo-restrictions, API changes)
             LOGGER.debug("Unexpected error fetching lyrics for track %s: %s", track_id, err)
             return None, False
@@ -587,14 +485,14 @@ class KionMusicClient:
 
         :param track_ids: List of track IDs.
         :return: List of track objects.
-        :raises ResourceTemporarilyUnavailable: On network errors after retry.
+        :raises ResourceTemporarilyUnavailable: On a rejected request or network errors after retry.
         """
         try:
             result = await self._call_with_retry(lambda c: c.tracks(track_ids))
             return result or []
         except BadRequestError as err:
             LOGGER.error("Error fetching tracks: %s", err)
-            return []
+            raise ResourceTemporarilyUnavailable("Track batch request rejected") from err
         except (NetworkError, ProviderUnavailableError) as err:
             LOGGER.error("Error fetching tracks (retry failed): %s", err)
             raise ResourceTemporarilyUnavailable("Failed to fetch tracks") from err
@@ -772,7 +670,15 @@ class KionMusicClient:
             LOGGER.warning("Network error fetching playlist %s/%s: %s", user_id, playlist_id, err)
             raise ResourceTemporarilyUnavailable("Failed to fetch playlist") from err
 
-    # Streaming
+    async def fetch_playlist_tracks(self, playlist: KionPlaylist) -> list[TrackShort]:
+        """
+        Fetch the tracks of a playlist that the API returned without them.
+
+        :param playlist: Playlist object as returned by get_playlist.
+        :return: The tracks of the playlist.
+        :raises RateLimited: When KION answers with a rate limit.
+        """
+        return await self._call_no_retry(lambda _c: playlist.fetch_tracks_async())
 
     async def get_track_download_info(
         self, track_id: str, get_direct_links: bool = True
@@ -874,7 +780,8 @@ class KionMusicClient:
 
         async def _do_request(c: ClientAsync) -> dict[str, Any] | None:
             url, params = _build_signed_params(c)
-            return await c._request.get(url, params=params)  # type: ignore[no-any-return]
+            result = await c.request.get(url, params=params)
+            return result if isinstance(result, dict) else None
 
         try:
             result = await self._call_with_retry(_do_request)
@@ -902,7 +809,7 @@ class KionMusicClient:
             )
         except asyncio.CancelledError:
             raise
-        except Exception as err:
+        except Exception as err:  # noqa: BLE001 - any failure means no stream info
             LOGGER.warning(
                 "get-file-info for track %s: Unexpected %s: %s",
                 track_id,
@@ -911,8 +818,6 @@ class KionMusicClient:
             )
 
         return None
-
-    # Discovery / recommendations
 
     async def get_feed(self) -> Feed | None:
         """
@@ -971,7 +876,7 @@ class KionMusicClient:
         :return: List of album objects.
         """
         try:
-            result = await self._call_with_retry(lambda c: c.albums(album_ids))
+            result = await self._call_with_retry(lambda c: c.albums(list(album_ids)))
             return result or []
         except (BadRequestError, NetworkError, ProviderUnavailableError) as err:
             LOGGER.debug("Error fetching albums: %s", err)
@@ -985,7 +890,7 @@ class KionMusicClient:
         :return: List of playlist objects.
         """
         try:
-            result = await self._call_with_retry(lambda c: c.playlists_list(playlist_ids))
+            result = await self._call_with_retry(lambda c: c.playlists_list(list(playlist_ids)))
             return result or []
         except (BadRequestError, NetworkError, ProviderUnavailableError) as err:
             LOGGER.debug("Error fetching playlists: %s", err)
@@ -1074,36 +979,6 @@ class KionMusicClient:
         :return: List of wave category dicts, or None on error.
         """
         return await self._get_landing_waves("waves")
-
-    async def _get_landing_waves(self, block: str) -> list[dict[str, Any]] | None:
-        """
-        Fetch wave categories from a /landing-blocks/<block> endpoint.
-
-        Note: Response keys are auto-converted from camelCase to snake_case
-        by the kion-music library's JSON parser.
-
-        :param block: Block name, e.g. 'waves' or 'mixes-waves'.
-        :return: List of wave category dicts, or None on error.
-        """
-
-        async def _get(c: ClientAsync) -> dict[str, Any]:
-            url = f"{c.base_url}/landing-blocks/{block}"
-            return await c._request.get(url)  # type: ignore[no-any-return]
-
-        try:
-            result = await self._call_with_retry(_get)
-            if result and isinstance(result, dict):
-                waves = result.get("waves", [])
-                LOGGER.debug(
-                    "landing-blocks/%s returned %d categories",
-                    block,
-                    len(waves) if isinstance(waves, list) else -1,
-                )
-                return waves if isinstance(waves, list) else []
-            return None
-        except (BadRequestError, NetworkError, ProviderUnavailableError) as err:
-            LOGGER.debug("Error fetching landing-blocks/%s: %s", block, err)
-            return None
 
     async def get_wave_stations(
         self, language: str | None = None
@@ -1202,8 +1077,6 @@ class KionMusicClient:
             stations.append((station_id, name, image_url))
         return stations
 
-    # Library modifications
-
     async def like_track(self, track_id: str) -> bool:
         """
         Add a track to liked tracks.
@@ -1287,3 +1160,143 @@ class KionMusicClient:
         except (BadRequestError, NetworkError, ProviderUnavailableError) as err:
             LOGGER.error("Error unliking artist %s: %s", artist_id, err)
             return False
+
+    async def _ensure_connected(self) -> ClientAsync:
+        """Ensure the client is connected, attempting reconnect if needed."""
+        if self._client is not None:
+            return self._client
+        async with self._reconnect_lock:
+            # Re-check after acquiring lock — another task may have connected already
+            if self._client is not None:
+                return self._client  # type: ignore[unreachable]
+            LOGGER.info("Client disconnected, attempting to reconnect...")
+            try:
+                await self.connect()
+            except LoginFailed:
+                raise
+            except Exception as err:
+                raise ProviderUnavailableError("Client not connected and reconnect failed") from err
+        return cast("ClientAsync", self._client)
+
+    def _is_connection_error(self, err: Exception) -> bool:
+        """Return True if the exception indicates a connection or server drop."""
+        if isinstance(err, BadRequestError):
+            return False
+        if isinstance(err, NetworkError) and not self._is_rate_limit_error(err):
+            return True
+        msg = str(err).lower()
+        return "disconnect" in msg or "connection" in msg or "timeout" in msg
+
+    def _is_rate_limit_error(self, err: Exception) -> bool:
+        """Return True if the exception indicates a rate-limit response from Kion."""
+        if not isinstance(err, NetworkError):
+            return False
+        msg = str(err).lower()
+        return "429" in msg or "too many requests" in msg or "rate limit" in msg
+
+    def _raise_on_rate_limit(self, err: Exception) -> None:
+        """
+        Raise RateLimited and hold back every further request when err is a rate limit response.
+
+        :param err: The error a KION request failed with.
+        :raises RateLimited: When err is a rate limit response.
+        """
+        if self._is_rate_limit_error(err):
+            self._throttler.set_cooldown(_RATE_LIMIT_COOLDOWN)
+            raise RateLimited("KION Music rate limit", backoff_time=_RATE_LIMIT_COOLDOWN) from err
+
+    async def _reconnect(self) -> None:
+        """
+        Disconnect and connect again to recover from Server disconnected / connection errors.
+
+        Enforces a 30-second cooldown between reconnect attempts to avoid hammering Kion
+        and triggering rate limiting. A lock ensures concurrent callers don't bypass the cooldown.
+        """
+        async with self._reconnect_lock:
+            now = time.monotonic()
+            if now - self._last_reconnect_at < 30.0:
+                raise ProviderUnavailableError("Reconnect cooldown active, skipping")
+            self._last_reconnect_at = now
+            await self.disconnect()
+            await self.connect()
+
+    async def _call_with_retry(self, func: Callable[[ClientAsync], Awaitable[_T]]) -> _T:
+        """
+        Execute an async API call with throttling and one reconnect attempt on connection error.
+
+        :param func: Async callable that takes a ClientAsync and returns a result.
+        :return: The result of the API call.
+        """
+        async with self._throttler.acquire():
+            client = await self._ensure_connected()
+        try:
+            return await func(client)
+        except Exception as err:
+            self._raise_on_rate_limit(err)
+            if not self._is_connection_error(err):
+                raise
+            LOGGER.warning("Connection error, reconnecting and retrying: %s", err)
+            try:
+                await self._reconnect()
+            except Exception as recon_err:
+                raise ProviderUnavailableError("Reconnect failed") from recon_err
+            client = cast("ClientAsync", self._client)
+            async with self._throttler.acquire():
+                try:
+                    return await func(client)
+                except NetworkError as retry_err:
+                    self._raise_on_rate_limit(retry_err)
+                    raise
+
+    async def _call_no_retry(self, func: Callable[[ClientAsync], Awaitable[_T]]) -> _T:
+        """
+        Execute an async API call without reconnect retry on call failure.
+
+        Used for fire-and-forget calls (e.g. rotor feedback) where a failed request
+        should be silently dropped rather than triggering a reconnect cycle that
+        could cause rate limiting. Note: _ensure_connected() is still called to
+        establish the initial connection if needed; only the reconnect-on-error
+        path is skipped. Also used for calls on objects the API returned: those use
+        the connection they were fetched with, so a reconnect would not help them.
+
+        :param func: Async callable that takes a ClientAsync and returns a result.
+        :return: The result of the API call.
+        """
+        async with self._throttler.acquire():
+            client = await self._ensure_connected()
+        try:
+            return await func(client)
+        except NetworkError as err:
+            self._raise_on_rate_limit(err)
+            raise
+
+    async def _get_landing_waves(self, block: str) -> list[dict[str, Any]] | None:
+        """
+        Fetch wave categories from a /landing-blocks/<block> endpoint.
+
+        Note: Response keys are auto-converted from camelCase to snake_case
+        by the kion-music library's JSON parser.
+
+        :param block: Block name, e.g. 'waves' or 'mixes-waves'.
+        :return: List of wave category dicts, or None on error.
+        """
+
+        async def _get(c: ClientAsync) -> dict[str, Any] | None:
+            url = f"{c.base_url}/landing-blocks/{block}"
+            result = await c.request.get(url)
+            return result if isinstance(result, dict) else None
+
+        try:
+            result = await self._call_with_retry(_get)
+            if result and isinstance(result, dict):
+                waves = result.get("waves", [])
+                LOGGER.debug(
+                    "landing-blocks/%s returned %d categories",
+                    block,
+                    len(waves) if isinstance(waves, list) else -1,
+                )
+                return waves if isinstance(waves, list) else []
+            return None
+        except (BadRequestError, NetworkError, ProviderUnavailableError) as err:
+            LOGGER.debug("Error fetching landing-blocks/%s: %s", block, err)
+            return None

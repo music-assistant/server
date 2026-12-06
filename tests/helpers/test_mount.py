@@ -6,6 +6,7 @@ import pytest
 from music_assistant_models.errors import LoginFailed, SetupFailedError, UnsupportedSystemError
 
 from music_assistant.helpers.mount import (
+    UNMOUNT_TIMEOUT,
     build_cifs_mount_cmd,
     build_nfs_mount_cmd,
     classify_mount_error,
@@ -14,7 +15,7 @@ from music_assistant.helpers.mount import (
     unmount,
 )
 
-MOUNT_PATH = "/tmp/filesystem_smb--test"  # noqa: S108
+MOUNT_PATH = "/tmp/music-assistant-mounts/music"  # noqa: S108
 ISMOUNT = "music_assistant.helpers.mount.os.path.ismount"
 CHECK_OUTPUT = "music_assistant.helpers.mount.check_output"
 PLATFORM_SYSTEM = "music_assistant.helpers.mount.platform.system"
@@ -60,14 +61,12 @@ def test_cifs_command_on_linux_as_guest(username: str | None) -> None:
     assert env == {}
 
 
-def test_cifs_command_on_linux_read_only_with_subfolder_and_cache_mode() -> None:
-    """A read-only mount of a subfolder keeps the other options of today's SMB source."""
-    cmd, _env = build_cifs_mount_cmd(
-        "Linux", "nas.local", "music/albums", MOUNT_PATH, read_only=True, cache_mode="strict"
-    )
+def test_cifs_command_on_linux_read_only() -> None:
+    """A read-only mount keeps the other options."""
+    cmd, _env = build_cifs_mount_cmd("Linux", "nas.local", "music", MOUNT_PATH, read_only=True)
 
-    assert cmd[4].startswith("ro,guest,cache=strict,iocharset=utf8,")
-    assert cmd[5] == "//nas.local/music/albums"
+    assert cmd[4] == f"ro,guest,{LINUX_CIFS_OPTIONS}"
+    assert cmd[5] == "//nas.local/music"
 
 
 @pytest.mark.parametrize(
@@ -133,6 +132,19 @@ def test_cifs_command_on_linux_keeps_names_as_they_are() -> None:
     assert "username=user@realm" in cmd[4]
 
 
+@pytest.mark.parametrize(
+    ("username", "share"),
+    [("user,uid=1000", "music"), ("user=x", "music"), ("marcel", "music,uid=1000")],
+)
+def test_cifs_command_on_linux_rejects_option_separators(username: str, share: str) -> None:
+    """A user or share that would add options to the Linux mount command is refused."""
+    with pytest.raises(SetupFailedError):
+        build_cifs_mount_cmd("Linux", "nas.local", share, MOUNT_PATH, username=username)
+
+    # the macOS URL encodes them instead
+    build_cifs_mount_cmd("Darwin", "nas.local", share, MOUNT_PATH, username=username)
+
+
 @pytest.mark.parametrize(("username", "password"), [(None, None), ("Guest", "pw"), ("", "pw")])
 def test_cifs_command_on_macos_as_guest_read_only(
     username: str | None, password: str | None
@@ -159,7 +171,7 @@ def test_cifs_command_on_macos_as_guest_read_only(
     ],
 )
 def test_nfs_command(system: str, options: str) -> None:
-    """An NFS export is mounted with the options of today's NFS source."""
+    """An NFS export is mounted soft, with short timeouts and without access times."""
     assert build_nfs_mount_cmd(system, "nas.local", "/volume1/music", MOUNT_PATH) == [
         "mount",
         "-t",
@@ -277,7 +289,7 @@ async def test_unmount_success() -> None:
         patch(CHECK_OUTPUT, AsyncMock(return_value=(0, b""))) as check_output,
     ):
         await unmount(MOUNT_PATH, logger)
-    check_output.assert_awaited_once_with("umount", MOUNT_PATH)
+    check_output.assert_awaited_once_with("umount", MOUNT_PATH, timeout=UNMOUNT_TIMEOUT)
     logger.warning.assert_not_called()
 
 
@@ -329,3 +341,26 @@ async def test_unmount_no_raise_when_detached() -> None:
         patch(CHECK_OUTPUT, check_output),
     ):
         await unmount(MOUNT_PATH, MagicMock())
+
+
+async def test_unmount_without_answer_escalates() -> None:
+    """A umount that does not finish in time is escalated to a detach."""
+    check_output = AsyncMock(side_effect=[TimeoutError, (0, b"")])
+    with (
+        patch(ISMOUNT, return_value=True),
+        patch(CHECK_OUTPUT, check_output),
+        patch(PLATFORM_SYSTEM, return_value="Linux"),
+    ):
+        await unmount(MOUNT_PATH, MagicMock())
+    assert check_output.await_args_list[1].args == ("umount", "-l", MOUNT_PATH)
+
+
+async def test_unmount_raises_when_detach_has_no_answer() -> None:
+    """A mountpoint that no umount answers for in time is reported as a setup failure."""
+    with (
+        patch(ISMOUNT, return_value=True),
+        patch(CHECK_OUTPUT, AsyncMock(side_effect=TimeoutError)),
+        pytest.raises(SetupFailedError) as exc_info,
+    ):
+        await unmount(MOUNT_PATH, MagicMock())
+    assert exc_info.value.translation_key == "unmount_failed"

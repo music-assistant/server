@@ -25,6 +25,7 @@ from typing import TYPE_CHECKING, Any
 from music_assistant_models.auth import Scope
 
 from music_assistant.helpers.api import api_command
+from music_assistant.helpers.app_vars import has_bundled_app_vars
 from music_assistant.helpers.datetime import from_utc_timestamp, utc
 from music_assistant.helpers.diagnostics import (
     REDACTION_NOTICE,
@@ -39,14 +40,14 @@ from music_assistant.models.core_controller import CoreController
 from music_assistant.models.provider import Provider
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable
+    from collections.abc import Awaitable, Callable, Iterable
 
     from music_assistant_models.config_entries import CoreConfig
 
     from music_assistant.helpers.json import SerializableType
     from music_assistant.mass import MusicAssistant
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 10
 # maximum time one section contributor may take before it is dropped from the report
 SECTION_TIMEOUT = 2.0
 
@@ -58,6 +59,7 @@ CORE_CONTROLLER_ATTRS = (
     "music",
     "player_queues",
     "players",
+    "provider_proxy",
     "storage",
     "streams",
     "tasks",
@@ -136,6 +138,39 @@ class DiagnosticsController(CoreController):
         """
         return await self._build_report(include_log_tail=include_log_tail)
 
+    def get_recent_exceptions(
+        self, logger_names: Iterable[str], limit: int
+    ) -> list[dict[str, str | int]]:
+        """
+        Return the (sanitized) exceptions that the given loggers logged, most recent first.
+
+        Each holds its type, how often it was logged, where it was raised and its message,
+        without a traceback.
+
+        :param logger_names: The names of the loggers, whose children count as well.
+        :param limit: The most exceptions to return.
+        """
+        names = tuple(logger_names)
+        _, exceptions = self._log_handler.snapshot()
+        matching = [
+            entry
+            for entry in exceptions
+            if any(
+                entry.logger_name == name or entry.logger_name.startswith(f"{name}.")
+                for name in names
+            )
+        ]
+        matching.sort(key=lambda entry: entry.last_seen, reverse=True)
+        return [
+            {
+                "type": entry.exc_type,
+                "count": entry.count,
+                "origin": sanitize_text(entry.origin),
+                "message": sanitize_text(entry.message),
+            }
+            for entry in matching[:limit]
+        ]
+
     async def _build_report(self, include_log_tail: bool = False) -> dict[str, Any]:
         """Assemble the full report; every part is isolated so the report never fails."""
         report: dict[str, Any] = {
@@ -151,7 +186,7 @@ class DiagnosticsController(CoreController):
         ):
             try:
                 report[key] = await builder()
-            except Exception as err:
+            except Exception as err:  # noqa: BLE001 - a failing part must not fail the whole report
                 report[key] = {"error": sanitize_text(f"{type(err).__name__}: {err}")}
         if include_log_tail:
             report["log_tail"] = self._build_log_tail()
@@ -168,6 +203,9 @@ class DiagnosticsController(CoreController):
             "platform": platform.platform(),
             "machine": platform.machine(),
             "hass_addon": self.mass.running_as_hass_addon,
+            "unsupported_install": self.mass.unsupported_install,
+            "bundled_app_vars": has_bundled_app_vars(),
+            "build_info": self.mass.build_info,
             "safe_mode": self.mass.safe_mode,
             "uptime_seconds": round(time.monotonic() - self._started_at),
             "event_loop_lag_ms": await self._measure_loop_lag(),
@@ -197,7 +235,7 @@ class DiagnosticsController(CoreController):
             try:
                 result = builder()
                 census[key] = await result if inspect.isawaitable(result) else result
-            except Exception as err:
+            except Exception as err:  # noqa: BLE001 - a failing part must not fail the whole report
                 census[key] = {"error": sanitize_text(f"{type(err).__name__}: {err}")}
         return census
 
@@ -225,12 +263,10 @@ class DiagnosticsController(CoreController):
         by_provider: Counter[str] = Counter()
         by_type: Counter[str] = Counter()
         total = available = 0
-        for player in self.mass.players.all_players(
-            return_unavailable=True, return_disabled=True, return_protocol_players=True
-        ):
+        for player in self.mass.players.iter_players(return_unavailable=True):
             total += 1
             available += int(player.available)
-            by_provider[player.provider.domain] += 1
+            by_provider[player.provider_id.split("--", maxsplit=1)[0]] += 1
             by_type[player.type.value] += 1
         return {
             "total": total,
@@ -309,9 +345,9 @@ class DiagnosticsController(CoreController):
         for provider in sorted(self.mass.providers, key=lambda prov: prov.instance_id):
             if type(provider).get_diagnostics is Provider.get_diagnostics:
                 continue
-            producers.append(
-                (f"provider.{provider.instance_id}", provider.get_diagnostics, SECTION_TIMEOUT)
-            )
+            # the domain makes a source readable whose id comes from another provider
+            name = f"provider.{provider.domain}.{provider.instance_id}"
+            producers.append((name, provider.get_diagnostics, SECTION_TIMEOUT))
         producers.extend(
             (name, callback, SECTION_TIMEOUT if timeout is None else timeout)
             for name, (callback, timeout) in self._sections.items()
@@ -337,7 +373,7 @@ class DiagnosticsController(CoreController):
             # roundtrip through JSON to normalize (and validate) the data,
             # then sanitize all string values in the result
             return name, sanitize_data(json_loads(json_dumps(result)))
-        except Exception as err:
+        except Exception as err:  # noqa: BLE001 - contributor code, a failing section must not fail the report
             return name, {"error": sanitize_text(f"{type(err).__name__}: {err}")}
 
     def _build_log_tail(self) -> list[dict[str, str]]:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import unittest.mock
+from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -14,11 +15,23 @@ from music_assistant.controllers.streams.audio_analysis import (
     REALTIME_ANALYSIS_MAX_SESSIONS,
     AudioAnalysisController,
 )
-from music_assistant.controllers.streams.audio_buffer import AudioBuffer, AudioBufferDiscarded
+from music_assistant.controllers.streams.audio_buffer import (
+    AudioBuffer,
+    AudioBufferDiscarded,
+    AudioBufferEOF,
+)
+from music_assistant.controllers.streams.smart_fades.vocal import (
+    VOCAL_ACTIVITY_BINS,
+    first_vocal_onset,
+)
+from music_assistant.models.audio_analysis import AudioAnalysisData
 from music_assistant.models.audio_analysis_provider import (
     AnalysisSessionData,
     AudioAnalysisProvider,
 )
+
+if TYPE_CHECKING:
+    from music_assistant_models.streamdetails import StreamDetails
 
 TEST_PCM_FORMAT = AudioFormat(
     content_type=ContentType.PCM_S16LE,
@@ -39,6 +52,8 @@ def _create_mock_provider(
     prov.name = name
     prov.domain = domain
     prov.available = True
+    prov.unloading = False
+    prov.media_types = frozenset(MediaType)
     prov.start_analysis = AsyncMock(return_value=True)
     prov.process_pcm_chunk = AsyncMock()
     prov.finalize = AsyncMock()
@@ -117,7 +132,9 @@ def mock_stream_details() -> MagicMock:
 @pytest.fixture
 def controller(mock_streams: MagicMock) -> AudioAnalysisController:
     """Return an AudioAnalysisController wired to mock_streams."""
-    return AudioAnalysisController(mock_streams)
+    controller = AudioAnalysisController(mock_streams)
+    controller._database_ready = True
+    return controller
 
 
 @pytest.fixture
@@ -472,6 +489,50 @@ async def test_idle_monitor_keeps_models_while_finalize_in_flight(
 # -- Edge cases --
 
 
+class _ReloadableProvider(AudioAnalysisProvider):
+    """Concrete provider, so its real unload() runs against the controller."""
+
+    async def _start_analysis(
+        self, session_id: str, streamdetails: StreamDetails, audio_format: AudioFormat
+    ) -> bool:
+        return True
+
+    async def process_pcm_chunk(self, session_id: str, pcm_chunk: bytes) -> None:
+        return None
+
+    async def _finalize(self, session_id: str) -> AudioAnalysisData | None:
+        return None
+
+
+@pytest.mark.asyncio
+async def test_reloaded_provider_does_not_inherit_running_sessions(
+    controller: AudioAnalysisController,
+    mock_mass: MagicMock,
+) -> None:
+    """A provider loaded under the id of an unloaded one gets none of its running sessions."""
+    mock_mass.streams.audio_analysis = controller
+    config = MagicMock(instance_id="reloaded", get_value=MagicMock(return_value="GLOBAL"))
+    old = _ReloadableProvider(mock_mass, MagicMock(domain="reloaded"), config, set())
+    new = _create_mock_provider(instance_id="reloaded", domain="reloaded")
+    other = _create_mock_provider(instance_id="other", domain="other")
+    controller._active_sessions["shared"] = {"reloaded", "other"}
+    controller._active_sessions["alone"] = {"reloaded"}
+
+    await old.unload()
+    mock_mass.get_provider = MagicMock(side_effect={"reloaded": new, "other": other}.get)
+    await controller._distribute_chunk("shared", ONE_SECOND_CHUNK)
+    controller._finalize_providers("shared")
+    await _await_tasks(mock_mass)
+
+    # a session left without providers ends, the other provider keeps its session
+    assert "alone" not in controller._active_sessions
+    other.process_pcm_chunk.assert_awaited_once()
+    other.finalize.assert_awaited_once()
+    new.start_analysis.assert_not_awaited()
+    new.process_pcm_chunk.assert_not_awaited()
+    new.finalize.assert_not_awaited()
+
+
 @pytest.mark.asyncio
 async def test_worker_drops_session_when_falling_behind(
     controller: AudioAnalysisController,
@@ -599,6 +660,191 @@ async def test_slow_provider_removed_after_timeout(
 
 
 @pytest.mark.asyncio
+async def test_fast_provider_finalizes_without_waiting_for_a_slow_one(
+    controller: AudioAnalysisController,
+    audio_buffer: AudioBuffer,
+    mock_stream_details: MagicMock,
+    mock_mass: MagicMock,
+) -> None:
+    """A provider that has read the whole buffer is finalized while a slower one still works."""
+    prov_slow = _create_mock_provider(instance_id="prov_slow", name="SlowProv")
+    release = asyncio.Event()
+
+    async def _slow(_session_id: str, _chunk: bytes) -> None:
+        await release.wait()
+
+    prov_slow.process_pcm_chunk = AsyncMock(side_effect=_slow)
+    prov_fast = _create_mock_provider(instance_id="prov_fast", name="FastProv")
+    mock_mass.get_providers.return_value = [prov_slow, prov_fast]
+    mock_mass.get_provider = MagicMock(
+        side_effect=lambda pid: {"prov_slow": prov_slow, "prov_fast": prov_fast}[pid]
+    )
+
+    await controller.start_analysis(audio_buffer, mock_stream_details)
+    await _send_chunks(audio_buffer, 3)
+    for _ in range(100):
+        if prov_fast.finalize.call_count:
+            break
+        await asyncio.sleep(0.01)
+
+    assert prov_fast.process_pcm_chunk.call_count == 3
+    prov_fast.finalize.assert_called_once()
+    assert prov_slow.process_pcm_chunk.call_count == 1
+    prov_slow.finalize.assert_not_called()
+
+    release.set()
+    await _await_tasks(mock_mass)
+    assert prov_slow.process_pcm_chunk.call_count == 3
+    prov_slow.finalize.assert_called_once()
+
+
+class _WindowBuffer:
+    """Buffer stand-in whose retained window the test moves, so one reader can fall behind."""
+
+    def __init__(self, chunk_count: int) -> None:
+        self.chunk_count = chunk_count
+        self.first_buffered_chunk = 0
+        self.pcm_format = TEST_PCM_FORMAT
+
+    def register_cancel_callback(self, _callback: object) -> None:
+        return
+
+    async def read_chunk_for_analysis(self, chunk_number: int) -> bytes:
+        if chunk_number < self.first_buffered_chunk:
+            raise AudioBufferDiscarded
+        if chunk_number < self.chunk_count:
+            return ONE_SECOND_CHUNK
+        raise AudioBufferEOF
+
+
+@pytest.mark.asyncio
+async def test_provider_that_falls_behind_is_dropped_alone(
+    controller: AudioAnalysisController,
+    mock_stream_details: MagicMock,
+    mock_mass: MagicMock,
+) -> None:
+    """A provider whose next chunk left the buffer is cancelled; the others still finalize."""
+    prov_slow = _create_mock_provider(instance_id="prov_slow", name="SlowProv")
+    release = asyncio.Event()
+
+    async def _slow(_session_id: str, _chunk: bytes) -> None:
+        await release.wait()
+
+    prov_slow.process_pcm_chunk = AsyncMock(side_effect=_slow)
+    prov_fast = _create_mock_provider(instance_id="prov_fast", name="FastProv")
+    mock_mass.get_providers.return_value = [prov_slow, prov_fast]
+    mock_mass.get_provider = MagicMock(
+        side_effect=lambda pid: {"prov_slow": prov_slow, "prov_fast": prov_fast}[pid]
+    )
+    window = _WindowBuffer(chunk_count=5)
+
+    await controller.start_analysis(window, mock_stream_details)  # type: ignore[arg-type]
+    for _ in range(100):
+        if prov_fast.finalize.call_count:
+            break
+        await asyncio.sleep(0.01)
+    # playback moved on: the chunk the slow provider needs next is gone
+    window.first_buffered_chunk = 3
+    release.set()
+    await _await_tasks(mock_mass)
+
+    prov_fast.finalize.assert_called_once()
+    prov_slow.finalize.assert_not_called()
+    prov_slow.cancel.assert_called_once_with(mock_stream_details.uri)
+    assert prov_slow.process_pcm_chunk.call_count == 1
+    assert controller._active_sessions == {}
+
+
+@pytest.mark.asyncio
+async def test_a_failing_provider_keeps_the_others_tracked(
+    controller: AudioAnalysisController,
+    audio_buffer: AudioBuffer,
+    mock_stream_details: MagicMock,
+    mock_mass: MagicMock,
+) -> None:
+    """A reader that raises leaves the session's worker tracked until every reader is done."""
+    prov_bad = _create_mock_provider(instance_id="prov_bad", name="BadProv")
+    prov_bad.process_pcm_chunk = AsyncMock(side_effect=RuntimeError("boom"))
+    prov_bad.abort = AsyncMock(side_effect=RuntimeError("abort failed"))
+    prov_slow = _create_mock_provider(instance_id="prov_slow", name="SlowProv")
+    release = asyncio.Event()
+
+    async def _slow(_session_id: str, _chunk: bytes) -> None:
+        await release.wait()
+
+    prov_slow.process_pcm_chunk = AsyncMock(side_effect=_slow)
+    mock_mass.get_providers.return_value = [prov_bad, prov_slow]
+    mock_mass.get_provider = MagicMock(
+        side_effect=lambda pid: {"prov_bad": prov_bad, "prov_slow": prov_slow}[pid]
+    )
+    session_key = mock_stream_details.uri
+
+    await controller.start_analysis(audio_buffer, mock_stream_details)
+    await _send_chunks(audio_buffer, 3)
+    for _ in range(20):
+        await asyncio.sleep(0.01)
+
+    prov_bad.abort.assert_awaited_once()
+    assert session_key in controller._workers
+    assert not controller._workers[session_key].done()
+
+    release.set()
+    await _await_tasks(mock_mass)
+    prov_slow.finalize.assert_called_once()
+    assert controller._workers == {}
+
+
+@pytest.mark.asyncio
+async def test_teardown_ends_every_reader(
+    controller: AudioAnalysisController,
+    audio_buffer: AudioBuffer,
+    mock_stream_details: MagicMock,
+    mock_mass: MagicMock,
+) -> None:
+    """Tearing the buffer down ends the readers wherever they are, leaving no task running."""
+    prov_slow = _create_mock_provider(instance_id="prov_slow", name="SlowProv")
+    never = asyncio.Event()
+
+    async def _stuck(_session_id: str, _chunk: bytes) -> None:
+        await never.wait()
+
+    prov_slow.process_pcm_chunk = AsyncMock(side_effect=_stuck)
+    prov_fast = _create_mock_provider(instance_id="prov_fast", name="FastProv")
+    mock_mass.get_providers.return_value = [prov_slow, prov_fast]
+    mock_mass.get_provider = MagicMock(
+        side_effect=lambda pid: {"prov_slow": prov_slow, "prov_fast": prov_fast}[pid]
+    )
+
+    await controller.start_analysis(audio_buffer, mock_stream_details)
+    for _ in range(3):
+        await audio_buffer._put(ONE_SECOND_CHUNK)
+    for _ in range(100):
+        if prov_fast.process_pcm_chunk.call_count == 3:
+            break
+        await asyncio.sleep(0.01)
+    # the fast reader waits for chunk 3, the slow one still works on chunk 0
+    assert prov_slow.process_pcm_chunk.call_count == 1
+    prov_slow.abort.assert_not_called()
+
+    await audio_buffer.clear()
+    await _await_tasks(mock_mass)
+
+    assert all(task.done() for task in mock_mass._created_tasks)
+    readers = [
+        task
+        for task in asyncio.all_tasks()
+        if "_provider_reader" in getattr(task.get_coro(), "__qualname__", "")
+    ]
+    assert readers == []
+    assert controller._workers == {}
+    assert controller._active_sessions == {}
+    prov_slow.cancel.assert_called_once()
+    prov_fast.cancel.assert_called_once()
+    prov_slow.finalize.assert_not_called()
+    prov_fast.finalize.assert_not_called()
+
+
+@pytest.mark.asyncio
 async def test_provider_rejects_analysis(
     controller: AudioAnalysisController,
     mock_mass: MagicMock,
@@ -685,3 +931,28 @@ async def test_finalize_swallows_finalize_exception_and_cleans_up() -> None:
 
     assert "test_session" not in provider._sessions
     provider.logger.error.assert_called_once()
+
+
+async def test_get_vocal_onset_is_none_without_analysis(
+    controller: AudioAnalysisController,
+) -> None:
+    """A track without stored analysis has no known vocal onset."""
+    controller.get_audio_analysis = AsyncMock(return_value=None)  # type: ignore[method-assign]
+
+    assert await controller.get_vocal_onset("test_123", "test_prov") is None
+    controller.get_audio_analysis.assert_awaited_once_with("test_123", "test_prov", MediaType.TRACK)
+
+
+async def test_get_vocal_onset_reads_the_stored_vocal_timeline(
+    controller: AudioAnalysisController,
+) -> None:
+    """The onset comes from the vocal-activity timeline of the stored analysis."""
+    vocal_activity = [0.0] * VOCAL_ACTIVITY_BINS
+    vocal_activity[300:400] = [0.9] * 100
+    analysis = AudioAnalysisData(duration=180.0, vocal_activity=vocal_activity)
+    controller.get_audio_analysis = AsyncMock(return_value=analysis)  # type: ignore[method-assign]
+
+    onset = await controller.get_vocal_onset("test_123", "test_prov")
+
+    assert onset is not None
+    assert onset == first_vocal_onset(analysis)

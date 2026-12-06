@@ -43,6 +43,7 @@ if TYPE_CHECKING:
     from music_assistant.models import ProviderInstanceType
 
 
+API_URL = "https://opml.radiotime.com"
 CACHE_CATEGORY_STREAMS = 1
 CACHE_CATEGORY_BROWSE_MAP = 2
 
@@ -174,7 +175,9 @@ class TuneInProvider(MusicProvider):
 
     async def get_library_radios(self) -> AsyncGenerator[Radio]:
         """Retrieve library/subscribed radio stations from the provider."""
-        data = await self.__get_data("Browse.ashx", c="presets")
+        data = await self.__get_data(
+            "Browse.ashx", c="presets", username=self.get_setup_value(CONF_USERNAME)
+        )
         if data is None or not isinstance(data.get("body"), list):
             raise InvalidDataError("TuneIn preset response contains no item list")
         async for item in self._parse_library_radio_items(data["body"]):
@@ -226,25 +229,6 @@ class TuneInProvider(MusicProvider):
             return UniqueList()
         return folder.items
 
-    @use_cache(3600 * 3, base_class=RecommendationFolder)
-    async def _get_trending_folder(self) -> RecommendationFolder | None:
-        """Get the trending stations row with items, or None if unavailable."""
-        data = await self.__get_data("Browse.ashx", c="trending")
-        if not data or "body" not in data:
-            return None
-        all_stations = [
-            self._parse_radio_lazy(item)
-            for item in data["body"]
-            if item.get("type") == "audio" and "preset_id" in item
-        ]
-        return RecommendationFolder(
-            item_id="trending",
-            provider=self.instance_id,
-            name="Trending",
-            translation_key="trending_stations",
-            items=UniqueList(random.sample(all_stations, min(20, len(all_stations)))),
-        )
-
     async def get_stream_details(self, item_id: str, media_type: MediaType) -> StreamDetails:
         """Get stream details for a radio station."""
         if item_id.startswith("http"):
@@ -264,7 +248,8 @@ class TuneInProvider(MusicProvider):
         if "--" in item_id:
             # handle this for backwards compatibility
             item_id = item_id.split("--", maxsplit=1)[0]
-        if stream_info := await self._get_stream_info(item_id):
+        # stations move to new stream hosts, so resolve the current url at playback time
+        if stream_info := await self._get_stream_info(item_id, refresh=True):
             # assuming here that the streams are sorted by quality (bitrate)
             # and the first one is the best quality
             preferred_stream = stream_info[0]
@@ -302,6 +287,25 @@ class TuneInProvider(MusicProvider):
                         break
         result.radio = radios
         return result
+
+    @use_cache(3600 * 3, base_class=RecommendationFolder)
+    async def _get_trending_folder(self) -> RecommendationFolder | None:
+        """Get the trending stations row with items, or None if unavailable."""
+        data = await self.__get_data("Browse.ashx", c="trending")
+        if not data or "body" not in data:
+            return None
+        all_stations = [
+            self._parse_radio_lazy(item)
+            for item in data["body"]
+            if item.get("type") == "audio" and "preset_id" in item
+        ]
+        return RecommendationFolder(
+            item_id="trending",
+            provider=self.instance_id,
+            name="Trending",
+            translation_key="trending_stations",
+            items=UniqueList(random.sample(all_stations, min(20, len(all_stations)))),
+        )
 
     async def _parse_library_radio_items(
         self, items: list[Any], folder: str | None = None
@@ -522,19 +526,22 @@ class TuneInProvider(MusicProvider):
             )
         return radio
 
-    async def _get_stream_info(self, preset_id: str) -> list[dict[str, Any]]:
-        """Get stream info for a radio station."""
+    async def _get_stream_info(
+        self, preset_id: str, *, refresh: bool = False
+    ) -> list[dict[str, Any]]:
+        """Get stream info for a radio station, optionally bypassing the cache."""
         cached_data = await self.mass.cache.get(
             preset_id, provider=self.instance_id, category=CACHE_CATEGORY_STREAMS
         )
-        if cached_data is not None:
-            # We know from cache this is the right type
-            assert isinstance(cached_data, list)
+        # We know from cache this is the right type
+        assert cached_data is None or isinstance(cached_data, list)
+        if cached_data and not refresh:
             return cached_data
 
         data = await self.__get_data("Tune.ashx", id=preset_id)
-        if not data:
-            return []
+        if not data or not data.get("body"):
+            # fall back to the last known streams when TuneIn returns none
+            return cached_data or []
 
         body_data = data["body"]
         assert isinstance(body_data, list)
@@ -552,9 +559,8 @@ class TuneInProvider(MusicProvider):
         if endpoint.startswith("http"):
             url = endpoint
         else:
-            url = f"https://opml.radiotime.com/{endpoint}"
+            url = f"{API_URL}/{endpoint}"
             kwargs["formats"] = "ogg,aac,wma,mp3,hls"
-            kwargs["username"] = self.get_setup_value(CONF_USERNAME)
             kwargs["partnerId"] = "1"
             kwargs["render"] = "json"
         locale = self.mass.metadata.locale.replace("_", "-")
@@ -562,7 +568,7 @@ class TuneInProvider(MusicProvider):
         headers = {"Accept-Language": f"{locale}, {language};q=0.9, *;q=0.5"}
         async with (
             self._throttler,
-            self.mass.http_session.get(url, params=kwargs, headers=headers, ssl=False) as response,
+            self.mass.http_session.get(url, params=kwargs, headers=headers) as response,
         ):
             result: Any = await response.json()
             if not result or "error" in result:

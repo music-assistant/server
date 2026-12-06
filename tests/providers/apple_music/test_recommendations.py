@@ -3,11 +3,19 @@
 from __future__ import annotations
 
 import asyncio
+import json
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import AsyncMock, Mock
 
 import pytest
-from music_assistant_models.media_items import Playlist, UniqueList
+from music_assistant_models.media_items import (
+    Album,
+    Playlist,
+    Radio,
+    RecommendationFolder,
+    UniqueList,
+)
 
 from music_assistant.providers.apple_music.provider import AppleMusicProvider
 
@@ -15,6 +23,7 @@ if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Coroutine
 
 INSTANCE_ID = "apple_music--test1"
+FIXTURES = Path(__file__).parent / "fixtures"
 
 
 def _station(station_id: str, name: str, is_live: bool = False) -> dict[str, Any]:
@@ -112,7 +121,7 @@ async def test_rows_and_items_share_one_backend_fetch(provider: AppleMusicProvid
 
     api_get_data.assert_awaited_once()
     assert [item.item_id for item in items_one] == ["ra.111"]
-    assert all(isinstance(item, Playlist) for item in items_one)
+    assert all(isinstance(item, Radio) and item.is_dynamic for item in items_one)
     # the live station in the payload is skipped
     assert [item.item_id for item in items_two] == ["ra.222"]
 
@@ -220,3 +229,143 @@ async def test_resolve_station_id_unknown_returns_none(provider: AppleMusicProvi
 
     assert result is None
     api_get_data.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_dynamic_radio_tracks_retry_a_rotated_station_id(
+    provider: AppleMusicProvider,
+) -> None:
+    """A station that returns no tracks is retried under the id Apple rotated it to."""
+    api_get_data = cast("AsyncMock", provider.api_client.get_data)
+    rotated = _recommendations_response({"Made for You": [_station("ra.999", "My Station One")]})
+    api_get_data.side_effect = [_default_response(), rotated]
+    song = {
+        "id": "1",
+        "type": "songs",
+        "attributes": {"name": "Track 1", "artistName": "Artist 1", "playParams": {"id": "1"}},
+    }
+    post_data = AsyncMock(side_effect=[{"data": []}, {"data": [song]}])
+    provider.api_client.post_data = post_data  # type: ignore[method-assign]
+
+    tracks = await provider.get_dynamic_radio_tracks("ra.111")
+
+    assert [track.item_id for track in tracks] == ["1"]
+    assert [call.args for call in post_data.await_args_list] == [
+        ("me/stations/next-tracks/ra.111",),
+        ("me/stations/next-tracks/ra.999",),
+    ]
+    assert all(call.kwargs == {"include": "artists"} for call in post_data.await_args_list)
+
+
+def _unnamed(station_id: str) -> dict[str, Any]:
+    """Build a station content object that comes without attributes."""
+    return {"type": "stations", "id": station_id}
+
+
+@pytest.mark.asyncio
+async def test_unnamed_stations_resolve_in_one_batch(provider: AppleMusicProvider) -> None:
+    """Stations without a name are looked up together, not one request each."""
+    payload = _recommendations_response(
+        {"Made for You": [_unnamed("ra.1"), _unnamed("ra.2"), _unnamed("ra.3")]}
+    )
+    batch = {
+        "data": [
+            {"type": "stations", "id": "ra.1", "attributes": {"name": "One"}},
+            {"type": "stations", "id": "ra.2", "attributes": {"name": "Two"}},
+            {"type": "stations", "id": "ra.3", "attributes": {"name": "Live", "isLive": True}},
+        ]
+    }
+    api_get_data = cast("AsyncMock", provider.api_client.get_data)
+    api_get_data.side_effect = [payload, batch]
+    folders = await provider.recommendation_manager.get_personal_recommendations()
+    # the live station is left out, as live stations in the payload are
+    assert [item.name for item in folders[0].items] == ["One", "Two"]
+    assert api_get_data.await_count == 2
+    assert api_get_data.await_args_list[1].args == ("catalog/None/stations",)
+    assert api_get_data.await_args_list[1].kwargs == {"ids": "ra.1,ra.2,ra.3"}
+
+
+@pytest.mark.asyncio
+async def test_unnamed_station_answered_under_other_id_resolves_on_its_own(
+    provider: AppleMusicProvider,
+) -> None:
+    """A station Apple answers for under another id keeps the id it was recommended under."""
+    payload = _recommendations_response({"Made for You": [_unnamed("ra.u-1")]})
+    batch = {"data": [{"type": "stations", "id": "ra.9", "attributes": {"name": "Mine"}}]}
+    single = {"data": [{"type": "stations", "id": "ra.9", "attributes": {"name": "Mine"}}]}
+    api_get_data = cast("AsyncMock", provider.api_client.get_data)
+    api_get_data.side_effect = [payload, batch, single]
+    folders = await provider.recommendation_manager.get_personal_recommendations()
+    assert [(item.item_id, item.name) for item in folders[0].items] == [("ra.u-1", "Mine")]
+
+
+def _fixture_response() -> dict[str, Any]:
+    """Load the recorded me/recommendations response with stations, albums and playlists."""
+    return cast(
+        "dict[str, Any]",
+        json.loads((FIXTURES / "personal_recommendations.json").read_text()),
+    )
+
+
+@pytest.mark.asyncio
+async def test_recommended_albums_and_playlists_are_kept(provider: AppleMusicProvider) -> None:
+    """Albums and playlists are kept next to the stations, in the order Apple gives them."""
+    cast("AsyncMock", provider.api_client.get_data).return_value = _fixture_response()
+
+    folders = await provider.recommendation_manager.get_personal_recommendations()
+
+    assert [folder.name for folder in folders] == [
+        "Made for You",
+        "Recommended for You",
+        "Stations for You",
+    ]
+    made_for_you, recommended, stations = (folder.items for folder in folders)
+    # the playlist without attributes is left out, the row still comes through
+    assert [(type(item), item.item_id) for item in made_for_you] == [
+        (Playlist, "pl.pm-20e9f373919da5b4eea1ad4c3afd1f8e"),
+        (Radio, "ra.q-GAI6IDUyZDNlNWQzMzk5YmQ1OTE"),
+    ]
+    favorites_mix = made_for_you[0]
+    assert isinstance(favorites_mix, Playlist)
+    assert favorites_mix.name == "Favorites Mix"
+    assert favorites_mix.owner == "Apple Music"
+    assert favorites_mix.metadata.images
+    # the album without attributes is left out, and so is the repeated Favorites Mix
+    assert [(type(item), item.item_id) for item in recommended] == [
+        (Album, "1097861387"),
+        (Playlist, "pl.4b364b8b182f4115acbf6deb83bd5222"),
+    ]
+    album = recommended[0]
+    assert isinstance(album, Album)
+    assert album.name == "A Moon Shaped Pool"
+    assert [artist.name for artist in album.artists] == ["Radiohead"]
+    # the live station is left out
+    assert [item.item_id for item in stations] == ["ra.657515"]
+
+
+@pytest.mark.asyncio
+async def test_browse_stations_skips_recommended_albums_and_playlists(
+    provider: AppleMusicProvider,
+) -> None:
+    """browse_stations lists only the stations of a payload that also holds albums and playlists."""
+    cast("AsyncMock", provider.api_client.get_data).return_value = _fixture_response()
+
+    stations = await provider.recommendation_manager.browse_stations()
+
+    assert [station.item_id for station in stations] == [
+        "ra.q-GAI6IDUyZDNlNWQzMzk5YmQ1OTE",
+        "ra.657515",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_mixed_payload_survives_the_cache_roundtrip(provider: AppleMusicProvider) -> None:
+    """A payload folder with albums, playlists and stations deserializes to the same types."""
+    cast("AsyncMock", provider.api_client.get_data).return_value = _fixture_response()
+    folders = await provider.recommendation_manager.get_personal_recommendations()
+
+    restored = [RecommendationFolder.from_dict(folder.to_dict()) for folder in folders]
+
+    assert [[type(item) for item in folder.items] for folder in restored] == [
+        [type(item) for item in folder.items] for folder in folders
+    ]

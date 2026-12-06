@@ -2,7 +2,7 @@
 Smart Playlist Plugin Provider for Music Assistant.
 
 Allows creating rule-based playlists (dynamic or fixed) from library tracks,
-filtered by genres, artists, albums, favorites, popularity and similar tracks.
+filtered by genres, artists, albums, folders, favorites, popularity and similar tracks.
 
 # TODO (future PR): refactor this file into a package (e.g. __init__.py + evaluator.py +
 # filters.py) — it is growing large and the evaluation / filter logic would benefit from
@@ -21,9 +21,12 @@ from contextlib import suppress
 from dataclasses import replace as dc_replace
 from itertools import zip_longest
 from pathlib import Path
+from sqlite3 import IntegrityError, OperationalError
 from types import EllipsisType
 from typing import TYPE_CHECKING, Any, cast
 
+from aiohttp import ClientError
+from hass_client.exceptions import BaseHassClientError
 from music_assistant_models.auth import Scope
 from music_assistant_models.config_entries import ConfigEntry
 from music_assistant_models.enums import (
@@ -32,10 +35,17 @@ from music_assistant_models.enums import (
     EventType,
     MediaType,
     ProviderFeature,
+    SortField,
 )
-from music_assistant_models.errors import InvalidDataError, MediaNotFoundError, MusicAssistantError
+from music_assistant_models.errors import (
+    InvalidDataError,
+    InvalidProviderURI,
+    MediaNotFoundError,
+    MusicAssistantError,
+)
 from music_assistant_models.media_items import (
     BrowseFolder,
+    Genre,
     ItemMapping,
     MediaItemType,
     Playlist,
@@ -45,6 +55,7 @@ from music_assistant_models.media_items import (
     UniqueList,
 )
 from music_assistant_models.media_items.metadata import MediaItemImage, MediaItemMetadata
+from orjson import JSONDecodeError
 
 from music_assistant.constants import DYNAMIC_PLAYLIST_SAMPLE_SIZE
 from music_assistant.controllers.cache import use_cache
@@ -55,11 +66,12 @@ from music_assistant.controllers.webserver.helpers.auth_middleware import (
     set_current_user,
 )
 from music_assistant.helpers.plugin_engines import (
+    EngineKind,
+    EngineSetting,
     create_ai_engine_config_entries,
-    select_ai_engine,
+    resolve_ai_engine_setting,
 )
 from music_assistant.helpers.provider_access import visible_music_sources
-from music_assistant.helpers.security import is_safe_name
 from music_assistant.helpers.track_filter import filter_tracks
 from music_assistant.helpers.uri import parse_uri
 from music_assistant.models.plugin import PluginProvider
@@ -173,6 +185,8 @@ def _filter_by_last_played(tracks: list[Track], value: int | None, unit: str | N
 class SmartPlaylistProvider(PluginProvider):
     """Smart Playlist plugin provider for Music Assistant."""
 
+    engine_settings = (EngineSetting(EngineKind.TEXT, CONF_AI_ENGINE),)
+
     _rules_dir: str
     _rules_store: dict[str, SmartPlaylistRules]
     _names_store: dict[str, str]
@@ -265,9 +279,6 @@ class SmartPlaylistProvider(PluginProvider):
         )
         # Re-add playlists missing from the library (e.g. after a DB reset).
         self.mass.create_task(self._reconcile_library())
-        # One-time migration: remove legacy icon.svg from smart playlists
-        # TODO: remove after 2.10 release
-        self.mass.create_task(self._migrate_legacy_icon())
 
     async def unload(self, is_removed: bool = False) -> None:
         """Handle unload/close of the provider."""
@@ -286,7 +297,7 @@ class SmartPlaylistProvider(PluginProvider):
                     await self.mass.music.remove_item_from_library(
                         MediaType.PLAYLIST, library_item.item_id
                     )
-                except Exception as exc:
+                except (MusicAssistantError, OperationalError, IntegrityError) as exc:
                     self.logger.debug(
                         "Could not remove playlist %s from library: %s", playlist_id, exc
                     )
@@ -373,11 +384,14 @@ class SmartPlaylistProvider(PluginProvider):
             return await self._evaluate_rules(rules)
         user = get_current_user()
         visible = visible_music_sources(self.mass, user) if user else None
+        if visible is not None and not visible:
+            # no source to sample from: the empty filter below would read as unrestricted
+            return []
         # Tuple ensures a stable cache key and carries the filter into background SWR refreshes.
         user_provider_filter = tuple(sorted(visible)) if visible is not None else ()
         # Filter the cached sample at the boundary (not inside the cached evaluation) so a
         # recency-filtered batch from a queue refill never gets cached and served to browse.
-        if rules.favorites_only and user:
+        if (rules.favorites_only or rules.exclude_favorites) and user:
             # favorites are personal, so this sample is keyed on (and evaluated as) the user
             sample = await self._cached_dynamic_sample(
                 resolved_id, user_provider_filter, favorites_user_id=user.user_id
@@ -385,115 +399,18 @@ class SmartPlaylistProvider(PluginProvider):
         else:
             sample = await self._cached_dynamic_sample(resolved_id, user_provider_filter)
         # a cached sample carries the favorite state of whoever filled it
-        return filter_tracks(await with_user_favorites(self.mass, user, sample))
+        sample = await with_user_favorites(self.mass, user, sample)
+        if rules.exclude_favorites:
+            sample = [track for track in sample if track.favorite is not True]
+        return filter_tracks(sample)
 
-    @use_cache(
-        expiration=DYNAMIC_SAMPLE_CACHE_EXPIRATION,
-        category=CACHE_CATEGORY_DYNAMIC_SAMPLE,
-        base_class=Track,
-        allow_expired_cache=True,
-    )
-    async def _cached_dynamic_sample(
-        self,
-        prov_playlist_id: str,
-        user_provider_filter: tuple[str, ...] = (),
-        favorites_user_id: str | None = None,
-    ) -> list[Track]:
-        """
-        Evaluate a fresh sample for a dynamic playlist (wrapped in SWR cache).
-
-        :param prov_playlist_id: The smart playlist to sample.
-        :param user_provider_filter: The music sources the sample is limited to.
-        :param favorites_user_id: The user whose favorites a favorites-only sample reads; a
-            background refresh has no session, so the user is restored from it.
-        """
-        rules = self._rules_store.get(prov_playlist_id)
-        if rules is None:
-            return []
-        if favorites_user_id and (
-            user := await self.mass.webserver.auth.get_user(favorites_user_id)
-        ):
-            set_current_user(user)
-        sample_rules = dc_replace(rules, limit=DYNAMIC_PLAYLIST_SAMPLE_SIZE)
-        return await self._evaluate_rules(
-            sample_rules, list(user_provider_filter) if user_provider_filter else None
-        )
-
-    async def _reconcile_library(self) -> None:
-        """Re-add smart playlists that are missing from the library (e.g. after a DB reset)."""
-        for playlist_id, rules in list(self._rules_store.items()):
-            try:
-                existing = await self.mass.music.playlists.get_library_item_by_prov_id(
-                    playlist_id, self.instance_id
-                )
-                if existing is not None:
-                    continue
-                self.logger.info("Re-adding missing smart playlist '%s' to library", playlist_id)
-                playlist = await self._build_playlist(playlist_id, rules)
-                await self.mass.music.playlists.add_item_to_library(playlist)
-            except Exception as exc:
-                self.logger.warning("Could not re-add smart playlist %s: %s", playlist_id, exc)
-
-    async def _migrate_legacy_icon(self) -> None:
-        """Remove legacy icon.svg from smart playlists (added by versions prior to PR #4447)."""
-        try:
-            migrated_count = 0
-            async for playlist in self.mass.music.playlists.iter_library_items(
-                provider=self.instance_id
-            ):
-                if not playlist.metadata.images:
-                    continue
-
-                old_images = [
-                    img
-                    for img in playlist.metadata.images
-                    if not (img.path == "icon.svg" and img.provider == self.instance_id)
-                ]
-
-                if len(old_images) != len(playlist.metadata.images):
-                    playlist.metadata.images = UniqueList(old_images)
-                    await self.mass.music.playlists.update_item_in_library(
-                        playlist.item_id, playlist, overwrite=True
-                    )
-                    migrated_count += 1
-                    self.logger.debug(
-                        "Migrated smart playlist '%s' - removed legacy icon.svg", playlist.name
-                    )
-            if migrated_count > 0:
-                self.logger.info(
-                    "Migrated %d smart playlist(s) - removed legacy icon.svg", migrated_count
-                )
-        except Exception as exc:
-            self.logger.warning("Failed to migrate legacy icons: %s", exc)
-
-    async def _on_media_item_deleted(self, event: MassEvent) -> None:
-        """Remove the rules for a deleted smart playlist."""
-        item = event.data
-        if not isinstance(item, Playlist):
-            return
-        for mapping in item.provider_mappings:
-            if mapping.provider_instance == self.instance_id:
-                prov_id = mapping.item_id
-                self._rules_store.pop(prov_id, None)
-                self._names_store.pop(prov_id, None)
-                self._descriptions_store.pop(prov_id, None)
-                await self._invalidate_dynamic_sample_cache(prov_id)
-                await self._flush_rules_to_disk()
-                self.signal_provider_event({"event": EVENT_RECOMMENDATIONS_UPDATED})
-                break
-
-    async def _on_media_item_updated(self, event: MassEvent) -> None:
-        """Sync library playlist name back to the in-memory store."""
-        item = event.data
-        if not isinstance(item, Playlist):
-            return
-        for mapping in item.provider_mappings:
-            if mapping.provider_instance == self.instance_id:
-                prov_id = mapping.item_id
-                if prov_id in self._names_store and self._names_store[prov_id] != item.name:
-                    self._names_store[prov_id] = item.name
-                    await self._flush_rules_to_disk()
-                break
+    async def resolve_image(self, path: str) -> str | bytes:
+        """Return the smart playlist provider icon as fallback image."""
+        if path == "icon.svg":
+            icon_path = Path(__file__).parent / "icon.svg"
+            async with asyncio.timeout(5):
+                return await asyncio.to_thread(icon_path.read_bytes)
+        return path
 
     # --- API commands ---
 
@@ -511,15 +428,6 @@ class SmartPlaylistProvider(PluginProvider):
         :param is_dynamic: If True, tracks are re-evaluated fresh on each play.
         :return: The created library Playlist.
         """
-        if not is_safe_name(name):
-            msg = f"{name} is not a valid playlist name"
-            raise InvalidDataError(
-                msg,
-                translation_key="invalid_name",
-                translation_owner=self.translation_owner,
-                translation_args=[name],
-            )
-
         parsed_rules = SmartPlaylistRules.from_dict(rules)
         parsed_rules.is_dynamic = is_dynamic
         self._validate_rules(parsed_rules)
@@ -549,15 +457,6 @@ class SmartPlaylistProvider(PluginProvider):
         :param count: Optional track count override.
         :return: The created library Playlist.
         """
-        if not is_safe_name(name):
-            msg = f"{name} is not a valid playlist name"
-            raise InvalidDataError(
-                msg,
-                translation_key="invalid_name",
-                translation_owner=self.translation_owner,
-                translation_args=[name],
-            )
-
         parsed_rules = SmartPlaylistRules.from_dict(rules)
         self._validate_rules(parsed_rules)
 
@@ -601,7 +500,7 @@ class SmartPlaylistProvider(PluginProvider):
         rules = self._rules_store.get(prov_id)
         if rules is None:
             return None
-        return rules.to_dict()
+        return self._for_current_user(rules).to_dict()
 
     async def update_smart_playlist_rules(
         self,
@@ -622,6 +521,15 @@ class SmartPlaylistProvider(PluginProvider):
         parsed_rules = SmartPlaylistRules.from_dict(rules)
         if existing is not None:
             parsed_rules.is_dynamic = existing.is_dynamic
+            stored = existing.folder_paths
+            submitted = parsed_rules.folder_paths
+            visible = self._visible_folders(stored)
+            # the user never got the folders on sources hidden from them, so those stay
+            hidden = [folder for folder in stored if folder not in visible]
+            # in the stored order, so an unchanged save does not count as a rule change
+            kept = [folder for folder in stored if folder in hidden or folder in submitted]
+            added = [folder for folder in submitted if folder not in stored]
+            parsed_rules.folder_paths = kept + added
         self._validate_rules(parsed_rules)
 
         rules_changed = existing is None or existing.to_dict() != parsed_rules.to_dict()
@@ -639,10 +547,12 @@ class SmartPlaylistProvider(PluginProvider):
                 library_item.item_id, self._description_for(prov_id, parsed_rules)
             )
             if rules_changed:
+                # by uri, so the refresh loads the item with the new description: the
+                # item fetched above still holds the old one and would write it back
                 self.mass.call_later(
                     5,
                     self.mass.metadata.update_metadata,
-                    library_item,
+                    library_item.uri,
                     task_id=f"smart_playlist_metadata_refresh_{prov_id}",
                     force_refresh=True,
                 )
@@ -650,15 +560,18 @@ class SmartPlaylistProvider(PluginProvider):
 
     async def list_smart_playlists(self) -> list[dict[str, Any]]:
         """Return list of all smart playlist IDs and their rule summaries."""
-        return [
-            {
-                "playlist_id": playlist_id,
-                "name": self._names_store.get(playlist_id, playlist_id),
-                "rules": rules.to_dict(),
-                "summary": rules.human_readable(),
-            }
-            for playlist_id, rules in self._rules_store.items()
-        ]
+        result = []
+        for playlist_id, rules in self._rules_store.items():
+            visible_rules = self._for_current_user(rules)
+            result.append(
+                {
+                    "playlist_id": playlist_id,
+                    "name": self._names_store.get(playlist_id, playlist_id),
+                    "rules": visible_rules.to_dict(),
+                    "summary": visible_rules.human_readable(),
+                }
+            )
+        return result
 
     async def count_tracks(self, rules: dict[str, Any]) -> dict[str, Any]:
         """
@@ -672,7 +585,7 @@ class SmartPlaylistProvider(PluginProvider):
         # Override limit so count reflects all matching tracks, not just the playback limit.
         parsed_rules.limit = FETCH_LIMIT
         tracks = await self._evaluate_rules(parsed_rules)
-        duration = sum(t.duration or 0 for t in tracks)
+        duration = round(sum(t.duration or 0 for t in tracks))
         return {"count": len(tracks), "duration_seconds": duration}
 
     async def preview_tracks(
@@ -706,6 +619,82 @@ class SmartPlaylistProvider(PluginProvider):
 
     # --- Internal helpers ---
 
+    @use_cache(
+        expiration=DYNAMIC_SAMPLE_CACHE_EXPIRATION,
+        category=CACHE_CATEGORY_DYNAMIC_SAMPLE,
+        base_class=Track,
+        allow_expired_cache=True,
+    )
+    async def _cached_dynamic_sample(
+        self,
+        prov_playlist_id: str,
+        user_provider_filter: tuple[str, ...] = (),
+        favorites_user_id: str | None = None,
+    ) -> list[Track]:
+        """
+        Evaluate a fresh sample for a dynamic playlist (wrapped in SWR cache).
+
+        :param prov_playlist_id: The smart playlist to sample.
+        :param user_provider_filter: The music sources the sample is limited to.
+        :param favorites_user_id: The user whose favorites the sample filters on; a
+            background refresh has no session, so the user is restored from it.
+        """
+        rules = self._rules_store.get(prov_playlist_id)
+        if rules is None:
+            return []
+        if favorites_user_id and (
+            user := await self.mass.webserver.auth.get_user(favorites_user_id)
+        ):
+            set_current_user(user)
+        sample_rules = dc_replace(rules, limit=DYNAMIC_PLAYLIST_SAMPLE_SIZE)
+        return await self._evaluate_rules(
+            sample_rules, list(user_provider_filter) if user_provider_filter else None
+        )
+
+    async def _reconcile_library(self) -> None:
+        """Re-add smart playlists that are missing from the library (e.g. after a DB reset)."""
+        for playlist_id, rules in list(self._rules_store.items()):
+            try:
+                existing = await self.mass.music.playlists.get_library_item_by_prov_id(
+                    playlist_id, self.instance_id
+                )
+                if existing is not None:
+                    continue
+                self.logger.info("Re-adding missing smart playlist '%s' to library", playlist_id)
+                playlist = await self._build_playlist(playlist_id, rules)
+                await self.mass.music.playlists.add_item_to_library(playlist)
+            except (MusicAssistantError, OperationalError, IntegrityError) as exc:
+                self.logger.warning("Could not re-add smart playlist %s: %s", playlist_id, exc)
+
+    async def _on_media_item_deleted(self, event: MassEvent) -> None:
+        """Remove the rules for a deleted smart playlist."""
+        item = event.data
+        if not isinstance(item, Playlist):
+            return
+        for mapping in item.provider_mappings:
+            if mapping.provider_instance == self.instance_id:
+                prov_id = mapping.item_id
+                self._rules_store.pop(prov_id, None)
+                self._names_store.pop(prov_id, None)
+                self._descriptions_store.pop(prov_id, None)
+                await self._invalidate_dynamic_sample_cache(prov_id)
+                await self._flush_rules_to_disk()
+                self.signal_provider_event({"event": EVENT_RECOMMENDATIONS_UPDATED})
+                break
+
+    async def _on_media_item_updated(self, event: MassEvent) -> None:
+        """Sync library playlist name back to the in-memory store."""
+        item = event.data
+        if not isinstance(item, Playlist):
+            return
+        for mapping in item.provider_mappings:
+            if mapping.provider_instance == self.instance_id:
+                prov_id = mapping.item_id
+                if prov_id in self._names_store and self._names_store[prov_id] != item.name:
+                    self._names_store[prov_id] = item.name
+                    await self._flush_rules_to_disk()
+                break
+
     async def _resolve_rules_for_playlist_id(
         self, playlist_id: str
     ) -> tuple[str, SmartPlaylistRules | None]:
@@ -726,11 +715,12 @@ class SmartPlaylistProvider(PluginProvider):
         # Try to resolve as a library DB id
         try:
             library_item = await self.mass.music.playlists.get_library_item(playlist_id)
-            for mapping in library_item.provider_mappings:
-                if mapping.provider_instance == self.instance_id:
-                    return mapping.item_id
-        except Exception as err:
+        except (ValueError, MediaNotFoundError) as err:
             self.logger.debug("Could not resolve playlist id %s: %s", playlist_id, err)
+            return None
+        for mapping in library_item.provider_mappings:
+            if mapping.provider_instance == self.instance_id:
+                return mapping.item_id
         return None
 
     async def _build_playlist(
@@ -776,14 +766,6 @@ class SmartPlaylistProvider(PluginProvider):
             return library_item.metadata.images
         return UniqueList([])
 
-    async def resolve_image(self, path: str) -> str | bytes:
-        """Return the smart playlist provider icon as fallback image."""
-        if path == "icon.svg":
-            icon_path = Path(__file__).parent / "icon.svg"
-            async with asyncio.timeout(5):
-                return await asyncio.to_thread(icon_path.read_bytes)
-        return path
-
     def _validate_rules(self, rules: SmartPlaylistRules) -> None:
         """Delegate to module-level validate_rules helper."""
         validate_rules(rules)
@@ -797,7 +779,7 @@ class SmartPlaylistProvider(PluginProvider):
         seed_uris = rules.all_seed_uris()
         if seed_uris:
             # Seed mode: a similar-tracks pool derived from the seeds is the exclusive source.
-            # artist_ids and album_ids are ignored per design.
+            # artist_ids, album_ids and folder_paths are ignored per design.
             tracks = await self._tracks_from_seeds(
                 seed_uris, target_size=rules.limit, is_dynamic=rules.is_dynamic
             )
@@ -841,11 +823,6 @@ class SmartPlaylistProvider(PluginProvider):
                 tracks, rules.last_played_before_value, rules.last_played_before_unit
             )
 
-            # In non-seed mode, _evaluate_and/_evaluate_or already query by genre_ids.
-            # Only enrich if excluded_genre_ids is set (needs track.metadata.genres).
-            if rules.excluded_genre_ids:
-                await self._enrich_tracks_with_db_genres(tracks)
-
         # Apply exclusions regardless of source mode. Recency (don't repeat recently-played) is
         # no longer handled here: the player queue owns it globally for dynamic playlists.
         excluded_genre_names, excl_album_type_ids = await asyncio.gather(
@@ -857,6 +834,14 @@ class SmartPlaylistProvider(PluginProvider):
         tracks = self._apply_exclusions(
             tracks, rules, excluded_genre_names, excl_album_type_ids or None
         )
+        if rules.excluded_genre_ids:
+            in_excluded_genre = await self.mass.music.genres.tracks_in_genres(
+                rules.excluded_genre_ids, tracks
+            )
+            tracks = [t for t in tracks if (t.provider, t.item_id) not in in_excluded_genre]
+        if rules.exclude_favorites:
+            tracks = await with_user_favorites(self.mass, get_current_user(), tracks)
+            tracks = [track for track in tracks if track.favorite is not True]
         tracks = self._deduplicate_tracks(tracks)
         random.shuffle(tracks)
         return tracks[: rules.limit]
@@ -867,7 +852,7 @@ class SmartPlaylistProvider(PluginProvider):
         rules: SmartPlaylistRules,
     ) -> list[Track]:
         """Apply post-filters (popularity, favorites, genre, year) to a seed-derived track list."""
-        has_genre_filter = bool(rules.genre_ids or rules.excluded_genre_ids)
+        has_genre_filter = bool(rules.genre_ids)
 
         if rules.min_popularity is not None:
             tracks = [
@@ -1112,14 +1097,17 @@ class SmartPlaylistProvider(PluginProvider):
         if not track_id_to_tracks:
             return
 
-        # Fetch genres for all track IDs in parallel
+        # Fetch genres for the track IDs in parallel, up to the cap at a time, as the
+        # tracks of a folder rule are not capped before this
         track_ids = list(track_id_to_tracks.keys())
-        genre_results = await asyncio.gather(
-            *(
-                self.mass.music.genres.get_genres_for_media_item(MediaType.TRACK, track_id)
-                for track_id in track_ids
+        genre_results: list[list[Genre]] = []
+        for start in range(0, len(track_ids), FETCH_LIMIT):
+            genre_results += await asyncio.gather(
+                *(
+                    self.mass.music.genres.get_genres_for_media_item(MediaType.TRACK, track_id)
+                    for track_id in track_ids[start : start + FETCH_LIMIT]
+                )
             )
-        )
 
         # Apply genres to tracks
         for track_id, genres in zip(track_ids, genre_results, strict=True):
@@ -1184,8 +1172,9 @@ class SmartPlaylistProvider(PluginProvider):
         has_genre = bool(rules.genre_ids)
         has_artist = bool(rules.artist_ids)
         has_album = bool(rules.album_ids)
+        has_folder = bool(rules.folder_paths)
 
-        no_structural_filter = not has_genre and not has_artist and not has_album
+        no_structural_filter = not has_genre and not has_artist and not has_album and not has_folder
 
         if no_structural_filter and not rules.favorites_only:
             return await self._get_library_tracks(
@@ -1196,22 +1185,24 @@ class SmartPlaylistProvider(PluginProvider):
                 user_provider_filter=user_provider_filter,
             )
 
-        favorite = True if rules.favorites_only else None
-        genre_ids = rules.genre_ids if has_genre else None
-        base_tracks = await self._get_library_tracks(
-            favorite=favorite,
-            genre_ids=genre_ids,
-            explicit=rules.explicit,
-            limit=min(rules.limit * 5, 2000),
-            user_provider_filter=user_provider_filter,
-        )
+        if has_folder:
+            base_tracks = await self._folder_tracks(
+                rules.folder_paths, rules.explicit, user_provider_filter
+            )
+        else:
+            favorite = True if rules.favorites_only else None
+            genre_ids = rules.genre_ids if has_genre else None
+            base_tracks = await self._get_library_tracks(
+                favorite=favorite,
+                genre_ids=genre_ids,
+                explicit=rules.explicit,
+                limit=min(rules.limit * 5, 2000),
+                user_provider_filter=user_provider_filter,
+            )
 
-        # When multiple genres are specified with AND logic, filter to tracks that have ALL genres
-        if has_genre and len(rules.genre_ids) > 1:
-            base_tracks = await self._filter_tracks_with_all_genres(base_tracks, rules.genre_ids)
-
-        if not has_artist and not has_album:
-            return base_tracks
+        # the library query applies it already, the browsed folder tracks still need it
+        if rules.favorites_only:
+            base_tracks = [t for t in base_tracks if t.favorite]
 
         if has_artist:
             artist_id_set = set(rules.artist_ids)
@@ -1231,6 +1222,20 @@ class SmartPlaylistProvider(PluginProvider):
                 and str(t.album.item_id).isdigit()
                 and int(t.album.item_id) in album_id_set
             ]
+
+        # When multiple genres are specified with AND logic, filter to tracks that have ALL genres
+        if has_genre and (has_folder or len(rules.genre_ids) > 1):
+            # the genres are looked up per track and a folder can hold more tracks than the cap,
+            # so they are checked a random batch at a time until enough of them match
+            random.shuffle(base_tracks)
+            matching: list[Track] = []
+            for start in range(0, len(base_tracks), FETCH_LIMIT):
+                batch = base_tracks[start : start + FETCH_LIMIT]
+                matching += await self._filter_tracks_with_all_genres(batch, rules.genre_ids)
+                if len(matching) >= min(rules.limit * 5, FETCH_LIMIT):
+                    break
+            base_tracks = matching
+
         return base_tracks
 
     async def _evaluate_or(
@@ -1258,6 +1263,13 @@ class SmartPlaylistProvider(PluginProvider):
                 explicit=rules.explicit,
                 limit=fetch_limit,
                 user_provider_filter=user_provider_filter,
+            ):
+                if track.uri:
+                    track_sets[track.uri] = track
+
+        if rules.folder_paths:
+            for track in await self._folder_tracks(
+                rules.folder_paths, rules.explicit, user_provider_filter
             ):
                 if track.uri:
                     track_sets[track.uri] = track
@@ -1294,6 +1306,7 @@ class SmartPlaylistProvider(PluginProvider):
             and not rules.genre_ids
             and not rules.artist_ids
             and not rules.album_ids
+            and not rules.folder_paths
         )
         if no_filters:
             for track in await self._get_library_tracks(
@@ -1320,10 +1333,52 @@ class SmartPlaylistProvider(PluginProvider):
             genre=genre_ids,
             explicit=explicit,
             limit=limit,
-            order_by="random",
+            sort_field=SortField.RANDOM,
             provider=user_provider_filter,
             summary=False,
         )
+
+    async def _folder_tracks(
+        self,
+        folder_paths: list[str],
+        explicit: bool | None = None,
+        user_provider_filter: list[str] | None = None,
+    ) -> list[Track]:
+        """
+        Return the library tracks found by browsing the given folders recursively.
+
+        :param folder_paths: The browse paths of the folders.
+        :param explicit: True for explicit tracks only, False to leave them out, None for all.
+        :param user_provider_filter: The music sources the tracks are limited to.
+        """
+        # a background refresh has no user for browse to check, only the user's sources
+        pending = [
+            path
+            for path in folder_paths
+            if user_provider_filter is None or path.partition("://")[0] in user_provider_filter
+        ]
+        tracks: dict[str, Track] = {}
+        # browse each folder only once, in case a rule holds a folder and also one of its subfolders
+        browsed: set[str] = set()
+        while pending:
+            path = pending.pop()
+            if path in browsed:
+                continue
+            browsed.add(path)
+            try:
+                # browse pages its listing, the whole folder is needed
+                items = await self.mass.music.browse(path, limit=0)
+            except (MusicAssistantError, OSError) as err:
+                # e.g. a folder on a source hidden from the user, or one deleted or renamed
+                self.logger.debug("Skipping folder %s: %s", path, err)
+                continue
+            for item in items:
+                if isinstance(item, BrowseFolder):
+                    if item.path and item.name != "..":
+                        pending.append(item.path)
+                elif isinstance(item, Track) and item.provider == "library" and item.uri:
+                    tracks[item.uri] = item
+        return _filter_by_explicit(list(tracks.values()), explicit)
 
     async def _tracks_from_seeds(
         self, seed_uris: list[str], target_size: int, is_dynamic: bool
@@ -1333,13 +1388,17 @@ class SmartPlaylistProvider(PluginProvider):
         for uri in seed_uris:
             try:
                 media_type, provider, item_id = await parse_uri(uri)
-            except Exception:
+            except InvalidProviderURI:
                 self.logger.warning("Cannot parse seed URI: %s", uri)
                 continue
             try:
                 ctrl = self.mass.music.get_controller(media_type)
+            except NotImplementedError as exc:
+                self.logger.warning("Could not resolve seed %s: %s", uri, exc)
+                continue
+            try:
                 seeds.append(await ctrl.get(item_id, provider))
-            except Exception as exc:
+            except (MusicAssistantError, OSError, ClientError) as exc:
                 self.logger.warning("Could not resolve seed %s: %s", uri, exc)
         if not seeds:
             return []
@@ -1394,9 +1453,9 @@ class SmartPlaylistProvider(PluginProvider):
         seen: set[Track] = set()
         pool: list[Track] = []
         unproductive_rounds = 0
-        # a single batch tops out around ~55 tracks (5 base + ~50 similar), so a larger static
-        # target needs several batches; each batch re-samples base tracks so the endless-mix
-        # base/similar ratio holds at any scale
+        # a single batch holds at most 5 base tracks plus what those 5 seeds' similar lists offer,
+        # so a larger static target needs several batches; each batch re-samples base tracks so
+        # the endless-mix base/similar ratio holds at any scale
         for _ in range(max_rounds):
             try:
                 batch = await provider.get_dynamic_tracks(
@@ -1431,8 +1490,19 @@ class SmartPlaylistProvider(PluginProvider):
             await self.mass.music.playlists.update_item_in_library(
                 library_item_id, updated, overwrite=True
             )
-        except Exception as exc:
+        except (MusicAssistantError, OperationalError, IntegrityError) as exc:
             self.logger.debug("Could not update description for %s: %s", library_item_id, exc)
+
+    def _visible_folders(self, folder_paths: list[str]) -> list[str]:
+        """Return the folders on music sources the current user may see."""
+        user = get_current_user()
+        if user is None or (visible := visible_music_sources(self.mass, user)) is None:
+            return folder_paths
+        return [path for path in folder_paths if path.partition("://")[0] in visible]
+
+    def _for_current_user(self, rules: SmartPlaylistRules) -> SmartPlaylistRules:
+        """Return the rules without the folders on music sources hidden from the current user."""
+        return dc_replace(rules, folder_paths=self._visible_folders(rules.folder_paths))
 
     def _description_for(self, playlist_id: str, rules: SmartPlaylistRules) -> str:
         """Return the stored AI description when enabled, else the rules summary."""
@@ -1486,17 +1556,17 @@ class SmartPlaylistProvider(PluginProvider):
         if not self.config.get_value(CONF_AI_DESCRIPTIONS):
             return None
         locale = self.mass.metadata.locale
-        # selected on first use rather than at init: providers load concurrently, so the
+        # resolved on use rather than at init: providers load concurrently, so the
         # plugin supplying the engines may not have been available back then
-        engine = await select_ai_engine(self, CONF_AI_ENGINE)
+        engine = await resolve_ai_engine_setting(self.mass, self.config.get_value(CONF_AI_ENGINE))
         if engine is None:
             return None
+        prompt = self._build_ai_prompt(name, rules, locale)
+        query_timeout = asyncio.timeout(AI_QUERY_TIMEOUT_SECONDS)
         try:
-            async with asyncio.timeout(AI_QUERY_TIMEOUT_SECONDS) as query_timeout:
-                response = await engine.provider.ai_query(
-                    self._build_ai_prompt(name, rules, locale), engine_id=engine.id
-                )
-        except Exception as exc:
+            async with query_timeout:
+                response = await engine.provider.ai_query(prompt, engine_id=engine.id)
+        except (MusicAssistantError, BaseHassClientError, TimeoutError) as exc:
             # expired() tells our own cap apart from a timeout raised inside the engine
             details: str | Exception = (
                 f"no response within {AI_QUERY_TIMEOUT_SECONDS}s"
@@ -1526,25 +1596,39 @@ class SmartPlaylistProvider(PluginProvider):
         )
 
     async def _load_rules_from_disk(self) -> None:
-        """Load all persisted rules from the rules directory."""
+        """Load valid persisted rules, skipping malformed playlist entries."""
         rules_file = os.path.join(self._rules_dir, RULES_FILENAME)
         if not await asyncio.to_thread(os.path.isfile, rules_file):
             return
         try:
             data = await read_json(rules_file)
-            for playlist_id, entry in data.items():
-                self._rules_store[playlist_id] = SmartPlaylistRules.from_dict(entry["rules"])
-                self._names_store[playlist_id] = entry.get("name", playlist_id)
-                # a description persisted before the size cap existed is dropped here too
-                description = entry.get("ai_description")
-                if (
-                    isinstance(description, str)
-                    and description
-                    and len(description.encode("utf-8")) <= MAX_AI_DESCRIPTION_BYTES
-                ):
-                    self._descriptions_store[playlist_id] = description
-        except Exception as exc:
+        except (OSError, JSONDecodeError, UnicodeDecodeError) as exc:
             self.logger.warning("Failed to load smart playlist rules: %s", exc)
+            return
+        if not isinstance(data, dict):
+            self.logger.warning("Failed to load smart playlist rules: expected a JSON object")
+            return
+        # Saving rewrites the entire file from memory, so a single bad entry must not
+        # prevent later valid playlists from being loaded.
+        for playlist_id, entry in data.items():
+            if not isinstance(entry, dict) or not isinstance(entry.get("rules"), dict):
+                self.logger.warning("Invalid rules for smart playlist %s", playlist_id)
+                continue
+            try:
+                rules = SmartPlaylistRules.from_dict(entry["rules"])
+            except InvalidDataError as exc:
+                self.logger.warning("Invalid rules for smart playlist %s: %s", playlist_id, exc)
+                continue
+            self._rules_store[playlist_id] = rules
+            self._names_store[playlist_id] = entry.get("name", str(playlist_id))
+            # a description persisted before the size cap existed is dropped here too
+            description = entry.get("ai_description")
+            if (
+                isinstance(description, str)
+                and description
+                and len(description.encode("utf-8")) <= MAX_AI_DESCRIPTION_BYTES
+            ):
+                self._descriptions_store[playlist_id] = description
 
     async def _save_rules(self, playlist_id: str, rules: SmartPlaylistRules) -> None:
         """Persist rules to disk and update in-memory store."""

@@ -11,8 +11,10 @@ import pychromecast
 from music_assistant_models.dashboard import DashboardDevice
 from music_assistant_models.enums import DashboardType
 from music_assistant_models.errors import PlayerUnavailableError
-from pychromecast.const import CAST_TYPE_CHROMECAST
+from pychromecast.const import CAST_TYPE_CHROMECAST, CAST_TYPES
+from pychromecast.models import MDNSServiceInfo
 from pychromecast.socket_client import CONNECTION_STATUS_CONNECTED, CONNECTION_STATUS_LOST
+from zeroconf import ServiceInfo
 
 from .constants import MASS_APP_ID
 from .helpers import disconnect_cast, send_hide_dashboard, send_show_dashboard
@@ -26,6 +28,7 @@ if TYPE_CHECKING:
     from pychromecast.controllers.receiver import CastStatusListener as ReceiverStatusListener
     from pychromecast.models import CastInfo
     from pychromecast.socket_client import ConnectionStatus, ConnectionStatusListener
+    from zeroconf import Zeroconf
 
     from .provider import ChromecastProvider
 
@@ -41,6 +44,11 @@ SUPPORTED_DASHBOARD_TYPES = {
     DashboardType.NOW_PLAYING,
     DashboardType.MUSIC_QUIZ,
 }
+
+CAST_MDNS_SERVICE_TYPE = "_googlecast._tcp.local."
+
+# Bit in the capability flags ("ca") a Cast device advertises over mDNS when it has a video output.
+CAST_CAPABILITY_VIDEO_OUT = 1
 
 
 @dataclass
@@ -80,7 +88,7 @@ class ChromecastDashboards:
         :param uuid: Cast device uuid, as reported by discovery.
         :param cast_info: Discovery info for the Cast device.
         """
-        if self._unloaded or cast_info.cast_type != CAST_TYPE_CHROMECAST:
+        if self._unloaded or not _has_display(cast_info, self.mass.discovery.aiozc.zeroconf):
             return
         self._register_device(str(uuid), cast_info)
 
@@ -142,7 +150,7 @@ class ChromecastDashboards:
         :param dashboard: Dashboard to show.
         :param player_id: Player to show, when dashboard is NOW_PLAYING.
         """
-        player = self.mass.players.get_player(device_id)
+        player = self.provider.get_protocol(device_id)
         castplayer = player if isinstance(player, ChromecastPlayer) else None
         force_launch = False
         if castplayer is not None:
@@ -205,7 +213,7 @@ class ChromecastDashboards:
 
     async def _get_or_create_chromecast(self, device_id: str) -> pychromecast.Chromecast:
         """Resolve a device_id to a connected Chromecast, reusing an existing connection."""
-        castplayer = self.mass.players.get_player(device_id)
+        castplayer = self.provider.get_protocol(device_id)
         if isinstance(castplayer, ChromecastPlayer) and castplayer.cc.socket_client.is_connected:
             return castplayer.cc
 
@@ -239,7 +247,7 @@ class ChromecastDashboards:
 
     def _get_existing_chromecast(self, device_id: str) -> pychromecast.Chromecast | None:
         """Return an already-connected Chromecast for device_id, without opening a new one."""
-        castplayer = self.mass.players.get_player(device_id)
+        castplayer = self.provider.get_protocol(device_id)
         if isinstance(castplayer, ChromecastPlayer) and castplayer.cc.socket_client.is_connected:
             return castplayer.cc
 
@@ -338,3 +346,35 @@ class _DashboardCastListener:
         self.dashboards.mass.loop.call_soon_threadsafe(
             self.dashboards._handle_connection_status, self.device_id, status
         )
+
+
+def _has_display(cast_info: CastInfo, zeroconf: Zeroconf) -> bool:
+    """Return whether the Cast device has a display to show a dashboard on."""
+    if (capabilities := _advertised_capabilities(cast_info, zeroconf)) is not None:
+        return bool(capabilities & CAST_CAPABILITY_VIDEO_OUT)
+    # Without advertised capabilities (a device only found by polling its address),
+    # go by what its device info reported
+    if cast_info.cast_type != CAST_TYPE_CHROMECAST:
+        return False
+    # pychromecast's placeholder when the device info named no manufacturer, which also
+    # leaves display_supported at its default
+    if cast_info.manufacturer == "Unknown manufacturer":
+        return False
+    # Host discovery reports "cast" when a device omits display_supported, so a model
+    # pychromecast knows as audio-only overrides it.
+    model = (cast_info.model_name or "").lower()
+    known_type, _ = CAST_TYPES.get(model, (CAST_TYPE_CHROMECAST, None))
+    return known_type == CAST_TYPE_CHROMECAST
+
+
+def _advertised_capabilities(cast_info: CastInfo, zeroconf: Zeroconf) -> int | None:
+    """Return the capability flags the Cast device advertises over mDNS, if known."""
+    for service in cast_info.services:
+        if not isinstance(service, MDNSServiceInfo):
+            continue
+        service_info = ServiceInfo(CAST_MDNS_SERVICE_TYPE, service.name)
+        service_info.load_from_cache(zeroconf)
+        capabilities = service_info.properties.get(b"ca")
+        if capabilities and capabilities.isdigit():
+            return int(capabilities)
+    return None

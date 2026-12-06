@@ -15,8 +15,8 @@ Storage lives under mass.storage_path as two sibling files:
   sonic_similarity_clap.usearch        — HNSW graph + f16 vectors
   sonic_similarity_clap_keys.json      — label → [provider, item_id]
 
-The source of truth is SQLite (audio_analysis.extra_data["clap_embedding"]
-populated by sonic_analysis); this index is a derived cache rebuilt
+The source of truth is the persisted AudioAnalysisData.clap_embedding field,
+populated by sonic_analysis; this index is a derived cache rebuilt
 incrementally. Saves are debounced: at least SAVE_MIN_ADDS adds AND at
 least SAVE_MIN_INTERVAL_SECONDS since the last save, plus an
 unconditional flush on close.
@@ -276,7 +276,7 @@ class ClapIndex:
         """Fetch and validate the stored 1024-dim vector for a label, or None."""
         try:
             vec = self._index.get(label)
-        except Exception:
+        except Exception:  # noqa: BLE001 - usearch raises undocumented errors
             return None
         if vec is None:
             return None
