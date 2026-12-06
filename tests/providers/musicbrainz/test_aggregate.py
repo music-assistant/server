@@ -302,8 +302,7 @@ async def test_nothing_found_leaves_only_the_name_search(rig: Rig) -> None:
     rig.mirror.side_effect = None
     rig.mirror.return_value = None
     assert await rig.provider.resolve_recording(track) is None
-    assert [key.split("?")[0] for key in rig.mirror_keys()] == ["recording", "recording"]
-    assert all("query=" in key for key in rig.mirror_keys())
+    assert [key.split("=")[0] for key in rig.mirror_keys()] == ["recording?query"]
 
 
 async def test_an_incomplete_answer_misses_what_it_deferred(rig: Rig) -> None:

@@ -105,7 +105,7 @@ class _LiveRig:
             for files in registry._streams.values()
             for live in files.values()
         ]
-        self.ctrl.release_file_streams(QUEUE_ID, None)
+        self.ctrl.release_queue_streams(QUEUE_ID, None)
         for live in streams:
             live.close()
             if live._task is not None:

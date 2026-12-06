@@ -166,7 +166,7 @@ async def _release(ctrl: MagicMock, current_session_id: str | None = None) -> No
     :param current_session_id: The session the queue plays in now.
     """
     streams = [hls for files in ctrl._hls_streams._streams.values() for hls in files.values()]
-    ctrl.release_file_streams(QUEUE_ID, current_session_id)
+    ctrl.release_queue_streams(QUEUE_ID, current_session_id)
     for hls in streams:
         await asyncio.gather(*hls._tasks)
 

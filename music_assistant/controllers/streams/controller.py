@@ -1222,7 +1222,7 @@ class StreamsController(CoreController):
         """
         return self._delivery_choice(queue_id, queue_item_id) in (Delivery.FILE, Delivery.HLS)
 
-    def release_file_streams(self, queue_id: str, current_session_id: str | None) -> None:
+    def release_queue_streams(self, queue_id: str, current_session_id: str | None) -> None:
         """
         Release the files, HLS streams and live HLS streams of a queue in past sessions.
 
@@ -2252,7 +2252,8 @@ class StreamsController(CoreController):
         :param stream_session_id: A fresh token for this stream request.
         :param player_id: The player the plugin is told the source is selected for.
         :param consumer_id: The output protocol that requested the stream, logged on a refusal.
-        :raises AudioSourceRefusedError: When the plugin refuses the request.
+        :raises AudioSourceRefusedError: When the plugin refuses the request, or reports the
+            source gone.
         """
         try:
             await provider.on_source_selected(
@@ -2262,6 +2263,14 @@ class StreamsController(CoreController):
             # the plugin refuses this consumer, e.g. it just redirected playback
             self.logger.info(
                 "AudioSource %s aborted stream for player %s: %s",
+                session.source_id,
+                consumer_id,
+                err,
+            )
+            raise AudioSourceRefusedError(str(err)) from err
+        except MediaNotFoundError as err:
+            self.logger.info(
+                "AudioSource %s is not available for player %s: %s",
                 session.source_id,
                 consumer_id,
                 err,
@@ -2828,7 +2837,7 @@ class StreamsController(CoreController):
         session_id = request.match_info["session_id"]
         # kept under the id the url names: the protocol that renders it can change in between
         url_player_id = request.match_info["player_id"]
-        key = _file_key(request, queue_item)
+        key = _queue_item_key(request, queue_item)
         file = self._file_streams.get(url_player_id, key)
         if file is not None and file.output_format.content_type != plan.output_format.content_type:
             # a url names the codec of its file: the item was fetched in another one before,
@@ -3203,7 +3212,7 @@ class StreamsController(CoreController):
             return await self._serve_live_item(request, queue, queue_item, player, plan)
         # kept under the id the url names: the protocol that renders it can change in between
         url_player_id = request.match_info["player_id"]
-        key = _file_key(request, queue_item)
+        key = _queue_item_key(request, queue_item)
         if (hls := self._hls_streams.get(url_player_id, key)) is None:
             frames, mix = self._declared_length(
                 request,
@@ -3374,7 +3383,7 @@ class StreamsController(CoreController):
         assert queue_item.streamdetails is not None
         # kept under the id the url names: the protocol that renders it can change in between
         url_player_id = request.match_info["player_id"]
-        key = _file_key(request, queue_item)
+        key = _queue_item_key(request, queue_item)
         live = self._live_hls_streams.get(url_player_id, key)
         starts = request.method == "GET" and request.match_info["hls_part"] == PLAYLIST_NAME
         if starts and (live is None or live.played_out):
@@ -4780,7 +4789,10 @@ class StreamsController(CoreController):
         """
         assert queue_item.streamdetails is not None
         if "hls_part" in request.match_info:
-            url_player_id, key = request.match_info["player_id"], _file_key(request, queue_item)
+            url_player_id, key = (
+                request.match_info["player_id"],
+                _queue_item_key(request, queue_item),
+            )
             declares_length = (
                 self._hls_streams.get(url_player_id, key) is None
                 and self._live_hls_streams.get(url_player_id, key) is None
@@ -5065,7 +5077,7 @@ def _resolve_queue_item(
     return queue_item
 
 
-def _file_key(request: web.Request, queue_item: QueueItem) -> KeptStreamKey:
+def _queue_item_key(request: web.Request, queue_item: QueueItem) -> KeptStreamKey:
     """
     Return what makes the file or HLS stream a request for a queue item asks for.
 

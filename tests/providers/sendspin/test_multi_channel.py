@@ -1773,6 +1773,35 @@ async def test_a_speaker_combined_while_its_client_is_handled_stays_in_its_set(
     assert mass.config.get_protocol_record(LEFT) is None
 
 
+async def test_a_speaker_let_go_while_its_client_is_handled_gets_a_player_of_its_own(
+    mass: MusicAssistant, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A speaker removed from a set while its own player is still being set up gets one again."""
+    sendspin = _sendspin(mass)
+    player, _, _ = await _compose(mass, sendspin)
+    entered, release = asyncio.Event(), asyncio.Event()
+    on_player_register = mass.player_queues.on_player_register
+
+    # the saved queue is restored after the player is published, as the last step of its setup
+    async def _slow_queue_restore(registered: Player) -> None:
+        if SUB in registered.attached_protocols:
+            entered.set()
+            await release.wait()
+        await on_player_register(registered)
+
+    monkeypatch.setattr(mass.player_queues, "on_player_register", _slow_queue_restore)
+    await _add_speaker(sendspin, SUB, "Kitchen sub")
+    await asyncio.wait_for(entered.wait(), 5)
+    await mass.players.add_multi_channel_speaker(
+        player.player_id, _player_id(sendspin, SUB), SpeakerChannel.LFE
+    )
+    await mass.players.remove_multi_channel_speaker(player.player_id, 3)
+
+    release.set()
+
+    await _wait_for_own_players(sendspin, SUB)
+
+
 async def test_a_set_that_leaves_its_group_while_playing_hands_the_playback_to_the_other_player(
     mass: MusicAssistant,
 ) -> None:

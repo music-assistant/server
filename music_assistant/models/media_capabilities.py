@@ -299,7 +299,11 @@ class AudioStreamMixin(Provider):
 
 
 class AudioSourceRefusedError(AudioError):
-    """Raised when the plugin of a live source refuses a consumer; the refusal is logged already."""
+    """
+    Raised when the plugin of a live source refuses a consumer or reports the source gone.
+
+    The refusal is logged already.
+    """
 
 
 class AudioSourceMixin(AudioStreamMixin):
