@@ -154,6 +154,13 @@ async def test_a_probe_does_not_count_as_the_end_of_the_item(rig: SingleItemRig)
     rig.ctrl._ended_item_ids.assert_called_once_with(QUEUE_ID, SESSION_ID)
 
 
+async def test_an_ended_request_stays_recorded_for_the_next_request(rig: SingleItemRig) -> None:
+    """The next request of the player finds the item it was done with, to release its source."""
+    await rig.fetch()
+
+    assert rig.ctrl._ended_item_ids(QUEUE_ID, SESSION_ID) == {ITEM_ID}
+
+
 @pytest.mark.parametrize(
     ("case", "noted"),
     [("track", True), ("stopped", False), ("radio", False), ("before_any_audio", False)],

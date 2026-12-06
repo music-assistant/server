@@ -79,7 +79,6 @@ ROUTE_STUBS = {
     "get_crossfade_mode": "the rig sets the crossfade of the queue",
     "_requested_item_ids": "the rig lets no other request hold the item",
     "_mark_served_to_end": "a spy on purpose: tests check which items were served to their end",
-    "_ended_item_ids": "not exercised by these tests yet",
     "_update_audio_processing_context": "not exercised by these tests yet",
     "_log_request": "not exercised by these tests yet",
     "_watch_lost_stream": "not exercised by these tests yet",
@@ -325,6 +324,8 @@ class SingleItemRig:
         ctrl._base_url = BASE_URL
         ctrl._open_item_streams = {}
         ctrl._ended_item_streams = {}
+        # a spy on the real method: tests check which requests record that their item ended
+        ctrl._ended_item_ids = MagicMock(wraps=ctrl._ended_item_ids)
         ctrl._active_output_streams = 0
         ctrl._requested_item_ids.return_value = set()
         ctrl._release_abandoned_item_sources = AsyncMock()
