@@ -144,7 +144,11 @@ from music_assistant.controllers.streams.live_announcements import (
     LIVE_ANNOUNCEMENT_STREAM_PATH,
     LiveAnnouncementManager,
 )
-from music_assistant.controllers.streams.live_hls_stream import LIVE_SEGMENT_SECONDS, LiveHlsStream
+from music_assistant.controllers.streams.live_hls_stream import (
+    LIVE_SEGMENT_SECONDS,
+    LIVE_SOURCE_IDLE_TIMEOUT,
+    LiveHlsStream,
+)
 from music_assistant.controllers.streams.mixed_track import SMART_FADE_STRETCH, MixedTrack
 from music_assistant.controllers.streams.smart_fades.helpers import SMART_CROSSFADE_DURATION
 from music_assistant.controllers.streams.source_length import (
@@ -1382,8 +1386,12 @@ class StreamsController(CoreController):
             serving = True
             self._active_output_streams += 1
             try:
-                async with aclosing(audio_bytes):
-                    async for chunk in audio_bytes:
+                async with (
+                    aclosing(audio_bytes),
+                    # a silent source yields no chunk: the ticks let a stop end it meanwhile
+                    aclosing(_chunks_with_idle_ticks(audio_bytes, interval=1)) as chunks,
+                ):
+                    async for chunk in chunks:
                         if (
                             self.mass.players.get_audio_source_session(source_player_id)
                             is not session
@@ -1395,6 +1403,10 @@ class StreamsController(CoreController):
                                 session.source.name,
                             )
                             break
+                        if chunk is None:
+                            if not is_connected(request):
+                                break
+                            continue
                         try:
                             await resp.write(chunk)
                         except BrokenPipeError, ConnectionResetError, ConnectionError:
@@ -3502,7 +3514,8 @@ class StreamsController(CoreController):
 
         The stream starts with a request for its playlist, which selects the source for as
         long as the stream runs. A request for the playlist after a player got its end, as when
-        the player loads the source again, gets a new stream.
+        the player loads the source again, or after the stream ended for want of requests, as
+        when the player resumes a pause from its own app, gets a new stream.
 
         :param request: The request of the player.
         :param session: The session whose source is streamed.
@@ -3512,7 +3525,7 @@ class StreamsController(CoreController):
         key = KeptStreamKey(session.playback_session_id, session.player_id, session.source_id, 0)
         live = self._live_source_streams.get(url_player_id, key)
         if (
-            (live is None or live.played_out)
+            (live is None or live.played_out or not live.wanted())
             and request.method == "GET"
             and request.match_info["hls_part"] == PLAYLIST_NAME
         ):
@@ -3549,6 +3562,7 @@ class StreamsController(CoreController):
                 ),
                 self.logger,
                 window=True,
+                idle_timeout=LIVE_SOURCE_IDLE_TIMEOUT,
             )
             self._live_source_streams.add(url_player_id, key, live)
             live.start(
@@ -5137,3 +5151,39 @@ def _root_cause(err: BaseException) -> BaseException:
         if str(err):
             deepest = err
     return deepest
+
+
+async def _chunks_with_idle_ticks(
+    chunks: AsyncGenerator[bytes], interval: float
+) -> AsyncGenerator[bytes | None]:
+    """
+    Yield the chunks of a stream, and None for every interval in which no chunk arrived.
+
+    Close this generator before the stream: closing it cancels a read still pending. Every
+    chunk is read in a task of its own, so the stream must not hold a timeout or a context
+    variable from one chunk to the next.
+
+    :param chunks: The stream to read.
+    :param interval: Seconds without a chunk after which None is yielded.
+    """
+    next_chunk: asyncio.Future[bytes] | None = None
+    try:
+        while True:
+            if next_chunk is None:
+                next_chunk = asyncio.ensure_future(anext(chunks))
+            await asyncio.wait({next_chunk}, timeout=interval)
+            if not next_chunk.done():
+                yield None
+                continue
+            read, next_chunk = next_chunk, None
+            try:
+                chunk = read.result()
+            except StopAsyncIteration:
+                return
+            yield chunk
+    finally:
+        if next_chunk is not None:
+            # a stream can not be closed while a read of it runs
+            next_chunk.cancel()
+            with suppress(asyncio.CancelledError):
+                await next_chunk

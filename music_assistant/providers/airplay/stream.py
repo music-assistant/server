@@ -18,7 +18,7 @@ from http import HTTPStatus
 from typing import TYPE_CHECKING, Any, Final, cast
 from uuid import uuid4
 
-from music_assistant_models.enums import PlaybackState
+from music_assistant_models.enums import MediaType, PlaybackState
 from music_assistant_models.errors import PlayerCommandFailed
 
 from music_assistant.constants import APPLICATION_NAME, VERBOSE_LOG_LEVEL
@@ -888,6 +888,18 @@ class AirPlayStream:
                 abort_existing=True,
             )
         return audible_unix_ms
+
+    def announce_position_at(self, audible_unix_ms: int) -> None:
+        """
+        Send the receiver its position once a start instant becomes audible.
+
+        :param audible_unix_ms: The acknowledged audible start instant, in unix milliseconds.
+        """
+        self.mass.create_task(
+            self._send_start_progress_anchor(audible_unix_ms, self._anchor_generation),
+            task_id=f"airplay_progress_after_start_{self._stream_id}",
+            abort_existing=True,
+        )
 
     def rebase_position(self, position_ms: int) -> None:
         """
@@ -2037,6 +2049,16 @@ class AirPlayStream:
             and state_media is not None
             and state_media.queue_item_id
             and state_media.queue_item_id == metadata.queue_item_id
+        ):
+            return state_media
+        # A live source only names itself on the session media ("Spotify Connect
+        # (Kitchen)"); the state media carries the track it plays right now.
+        if (
+            metadata is not None
+            and metadata.media_type == MediaType.AUDIO_SOURCE
+            and state_media is not None
+            and not state_media.queue_item_id
+            and state_media.title
         ):
             return state_media
         return metadata
