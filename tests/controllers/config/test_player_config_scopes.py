@@ -19,20 +19,33 @@ from music_assistant_models.enums import (
 from music_assistant_models.errors import InvalidDataError
 
 from music_assistant.constants import (
+    CONF_ANNOUNCE_VOLUME,
+    CONF_ANNOUNCE_VOLUME_MAX,
+    CONF_ANNOUNCE_VOLUME_MIN,
+    CONF_ANNOUNCE_VOLUME_STRATEGY,
+    CONF_AUTO_PLAY,
     CONF_CACHED_ARP_MAC,
     CONF_DEVICE_INFO,
     CONF_ENABLED,
+    CONF_EXPOSE_PLAYER_TO_HA,
     CONF_HIDE_IN_UI,
+    CONF_ICON,
+    CONF_IDLE_POWER_OFF,
     CONF_LAST_SEEN,
     CONF_MAX_VOLUME,
     CONF_MIN_VOLUME,
+    CONF_MUTE_CONTROL,
     CONF_OUTPUT_CHANNELS,
+    CONF_PLAY_MEDIA_OVERRIDES_GROUP,
     CONF_PLAYER_PROTOCOLS,
     CONF_PLAYERS,
     CONF_POWER_CONTROL,
+    CONF_PRE_ANNOUNCE_CHIME_URL,
     CONF_PREFERRED_OUTPUT_PROTOCOL,
     CONF_PROTOCOL_DEFAULTS,
     CONF_PROTOCOL_KEY_SPLITTER,
+    CONF_TTS_PRE_ANNOUNCE,
+    CONF_VOLUME_CONTROL,
 )
 from music_assistant.controllers.config.constants import PLAYER_VALUE_KEYS
 from tests.common import MockProtocol, use_player_registry
@@ -374,6 +387,64 @@ async def test_the_entries_every_player_gets_are_values_of_the_player_itself(
     assert own_keys | {CONF_PREFERRED_OUTPUT_PROTOCOL} <= PLAYER_VALUE_KEYS
     assert PROTOCOL_SETTING in protocol_keys
     assert not protocol_keys & PLAYER_VALUE_KEYS
+
+
+# the announcement, control and group settings of a player that renders audio
+AUDIO_PLAYER_KEYS = {
+    CONF_TTS_PRE_ANNOUNCE,
+    CONF_PRE_ANNOUNCE_CHIME_URL,
+    CONF_POWER_CONTROL,
+    CONF_VOLUME_CONTROL,
+    CONF_MUTE_CONTROL,
+    CONF_MIN_VOLUME,
+    CONF_MAX_VOLUME,
+    CONF_AUTO_PLAY,
+    CONF_IDLE_POWER_OFF,
+    CONF_ANNOUNCE_VOLUME_STRATEGY,
+    CONF_ANNOUNCE_VOLUME,
+    CONF_ANNOUNCE_VOLUME_MIN,
+    CONF_ANNOUNCE_VOLUME_MAX,
+    CONF_PLAY_MEDIA_OVERRIDES_GROUP,
+}
+GENERIC_KEYS = [CONF_HIDE_IN_UI, CONF_EXPOSE_PLAYER_TO_HA, CONF_ICON]
+
+
+@pytest.mark.parametrize(
+    "player_type",
+    [
+        PlayerType.VISUALIZER,
+        PlayerType.DISPLAY,
+        PlayerType.LIGHT,
+        PlayerType.CONTROLLER,
+        PlayerType.SOURCE,
+    ],
+)
+async def test_a_player_that_renders_no_audio_only_gets_the_generic_entries(
+    mass_minimal: MusicAssistant, player_type: PlayerType
+) -> None:
+    """A screen, a light or an audio input gets no announcement, control or group settings."""
+    player, _ = _attach(mass_minimal, player_type=player_type)
+    config = mass_minimal.config
+
+    default_keys = [entry.key for entry in config._get_default_player_config_entries(player)]
+    keys = {entry.key for entry in await config.get_player_config_entries(PLAYER_ID)}
+
+    assert player.type == player_type
+    assert default_keys == GENERIC_KEYS
+    assert not keys & AUDIO_PLAYER_KEYS
+
+
+@pytest.mark.parametrize("player_type", [PlayerType.PLAYER, PlayerType.MULTI_CHANNEL])
+async def test_a_player_that_renders_audio_gets_all_default_entries(
+    mass_minimal: MusicAssistant, player_type: PlayerType
+) -> None:
+    """A player that renders audio gets the announcement, control and group settings."""
+    player, _ = _attach(mass_minimal, player_type=player_type)
+
+    keys = {entry.key for entry in await mass_minimal.config.get_player_config_entries(PLAYER_ID)}
+
+    assert player.type == player_type
+    assert AUDIO_PLAYER_KEYS | set(GENERIC_KEYS) <= keys
 
 
 async def test_saving_a_player_without_an_attached_protocol_keeps_its_default_name(

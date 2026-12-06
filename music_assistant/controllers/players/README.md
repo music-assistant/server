@@ -437,8 +437,8 @@ output.
 ## Configuration Storage
 
 Every player has a record under `players/{player_id}` (base keys, its name, and the values of the
-entries every player gets: controls, volume limits, announcement settings, icon, visibility,
-preferred output, plus what the player stores itself: legacy ids, last seen, device info, the defaults of its own
+entries every player gets: icon, visibility, preferred output, and for a player that renders audio
+also controls, volume limits and announcement settings, plus what the player stores itself: legacy ids, last seen, device info, the defaults of its own
 protocol (`protocol_defaults`), `session_only`, `created_at`). Every protocol has a record under `player_protocols/{protocol_id}`:
 its provider, the id of its player (the edge), its role, whether it is used as an output of its
 player (`enabled`), the values of the entries it declares, the audio settings of its output, what
