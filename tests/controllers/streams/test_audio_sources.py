@@ -40,6 +40,7 @@ from music_assistant.models.media_capabilities import AudioSourceMixin
 from music_assistant.models.player import Player
 from music_assistant.models.plugin import PluginProvider
 from tests.common import MockProtocol, MockProvider, attach_mock
+from tests.controllers.streams.route_rig import real_streams_controller
 
 # -------------------------------------------------------------------- fixtures
 
@@ -1003,7 +1004,7 @@ class TestAudioSourceLifecycleWrapper:
             finally:
                 events.append("inner closed")
 
-        controller = MagicMock()
+        controller = real_streams_controller(MagicMock(), MagicMock(), {})
         controller.mass.get_provider.return_value = provider
         queue_item = MagicMock(queue_id="queue_a")
         queue_item.media_item.item_id = "main"
