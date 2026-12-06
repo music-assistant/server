@@ -14,6 +14,8 @@ from music_assistant.providers.music_quiz.models import (
 )
 
 MIN_STREAK_AWARD = 2
+# max share of the round's answer window left for a closest call
+CLOSEST_CALL_MAX_SHARE = 0.2
 
 
 class MusicQuizPlayerStats(TypedDict):
@@ -45,6 +47,7 @@ class MusicQuizStats:
 def build_game_stats(
     players: Sequence[MusicQuizPlayer],
     round_outcomes: Sequence[Mapping[str, QuizAnswerOutcome]],
+    answer_windows: Sequence[float],
 ) -> MusicQuizStats:
     """
     Build the per-player statistics and the awards of a finished game.
@@ -52,6 +55,7 @@ def build_game_stats(
     :param players: Players in the order they are listed in the public state.
     :param round_outcomes: Main-answer outcomes keyed by player_id, one mapping per revealed
         round in round order.
+    :param answer_windows: Answer window in seconds of each round, aligned with round_outcomes.
     """
     player_stats = {player.player_id: _player_stats(player, round_outcomes) for player in players}
     correct_outcomes = [
@@ -59,6 +63,14 @@ def build_game_stats(
         for outcomes in round_outcomes
         for player in players
         if (outcome := outcomes.get(player.player_id)) and outcome.correct
+    ]
+    closest_calls = [
+        (player, outcome)
+        for outcomes, answer_window in zip(round_outcomes, answer_windows, strict=True)
+        for player in players
+        if (outcome := outcomes.get(player.player_id))
+        and outcome.correct
+        and outcome.seconds_to_spare <= CLOSEST_CALL_MAX_SHARE * answer_window
     ]
     awards = [
         award
@@ -79,7 +91,7 @@ def build_game_stats(
             _lowest_award(
                 "closest_call",
                 players,
-                correct_outcomes,
+                closest_calls,
                 lambda outcome: max(outcome.seconds_to_spare, 0.0),
             ),
         )

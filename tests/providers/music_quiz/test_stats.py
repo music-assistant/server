@@ -41,7 +41,7 @@ def test_stats_count_rounds_from_join_and_build_awards() -> None:
         {"alice": _correct(4.0), "carol": _correct(8.0, seconds_to_spare=-0.2)},
     ]
 
-    stats = build_game_stats(players, round_outcomes)
+    stats = build_game_stats(players, round_outcomes, [30.0] * 4)
 
     assert stats.players == {
         "alice": {
@@ -100,7 +100,7 @@ def test_tied_players_share_awards_in_player_order() -> None:
         {"bob": _correct(5.0), "alice": _correct(2.0)},
     ]
 
-    stats = build_game_stats(players, round_outcomes)
+    stats = build_game_stats(players, round_outcomes, [30.0, 30.0])
 
     assert stats.awards == [
         {"kind": "fastest", "names": ["Alice", "Bob"], "value": 2.0},
@@ -114,8 +114,10 @@ def test_awards_nobody_qualifies_for_are_left_out() -> None:
     """Leave out every award when nobody answered correctly, and the streak below two."""
     players = [_player("Alice"), _player("Bob")]
 
-    nobody_correct = build_game_stats(players, [{"alice": _wrong()}, {}])
-    no_streak = build_game_stats(players, [{"alice": _correct(2.0)}, {"alice": _wrong()}])
+    nobody_correct = build_game_stats(players, [{"alice": _wrong()}, {}], [30.0, 30.0])
+    no_streak = build_game_stats(
+        players, [{"alice": _correct(2.0)}, {"alice": _wrong()}], [60.0, 60.0]
+    )
 
     assert nobody_correct.awards == []
     assert nobody_correct.players["bob"]["fastest_seconds"] is None
@@ -124,3 +126,17 @@ def test_awards_nobody_qualifies_for_are_left_out() -> None:
         "most_correct",
         "closest_call",
     ]
+
+
+def test_closest_call_is_measured_against_its_own_round_window() -> None:
+    """Award the closest call only to answers with at most 20% of their round's window left."""
+    players = [_player("Alice"), _player("Bob")]
+    round_outcomes = [
+        {"alice": _correct(5.0, seconds_to_spare=6.1)},
+        {"bob": _correct(4.0, seconds_to_spare=7.9)},
+    ]
+
+    stats = build_game_stats(players, round_outcomes, [30.0, 40.0])
+
+    # Alice is just outside 20% of 30s, Bob just inside 20% of 40s
+    assert stats.awards[-1] == {"kind": "closest_call", "names": ["Bob"], "value": 7.9}
