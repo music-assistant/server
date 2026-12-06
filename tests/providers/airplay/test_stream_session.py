@@ -14,6 +14,7 @@ from music_assistant_models.errors import AudioError, PlayerCommandFailed
 
 from music_assistant.helpers.timeline_clock import TimelineClock
 from music_assistant.models.media_capabilities import AudioSourceRefusedError
+from music_assistant.models.player import PlayerMedia
 from music_assistant.providers.airplay.constants import (
     AIRPLAY_ANCHOR_SEAT_LEAD_MS,
     AIRPLAY_CLOCK_READY_LEAD_MS,
@@ -3662,7 +3663,9 @@ def _live_session() -> tuple[AirPlayStreamSession, Any]:
 
 def _feed_live_source(session: AirPlayStreamSession) -> None:
     """Make the session play a live source that feeds and handed over its first audio."""
-    session.media.media_type = MediaType.AUDIO_SOURCE
+    session.media = PlayerMedia(
+        uri="spotify_connect://source", media_type=MediaType.AUDIO_SOURCE, elapsed_time=10
+    )
     session._audio_source_task = MagicMock(done=MagicMock(return_value=False))
     session._feed_settled.set()
 
@@ -3671,6 +3674,7 @@ def _feed_live_source(session: AirPlayStreamSession) -> None:
 async def test_live_resync_keeps_the_source_and_reanchors_on_a_short_lead() -> None:
     """A live re-sync drops the queued audio but keeps feeding the same source."""
     session, player = _live_session()
+    source_media = session.media
     stream = player.stream
     old_ffmpeg = MagicMock()
     old_ffmpeg.kill = AsyncMock()
@@ -3694,7 +3698,7 @@ async def test_live_resync_keeps_the_source_and_reanchors_on_a_short_lead() -> N
 
     old_ffmpeg.kill.assert_awaited_once()
     stream.flush.assert_awaited_once_with()
-    start_ffmpeg.assert_awaited_once_with(player, session.media, stream)
+    start_ffmpeg.assert_awaited_once_with(player, source_media, stream)
     stream.start.assert_awaited_once_with(100_000 + AIRPLAY_START_LEAD_MS, 62_100)
     # the receiver is told its new position
     stream.announce_position_at.assert_called_once_with(session.start_unix_ms)
@@ -3879,6 +3883,70 @@ async def test_audio_fed_during_a_live_resync_reaches_the_new_ffmpeg_on_the_new_
 
 
 @pytest.mark.asyncio
+async def test_a_late_joiner_after_a_live_resync_starts_from_the_resynced_position() -> None:
+    """A member that joins later maps onto the re-synced position, not the stream's start."""
+    session, _player = _live_session()
+    shared_media = session.media
+    with (
+        patch.object(session, "_start_player_ffmpeg", new_callable=AsyncMock),
+        patch(
+            "music_assistant.providers.airplay.stream_session.cli_clock_time", return_value=100.0
+        ),
+    ):
+        await session.resync_live(62_100)
+    # the media the player was handed is left as it is
+    assert shared_media.elapsed_time == 10
+    session.seconds_streamed = 3.0
+    session._pcm_total_fed = 3 * session._pcm_byte_rate
+    session._pcm_buffer = bytearray(b"\x01" * 3 * session._pcm_byte_rate)
+    joiner = _make_late_joiner()
+
+    with (
+        patch.object(session, "_start_client", side_effect=_setup_stream(joiner)),
+        patch.object(session, "_write_chunk_to_player", new_callable=AsyncMock),
+        patch(
+            "music_assistant.providers.airplay.stream_session.cli_clock_time",
+            return_value=session.start_time + 2.5,
+        ),
+    ):
+        await session.add_client(joiner)
+
+    # 2.5 s into the new timeline plus the join's headroom; on the stream's start it would be 15 s
+    position_ms = joiner.stream.start.await_args.args[1]
+    assert position_ms == 62_100 + 2_500 + AIRPLAY_LATE_JOIN_MIN_HEADROOM_MS
+
+
+@pytest.mark.asyncio
+async def test_an_apple_tv_added_again_after_a_live_resync_starts_from_the_resynced_position() -> (
+    None
+):
+    """The Apple TV that missed the flush joins again on the re-synced timeline."""
+    session, speaker, apple_tv = _make_set_session()
+    _feed_live_source(session)
+    session.sync_clients.append(apple_tv)
+    speaker.stream.wait_audio_present = AsyncMock(return_value=True)
+    speaker.stream.announce_position_at = MagicMock()
+    apple_tv.stream.flush = AsyncMock(return_value=False)
+    joined_at: list[float | None] = []
+
+    async def _join(_player: Any) -> None:
+        joined_at.append(session.media.elapsed_time)
+
+    with (
+        patch.object(session, "_start_player_ffmpeg", new_callable=AsyncMock),
+        patch.object(session, "stop_client", new_callable=AsyncMock),
+        patch.object(session, "_rejoin_silent_member") as rejoin,
+        patch.object(session, "add_client", side_effect=_join),
+    ):
+        await session.resync_live(62_100)
+        rejoin.assert_called_once_with(apple_tv)
+        # the re-add it lined up, once its wait is over
+        await session._join_silent_member(apple_tv, 0)
+
+    assert joined_at == [62.1]
+
+
+@pytest.mark.asyncio
 async def test_live_resync_retries_in_place_after_a_failed_flush() -> None:
     """A failed attempt is retried on the same source, which keeps feeding."""
     session, player = _live_session()
@@ -3989,6 +4057,7 @@ async def test_a_live_resync_of_a_set_goes_on_without_an_apple_tv_that_misses_th
     """The speakers re-sync; the Apple TV that did not take its flush is lined up to join again."""
     session, speaker, apple_tv = _make_set_session()
     _feed_live_source(session)
+    source_media = session.media
     session.sync_clients.append(apple_tv)
     speaker.stream.wait_audio_present = AsyncMock(return_value=True)
     speaker.stream.announce_position_at = MagicMock()
@@ -4001,7 +4070,7 @@ async def test_a_live_resync_of_a_set_goes_on_without_an_apple_tv_that_misses_th
     ):
         await session.resync_live(10_000)
 
-    start_ffmpeg.assert_awaited_once_with(speaker, session.media, speaker.stream)
+    start_ffmpeg.assert_awaited_once_with(speaker, source_media, speaker.stream)
     speaker.stream.start.assert_awaited_once()
     apple_tv.stream.start.assert_not_awaited()
     rejoin.assert_called_once_with(apple_tv)

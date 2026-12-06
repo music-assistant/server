@@ -6,6 +6,7 @@ import asyncio
 import time
 from collections.abc import AsyncGenerator, Coroutine
 from contextlib import aclosing, suppress
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
 from music_assistant_models.enums import ContentType, MediaType, PlaybackState
@@ -1657,6 +1658,11 @@ class AirPlayStreamSession:
         await self._remove_unflushed_silent_members(unflushed)
         await self._wait_members_audio_present()
         await self._start_members(position_ms, self._anchor_start_unix_ms(warm=True))
+        # the new timeline's base, as replace() takes it from its new media: a member that
+        # joins later starts from here plus what was fed since
+        self.media = replace(
+            self.media, elapsed_time=position_ms / 1000, elapsed_time_last_updated=time.time()
+        )
         self._join_silent_members()
 
     async def _restart_member_feeds(self, media: PlayerMedia) -> list[AirPlayPlayer]:
