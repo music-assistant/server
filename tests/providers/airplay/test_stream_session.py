@@ -3860,6 +3860,23 @@ async def test_a_live_resync_of_a_set_waits_for_its_apple_tv_as_a_seek_does() ->
 
 
 @pytest.mark.asyncio
+async def test_a_live_resync_of_a_set_adds_its_apple_tv_once_more_as_a_seek_does() -> None:
+    """An Apple TV that is not in the session is lined up to join after the re-sync."""
+    session, speaker, apple_tv = _make_set_session()
+    session.media.media_type = MediaType.AUDIO_SOURCE
+    speaker.stream.wait_audio_present = AsyncMock(return_value=True)
+    speaker.stream.announce_position_at = MagicMock()
+
+    with (
+        patch.object(session, "_start_player_ffmpeg", new_callable=AsyncMock),
+        patch.object(session, "_schedule_silent_member_join") as join,
+    ):
+        assert await session.resync_live(10_000) is True
+
+    join.assert_called_once_with(apple_tv)
+
+
+@pytest.mark.asyncio
 async def test_a_live_resync_of_a_set_goes_on_without_an_apple_tv_that_misses_the_flush() -> None:
     """The speakers re-sync; the Apple TV that did not take its flush is lined up to join again."""
     session, speaker, apple_tv = _make_set_session()
