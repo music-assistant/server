@@ -48,7 +48,11 @@ from music_assistant.providers.wiim.linkplay_player import LinkPlayPlayer
 from music_assistant.providers.wiim.player import WiimPlayer
 from music_assistant.providers.yandex_station.player import YandexStationPlayer
 from tests.common import offered_formats, pairs_of_every_codec
-from tests.models.offered_formats_rig import EVERY_OPTION, _protocol, _set_config
+from tests.models.offered_formats_rig import (
+    EVERY_OPTION,
+    protocol_with_config,
+    store_protocol_config,
+)
 
 if TYPE_CHECKING:
     from music_assistant.models.player_protocol import PlayerProtocol
@@ -106,7 +110,7 @@ def test_formats_of_a_player_that_follows_the_setting(
     selection: list[tuple[int, int]] | None,
 ) -> None:
     """Every codec plays in the pairs the user selected, or in 44.1 kHz/16 bit without any."""
-    protocol = _protocol(protocol_class, state, selection)
+    protocol = protocol_with_config(protocol_class, state, selection)
 
     assert offered_formats(protocol) == {
         "levels": levels,
@@ -130,7 +134,7 @@ def test_formats_of_a_cast_player(
     selection: list[tuple[int, int]] | None, flac_pairs: list[tuple[int, int]]
 ) -> None:
     """A Cast player plays the selected pairs, FLAC only in 16 bit at 44.1 and 48 kHz."""
-    protocol = _protocol(ChromecastPlayer, {}, selection)
+    protocol = protocol_with_config(ChromecastPlayer, {}, selection)
 
     assert offered_formats(protocol) == {
         "levels": DEFAULT_LEVELS,
@@ -143,7 +147,7 @@ def test_formats_of_a_cast_player(
 @pytest.mark.parametrize("playback_method", list(PlaybackMethod))
 def test_formats_of_a_bluesound_player(playback_method: PlaybackMethod) -> None:
     """A Bluesound player plays FLAC with every playback method; WAV stays its default."""
-    protocol = _protocol(
+    protocol = protocol_with_config(
         BluesoundPlayer, {"_cache": {}}, EVERY_OPTION, {CONF_PLAYBACK_METHOD: playback_method}
     )
 
@@ -158,7 +162,9 @@ def test_formats_of_a_bluesound_player(playback_method: PlaybackMethod) -> None:
 @pytest.mark.parametrize("model", ["Era 100", "Arc"])
 def test_formats_of_a_hires_sonos_speaker(model: str) -> None:
     """A Sonos speaker plays WAV and MP3 in 16 bit, FLAC in up to 24 bit, at 44.1 and 48 kHz."""
-    protocol = _protocol(SonosPlayer, {"_attr_device_info": DeviceInfo(model=model)}, EVERY_OPTION)
+    protocol = protocol_with_config(
+        SonosPlayer, {"_attr_device_info": DeviceInfo(model=model)}, EVERY_OPTION
+    )
 
     assert offered_formats(protocol) == {
         "levels": DEFAULT_LEVELS,
@@ -176,7 +182,9 @@ def test_formats_of_a_hires_sonos_speaker(model: str) -> None:
 @pytest.mark.parametrize("model", ["Connect:Amp", "Table lamp"])
 def test_formats_of_a_sonos_speaker_without_hires(model: str) -> None:
     """A Sonos model not verified for 24 bit plays every codec in 16 bit."""
-    protocol = _protocol(SonosPlayer, {"_attr_device_info": DeviceInfo(model=model)}, EVERY_OPTION)
+    protocol = protocol_with_config(
+        SonosPlayer, {"_attr_device_info": DeviceInfo(model=model)}, EVERY_OPTION
+    )
 
     assert offered_formats(protocol)["pairs"] == {
         **pairs_of_every_codec(EVERY_OPTION),
@@ -188,7 +196,7 @@ def test_formats_of_a_sonos_speaker_without_hires(model: str) -> None:
 
 def test_formats_of_a_sonos_speaker_follow_the_selection() -> None:
     """The sample rates the user leaves out are left out for every codec of a Sonos speaker."""
-    protocol = _protocol(
+    protocol = protocol_with_config(
         SonosPlayer, {"_attr_device_info": DeviceInfo(model="Era 100")}, [(48000, 24)]
     )
 
@@ -203,7 +211,7 @@ def test_formats_of_a_sonos_speaker_follow_the_selection() -> None:
 @pytest.mark.parametrize("protocol_class", [SendspinSourcePlayer, SendspinVisualizerPlayer])
 def test_formats_of_a_sendspin_player_without_audio(protocol_class: type[PlayerProtocol]) -> None:
     """A Sendspin client that plays no audio offers no levels, in 44.1 kHz/16 bit."""
-    protocol = _protocol(protocol_class, {"api": MagicMock()})
+    protocol = protocol_with_config(protocol_class, {"api": MagicMock()})
 
     assert offered_formats(protocol) == {
         "levels": [],
@@ -225,7 +233,7 @@ def test_formats_of_an_airplay_player(
     protocol_class: type[AirPlayPlayer], hires: bool, pairs: list[tuple[int, int]]
 ) -> None:
     """An AirPlay player plays ALAC, in 44.1 kHz/16 bit or in its 24 bit rates with hi-res on."""
-    protocol = _protocol(protocol_class, {}, [(96000, 24)])
+    protocol = protocol_with_config(protocol_class, {}, [(96000, 24)])
 
     with patch.object(
         protocol_class, "hires_playback_enabled", new_callable=PropertyMock, return_value=hires
@@ -247,7 +255,7 @@ def test_formats_of_a_heos_player(model: str, pairs: list[tuple[int, int]]) -> N
     device = MagicMock(player_id=1, model=model)
     protocol = HeosPlayer(_provider(), device)
     protocol.set_device_info()
-    _set_config(protocol, EVERY_OPTION)
+    store_protocol_config(protocol, EVERY_OPTION)
 
     assert offered_formats(protocol) == {
         "levels": DEFAULT_LEVELS,
@@ -274,7 +282,7 @@ def test_formats_of_a_squeezelite_player(
     """A squeezelite player plays every codec up to the highest sample rate of the client."""
     client = MagicMock(device_model="SqueezeLite", max_sample_rate=max_sample_rate)
     protocol = SqueezelitePlayer(_provider(), "aa:bb:cc:dd:ee:ff", client)
-    _set_config(protocol, EVERY_OPTION)
+    store_protocol_config(protocol, EVERY_OPTION)
 
     assert offered_formats(protocol) == {
         "levels": DEFAULT_LEVELS,
@@ -287,7 +295,7 @@ def test_formats_of_a_squeezelite_player(
 def test_formats_of_a_samsung_wam_speaker() -> None:
     """A Samsung speaker plays every codec in up to 192 kHz/24 bit."""
     protocol = WamPlayer(_provider(), "192.168.1.5", "uuid:1", "aa:bb:cc:dd:ee:ff", MagicMock())
-    _set_config(protocol, EVERY_OPTION)
+    store_protocol_config(protocol, EVERY_OPTION)
 
     assert offered_formats(protocol) == {
         "levels": DEFAULT_LEVELS,
@@ -300,7 +308,7 @@ def test_formats_of_a_samsung_wam_speaker() -> None:
 def test_formats_of_a_sonos_s1_speaker() -> None:
     """A Sonos S1 speaker plays every codec in 16 bit at 44.1 and 48 kHz."""
     protocol = SonosS1Player(_provider(), MagicMock(uid="RINCON_1"), False)
-    _set_config(protocol, EVERY_OPTION)
+    store_protocol_config(protocol, EVERY_OPTION)
 
     assert offered_formats(protocol) == {
         "levels": DEFAULT_LEVELS,
@@ -313,7 +321,7 @@ def test_formats_of_a_sonos_s1_speaker() -> None:
 def test_formats_of_a_universal_group() -> None:
     """A universal group plays every codec in the one format it shares with its members."""
     protocol = UniversalGroupPlayer(_provider(), "ugp_1")
-    _set_config(protocol, EVERY_OPTION)
+    store_protocol_config(protocol, EVERY_OPTION)
 
     assert offered_formats(protocol) == {
         "levels": DEFAULT_LEVELS,
@@ -344,7 +352,7 @@ def test_formats_of_a_snapcast_player(
         content_type=ContentType.PCM_S24LE, sample_rate=96000, bit_depth=24
     )
     protocol = SnapCastPlayer(provider, "ma_amp", MagicMock())
-    _set_config(protocol, EVERY_OPTION)
+    store_protocol_config(protocol, EVERY_OPTION)
 
     assert offered_formats(protocol) == {
         "levels": levels,
@@ -395,7 +403,7 @@ def test_formats_of_an_esphome_media_player(
         {"esphome_supported_audio_formats": formats},
         {},
     )
-    _set_config(protocol, EVERY_OPTION)
+    store_protocol_config(protocol, EVERY_OPTION)
 
     assert offered_formats(protocol) == {
         "levels": [level],
@@ -420,12 +428,12 @@ def test_formats_of_a_raumfeld_room_that_leads_a_group(
 ) -> None:
     """A Raumfeld room that leads a group plays the pairs that each room of the group plays."""
     members = {
-        f"room_{index}": _protocol(RaumfeldPlayer, {}, selection)
+        f"room_{index}": protocol_with_config(RaumfeldPlayer, {}, selection)
         for index, selection in enumerate(member_selections, start=1)
     }
     provider = MagicMock()
     provider.get_protocol.side_effect = members.get
-    leader = _protocol(
+    leader = protocol_with_config(
         RaumfeldPlayer,
         {
             "_protocol_id": "room_0",
@@ -460,8 +468,10 @@ def test_formats_of_a_sync_group(
 ) -> None:
     """A sync group plays every codec in the pairs of its sync leader, 44.1 and 48 kHz without."""
     protocol = SyncGroupPlayer(_provider(), "syncgroup_1")
-    _set_config(protocol, EVERY_OPTION)
-    leader = None if leader_selection is None else _protocol(DLNAPlayer, {}, leader_selection)
+    store_protocol_config(protocol, EVERY_OPTION)
+    leader = (
+        None if leader_selection is None else protocol_with_config(DLNAPlayer, {}, leader_selection)
+    )
 
     with patch.object(SyncGroupPlayer, "_active_session_protocol", return_value=leader):
         assert offered_formats(protocol) == {

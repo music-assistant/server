@@ -35,7 +35,7 @@ from tests.controllers.streams.route_rig import (
     make_tone,
     serve_flac_as_hls,
 )
-from tests.models.offered_formats_rig import EVERY_OPTION, _protocol
+from tests.models.offered_formats_rig import EVERY_OPTION, protocol_with_config
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
@@ -559,7 +559,9 @@ async def test_a_bluesound_player_gets_a_track_as_hls_and_the_rest_as_a_stream()
     """BluOS plays a VOD playlist itself, but can not play a live one."""
     rig = await _live_rig(5, 5)
     player = rig.rig.player
-    player.playable_formats = _protocol(BluesoundPlayer, {}, EVERY_OPTION).playable_formats
+    player.playable_formats = protocol_with_config(
+        BluesoundPlayer, {}, EVERY_OPTION
+    ).playable_formats
     item_url = f"{BASE_URL}/single/{SESSION_ID}/{QUEUE_ID}/{ITEM_ID}/{PLAYER_ID}.flac"
     track = PlayerMedia(
         uri="library://track/1",

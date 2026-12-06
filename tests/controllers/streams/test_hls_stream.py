@@ -28,7 +28,7 @@ from tests.controllers.streams.route_rig import (
     BYTES_PER_SECOND,
     FLAC_16,
     PCM_16,
-    _Clock,
+    ManualMonotonicTime,
     always_connected,
     decode_fmp4,
     make_simple_tone,
@@ -705,9 +705,9 @@ async def test_closing_the_stream_ends_its_encode() -> None:
 
 
 @pytest.fixture
-def clock(monkeypatch: pytest.MonkeyPatch) -> _Clock:
+def clock(monkeypatch: pytest.MonkeyPatch) -> ManualMonotonicTime:
     """Return the clock the pacing of the HLS streams of a test reads."""
-    fake = _Clock()
+    fake = ManualMonotonicTime()
     monkeypatch.setattr(hls_stream, "time", fake)
     return fake
 
@@ -720,7 +720,9 @@ def test_the_first_segment_is_answered_at_once() -> None:
     assert _hls(600).hold_seconds(42) == 0
 
 
-def test_new_audio_stays_within_the_allowance_however_a_player_seeks(clock: _Clock) -> None:
+def test_new_audio_stays_within_the_allowance_however_a_player_seeks(
+    clock: ManualMonotonicTime,
+) -> None:
     """Seeking from segment to segment pulls no more new audio than the allowance of a file."""
     hls = _hls(600)
 
@@ -745,7 +747,7 @@ def test_a_segment_sent_before_is_free() -> None:
 
 
 def test_a_segment_asked_again_while_it_is_held_waits_for_what_is_left_of_its_hold(
-    clock: _Clock,
+    clock: ManualMonotonicTime,
 ) -> None:
     """A second request for a held segment, or one after a hang-up or a seek, goes out no sooner."""
     hls = _hls(600)
@@ -760,7 +762,7 @@ def test_a_segment_asked_again_while_it_is_held_waits_for_what_is_left_of_its_ho
     assert hls.hold_seconds(70) == pytest.approx(10 / 1.1 - 4)
 
 
-def test_a_segment_asked_again_after_its_hold_is_free(clock: _Clock) -> None:
+def test_a_segment_asked_again_after_its_hold_is_free(clock: ManualMonotonicTime) -> None:
     """A held segment counts once against the allowance, and is free once its hold is over."""
     hls = _hls(600)
     for index in (10, 20, 30, 40, 50, 60, 70):
@@ -771,7 +773,9 @@ def test_a_segment_asked_again_after_its_hold_is_free(clock: _Clock) -> None:
     assert hls.hold_seconds(80) == pytest.approx(10 / 1.1)
 
 
-def test_a_segment_waits_until_it_is_close_to_where_the_player_plays(clock: _Clock) -> None:
+def test_a_segment_waits_until_it_is_close_to_where_the_player_plays(
+    clock: ManualMonotonicTime,
+) -> None:
     """A player that reads every listed segment at once gets them as it plays on."""
     hls = _hls(600, head_start=1000)
 
@@ -782,7 +786,7 @@ def test_a_segment_waits_until_it_is_close_to_where_the_player_plays(clock: _Clo
     assert hls.hold_seconds(4) == 0
 
 
-def test_a_seek_moves_where_the_player_is_estimated_to_play(clock: _Clock) -> None:
+def test_a_seek_moves_where_the_player_is_estimated_to_play(clock: ManualMonotonicTime) -> None:
     """A request that does not follow the one before starts a new run of playback there."""
     hls = _hls(600, head_start=1000)
     for index in range(4):
@@ -792,7 +796,7 @@ def test_a_seek_moves_where_the_player_is_estimated_to_play(clock: _Clock) -> No
     assert [hls.hold_seconds(index) for index in range(30, 36)] == [0, 0, 0, 0, 0, 10]
 
 
-def test_the_pacing_of_short_segments_counts_in_seconds(clock: _Clock) -> None:
+def test_the_pacing_of_short_segments_counts_in_seconds(clock: ManualMonotonicTime) -> None:
     """Short segments get the allowance and the lead cap of long ones, in seconds."""
     hls = _hls(600, head_start=REALTIME_HEAD_START, realtime=True)
     capped = _hls(600, head_start=1000, realtime=True)

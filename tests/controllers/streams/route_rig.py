@@ -1173,7 +1173,7 @@ async def decode_fmp4(mp4: bytes) -> bytes:
     )
 
 
-class _Clock:
+class ManualMonotonicTime:
     """The clock of the HLS streams of a test, which moves only when the test moves it."""
 
     def __init__(self) -> None:

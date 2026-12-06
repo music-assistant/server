@@ -22,7 +22,7 @@ EVERY_OPTION = [
 ]
 
 
-def _protocol(
+def protocol_with_config(
     protocol_class: type[PlayerProtocol],
     state: dict[str, Any],
     selection: list[tuple[int, int]] | None = None,
@@ -42,11 +42,11 @@ def _protocol(
     protocol._cache = {}
     for name, value in state.items():
         setattr(protocol, name, value)
-    _set_config(protocol, selection, values)
+    store_protocol_config(protocol, selection, values)
     return protocol
 
 
-def _set_config(
+def store_protocol_config(
     protocol: PlayerProtocol,
     selection: list[tuple[int, int]] | None,
     values: dict[str, Any] | None = None,

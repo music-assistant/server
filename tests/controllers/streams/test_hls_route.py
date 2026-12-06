@@ -32,8 +32,8 @@ from tests.controllers.streams.route_rig import (
     WAV_16,
     CrossfadeQueueRig,
     Download,
+    ManualMonotonicTime,
     SingleItemRig,
-    _Clock,
     answered_body,
     decode_fmp4,
     make_mixed_pair,
@@ -448,7 +448,7 @@ async def test_a_mixed_track_is_cut_into_segments_from_its_mixes(
     realtime: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A track with crossfade is the same audio as its file: both are cut from its mixes."""
-    clock = _Clock()
+    clock = ManualMonotonicTime()
     monkeypatch.setattr(hls_stream, "time", clock)
     tracks = make_mixed_pair(PCM_16, JOIN_SECONDS + 0.37)
 
@@ -508,7 +508,7 @@ async def test_a_seek_past_a_source_at_playback_pace_does_not_wait_for_the_encod
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A speaker that seeks ahead of what the source delivered gets the source opened there."""
-    clock = _Clock()
+    clock = ManualMonotonicTime()
     monkeypatch.setattr(hls_stream, "time", clock)
     # the speaker played nine seconds of the 21 the source delivered, and seeks to 30 seconds
     rig = await _realtime_rig(21)
@@ -535,7 +535,7 @@ async def test_a_seek_past_a_source_at_playback_pace_keeps_the_next_segment_in_h
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A speaker that seeks into the middle of a segment gets it once the next one is there."""
-    clock = _Clock()
+    clock = ManualMonotonicTime()
     monkeypatch.setattr(hls_stream, "time", clock)
     passes = asyncio.Semaphore(0)
     rig = await _realtime_rig(21, passes)
