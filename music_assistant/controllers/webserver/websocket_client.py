@@ -426,7 +426,7 @@ class WebsocketClientHandler:
         # ContextVars into the executor thread so that nested models can inject `proxy_id`
         # and localize human-readable fields via their `__post_serialize__` hooks.
         loop = asyncio.get_running_loop()
-        token = IMAGE_PROXY_ID_RESOLVER.set(self.mass.metadata.compute_image_id)
+        token = IMAGE_PROXY_ID_RESOLVER.set(self.mass.metadata.get_image_proxy_id)
         token_loc = TRANSLATION_RESOLVER.set(
             partial(self.mass.translations.get_translation, locale=self._locale)
         )
@@ -450,7 +450,7 @@ class WebsocketClientHandler:
 
         Serializes inline without executor overhead since events are typically small.
         """
-        token = IMAGE_PROXY_ID_RESOLVER.set(self.mass.metadata.compute_image_id)
+        token = IMAGE_PROXY_ID_RESOLVER.set(self.mass.metadata.get_image_proxy_id)
         token_loc = TRANSLATION_RESOLVER.set(
             partial(self.mass.translations.get_translation, locale=self._locale)
         )

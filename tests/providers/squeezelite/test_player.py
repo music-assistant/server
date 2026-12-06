@@ -1025,25 +1025,40 @@ def test_a_stream_that_takes_the_player_over_ends_the_position_of_the_protocol()
 
 
 @pytest.mark.parametrize(
-    ("target", "queue_of"), [("living_room", "living_room"), (None, "kitchen")]
+    ("event_data", "command"),
+    [
+        ("button fwd", "cmd_next_track"),
+        ("button jump_fwd", "cmd_next_track"),
+        ("button rew", "cmd_previous_track"),
+        ("button jump_rew", "cmd_previous_track"),
+    ],
+)
+@pytest.mark.parametrize(
+    ("target", "commanded"), [("living_room", "living_room"), (None, "kitchen")]
 )
 async def test_buttons_act_on_the_player_that_leads_the_sendspin_group(
-    target: str | None, queue_of: str
+    event_data: str, command: str, target: str | None, commanded: str
 ) -> None:
-    """While the player plays for its bridge, next on it skips for its Sendspin group."""
+    """Skip buttons control their player or active Sendspin leader through player commands."""
     player, bridge = _player_with_bridge()
     mass = cast("MagicMock", player.mass)
     player._player = MagicMock(player_id="kitchen")
     player.logger = MagicMock()
     bridge.transport_command_target.return_value = target
+    mass.players.cmd_next_track = AsyncMock()
+    mass.players.cmd_previous_track = AsyncMock()
     mass.player_queues.next = AsyncMock()
-    queue = mass.player_queues.get_active_queue.return_value
-    event = SlimEvent(type=SlimEventType.PLAYER_BTN_EVENT, player_id="p1", data="button fwd")
+    mass.player_queues.previous = AsyncMock()
+    event = SlimEvent(type=SlimEventType.PLAYER_BTN_EVENT, player_id="p1", data=event_data)
 
     await player._handle_player_cli_event(event)
 
-    mass.player_queues.get_active_queue.assert_called_once_with(queue_of)
-    mass.player_queues.next.assert_awaited_once_with(queue.queue_id)
+    mass.player_queues.get_active_queue.assert_called_once_with(commanded)
+    getattr(mass.players, command).assert_awaited_once_with(commanded)
+    other = "cmd_previous_track" if command == "cmd_next_track" else "cmd_next_track"
+    getattr(mass.players, other).assert_not_called()
+    mass.player_queues.next.assert_not_called()
+    mass.player_queues.previous.assert_not_called()
 
 
 @pytest.mark.parametrize(

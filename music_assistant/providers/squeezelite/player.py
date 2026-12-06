@@ -503,7 +503,9 @@ class SqueezelitePlayer(PlayerProtocol):
         # event data is str, not dict
         # TODO: fix this in the aioslimproto lib
         event_data = cast("str", event.data)
-        if not (queue := self._active_queue()):
+        if not (player_id := self._transport_command_player_id()) or not (
+            queue := self.mass.player_queues.get_active_queue(player_id)
+        ):
             return
         if event_data.startswith("button preset_") and event_data.endswith(".single"):
             preset_id = event_data.split("preset_")[1].split(".")[0]
@@ -539,9 +541,9 @@ class SqueezelitePlayer(PlayerProtocol):
             self.client.extra_data["playlist shuffle"] = int(shuffle_enabled)
             self.client.signal_update()
         elif event_data in ("button jump_fwd", "button fwd"):
-            await self.mass.player_queues.next(queue.queue_id)
+            await self.mass.players.cmd_next_track(player_id)
         elif event_data in ("button jump_rew", "button rew"):
-            await self.mass.player_queues.previous(queue.queue_id)
+            await self.mass.players.cmd_previous_track(player_id)
         elif event_data.startswith("time "):
             # seek request
             _, param = event_data.split(" ", 1)
@@ -572,10 +574,8 @@ class SqueezelitePlayer(PlayerProtocol):
                 command = self.mass.players.cmd_play_pause
             case _:
                 return
-        if self.player is None:
+        if not (player_id := self._transport_command_player_id()):
             return
-        bridge = self.sendspin_bridge
-        player_id = (bridge.transport_command_target() if bridge else None) or self.player.player_id
         try:
             await command(player_id)
         except MusicAssistantError as err:
@@ -585,13 +585,18 @@ class SqueezelitePlayer(PlayerProtocol):
 
     def _active_queue(self) -> PlayerQueue | None:
         """Return the queue the player plays and its buttons act on."""
+        if not (player_id := self._transport_command_player_id()):
+            return None
+        return self.mass.player_queues.get_active_queue(player_id)
+
+    def _transport_command_player_id(self) -> str | None:
+        """Return the id of the player the buttons of the device act on."""
         if self.player is None:
             return None
-        # while the player plays for its Sendspin bridge, that is the queue of the player
-        # that leads its Sendspin group
+        # while the player plays for its Sendspin bridge, that is the player that leads
+        # its Sendspin group
         bridge = self.sendspin_bridge
-        player_id = (bridge.transport_command_target() if bridge else None) or self.player.player_id
-        return self.mass.player_queues.get_active_queue(player_id)
+        return (bridge.transport_command_target() if bridge else None) or self.player.player_id
 
     def _report_repeat_shuffle(self, queue: PlayerQueue) -> None:
         """Report repeat and shuffle of a queue in the status the client polls or is pushed."""

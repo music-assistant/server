@@ -742,6 +742,10 @@ and still waits for another one, holds that off.
   alone, so announcements to several members of one group play at the same time. A player whose
   music stops for an announcement played as media stays published as playing, with its queue at the
   position the music stopped at, until the music plays again.
+  Play, pause, play/pause, next and previous commands received during an announcement on the
+  player or its playback owner are discarded rather than waiting to act on the music afterwards.
+  The task restoring playback after the announcement may still issue these commands. Volume
+  and stop keep their normal handling.
 - **Audio sources** ([audio_sources.py](audio_sources.py)): a live source of a provider (an
   `AudioSource`, such as Spotify Connect) plays on a player independently of its queue. Any
   provider type can deliver them by mixing in `AudioSourceMixin`

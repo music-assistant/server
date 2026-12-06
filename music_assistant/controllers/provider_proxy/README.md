@@ -30,6 +30,7 @@ A request goes through the proxy only when all of these hold:
 - it is a `GET` without a body and without a `Range` header. A `HEAD` stays direct: some refusals of the proxy are told apart only by their body, which the answer to a `HEAD` lacks;
 - its host (with the port when that is not the default) is one of the route's `hosts`, over http or https;
 - its raw path lies below one of the route's `path_prefixes`; a prefix without a trailing slash matches at a segment boundary, as on the proxy. A route always names its paths, never a whole host: some providers serve audio on their API host;
+- its raw path holds no encoded `%`, `/` or `\` (`%25`, `%2F`, `%5C`), as free text in the path, such as a name to search for, can. The proxy refuses the first, with the 404 that sends the whole route direct for an hour, and turns the others into a path separator;
 - it carries none of the route's `user_credential_headers` or `user_credential_params`;
 - it carries no `Authorization`, `Proxy-Authorization` or `Cookie` header and no query parameter with a common name for a user's login or signature (`access_token`, `token`, `sk`, `api_sig`, `password` and the others in `routes.py`), unless the route lists it as the app's key in `app_key_headers` or `app_key_params`, or as a login to the shared app in `shared_app_login_headers` (below). A user's token therefore never reaches the proxy.
 
@@ -45,10 +46,11 @@ The routing table `ROUTES` in `routes.py` names these:
 | --- | --- | --- |
 | `lrclib` | Lyrics lookups at `lrclib.net/api/get` | A lookup at a custom LRCLIB address, which is another host |
 | `fanarttv` | Artist and album artwork at `webservice.fanart.tv/v3/music/`, without the app's `api-key`, which the proxy replaces by its own | A lookup with the user's own fanart.tv key (`client_key`) |
+| `theaudiodb` | Artist, album and track lookups and name searches at `www.theaudiodb.com/api/v2/json/`, without the app's `X-API-KEY`, which the proxy replaces by its own | A name search for a name with a `%`, `/` or `\` in it |
 | `applemusic` | Apple Music catalog requests at `api.music.apple.com/v1/catalog/`, without the app's developer token in `Authorization`, which the proxy replaces by its own | A request with the user's `Music-User-Token`, and everything outside the catalog: the account's library and stations under `/v1/me/`, stream assets, playback, licenses and the check of the developer token |
 | `spotify` | Catalog requests of the shared client, Music Assistant's own Spotify app, at `api.spotify.com`: search, artists with their albums and top tracks, albums with their tracks, and tracks, without the user's login | Requests of a custom Client ID; the account's own data (`/v1/me`), playlists (the proxy's copy would hide a change to the user's own playlist), shows, episodes, audiobooks, browse and recommendations |
 
-LRCLIB takes no key, so while the budget is used up a user's lyrics lookup goes directly. A fanart.tv or Apple Music lookup waits, as its direct call spends the app's key, and so does a Spotify request: its direct call carries the user's login, but spends the quota of Music Assistant's own app.
+LRCLIB takes no key, so while the budget is used up a user's lyrics lookup goes directly. A fanart.tv, TheAudioDB or Apple Music lookup waits, as its direct call spends the app's key, and so does a Spotify request: its direct call carries the user's login, but spends the quota of Music Assistant's own app.
 
 Apple Music sends a user's own developer token, entered during setup when the app's token is rejected, in the same header as the app's. The route cannot tell them apart, so the proxy replaces that token too, and while the budget is used up such a request waits as well.
 
