@@ -2,15 +2,20 @@
 
 from __future__ import annotations
 
+import logging
 import math
 import os
 from collections import Counter, defaultdict
+from functools import partial
 from time import monotonic
-from typing import TYPE_CHECKING, NoReturn
+from typing import TYPE_CHECKING, Final, NoReturn
 
 from aiohttp import ClientError, hdrs
 from music_assistant_models.errors import RateLimited, ResourceTemporarilyUnavailable
+from yarl import URL
 
+from music_assistant.controllers.cache.constants import BYPASS_CACHE
+from music_assistant.helpers.json import json_loads
 from music_assistant.helpers.throttle_retry import (
     MAX_RETRY_AFTER,
     RequestPriority,
@@ -21,9 +26,17 @@ from music_assistant.helpers.throttle_retry import (
 from music_assistant.models.core_controller import CoreController
 
 from . import routes
+from .aggregate import (
+    AggregateAnswer,
+    AggregateEvidence,
+    InvalidAggregateError,
+    aggregate_query,
+    parse_aggregate_answer,
+)
 from .breaker import CircuitBreaker
 from .client import ProxyClient, ProxyUnavailableError
 from .constants import (
+    AGGREGATE_TIMEOUT,
     DEFAULT_RETRY_AFTER,
     DOMAIN,
     NOT_SERVED_MARKER,
@@ -35,10 +48,18 @@ from .constants import (
 )
 
 if TYPE_CHECKING:
-    from aiohttp import ClientHandlerType, ClientMiddlewareType, ClientRequest, ClientResponse
+    from collections.abc import Awaitable, Callable, Collection
+
+    from aiohttp import (
+        ClientHandlerType,
+        ClientMiddlewareType,
+        ClientRequest,
+        ClientResponse,
+        ClientTimeout,
+    )
     from multidict import CIMultiDictProxy
     from music_assistant_models.config_entries import CoreConfig
-    from yarl import URL
+    from music_assistant_models.enums import MediaType
 
     from music_assistant.helpers.json import SerializableType
     from music_assistant.mass import MusicAssistant
@@ -54,6 +75,14 @@ class ProxyBudgetUsedUpError(ResourceTemporarilyUnavailable):
     """
 
     translation_key = RateLimited.translation_key
+
+
+# the state of the aggregate (refusal, breaker, counters) is kept under this route, which no
+# provider request matches as it is not in the routing table; the direct call it falls back
+# to is MA's own request to the MusicBrainz mirror, which spends no shared key
+AGGREGATE_ROUTE: Final = routes.Route(
+    key="aggregate", hosts=frozenset(), path_prefixes=(), direct_spends_shared_key=False
+)
 
 
 class ProviderProxyController(CoreController):
@@ -83,6 +112,7 @@ class ProviderProxyController(CoreController):
         self._not_served_until: dict[str, float] = {}
         self._refused_routes: set[str] = set()
         self._counters: defaultdict[str, Counter[str]] = defaultdict(Counter)
+        self._invalid_aggregate_logged = False
 
     @property
     def active(self) -> bool:
@@ -127,22 +157,71 @@ class ProviderProxyController(CoreController):
             "token_valid": self._client.token_valid,
             "breaker_open_s": self._breaker.seconds_left if self._breaker.is_open else None,
             "budget_wait_s": max(0, math.ceil(self._budget_wait_until - monotonic())),
-            "routes": {
-                route.key: {
-                    "refused": route.key in self._refused_routes,
-                    "not_served_s": max(
-                        0, math.ceil(self._not_served_until.get(route.key, 0) - monotonic())
-                    ),
-                    "breaker_open_s": (
-                        self._route_breakers[route.key].seconds_left
-                        if self._route_breakers[route.key].is_open
-                        else None
-                    ),
-                    "counters": dict(self._counters[route.key]),
-                }
-                for route in routes.ROUTES
-            },
+            "routes": {route.key: self._route_diagnostics(route) for route in routes.ROUTES},
+            "aggregate": self._route_diagnostics(AGGREGATE_ROUTE),
         }
+
+    async def aggregate(
+        self, kind: MediaType, evidence: AggregateEvidence, services: Collection[str] = ()
+    ) -> AggregateAnswer | None:
+        """
+        Return what the provider proxy knows of one item, or None when MA has to look it up itself.
+
+        :param kind: ARTIST, ALBUM or TRACK.
+        :param evidence: The item's identifiers, in the order MA's own lookup uses them.
+        :param services: Domains of the install's streaming providers, for the summary per service.
+        """
+        if not self._base_url or not (query := aggregate_query(kind, evidence, services)):
+            return None
+        if current_priority() is RequestPriority.LOW:
+            query.append(("priority", "low"))
+        if BYPASS_CACHE.get():
+            query.append(("refresh", "1"))
+        url = URL(f"{self._base_url}/v1/aggregate/{kind.value}").with_query(query)
+        started = monotonic()
+        try:
+            self._check_usable(AGGREGATE_ROUTE)
+            resp = await self._send_with_token(
+                AGGREGATE_ROUTE,
+                url,
+                partial(routes.proxied_headers, {hdrs.ACCEPT: "application/json"}),
+                AGGREGATE_TIMEOUT,
+                is_answer=self._is_aggregate_answer,
+            )
+            body = await self._read_and_release(AGGREGATE_ROUTE, resp)
+        except ProxyUnavailableError as err:
+            self._counters[AGGREGATE_ROUTE.key][f"fallback_{err.reason}"] += 1
+            return None
+        except ProxyBudgetUsedUpError:
+            # counted as budget_limited
+            return None
+        self._record_success(AGGREGATE_ROUTE)
+        try:
+            answer = parse_aggregate_answer(kind, json_loads(body))
+        except (InvalidAggregateError, ValueError) as err:
+            self._counters[AGGREGATE_ROUTE.key]["fallback_invalid"] += 1
+            # a bug on one side, which would otherwise be logged for every item
+            self.logger.log(
+                logging.DEBUG if self._invalid_aggregate_logged else logging.WARNING,
+                "The provider proxy answered an aggregate MA can not read (%s)",
+                err,
+            )
+            self._invalid_aggregate_logged = True
+            return None
+        if answer.retry_after:
+            self._extend_budget_wait(answer.retry_after)
+        self._counters[AGGREGATE_ROUTE.key]["complete" if answer.complete else "incomplete"] += 1
+        self.logger.debug(
+            "%s aggregate through the proxy: complete %s, via %s, %d responses, services %s, "
+            "in %d ms",
+            kind.value,
+            answer.complete,
+            answer.via,
+            len(answer.responses),
+            {domain: link.status for domain, link in answer.services.items()} or "none",
+            (monotonic() - started) * 1000,
+        )
+        return answer
 
     async def _middleware(self, req: ClientRequest, handler: ClientHandlerType) -> ClientResponse:
         """Send a request the routing table names through the proxy, any other directly."""
@@ -194,34 +273,65 @@ class ProviderProxyController(CoreController):
         :raises ProxyBudgetUsedUpError: The proxy budget is used up and the request has to wait.
         """
         self._check_usable(route)
-        url = routes.proxied_url(self._base_url, route, req.url)
+        started = monotonic()
+        resp = await self._send_with_token(
+            route,
+            routes.proxied_url(self._base_url, route, req.url),
+            partial(routes.proxied_headers, req.headers),
+            PROXY_TIMEOUT,
+            is_answer=partial(self._is_provider_answer, route),
+            method=req.method,
+        )
+        self._record_success(route)
+        if self._route_breakers[route.key].record_success():
+            self.logger.info("The provider proxy serves %s again", route.key)
+        self._counters[route.key][resp.headers[X_CACHE].lower()] += 1
+        self.logger.debug(
+            "%s %s through the proxy: %s %s in %d ms",
+            route.key,
+            req.url.path,
+            resp.status,
+            resp.headers[X_CACHE],
+            (monotonic() - started) * 1000,
+        )
+        return resp
+
+    async def _send_with_token(
+        self,
+        route: routes.Route,
+        url: URL,
+        headers: Callable[[str], dict[str, str]],
+        timeout: ClientTimeout,
+        *,
+        is_answer: Callable[[ClientResponse], Awaitable[bool]],
+        method: str = hdrs.METH_GET,
+    ) -> ClientResponse:
+        """
+        Send a request to the proxy with a token, and return the answer it was sent for.
+
+        :param route: The route the request counts towards.
+        :param url: The proxy URL.
+        :param headers: Returns the headers to send with a token.
+        :param timeout: The timeout of the request.
+        :param is_answer: Returns whether a response is the answer, rather than a refusal.
+        :param method: The HTTP method.
+        :raises ProxyUnavailableError: MA makes the request itself instead.
+        :raises ProxyBudgetUsedUpError: The proxy budget is used up and the request has to wait.
+        """
         rejected_token: str | None = None
         while True:
-            token = await self._get_token(rejected_token)
-            started = monotonic()
-            resp = await self._request(req.method, url, routes.proxied_headers(req.headers, token))
-            if await self._is_provider_answer(resp):
-                self._record_success()
-                if self._route_breakers[route.key].record_success():
-                    self.logger.info("The provider proxy serves %s again", route.key)
-                self._counters[route.key][resp.headers[X_CACHE].lower()] += 1
-                self.logger.debug(
-                    "%s %s through the proxy: %s %s in %d ms",
-                    route.key,
-                    req.url.path,
-                    resp.status,
-                    resp.headers[X_CACHE],
-                    (monotonic() - started) * 1000,
-                )
+            token = await self._get_token(route, rejected_token)
+            resp = await self._request(route, method, url, headers(token), timeout)
+            if await is_answer(resp):
                 return resp
-            refusal = await self._read_refusal(resp)
+            refusal = await self._read_and_release(route, resp)
             # a token the proxy no longer accepts, or one of an issuer it no longer is
             if resp.status == 401 or (resp.status == 400 and b"'authorization'" in refusal):
                 if rejected_token is None:
                     # the try with a new token decides what the breaker counts
                     rejected_token = token
                     continue
-                self._record_failure()
+                self._record_failure(route)
                 raise ProxyUnavailableError("unauthorized")
             self._handle_refusal(route, resp.status, resp.headers)
 
@@ -243,16 +353,23 @@ class ProviderProxyController(CoreController):
         if not self._breaker.allows() or not self._route_breakers[route.key].allows():
             raise ProxyUnavailableError("breaker_open")
 
-    async def _get_token(self, rejected_token: str | None) -> str:
+    async def _get_token(self, route: routes.Route, rejected_token: str | None) -> str:
         """Return a proxy token; an unreachable proxy counts as a failure of the proxy."""
         try:
             return await self._client.get_token(rejected_token)
         except ProxyUnavailableError as err:
             if err.reason == "unreachable" and not err.shared:
-                self._record_failure()
+                self._record_failure(route)
             raise
 
-    async def _request(self, method: str, url: URL, headers: dict[str, str]) -> ClientResponse:
+    async def _request(
+        self,
+        route: routes.Route,
+        method: str,
+        url: URL,
+        headers: dict[str, str],
+        timeout: ClientTimeout,
+    ) -> ClientResponse:
         """Send a request to the proxy, through the session that verifies its certificate."""
         try:
             return await self.mass.http_session.request(
@@ -260,14 +377,14 @@ class ProviderProxyController(CoreController):
                 url,
                 headers=headers,
                 allow_redirects=False,
-                timeout=PROXY_TIMEOUT,
+                timeout=timeout,
                 middlewares=(_forget_proxy_token,),
             )
         except (ClientError, TimeoutError) as err:
-            self._record_failure()
+            self._record_failure(route)
             raise ProxyUnavailableError("unreachable") from err
 
-    async def _is_provider_answer(self, resp: ClientResponse) -> bool:
+    async def _is_provider_answer(self, route: routes.Route, resp: ClientResponse) -> bool:
         """
         Return whether an answer of the proxy is the provider's own, to hand to the caller.
 
@@ -277,20 +394,24 @@ class ProviderProxyController(CoreController):
             # the proxy answers a failure of its own key for the provider with the same 502
             return False
         # the proxy's own 503 did not ask the provider; any other 503 is the provider's
-        return resp.status != 503 or NOT_SERVED_MARKER not in await self._read(resp)
+        return resp.status != 503 or NOT_SERVED_MARKER not in await self._read(route, resp)
 
-    async def _read_refusal(self, resp: ClientResponse) -> bytes:
+    async def _is_aggregate_answer(self, resp: ClientResponse) -> bool:
+        """Return whether an answer of the proxy is an aggregate."""
+        return resp.status == 200
+
+    async def _read_and_release(self, route: routes.Route, resp: ClientResponse) -> bytes:
         """
-        Read an answer of the proxy itself, so its connection can be used again.
+        Read the whole answer of the proxy, so its connection can be used again.
 
         :raises ProxyUnavailableError: The connection broke while reading.
         """
         try:
-            return await self._read(resp)
+            return await self._read(route, resp)
         finally:
             resp.release()
 
-    async def _read(self, resp: ClientResponse) -> bytes:
+    async def _read(self, route: routes.Route, resp: ClientResponse) -> bytes:
         """
         Read the body of an answer of the proxy; it stays readable for the caller.
 
@@ -299,7 +420,7 @@ class ProviderProxyController(CoreController):
         try:
             return await resp.read()
         except (ClientError, TimeoutError) as err:
-            self._record_failure()
+            self._record_failure(route)
             raise ProxyUnavailableError("unreachable") from err
 
     def _handle_refusal(
@@ -311,11 +432,12 @@ class ProviderProxyController(CoreController):
         :raises ProxyUnavailableError: The request goes directly to the provider instead.
         :raises ProxyBudgetUsedUpError: The proxy budget is used up and the request has to wait.
         """
-        # a 5xx without X-Cache comes from the proxy failing, or from what stands in front of it
-        if status >= 500 and X_CACHE not in headers:
-            self._record_failure()
+        # a 5xx without X-Cache comes from the proxy failing, or from what stands in front of it;
+        # the aggregate's own breaker counts any 5xx, once
+        if status >= 500 and (X_CACHE not in headers or route is AGGREGATE_ROUTE):
+            self._record_failure(route)
         else:
-            self._record_success()
+            self._record_success(route)
         if status == 429:
             self._wait_for_budget(route, headers)
         if status == 400:
@@ -336,6 +458,7 @@ class ProviderProxyController(CoreController):
         if (
             status == 502
             and X_CACHE in headers
+            and route is not AGGREGATE_ROUTE
             and self._route_breakers[route.key].record_failure()
         ):
             self.logger.warning(
@@ -351,9 +474,20 @@ class ProviderProxyController(CoreController):
         :raises ProxyUnavailableError: A user request whose direct call spends no shared key.
         :raises ProxyBudgetUsedUpError: Any other request.
         """
-        retry_after = min(parse_retry_after(headers.get(hdrs.RETRY_AFTER)), MAX_RETRY_AFTER)
+        retry_after = parse_retry_after(headers.get(hdrs.RETRY_AFTER))
+        wait = self._extend_budget_wait(retry_after or DEFAULT_RETRY_AFTER)
+        if not route.direct_spends_shared_key and current_priority() is not RequestPriority.LOW:
+            raise ProxyUnavailableError("budget")
+        raise self._budget_limited(route, wait)
+
+    def _extend_budget_wait(self, seconds: float) -> float:
+        """
+        Start or extend the wait of a used-up proxy budget, and return how long it lasts now.
+
+        :param seconds: The wait the proxy asked for.
+        """
         now = monotonic()
-        wait: float = retry_after or DEFAULT_RETRY_AFTER
+        wait = min(seconds, MAX_RETRY_AFTER)
         if self._budget_wait_until <= now:
             self.logger.warning(
                 "The provider proxy budget of this server is used up for %s seconds", wait
@@ -361,9 +495,22 @@ class ProviderProxyController(CoreController):
         # a later answer with a shorter wait does not end the wait sooner
         wait = max(wait, self._budget_wait_until - now)
         self._budget_wait_until = now + wait
-        if not route.direct_spends_shared_key and current_priority() is not RequestPriority.LOW:
-            raise ProxyUnavailableError("budget")
-        raise self._budget_limited(route, wait)
+        return wait
+
+    def _route_diagnostics(self, route: routes.Route) -> dict[str, SerializableType]:
+        """Return the state of one route: refused, not served, its breaker and its counters."""
+        return {
+            "refused": route.key in self._refused_routes,
+            "not_served_s": max(
+                0, math.ceil(self._not_served_until.get(route.key, 0) - monotonic())
+            ),
+            "breaker_open_s": (
+                self._route_breakers[route.key].seconds_left
+                if self._route_breakers[route.key].is_open
+                else None
+            ),
+            "counters": dict(self._counters[route.key]),
+        }
 
     def _budget_limited(self, route: routes.Route, wait: float) -> ProxyBudgetUsedUpError:
         """Count a request the used-up proxy budget holds back, and return the error for it."""
@@ -376,14 +523,25 @@ class ProviderProxyController(CoreController):
             translation_args=translation_args,
         )
 
-    def _record_success(self) -> None:
-        """Count an answer of the proxy as a whole."""
-        if self._breaker.record_success():
+    def _record_success(self, route: routes.Route) -> None:
+        """Count an answer of the proxy as a whole, or of the aggregate on its own breaker."""
+        if route is AGGREGATE_ROUTE:
+            if self._route_breakers[route.key].record_success():
+                self.logger.info("The provider proxy serves %s again", route.key)
+        elif self._breaker.record_success():
             self.logger.info("The provider proxy works again")
 
-    def _record_failure(self) -> None:
-        """Count a failure of the proxy as a whole."""
-        if self._breaker.record_failure():
+    def _record_failure(self, route: routes.Route) -> None:
+        """Count a failure of the proxy as a whole, or of the aggregate on its own breaker."""
+        # an aggregate can fail on its own, e.g. by running into the proxy's deadline, so its
+        # failures never send the provider routes directly
+        if route is AGGREGATE_ROUTE:
+            if self._route_breakers[route.key].record_failure():
+                self.logger.warning(
+                    "The provider proxy keeps failing for %s, MA looks items up itself for now",
+                    route.key,
+                )
+        elif self._breaker.record_failure():
             self.logger.warning(
                 "The provider proxy keeps failing, requests go directly to the providers for now"
             )

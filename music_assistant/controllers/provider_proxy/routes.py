@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -28,13 +29,20 @@ class Route:
     # the proxy's name for the provider, the first path segment after /v1/
     key: str
     # the hosts MA calls the provider at, with the port when it is not the default one
-    hosts: frozenset[str]
+    hosts: frozenset[str] = frozenset()
+    # domains whose subdomains MA calls the provider at, on the default port, for a provider
+    # whose host varies; the domain itself does not match
+    subdomains_of: frozenset[str] = frozenset()
     # the paths that go through the proxy; one without a trailing slash matches whole segments
     path_prefixes: tuple[str, ...]
+    # paths below path_prefixes that stay direct, such as an answer that differs on every call;
+    # matched like path_prefixes
+    direct_paths: tuple[str, ...] = ()
     # the app's own key, which the proxy replaces by its own
     app_key_headers: frozenset[str] = frozenset()
     app_key_params: frozenset[str] = frozenset()
-    # a user's own credential: a request that carries one stays direct
+    # a user's own credential, or a parameter that makes the answer the user's own: a request
+    # that carries one stays direct
     user_credential_headers: frozenset[str] = frozenset()
     user_credential_params: frozenset[str] = frozenset()
     # a user's login to the shared app: the proxy answers a request made on that app
@@ -54,6 +62,14 @@ ROUTES: Final[tuple[Route, ...]] = (
         direct_spends_shared_key=False,
     ),
     Route(
+        key="lastfm",
+        hosts=frozenset({"ws.audioscrobbler.com"}),
+        path_prefixes=("/2.0/",),
+        app_key_params=frozenset({"api_key"}),
+        # a lookup of a user's own listening data, which no other install shares
+        user_credential_params=frozenset({"user"}),
+    ),
+    Route(
         key="fanarttv",
         hosts=frozenset({"webservice.fanart.tv"}),
         path_prefixes=("/v3/music/",),
@@ -61,11 +77,31 @@ ROUTES: Final[tuple[Route, ...]] = (
         user_credential_headers=frozenset({"client_key"}),
     ),
     Route(
+        key="theaudiodb",
+        hosts=frozenset({"www.theaudiodb.com"}),
+        path_prefixes=("/api/v2/json/",),
+        app_key_headers=frozenset({"X-API-KEY"}),
+    ),
+    Route(
         key="applemusic",
         hosts=frozenset({"api.music.apple.com"}),
         path_prefixes=("/v1/catalog/",),
         app_key_headers=frozenset({"Authorization"}),
         user_credential_headers=frozenset({"Music-User-Token"}),
+    ),
+    Route(
+        key="archive",
+        hosts=frozenset({"archive.org"}),
+        path_prefixes=("/advancedsearch.php", "/metadata/"),
+        direct_spends_shared_key=False,
+    ),
+    Route(
+        key="phishin",
+        hosts=frozenset({"phish.in"}),
+        path_prefixes=("/api/v2/",),
+        # the random show, a different one on every call
+        direct_paths=("/api/v2/shows/random",),
+        direct_spends_shared_key=False,
     ),
     Route(
         key="spotify",
@@ -76,6 +112,21 @@ ROUTES: Final[tuple[Route, ...]] = (
         shared_app_login_headers=frozenset({hdrs.AUTHORIZATION}),
         # the direct call carries the user's login, but spends the quota of MA's own app
         direct_spends_shared_key=True,
+    ),
+    Route(
+        key="radiobrowser",
+        # the mirror the radios library picks by DNS on each start, such as de1.api...
+        subdomains_of=frozenset({"api.radio-browser.info"}),
+        # the directory; the click counter (/json/url/) stays direct, as it counts each
+        # listener's address once a day
+        path_prefixes=(
+            "/json/countrycodes",
+            "/json/languages",
+            "/json/stations",
+            "/json/stats",
+            "/json/tags",
+        ),
+        direct_spends_shared_key=False,
     ),
 )
 
@@ -100,6 +151,10 @@ _CREDENTIAL_PARAMS: Final = frozenset(
         "user_auth_token",
     }
 )
+# the proxy refuses a path with an encoded "%", and turns an encoded "/" or "\" into a path
+# separator; a path with one of them, such as a name search for a name that holds it, stays
+# direct
+_ENCODED_IN_PATH: Final = re.compile(r"%(?:25|2F|5C)", re.IGNORECASE)
 # the proxy keys its cache on these; no other header of the request is sent to it
 _FORWARDED_HEADERS: Final = (hdrs.ACCEPT, hdrs.ACCEPT_LANGUAGE)
 
@@ -132,11 +187,11 @@ def match_route(routes: tuple[Route, ...], req: ClientRequest) -> Route | None:
     # a HEAD stays direct: some refusals of the proxy are told apart only by their body
     if not routes or req.method != hdrs.METH_GET or req.body or hdrs.RANGE in req.headers:
         return None
-    if req.url.scheme not in ("http", "https"):
+    if req.url.scheme not in ("http", "https") or _ENCODED_IN_PATH.search(req.url.raw_path):
         return None
     host = req.url.host_port_subcomponent
     for route in routes:
-        if host in route.hosts and _is_routable(route, req):
+        if _host_matches(route, host) and _is_routable(route, req):
             return route
     return None
 
@@ -167,9 +222,18 @@ def proxied_headers(headers: Mapping[str, str], token: str) -> dict[str, str]:
     return {**forwarded, hdrs.AUTHORIZATION: f"Bearer {token}"}
 
 
+def _host_matches(route: Route, host: str | None) -> bool:
+    """Return whether a host, with the port when it is not the default one, is the route's."""
+    if host is None:
+        return False
+    return host in route.hosts or any(host.endswith(f".{domain}") for domain in route.subdomains_of)
+
+
 def _is_routable(route: Route, req: ClientRequest) -> bool:
     """Return whether a request to one of the route's hosts may go through the proxy."""
     if not any(_path_matches(req.url.raw_path, prefix) for prefix in route.path_prefixes):
+        return False
+    if any(_path_matches(req.url.raw_path, path) for path in route.direct_paths):
         return False
     if any(name in req.headers for name in route.user_credential_headers):
         return False

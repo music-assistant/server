@@ -4,11 +4,13 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 from unittest.mock import MagicMock
+from urllib.parse import quote
 
 import aiohttp
 import pytest
 from aiohttp import hdrs
 from multidict import CIMultiDict
+from radios import FilterBy, Order, RadioBrowser
 from yarl import URL
 
 from music_assistant.constants import MASS_USER_AGENT
@@ -23,10 +25,21 @@ from music_assistant.controllers.provider_proxy.routes import (
 from music_assistant.helpers.throttle_retry import ThrottlerManager
 from music_assistant.providers.apple_music.api_client import AppleMusicAPIClient
 from music_assistant.providers.apple_music.live_radio import LIVE_RADIO_FILTER
+from music_assistant.providers.internet_archive.constants import (
+    IA_DOWNLOAD_URL,
+    IA_METADATA_URL,
+    IA_SEARCH_URL,
+    IA_SERVE_URL,
+)
+from music_assistant.providers.lastfm_recommendations.api_client import LastFMAPIClient
 from music_assistant.providers.lrclib import DEFAULT_API_URL as LRCLIB_API_URL
+from music_assistant.providers.phishin.constants import API_BASE_URL as PHISHIN_API_URL
 from music_assistant.providers.spotify.session import API_URL as SPOTIFY_API_URL
+from music_assistant.providers.theaudiodb import API_BASE_URL as THEAUDIODB_API_URL
 
 if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable
+
     from aiohttp import ClientHandlerType, ClientRequest, ClientResponse
 
 ROUTE = Route(
@@ -46,10 +59,18 @@ LYRICS_QUERY = {
 FANART_URL = "https://webservice.fanart.tv/v3/music"
 ARTIST_MBID = "056e4f3e-d505-4dad-8ec1-d04f521cbb56"
 RELEASE_GROUP_MBID = "aa997ea0-2936-40bd-884d-3af8a0e064dc"
+RECORDING_MBID = "e0f2fd52-c48d-4e2d-a8e0-c2bf5c2c6e8a"
+THEAUDIODB_KEY = {"X-API-KEY": "app-key"}
 APPLE_CATALOG_URL = "https://api.music.apple.com/v1/catalog/us"
+# an Internet Archive item and one of its audio files
+IA_IDENTIFIER = "art_of_war_librivox"
+IA_FILE = "art_of_war_01-02_sun_tzu.mp3"
 # a Spotify request as the provider sends it, with the user's login
 SPOTIFY_LOGIN = {"Authorization": "Bearer user-token"}
 SPOTIFY_PARAMS = {"market": "NL", "country": "NL"}
+# a mirror the radios library may pick by DNS, and a station's UUID
+RADIOBROWSER_MIRROR = "de1.api.radio-browser.info"
+STATION_UUID = "96062a7b-0601-11e8-ae97-52543be04c81"
 
 
 class _Matched(Exception):
@@ -82,6 +103,59 @@ async def test_custom_lrclib_address_stays_direct() -> None:
     assert await _route_of("https://lyrics.example.org/api/get", params=LYRICS_QUERY) is None
 
 
+@pytest.mark.parametrize(
+    ("method", "args"),
+    [
+        ("get_chart_top_artists", ()),
+        ("get_chart_top_tracks", ()),
+        ("get_tag_top_artists", ("rock",)),
+        ("get_tag_top_albums", ("rock",)),
+        ("get_tag_top_tracks", ("rock",)),
+        ("get_geo_top_artists", ("Netherlands",)),
+        ("get_geo_top_tracks", ("Netherlands",)),
+        ("get_similar_artists", ("Daft Punk", ARTIST_MBID)),
+        ("get_similar_tracks", ("Daft Punk", "Get Lucky")),
+        ("get_artist_top_tracks", ("Daft Punk",)),
+        ("get_artist_top_tags", ("Daft Punk",)),
+    ],
+)
+@pytest.mark.parametrize("api_key", [None, "own-key"], ids=["app_key", "own_key"])
+async def test_lastfm_shared_lookup_is_routed(
+    method: str, args: tuple[str, ...], api_key: str | None
+) -> None:
+    """A Last.fm lookup that every install shares goes through the proxy, also with an own key."""
+    route = await _lastfm_route_of(method, *args, api_key=api_key)
+    assert route is not None
+    assert route.key == "lastfm"
+
+
+async def test_lastfm_user_lookup_stays_direct() -> None:
+    """A lookup of a user's own listening data stays direct, unlike a shared one."""
+    assert await _lastfm_route_of("get_chart_top_artists") is not None
+    assert await _lastfm_route_of("get_user_top_artists", "someone") is None
+
+
+@pytest.mark.parametrize(
+    ("method", "params"),
+    [
+        (hdrs.METH_POST, {"method": "track.scrobble", "api_key": "k", "sk": "s", "api_sig": "x"}),
+        (
+            hdrs.METH_GET,
+            {"method": "auth.getSession", "api_key": "k", "token": "t", "api_sig": "x"},
+        ),
+    ],
+    ids=["scrobble", "signed_get"],
+)
+async def test_lastfm_scrobbler_stays_direct(method: str, params: dict[str, str]) -> None:
+    """A signed request, as the scrobbler sends them, stays direct, unlike a shared lookup."""
+    url = "https://ws.audioscrobbler.com/2.0/"
+    assert await _route_of(url, params={"method": "chart.getTopArtists", "api_key": "k"})
+    if method == hdrs.METH_POST:
+        assert await _route_of(url, method=method, data=params) is None
+    else:
+        assert await _route_of(url, method=method, params=params) is None
+
+
 @pytest.mark.parametrize("path", [ARTIST_MBID, f"albums/{RELEASE_GROUP_MBID}"])
 async def test_fanarttv_lookup_is_routed(path: str) -> None:
     """An artist or album artwork lookup with the app's key goes through the proxy."""
@@ -94,6 +168,49 @@ async def test_fanarttv_lookup_with_personal_key_stays_direct() -> None:
     """An artwork lookup with the user's personal key stays direct."""
     headers = {"api-key": "app-key", "client_key": "personal-key"}
     assert await _route_of(f"{FANART_URL}/{ARTIST_MBID}", headers=headers) is None
+
+
+@pytest.mark.parametrize(
+    "endpoint",
+    [
+        f"lookup/artist_mb/{ARTIST_MBID}",
+        f"lookup/album_mb/{RELEASE_GROUP_MBID}",
+        f"lookup/track_mb/{RECORDING_MBID}",
+        "lookup/album/2115888",
+        "lookup/track/32793500",
+        f"search/album/{quote('Random Access Memories', safe='')}",
+        f"search/track/{quote('Get Lucky (Radio Edit)', safe='')}",
+    ],
+)
+async def test_theaudiodb_lookup_is_routed(endpoint: str) -> None:
+    """A lookup or a name search with the app's key goes through the proxy."""
+    route = await _route_of(f"{THEAUDIODB_API_URL}/{endpoint}", headers=THEAUDIODB_KEY)
+    assert route is not None
+    assert route.key == "theaudiodb"
+
+
+@pytest.mark.parametrize("kind", ["album", "track"])
+@pytest.mark.parametrize("name", ["AC/DC Live", "100% Hits", "Back\\Slash"])
+async def test_theaudiodb_name_search_with_an_encoded_character_stays_direct(
+    kind: str, name: str
+) -> None:
+    """A name search for a name with a "%", "/" or backslash stays direct: the proxy changes it."""
+    url = f"{THEAUDIODB_API_URL}/search/{kind}/{quote(name, safe='')}"
+    assert await _route_of(url, headers=THEAUDIODB_KEY) is None
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        # the apex host, which redirects to www
+        f"https://theaudiodb.com/api/v2/json/lookup/artist_mb/{ARTIST_MBID}",
+        "https://www.theaudiodb.com/api/v1/json/123/search.php?s=coldplay",
+        "https://r2.theaudiodb.com/images/media/artist/thumb/coldplay.jpg",
+    ],
+)
+async def test_theaudiodb_request_beyond_the_v2_api_stays_direct(url: str) -> None:
+    """A request outside TheAudioDB's v2 API at its www host stays direct."""
+    assert await _route_of(url, headers=THEAUDIODB_KEY) is None
 
 
 @pytest.mark.parametrize(
@@ -162,6 +279,74 @@ async def test_apple_music_playback_and_token_check_stay_direct(method: str, url
 
 
 @pytest.mark.parametrize(
+    ("url", "params"),
+    [
+        (
+            IA_SEARCH_URL,
+            {
+                "output": "json",
+                "rows": 16,
+                "page": 1,
+                "q": "creator:(sun tzu) AND (mediatype:audio OR mediatype:etree)",
+                "sort": "downloads desc",
+            },
+        ),
+        (f"{IA_METADATA_URL}/{IA_IDENTIFIER}", {}),
+    ],
+)
+async def test_internet_archive_search_and_metadata_are_routed(
+    url: str, params: dict[str, Any]
+) -> None:
+    """A search or the metadata of an item goes through the proxy."""
+    route = await _route_of(url, params=params)
+    assert route is not None
+    assert route.key == "archive"
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        f"{IA_DOWNLOAD_URL}/{IA_IDENTIFIER}/{IA_FILE}",
+        f"{IA_SERVE_URL}/{IA_IDENTIFIER}/{IA_FILE}",
+        f"{IA_DOWNLOAD_URL}/{IA_IDENTIFIER}/__ia_thumb.jpg",
+    ],
+)
+async def test_internet_archive_file_stays_direct(url: str) -> None:
+    """A file stays direct, also fetched without a Range header, as the provider streams audio."""
+    assert await _route_of(url) is None
+
+
+@pytest.mark.parametrize(
+    ("endpoint", "params"),
+    [
+        ("shows/1997-11-22", {}),
+        ("shows", {"audio_status": "complete_or_partial", "sort": "date:desc", "per_page": 100}),
+        ("search/Tweezer", {"audio_status": "complete_or_partial"}),
+        ("tracks", {"song_slug": "tweezer", "per_page": 50, "sort": "likes_count:desc"}),
+        ("years", {}),
+    ],
+)
+async def test_phishin_api_request_is_routed(endpoint: str, params: dict[str, Any]) -> None:
+    """A request to Phish.in's API goes through the proxy."""
+    route = await _route_of(f"{PHISHIN_API_URL}/{endpoint}", params=params)
+    assert route is not None
+    assert route.key == "phishin"
+
+
+async def test_phishin_random_show_stays_direct() -> None:
+    """The random show, a different one on every call, stays direct; a show by date is routed."""
+    assert await _route_of(f"{PHISHIN_API_URL}/shows/random") is None
+    route = await _route_of(f"{PHISHIN_API_URL}/shows/1997-11-22")
+    assert route is not None
+    assert route.key == "phishin"
+
+
+async def test_phishin_recording_stays_direct() -> None:
+    """A recording, at Phish.in's host outside its API, stays direct."""
+    assert await _route_of("https://phish.in/blob/lqdwh06681xv970zy3b8tjw19g2e.mp3") is None
+
+
+@pytest.mark.parametrize(
     "endpoint",
     [
         "search?q=daft+punk&type=artist,album",
@@ -213,6 +398,75 @@ async def test_spotify_request_beyond_the_catalog_stays_direct(endpoint: str) ->
             f"{SPOTIFY_API_URL}/{endpoint}", params=SPOTIFY_PARAMS, headers=SPOTIFY_LOGIN
         )
     assert route is None
+
+
+@pytest.mark.parametrize(
+    ("host", "routed"),
+    [
+        ("de1.api.radio-browser.info", True),
+        ("all.api.radio-browser.info", True),
+        ("a.b.api.radio-browser.info", True),
+        ("api.radio-browser.info", False),
+        ("evil-api.radio-browser.info", False),
+        ("api.radio-browser.info.example.com", False),
+        ("evil-api.radio-browser.info.example.com", False),
+        ("de1.api.radio-browser.info:8443", False),
+    ],
+)
+async def test_subdomains_match_at_a_label_boundary(host: str, routed: bool) -> None:
+    """A route's subdomains_of matches the subdomains on the default port, nothing else."""
+    route = Route(
+        key="demo", subdomains_of=frozenset({"api.radio-browser.info"}), path_prefixes=("/json/",)
+    )
+    async with aiohttp.ClientSession(middlewares=(_raise_matched_by((route,)),)) as session:
+        with pytest.raises(_Matched) as matched:
+            await session.get(f"https://{host}/json/stats")
+    assert (matched.value.route is route) is routed
+
+
+@pytest.mark.parametrize(
+    "lookup",
+    [
+        lambda radios: radios.stats(),
+        lambda radios: radios.search(name="radio 1", limit=10),
+        lambda radios: radios.stations(
+            hide_broken=True, limit=1000, order=Order.CLICK_COUNT, reverse=True
+        ),
+        lambda radios: radios.stations(
+            filter_by=FilterBy.COUNTRY_CODE_EXACT,
+            filter_term="NL",
+            hide_broken=True,
+            limit=1000,
+            order=Order.CLICK_COUNT,
+            reverse=True,
+        ),
+        lambda radios: radios.station(uuid=STATION_UUID),
+        lambda radios: radios.countries(order=Order.NAME, hide_broken=True, limit=1000),
+        lambda radios: radios.languages(
+            order=Order.STATION_COUNT, reverse=True, hide_broken=True, limit=1000
+        ),
+        lambda radios: radios.tags(
+            hide_broken=True, order=Order.STATION_COUNT, reverse=True, limit=100
+        ),
+    ],
+    ids=["stats", "search", "stations", "by_country", "station", "countries", "languages", "tags"],
+)
+async def test_radiobrowser_directory_lookup_is_routed(
+    lookup: Callable[[RadioBrowser], Awaitable[Any]],
+) -> None:
+    """A directory lookup of the RadioBrowser provider at its mirror goes through the proxy."""
+    route = await _radiobrowser_route_of(lookup)
+    assert route is not None
+    assert route.key == "radiobrowser"
+
+
+async def test_radiobrowser_click_counter_and_streams_stay_direct() -> None:
+    """The click counter at the same mirror and the station's stream stay direct."""
+    assert await _radiobrowser_route_of(lambda radios: radios.station(uuid=STATION_UUID))
+    assert (
+        await _radiobrowser_route_of(lambda radios: radios.station_click(uuid=STATION_UUID)) is None
+    )
+    assert await _route_of("https://icecast.omroep.nl/radio1-bb-mp3") is None
 
 
 def test_url_keeps_path_and_query_byte_for_byte() -> None:
@@ -282,6 +536,44 @@ async def _apple_route_of(method: str, endpoint: str, **params: Any) -> Route | 
     return matched.value.route
 
 
+async def _lastfm_route_of(method: str, *args: str, api_key: str | None = None) -> Route | None:
+    """Return the route of a Last.fm lookup as the recommendations provider's client builds it."""
+    provider = MagicMock()
+    provider.config.get_value.return_value = api_key
+    async with aiohttp.ClientSession(middlewares=(_raise_matched,)) as session:
+        provider.mass.http_session = session
+        client = LastFMAPIClient(provider)
+        # its own throttler, so a cooldown another test left on the shared one does not wait
+        client.throttler = ThrottlerManager(rate_limit=100, period=1)
+        with pytest.raises(_Matched) as matched:
+            await getattr(client, method)(*args)
+    return matched.value.route
+
+
+async def _radiobrowser_route_of(
+    lookup: Callable[[RadioBrowser], Awaitable[Any]],
+) -> Route | None:
+    """Return the route of a request as the radios library builds it at a mirror."""
+    async with aiohttp.ClientSession(middlewares=(_raise_matched,)) as session:
+        radios = RadioBrowser(user_agent=MASS_USER_AGENT, session=session)
+        # the mirror the library would otherwise pick by DNS
+        radios._host = RADIOBROWSER_MIRROR
+        with pytest.raises(_Matched) as matched:
+            await lookup(radios)
+    return matched.value.route
+
+
 async def _raise_matched(req: ClientRequest, _handler: ClientHandlerType) -> ClientResponse:
     """End a request with the route it matched, before it connects."""
     raise _Matched(match_route(ROUTES, req))
+
+
+def _raise_matched_by(
+    table: tuple[Route, ...],
+) -> Callable[[ClientRequest, ClientHandlerType], Awaitable[ClientResponse]]:
+    """Return a middleware that ends a request with the route of a table it matched."""
+
+    async def raise_matched(req: ClientRequest, _handler: ClientHandlerType) -> ClientResponse:
+        raise _Matched(match_route(table, req))
+
+    return raise_matched

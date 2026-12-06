@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+from contextlib import asynccontextmanager
 from typing import Any, cast
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import aiohttp
 import pytest
@@ -47,6 +48,7 @@ from music_assistant.controllers.music.helpers import fill_track_from_recording
 from music_assistant.controllers.music.listing_cache import Listing
 from music_assistant.providers.musicbrainz.models import (
     MusicBrainzArtist,
+    MusicBrainzBarcodeRelease,
     MusicBrainzLifeSpan,
     MusicBrainzRecording,
     MusicBrainzRelation,
@@ -1791,6 +1793,7 @@ SPOTIFY_ALBUM_URL = "https://open.spotify.com/album/7eyQXxuf2nGj9d2367Gi5f"
 SPOTIFY_TRACK_URL = "https://open.spotify.com/track/2Ex8hBvUhZjXjJpZjJZ0aA"
 SPOTIFY_ARTIST_URL = "https://open.spotify.com/artist/4Z8W4fKeB5YxbusRsdQVPb"
 DISCOGS_RELEASE_URL = "https://www.discogs.com/release/1119453"
+DEEZER_ALBUM_URL = "https://www.deezer.com/album/302127"
 DISCOGS_ARTIST_URL = "https://www.discogs.com/artist/3840"
 SPOTIFY_MAPPING = ProviderMapping(
     item_id="7eyQXxuf2nGj9d2367Gi5f", provider_domain="spotify", provider_instance="spotify_1"
@@ -1835,7 +1838,40 @@ def _musicbrainz(
     musicbrainz.resolve_recording = AsyncMock(return_value=recording)
     musicbrainz.identify_artist = AsyncMock(return_value=None)
     musicbrainz.get_artist_details = AsyncMock(return_value=artist)
+    musicbrainz.digital_edition = AsyncMock(return_value=None)
     return musicbrainz
+
+
+def _record_aggregate_scopes(musicbrainz: MagicMock, *lookups: str) -> dict[str, list[Any]]:
+    """
+    Record the aggregate scope each of the MusicBrainz mock's lookups ran in.
+
+    :param musicbrainz: The MusicBrainz provider mock.
+    :param lookups: The names of the lookup methods to record.
+    :return: Per lookup, the kind of the scope of each of its calls, None outside a scope.
+    """
+    active: list[MediaType] = []
+    scopes: dict[str, list[Any]] = {lookup: [] for lookup in lookups}
+
+    @asynccontextmanager
+    async def _scope(kind: MediaType, _evidence: Any, **_kwargs: Any) -> Any:
+        active.append(kind)
+        try:
+            yield
+        finally:
+            active.pop()
+
+    def _recorded(lookup: str, original: AsyncMock) -> AsyncMock:
+        async def _call(*args: Any, **kwargs: Any) -> Any:
+            scopes[lookup].append(active[-1] if active else None)
+            return await original(*args, **kwargs)
+
+        return AsyncMock(side_effect=_call)
+
+    musicbrainz.aggregate_answer = MagicMock(side_effect=_scope)
+    for lookup in lookups:
+        setattr(musicbrainz, lookup, _recorded(lookup, getattr(musicbrainz, lookup)))
+    return scopes
 
 
 def _logged_musicbrainz_unavailable(enrichment: MetadataEnrichmentMixin) -> bool:
@@ -1912,6 +1948,56 @@ async def test_album_identity_links_the_album_and_its_tracks() -> None:
     albums.link_album_tracks.assert_awaited_once_with(
         album, db_tracks, release, link_providers=True
     )
+
+
+@pytest.mark.asyncio
+async def test_album_identity_links_the_digital_edition_after_the_release() -> None:
+    """The release group's digital edition of the album's track count is linked after it."""
+    release = _release()
+    edition = MusicBrainzBarcodeRelease(
+        id=OTHER_MBID,
+        release_group=release.release_group,  # type: ignore[arg-type]
+        status="Official",
+        relations=[_relation(DEEZER_ALBUM_URL)],
+    )
+    musicbrainz = _musicbrainz(release=release)
+    musicbrainz.digital_edition = AsyncMock(return_value=edition)
+    scopes = _record_aggregate_scopes(musicbrainz, "resolve_release", "digital_edition")
+    enrichment = _enrichment(musicbrainz)
+    albums = _mass(enrichment).music.albums
+    albums.link_musicbrainz_mappings = AsyncMock(return_value=[])
+    db_tracks = [_track(), _track()]
+    albums.get_library_album_tracks = AsyncMock(return_value=db_tracks)
+    album = _album()
+
+    await enrichment._update_album_metadata(album, force_refresh=True)
+
+    musicbrainz.digital_edition.assert_awaited_once_with(release, 2)
+    # both read the one aggregate of the album
+    assert scopes == {"resolve_release": [MediaType.ALBUM], "digital_edition": [MediaType.ALBUM]}
+    musicbrainz.aggregate_answer.assert_called_once_with(
+        MediaType.ALBUM, musicbrainz.aggregate_evidence.return_value
+    )
+    assert albums.link_musicbrainz_mappings.await_args_list == [
+        call(album, [SPOTIFY_ALBUM_URL, DISCOGS_RELEASE_URL]),
+        call(album, [DEEZER_ALBUM_URL]),
+    ]
+    albums.link_album_tracks.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_album_identity_without_library_tracks_has_no_edition_step() -> None:
+    """Without a track count to tell the editions apart, only the release is linked."""
+    musicbrainz = _musicbrainz(release=_release())
+    enrichment = _enrichment(musicbrainz)
+    albums = _mass(enrichment).music.albums
+    albums.link_musicbrainz_mappings = AsyncMock(return_value=[])
+    albums.get_library_album_tracks = AsyncMock(return_value=[])
+
+    await enrichment._update_album_metadata(_album(), force_refresh=True)
+
+    musicbrainz.digital_edition.assert_not_awaited()
+    albums.link_musicbrainz_mappings.assert_awaited_once()
 
 
 @pytest.mark.asyncio
@@ -2425,6 +2511,28 @@ async def test_artist_identity_with_linking_disabled_fills_discogs_but_links_not
     assert artist.get_external_id(ExternalID.DISCOGS) == "3840"
     assert artist.metadata.last_musicbrainz_lookup is not None
     _mass(enrichment).music.artists.link_musicbrainz_mappings.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_artist_identity_reads_the_artist_through_its_aggregate() -> None:
+    """The details of an artist with a known id are read through its aggregate."""
+    musicbrainz = _musicbrainz(
+        artist=MusicBrainzArtist(id=OTHER_MBID, name="Radiohead", sort_name="Radiohead")
+    )
+    scopes = _record_aggregate_scopes(musicbrainz, "get_artist_details")
+    enrichment = _enrichment(musicbrainz)
+    artist = Artist(
+        item_id="1",
+        provider="library",
+        name="Radiohead",
+        provider_mappings=set(),
+        external_ids={(ExternalID.MB_ARTIST, OTHER_MBID)},
+    )
+
+    assert await enrichment._link_artist_to_musicbrainz(artist) is False
+
+    musicbrainz.aggregate_evidence.assert_called_once_with(artist)
+    assert scopes == {"get_artist_details": [MediaType.ARTIST]}
 
 
 @pytest.mark.asyncio

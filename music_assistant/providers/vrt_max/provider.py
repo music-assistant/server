@@ -73,7 +73,7 @@ from .models import (
     VrtResumeTarget,
     VrtStation,
 )
-from .parsers import sized_image_url
+from .parsers import sized_image_url, station_matches_query
 
 if TYPE_CHECKING:
     from music_assistant_models.config_entries import ProviderConfig
@@ -169,9 +169,10 @@ class VrtMaxProvider(MusicProvider):
             return results
 
         if MediaType.RADIO in media_types:
-            needle = query.lower()
             results.radio = [
-                self._radio_item(station) for station in STATIONS if needle in station.name.lower()
+                self._radio_item(station)
+                for station in STATIONS
+                if station_matches_query(station.name, query)
             ][:limit]
 
         if MediaType.PODCAST in media_types:
@@ -689,8 +690,22 @@ class VrtMaxProvider(MusicProvider):
 
         Cached because a past broadcast's tracklist is immutable, so re-opening a show
         (or switching between its episodes) reuses the result instead of re-querying.
+        Raises rather than return a tracklist it could not align, which would be cached.
         """
-        chapters = await self._client.get_episode_chapters(page_id)
+        # With an account the tracklist can be aligned to the audio that is actually
+        # served, which usually has the opening news bulletin cut away. Without one
+        # there is no on-demand playback to align it to anyway.
+        player_token: str | None = None
+        if self._auth.enabled:
+            try:
+                player_token = await self._auth.get_player_token()
+            except VrtAuthError as err:
+                # VRT refuses the account itself, so no later attempt would align this
+                # either until the user fixes it: show the tracklist as VRT timed it.
+                # A transient failure is left to raise instead, so this result is not
+                # cached misaligned for hours.
+                self.logger.debug("No player token to align the tracklist: %s", err)
+        chapters = await self._client.get_episode_chapters(page_id, player_token)
         return [
             MediaItemChapter(
                 position=chapter.position,

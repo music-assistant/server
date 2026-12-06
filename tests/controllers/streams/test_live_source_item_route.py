@@ -13,7 +13,7 @@ import asyncio
 import re
 from contextlib import aclosing
 from typing import TYPE_CHECKING, Any
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from aiohttp import web
@@ -253,6 +253,26 @@ async def test_a_probe_of_a_source_whose_plugin_is_gone_names_the_plugin(
         await source_rig.fetch("HEAD")
 
     assert refusal.value.reason == f"AudioSource provider {SOURCE_PROVIDER} unavailable"
+
+
+async def test_a_source_the_player_filters_goes_through_the_encoder(
+    source_rig: _SourceRig,
+) -> None:
+    """The filters of the player apply to a live source, so its audio is not passed as it is."""
+    rig = source_rig
+    rig.ctrl.audio.get_player_output_plan.return_value = MagicMock(filter_params=["volume=0.5"])
+
+    async def _encoded(audio_input: AsyncGenerator[bytes], **_kwargs: Any) -> AsyncGenerator[bytes]:
+        async with aclosing(audio_input):
+            async for chunk in audio_input:
+                yield chunk
+
+    encode = MagicMock(side_effect=_encoded)
+    with patch("music_assistant.controllers.streams.controller.get_ffmpeg_stream", encode):
+        _resp, body = await rig.fetch()
+
+    assert encode.call_args.kwargs["filter_params"] == ["volume=0.5"]
+    assert body == CHUNK * 3
 
 
 async def test_a_get_selects_the_source_before_its_details_and_unselects_it_after_its_stream(
