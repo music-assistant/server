@@ -103,6 +103,16 @@ async def test_nothing_is_asked_while_a_run_of_ours_is_up() -> None:
     prov._get_data.assert_not_awaited()  # type: ignore[attr-defined]
 
 
+async def test_nothing_is_asked_between_two_items_of_a_queue() -> None:
+    """Each item is its own run: right after one, the account is still Music Assistant's."""
+    prov = _make_provider(PLAYING_ELSEWHERE_LEAVE_PLAYING)
+    assert isinstance(prov.backend, SoloistBackend)
+    prov.backend._account_held_until = asyncio.get_running_loop().time() + 5
+
+    assert await prov.playing_elsewhere(alternative_available=True) is None
+    prov._get_data.assert_not_awaited()  # type: ignore[attr-defined]
+
+
 async def test_a_run_that_is_stopping_does_not_answer_for_the_account() -> None:
     """A run on its way out plays nothing anymore, so Spotify is asked."""
     prov = _make_provider()

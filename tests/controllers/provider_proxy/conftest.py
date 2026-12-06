@@ -47,6 +47,14 @@ class Answer:
     delay: float = 0.0
 
 
+# the proxy's own refusal of a request once the install's budget is used up, without X-Cache
+BUDGET_429 = Answer(
+    429,
+    {"Retry-After": "120"},
+    {"statusCode": 429, "error": "Too Many Requests", "message": "Request budget exhausted"},
+)
+
+
 @dataclass
 class Seen:
     """A request the fake proxy or the fake provider received."""

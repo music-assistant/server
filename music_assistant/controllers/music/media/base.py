@@ -99,7 +99,11 @@ from music_assistant.controllers.music.listing import (
     legacy_sort,
     resolve_listing_sort,
 )
-from music_assistant.controllers.music.listing_cache import Listing, cached_listing
+from music_assistant.controllers.music.listing_cache import (
+    Listing,
+    cached_listing,
+    extend_listing,
+)
 from music_assistant.controllers.music.sorting import (
     MEDIA_TYPE_SORT_FIELDS,
     SORT_FIELD_DEFINITIONS,
@@ -3643,6 +3647,48 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
             lambda: _assemble(instance_id),
             item_type=item_type,
             narrowed_to=narrowed_to,
+        )
+
+    @final
+    async def _extend_item_listing[T: MediaItem](
+        self,
+        listing: ListingType,
+        item_id: str,
+        provider_instance_id_or_domain: str,
+        fetch_next: Callable[[str, str], Awaitable[Listing[T]]],
+        *,
+        item_type: Any,
+        loaded: int,
+    ) -> list[T] | None:
+        """
+        Extend a cached provider listing of one of this type's items with the provider's next page.
+
+        :param listing: The listing being served.
+        :param item_id: The item id on the provider.
+        :param provider_instance_id_or_domain: The provider the id belongs to.
+        :param fetch_next: Fetches the next page from the given provider instance, at the
+            given page token.
+        :param item_type: The type of the items, to rebuild them from the cache.
+        :param loaded: The number of items in the caller's copy of the listing.
+        :return: The extended listing; None when the provider holds no more.
+        """
+
+        async def _fetch_next(instance_id: str, page_token: str) -> Listing[T]:
+            # like a fill, never kept from another account of a dropped one
+            self.mass.music.resolve_visible_provider(instance_id, strict=True)
+            return await fetch_next(instance_id, page_token)
+
+        instance_id = self.mass.music.resolve_visible_provider(
+            provider_instance_id_or_domain
+        ).instance_id
+        return await extend_listing(
+            self.mass,
+            listing,
+            create_uri(self.media_type, instance_id, item_id),
+            lambda page_token: _fetch_next(instance_id, page_token),
+            item_type=item_type,
+            loaded=loaded,
+            narrowed_to=self._ensure_provider_filter(None),
         )
 
     @final

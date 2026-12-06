@@ -21,7 +21,7 @@ from urllib.parse import urlparse
 from music_assistant_models.enums import ContentType
 from music_assistant_models.media_items import AudioFormat
 
-from music_assistant.controllers.streams.file_stream import ALLOWANCE_RATE, RUN_IN_SECONDS
+from music_assistant.controllers.streams.constants import ALLOWANCE_RATE, RUN_IN_SECONDS
 from music_assistant.helpers.ffmpeg import get_ffmpeg_stream
 
 if TYPE_CHECKING:

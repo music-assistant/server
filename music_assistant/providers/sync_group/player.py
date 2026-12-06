@@ -848,6 +848,44 @@ class SyncGroupPlayer(PlayerProtocol):
         """
         return self.is_active_session and player_id in self._attr_group_members
 
+    def lets_out_for_announcement(self, player_id: str) -> bool:
+        """
+        Return whether this group plays on without a member while that plays an announcement.
+
+        It does for a member that follows its leader: the group keeps it, as a member that
+        dropped off, and takes it back afterwards.
+
+        :param player_id: Id of the member.
+        """
+        return (
+            (leader := self.sync_leader) is not None
+            and player_id != leader.player_id
+            and player_id in leader.group_members
+        )
+
+    async def take_out_for_announcement(self, player_id: str) -> None:
+        """
+        Take a member off the sync leader, while the group plays on without it.
+
+        :param player_id: Id of the member.
+        """
+        leader = self._require_sync_leader()
+        async with self.mass.players.get_player_lock(leader.player_id, PlayerLockPurpose.PLAYBACK):
+            await self.mass.players._handle_set_members(leader, player_ids_to_remove=[player_id])
+
+    async def take_back_after_announcement(self, player_id: str) -> None:
+        """
+        Add a member that was taken out for an announcement back to the sync leader.
+
+        When this fails, the group takes the member back as any member that dropped off.
+
+        :param player_id: Id of the member.
+        """
+        if (leader := self.sync_leader) is None or player_id in leader.group_members:
+            return
+        async with self.mass.players.get_player_lock(leader.player_id, PlayerLockPurpose.PLAYBACK):
+            await self.mass.players._handle_set_members(leader, player_ids_to_add=[player_id])
+
     def on_group_member_updated(
         self, member_player: Player, changed_values: dict[str, tuple[Any, Any]]
     ) -> None:

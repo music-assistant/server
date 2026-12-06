@@ -1693,6 +1693,46 @@ class PlayerProtocol(ABC):
         """
         return False
 
+    def lets_out_for_announcement(self, player_id: str) -> bool:
+        """
+        Return whether this group player plays on without a member while that plays an announcement.
+
+        Asked for a member of a group whose members can not change. When it does, the member
+        stays a member: take_out_for_announcement takes it out of the playback of the group
+        for the announcement, and take_back_after_announcement takes it back afterwards.
+
+        :param player_id: Id of the member.
+        """
+        return False
+
+    async def take_out_for_announcement(self, player_id: str) -> None:
+        """
+        Take a member out of the playback of this group player, which plays on without it.
+
+        Only called when lets_out_for_announcement says so, under the playback locks of the
+        group player and of the member.
+
+        :param player_id: Id of the member.
+        """
+        raise NotImplementedError(
+            "take_out_for_announcement needs to be implemented when lets_out_for_announcement "
+            "can return True"
+        )
+
+    async def take_back_after_announcement(self, player_id: str) -> None:
+        """
+        Take a member back into the playback of this group player after its announcement.
+
+        Called after take_out_for_announcement, also when the announcement failed, under the
+        playback locks of the group player and of the member.
+
+        :param player_id: Id of the member.
+        """
+        raise NotImplementedError(
+            "take_back_after_announcement needs to be implemented when "
+            "lets_out_for_announcement can return True"
+        )
+
     def counts_in(self, player_id: str) -> bool:
         """
         Return whether a player belongs to the session of this group player.

@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import gc
 import shutil
-import time
 from collections.abc import AsyncGenerator, Callable
 from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock
@@ -249,6 +248,7 @@ async def test_an_item_that_starts_low_is_corrected_above_zero_through_the_limit
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("virtual_clock")
 async def test_the_item_is_corrected_once_it_is_measured(harness: _Harness) -> None:
     """The gain stage moves the gain to the measured one once the whole item is measured."""
     queue_item = harness.item()
@@ -293,6 +293,7 @@ async def test_an_item_that_prefers_its_album_loudness_plays_at_the_album_gain(
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("virtual_clock")
 async def test_a_buffer_the_gain_stage_can_not_read_plays_the_estimate_as_a_volume_filter(
     harness: _Harness, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -311,6 +312,7 @@ async def test_a_buffer_the_gain_stage_can_not_read_plays_the_estimate_as_a_volu
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("virtual_clock")
 async def test_a_stream_that_starts_during_a_correction_starts_at_the_gain_there(
     harness: _Harness,
 ) -> None:
@@ -331,6 +333,7 @@ async def test_a_stream_that_starts_during_a_correction_starts_at_the_gain_there
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("virtual_clock")
 async def test_a_new_rolling_buffer_plays_on_at_the_gain_the_item_reached(
     harness: _Harness, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -351,6 +354,7 @@ async def test_a_new_rolling_buffer_plays_on_at_the_gain_the_item_reached(
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("virtual_clock")
 async def test_an_item_without_loudness_starts_at_the_estimate_of_related_audio(
     harness: _Harness,
 ) -> None:
@@ -365,6 +369,7 @@ async def test_an_item_without_loudness_starts_at_the_estimate_of_related_audio(
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("virtual_clock")
 async def test_a_positive_estimated_gain_is_limited(harness: _Harness) -> None:
     """A gain from an estimate that raises the level gets the limiter after it."""
     harness.related.return_value = RelatedLoudness(-21.0, RelatedLoudnessBasis.ARTIST, 30)
@@ -421,6 +426,7 @@ async def test_fixed_gain_is_the_tracks_gain_for_everything_but_radio(
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("virtual_clock")
 async def test_an_item_keeps_its_gain_when_it_is_measured_while_it_plays(
     harness: _Harness,
 ) -> None:
@@ -444,6 +450,7 @@ async def test_an_item_keeps_its_gain_when_it_is_measured_while_it_plays(
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("virtual_clock")
 async def test_a_kept_gain_gives_way_to_another_method(harness: _Harness) -> None:
     """A method picked while the item plays is applied to its next stream."""
     queue_item = harness.item()
@@ -476,6 +483,7 @@ async def test_a_measurement_that_finishes_while_the_buffer_gets_ready_is_used(
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("virtual_clock")
 async def test_a_lookup_that_does_not_answer_does_not_hold_up_the_first_audio(
     harness: _Harness,
 ) -> None:
@@ -487,15 +495,18 @@ async def test_a_lookup_that_does_not_answer_does_not_hold_up_the_first_audio(
         return RELATED
 
     harness.related.side_effect = _hangs
-    started = time.monotonic()
+    # measured on the loop's clock, which only the waits of the code move
+    loop = asyncio.get_running_loop()
+    started = loop.time()
     queue_item = harness.item()
 
     await harness.stream_filters(queue_item)
     assert harness.estimated_gain(queue_item) == FIXED_GAIN_TRACKS
-    assert time.monotonic() - started < LOUDNESS_ESTIMATE_WAIT_SECONDS + 0.2
+    assert loop.time() - started < LOUDNESS_ESTIMATE_WAIT_SECONDS + 0.2
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("virtual_clock")
 async def test_a_lookup_that_answers_within_the_bound_after_the_buffer_is_ready_is_used(
     harness: _Harness,
 ) -> None:
@@ -513,6 +524,7 @@ async def test_a_lookup_that_answers_within_the_bound_after_the_buffer_is_ready_
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("virtual_clock")
 async def test_the_estimate_is_for_the_copy_that_supplies_the_audio(harness: _Harness) -> None:
     """A copy of the item chosen while the buffer gets ready gets an estimate of its own."""
     queue_item = harness.item()

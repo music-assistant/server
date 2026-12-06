@@ -15,13 +15,12 @@ from music_assistant_models.streamdetails import StreamDetails
 
 from music_assistant.controllers.streams import file_stream
 from music_assistant.controllers.streams.audio_buffer import AudioBuffer
+from music_assistant.controllers.streams.constants import ALLOWANCE_RATE
 from music_assistant.controllers.streams.controller import StreamsController
 from music_assistant.controllers.streams.file_stream import (
     HEAD_SIZE,
     PRECISE_LENGTH_MARGIN,
-    FileKey,
     FileStream,
-    FileStreams,
     declared_frames,
     fits_in_file,
     mp3_frame_at,
@@ -30,6 +29,7 @@ from music_assistant.controllers.streams.file_stream import (
     mp3_silent_frame,
     parse_range,
 )
+from music_assistant.controllers.streams.kept_streams import KeptStreamKey, KeptStreams
 from music_assistant.helpers.ffmpeg import get_ffmpeg_args
 
 FILE_SIZE = 1000
@@ -768,7 +768,7 @@ def test_new_audio_never_leaves_faster_than_the_allowance(
     first_request = clock.now
 
     def allowance() -> float:
-        return HEAD_START + file_stream.ALLOWANCE_RATE * (clock.now - first_request)
+        return HEAD_START + ALLOWANCE_RATE * (clock.now - first_request)
 
     for turn in range(200):
         furthest = max(player.got for player in players)
@@ -1020,8 +1020,8 @@ def test_a_track_that_starts_at_a_position_declares_what_is_left_of_it() -> None
 
 def test_a_player_keeps_three_files_at_most() -> None:
     """A new file takes the place of the oldest one of its player."""
-    files = FileStreams()
-    keys = [FileKey("s1", "q1", f"item{index}", 0) for index in range(4)]
+    files = KeptStreams()
+    keys = [KeptStreamKey("s1", "q1", f"item{index}", 0) for index in range(4)]
     for key in keys[:3]:
         files.add("player1", key, _file())
     files.add("player2", keys[0], _file())
@@ -1035,8 +1035,8 @@ def test_a_player_keeps_three_files_at_most() -> None:
 
 def test_a_file_that_a_player_reads_keeps_its_place() -> None:
     """The track that plays is not the one that makes room, however old its file is."""
-    files = FileStreams()
-    keys = [FileKey("s1", "q1", f"item{index}", 0) for index in range(4)]
+    files = KeptStreams()
+    keys = [KeptStreamKey("s1", "q1", f"item{index}", 0) for index in range(4)]
     playing = _file()
     playing.add_reader(MagicMock(remote=PLAYER_ADDRESS), 0)
     files.add("player1", keys[0], playing)
@@ -1052,24 +1052,24 @@ def test_a_file_that_a_player_reads_keeps_its_place() -> None:
 
 def test_a_file_is_one_track_of_one_playback_from_one_position() -> None:
     """Another session, track or start position is another file."""
-    files = FileStreams()
-    key = FileKey("s1", "q1", "item1", 0)
+    files = KeptStreams()
+    key = KeptStreamKey("s1", "q1", "item1", 0)
     file = _file()
     files.add("player1", key, file)
 
     assert files.get("player1", key) is file
     assert files.get("player1", key._replace(session_id="s2")) is None
-    assert files.get("player1", key._replace(queue_item_id="item2")) is None
+    assert files.get("player1", key._replace(item_id="item2")) is None
     assert files.get("player1", key._replace(start_position=30)) is None
     assert files.get("player2", key) is None
 
 
 def test_a_queue_that_stops_releases_its_files() -> None:
     """The files of a queue go with their session, those of another queue stay."""
-    files = FileStreams()
-    stopped = FileKey("s1", "q1", "item1", 0)
-    current = FileKey("s2", "q1", "item1", 30)
-    other_queue = FileKey("s3", "q2", "item9", 0)
+    files = KeptStreams()
+    stopped = KeptStreamKey("s1", "q1", "item1", 0)
+    current = KeptStreamKey("s2", "q1", "item1", 30)
+    other_queue = KeptStreamKey("s3", "q2", "item9", 0)
     for player_id, key in (("p1", stopped), ("p1", current), ("p2", other_queue)):
         files.add(player_id, key, _file())
 
