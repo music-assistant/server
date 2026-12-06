@@ -197,11 +197,7 @@ class SqueezelitePlayer(PlayerProtocol):
 
     def player_artwork_url(self, url: str | None) -> str | None:
         """
-        Return a cover URL the player fetches itself, for an image URL of the current media.
-
-        A SqueezePlay fetches artwork over plain http only: handed an https URL it requests
-        nothing at all (measured on a Squeezebox Radio, firmware 7.7.3), so anything that is not
-        already served by this server goes through its image proxy.
+        Return a cover URL the player can fetch itself, for an image URL of the current media.
 
         :param url: The artwork URL of what the player shows as its media.
         """
@@ -212,6 +208,8 @@ class SqueezelitePlayer(PlayerProtocol):
             return player_image_url(self.mass, url)
         if url.startswith((self.mass.streams.base_url, "http://")):
             return url
+        # a SqueezePlay fetches artwork over plain http only (measured on a Squeezebox Radio,
+        # firmware 7.7.3), so any other cover is served by our image proxy
         image = MediaItemImage(
             type=ImageType.THUMB,
             path=url,
@@ -439,19 +437,7 @@ class SqueezelitePlayer(PlayerProtocol):
         self._update_current_media()
 
     def _sync_live_stream_metadata(self) -> None:
-        """
-        Hand the current title, artist and cover of a live stream to the player.
-
-        A radio keeps one media item in the player while what that item carries changes all the
-        time, so the media handed over when the stream started is what the status answers keep
-        announcing and what the player keeps on its screen. The player's own media already
-        follows the stream (it is derived from the queue, which the stream reader fills as the
-        ICY blocks arrive), so it is copied into the client's media here — the object both the
-        status document and the player's display are rendered from.
-
-        Called from `on_player_media_updated()`, the callback a changed title reaches: a steadily
-        playing player sends nothing but heartbeats and never refreshes its attributes.
-        """
+        """Hand the current title, artist and cover of a radio stream to the player."""
         if (player := self.player) is None or (live := player.current_media) is None:
             return
         if live.media_type != MediaType.RADIO:
