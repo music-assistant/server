@@ -67,10 +67,9 @@ JOIN_SECONDS = 16
 # adds its own dither. A filter that has not settled at a join differs by fifty times that.
 DITHER = 3
 
-# The names the route rigs leave a mock on their real streams controller, and why. Every other
+# The methods the route rigs leave a mock on their real streams controller, and why. Every other
 # method of the controller is the real one.
 ROUTE_STUBS = {
-    "logger": "a spy on purpose: tests check what the route logs",
     "get_crossfade_mode": "the rig sets the crossfade of the queue",
     "_requested_item_ids": "the rig lets no other request hold the item",
     "_mark_served_to_end": "a spy on purpose: tests check which items were served to their end",
@@ -88,19 +87,21 @@ CROSSFADE_STUBS = {**ROUTE_STUBS, "_log_cut_off": "not exercised by these tests 
 
 def real_streams_controller(mass: Any, audio: Any, stubs: Mapping[str, str]) -> Any:
     """
-    Return a real streams controller, built without its set-up, that leaves some names a mock.
+    Return a real streams controller, built without its set-up, that leaves some methods a mock.
 
     Every other method is the real one, and an attribute the caller does not set raises
     AttributeError.
 
     :param mass: The Music Assistant instance of the controller.
     :param audio: The audio side of the controller.
-    :param stubs: The names that are a mock, with the reason for each.
+    :param stubs: The methods that are a mock, with the reason for each.
     """
     ctrl: Any = object.__new__(StreamsController)
     ctrl.mass = mass
     ctrl.audio = audio
     for name in stubs:
+        # the stub of a method that was renamed would leave the renamed one real, unnoticed
+        assert hasattr(StreamsController, name), f"StreamsController has no {name}"
         setattr(ctrl, name, MagicMock())
     return ctrl
 
@@ -291,6 +292,8 @@ class SingleItemRig:
         self.pacing: list[list[str]] = []
 
         ctrl = self.ctrl = real_streams_controller(MagicMock(), MagicMock(), ROUTE_STUBS)
+        # a spy: tests check what the route logs
+        ctrl.logger = MagicMock()
         ctrl._base_url = BASE_URL
         ctrl._open_item_streams = {}
         ctrl._ended_item_streams = {}
@@ -553,6 +556,7 @@ class CrossfadeQueueRig:
         audio.smart_fades_mixer.build = self.mixes  # type: ignore[method-assign]
 
         ctrl = self.ctrl = real_streams_controller(mass, audio, CROSSFADE_STUBS)
+        ctrl.logger = MagicMock()
         ctrl._open_item_streams = {}
         ctrl._ended_item_streams = {}
         ctrl._active_output_streams = 0
