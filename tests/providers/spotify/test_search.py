@@ -8,6 +8,7 @@ import pytest
 from music_assistant_models.enums import MediaType
 from music_assistant_models.errors import RetriesExhausted
 
+from music_assistant.controllers.provider_proxy import ProxyBudgetUsedUpError
 from music_assistant.providers.spotify import provider as provider_module
 from music_assistant.providers.spotify.constants import GLOBAL_SEARCH_LIMIT
 from music_assistant.providers.spotify.provider import SpotifyProvider
@@ -161,15 +162,23 @@ async def test_search_only_playlists_with_dev_session(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error",
+    [
+        RetriesExhausted("Not retrying, asked to wait 600 seconds"),
+        ProxyBudgetUsedUpError("The provider proxy budget is used up", backoff_time=600),
+    ],
+    ids=["rate limited", "proxy budget used up"],
+)
 async def test_search_playlists_fall_back_to_dev_session_when_global_is_limited(
-    provider: SpotifyProvider, get_data: AsyncMock
+    provider: SpotifyProvider, get_data: AsyncMock, error: Exception
 ) -> None:
     """A rate limited global session neither fails the search nor drops its playlists."""
     provider.dev_session_active = True
 
     async def side_effect(endpoint: str, **kwargs: Any) -> dict[str, Any]:
         if kwargs["use_global_session"]:
-            raise RetriesExhausted("Not retrying, asked to wait 600 seconds")
+            raise error
         return _respond(endpoint, **kwargs)
 
     get_data.side_effect = side_effect

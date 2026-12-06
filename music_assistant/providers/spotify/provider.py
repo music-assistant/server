@@ -57,6 +57,7 @@ from music_assistant_models.streamdetails import StreamDetails
 
 from music_assistant.constants import CONF_ENTRY_UNOFFICIAL_PROVIDER
 from music_assistant.controllers.cache import use_cache
+from music_assistant.controllers.provider_proxy import ProxyBudgetUsedUpError
 from music_assistant.helpers.app_vars import app_var
 from music_assistant.helpers.external_ids import (
     barcode_to_upc,
@@ -1498,7 +1499,7 @@ class SpotifyProvider(MusicProvider):
                 await self._search_pages(
                     search_query, [MediaType.PLAYLIST], limit, global_result, True
                 )
-        except RetriesExhausted, TimeoutError:
+        except RetriesExhausted, ProxyBudgetUsedUpError, TimeoutError:
             self.logger.debug("Global session is slow or rate limited, topping up on the dev one")
             # continue after the playlists the global session did return
             await self._search_pages(

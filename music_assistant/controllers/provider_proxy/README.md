@@ -12,7 +12,7 @@ While inactive, the shared http sessions get no middleware, no key is made, noth
 
 ## Package layout
 
-- `controller.py`: `ProviderProxyController`, reachable as `mass.provider_proxy`. Holds the middleware of the shared sessions, decides per answer of the proxy what happens, and keeps the circuit breakers, the budget wait, the counters and the diagnostics.
+- `controller.py`: `ProviderProxyController`, reachable as `mass.provider_proxy`. Holds the middleware of the shared sessions and the proxy-only middlewares, decides per answer of the proxy what happens, and keeps the circuit breakers, the budget wait, the counters and the diagnostics.
 - `routes.py`: the routing table, the match of a request against it, and the rewrite of a request to the proxy.
 - `client.py`: the install's account with the proxy: the stored key, its registration and the tokens.
 - `identity.py`: the key itself and the assertions signed with it.
@@ -70,9 +70,19 @@ The proxy's timeout (`PROXY_TIMEOUT`) bounds how long a slow proxy delays the di
 
 A used-up budget is respected, not bypassed: going directly with a key all installs share would undo what the budget protects. The proxy's `Retry-After` starts a wait; a later 429 with a shorter one does not end it sooner. Background work (`RequestPriority.LOW`) gets `ProxyBudgetUsedUpError` with that wait, and during it is refused without a request. A user request still asks the proxy during the wait, because cache hits cost nothing; a 429 raises `ProxyBudgetUsedUpError` for it too, unless the route says its direct call spends no shared key (`direct_spends_shared_key=False`: no key, or the user's own), in which case it goes directly. The same holds when the proxy fails during the wait: a route whose direct call spends a shared key gets `ProxyBudgetUsedUpError` instead of the direct call.
 
-The wait holds back only the requests the proxy would serve. `ProxyBudgetUsedUpError` is a `ResourceTemporarilyUnavailable` with the wait as its `backoff_time` and the message of a rate limit, but not a `RateLimited`: `throttle_with_retries` backs off or gives up on that one call and sets no cooldown, so the provider's throttler does not hold back its other calls.
+The wait holds back only the requests the proxy would serve. `ProxyBudgetUsedUpError` is a `ResourceTemporarilyUnavailable` with the wait as its `backoff_time` and the message of a rate limit, which names a wait of more than a minute, but not a `RateLimited`: `throttle_with_retries` backs off or gives up on that one call and sets no cooldown, so the provider's throttler does not hold back its other calls.
 
 Two kinds of circuit breaker stop asking the proxy while it fails, so no request pays a timeout first: one for the proxy as a whole and one per route. Each opens after three failures in a row, then lets one request try after a pause of a minute, which doubles with each failed try up to 15 minutes. A success closes it. Each request counts once, after its answer is known; requests that waited for the same failed token request count as one failure. Real requests drive them: the proxy's health endpoints are not public.
+
+## Requests only the proxy may answer
+
+A provider that paces its requests with a throttler takes a slot before it sends one, so the middleware of the shared sessions decides between proxy and direct only after that wait: a request the proxy answers waits as long as one that goes directly. `proxy_only_middlewares` lets such a provider skip the wait for the requests the proxy answers, without opening a way to the provider that skips it.
+
+A request that carries them as its own middlewares (a request's `middlewares=` replaces the session's in aiohttp) returns the provider's answer through the proxy, or raises `ProxyUnavailableError` and is never sent to the provider: not while the proxy is inactive, not when no route matches, not on a redirect. During a used-up budget it raises `ProxyBudgetUsedUpError` instead when the route's direct call spends a shared key, as the middleware of the shared sessions would. After a `ProxyUnavailableError` the provider sends the request the usual way: it waits for its slot, and the middleware of the shared sessions proxies it or sends it directly within that slot. The try counts no fallback; the usual way counts its own.
+
+The pacing cannot move into the middleware of the shared sessions. aiohttp starts a request's timeout before it runs the middlewares, so a slot taken there would be waited for within the caller's timeout, and a throttler that refuses from within the request would look like the provider's own rate limit to the retry helper.
+
+Spotify's shared client makes the try for user actions and playback. Its background work keeps its slot, so it never spends the budget faster than its pace, and a used-up budget never holds back the user's requests because of it.
 
 ## Identity
 
