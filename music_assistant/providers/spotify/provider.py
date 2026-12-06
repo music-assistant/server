@@ -57,6 +57,7 @@ from music_assistant_models.streamdetails import StreamDetails
 
 from music_assistant.constants import CONF_ENTRY_UNOFFICIAL_PROVIDER
 from music_assistant.controllers.cache import use_cache
+from music_assistant.controllers.provider_proxy import ProxyBudgetUsedUpError
 from music_assistant.helpers.app_vars import app_var
 from music_assistant.helpers.external_ids import (
     barcode_to_upc,
@@ -230,6 +231,7 @@ class SpotifyProvider(MusicProvider):
             self._clear_auth_info_global,
             rate_limit=1,
             period=2,
+            shared_app=True,
         )
         self._dev_session = self._create_session(
             "dev",
@@ -1485,7 +1487,7 @@ class SpotifyProvider(MusicProvider):
                 await self._search_pages(
                     search_query, [MediaType.PLAYLIST], limit, global_result, True
                 )
-        except RetriesExhausted, TimeoutError:
+        except RetriesExhausted, ProxyBudgetUsedUpError, TimeoutError:
             self.logger.debug("Global session is slow or rate limited, topping up on the dev one")
             # continue after the playlists the global session did return
             await self._search_pages(
@@ -2244,6 +2246,7 @@ class SpotifyProvider(MusicProvider):
         rate_limit: int,
         period: float,
         has_fallback: bool = False,
+        shared_app: bool = False,
     ) -> SpotifySession:
         """
         Return a session of this instance on its stored throttler, created on first use.
@@ -2257,6 +2260,8 @@ class SpotifyProvider(MusicProvider):
         :param period: Length of the period in seconds.
         :param has_fallback: Whether another session serves user actions and playback while
             this one is rate limited.
+        :param shared_app: Whether the session speaks for Music Assistant's own Spotify app,
+            whose catalog requests the provider proxy may answer.
         """
         # entries of apps this instance spoke for before stay until the instance is removed:
         # a failed reconfiguration rolls the setup back to the previous app, limit included
@@ -2280,6 +2285,7 @@ class SpotifyProvider(MusicProvider):
             on_unauthorized,
             lambda: self._sp_user.get("country") if self._sp_user else None,
             has_fallback=has_fallback,
+            shared_app=shared_app,
         )
 
     def _stored_account(self) -> dict[str, Any] | None:
