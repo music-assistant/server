@@ -74,7 +74,8 @@ class ProtocolView:
     :param native_peers: The own protocols of other players it groups with natively (asked by
         their id); only given for an own protocol with SET_MEMBERS.
     :param needs_own_stream: Its native grouping only works while it renders its own stream.
-    :param prefers_native: It groups natively before any audio protocol.
+    :param prefers_native: It groups natively before an audio protocol, unless its group is on
+        an audio protocol that groups already.
     """
 
     protocol_id: str
@@ -1043,7 +1044,15 @@ class GroupRules:
         # grouping on its native path rather than routing it through an audio protocol that
         # is merely its preferred playback output. Native compatibility still decides
         # whether this is possible, so an incompatible/cross-backend pair falls through.
-        if child_own is not None and child_own.prefers_native and natively:
+        # On a group that is on a protocol that groups already, it joins that protocol: a
+        # native follower can stop offering it (a LinkPlay follower drops its AirPlay
+        # receiver), so it could not stay in the session once its leader leaves.
+        if (
+            child_own is not None
+            and child_own.prefers_native
+            and natively
+            and self._group_protocol_output(child, protocol, domain) is None
+        ):
             native_members.append(self._native_member_id(parent, child))
             return protocol, domain
         grouped, protocol, domain = self._via_preferred(
@@ -1055,11 +1064,9 @@ class GroupRules:
         # itself, so a later grouping method can select a new protocol
         if protocol is not None and domain and PlayerFeature.SET_MEMBERS not in protocol.features:
             protocol, domain = None, None
-        elif protocol is not None and domain:
-            output = child.output_by_domain(domain)
-            if output and output.available:
-                protocol_members.append(self._member_protocol_id(child, output))
-                return protocol, domain
+        elif output := self._group_protocol_output(child, protocol, domain):
+            protocol_members.append(self._member_protocol_id(child, output))
+            return protocol, domain
         if natively:
             native_members.append(self._native_member_id(parent, child))
             return protocol, domain
@@ -1359,6 +1366,15 @@ class GroupRules:
         :param parent: The leader.
         """
         return self.active_output(parent) == "native" and parent.playback_state in RENDERING
+
+    def _group_protocol_output(
+        self, child: PlayerView, protocol: ProtocolView | None, domain: str | None
+    ) -> OutputView | None:
+        """Return the output a member joins the group's protocol on, when that protocol groups."""
+        if protocol is None or not domain or PlayerFeature.SET_MEMBERS not in protocol.features:
+            return None
+        output = child.output_by_domain(domain)
+        return output if output is not None and output.available else None
 
     def _common_output(
         self, child: PlayerView, parent: PlayerView

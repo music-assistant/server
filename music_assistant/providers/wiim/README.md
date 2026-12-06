@@ -200,8 +200,11 @@ that did not take effect raises.
 
 Native grouping and audio-protocol grouping can both be possible for one device. A generic device
 sets `prefer_native_grouping` while its API is reachable, so it groups natively before its DLNA or
-AirPlay output does. An official speaker does not set it, so the player controller picks the
-grouping method by its usual order (see the
+AirPlay output does. A group that already plays over an audio protocol that groups members, such as
+AirPlay, takes it on that protocol instead: a LinkPlay follower stops advertising its AirPlay
+receiver, so a native follower could not stay in that session once its leader leaves. A group on
+DLNA, which does not group, or on no protocol yet takes it natively. An official speaker does not
+set it, so the player controller picks the grouping method by its usual order (see the
 [Player Controller README](../../controllers/players/README.md)). `is_native_group_compatible`
 limits native grouping to the peers `can_group_with` offers.
 
