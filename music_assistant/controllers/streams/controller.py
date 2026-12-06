@@ -1716,7 +1716,7 @@ class StreamsController(CoreController):
                 )
 
     @_log_not_found
-    async def serve_audio_source_stream(self, request: web.Request) -> web.StreamResponse:  # noqa: PLR0915
+    async def serve_audio_source_stream(self, request: web.Request) -> web.StreamResponse:
         """Stream a live AudioSource playing on a player."""
         self._log_request(request)
         # what a stream request asks of a provider is playback
@@ -1736,36 +1736,29 @@ class StreamsController(CoreController):
             return await self._serve_audio_source_head(request, session, player)
 
         stream_session_id = uuid4().hex
-        # wire the provider in before awaiting the hook: a plugin that claims the
-        # source and then raises must still get its release
-        claimed = False
+        # select inside the try: a plugin that claims the source and then raises must
+        # still get its release
         serving = False
         try:
             try:
-                claimed = True
-                await prov.on_source_selected(
+                await self._select_audio_source(
+                    session,
+                    prov,
+                    stream_session_id,
                     # deliberately the owner for both: providers store this id to stop
                     # or re-target the player later, and the url's player can be an
                     # ephemeral protocol bridge whose id is invalid by then
-                    session.source_id,
-                    source_player_id,
-                    source_player_id,
-                    stream_session_id,
+                    player_id=source_player_id,
+                    consumer_id=player.protocol_id,
                 )
                 if not self.mass.players.claim_audio_source_session(
                     session, playback_session_id, stream_session_id
                 ):
                     raise web.HTTPNotFound(reason="AudioSource session was superseded")
-            except RuntimeError as err:
+            except AudioSourceRefusedError as err:
                 # the plugin refuses this player (e.g. it just redirected playback
                 # elsewhere); a 404 makes the renderer drop the connection instead of
                 # retrying a 500 as transient
-                self.logger.info(
-                    "AudioSource %s aborted stream for player %s: %s",
-                    session.source_id,
-                    player.protocol_id,
-                    err,
-                )
                 raise web.HTTPNotFound(reason=str(err)) from err
 
             if (streamdetails := session.streamdetails) is None:
@@ -1814,24 +1807,9 @@ class StreamsController(CoreController):
                 self._active_output_streams -= 1
             return resp
         finally:
-            if claimed:
-                try:
-                    await prov.on_source_unselected(
-                        session.source_id, source_player_id, stream_session_id
-                    )
-                except Exception:
-                    self.logger.warning(
-                        "on_source_unselected raised for provider %s source %s player %s",
-                        prov.instance_id,
-                        session.source_id,
-                        source_player_id,
-                        exc_info=True,
-                    )
-            if not serving:
-                self.mass.create_task(
-                    self._release_unstarted_audio_source(session, playback_session_id),
-                    task_name=f"release_unstarted_audio_source_{source_player_id}",
-                )
+            await self._close_audio_source(
+                session, prov, playback_session_id, stream_session_id, served=serving
+            )
 
     @_log_not_found
     async def serve_queue_flow_stream(self, request: web.Request) -> web.StreamResponse:  # noqa: PLR0915
@@ -2642,22 +2620,13 @@ class StreamsController(CoreController):
         stream_session_id = uuid4().hex
         opened = False
         try:
-            try:
-                await prov.on_source_selected(
-                    session.source_id,
-                    consumer_player_id,
-                    session.player_id,
-                    stream_session_id,
-                )
-            except RuntimeError as err:
-                # the plugin refuses this consumer, e.g. it just redirected playback
-                self.logger.info(
-                    "AudioSource %s aborted stream for player %s: %s",
-                    session.source_id,
-                    consumer_player_id,
-                    err,
-                )
-                raise AudioSourceRefusedError(str(err)) from err
+            await self._select_audio_source(
+                session,
+                prov,
+                stream_session_id,
+                player_id=consumer_player_id,
+                consumer_id=consumer_player_id,
+            )
             if not self.mass.players.claim_audio_source_session(
                 session, playback_session_id, stream_session_id
             ):
@@ -2678,6 +2647,42 @@ class StreamsController(CoreController):
         return AudioSourceStream(
             self, session, prov, streamdetails, playback_session_id, stream_session_id
         )
+
+    async def _select_audio_source(
+        self,
+        session: AudioSourceSession,
+        provider: AudioSourceMixin,
+        stream_session_id: str,
+        *,
+        player_id: str,
+        consumer_id: str,
+    ) -> None:
+        """
+        Select a live source on its plugin for one stream request.
+
+        Release it with ``_close_audio_source`` and the same token, also when this raises:
+        the plugin may claim the source before it refuses.
+
+        :param session: The session of the live source.
+        :param provider: The provider of the source.
+        :param stream_session_id: A fresh token for this stream request.
+        :param player_id: The player the plugin is told the source is selected for.
+        :param consumer_id: The output protocol that requested the stream, logged on a refusal.
+        :raises AudioSourceRefusedError: When the plugin refuses the request.
+        """
+        try:
+            await provider.on_source_selected(
+                session.source_id, player_id, session.player_id, stream_session_id
+            )
+        except RuntimeError as err:
+            # the plugin refuses this consumer, e.g. it just redirected playback
+            self.logger.info(
+                "AudioSource %s aborted stream for player %s: %s",
+                session.source_id,
+                consumer_id,
+                err,
+            )
+            raise AudioSourceRefusedError(str(err)) from err
 
     async def _close_audio_source(
         self,
@@ -2777,11 +2782,12 @@ class StreamsController(CoreController):
             try:
                 await prov.on_source_unselected(source_id, queue_id, stream_session_id)
             except Exception:
-                self.logger.exception(
+                self.logger.warning(
                     "on_source_unselected raised for provider %s source %s queue %s",
                     prov.instance_id,
                     source_id,
                     queue_id,
+                    exc_info=True,
                 )
 
     async def _count_as_output_stream(self, inner: AsyncGenerator[bytes]) -> AsyncGenerator[bytes]:
