@@ -1500,7 +1500,7 @@ class StreamsController(CoreController):
             )
 
     @_log_not_found
-    async def serve_queue_flow_stream(self, request: web.Request) -> web.StreamResponse:  # noqa: PLR0915
+    async def serve_queue_flow_stream(self, request: web.Request) -> web.StreamResponse:
         """Stream Queue Flow audio to player."""
         self._log_request(request)
         # what a stream request asks of a provider is playback
@@ -1518,210 +1518,21 @@ class StreamsController(CoreController):
         ):
             # also once the flow stream ended: the player plays out the segments it holds
             return await self._serve_live_part(request, live)
-        if self.mass.player_queues.flow_stream_finished(queue_id):
-            # the session already streamed everything it had; a player that opens it again
-            # (Sonos reconnects to a stream url that ended) would replay the current track
-            self.logger.debug(
-                "Denying flow stream request from %s: its session already streamed to the end",
-                player.display_name,
-            )
-            if request.headers.get("Range") and (range_start := request.http_range.start):
-                # a Cast receiver resumes a stream that closed short of its declared length;
-                # a 404 makes it drop its buffer, a 416 lets it play out and finish
-                raise web.HTTPRequestRangeNotSatisfiable(
-                    headers={"Content-Range": f"bytes */{range_start}"}
-                )
-            raise web.HTTPNotFound(reason=f"Flow stream already finished: {session_id}")
-        if (
-            request.method == "GET"
-            and request.headers.get("Range")
-            and (range_start := request.http_range.start)
-            and (flow_sent := self._flow_bytes_sent.get(player_id))
-            and flow_sent[0] == request.path
-            and range_start <= flow_sent[1]
-            and self.mass.player_queues.restart_lost_flow_stream(queue_id, session_id)
-        ):
-            # the player lost its connection and asks to continue after the bytes it holds,
-            # which a new stream can not do: the queue restarts it where it plays now
-            raise web.HTTPRequestRangeNotSatisfiable(
-                headers={"Content-Range": f"bytes */{range_start}"}
-            )
+        self._refuse_ended_flow(request, player)
         start_queue_item_id = request.match_info["queue_item_id"]
         start_queue_item = self._get_flow_start_item(queue, start_queue_item_id)
         if not start_queue_item:
             raise web.HTTPNotFound(reason=f"Unknown Queue item: {start_queue_item_id}")
 
-        # select the PCM format for the flow stream, anchored on the first track
-        mix_overlay = overlay_mixed_in(queue, start_queue_item, flow_mode=True)
-        flow_pcm_format = await self.audio.select_flow_pcm_format(
-            player,
-            start_streamdetails=start_queue_item.streamdetails,
-            crossfade_enabled=self.flow_stream_blends_items(queue, start_queue_item),
-            overlay_active=mix_overlay,
-        )
+        plan = await self._plan_flow_stream(request, queue, start_queue_item, player)
 
-        # work out output format/details
-        output_format = await self.audio.get_output_format(
-            output_format_str=request.match_info["fmt"],
-            player=player,
-            content_sample_rate=flow_pcm_format.sample_rate,
-            content_bit_depth=flow_pcm_format.bit_depth,
-            media_type=start_queue_item.media_type,
-            source_bit_depth=(
-                bit_depth_of_source(start_queue_item.streamdetails)
-                if start_queue_item.streamdetails
-                else 16
-            ),
-        )
         if hls_part is not None:
-            return await self._serve_live_flow(
-                request,
-                queue,
-                start_queue_item,
-                player,
-                flow_pcm_format,
-                output_format,
-                mix_overlay,
-            )
-        # work out ICY metadata support
-        icy_preference = self.mass.config.get_protocol_value(
-            player_id,
-            CONF_ENTRY_ENABLE_ICY_METADATA.key,
-            CONF_ENTRY_ENABLE_ICY_METADATA.default_value,
+            return await self._serve_live_flow(request, queue, start_queue_item, player, plan)
+
+        resp, hold_lead_out = await self._stream_flow(
+            request, queue, start_queue_item, player, queue_data, plan
         )
-        # use current item here and not buffered item, otherwise
-        # the icy metadata will be too much ahead
-        icy = (
-            self._icy_framing(request, lambda: queue.current_item, full=icy_preference == "full")
-            if icy_preference != "disabled"
-            else None
-        )
-
-        # prepare request, add some DLNA/UPNP compatible headers.
-        # icy-name (in DEFAULT_STREAM_HEADERS) is always present so players have a
-        # readable stream name; the rest of the ICY/shoutcast metadata headers are
-        # only advertised when the client actually requested ICY metadata, rather
-        # than on every flow response.
-        headers = {
-            **DEFAULT_STREAM_HEADERS,
-            **(icy.headers if icy else {}),
-            "contentFeatures.dlna.org": DLNA_CONTENT_FEATURES_REALTIME,
-            "Content-Type": get_mime_type(output_format.output_format_str),
-        }
-
-        resp = web.StreamResponse(status=200, reason="OK", headers=headers)
-        if player.requires_content_length:
-            # just set an insane high content length to make sure the player keeps playing
-            resp.content_length = calculate_content_length(output_format, 12 * 3600)
-
-        await resp.prepare(request)
-
-        # return early if this is not a GET request
-        if request.method != "GET":
-            return resp
-
-        self._update_audio_processing_context(
-            queue=queue,
-            queue_item=start_queue_item,
-            pcm_format=flow_pcm_format,
-            overlay_enabled=mix_overlay,
-            session_id=session_id,
-        )
-
-        # all checks passed, start streaming!
-        # this final ffmpeg process in the chain will convert the raw, lossless PCM audio into
-        # the desired output format for the player including any player specific filter params
-        # such as channels mixing, DSP, resampling and, only if needed, encoding to lossy formats
-        self.logger.debug("Start serving Queue flow audio stream for %s", queue.display_name)
-
-        flow_stream = self.audio.get_queue_flow_stream(
-            queue=queue,
-            start_queue_item=start_queue_item,
-            pcm_format=flow_pcm_format,
-            session_id=session_id,
-            consumer_connected=lambda: request.transport is not None,
-        )
-        if mix_overlay:
-            flow_stream = self.audio.get_overlay_mixed_stream(queue, flow_stream, flow_pcm_format)
-        audio_bytes = self._player_encode(
-            flow_stream,
-            player,
-            flow_pcm_format,
-            output_format,
-            queue_id=queue_id,
-            session_id=session_id,
-            # we need to slowly feed the music to avoid the player stopping and later
-            # restarting (or completely failing) the audio stream by keeping the buffer short.
-            # this is reported to be an issue especially with Chromecast players.
-            # see for example: https://github.com/music-assistant/support/issues/3717
-            # one continuous stream, so the player gains nothing from running far ahead
-            pacing_args=output_pacing_args(),
-            # without ICY framing, pass on whatever ffmpeg has encoded: an exact 1s read
-            # holds back FLAC on quiet passages until the player gives up waiting.
-            # with ICY framing the write loop counts bytes towards the metadata interval
-            chunk_size=ICY_WRITE_SIZE if icy else None,
-        )
-        # Mark this player as actively streaming so audio analysis yields CPU to playback
-        # for the duration of the flow stream (see audio_analysis.playback_active).
-        self._active_output_streams += 1
-        bytes_sent = 0
-
-        async def write(data: bytes) -> None:
-            nonlocal bytes_sent
-            # counted before the write, so a player never holds more than recorded
-            bytes_sent += len(data)
-            self._flow_bytes_sent[player_id] = (request.path, bytes_sent)
-            await resp.write(data)
-
-        client_disconnected = False
-        # same registry as the single-item route: a forced-flow player (overlay)
-        # seeks through the same session rotation and its stale response must be
-        # abortable the same way
-        stream_entry = (session_id, request)
-        self._open_item_streams.setdefault(queue_id, []).append(stream_entry)
-        try:
-            if queue_data.session_id != session_id:
-                # rotated during the setup above: the sweep could not see this
-                # response yet, so it must end itself instead of streaming stale
-                client_disconnected = True
-                await audio_bytes.aclose()
-            else:
-                # aclosing guarantees the flow stream (and thus the ffmpeg process chain
-                # behind it) is torn down immediately when the player disconnects
-                # mid-stream, instead of lingering until garbage collection finalizes
-                # the abandoned generator.
-                async with aclosing(audio_bytes):
-                    async for chunk in audio_bytes:
-                        try:
-                            for part in icy.frame(chunk) if icy else (chunk,):
-                                await write(part)
-                        except (BrokenPipeError, ConnectionResetError, ConnectionError) as err:
-                            # a superseded response is aborted under us and this is
-                            # its normal end
-                            client_disconnected = True
-                            if queue_data.session_id == session_id and not (
-                                player.player and player.player.stop_called
-                            ):
-                                self.logger.info(
-                                    "Player %s disconnected from the flow stream of %s - "
-                                    "error: %s, sent %d bytes",
-                                    player.display_name,
-                                    queue.display_name,
-                                    err.__class__.__name__,
-                                    bytes_sent,
-                                )
-                            break
-        finally:
-            self._active_output_streams -= 1
-            if entries := self._open_item_streams.get(queue_id):
-                with suppress(ValueError):
-                    entries.remove(stream_entry)
-                if not entries:
-                    del self._open_item_streams[queue_id]
-
-        if not self.mass.player_queues.flow_stream_finished(queue_id):
-            self._watch_lost_stream(request, queue_data, session_id, player)
-        if not client_disconnected and player.requires_content_length:
+        if hold_lead_out:
             await self._finish_flow_stream(request, resp, queue_id, session_id, player)
 
         return resp
@@ -2993,6 +2804,286 @@ class StreamsController(CoreController):
             self._active_output_streams -= 1
         return first_chunk_received, stream_completed, stream_failure
 
+    def _refuse_ended_flow(self, request: web.Request, player: PlayerProtocol) -> None:
+        """
+        Refuse a request for a flow stream that can not be continued.
+
+        :param request: The request of the player.
+        :param player: The protocol that renders the stream for the player that fetches it.
+        :raises web.HTTPNotFound: When the session of the stream already streamed to its end.
+        :raises web.HTTPRequestRangeNotSatisfiable: When the session already streamed to its
+            end and the player resumes at an offset, or when the player lost its stream and
+            asks to continue it, which restarts the flow stream of the queue where it plays now.
+        """
+        queue_id = request.match_info["queue_id"]
+        player_id = request.match_info["player_id"]
+        session_id = request.match_info["session_id"]
+        if self.mass.player_queues.flow_stream_finished(queue_id):
+            # the session already streamed everything it had; a player that opens it again
+            # (Sonos reconnects to a stream url that ended) would replay the current track
+            self.logger.debug(
+                "Denying flow stream request from %s: its session already streamed to the end",
+                player.display_name,
+            )
+            if request.headers.get("Range") and (range_start := request.http_range.start):
+                # a Cast receiver resumes a stream that closed short of its declared length;
+                # a 404 makes it drop its buffer, a 416 lets it play out and finish
+                raise web.HTTPRequestRangeNotSatisfiable(
+                    headers={"Content-Range": f"bytes */{range_start}"}
+                )
+            raise web.HTTPNotFound(reason=f"Flow stream already finished: {session_id}")
+        if (
+            request.method == "GET"
+            and request.headers.get("Range")
+            and (range_start := request.http_range.start)
+            and (flow_sent := self._flow_bytes_sent.get(player_id))
+            and flow_sent[0] == request.path
+            and range_start <= flow_sent[1]
+            and self.mass.player_queues.restart_lost_flow_stream(queue_id, session_id)
+        ):
+            # the player lost its connection and asks to continue after the bytes it holds,
+            # which a new stream can not do: the queue restarts it where it plays now
+            raise web.HTTPRequestRangeNotSatisfiable(
+                headers={"Content-Range": f"bytes */{range_start}"}
+            )
+
+    async def _plan_flow_stream(
+        self,
+        request: web.Request,
+        queue: PlayerQueue,
+        start_queue_item: QueueItem,
+        player: PlayerProtocol,
+    ) -> _FlowStreamPlan:
+        """
+        Work out the formats and the mixing the flow stream of a queue is streamed with.
+
+        :param request: The request of the player.
+        :param queue: The queue the flow stream plays.
+        :param start_queue_item: The item the flow stream starts with.
+        :param player: The protocol that renders the stream for the player that fetches it.
+        """
+        # select the PCM format for the flow stream, anchored on the first track
+        mix_overlay = overlay_mixed_in(queue, start_queue_item, flow_mode=True)
+        flow_pcm_format = await self.audio.select_flow_pcm_format(
+            player,
+            start_streamdetails=start_queue_item.streamdetails,
+            crossfade_enabled=self.flow_stream_blends_items(queue, start_queue_item),
+            overlay_active=mix_overlay,
+        )
+
+        # work out output format/details
+        output_format = await self.audio.get_output_format(
+            output_format_str=request.match_info["fmt"],
+            player=player,
+            content_sample_rate=flow_pcm_format.sample_rate,
+            content_bit_depth=flow_pcm_format.bit_depth,
+            media_type=start_queue_item.media_type,
+            source_bit_depth=(
+                bit_depth_of_source(start_queue_item.streamdetails)
+                if start_queue_item.streamdetails
+                else 16
+            ),
+        )
+        return _FlowStreamPlan(
+            mix_overlay=mix_overlay,
+            pcm_format=flow_pcm_format,
+            output_format=output_format,
+        )
+
+    async def _stream_flow(
+        self,
+        request: web.Request,
+        queue: PlayerQueue,
+        start_queue_item: QueueItem,
+        player: PlayerProtocol,
+        queue_data: PlayerQueueData,
+        plan: _FlowStreamPlan,
+    ) -> tuple[web.StreamResponse, bool]:
+        """
+        Answer a request for the flow stream of a queue with a stream without a length.
+
+        :param request: The request of the player.
+        :param queue: The queue the flow stream plays.
+        :param start_queue_item: The item the flow stream starts with.
+        :param player: The protocol that renders the stream for the player that fetches it.
+        :param queue_data: The record of the queue, which tells whether its session still plays.
+        :param plan: The formats and the mixing the flow stream is made with.
+        :return: The response, and whether the stream ran to its end on a player that needs a
+            content length, which `_finish_flow_stream` then closes.
+        """
+        queue_id = request.match_info["queue_id"]
+        player_id = request.match_info["player_id"]
+        session_id = request.match_info["session_id"]
+        # work out ICY metadata support
+        icy_preference = self.mass.config.get_protocol_value(
+            player_id,
+            CONF_ENTRY_ENABLE_ICY_METADATA.key,
+            CONF_ENTRY_ENABLE_ICY_METADATA.default_value,
+        )
+        # use current item here and not buffered item, otherwise
+        # the icy metadata will be too much ahead
+        icy = (
+            self._icy_framing(request, lambda: queue.current_item, full=icy_preference == "full")
+            if icy_preference != "disabled"
+            else None
+        )
+
+        # prepare request, add some DLNA/UPNP compatible headers.
+        # icy-name (in DEFAULT_STREAM_HEADERS) is always present so players have a
+        # readable stream name; the rest of the ICY/shoutcast metadata headers are
+        # only advertised when the client actually requested ICY metadata, rather
+        # than on every flow response.
+        headers = {
+            **DEFAULT_STREAM_HEADERS,
+            **(icy.headers if icy else {}),
+            "contentFeatures.dlna.org": DLNA_CONTENT_FEATURES_REALTIME,
+            "Content-Type": get_mime_type(plan.output_format.output_format_str),
+        }
+
+        resp = web.StreamResponse(status=200, reason="OK", headers=headers)
+        if player.requires_content_length:
+            # just set an insane high content length to make sure the player keeps playing
+            resp.content_length = calculate_content_length(plan.output_format, 12 * 3600)
+
+        await resp.prepare(request)
+
+        # return early if this is not a GET request
+        if request.method != "GET":
+            return resp, False
+
+        self._update_audio_processing_context(
+            queue=queue,
+            queue_item=start_queue_item,
+            pcm_format=plan.pcm_format,
+            overlay_enabled=plan.mix_overlay,
+            session_id=session_id,
+        )
+
+        # all checks passed, start streaming!
+        # this final ffmpeg process in the chain will convert the raw, lossless PCM audio into
+        # the desired output format for the player including any player specific filter params
+        # such as channels mixing, DSP, resampling and, only if needed, encoding to lossy formats
+        self.logger.debug("Start serving Queue flow audio stream for %s", queue.display_name)
+
+        flow_stream = self.audio.get_queue_flow_stream(
+            queue=queue,
+            start_queue_item=start_queue_item,
+            pcm_format=plan.pcm_format,
+            session_id=session_id,
+            consumer_connected=lambda: request.transport is not None,
+        )
+        if plan.mix_overlay:
+            flow_stream = self.audio.get_overlay_mixed_stream(queue, flow_stream, plan.pcm_format)
+        audio_bytes = self._player_encode(
+            flow_stream,
+            player,
+            plan.pcm_format,
+            plan.output_format,
+            queue_id=queue_id,
+            session_id=session_id,
+            # we need to slowly feed the music to avoid the player stopping and later
+            # restarting (or completely failing) the audio stream by keeping the buffer short.
+            # this is reported to be an issue especially with Chromecast players.
+            # see for example: https://github.com/music-assistant/support/issues/3717
+            # one continuous stream, so the player gains nothing from running far ahead
+            pacing_args=output_pacing_args(),
+            # without ICY framing, pass on whatever ffmpeg has encoded: an exact 1s read
+            # holds back FLAC on quiet passages until the player gives up waiting.
+            # with ICY framing the write loop counts bytes towards the metadata interval
+            chunk_size=ICY_WRITE_SIZE if icy else None,
+        )
+        client_disconnected = await self._write_flow_stream(
+            request, resp, queue, player, queue_data, icy, audio_bytes
+        )
+
+        if not self.mass.player_queues.flow_stream_finished(queue_id):
+            self._watch_lost_stream(request, queue_data, session_id, player)
+        return resp, not client_disconnected and player.requires_content_length
+
+    async def _write_flow_stream(
+        self,
+        request: web.Request,
+        resp: web.StreamResponse,
+        queue: PlayerQueue,
+        player: PlayerProtocol,
+        queue_data: PlayerQueueData,
+        icy: _IcyFraming | None,
+        audio_bytes: AsyncGenerator[bytes],
+    ) -> bool:
+        """
+        Write the flow stream of a queue to its response, until it ends or no one listens.
+
+        :param request: The request of the player.
+        :param resp: The prepared response to write to.
+        :param queue: The queue the flow stream plays.
+        :param player: The protocol that renders the stream for the player that fetches it.
+        :param queue_data: The record of the queue, which tells whether its session still plays.
+        :param icy: Frames the titles into the stream, if the player asked for them.
+        :param audio_bytes: The audio to write.
+        :return: Whether the stream was cut off: the player went away, or the session moved on.
+        """
+        queue_id = request.match_info["queue_id"]
+        player_id = request.match_info["player_id"]
+        session_id = request.match_info["session_id"]
+        # Mark this player as actively streaming so audio analysis yields CPU to playback
+        # for the duration of the flow stream (see audio_analysis.playback_active).
+        self._active_output_streams += 1
+        bytes_sent = 0
+
+        async def write(data: bytes) -> None:
+            nonlocal bytes_sent
+            # counted before the write, so a player never holds more than recorded
+            bytes_sent += len(data)
+            self._flow_bytes_sent[player_id] = (request.path, bytes_sent)
+            await resp.write(data)
+
+        client_disconnected = False
+        # same registry as the single-item route: a forced-flow player (overlay)
+        # seeks through the same session rotation and its stale response must be
+        # abortable the same way
+        stream_entry = (session_id, request)
+        self._open_item_streams.setdefault(queue_id, []).append(stream_entry)
+        try:
+            if queue_data.session_id != session_id:
+                # rotated during the setup of the stream: the sweep could not see this
+                # response yet, so it must end itself instead of streaming stale
+                client_disconnected = True
+                await audio_bytes.aclose()
+            else:
+                # aclosing guarantees the flow stream (and thus the ffmpeg process chain
+                # behind it) is torn down immediately when the player disconnects
+                # mid-stream, instead of lingering until garbage collection finalizes
+                # the abandoned generator.
+                async with aclosing(audio_bytes):
+                    async for chunk in audio_bytes:
+                        try:
+                            for part in icy.frame(chunk) if icy else (chunk,):
+                                await write(part)
+                        except (BrokenPipeError, ConnectionResetError, ConnectionError) as err:
+                            # a superseded response is aborted under us and this is
+                            # its normal end
+                            client_disconnected = True
+                            if queue_data.session_id == session_id and not (
+                                player.player and player.player.stop_called
+                            ):
+                                self.logger.info(
+                                    "Player %s disconnected from the flow stream of %s - "
+                                    "error: %s, sent %d bytes",
+                                    player.display_name,
+                                    queue.display_name,
+                                    err.__class__.__name__,
+                                    bytes_sent,
+                                )
+                            break
+        finally:
+            self._active_output_streams -= 1
+            if entries := self._open_item_streams.get(queue_id):
+                with suppress(ValueError):
+                    entries.remove(stream_entry)
+                if not entries:
+                    del self._open_item_streams[queue_id]
+        return client_disconnected
+
     async def _serve_file(
         self,
         request: web.Request,
@@ -3619,9 +3710,7 @@ class StreamsController(CoreController):
         queue: PlayerQueue,
         start_queue_item: QueueItem,
         player: PlayerProtocol,
-        pcm_format: AudioFormat,
-        output_format: AudioFormat,
-        mix_overlay: bool,
+        plan: _FlowStreamPlan,
     ) -> web.StreamResponse:
         """
         Answer a request for a part of the flow stream of a queue as a live HLS stream.
@@ -3632,9 +3721,7 @@ class StreamsController(CoreController):
         :param queue: The queue the flow stream plays.
         :param start_queue_item: The item the flow stream starts with.
         :param player: The protocol that renders the stream for the player that fetches it.
-        :param pcm_format: PCM format a new stream reads its audio in.
-        :param output_format: Format of a new stream.
-        :param mix_overlay: Whether an overlay is mixed into a new stream.
+        :param plan: The formats and the mixing of a new stream.
         """
         url_player_id = request.match_info["player_id"]
         live = self._live_hls_streams.get(url_player_id, _flow_key(request))
@@ -3646,7 +3733,7 @@ class StreamsController(CoreController):
             session_id = request.match_info["session_id"]
             queue_data = self.mass.player_queues.queue_data(queue.queue_id)
             live = LiveHlsStream(
-                output_format.sample_rate,
+                plan.output_format.sample_rate,
                 STREAM_HEAD_START[PacingProfile.BUFFERED],
                 lambda: queue_data.session_id == session_id,
                 self.logger,
@@ -3655,21 +3742,12 @@ class StreamsController(CoreController):
             self._update_audio_processing_context(
                 queue=queue,
                 queue_item=start_queue_item,
-                pcm_format=pcm_format,
-                overlay_enabled=mix_overlay,
+                pcm_format=plan.pcm_format,
+                overlay_enabled=plan.mix_overlay,
                 session_id=session_id,
             )
             live.start(
-                self._encode_live_flow(
-                    live,
-                    queue,
-                    start_queue_item,
-                    player,
-                    pcm_format,
-                    output_format,
-                    mix_overlay,
-                    session_id,
-                )
+                self._encode_live_flow(live, queue, start_queue_item, player, plan, session_id)
             )
         return await self._serve_live_part(request, live)
 
@@ -3849,9 +3927,7 @@ class StreamsController(CoreController):
         queue: PlayerQueue,
         start_queue_item: QueueItem,
         player: PlayerProtocol,
-        pcm_format: AudioFormat,
-        output_format: AudioFormat,
-        mix_overlay: bool,
+        plan: _FlowStreamPlan,
         session_id: str,
     ) -> AsyncGenerator[bytes]:
         """
@@ -3861,26 +3937,24 @@ class StreamsController(CoreController):
         :param queue: The queue the flow stream plays.
         :param start_queue_item: The item the flow stream starts with.
         :param player: The protocol that renders the stream for the player that fetches it.
-        :param pcm_format: PCM format the flow stream is read in.
-        :param output_format: Format of the stream.
-        :param mix_overlay: Whether an overlay is mixed into the stream.
+        :param plan: The formats and the mixing of the stream.
         :param session_id: The playback session the stream belongs to.
         """
         flow_stream = self.audio.get_queue_flow_stream(
             queue=queue,
             start_queue_item=start_queue_item,
-            pcm_format=pcm_format,
+            pcm_format=plan.pcm_format,
             session_id=session_id,
             consumer_connected=live.wanted,
         )
-        if mix_overlay:
-            flow_stream = self.audio.get_overlay_mixed_stream(queue, flow_stream, pcm_format)
+        if plan.mix_overlay:
+            flow_stream = self.audio.get_overlay_mixed_stream(queue, flow_stream, plan.pcm_format)
         encode = self._encode_live(
             live,
             self._count_as_output_stream(flow_stream),
             player,
-            pcm_format,
-            output_format,
+            plan.pcm_format,
+            plan.output_format,
             PacingProfile.BUFFERED,
             queue_id=queue.queue_id,
             session_id=session_id,
@@ -5101,6 +5175,16 @@ class _ItemStreamPlan:
     def mix_mode(self) -> CrossfadeMode | None:
         """Return the mode the stream is mixed with its neighbours in (see `_item_mix_mode`)."""
         return _item_mix_mode(self.crossfade_mode, self.fade_in_pending)
+
+
+@dataclass(frozen=True, slots=True)
+class _FlowStreamPlan:
+    """How a request for the flow stream of a queue is answered, once its start item is known."""
+
+    # whether the audio overlay of the queue is mixed into the stream
+    mix_overlay: bool
+    pcm_format: AudioFormat
+    output_format: AudioFormat
 
 
 def _icy_metadata_block(
