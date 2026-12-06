@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from music_assistant_models.enums import ExternalID, ProviderFeature, ProviderType
 from music_assistant_models.errors import ProviderUnavailableError
-from music_assistant_models.media_items import Album, Artist, ProviderMapping, UniqueList
+from music_assistant_models.media_items import Album, Artist, ProviderMapping, Track, UniqueList
 
 from music_assistant.constants import DB_TABLE_EXTERNAL_ID_LOOKUP
 from music_assistant.controllers.music import MusicController
@@ -97,6 +97,54 @@ def _create_album(
     )
 
 
+def _register_provider(music: MusicController, instance_id: str, streaming: bool) -> None:
+    """
+    Register a music provider instance that tracks in a test come from.
+
+    :param instance_id: Provider instance id.
+    :param streaming: Whether it is a streaming provider (False for the user's own files).
+    """
+    provider = MagicMock()
+    provider.type = ProviderType.MUSIC
+    provider.available = True
+    provider.domain = instance_id.split("_", maxsplit=1)[0]
+    provider.instance_id = instance_id
+    provider.is_streaming_provider = streaming
+    provider.on_item_updated = AsyncMock()
+    music.mass._providers[instance_id] = provider
+
+
+def _track_with_id(
+    provider_instance: str,
+    item_id: str,
+    name: str,
+    artist_name: str,
+    external_id: tuple[ExternalID, str] = (ExternalID.ISRC, ISRC),
+) -> Track:
+    """
+    Create a provider track by the given artist that carries one external id.
+
+    :param provider_instance: Provider instance the track originates from.
+    :param item_id: Provider-native track identifier.
+    :param name: Track title.
+    :param artist_name: Name of the track artist.
+    :param external_id: The (type, value) external id of the track.
+    """
+    track = create_track(provider_instance, item_id, name=name)
+    track.external_ids = {external_id}
+    track.artists[0].name = artist_name
+    return track
+
+
+async def _library_artist_names(music: MusicController) -> list[list[str]]:
+    """Return the artist names of every library track, ordered by track id."""
+    tracks = await music.tracks.get_library_items_by_query(limit=0)
+    return [
+        [artist.name for artist in track.artists]
+        for track in sorted(tracks, key=lambda track: int(track.item_id))
+    ]
+
+
 async def test_same_isrc_from_two_providers_dedupes(music: MusicController) -> None:
     """Two providers exposing the same track with an identical ISRC merge into one item."""
     library_track_1 = await music.tracks.add_item_to_library(create_track("spotify_1", "track_abc"))
@@ -120,6 +168,76 @@ async def test_formatted_isrc_from_two_providers_dedupes(music: MusicController)
     untyped_match = await music.tracks.get_library_item_by_external_id("US-RC1-76-07839")
     assert untyped_match is not None
     assert untyped_match.item_id == library_track_1.item_id
+
+
+@pytest.mark.parametrize(
+    "external_id",
+    [(ExternalID.ISRC, ISRC), (ExternalID.MB_RECORDING, MBID)],
+    ids=["isrc", "mb_recording"],
+)
+async def test_files_sharing_only_an_id_stay_apart(
+    music: MusicController, external_id: tuple[ExternalID, str]
+) -> None:
+    """Two files that share an id in their tags but no title or artist are two tracks."""
+    _register_provider(music, "filesystem_1", streaming=False)
+    await music.tracks.add_item_to_library(
+        _track_with_id("filesystem_1", "slade.mp3", "Merry Xmas Everybody", "Slade", external_id)
+    )
+    await music.tracks.add_item_to_library(
+        _track_with_id(
+            "filesystem_1", "mozart.mp3", "Requiem", "Wolfgang Amadeus Mozart", external_id
+        )
+    )
+
+    assert await _library_artist_names(music) == [["Slade"], ["Wolfgang Amadeus Mozart"]]
+
+
+@pytest.mark.parametrize(
+    ("library_name", "name", "artist_name"),
+    [
+        ("So What", "So What", "Alecia Moore"),
+        ("So What", "So What (Radio Edit)", "Alecia Moore"),
+        ("Stupid Girls", "Stupid Girl", "Alecia Moore"),
+        ("So What", "Another Title", "pink"),
+        ("So What", "Another Title", "P!nk"),
+    ],
+    ids=[
+        "same title",
+        "same title with version",
+        "title spelled otherwise",
+        "same artist",
+        "artist spelled otherwise",
+    ],
+)
+async def test_files_sharing_an_id_and_a_title_or_artist_merge(
+    music: MusicController, library_name: str, name: str, artist_name: str
+) -> None:
+    """A file that shares an id and its title or an artist with a library track merges."""
+    _register_provider(music, "filesystem_1", streaming=False)
+    first = await music.tracks.add_item_to_library(
+        _track_with_id("filesystem_1", "first.mp3", library_name, "Pink")
+    )
+    second = await music.tracks.add_item_to_library(
+        _track_with_id("filesystem_1", "second.mp3", name, artist_name)
+    )
+
+    assert second.item_id == first.item_id
+    assert await music.database.get_count(music.tracks.db_table) == 1
+
+
+async def test_streaming_tracks_sharing_only_an_id_merge(music: MusicController) -> None:
+    """Tracks of streaming providers that share an id merge, whatever their title and artists."""
+    _register_provider(music, "spotify_1", streaming=True)
+    _register_provider(music, "tidal_1", streaming=True)
+    first = await music.tracks.add_item_to_library(
+        _track_with_id("spotify_1", "track_abc", "Original Title", "Original Artist")
+    )
+    second = await music.tracks.add_item_to_library(
+        _track_with_id("tidal_1", "track_xyz", "Other Title", "Other Artist")
+    )
+
+    assert second.item_id == first.item_id
+    assert await music.database.get_count(music.tracks.db_table) == 1
 
 
 async def test_matching_checks_more_than_fifty_external_id_candidates(

@@ -67,6 +67,7 @@ from music_assistant.helpers.compare import (
     TrackMatchConfidence,
     compare_artists,
     compare_media_item,
+    compare_strings,
     compare_track,
     compare_track_evidence,
     compare_track_title,
@@ -2082,6 +2083,26 @@ class TracksController(MediaControllerBase[Track]):
         if track is None and could_not_answer is not None:
             raise could_not_answer
         return track
+
+    async def _confirm_library_candidate(self, db_item: Track, item: Track | ItemMapping) -> bool:
+        """
+        Return True if a library track is the same track as the one being added.
+
+        A track from the user's own files must also share its title or an artist with the
+        library track, as an id in a file's tags may be wrong or reused.
+        """
+        if not await super()._confirm_library_candidate(db_item, item):
+            return False
+        provider = self.mass.get_provider(
+            item.provider, return_unavailable=True, provider_type=MusicProvider
+        )
+        if not isinstance(item, Track) or provider is None or provider.is_streaming_provider:
+            return True
+        return (
+            compare_track_title(db_item.name, item.name)
+            or compare_strings(db_item.name, item.name, strict=False)
+            or compare_artists(db_item.artists, item.artists, any_match=True)
+        )
 
     async def _verify_musicbrainz_mapping(self, db_item: Track, mapping: ProviderMapping) -> bool:
         """Return True if a linked track may be added, checked while remasters are kept apart."""
