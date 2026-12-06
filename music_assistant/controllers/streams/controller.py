@@ -1234,7 +1234,7 @@ class StreamsController(CoreController):
         self._live_hls_streams.release(queue_id, current_session_id)
 
     @_log_not_found
-    async def serve_queue_item_stream(self, request: web.Request) -> web.StreamResponse:  # noqa: PLR0915
+    async def serve_queue_item_stream(self, request: web.Request) -> web.StreamResponse:
         """Stream single queueitem audio to a player."""
         self._log_request(request)
         # what a stream request asks of a provider is playback
@@ -1243,19 +1243,7 @@ class StreamsController(CoreController):
         player_id = request.match_info["player_id"]
         session_id = request.match_info["session_id"]
         queue, pq_data, player = _resolve_queue_request(self.mass, queue_id, session_id, player_id)
-        if (queue_index := request.match_info.get("queue_index")) is not None:
-            # the player plays out of a cached copy of the queue and addresses its items by
-            # position, so it gets whatever the queue holds there now, not what it cached there
-            queue_item = self.mass.player_queues.get_item(queue_id, int(queue_index))
-            if not queue_item:
-                raise web.HTTPNotFound(reason=f"No queue item at position {queue_index}")
-            if request.method == "GET":
-                player.on_queue_position_served(int(queue_index), queue_item.queue_item_id)
-        else:
-            queue_item_id = request.match_info["queue_item_id"]
-            queue_item = self.mass.player_queues.get_item(queue_id, queue_item_id)
-            if not queue_item:
-                raise web.HTTPNotFound(reason=f"Unknown Queue item: {queue_item_id}")
+        queue_item = _resolve_queue_item(self.mass, request, queue_id, player)
         queue_item_id = queue_item.queue_item_id
         # the sweeps over open requests read the item from here, however the URL named it
         request[_REQUEST_QUEUE_ITEM_ID] = queue_item_id
@@ -5220,6 +5208,36 @@ def _resolve_queue_request(
     if not (player := mass.players.get_output_protocol(player_id)):
         raise web.HTTPNotFound(reason=f"Unknown Player: {player_id}")
     return queue, queue_data, player
+
+
+def _resolve_queue_item(
+    mass: MusicAssistant, request: web.Request, queue_id: str, player: PlayerProtocol
+) -> QueueItem:
+    """
+    Resolve the queue item a stream url names, by its id or by its position in the queue.
+
+    A request for the audio of a position tells the player which item it is served there.
+
+    :param mass: The Music Assistant instance.
+    :param request: The stream request.
+    :param queue_id: The queue the url names.
+    :param player: The player the url names.
+    :raises web.HTTPNotFound: When the queue holds no such item.
+    """
+    if (queue_index := request.match_info.get("queue_index")) is not None:
+        # the player plays out of a cached copy of the queue and addresses its items by
+        # position, so it gets whatever the queue holds there now, not what it cached there
+        queue_item = mass.player_queues.get_item(queue_id, int(queue_index))
+        if not queue_item:
+            raise web.HTTPNotFound(reason=f"No queue item at position {queue_index}")
+        if request.method == "GET":
+            player.on_queue_position_served(int(queue_index), queue_item.queue_item_id)
+    else:
+        queue_item_id = request.match_info["queue_item_id"]
+        queue_item = mass.player_queues.get_item(queue_id, queue_item_id)
+        if not queue_item:
+            raise web.HTTPNotFound(reason=f"Unknown Queue item: {queue_item_id}")
+    return queue_item
 
 
 async def _serve_audio_source_item_head(
