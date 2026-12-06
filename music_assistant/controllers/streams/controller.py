@@ -2356,7 +2356,8 @@ class StreamsController(CoreController):
         :param stream_session_id: A fresh token for this stream request.
         :param player_id: The player the plugin is told the source is selected for.
         :param consumer_id: The output protocol that requested the stream, logged on a refusal.
-        :raises AudioSourceRefusedError: When the plugin refuses the request.
+        :raises AudioSourceRefusedError: When the plugin refuses the request, or reports the
+            source gone.
         """
         try:
             await provider.on_source_selected(
@@ -2366,6 +2367,14 @@ class StreamsController(CoreController):
             # the plugin refuses this consumer, e.g. it just redirected playback
             self.logger.info(
                 "AudioSource %s aborted stream for player %s: %s",
+                session.source_id,
+                consumer_id,
+                err,
+            )
+            raise AudioSourceRefusedError(str(err)) from err
+        except MediaNotFoundError as err:
+            self.logger.info(
+                "AudioSource %s is not available for player %s: %s",
                 session.source_id,
                 consumer_id,
                 err,
