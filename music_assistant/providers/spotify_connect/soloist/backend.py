@@ -105,6 +105,9 @@ BINARY_REFRESH_INTERVAL_S: Final = 24 * 3600
 # of on the (side-effect-free) stream request.
 GENERATION_WATCH_INTERVAL_S: Final = 5
 
+# How long play() waits for the session state the activation brought over.
+ACTIVATION_STATE_TIMEOUT_S: Final = 2.0
+
 # item uri prefixes Spotify never serves losslessly, whatever the tier is set to.
 _SPOKEN_URI_PREFIXES: Final = ("spotify:episode:", "spotify:chapter:")
 
@@ -117,6 +120,17 @@ _STATUS_EVENTS: Final[dict[str, BackendEventType]] = {
     "stopped": BackendEventType.STOPPED,
     "idle": BackendEventType.STOPPED,
 }
+
+# Events describing the account's current session. The engine of a device that is not the
+# active one receives them too, for the device that is.
+_SESSION_EVENTS: Final = (
+    SoloistPlaybackState,
+    SoloistTrackChanged,
+    SoloistPositionSync,
+    SoloistQueueChanged,
+    SoloistOptionsChanged,
+    SoloistContextChanged,
+)
 
 
 class SoloistBackend(SpotifyConnectBackend):
@@ -214,6 +228,10 @@ class SoloistBackend(SpotifyConnectBackend):
         self._pin_in_flight: bool = False
         self._last_context_uri: str | None = None
         self._last_track_uri: str | None = None
+        # whether this device is the active Spotify device, None until the engine reports it
+        self._device_active: bool | None = None
+        # resolved with the first session state reported after play() activated this device
+        self._activation_state: asyncio.Future[SoloistPlaybackState] | None = None
         # the capture sink delivers fixed s32le/44.1kHz/2ch PCM — that is what
         # actually arrives on the named pipe, and every decision about the bytes
         # follows it because it is reported as the decoded format
@@ -366,16 +384,27 @@ class SoloistBackend(SpotifyConnectBackend):
 
     async def play(self, uri: str, *, skip_to_uri: str | None = None) -> None:
         """
-        Start playing a Spotify URI/context, making this device the active one.
+        Make this device the active one and play a Spotify URI/context on it.
+
+        When the account's session plays this context, it continues on this device at its
+        track and position; otherwise the context starts from its beginning.
 
         :param uri: Spotify URI (track, album, playlist, ...) — typically a context.
-        :param skip_to_uri: Ignored — soloist's play command has no skip-to-track
-            option, so playback starts at the beginning of the context.
+        :param skip_to_uri: Ignored — soloist's play command has no skip-to-track option.
         """
         assert self._client is not None
         # a bare play starts local playback without a Connect transfer, leaving
         # the Spotify apps unaware; claim active device status first
-        await self._client.activate(await_result=True)
+        state = await self._activate()
+        if (
+            state is not None
+            and state.status in ("playing", "paused", "buffering")
+            and state.context is not None
+            and state.context.uri == uri
+        ):
+            if state.status == "paused":
+                await self._client.resume()
+            return
         await self._client.play(uri)
         if skip_to_uri:
             self.logger.debug(
@@ -500,6 +529,22 @@ class SoloistBackend(SpotifyConnectBackend):
         """
         assert self._client is not None
         await self._client.get_queue(limit)
+
+    async def _activate(self) -> SoloistPlaybackState | None:
+        """Make this device the active one; return the session state it took over, if reported."""
+        assert self._client is not None
+        state: asyncio.Future[SoloistPlaybackState] = asyncio.get_running_loop().create_future()
+        self._activation_state = state
+        try:
+            # activating moves the account's session to this device, paused where it was
+            await self._client.activate(await_result=True)
+            await self._client.get_state()
+            with suppress(TimeoutError):
+                async with asyncio.timeout(ACTIVATION_STATE_TIMEOUT_S):
+                    return await state
+            return None
+        finally:
+            self._activation_state = None
 
     async def _ensure_fresh_sink(self) -> PipeSink:
         """
@@ -845,6 +890,22 @@ class SoloistBackend(SpotifyConnectBackend):
         # (The endpoint files the events runner polls can be stale leftovers
         # from a previous run, so the reset cannot happen on wait_until_ready.)
         self._restart_error_count = 0
+        data = event.data
+        if (active := _reported_active(data)) is not None:
+            self._device_active = active
+            pending = self._activation_state
+            if (
+                active
+                and isinstance(data, SoloistPlaybackState)
+                and pending is not None
+                and not pending.done()
+            ):
+                pending.set_result(data)
+        if self._device_active is False and isinstance(data, _SESSION_EVENTS):
+            # another device's session: only its context is kept, to take playback back
+            self._cache_uris(context=getattr(data, "context", None))
+            await self._event_callback(self._make_event(BackendEventType.OTHER))
+            return
         if isinstance(event.data, SoloistVolumeChanged):
             await self._handle_volume_changed(event.data.volume)
             return
@@ -1001,6 +1062,15 @@ class SoloistBackend(SpotifyConnectBackend):
             self._last_track_uri = track.uri
         if context is not None and context.uri:
             self._last_context_uri = context.uri
+
+
+def _reported_active(data: Any) -> bool | None:
+    """Return whether an event reports this device as the active one, None when it does not say."""
+    if isinstance(data, SoloistAuthState):
+        return data.logged_in and data.is_active
+    if isinstance(data, (SoloistDeviceChanged, SoloistPlaybackState)):
+        return data.is_active
+    return None
 
 
 def _entity_metadata(item: SoloistEntity) -> BackendTrackMetadata:
