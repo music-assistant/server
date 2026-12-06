@@ -182,6 +182,7 @@ async def test_cli_args_default_auto() -> None:
     assert _arg_value(args, "--port") == "7000"
     assert _arg_value(args, "--name") == "Player A"
     assert _arg_value(args, "--hostname") == "playera.local."
+    assert _arg_value(args, "--client-name") == "Music Assistant"
     # RAOP mDNS props still passed for the RAOP-based flows
     assert _arg_value(args, "--udn") == "AABBCCDDEEFF@Player A._raop._tcp.local."
     assert _arg_value(args, "--et") == "0,4"

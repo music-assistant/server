@@ -21,7 +21,7 @@ from uuid import uuid4
 from music_assistant_models.enums import PlaybackState
 from music_assistant_models.errors import PlayerCommandFailed
 
-from music_assistant.constants import VERBOSE_LOG_LEVEL
+from music_assistant.constants import APPLICATION_NAME, VERBOSE_LOG_LEVEL
 from music_assistant.controllers.players.constants import PlayerLockPurpose
 from music_assistant.helpers.images import _extract_imageproxy_id, get_image_thumb_path
 from music_assistant.helpers.named_pipe import AsyncNamedPipeWriter
@@ -1298,6 +1298,8 @@ class AirPlayStream:
             prov.dacp_id,
             "--activeremote",
             self.active_remote_id,
+            "--client-name",
+            APPLICATION_NAME,
             "--cmdpipe",
             self.commands_pipe.path,
             "--samplerate",
