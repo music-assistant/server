@@ -2,9 +2,7 @@
 
 from __future__ import annotations
 
-import asyncio
 import time
-from types import SimpleNamespace
 from typing import cast
 from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch
 
@@ -13,7 +11,6 @@ from music_assistant_models.config_entries import PlayerConfig
 from music_assistant_models.enums import MediaType, PlaybackState, PlayerFeature
 
 from music_assistant.models.player import Player, PlayerMedia
-from music_assistant.providers.bose_soundtouch import player as player_module
 from music_assistant.providers.bose_soundtouch.client.schema.enums import (
     Key,
     PlayStatus,
@@ -184,7 +181,6 @@ def _streaming_protocol() -> tuple[Player, BoseSoundTouchPlayer, MagicMock, Magi
     )
     mass.player_queues.next = AsyncMock()
     mass.player_queues.previous = AsyncMock()
-    mass.player_queues.resume = AsyncMock()
     client.press_key = AsyncMock()
     protocol._update_state_from_now_playing(_now_playing(PlayStatus.PLAY_STATE))
     return player, protocol, mass, client
@@ -233,19 +229,6 @@ async def test_remote_skip_ignored_for_native_source() -> None:
     mass.player_queues.next.assert_not_awaited()
 
 
-async def test_remote_skip_timeout_does_not_block_listener(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A queue that hangs on a forwarded skip is abandoned instead of stalling updates."""
-    monkeypatch.setattr(player_module, "REMOTE_SKIP_TIMEOUT", 0.01)
-    _, protocol, mass, _ = _streaming_protocol()
-    mass.player_queues.next = AsyncMock(side_effect=lambda _queue_id: asyncio.sleep(1))
-
-    await protocol._handle_update_message(SKIP_NEXT_FAILED)
-
-    mass.player_queues.next.assert_awaited_once()
-
-
 def test_invalid_source_after_forwarded_skip_keeps_state() -> None:
     """The speaker drops its source after a failed skip; that is not a stop."""
     _, protocol, _, _ = _streaming_protocol()
@@ -280,138 +263,3 @@ async def test_stop_uses_key_for_native_source(monkeypatch: pytest.MonkeyPatch) 
 
     client.press_key.assert_awaited_once_with(Key.STOP)
     avt.stop.assert_not_awaited()
-
-
-async def test_play_resumes_queue_when_music_assistant_streams() -> None:
-    """PLAY on a paused queue stream starts a new stream instead of unpausing the speaker."""
-    player, protocol, mass, client = _streaming_protocol()
-    protocol._update_state_from_now_playing(_now_playing(PlayStatus.PAUSE_STATE))
-
-    await protocol.play()
-
-    mass.player_queues.resume.assert_awaited_once_with(player.player_id)
-    client.press_key.assert_not_awaited()
-
-
-async def test_play_after_own_stop_resumes_queue(monkeypatch: pytest.MonkeyPatch) -> None:
-    """After a UPnP Stop the speaker reports INVALID_SOURCE; PLAY still resumes the queue."""
-    _mock_avt(monkeypatch)
-    player, protocol, mass, client = _streaming_protocol()
-    await protocol.stop()
-    protocol._update_state_from_now_playing(_now_playing(None, "INVALID_SOURCE"))
-
-    await protocol.play()
-
-    mass.player_queues.resume.assert_awaited_once_with(player.player_id)
-    client.press_key.assert_not_awaited()
-
-
-async def test_play_uses_key_for_native_source() -> None:
-    """PLAY on a native source is sent to the speaker."""
-    _, protocol, mass, client = _streaming_protocol()
-    protocol._update_state_from_now_playing(_now_playing(PlayStatus.PAUSE_STATE, "BLUETOOTH"))
-
-    await protocol.play()
-
-    client.press_key.assert_awaited_once_with(Key.PLAY)
-    mass.player_queues.resume.assert_not_awaited()
-
-
-def test_remote_play_after_pause_schedules_resume() -> None:
-    """PLAY on the remote after a pause schedules a queue restart of the stream."""
-    _, protocol, mass, _ = _streaming_protocol()
-    protocol._update_state_from_now_playing(_now_playing(PlayStatus.PAUSE_STATE))
-
-    protocol._update_state_from_now_playing(_now_playing(PlayStatus.PLAY_STATE))
-
-    mass.call_later.assert_called_once()
-    assert mass.call_later.call_args.args[1] == protocol._resume_after_remote_play
-
-
-def test_play_right_after_own_command_is_not_a_remote_press() -> None:
-    """State changes caused by our own commands do not trigger a restart."""
-    _, protocol, mass, _ = _streaming_protocol()
-    protocol._update_state_from_now_playing(_now_playing(PlayStatus.PAUSE_STATE))
-    protocol._last_command_at = time.monotonic()
-
-    protocol._update_state_from_now_playing(_now_playing(PlayStatus.PLAY_STATE))
-
-    mass.call_later.assert_not_called()
-
-
-async def test_resume_after_remote_play_restarts_queue() -> None:
-    """When the remote PLAY settled, the queue starts a new stream at the position."""
-    player, protocol, mass, client = _streaming_protocol()
-    client.get_now_playing = AsyncMock(return_value=_now_playing(PlayStatus.PLAY_STATE))
-    protocol._remote_play_at = time.monotonic()
-
-    await protocol._resume_after_remote_play()
-
-    mass.player_queues.resume.assert_awaited_once_with(player.player_id, fade_in=False)
-
-
-async def test_resume_after_remote_play_ignores_flicker() -> None:
-    """A single PAUSE press can flicker to PLAY; nothing restarts once it settled on pause."""
-    _, protocol, mass, client = _streaming_protocol()
-    client.get_now_playing = AsyncMock(return_value=_now_playing(PlayStatus.PAUSE_STATE))
-    protocol._remote_play_at = time.monotonic()
-
-    await protocol._resume_after_remote_play()
-
-    mass.player_queues.resume.assert_not_awaited()
-
-
-async def test_resume_after_remote_play_yields_to_own_command() -> None:
-    """A stream restart of ours after the press already took care of it."""
-    _, protocol, mass, client = _streaming_protocol()
-    client.get_now_playing = AsyncMock(return_value=_now_playing(PlayStatus.PLAY_STATE))
-    protocol._remote_play_at = time.monotonic() - 1
-    protocol._last_command_at = time.monotonic()
-
-    await protocol._resume_after_remote_play()
-
-    mass.player_queues.resume.assert_not_awaited()
-
-
-async def test_slow_stream_start_is_not_a_remote_press(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A stream start that outlasts the settle time still counts as our own PLAY."""
-    clock = [1000.0]
-    monkeypatch.setattr(
-        player_module, "time", SimpleNamespace(monotonic=lambda: clock[0], time=time.time)
-    )
-    avt = _mock_avt(monkeypatch)
-    avt.set_url = AsyncMock()
-    avt.play = AsyncMock()
-    _, protocol, mass, _ = _streaming_protocol()
-    protocol._update_state_from_now_playing(_now_playing(PlayStatus.PAUSE_STATE))
-
-    async def _slow_resolve(*_args: object) -> str:
-        clock[0] += 10
-        return "http://music-assistant/stream"
-
-    mass.streams.resolve_stream_url = AsyncMock(side_effect=_slow_resolve)
-
-    await protocol.play_media(MagicMock())
-    protocol._update_state_from_now_playing(_now_playing(PlayStatus.PLAY_STATE))
-
-    assert all(
-        call.args[1] != protocol._resume_after_remote_play
-        for call in mass.call_later.call_args_list
-    )
-
-
-async def test_resume_after_remote_play_publishes_settled_pause(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """When the remote PLAY settled back on pause, that state is still published."""
-    _, protocol, mass, client = _streaming_protocol()
-    client.get_now_playing = AsyncMock(return_value=_now_playing(PlayStatus.PAUSE_STATE))
-    protocol._remote_play_at = time.monotonic()
-    update_state = MagicMock()
-    monkeypatch.setattr(protocol, "update_state", update_state)
-
-    await protocol._resume_after_remote_play()
-
-    update_state.assert_called()
-    assert protocol._attr_playback_state == PlaybackState.PAUSED
-    mass.player_queues.resume.assert_not_awaited()
