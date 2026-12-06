@@ -3892,8 +3892,8 @@ class StreamsAudio:
             self.logger.warning("seeking is not possible on duration-less streams!")
             seek_position = 0
 
-        if streamdetails.media_type in (MediaType.RADIO, MediaType.AUDIO_SOURCE):
-            # radio stations and live audio sources hand over their audio at playback pace
+        if streamdetails.media_type == MediaType.RADIO:
+            # radio stations hand over their audio at playback pace
             streamdetails.is_realtime = True
 
         # set queue_id on the streamdetails so we know what is being streamed

@@ -2495,11 +2495,10 @@ class StreamsController(CoreController):
             if queue_item.media_type != MediaType.TRACK
             else DLNA_CONTENT_FEATURES
         )
-        # a radio or live item carries its titles in the stream for a player that shows them
+        # a radio item carries its titles in the stream for a player that shows them
         icy = (
             self._icy_framing(request, lambda: queue_item, full=False)
-            if player.shows_stream_titles
-            and queue_item.media_type in (MediaType.RADIO, MediaType.AUDIO_SOURCE)
+            if player.shows_stream_titles and queue_item.media_type == MediaType.RADIO
             else None
         )
         headers = {
@@ -2610,9 +2609,9 @@ class StreamsController(CoreController):
         if (
             first_chunk_received
             and not stream_completed
-            and queue_item.media_type in (MediaType.RADIO, MediaType.AUDIO_SOURCE)
+            and queue_item.media_type == MediaType.RADIO
         ):
-            # a radio or live item never ends by itself
+            # a radio item never ends by itself
             self._watch_lost_stream(request, pq_data, session_id, player, queue_item.queue_item_id)
         if stream_completed and first_chunk_received and not queue_item.streamdetails.stream_error:
             self._mark_served_to_end(queue_id, session_id, queue_item_id)
@@ -3389,7 +3388,7 @@ class StreamsController(CoreController):
                 STREAM_HEAD_START[profile],
                 lambda: queue_data.session_id == session_id,
                 self.logger,
-                window=queue_item.media_type in (MediaType.RADIO, MediaType.AUDIO_SOURCE),
+                window=queue_item.media_type == MediaType.RADIO,
             )
             self._live_hls_streams.add(url_player_id, key, live)
             self._update_audio_processing_context(
@@ -4894,7 +4893,7 @@ class _ItemStreamPlan:
     pcm_format: AudioFormat
     output_format: AudioFormat
     headers: dict[str, str]
-    # frames the titles into the stream, for a radio or live item on a player that shows them
+    # frames the titles into the stream, for a radio item on a player that shows them
     icy: _IcyFraming | None
 
     @property

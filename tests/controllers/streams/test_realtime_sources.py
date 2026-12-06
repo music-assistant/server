@@ -21,7 +21,6 @@ from music_assistant_models.enums import (
 from music_assistant_models.errors import AudioError, QueueEmpty
 from music_assistant_models.media_items import (
     AudioFormat,
-    AudioSource,
     ProviderMapping,
     Radio,
     Track,
@@ -2388,14 +2387,13 @@ async def test_single_item_handler_ends_a_failed_stream_instead_of_raising(
     ("media_item_cls", "media_type", "expected_is_realtime"),
     [
         pytest.param(Radio, MediaType.RADIO, True, id="radio"),
-        pytest.param(AudioSource, MediaType.AUDIO_SOURCE, True, id="audio_source"),
         pytest.param(Track, MediaType.TRACK, False, id="track"),
     ],
 )
 async def test_get_stream_details_sets_is_realtime_by_media_type(
     media_item_cls: type, media_type: MediaType, expected_is_realtime: bool
 ) -> None:
-    """RADIO and AUDIO_SOURCE streams are marked realtime; a TRACK's flag is left alone."""
+    """RADIO streams are marked realtime; a TRACK's flag is left alone."""
     provider_streamdetails = StreamDetails(
         provider="test--1",
         item_id="item-1",
