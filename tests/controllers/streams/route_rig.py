@@ -1,8 +1,9 @@
 """
 The rigs for tests of the stream routes, and the helpers and constants they share.
 
-Each rig is a mocked streams controller with the real controller methods of a route bound onto
-it, so a request runs the route code for real against a player and audio the test controls.
+Each rig is a real streams controller, built without its set-up, with a mock on the few methods
+`ROUTE_STUBS` names, so a request runs the route code for real against a player and audio the
+test controls.
 """
 
 from __future__ import annotations

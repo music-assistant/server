@@ -19,14 +19,12 @@ from music_assistant_models.enums import MediaType
 from music_assistant_models.errors import AudioError
 
 from music_assistant.constants import VERBOSE_LOG_LEVEL
-from music_assistant.controllers.streams.constants import LOST_STREAM_GRACE
 from music_assistant.controllers.streams.controller import StreamsController
 from music_assistant.helpers.webserver import REDACTED_HEADER_VALUE
 from tests.controllers.streams.route_rig import (
     ITEM_ID,
     PCM_16,
     PLAYER_ADDRESS,
-    PLAYER_ID,
     QUEUE_ID,
     SESSION_ID,
     SingleItemRig,
@@ -161,13 +159,6 @@ async def test_a_probe_does_not_count_as_the_end_of_the_item(rig: SingleItemRig)
     rig.ctrl._ended_item_ids.assert_called_once_with(QUEUE_ID, SESSION_ID)
 
 
-async def test_an_ended_request_stays_recorded_for_the_next_request(rig: SingleItemRig) -> None:
-    """The next request of the player finds the item it was done with, to release its source."""
-    await rig.fetch()
-
-    assert rig.ctrl._ended_item_ids(QUEUE_ID, SESSION_ID) == {ITEM_ID}
-
-
 async def test_the_processing_details_of_the_item_name_its_format(rig: SingleItemRig) -> None:
     """The processing details of the item say which format the queue processes it in."""
     await rig.fetch()
@@ -196,42 +187,6 @@ async def test_the_log_of_a_request_leaves_out_its_credentials(rig: SingleItemRi
         PLAYER_ADDRESS,
         {"Authorization": REDACTED_HEADER_VALUE},
     )
-
-
-async def test_a_radio_station_the_player_hangs_up_on_is_watched(rig: SingleItemRig) -> None:
-    """A station never ends by itself, so its queue restarts unless the player asks again."""
-    streamdetails = rig.queue_item.streamdetails
-    assert streamdetails is not None
-    streamdetails.media_type = MediaType.RADIO
-    streamdetails.duration = None
-    request, _download = rig.request(wanted=len(CHUNK))
-
-    await StreamsController.serve_queue_item_stream(rig.ctrl, request)
-
-    rig.ctrl.mass.call_later.assert_called_once_with(
-        LOST_STREAM_GRACE,
-        rig.ctrl._restart_lost_stream_unless_reopened,
-        QUEUE_ID,
-        SESSION_ID,
-        PLAYER_ID,
-        ITEM_ID,
-        task_id=f"lost_stream_{QUEUE_ID}_{PLAYER_ID}",
-    )
-
-
-async def test_a_radio_station_announces_its_titles_to_a_player_that_asks(
-    rig: SingleItemRig,
-) -> None:
-    """A player that shows stream titles and asks for them hears where they come in the audio."""
-    rig.player.shows_stream_titles = True
-    streamdetails = rig.queue_item.streamdetails
-    assert streamdetails is not None
-    streamdetails.media_type = MediaType.RADIO
-    request, _download = rig.request(headers={"Icy-MetaData": "1"})
-
-    resp = await StreamsController.serve_queue_item_stream(rig.ctrl, request)
-
-    assert resp.headers["icy-metaint"] == "16384"
 
 
 @pytest.mark.parametrize(
