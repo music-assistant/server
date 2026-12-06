@@ -1,9 +1,9 @@
 """
 Source resolution for the WiiM provider.
 
-The device plays two kinds of media Music Assistant only mirrors: a stream of Music Assistant
-itself, and a session another app started on the device (Tidal Connect, Spotify Connect, AirPlay,
-a DLNA push). The player status the SDK already polls says which of the two it is: the media URL
+The device plays two kinds of media: a stream of Music Assistant itself, and a session another
+app started on the device (Tidal Connect, Spotify Connect, AirPlay, a DLNA push), which Music
+Assistant only mirrors. The player status the SDK already polls says which of the two it is: the media URL
 the device loaded, and the vendor of the app behind a session it runs itself.
 """
 
@@ -35,7 +35,6 @@ VENDOR_TO_SOURCE_ID: dict[str, str] = {
 
 # Fallback when the device reports no vendor: match the stream URL against the service hosts.
 HOST_FRAGMENTS_TO_SOURCE_ID: tuple[tuple[str, str], ...] = (
-    ("resources.tidal.com", "tidal"),
     ("tidal.com", "tidal"),
     ("qobuz.com", "qobuz"),
     ("amazon.com", "amazon"),
@@ -45,9 +44,6 @@ HOST_FRAGMENTS_TO_SOURCE_ID: tuple[tuple[str, str], ...] = (
     ("youtube.com", "youtube"),
     ("soundcloud.com", "soundcloud"),
 )
-
-# Hosts of the Music Assistant server itself; a stream URL on one of these is our own playback.
-DEFAULT_OWN_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
 
 def input_source_for_play_mode(play_mode: str | None) -> str | None:
