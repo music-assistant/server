@@ -1234,7 +1234,7 @@ class StreamsController(CoreController):
         self._live_hls_streams.release(queue_id, current_session_id)
 
     @_log_not_found
-    async def serve_queue_item_stream(self, request: web.Request) -> web.StreamResponse:  # noqa: C901, PLR0912, PLR0915
+    async def serve_queue_item_stream(self, request: web.Request) -> web.StreamResponse:  # noqa: PLR0915
         """Stream single queueitem audio to a player."""
         self._log_request(request)
         # what a stream request asks of a provider is playback
@@ -1412,31 +1412,7 @@ class StreamsController(CoreController):
             )
             return resp
         finally:
-            if end_item_claim is not None:
-                end_item_claim()
-            # read while this request is still registered: only what the player asked for
-            # after it tells whether the player moved on from this track
-            newer_item_ids = self._requested_item_ids(queue_id, session_id, after=stream_entry)
-            if entries := self._open_item_streams.get(queue_id):
-                with suppress(ValueError):
-                    entries.remove(stream_entry)
-                if not entries:
-                    del self._open_item_streams[queue_id]
-            if request.method == "GET" and pq_data.session_id == session_id:
-                # a request for another track that only comes in later is not open yet to
-                # count as newer here, so it finds this one in the record instead
-                self._ended_item_ids(queue_id, session_id).add(queue_item_id)
-                if newer_item_ids and queue_item_id not in self._requested_item_ids(
-                    queue_id, session_id
-                ):
-                    # the player asked for another track after this one and nothing streams
-                    # this one any more: if its source still fills, the player gave up on it
-                    # and the newer request may wait for its stream slot. Released in the
-                    # background, so a failing release cannot skip the source teardown below
-                    self.mass.create_task(
-                        self.mass.player_queues.release_failed_item_source(queue_id, queue_item_id),
-                        task_name=f"release_dropped_item_source_{queue_id}",
-                    )
+            self._end_item_request(request, pq_data, queue_item_id, stream_entry, end_item_claim)
             # Paired with on_source_selected — fires regardless of how streaming
             # ended (normal completion, client disconnect, exception). Lets
             # NAMED_PIPE plugins release ownership without depending on an
@@ -2691,6 +2667,51 @@ class StreamsController(CoreController):
             headers=headers,
             icy=icy,
         )
+
+    def _end_item_request(
+        self,
+        request: web.Request,
+        pq_data: PlayerQueueData,
+        queue_item_id: str,
+        stream_entry: tuple[str, web.Request],
+        end_item_claim: Callable[[], None] | None,
+    ) -> None:
+        """
+        Let go of what an ended request for a queue item held, and record that it ended.
+
+        :param request: The request of the player.
+        :param pq_data: The record of the queue, which tells whether its session still plays.
+        :param queue_item_id: The queue item the request asked for.
+        :param stream_entry: The registration of the request among the open ones.
+        :param end_item_claim: Ends the claim of the request on the item, if it holds one.
+        """
+        queue_id = request.match_info["queue_id"]
+        session_id = request.match_info["session_id"]
+        if end_item_claim is not None:
+            end_item_claim()
+        # read while this request is still registered: only what the player asked for
+        # after it tells whether the player moved on from this track
+        newer_item_ids = self._requested_item_ids(queue_id, session_id, after=stream_entry)
+        if entries := self._open_item_streams.get(queue_id):
+            with suppress(ValueError):
+                entries.remove(stream_entry)
+            if not entries:
+                del self._open_item_streams[queue_id]
+        if request.method == "GET" and pq_data.session_id == session_id:
+            # a request for another track that only comes in later is not open yet to
+            # count as newer here, so it finds this one in the record instead
+            self._ended_item_ids(queue_id, session_id).add(queue_item_id)
+            if newer_item_ids and queue_item_id not in self._requested_item_ids(
+                queue_id, session_id
+            ):
+                # the player asked for another track after this one and nothing streams
+                # this one any more: if its source still fills, the player gave up on it
+                # and the newer request may wait for its stream slot. Released in the
+                # background, so a failing release cannot skip the source teardown below
+                self.mass.create_task(
+                    self.mass.player_queues.release_failed_item_source(queue_id, queue_item_id),
+                    task_name=f"release_dropped_item_source_{queue_id}",
+                )
 
     async def _stream_item(
         self,
