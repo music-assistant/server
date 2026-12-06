@@ -5435,9 +5435,9 @@ class StreamsAudio:
 
         :param queue_track: The upcoming queue item.
         """
-        # live audio (radio, plugin or audio source) cannot be flowed; let the
+        # live audio (radio or plugin) cannot be flowed; let the
         # queue controller fall back to single-item streaming for this item
-        if queue_track.media_type in (MediaType.RADIO, MediaType.AUDIO_SOURCE):
+        if queue_track.media_type == MediaType.RADIO:
             self.logger.info(
                 "Live media item %s (%s, %s) encountered in flow stream "
                 "- breaking out to single item stream",

@@ -1774,7 +1774,7 @@ class StreamsController(CoreController):
             queue = self.mass.player_queues.get(queue_id)
             queue_session_id = media.queue_session_id
             flow_mode = protocol_player is not None and protocol_player.flow_mode
-            if media.media_type in (MediaType.RADIO, MediaType.AUDIO_SOURCE):
+            if media.media_type == MediaType.RADIO:
                 # flow_mode for live/infinite streams is pointless
                 flow_mode = False
             if flow_mode:
