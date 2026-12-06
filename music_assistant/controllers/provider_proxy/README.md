@@ -96,7 +96,7 @@ A request that carries them as its own middlewares (a request's `middlewares=` r
 
 The pacing cannot move into the middleware of the shared sessions. aiohttp starts a request's timeout before it runs the middlewares, so a slot taken there would be waited for within the caller's timeout, and a throttler that refuses from within the request would look like the provider's own rate limit to the retry helper.
 
-While the proxy is active, Spotify's shared client makes the try for user actions and playback. Its background work keeps its slot, so it never spends the budget faster than its pace, and a used-up budget never holds back the user's requests because of it.
+While the proxy is active, Spotify's shared client makes the try for user actions and playback. Its background work keeps its slot, so it never spends the budget faster than its pace, and a used-up budget never holds back the user's requests because of it. RadioBrowser makes no such try: the `radios` library sends its requests itself, so each of its lookups waits for its slot, also one the proxy answers from its cache.
 
 ## The aggregate of an item
 
