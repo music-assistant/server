@@ -946,6 +946,13 @@ async def flac_rig() -> AsyncGenerator[_Rig]:
     await rig.close()
 
 
+@pytest.fixture
+def pinned_time_of_day() -> Any:
+    """Stop the time of day, by which a playing client and its track count their position on."""
+    with patch("time.time", return_value=time.time()):
+        yield
+
+
 @pytest.fixture(autouse=True)
 def _timing() -> Any:
     """
@@ -4582,6 +4589,7 @@ async def _reported_position(cli: SlimProtoCLI, client: SlimClient) -> tuple[int
     return answer["_time"], status.get("time")
 
 
+@pytest.mark.usefixtures("pinned_time_of_day")
 async def test_the_players_of_a_group_report_its_position_in_the_track() -> None:
     """
     A player reports the position Music Assistant shows, whenever its stream started.
@@ -4614,6 +4622,7 @@ async def test_the_players_of_a_group_report_its_position_in_the_track() -> None
             await rig.close()
 
 
+@pytest.mark.usefixtures("pinned_time_of_day")
 async def test_a_player_reports_its_position_in_the_next_track_of_its_stream(rig: _Rig) -> None:
     """The stream of the bridge plays on into the next track: the position is in that track."""
     reader, client = _cli_client(rig, PLAYER_ID)
@@ -4670,6 +4679,7 @@ async def test_a_player_of_a_stopped_group_reports_where_the_group_stopped(rig: 
         pytest.param("nothing", (100, None), id="nothing, out of the group it stopped with"),
     ],
 )
+@pytest.mark.usefixtures("pinned_time_of_day")
 async def test_a_player_reports_its_own_elapsed_time_without_a_track_of_its_bridge(
     rig: _Rig, plays: str, reported: tuple[int, int | None]
 ) -> None:
