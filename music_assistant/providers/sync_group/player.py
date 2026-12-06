@@ -2282,9 +2282,9 @@ class SyncGroupPlayer(PlayerProtocol):
 
         :param leader: The group's live sync leader.
         """
-        # a leader that switched to a source of its own (e.g. a soundbar to its TV input) has
+        # a leader that switched to an input of its own (e.g. a soundbar to its TV input) has
         # left the group's playback, so the members its device let go stay out
-        if any(source.id == self.active_source for source in self.source_list):
+        if any(source.is_input and source.id == self.active_source for source in self.source_list):
             return []
         grouped = set(leader.group_members)
         group_player_id = self._group_player.player_id

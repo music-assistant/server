@@ -986,7 +986,7 @@ async def test_a_fixed_group_leaves_out_a_member_while_its_leader_plays_an_input
     office_id = _player_id(scenario, office)
     kitchen.supported_features.add(PlayerFeature.SELECT_SOURCE)
     await scenario.report(
-        kitchen, source_list=[PlayerSource(id="tv", name="TV")], active_source="tv"
+        kitchen, source_list=[PlayerSource(id="tv", name="TV", is_input=True)], active_source="tv"
     )
 
     await scenario.advance(30)
@@ -996,6 +996,28 @@ async def test_a_fixed_group_leaves_out_a_member_while_its_leader_plays_an_input
     await scenario.play(group_id)
     await scenario.idle()
     assert _state(scenario, office_id).synced_to == _player_id(scenario, kitchen)
+    await _stop(scenario, group_id)
+
+
+async def test_a_fixed_group_takes_back_a_member_while_its_leader_reports_a_passive_source(
+    scenario: Scenario,
+) -> None:
+    """
+    A member is taken back while the leader names one of its passive sources.
+
+    For example, a WiiM leader reports an unknown source while it plays the group's stream.
+    """
+    kitchen, office, group_id = await _fixed_group_without_a_member(scenario)
+    kitchen.supported_features.add(PlayerFeature.SELECT_SOURCE)
+    await scenario.report(
+        kitchen,
+        source_list=[PlayerSource(id="unknown", name="Unknown", passive=True)],
+        active_source="unknown",
+    )
+
+    await scenario.advance(30)
+
+    assert _state(scenario, _player_id(scenario, office)).synced_to == _player_id(scenario, kitchen)
     await _stop(scenario, group_id)
 
 
