@@ -11,15 +11,20 @@ from __future__ import annotations
 
 from contextlib import aclosing
 from typing import TYPE_CHECKING, Any
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import ANY, AsyncMock, MagicMock, patch
 
 import pytest
+from music_assistant_models.audio_processing import AudioQueueProcessing
 from music_assistant_models.enums import MediaType
 from music_assistant_models.errors import AudioError
 
+from music_assistant.constants import VERBOSE_LOG_LEVEL
 from music_assistant.controllers.streams.controller import StreamsController
+from music_assistant.helpers.webserver import REDACTED_HEADER_VALUE
 from tests.controllers.streams.route_rig import (
     ITEM_ID,
+    PCM_16,
+    PLAYER_ADDRESS,
     QUEUE_ID,
     SESSION_ID,
     SingleItemRig,
@@ -152,6 +157,36 @@ async def test_a_probe_does_not_count_as_the_end_of_the_item(rig: SingleItemRig)
 
     await rig.fetch()
     rig.ctrl._ended_item_ids.assert_called_once_with(QUEUE_ID, SESSION_ID)
+
+
+async def test_the_processing_details_of_the_item_name_its_format(rig: SingleItemRig) -> None:
+    """The processing details of the item say which format the queue processes it in."""
+    await rig.fetch()
+
+    rig.ctrl.audio_processing.update_item_context.assert_called_once_with(
+        queue_id=QUEUE_ID,
+        session_id=SESSION_ID,
+        queue_item_id=ITEM_ID,
+        queue_processing=AudioQueueProcessing(pcm_format=PCM_16),
+        alters_audio=False,
+    )
+
+
+async def test_the_log_of_a_request_leaves_out_its_credentials(rig: SingleItemRig) -> None:
+    """A request is logged with its headers, apart from the credentials it carries."""
+    rig.ctrl.logger.isEnabledFor.side_effect = lambda level: level == VERBOSE_LOG_LEVEL
+    request, _download = rig.request(headers={"Authorization": "Bearer secret-token"})
+
+    await StreamsController.serve_queue_item_stream(rig.ctrl, request)
+
+    rig.ctrl.logger.log.assert_any_call(
+        VERBOSE_LOG_LEVEL,
+        ANY,
+        "GET",
+        request.path,
+        PLAYER_ADDRESS,
+        {"Authorization": REDACTED_HEADER_VALUE},
+    )
 
 
 @pytest.mark.parametrize(

@@ -1,8 +1,9 @@
 """
 The rigs for tests of the stream routes, and the helpers and constants they share.
 
-Each rig is a mocked streams controller with the real controller methods of a route bound onto
-it, so a request runs the route code for real against a player and audio the test controls.
+Each rig is a real streams controller, built without its set-up, with a mock on the few methods
+`ROUTE_STUBS` names, so a request runs the route code for real against a player and audio the
+test controls.
 """
 
 from __future__ import annotations
@@ -79,16 +80,10 @@ ROUTE_STUBS = {
     "get_crossfade_mode": "the rig sets the crossfade of the queue",
     "_requested_item_ids": "the rig lets no other request hold the item",
     "_mark_served_to_end": "a spy on purpose: tests check which items were served to their end",
-    "_ended_item_ids": "not exercised by these tests yet",
-    "_update_audio_processing_context": "not exercised by these tests yet",
-    "_log_request": "not exercised by these tests yet",
-    "_watch_lost_stream": "not exercised by these tests yet",
-    "_icy_framing": "not exercised by these tests yet",
     "_get_flow_start_item": "the live HLS tests set the item a flow starts at",
     "flow_stream_blends_items": "the live HLS tests set whether a flow blends its items",
     "_resolve_audio_source_request": "the live HLS tests set the source a request names",
 }
-CROSSFADE_STUBS = {**ROUTE_STUBS, "_log_cut_off": "not exercised by these tests yet"}
 
 
 FLAC_16 = AudioFormat(content_type=ContentType.FLAC, sample_rate=44100, bit_depth=16)
@@ -325,6 +320,14 @@ class SingleItemRig:
         ctrl._base_url = BASE_URL
         ctrl._open_item_streams = {}
         ctrl._ended_item_streams = {}
+        # a spy on the real method: tests check which requests record that their item ended
+        ctrl._ended_item_ids = MagicMock(wraps=ctrl._ended_item_ids)
+        # a spy on the real method: tests check the processing details the route stores
+        ctrl._update_audio_processing_context = MagicMock(
+            wraps=ctrl._update_audio_processing_context
+        )
+        ctrl.audio_processing = MagicMock()
+        ctrl._audio_analysis = MagicMock()
         ctrl._active_output_streams = 0
         ctrl._requested_item_ids.return_value = set()
         ctrl._release_abandoned_item_sources = AsyncMock()
@@ -334,6 +337,7 @@ class SingleItemRig:
         ctrl.get_crossfade_mode.return_value = CrossfadeMode.DISABLED
         ctrl.mass.player_queues.get.return_value = self.queue_data.queue
         ctrl.mass.player_queues.queue_data.return_value = self.queue_data
+        ctrl.mass.player_queues.queue_data_or_none.return_value = self.queue_data
         ctrl.mass.player_queues.get_item.return_value = self.queue_item
         ctrl.mass.players.get_output_protocol.return_value = self.player
         ctrl.mass.config.get_raw_core_config_value.return_value = 8
@@ -381,6 +385,7 @@ class SingleItemRig:
         wanted: int | None = None,
         stall_at: int | None = None,
         address: str = PLAYER_ADDRESS,
+        headers: Mapping[str, str] | None = None,
     ) -> tuple[web.Request, Download]:
         """
         Build a request of the player for the track.
@@ -390,12 +395,14 @@ class SingleItemRig:
         :param wanted: The bytes after which the player hangs up, None for all it gets.
         :param stall_at: The bytes after which the player stops reading for a while.
         :param address: The address the request comes from.
+        :param headers: Other headers of the request.
         """
         download = Download(wanted, stall_at, address)
+        headers = {**(headers or {}), **({"Range": byte_range} if byte_range else {})}
         request = make_mocked_request(
             method,
             f"/single/{SESSION_ID}/{QUEUE_ID}/{ITEM_ID}/{PLAYER_ID}.{self.fmt}",
-            headers={"Range": byte_range} if byte_range else None,
+            headers=headers or None,
             match_info={
                 "session_id": SESSION_ID,
                 "queue_id": QUEUE_ID,
@@ -559,6 +566,7 @@ class CrossfadeQueueRig:
         mass = self.mass = MagicMock()
         mass.player_queues.get.return_value = self.queue_data.queue
         mass.player_queues.queue_data.return_value = self.queue_data
+        mass.player_queues.queue_data_or_none.return_value = self.queue_data
         mass.player_queues.get_item.side_effect = lambda _queue_id, item_id: self.items.get(item_id)
         mass.player_queues.load_next_queue_item = AsyncMock(side_effect=self._load_next)
         mass.player_queues.prepare_next_audio_buffer.return_value = None
@@ -583,7 +591,7 @@ class CrossfadeQueueRig:
         self.mixes = AsyncMock(wraps=audio.smart_fades_mixer.build)
         audio.smart_fades_mixer.build = self.mixes  # type: ignore[method-assign]
 
-        ctrl = self.ctrl = real_streams_controller(mass, audio, CROSSFADE_STUBS)
+        ctrl = self.ctrl = real_streams_controller(mass, audio, ROUTE_STUBS)
         ctrl.logger = MagicMock()
         ctrl._open_item_streams = {}
         ctrl._ended_item_streams = {}
@@ -592,6 +600,7 @@ class CrossfadeQueueRig:
         ctrl._release_abandoned_item_sources = AsyncMock()
         ctrl._file_streams = KeptStreams()
         ctrl._delivery_choices = {}
+        ctrl.audio_processing = MagicMock()
         ctrl.get_crossfade_mode.return_value = crossfade_mode
 
     @property
