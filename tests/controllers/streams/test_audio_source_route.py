@@ -18,7 +18,7 @@ from unittest.mock import AsyncMock, MagicMock, call
 import pytest
 from aiohttp import web
 from music_assistant_models.enums import ContentType, MediaType
-from music_assistant_models.errors import AudioError
+from music_assistant_models.errors import AudioError, MediaNotFoundError
 from music_assistant_models.media_items import AudioFormat, AudioSource
 
 from music_assistant.controllers.players.audio_sources import (
@@ -491,6 +491,52 @@ async def test_a_plugin_refusing_a_pcm_consumer_is_logged_once_as_a_refusal() ->
 
     ctrl.logger.info.assert_called_once_with(
         "AudioSource %s aborted stream for player %s: %s", session.source_id, CONSUMER_ID, refusal
+    )
+    ctrl.mass.players.deselect_source.assert_awaited_once_with(
+        OWNER_ID,
+        provider_instance_id=session.provider_instance_id,
+        source_id=session.source_id,
+        playback_session_id=session.playback_session_id,
+    )
+
+
+@pytest.mark.parametrize(
+    ("consumer", "refusal"),
+    [("pcm", AudioSourceRefusedError), ("http", web.HTTPNotFound)],
+    ids=["pcm", "http"],
+)
+async def test_a_source_its_plugin_reports_gone_is_refused_and_released(
+    consumer: str, refusal: type[Exception]
+) -> None:
+    """
+    A source that is not there is refused, logged once, and taken off the player.
+
+    A renderer drops a 404, where it would retry a server error as transient.
+    """
+    session = _session()
+    ctrl, provider, _player, _store = _controller(session)
+    gone = MediaNotFoundError("source is not connected")
+    provider.on_source_selected = AsyncMock(side_effect=gone)
+
+    if consumer == "pcm":
+        media = PlayerMedia(
+            uri="x://audio_source/main",
+            media_type=MediaType.AUDIO_SOURCE,
+            source_id=OWNER_ID,
+            queue_session_id=session.playback_session_id,
+        )
+        refused = ctrl.open_audio_source_stream(media, CONSUMER_ID)
+    else:
+        refused = ctrl.serve_audio_source_stream(_request(session_id=session.playback_session_id))
+
+    with pytest.raises(refusal):
+        await refused
+
+    ctrl.logger.info.assert_called_once_with(
+        "AudioSource %s is not available for player %s: %s", session.source_id, CONSUMER_ID, gone
+    )
+    _assert_selected_and_released_per_request(
+        provider, session, OWNER_ID if consumer == "http" else CONSUMER_ID, 1
     )
     ctrl.mass.players.deselect_source.assert_awaited_once_with(
         OWNER_ID,
