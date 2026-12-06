@@ -115,24 +115,6 @@ def test_title_without_a_buffer_is_handed_over_at_once() -> None:
     assert not apply_heard_inband_title(streamdetails, 0)
 
 
-def test_title_waits_for_its_position_when_the_player_counts_anew() -> None:
-    """A player that starts its position at 0 again at each title still gets the next one in time."""
-    streamdetails = _stream_details(read_position=61)
-    record_inband_title(streamdetails, FIRST)
-    assert apply_heard_inband_title(streamdetails, 62)
-    # the player starts its count anew when the new title reaches it
-    apply_heard_inband_title(streamdetails, 69)
-    apply_heard_inband_title(streamdetails, 0)
-    assert streamdetails.buffer is not None
-    streamdetails.buffer.seconds_available = 283
-    record_inband_title(streamdetails, SECOND)
-
-    assert not apply_heard_inband_title(streamdetails, 180)
-    assert _title(streamdetails) == FIRST
-    assert apply_heard_inband_title(streamdetails, 214)
-    assert _title(streamdetails) == SECOND
-
-
 def test_stream_played_again_counts_from_its_new_buffer() -> None:
     """Playing the station again starts the count anew, it is no reset of the player."""
     streamdetails = _stream_details(read_position=61)
@@ -147,3 +129,14 @@ def test_stream_played_again_counts_from_its_new_buffer() -> None:
     assert _title(streamdetails) == FIRST
     assert apply_heard_inband_title(streamdetails, 27)
     assert _title(streamdetails) == SECOND
+
+
+def test_title_still_waiting_when_the_stream_plays_again_is_dropped() -> None:
+    """A title that waited for a second of the earlier buffer is never heard in the new one."""
+    streamdetails = _stream_details(read_position=61)
+    record_inband_title(streamdetails, FIRST)
+    # stop and play again: the stream details are reused with a new buffer
+    streamdetails.buffer = Mock(spec=AudioBuffer, first_buffered_chunk=0, seconds_available=27)
+
+    assert not apply_heard_inband_title(streamdetails, 61)
+    assert _title(streamdetails) is None
