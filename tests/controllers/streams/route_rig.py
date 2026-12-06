@@ -79,7 +79,6 @@ ROUTE_STUBS = {
     "get_crossfade_mode": "the rig sets the crossfade of the queue",
     "_requested_item_ids": "the rig lets no other request hold the item",
     "_mark_served_to_end": "a spy on purpose: tests check which items were served to their end",
-    "_log_request": "not exercised by these tests yet",
     "_watch_lost_stream": "not exercised by these tests yet",
     "_icy_framing": "not exercised by these tests yet",
     "_get_flow_start_item": "the live HLS tests set the item a flow starts at",
@@ -387,6 +386,7 @@ class SingleItemRig:
         wanted: int | None = None,
         stall_at: int | None = None,
         address: str = PLAYER_ADDRESS,
+        headers: Mapping[str, str] | None = None,
     ) -> tuple[web.Request, Download]:
         """
         Build a request of the player for the track.
@@ -396,12 +396,14 @@ class SingleItemRig:
         :param wanted: The bytes after which the player hangs up, None for all it gets.
         :param stall_at: The bytes after which the player stops reading for a while.
         :param address: The address the request comes from.
+        :param headers: Other headers of the request.
         """
         download = Download(wanted, stall_at, address)
+        headers = {**(headers or {}), **({"Range": byte_range} if byte_range else {})}
         request = make_mocked_request(
             method,
             f"/single/{SESSION_ID}/{QUEUE_ID}/{ITEM_ID}/{PLAYER_ID}.{self.fmt}",
-            headers={"Range": byte_range} if byte_range else None,
+            headers=headers or None,
             match_info={
                 "session_id": SESSION_ID,
                 "queue_id": QUEUE_ID,
