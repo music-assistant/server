@@ -177,6 +177,27 @@ async def test_background_request_takes_its_slot(spotify: Rig) -> None:
     assert len(rig.proxy.requests) == 1
 
 
+async def test_switched_off_proxy_makes_no_try(
+    spotify: Rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """While the proxy is switched off, a user request takes its slot without a try."""
+    rig = spotify
+    _switch_off(rig, monkeypatch)
+    tries: list[ClientRequest] = []
+
+    async def _record_try(req: ClientRequest, _handler: ClientHandlerType) -> ClientResponse:
+        tries.append(req)
+        raise ProxyUnavailableError("inactive")
+
+    monkeypatch.setattr(rig.controller, "_proxy_only", _record_try)
+    throttler = RecordingThrottler(rate_limit=100, period=1)
+    session = _make_session(rig, shared_app=True, throttler=throttler)
+    with request_priority(RequestPriority.NORMAL):
+        assert await session.get("artists/abc") == DIRECT_BODY
+    assert tries == []
+    assert throttler.slots == 1
+
+
 async def test_fallback_waits_for_its_slot(spotify: Rig) -> None:
     """A user request the proxy cannot answer goes directly only once it holds a slot."""
     rig = spotify
