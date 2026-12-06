@@ -14,12 +14,14 @@ from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from music_assistant_models.audio_processing import AudioQueueProcessing
 from music_assistant_models.enums import MediaType
 from music_assistant_models.errors import AudioError
 
 from music_assistant.controllers.streams.controller import StreamsController
 from tests.controllers.streams.route_rig import (
     ITEM_ID,
+    PCM_16,
     QUEUE_ID,
     SESSION_ID,
     SingleItemRig,
@@ -159,6 +161,19 @@ async def test_an_ended_request_stays_recorded_for_the_next_request(rig: SingleI
     await rig.fetch()
 
     assert rig.ctrl._ended_item_ids(QUEUE_ID, SESSION_ID) == {ITEM_ID}
+
+
+async def test_the_processing_details_of_the_item_name_its_format(rig: SingleItemRig) -> None:
+    """The processing details of the item say which format the queue processes it in."""
+    await rig.fetch()
+
+    rig.ctrl.audio_processing.update_item_context.assert_called_once_with(
+        queue_id=QUEUE_ID,
+        session_id=SESSION_ID,
+        queue_item_id=ITEM_ID,
+        queue_processing=AudioQueueProcessing(pcm_format=PCM_16),
+        alters_audio=False,
+    )
 
 
 @pytest.mark.parametrize(
