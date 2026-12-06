@@ -3,7 +3,8 @@ Tests for the stream without a length that the flow stream of a queue goes out a
 
 While it is written the response counts among the open streams of its queue, so a session that
 moves on can abort it. A request whose session moved on while its stream was set up ends without
-audio. The audio overlay of the queue rides on the flow stream.
+audio. An encode that fails while the stream is written ends the response, and the queue restarts
+where it plays. The audio overlay of the queue rides on the flow stream.
 """
 
 from __future__ import annotations
@@ -12,6 +13,7 @@ from typing import TYPE_CHECKING, Any
 from unittest.mock import ANY, AsyncMock, MagicMock
 
 import pytest
+from music_assistant_models.errors import AudioError
 
 from music_assistant.controllers.streams import controller as controller_mod
 from tests.controllers.streams.route_rig import (
@@ -77,6 +79,32 @@ async def test_a_flow_request_whose_session_moved_on_during_its_setup_streams_no
     assert controller._open_item_streams == {}
     assert controller._active_output_streams == 0
     controller._finish_flow_stream.assert_not_awaited()
+
+
+async def test_a_flow_stream_whose_encode_fails_ends_its_response_and_watches_the_queue(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The failure is logged once, the connection is closed and no lead-out is held."""
+    controller, request, _ = flow_handler_stopping_at_encode(monkeypatch, is_realtime=False)
+    controller.mass.players.get_output_protocol.return_value.requires_content_length = True
+    controller._finish_flow_stream = AsyncMock()
+    controller._watch_lost_stream = MagicMock()
+
+    async def _failing_encode(**_kwargs: Any) -> AsyncGenerator[bytes]:
+        yield b"a" * 1000
+        raise AudioError("Error while feeding audio to FFmpeg") from AudioError("mix failed")
+
+    monkeypatch.setattr(controller_mod, "get_ffmpeg_stream", _failing_encode)
+
+    resp = await controller.serve_queue_flow_stream(request)
+
+    assert resp.force_closed
+    controller.logger.error.assert_called_once()
+    assert str(controller.logger.error.call_args.args[-1]) == "mix failed"
+    controller._watch_lost_stream.assert_called_once()
+    controller._finish_flow_stream.assert_not_awaited()
+    assert controller._open_item_streams == {}
+    assert controller._active_output_streams == 0
 
 
 async def test_the_flow_stream_carries_the_overlay_of_its_queue(
