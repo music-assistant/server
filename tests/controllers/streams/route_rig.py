@@ -36,7 +36,7 @@ from music_assistant.controllers.streams.kept_streams import KeptStreamKey, Kept
 from music_assistant.models.player_protocol import PlayerProtocol
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator
+    from collections.abc import AsyncGenerator, Mapping
 
     from aiohttp import web
 
@@ -66,6 +66,43 @@ JOIN_SECONDS = 16
 # The most two encodes of the same audio differ by when they go from more bits to 16: each
 # adds its own dither. A filter that has not settled at a join differs by fifty times that.
 DITHER = 3
+
+# The names the route rigs leave a mock on their real streams controller, and why. Every other
+# method of the controller is the real one.
+ROUTE_STUBS = {
+    "logger": "a spy on purpose: tests check what the route logs",
+    "get_crossfade_mode": "the rig sets the crossfade of the queue",
+    "_requested_item_ids": "the rig lets no other request hold the item",
+    "_mark_served_to_end": "a spy on purpose: tests check which items were served to their end",
+    "_ended_item_ids": "not exercised by these tests yet",
+    "_update_audio_processing_context": "not exercised by these tests yet",
+    "_log_request": "not exercised by these tests yet",
+    "_watch_lost_stream": "not exercised by these tests yet",
+    "_icy_framing": "not exercised by these tests yet",
+    "_get_flow_start_item": "the live HLS tests set the item a flow starts at",
+    "flow_stream_blends_items": "the live HLS tests set whether a flow blends its items",
+    "_resolve_audio_source_request": "the live HLS tests set the source a request names",
+}
+CROSSFADE_STUBS = {**ROUTE_STUBS, "_log_cut_off": "not exercised by these tests yet"}
+
+
+def real_streams_controller(mass: Any, audio: Any, stubs: Mapping[str, str]) -> Any:
+    """
+    Return a real streams controller, built without its set-up, that leaves some names a mock.
+
+    Every other method is the real one, and an attribute the caller does not set raises
+    AttributeError.
+
+    :param mass: The Music Assistant instance of the controller.
+    :param audio: The audio side of the controller.
+    :param stubs: The names that are a mock, with the reason for each.
+    """
+    ctrl: Any = object.__new__(StreamsController)
+    ctrl.mass = mass
+    ctrl.audio = audio
+    for name in stubs:
+        setattr(ctrl, name, MagicMock())
+    return ctrl
 
 
 def mock_protocol(**attributes: Any) -> MagicMock:
@@ -253,8 +290,8 @@ class SingleItemRig:
         # the pacing arguments of every encode that was started
         self.pacing: list[list[str]] = []
 
-        ctrl = self.ctrl = MagicMock()
-        ctrl.base_url = BASE_URL
+        ctrl = self.ctrl = real_streams_controller(MagicMock(), MagicMock(), ROUTE_STUBS)
+        ctrl._base_url = BASE_URL
         ctrl._open_item_streams = {}
         ctrl._ended_item_streams = {}
         ctrl._active_output_streams = 0
@@ -263,36 +300,6 @@ class SingleItemRig:
         ctrl._file_streams = KeptStreams()
         ctrl._delivery_choices = {}
         ctrl._lossy_sources = {}
-        # bind the real methods: the mocked self would silently swallow them otherwise
-        for name in (
-            "resolve_stream_url",
-            "serves_as_file",
-            "stream_url_serves_as_file",
-            "item_delivery",
-            "_can_deliver",
-            "_can_be_served_in_parts",
-            "_fades_into_next_item",
-            "_plays_again_with_its_mixes",
-            "_fits_in_file",
-            "_delivery_choice",
-            "_settle_delivery",
-            "sent_in_parts",
-            "_source_is_lossy",
-            "_item_codec",
-            "_streams_as_hls",
-            "_goes_out_as_hls",
-            "_item_audio_input",
-            "_select_item_crossfade_mode",
-            "_serve_file",
-            "_declared_length",
-            "_send_file_part",
-            "_encode_file",
-            "_part_audio_input",
-            "_player_encode",
-            "_log_cut_off",
-            "_wait_for_source_length",
-        ):
-            setattr(ctrl, name, MethodType(getattr(StreamsController, name), ctrl))
         ctrl.get_crossfade_mode.return_value = CrossfadeMode.DISABLED
         ctrl.mass.player_queues.get.return_value = self.queue_data.queue
         ctrl.mass.player_queues.queue_data.return_value = self.queue_data
@@ -545,9 +552,7 @@ class CrossfadeQueueRig:
         self.mixes = AsyncMock(wraps=audio.smart_fades_mixer.build)
         audio.smart_fades_mixer.build = self.mixes  # type: ignore[method-assign]
 
-        ctrl = self.ctrl = MagicMock()
-        ctrl.mass = mass
-        ctrl.audio = audio
+        ctrl = self.ctrl = real_streams_controller(mass, audio, CROSSFADE_STUBS)
         ctrl._open_item_streams = {}
         ctrl._ended_item_streams = {}
         ctrl._active_output_streams = 0
@@ -555,30 +560,6 @@ class CrossfadeQueueRig:
         ctrl._release_abandoned_item_sources = AsyncMock()
         ctrl._file_streams = KeptStreams()
         ctrl._delivery_choices = {}
-        # bind the real methods: the mocked self would silently swallow them otherwise
-        for name in (
-            "serves_as_file",
-            "item_delivery",
-            "_can_deliver",
-            "_can_be_served_in_parts",
-            "_fades_into_next_item",
-            "_plays_again_with_its_mixes",
-            "_fits_in_file",
-            "_delivery_choice",
-            "_settle_delivery",
-            "_item_codec",
-            "_streams_as_hls",
-            "_goes_out_as_hls",
-            "_item_audio_input",
-            "_select_item_crossfade_mode",
-            "_serve_file",
-            "_declared_length",
-            "_send_file_part",
-            "_encode_file",
-            "_part_audio_input",
-            "_player_encode",
-        ):
-            setattr(ctrl, name, MethodType(getattr(StreamsController, name), ctrl))
         ctrl.get_crossfade_mode.return_value = crossfade_mode
 
     @property
