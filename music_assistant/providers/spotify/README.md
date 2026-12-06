@@ -6,8 +6,8 @@ flow, stored per instance):
 
 - **`backends/librespot.py`** — the bundled community librespot fork. One
   `librespot --single-track` process per item, yielding the original Ogg Vorbis stream
-  (passthrough). Simple, but relies on reverse-engineered internals: accounts created
-  since December 2024 cannot use it.
+  (passthrough). Simple, but relies on reverse-engineered internals that Spotify is
+  phasing out: only accounts that used such an engine in the past year can still play on it.
 - **`backends/soloist.py`** — Spotify Soloist, Spotify's official headless client. One
   `soloist --single-track` run per item, rendering into a private PulseAudio capture
   sink (`music_assistant/helpers/pulse_capture.py`) whose FIFO is read back slightly
