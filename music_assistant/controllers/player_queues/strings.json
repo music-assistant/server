@@ -221,48 +221,6 @@
         "replace": "Play (and replace queue)"
       }
     },
-    "default_click_action_artist": {
-      "label": "Clicking an artist",
-      "options": {
-        "browse": "Open it",
-        "play": "Play it"
-      }
-    },
-    "default_click_action_album": {
-      "label": "Clicking an album",
-      "options": {
-        "browse": "Open it",
-        "play": "Play it"
-      }
-    },
-    "default_click_action_track": {
-      "label": "Clicking a track",
-      "options": {
-        "browse": "Open it",
-        "play": "Play it"
-      }
-    },
-    "default_click_action_genre": {
-      "label": "Clicking a genre",
-      "options": {
-        "browse": "Open it",
-        "play": "Play it"
-      }
-    },
-    "default_click_action_radio": {
-      "label": "Clicking a radio station",
-      "options": {
-        "browse": "Open it",
-        "play": "Play it"
-      }
-    },
-    "default_click_action_playlist": {
-      "label": "Clicking a playlist",
-      "options": {
-        "browse": "Open it",
-        "play": "Play it"
-      }
-    },
     "default_play_action_album_track": {
       "label": "Playing a track from an album",
       "description": "Choose whether the album continues after the track you picked, or only that track is played.",

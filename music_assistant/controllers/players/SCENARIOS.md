@@ -1877,6 +1877,19 @@ on, on both.
   natively, and a client that sends an announcement.
 - Proven by: `test_announcements.py::test_an_announcement_to_a_leader_plays_on_the_leader_alone`
 
+### GROUP-74 · An announcement to a member of a fixed group lets the group play on without it
+
+Downstairs is a group with a fixed member list, Kitchen, Office and Den, and plays: a sync group led
+by Kitchen, or a universal group. An announcement to Office takes Office out of the playback of
+Downstairs for the clip, while Kitchen and Den play on. Office returns to Downstairs after the clip,
+also when the clip fails. Downstairs plays all along.
+
+- End-to-end: **possible with** three speakers that group on their own protocol and do not announce
+  natively, and a client that sends an announcement.
+- Proven by:
+  - `test_announcements.py::test_an_announcement_to_a_member_of_a_fixed_group_leaves_the_group_playing`
+  - `test_announcements.py::test_a_member_of_a_fixed_group_returns_to_it_after_an_announcement_that_failed`
+
 ### GROUP-35 · A play, a next, a previous or a seek on a group that plays already switches no member on
 
 Downstairs plays on Kitchen and Office: Den's plug refused to switch on when it started, and

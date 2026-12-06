@@ -458,7 +458,7 @@ def throttle_with_retries[ProviderT: _Throttleable, **P, R](
                 self.logger.debug("%s skipped during a rate limit cooldown: %s", func.__name__, e)
                 raise _give_up(e, e.backoff_time) from e
         msg = f"Retries exhausted, failed after {attempts} attempts"
-        if isinstance(last_error, RateLimited):
+        if last_error is not None and is_rate_limit_error(last_error):
             # still rate limited on the last attempt, so the user gets the rate limit message
             raise RetriesExhausted(
                 msg,

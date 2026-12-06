@@ -28,6 +28,8 @@ from music_assistant.providers.vrt_max.parsers import (
     _parse_program_tile,
     _presenters_from_header,
     align_chapters_to_audio,
+    sized_image_url,
+    station_matches_query,
 )
 
 
@@ -364,3 +366,68 @@ def test_align_shifts_chapter_ends_too() -> None:
 
     assert aligned[0].start == pytest.approx(138.8, abs=0.1)
     assert aligned[0].end == pytest.approx(238.8, abs=0.1)
+
+
+# --- finding a station by the names other directories use -----------------------------
+
+
+def test_station_matches_full_brand_name() -> None:
+    """A listener searching the brand in full finds the station we abbreviate."""
+    assert station_matches_query("StuBru Vuurland", "Studio Brussel Vuurland")
+    assert station_matches_query("Studio Brussel", "studio brussel")
+
+
+def test_station_matches_despite_a_broadcaster_prefix() -> None:
+    """Other directories prefix their entries with the broadcaster; that must not block it."""
+    assert station_matches_query("StuBru Vuurland", "VRT Studio Brussel Vuurland")
+    assert station_matches_query("Radio 1", "VRT Radio 1")
+
+
+def test_station_matches_the_abbreviation_of_its_own_name() -> None:
+    """The synonym reaches the station spelled out in full, not only the ones we abbreviate."""
+    assert station_matches_query("Studio Brussel", "stubru")
+    assert station_matches_query("StuBru Vuurland", "stubru vuurland")
+
+
+def test_station_matches_a_half_typed_name() -> None:
+    """Results update while the listener types, so a word is matched from its start."""
+    assert station_matches_query("Klara", "klar")
+    assert station_matches_query("Klara Continuo", "klara cont")
+    assert station_matches_query("Studio Brussel", "stu")
+    assert station_matches_query("StuBru Vuurland", "stu")
+
+
+def test_station_query_of_only_broadcaster_words_falls_back_to_the_name() -> None:
+    """Dropping those words would leave nothing to tell the stations apart."""
+    assert station_matches_query("VRT NWS", "vrt")
+    assert not station_matches_query("Radio 1", "vrt")
+    assert station_matches_query("Radio 1", "radio")
+
+
+def test_station_does_not_match_a_different_station() -> None:
+    """A query naming another station must not drag in unrelated ones."""
+    assert not station_matches_query("StuBru Vuurland", "Studio Brussel UNTZ")
+    assert not station_matches_query("Klara", "MNM Hits")
+
+
+def test_station_match_is_case_and_punctuation_insensitive() -> None:
+    """Directories punctuate station names differently."""
+    assert station_matches_query("StuBru Vuurland", "studio-brussel / vuurland")
+
+
+# --- artwork renditions ---------------------------------------------------------------
+
+
+def test_sized_image_url_rewrites_the_original() -> None:
+    """Hardcoded station logos are originals too, so they go through the same rewrite."""
+    assert (
+        sized_image_url("https://images.vrt.be/orig/2025/06/19/abc.png")
+        == "https://images.vrt.be/w1280hx/2025/06/19/abc.png"
+    )
+
+
+def test_sized_image_url_leaves_other_hosts_alone() -> None:
+    """Logos on VRT's radioplayer host have no rendition service."""
+    url = "https://radioplayer.vrt.be/iframe/img/channelLogos/radio1classics.png"
+
+    assert sized_image_url(url) == url

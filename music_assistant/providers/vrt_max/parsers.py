@@ -233,6 +233,79 @@ def align_chapters_to_audio(
     return shifted
 
 
+# Words that say which broadcaster a station belongs to rather than which station it is.
+# Other directories prefix their entries with them ("VRT Studio Brussel Vuurland"), so a
+# search for such a name has to still reach the station it names.
+_STATION_NOISE_WORDS = frozenset({"vrt", "radio", "fm", "be", "belgie", "belgium"})
+
+# Names the same station is commonly known by, so a listener searching the full name of a
+# brand we abbreviate (or the other way round) still finds it.
+_STATION_SYNONYMS: dict[str, tuple[str, ...]] = {
+    "stubru": ("studio", "brussel"),
+    "nws": ("nieuws", "news"),
+}
+
+
+def station_search_tokens(name: str) -> frozenset[str]:
+    """
+    Return the words a station can be found by, synonyms included.
+
+    :param name: The station's display name.
+    """
+    tokens: set[str] = set()
+    for word in re.split(r"[^0-9a-z]+", name.lower()):
+        if not word:
+            continue
+        tokens.add(word)
+        tokens.update(_STATION_SYNONYMS.get(word, ()))
+    return frozenset(tokens)
+
+
+def station_matches_query(name: str, query: str) -> bool:
+    """
+    Return whether a station name answers a search query.
+
+    :param name: The station's display name.
+    :param query: What the listener (or radio matching) searched for.
+    """
+    wanted = [
+        word
+        for word in re.split(r"[^0-9a-z]+", query.lower())
+        if word and word not in _STATION_NOISE_WORDS
+    ]
+    if not wanted:
+        # nothing but broadcaster words, which every station of ours shares, so the
+        # written name is all there is left to go on
+        return query.strip().lower() in name.lower()
+    tokens = station_search_tokens(name)
+
+    def matches(word: str) -> bool:
+        # a word matches what a station is called or any name it also goes by, so the
+        # abbreviation and the full brand reach each other both ways round. Matching on
+        # the start of a word keeps a half-typed name working while results update as
+        # the listener types.
+        if any(token.startswith(word) for token in tokens):
+            return True
+        synonyms = _STATION_SYNONYMS.get(word)
+        if synonyms is None:
+            return False
+        return all(any(token.startswith(synonym) for token in tokens) for synonym in synonyms)
+
+    return all(matches(word) for word in wanted)
+
+
+def sized_image_url(url: str) -> str:
+    """
+    Return the url of a rendition of a VRT image rather than its original.
+
+    :param url: The image url to rewrite, from the API or from the station table.
+    """
+    # "orig" is the full-resolution original, several times the size of anything the
+    # interface renders, and a browse list asks for them by the screenful. Every url
+    # that becomes artwork goes through here, so no source can bypass the rendition.
+    return _ORIG_RENDITION_RE.sub(r"\1" + IMAGE_RENDITION, url, count=1)
+
+
 def _image_url(image: Any) -> str | None:
     """Extract a usable image URL from an Image object."""
     if not isinstance(image, dict):
@@ -242,11 +315,7 @@ def _image_url(image: Any) -> str | None:
         return None
     # Observed template urls are already fully-qualified 'orig' urls; drop any
     # leftover sizing placeholders defensively.
-    url = re.sub(r"\{[^}]*\}", "", url)
-    # 'orig' is the full-resolution original, several times the size of anything the
-    # interface renders. Asking VRT's image CDN for a rendition instead keeps a browse
-    # list from pulling megabytes of artwork it will only ever show as a thumbnail.
-    return _ORIG_RENDITION_RE.sub(r"\1" + IMAGE_RENDITION, url, count=1)
+    return sized_image_url(re.sub(r"\{[^}]*\}", "", url))
 
 
 def _link(node: dict[str, Any]) -> str | None:

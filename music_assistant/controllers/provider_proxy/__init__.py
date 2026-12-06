@@ -2,6 +2,13 @@
 
 from __future__ import annotations
 
-from .controller import ProviderProxyController
+from .client import ProxyUnavailableError
+from .controller import ProviderProxyController, ProxyBudgetUsedUpError
+from .routes import on_shared_app
 
-__all__ = ["ProviderProxyController"]
+__all__ = [
+    "ProviderProxyController",
+    "ProxyBudgetUsedUpError",
+    "ProxyUnavailableError",
+    "on_shared_app",
+]

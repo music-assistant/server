@@ -227,7 +227,9 @@ def _expected(frames: int, cut_frame: int, levels: tuple[int, int]) -> np.ndarra
     :param levels: The levels of the audio before and from the cut.
     """
     timeline = np.arange(frames) % 10_000
-    return (timeline + np.where(np.arange(frames) < cut_frame, *levels)).astype("<i2")
+    offsets = np.where(np.arange(frames) < cut_frame, *levels)
+    expected: np.ndarray = (timeline + offsets).astype("<i2")
+    return expected
 
 
 async def test_a_cut_reaches_into_the_audio_the_cli_holds_and_leaves_the_timeline_whole() -> None:

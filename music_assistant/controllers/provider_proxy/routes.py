@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Final
 from urllib.parse import unquote_plus
@@ -10,7 +12,7 @@ from aiohttp import hdrs
 from yarl import URL
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Generator, Mapping
 
     from aiohttp import ClientRequest
 
@@ -35,13 +37,50 @@ class Route:
     # a user's own credential: a request that carries one stays direct
     user_credential_headers: frozenset[str] = frozenset()
     user_credential_params: frozenset[str] = frozenset()
+    # a user's login to the shared app: the proxy answers a request made on that app
+    # (on_shared_app) without it, so only the direct call carries it; any other request that
+    # carries it stays direct
+    shared_app_login_headers: frozenset[str] = frozenset()
     # whether the direct call spends a key that all installs share; only a route whose direct
     # call does not (no key, or the user's own) may fall back to it once the budget is used up
     direct_spends_shared_key: bool = True
 
 
-# empty until the first providers are routed
-ROUTES: Final[tuple[Route, ...]] = ()
+ROUTES: Final[tuple[Route, ...]] = (
+    Route(
+        key="lrclib",
+        hosts=frozenset({"lrclib.net"}),
+        path_prefixes=("/api/get",),
+        direct_spends_shared_key=False,
+    ),
+    Route(
+        key="fanarttv",
+        hosts=frozenset({"webservice.fanart.tv"}),
+        path_prefixes=("/v3/music/",),
+        app_key_headers=frozenset({"api-key"}),
+        user_credential_headers=frozenset({"client_key"}),
+    ),
+    Route(
+        key="applemusic",
+        hosts=frozenset({"api.music.apple.com"}),
+        path_prefixes=("/v1/catalog/",),
+        app_key_headers=frozenset({"Authorization"}),
+        user_credential_headers=frozenset({"Music-User-Token"}),
+    ),
+    Route(
+        key="spotify",
+        hosts=frozenset({"api.spotify.com"}),
+        # the catalog, the same for every user of MA's own app; playlists stay direct, as the
+        # proxy's copy would hide a change to the user's own playlist
+        path_prefixes=("/v1/albums", "/v1/artists", "/v1/search", "/v1/tracks"),
+        shared_app_login_headers=frozenset({hdrs.AUTHORIZATION}),
+        # the direct call carries the user's login, but spends the quota of MA's own app
+        direct_spends_shared_key=True,
+    ),
+)
+
+# set while a provider sends requests on its shared app, see on_shared_app
+_ON_SHARED_APP: ContextVar[bool] = ContextVar("ON_SHARED_APP", default=False)
 
 # a request that carries one of these headers or query parameters, the usual carriers of a
 # user's own login or signature, stays direct unless the route names it as the app's key
@@ -63,6 +102,24 @@ _CREDENTIAL_PARAMS: Final = frozenset(
 )
 # the proxy keys its cache on these; no other header of the request is sent to it
 _FORWARDED_HEADERS: Final = (hdrs.ACCEPT, hdrs.ACCEPT_LANGUAGE)
+
+
+@contextmanager
+def on_shared_app(shared: bool = True) -> Generator[None]:
+    """
+    Mark the requests sent within the block as made on the provider's shared app.
+
+    The shared app is the app of the provider that all installs use, of which the proxy holds
+    a key too. The proxy answers such a request without the user's login to that app, for the
+    paths its route names.
+
+    :param shared: Whether the requests are made on the shared app.
+    """
+    token = _ON_SHARED_APP.set(shared)
+    try:
+        yield
+    finally:
+        _ON_SHARED_APP.reset(token)
 
 
 def match_route(routes: tuple[Route, ...], req: ClientRequest) -> Route | None:
@@ -119,9 +176,14 @@ def _is_routable(route: Route, req: ClientRequest) -> bool:
     params = {name.lower() for name in req.url.query}
     if not params.isdisjoint(name.lower() for name in route.user_credential_params):
         return False
-    app_key_headers = {name.lower() for name in route.app_key_headers}
+    # the proxy goes without the app's key, which it replaces by its own, and without a
+    # login to the shared app on a request made on that app
+    replaced = {name.lower() for name in route.app_key_headers}
+    if _ON_SHARED_APP.get():
+        replaced.update(name.lower() for name in route.shared_app_login_headers)
     if any(
-        name in req.headers and name.lower() not in app_key_headers for name in _CREDENTIAL_HEADERS
+        name in req.headers and name.lower() not in replaced
+        for name in (*_CREDENTIAL_HEADERS, *route.shared_app_login_headers)
     ):
         return False
     app_key_params = {name.lower() for name in route.app_key_params}

@@ -45,6 +45,7 @@ from music_assistant.constants import (
     CONF_MAX_VOLUME,
     CONF_MIN_VOLUME,
     CONF_MUTE_CONTROL,
+    CONF_POWER_CONTROL,
     CONF_VOLUME_CONTROL,
 )
 from music_assistant.controllers.players import PlayerController
@@ -323,6 +324,34 @@ class TestGetAnnouncementVolume:
         """A player whose announcement route ignores the level defaults to no adjustment."""
         controller, player = self._player(mock_mass, features, 40)
         assert controller.get_default_announcement_volume_strategy(player) == expected
+
+    @pytest.mark.parametrize(
+        ("volume_control", "static_volume"),
+        [(PLAYER_CONTROL_NATIVE, True), ("ha_volume", False)],
+    )
+    def test_route_that_can_not_take_the_level_defaults_to_no_adjustment(
+        self, mock_mass: MagicMock, volume_control: str, static_volume: bool
+    ) -> None:
+        """A device with a static volume, or whose volume another device handles, gets no bump."""
+        mock_mass.config.get_player_value = MagicMock(
+            side_effect=_player_config_stub({CONF_VOLUME_CONTROL: volume_control})
+        )
+        controller, player = self._player(mock_mass, {AnnouncementFeature.SUPPORTS_VOLUME}, 40)
+        controller._controls = {
+            "ha_volume": PlayerControl(
+                id="ha_volume",
+                provider="hass",
+                name="Receiver volume",
+                supports_volume=True,
+                volume_level=40,
+            )
+        }
+        if static_volume:
+            _own(player)._attr_supported_features.discard(PlayerFeature.VOLUME_SET)
+        _refresh(player)
+
+        assert controller.announce_output_supports_volume(player) is False
+        assert controller.get_default_announcement_volume_strategy(player) == "none"
 
     def test_picked_strategy_wins_over_the_none_default(self, mock_mass: MagicMock) -> None:
         """A strategy the user picked applies on a player whose route ignores the level."""
@@ -606,7 +635,12 @@ class _AnnounceSetup(NamedTuple):
 
 @pytest.mark.usefixtures("running_background_tasks")
 class TestNativeAnnouncementVolumeRouting:
-    """The announcement volume is applied through the control that owns it."""
+    """
+    The protocol that announces natively applies the volume when it handles the player's volume.
+
+    The volume control of the player is not adjusted for it: any other protocol, and a device
+    with a static volume, announces at the current volume.
+    """
 
     ANNOUNCE_VOLUME = 45
 
@@ -624,7 +658,8 @@ class TestNativeAnnouncementVolumeRouting:
         )
         controller = _controller(mock_mass)
         provider = MockProvider("test_provider", instance_id="test", mass=mock_mass)
-        player, _ = _attach(provider, "parent", "Parent")
+        player, own = _attach(provider, "parent", "Parent")
+        own._attr_volume_level = 20
         output = _attach_audio(
             MockProvider("airplay", instance_id="airplay", mass=mock_mass), player, "output"
         )
@@ -664,33 +699,58 @@ class TestNativeAnnouncementVolumeRouting:
             setup.player, setup.output, _announcement(), self.ANNOUNCE_VOLUME
         )
 
-    async def test_external_control_applies_the_announcement_volume(
-        self, mock_mass: MagicMock
+    @pytest.mark.parametrize("volume_control", ["output", "bridge"])
+    async def test_output_that_handles_the_player_volume_applies_it(
+        self, mock_mass: MagicMock, volume_control: str
     ) -> None:
-        """Another audio protocol owning the volume gets the announcement volume, not the output."""
-        setup = self._make_setup(mock_mass, "sibling")
+        """The announcing output gets the level when it handles the player's volume itself."""
+        setup = self._make_setup(mock_mass, volume_control)
 
         await self._announce(setup)
 
-        # the output cannot attenuate what another control is already attenuating,
-        # so the level goes through that control and the output announces at unity
-        assert setup.volume_set.await_args_list == [
-            call("parent", self.ANNOUNCE_VOLUME),
-            call("parent", 20),
-        ]
+        setup.volume_set.assert_not_awaited()
+        setup.play_announcement.assert_awaited_once_with(ANY, self.ANNOUNCE_VOLUME)
+
+    @pytest.mark.parametrize("volume_control", ["sibling", "ha_volume", PLAYER_CONTROL_NATIVE])
+    async def test_volume_handled_elsewhere_is_left_alone(
+        self, mock_mass: MagicMock, volume_control: str
+    ) -> None:
+        """
+        A volume that another control handles keeps its level, and the output gets none.
+
+        The level is resolved on the scale of that control, which is not the scale of the
+        output; changing the control could change what plays through it besides this player.
+        """
+        setup = self._make_setup(mock_mass, volume_control)
+
+        await self._announce(setup)
+
+        setup.volume_set.assert_not_awaited()
+        setup.play_announcement.assert_awaited_once_with(ANY, None)
+
+    async def test_output_with_a_static_volume_announces_at_the_current_volume(
+        self, mock_mass: MagicMock
+    ) -> None:
+        """A device whose volume is static (such as a fixed line-out) gets no level."""
+        setup = self._make_setup(mock_mass, "output")
+        setup.output._attr_supported_features.discard(PlayerFeature.VOLUME_SET)
+
+        await self._announce(setup)
+
+        setup.volume_set.assert_not_awaited()
         setup.play_announcement.assert_awaited_once_with(ANY, None)
 
     async def test_output_that_applies_the_volume_itself_gets_it_handed_down(
         self, mock_mass: MagicMock
     ) -> None:
         """
-        An output that applies the announcement volume itself is left to do so.
+        An output that applies the announcement volume itself gets it, also with a static volume.
 
-        A player that mixes the clip into audio it is already playing knows when the
-        clip becomes audible; setting the level up front would raise the music that
-        is still playing instead. Any other output has it applied before it starts.
+        A player that mixes the clip into audio it is already playing sets and restores the
+        level itself, once the clip becomes audible.
         """
         setup = self._make_setup(mock_mass, "sibling")
+        setup.output._attr_supported_features.discard(PlayerFeature.VOLUME_SET)
 
         with patch.object(
             type(setup.output),
@@ -705,83 +765,6 @@ class TestNativeAnnouncementVolumeRouting:
 
         setup.volume_set.assert_not_awaited()
         setup.play_announcement.assert_awaited_once_with(ANY, self.ANNOUNCE_VOLUME)
-        setup.play_announcement.reset_mock()
-
-        await self._announce(setup)
-
-        assert setup.volume_set.await_args_list == [
-            call("parent", self.ANNOUNCE_VOLUME),
-            call("parent", 20),
-        ]
-        setup.play_announcement.assert_awaited_once_with(ANY, None)
-
-    async def test_player_control_applies_the_announcement_volume(
-        self, mock_mass: MagicMock
-    ) -> None:
-        """A player control owning the volume (e.g. an HA entity) gets the announcement volume."""
-        setup = self._make_setup(mock_mass, "ha_volume")
-
-        await self._announce(setup)
-
-        assert setup.volume_set.await_args_list == [
-            call("parent", self.ANNOUNCE_VOLUME),
-            call("parent", 20),
-        ]
-        setup.play_announcement.assert_awaited_once_with(ANY, None)
-
-    async def test_external_control_volume_restored_when_the_announcement_fails(
-        self, mock_mass: MagicMock
-    ) -> None:
-        """The temporary volume is restored even when the announcement itself fails."""
-        setup = self._make_setup(mock_mass, "sibling")
-        setup.play_announcement.side_effect = RuntimeError("boom")
-
-        with pytest.raises(RuntimeError):
-            await self._announce(setup)
-
-        assert setup.volume_set.await_args_list[-1] == call("parent", 20)
-
-    async def test_announcing_output_keeps_the_announcement_volume(
-        self, mock_mass: MagicMock
-    ) -> None:
-        """An output that owns the volume applies the announcement volume itself."""
-        setup = self._make_setup(mock_mass, "output")
-
-        await self._announce(setup)
-
-        setup.volume_set.assert_not_awaited()
-        setup.play_announcement.assert_awaited_once_with(ANY, self.ANNOUNCE_VOLUME)
-
-    async def test_bridge_on_the_announcing_output_keeps_the_announcement_volume(
-        self, mock_mass: MagicMock
-    ) -> None:
-        """A bridge riding on the announcing output forwards the volume to it."""
-        setup = self._make_setup(mock_mass, "bridge")
-
-        await self._announce(setup)
-
-        setup.volume_set.assert_not_awaited()
-        setup.play_announcement.assert_awaited_once_with(ANY, self.ANNOUNCE_VOLUME)
-
-    async def test_native_volume_is_applied_through_the_player(self, mock_mass: MagicMock) -> None:
-        """
-        A native volume lives on the player's own protocol, so the player applies and restores it.
-
-        The rendering output has no way to reach the native volume, and its own idea of the
-        level can be stale, so routing through the player keeps both the announcement level
-        and the restore on the control that actually knows it.
-        """
-        setup = self._make_setup(mock_mass, PLAYER_CONTROL_NATIVE)
-        _own(setup.player)._attr_volume_level = 20
-        _refresh(setup.player)
-
-        await self._announce(setup)
-
-        assert setup.volume_set.await_args_list == [
-            call("parent", self.ANNOUNCE_VOLUME),
-            call("parent", 20),
-        ]
-        setup.play_announcement.assert_awaited_once_with(ANY, None)
 
     async def test_native_volume_on_its_own_output_is_kept_by_the_player(
         self, mock_mass: MagicMock
@@ -807,6 +790,72 @@ class TestNativeAnnouncementVolumeRouting:
 
         setup.volume_set.assert_not_awaited()
         setup.play_announcement.assert_awaited_once_with(ANY, None)
+
+    async def test_announcement_to_a_player_that_is_off_leaves_its_receiver_alone(
+        self, mock_mass: MagicMock
+    ) -> None:
+        """
+        A player that is off announces without being switched on or its receiver being raised.
+
+        Its device has a static volume, and the receiver that handles the player's volume may
+        serve another source meanwhile (such as a TV), so the clip plays at the level the player
+        plays at now, also when a volume is requested.
+        """
+        receiver_volume_set = AsyncMock()
+        receiver = PlayerControl(
+            id="media_player.receiver",
+            provider="hass",
+            name="Receiver",
+            supports_volume=True,
+            volume_level=30,
+            volume_set=receiver_volume_set,
+        )
+        power_on = AsyncMock()
+        power = PlayerControl(
+            id="switch.player_power",
+            provider="hass",
+            name="Player power",
+            supports_power=True,
+            power_on=power_on,
+        )
+        mock_mass.config.get_player_value = MagicMock(
+            side_effect=_player_config_stub(
+                {CONF_VOLUME_CONTROL: receiver.id, CONF_POWER_CONTROL: power.id}
+            )
+        )
+        controller, player, render = _announcing_player(mock_mass, {})
+        controller._controls = {receiver.id: receiver, power.id: power}
+        renderer = mock_mass.streams.announcement_renderer
+        renderer.acquire = MagicMock(return_value=render)
+        renderer.release = AsyncMock()
+        protocol = _own(player)
+        # a fixed line-out, like a Sonos Port feeding a receiver
+        protocol._attr_supported_features.discard(PlayerFeature.VOLUME_SET)
+        play_announcement = AsyncMock()
+        protocol.play_announcement = play_announcement  # type: ignore[method-assign]
+        volume_set = AsyncMock()
+        controller._handle_cmd_volume_set = volume_set  # type: ignore[method-assign]
+        _refresh(player)
+        assert player.powered is False
+
+        with patch.object(
+            type(protocol),
+            "announcement_features",
+            new_callable=PropertyMock,
+            return_value={
+                AnnouncementFeature.SUPPORTS_VOLUME,
+                AnnouncementFeature.COORDINATES_START,
+            },
+        ):
+            assert controller.get_default_announcement_volume_strategy(player) == "none"
+            await controller.play_announcement(
+                "player_1", "http://test/announcement.mp3", volume_level=60
+            )
+
+        power_on.assert_not_awaited()
+        receiver_volume_set.assert_not_awaited()
+        volume_set.assert_not_awaited()
+        play_announcement.assert_awaited_once_with(ANY, None)
 
 
 class TestPlayAnnouncementMessage:

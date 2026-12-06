@@ -102,6 +102,7 @@ The sync leader is the **source of truth** for the group's playback state:
 - **Behavior**: All static members rejoin automatically when playback starts
 - **All or nothing**: Taking a member out (playing on it, selecting a source on it, switching it off, ungrouping it) ends the session of the whole group. So does another sender that takes over the AirPlay receiver of a member
 - **A failure does not end it**: The other members play on without a member that dropped out of playback. It still belongs to the group, which adds it again once it is back, unless it plays something of its own by then
+- **Neither does an announcement on a member**: An announcement played as media on a member that follows the leader takes it off the leader for the clip (`lets_out_for_announcement`). The other members play on, and the member is added back to the leader afterwards, also when the clip failed. It still belongs to the group meanwhile, as a member that dropped out. An announcement on the leader still stops the group for the clip
 
 ### Dynamic Groups
 

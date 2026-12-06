@@ -7,9 +7,11 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from aiohttp import ClientError
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from music_assistant_models.enums import MediaType
 from music_assistant_models.player import PlayerMedia, PlayerSource
 from music_assistant_models.player_queue import PlayerQueue
+from pyatv.auth.hap_pairing import AuthenticationType, parse_credentials
 
 from music_assistant.helpers.timeline_clock import TimelineClock, rate_term_ns
 from music_assistant.providers.airplay.constants import (
@@ -24,12 +26,15 @@ from music_assistant.providers.airplay.helpers import (
     SetMembership,
     cli_clock_args,
     cli_clock_time,
+    convert_hap_credentials,
     default_buffer_depth,
     get_cli_binary,
     get_decoded_property,
     get_model_info,
     is_apple_device,
     is_apple_tv,
+    is_homepod,
+    is_homeview,
     parse_set_membership,
     probe_receiver_info,
     serialize_txt_records,
@@ -371,6 +376,52 @@ def test_home_accessory_is_recognised_as_apple_receiver() -> None:
     assert (manufacturer, model) == ("Apple", "HomeView")
     assert is_apple_device(manufacturer, model)
     assert not is_apple_tv(manufacturer, model)
+    assert is_homeview(manufacturer, model)
+    assert not is_homepod(manufacturer, model)
+
+
+_DACP_ID = "0123456789ABCDEF"
+_ACCESSORY_ID = "2e388006-13ba-4041-9a67-25dd4a43d536"
+
+
+def test_a_streaming_pairing_converts_to_pyatv_credentials() -> None:
+    """The keys of a cliairplay pairing become the HAP credentials pyatv connects with."""
+    controller_key = Ed25519PrivateKey.generate()
+    controller_public = controller_key.public_key().public_bytes_raw()
+    accessory_ltpk = Ed25519PrivateKey.generate().public_key().public_bytes_raw()
+    airplay_credentials = (
+        controller_key.private_bytes_raw() + controller_public + accessory_ltpk
+    ).hex()
+
+    converted = convert_hap_credentials(airplay_credentials, _DACP_ID, _ACCESSORY_ID)
+
+    assert converted is not None
+    credentials = parse_credentials(converted)
+    assert credentials.type == AuthenticationType.HAP
+    assert credentials.ltpk == accessory_ltpk
+    # pyatv signs pair-verify with the key it builds from the ltsk
+    signing_key = Ed25519PrivateKey.from_private_bytes(credentials.ltsk)
+    assert signing_key.public_key().public_bytes_raw() == controller_public
+    assert credentials.atv_id == _ACCESSORY_ID.encode()
+    assert credentials.client_id == _DACP_ID.encode()
+
+
+@pytest.mark.parametrize(
+    ("airplay_credentials", "controller_id", "accessory_id"),
+    [
+        ("ab" * 95, _DACP_ID, _ACCESSORY_ID),
+        ("ab" * 97, _DACP_ID, _ACCESSORY_ID),
+        ("zz" * 96, _DACP_ID, _ACCESSORY_ID),
+        ("ab" * 96, "", _ACCESSORY_ID),
+        ("ab" * 96, _DACP_ID, ""),
+    ],
+    ids=["short", "long", "not-hex", "no-controller-id", "no-accessory-id"],
+)
+def test_malformed_streaming_credentials_convert_to_nothing(
+    airplay_credentials: str, controller_id: str, accessory_id: str
+) -> None:
+    """Credentials that are not a cliairplay pairing give no pyatv credentials."""
+    assert convert_hap_credentials(airplay_credentials, controller_id, accessory_id) is None
 
 
 # The TXT keys of an Apple TV and its HomePod, idle and while senders play to the set

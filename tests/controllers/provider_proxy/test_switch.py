@@ -45,6 +45,7 @@ async def test_active_with_empty_table_routes_nothing(
     proxy, provider = FakeProxy(), FakeProvider()
     async with TestServer(proxy.app) as proxy_server, TestServer(provider.app) as provider_server:
         monkeypatch.setenv(PROXY_URL_ENV, str(proxy_server.make_url("/")))
+        monkeypatch.setattr(routes, "ROUTES", ())
         async with full_mass_context(tmp_path) as mass:
             middlewares = mass.provider_proxy.session_middlewares
             assert middlewares

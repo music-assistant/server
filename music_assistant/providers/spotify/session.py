@@ -17,6 +17,7 @@ from music_assistant_models.errors import (
 )
 from orjson import JSONDecodeError
 
+from music_assistant.controllers.provider_proxy import ProxyUnavailableError, on_shared_app
 from music_assistant.helpers.datetime import utc
 from music_assistant.helpers.json import json_loads
 from music_assistant.helpers.throttle_retry import (
@@ -34,6 +35,8 @@ if TYPE_CHECKING:
     from music_assistant.mass import MusicAssistant
 
 API_URL = "https://api.spotify.com/v1"
+# the longest a GET may take, its wait for a turn of the session not included
+GET_TIMEOUT = aiohttp.ClientTimeout(total=120)
 
 # reason Spotify gives in the body of a 429 when the quota of the app is used up
 QUOTA_EXCEEDED = "QUOTA_EXCEEDED"
@@ -57,7 +60,9 @@ class SpotifySession:
         throttler: ThrottlerManager,
         get_auth: Callable[[], Awaitable[dict[str, Any]]],
         on_unauthorized: Callable[[], None],
+        get_country: Callable[[], str | None],
         has_fallback: bool = False,
+        shared_app: bool = False,
     ) -> None:
         """
         Initialize the session.
@@ -69,8 +74,12 @@ class SpotifySession:
         :param throttler: Throttler that paces the requests of this session.
         :param get_auth: Returns a valid access token of this session.
         :param on_unauthorized: Called when Spotify rejects the access token of this session.
+        :param get_country: Returns the country code of the signed-in account, None while it
+            is not known.
         :param has_fallback: Whether another session serves user actions and playback while this
             one is rate limited, so such a request gives up on a limit at once.
+        :param shared_app: Whether the session speaks for Music Assistant's own Spotify app,
+            whose catalog requests the provider proxy may answer.
         """
         self.mass = mass
         self.logger = logger
@@ -79,7 +88,9 @@ class SpotifySession:
         self.throttler = throttler
         self._get_auth = get_auth
         self._on_unauthorized = on_unauthorized
+        self._get_country = get_country
         self._has_fallback = has_fallback
+        self._shared_app = shared_app
         self._last_rate_limit_reason: str | None = None
         self._last_rate_limit_at: datetime | None = None
         # quota answers in a row, without an answered request in between
@@ -95,7 +106,6 @@ class SpotifySession:
             ),
         }
 
-    @throttle_with_retries
     async def get(
         self, /, endpoint: str, *, auth_info: dict[str, Any] | None = None, **params: Any
     ) -> dict[str, Any]:
@@ -108,44 +118,26 @@ class SpotifySession:
         :return: The body of the answer, an empty dict when Spotify answers without content.
         :raises MediaNotFoundError: When Spotify does not have, or does not share, the item.
         """
-        params["market"] = "from_token"
-        params["country"] = "from_token"
-        locale = self.mass.metadata.locale.replace("_", "-")
-        language = locale.split("-")[0]
-        headers = {"Accept-Language": f"{locale}, {language};q=0.9, *;q=0.5"}
-        self.logger.debug("handling get data %s/%s with kwargs %s", API_URL, endpoint, params)
-        async with self._request(
-            "GET",
-            endpoint,
-            auth_info=auth_info,
-            headers=headers,
-            params=params,
-            timeout=aiohttp.ClientTimeout(total=120),
-        ) as response:
-            if response.status in (400, 403, 404):
-                try:
-                    error = await response.json(loads=json_loads)
-                    message = error.get("error", {}).get("message") or response.reason
-                except aiohttp.ContentTypeError, JSONDecodeError:
-                    message = (await response.text()) or response.reason
-
-                self.logger.debug(
-                    "Spotify API error: endpoint=%s, status=%s, reason=%s, message=%s",
+        if (
+            self._shared_app
+            and self.mass.provider_proxy.active
+            and self._get_country()
+            and current_priority() is not RequestPriority.LOW
+        ):
+            try:
+                # a user's request does not wait for the session's pace when the proxy answers
+                # it; with these middlewares it never goes to Spotify directly
+                return await self._send_get(
                     endpoint,
-                    response.status,
-                    response.reason,
-                    message,
+                    auth_info,
+                    params,
+                    middlewares=self.mass.provider_proxy.proxy_only_middlewares,
                 )
-
-                raise MediaNotFoundError(f"{endpoint} not found")
-
-            response.raise_for_status()
-            if response.status == 204:
-                return {}
-            result: dict[str, Any] = await response.json(loads=json_loads)
-            if etag := response.headers.get("ETag"):
-                result["etag"] = etag
-            return result
+            except ProxyUnavailableError, ResourceTemporarilyUnavailable:
+                # no answer from the proxy now: the request takes its turn like any other, which
+                # waits out a used-up proxy budget or gives up on it like on any rate limit
+                pass
+        return await self._get_paced(endpoint, auth_info=auth_info, **params)
 
     @throttle_with_retries
     async def delete(
@@ -221,6 +213,80 @@ class SpotifySession:
                 return {}
             result: dict[str, Any] = await response.json(loads=json_loads)
             return result
+
+    @throttle_with_retries
+    async def _get_paced(
+        self, /, endpoint: str, *, auth_info: dict[str, Any] | None = None, **params: Any
+    ) -> dict[str, Any]:
+        """
+        Get data from the api in the session's turn.
+
+        :param endpoint: API endpoint to call.
+        :param auth_info: Access token to use instead of the one of this session.
+        :param params: Query parameters of the request.
+        """
+        return await self._send_get(endpoint, auth_info, params)
+
+    async def _send_get(
+        self,
+        endpoint: str,
+        auth_info: dict[str, Any] | None,
+        params: dict[str, Any],
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        """
+        Send a GET to the api and return the body of its answer.
+
+        :param endpoint: API endpoint to call.
+        :param auth_info: Access token to use instead of the one of this session.
+        :param params: Query parameters of the request.
+        :param kwargs: Extra arguments for the aiohttp request.
+        :raises MediaNotFoundError: When Spotify does not have, or does not share, the item.
+        """
+        country = self._get_country()
+        # from_token makes Spotify use the country of the account behind the token
+        market = country or "from_token"
+        params = {**params, "market": market, "country": market}
+        locale = self.mass.metadata.locale.replace("_", "-")
+        language = locale.split("-")[0]
+        headers = {"Accept-Language": f"{locale}, {language};q=0.9, *;q=0.5"}
+        self.logger.debug("handling get data %s/%s with kwargs %s", API_URL, endpoint, params)
+        # the provider proxy may answer a catalog request of Music Assistant's own app once it
+        # names the market, as the proxy's token has no account to take it from
+        with on_shared_app(self._shared_app and bool(country)):
+            async with self._request(
+                "GET",
+                endpoint,
+                auth_info=auth_info,
+                headers=headers,
+                params=params,
+                timeout=GET_TIMEOUT,
+                **kwargs,
+            ) as response:
+                if response.status in (400, 403, 404):
+                    try:
+                        error = await response.json(loads=json_loads)
+                    except aiohttp.ContentTypeError, JSONDecodeError:
+                        error = await response.text()
+                    message = _error_message(error) or response.reason
+
+                    self.logger.debug(
+                        "Spotify API error: endpoint=%s, status=%s, reason=%s, message=%s",
+                        endpoint,
+                        response.status,
+                        response.reason,
+                        message,
+                    )
+
+                    raise MediaNotFoundError(f"{endpoint} not found")
+
+                response.raise_for_status()
+                if response.status == 204:
+                    return {}
+                result: dict[str, Any] = await response.json(loads=json_loads)
+                if etag := response.headers.get("ETag"):
+                    result["etag"] = etag
+                return result
 
     @asynccontextmanager
     async def _request(
@@ -331,3 +397,13 @@ async def _rate_limit_reason(response: aiohttp.ClientResponse) -> str | None:
     error = body.get("error")
     reason = (error.get("reason") if isinstance(error, dict) else None) or body.get("reason")
     return str(reason) if reason else None
+
+
+def _error_message(body: Any) -> str | None:
+    """Return the message in the body of an error answer, None when it has none."""
+    # Spotify nests the details of an error under "error"; the provider proxy puts only a
+    # text there, and a body that is not JSON is the text itself
+    error = body.get("error") if isinstance(body, dict) else body
+    if isinstance(error, dict):
+        error = error.get("message")
+    return str(error) if error else None

@@ -2,15 +2,32 @@
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING, Any
+from unittest.mock import MagicMock
+
+import aiohttp
+import pytest
+from aiohttp import hdrs
 from multidict import CIMultiDict
 from yarl import URL
 
+from music_assistant.constants import MASS_USER_AGENT
 from music_assistant.controllers.provider_proxy.routes import (
     ROUTES,
     Route,
+    match_route,
+    on_shared_app,
     proxied_headers,
     proxied_url,
 )
+from music_assistant.helpers.throttle_retry import ThrottlerManager
+from music_assistant.providers.apple_music.api_client import AppleMusicAPIClient
+from music_assistant.providers.apple_music.live_radio import LIVE_RADIO_FILTER
+from music_assistant.providers.lrclib import DEFAULT_API_URL as LRCLIB_API_URL
+from music_assistant.providers.spotify.session import API_URL as SPOTIFY_API_URL
+
+if TYPE_CHECKING:
+    from aiohttp import ClientHandlerType, ClientRequest, ClientResponse
 
 ROUTE = Route(
     key="demo",
@@ -19,12 +36,183 @@ ROUTE = Route(
     app_key_params=frozenset({"api_key"}),
 )
 
+# the lookups as the LRCLIB and fanart.tv providers send them
+LYRICS_QUERY = {
+    "track_name": "Get Lucky",
+    "artist_name": "Daft Punk",
+    "album_name": "Random Access Memories",
+    "duration": 369,
+}
+FANART_URL = "https://webservice.fanart.tv/v3/music"
+ARTIST_MBID = "056e4f3e-d505-4dad-8ec1-d04f521cbb56"
+RELEASE_GROUP_MBID = "aa997ea0-2936-40bd-884d-3af8a0e064dc"
+APPLE_CATALOG_URL = "https://api.music.apple.com/v1/catalog/us"
+# a Spotify request as the provider sends it, with the user's login
+SPOTIFY_LOGIN = {"Authorization": "Bearer user-token"}
+SPOTIFY_PARAMS = {"market": "NL", "country": "NL"}
+
+
+class _Matched(Exception):
+    """Ends a request once the routing table has seen it, before it connects."""
+
+    def __init__(self, route: Route | None) -> None:
+        """Initialize with the route the request matched."""
+        super().__init__()
+        self.route = route
+
 
 def test_table_names_explicit_paths() -> None:
     """No route sends a whole host through the proxy: audio may live on the same host."""
     for route in ROUTES:
         assert route.path_prefixes
         assert all(prefix.startswith("/") and prefix != "/" for prefix in route.path_prefixes)
+
+
+async def test_lrclib_lookup_is_routed() -> None:
+    """A lyrics lookup at LRCLIB's own address goes through the proxy."""
+    route = await _route_of(
+        f"{LRCLIB_API_URL}/get", params=LYRICS_QUERY, headers={"User-Agent": MASS_USER_AGENT}
+    )
+    assert route is not None
+    assert route.key == "lrclib"
+
+
+async def test_custom_lrclib_address_stays_direct() -> None:
+    """A lyrics lookup at a custom LRCLIB address stays direct."""
+    assert await _route_of("https://lyrics.example.org/api/get", params=LYRICS_QUERY) is None
+
+
+@pytest.mark.parametrize("path", [ARTIST_MBID, f"albums/{RELEASE_GROUP_MBID}"])
+async def test_fanarttv_lookup_is_routed(path: str) -> None:
+    """An artist or album artwork lookup with the app's key goes through the proxy."""
+    route = await _route_of(f"{FANART_URL}/{path}", headers={"api-key": "app-key"})
+    assert route is not None
+    assert route.key == "fanarttv"
+
+
+async def test_fanarttv_lookup_with_personal_key_stays_direct() -> None:
+    """An artwork lookup with the user's personal key stays direct."""
+    headers = {"api-key": "app-key", "client_key": "personal-key"}
+    assert await _route_of(f"{FANART_URL}/{ARTIST_MBID}", headers=headers) is None
+
+
+@pytest.mark.parametrize(
+    ("endpoint", "params"),
+    [
+        ("catalog/us/search", {"term": "daft punk", "types": "artists,songs", "limit": 5}),
+        ("catalog/us/artists/5468295", {"views": "similar-artists"}),
+        ("catalog/us/albums/617154241", {"include": "artists"}),
+        ("catalog/us/songs", {"include": "artists,albums", "filter[isrc]": "USQX91300104"}),
+        ("catalog/us/artists/5468295/albums", {"limit": 100, "offset": 0}),
+        ("catalog/us/playlists/pl.f4d106fed2bd41149aaacabb233eb5eb", {}),
+        ("catalog/us/stations", {"filter[featured]": LIVE_RADIO_FILTER}),
+    ],
+)
+async def test_apple_music_catalog_request_is_routed(endpoint: str, params: dict[str, Any]) -> None:
+    """A catalog request of the Apple Music client, with the app's developer token, is routed."""
+    route = await _apple_route_of(hdrs.METH_GET, endpoint, **params)
+    assert route is not None
+    assert route.key == "applemusic"
+
+
+@pytest.mark.parametrize(
+    ("method", "endpoint", "params"),
+    [
+        (hdrs.METH_GET, "me/storefront", {"l": "en"}),
+        (hdrs.METH_GET, "me/library/songs", {"limit": 100, "offset": 0}),
+        (hdrs.METH_GET, "me/ratings/songs", {"ids": "617154366"}),
+        (hdrs.METH_GET, "play/assets", {"keyFormat": "web", "id": "ra.1740613859"}),
+        (hdrs.METH_POST, "me/stations/next-tracks/ra.617154366", {"include": "artists"}),
+        (hdrs.METH_POST, "me/library", {"ids[songs]": "617154366"}),
+    ],
+)
+async def test_apple_music_account_request_stays_direct(
+    method: str, endpoint: str, params: dict[str, Any]
+) -> None:
+    """A library, station or stream request of the Apple Music client stays direct."""
+    assert await _apple_route_of(method, endpoint, **params) is None
+
+
+async def test_apple_music_catalog_request_with_user_token_stays_direct() -> None:
+    """A catalog request that carries the user's Music-User-Token stays direct."""
+    headers = {"Authorization": "Bearer app-token", "Music-User-Token": "user-token"}
+    assert await _route_of(f"{APPLE_CATALOG_URL}/songs/617154366", headers=headers) is None
+
+
+@pytest.mark.parametrize(
+    ("method", "url"),
+    [
+        (hdrs.METH_POST, "https://play.music.apple.com/WebObjects/MZPlay.woa/wa/webPlayback"),
+        (
+            hdrs.METH_POST,
+            "https://play.itunes.apple.com/WebObjects/MZPlay.woa/wa/acquireWebPlaybackLicense",
+        ),
+        (
+            hdrs.METH_GET,
+            "https://aod-ssl.itunes.apple.com/itunes-assets/x/mzaf_A397010985.cphq.aac.wa.m3u8",
+        ),
+        # the check whether Apple still accepts the app's developer token
+        (hdrs.METH_GET, "https://api.music.apple.com/v1/test"),
+    ],
+)
+async def test_apple_music_playback_and_token_check_stay_direct(method: str, url: str) -> None:
+    """Playback, license and HLS requests and the developer token check stay direct."""
+    headers = {"Authorization": "Bearer app-token"}
+    assert await _route_of(url, method=method, headers=headers) is None
+
+
+@pytest.mark.parametrize(
+    "endpoint",
+    [
+        "search?q=daft+punk&type=artist,album",
+        "artists/4tZwfgrHOc3mvqYlEYSvVi",
+        "artists/4tZwfgrHOc3mvqYlEYSvVi/albums?include_groups=album,single,compilation",
+        "artists/4tZwfgrHOc3mvqYlEYSvVi/top-tracks",
+        "albums/4m2880jivSbbyEGAKfITCa",
+        "albums/4m2880jivSbbyEGAKfITCa/tracks",
+        "tracks/69kOkLUCkxIZYexIgSG8rq",
+    ],
+)
+async def test_spotify_catalog_request_of_the_shared_app_is_routed(endpoint: str) -> None:
+    """A catalog request made on MA's own Spotify app goes through the proxy."""
+    with on_shared_app():
+        route = await _route_of(
+            f"{SPOTIFY_API_URL}/{endpoint}", params=SPOTIFY_PARAMS, headers=SPOTIFY_LOGIN
+        )
+    assert route is not None
+    assert route.key == "spotify"
+
+
+async def test_spotify_request_of_a_custom_client_id_stays_direct() -> None:
+    """A catalog request on another app, such as a custom Client ID, stays direct."""
+    url = f"{SPOTIFY_API_URL}/tracks/69kOkLUCkxIZYexIgSG8rq"
+    with on_shared_app(False):
+        assert await _route_of(url, params=SPOTIFY_PARAMS, headers=SPOTIFY_LOGIN) is None
+    assert await _route_of(url, params=SPOTIFY_PARAMS, headers=SPOTIFY_LOGIN) is None
+
+
+@pytest.mark.parametrize(
+    "endpoint",
+    [
+        "me",
+        "me/tracks",
+        "me/player",
+        "playlists/37i9dQZF1DXcBWIGoYBM5M",
+        "playlists/37i9dQZF1DXcBWIGoYBM5M/items",
+        "shows/5CfCWKI5pZ28U0uOzXkDHe",
+        "episodes/512ojhOuo1ktJprKbVcKyQ",
+        "audiobooks/7iHfbu1YPACw6oZPAFJtqe",
+        "browse/new-releases",
+        "recommendations?seed_tracks=69kOkLUCkxIZYexIgSG8rq",
+    ],
+)
+async def test_spotify_request_beyond_the_catalog_stays_direct(endpoint: str) -> None:
+    """The account's own data, playlists, podcasts, audiobooks and browse stay direct."""
+    with on_shared_app():
+        route = await _route_of(
+            f"{SPOTIFY_API_URL}/{endpoint}", params=SPOTIFY_PARAMS, headers=SPOTIFY_LOGIN
+        )
+    assert route is None
 
 
 def test_url_keeps_path_and_query_byte_for_byte() -> None:
@@ -68,3 +256,32 @@ def test_headers_carry_only_the_token_and_cache_headers() -> None:
         "Accept-Language": "de-AT",
         "Authorization": "Bearer proxy-token",
     }
+
+
+async def _route_of(url: str, method: str = hdrs.METH_GET, **kwargs: Any) -> Route | None:
+    """Return the route of a request as aiohttp builds it, without sending it."""
+    async with aiohttp.ClientSession(middlewares=(_raise_matched,)) as session:
+        with pytest.raises(_Matched) as matched:
+            await session.request(method, url, **kwargs)
+    return matched.value.route
+
+
+async def _apple_route_of(method: str, endpoint: str, **params: Any) -> Route | None:
+    """Return the route of an Apple Music API request as the provider's client builds it."""
+    provider = MagicMock()
+    provider.music_app_token = "app-token"
+    provider.music_user_token = "user-token"
+    async with aiohttp.ClientSession(middlewares=(_raise_matched,)) as session:
+        provider.mass.http_session = session
+        client = AppleMusicAPIClient(provider)
+        # its own throttler, so a cooldown another test left on the shared one does not wait
+        client.throttler = ThrottlerManager(rate_limit=1, period=0.25)
+        send = client.post_data if method == hdrs.METH_POST else client.get_data
+        with pytest.raises(_Matched) as matched:
+            await send(endpoint, **params)
+    return matched.value.route
+
+
+async def _raise_matched(req: ClientRequest, _handler: ClientHandlerType) -> ClientResponse:
+    """End a request with the route it matched, before it connects."""
+    raise _Matched(match_route(ROUTES, req))

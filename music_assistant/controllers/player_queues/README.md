@@ -62,8 +62,7 @@ and the targets for playback, and coordinates with several sibling controllers:
   and pre-loading items, and provides the audio-buffer primitive. It also drives next-track buffer
   warming: near the end of the item being streamed, or once a realtime source has delivered all
   of its audio, it calls back into the queue controller to prepare the audio buffer of the item
-  that follows the streamed one. Once a realtime source nears the end of its item, it has the
-  queue controller hint the item that follows to that source, which can play it on gaplessly.
+  that follows the streamed one.
 - **Config Controller (`mass.config`)** — supplies this controller's own core config values
   (default enqueue options and selection modes), read back at enqueue time.
 - **Cache Controller (`mass.cache`)** — persists and restores each queue's `PlayerQueueData` (its
@@ -591,7 +590,7 @@ player_queues/
 │                   #   declares the per-queue state, the helper services and the core-op signatures
 │                   #   so each mixin type-checks on its own
 ├── constants.py    # config keys + default values for enqueue options, artist/album selection
-│                   #   modes and client click actions, the autoplay/crossfade config keys, plus the
+│                   #   modes and client play actions, the autoplay/crossfade config keys, plus the
 │                   #   two cache category identifiers (queue state, queue items)
 ├── autoplay.py     # Autoplay + AutoplayMode: resolves the per-queue autoplay mode and
 │                   #   produces the next batch of tracks for the library-/playlist-based modes
@@ -643,14 +642,15 @@ mechanism) that configure default enqueue behaviour, in three groups:
   to shuffled tracks for the top tracks selection or an artist without library albums. An artist
   that is not in the library plays its top tracks. Playing an artist never lists or expands the
   albums a provider has of it, as that costs a request per release.
-- **Click actions** — what a client does when an artist, album, track, genre, radio, or playlist is
-  clicked (*browse* or *play*), and what the play button on a track row inside an album
-  or playlist starts (*play from here* or *play track*).
+- **Play actions** — what the play button on a track row inside an album or playlist starts
+  (*play from here* or *play track*).
 
 The first two groups are read back at enqueue time to decide how a given media item is turned into
-queue items. The click actions are **not read by the server at all**: they live here so every client
+queue items. The play actions are **not read by the server at all**: they live here so every client
 resolves the same behaviour from one discoverable, translated schema instead of each defining its
-own local preferences. The config keys and their default values live in `constants.py`.
+own local preferences. What clicking a media item does (open it or play it) is not a server setting:
+each user picks it in the client, which keeps it in that user's preferences. The config keys and
+their default values live in `constants.py`.
 
 Separately, the controller exposes **per-queue** config entries (via `get_queue_config_entries`,
 surfaced by the Config Controller) grouped into categories: *autoplay* (the refill mode and, for

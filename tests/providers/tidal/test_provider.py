@@ -369,6 +369,58 @@ async def test_get_playlist_tracks_delegates_to_media(provider: TidalProvider) -
         mock_get.assert_called_with("123", 2)
 
 
+async def test_get_playlist_tracks_serves_a_playlist_from_the_cache(
+    cached_provider: TidalProvider,
+) -> None:
+    """Test the tracks of a regular playlist are fetched once, then answered from the cache."""
+    track = Track(item_id="1", provider="tidal_test", name="Song", provider_mappings=set())
+    with patch.object(
+        cached_provider.media, "get_playlist_tracks", new_callable=AsyncMock
+    ) as mock_get:
+        mock_get.return_value = [track]
+
+        assert await cached_provider.get_playlist_tracks("123") == [track]
+        await wait_for_cache_writes(cached_provider.mass)
+
+        assert await cached_provider.get_playlist_tracks("123") == [track]
+        mock_get.assert_awaited_once()
+
+
+async def test_get_playlist_tracks_reads_a_mix_from_its_feed(
+    cached_provider: TidalProvider,
+) -> None:
+    """Test a mix is not kept in the playlist tracks cache, so its replaced tracks show at once."""
+    old_track = Track(item_id="1", provider="tidal_test", name="Old", provider_mappings=set())
+    new_track = Track(item_id="2", provider="tidal_test", name="New", provider_mappings=set())
+    with patch.object(
+        cached_provider.media, "get_playlist_tracks", new_callable=AsyncMock
+    ) as mock_get:
+        mock_get.side_effect = [[old_track], [new_track]]
+
+        assert await cached_provider.get_playlist_tracks("mix_abc") == [old_track]
+        await wait_for_cache_writes(cached_provider.mass)
+
+        assert await cached_provider.get_playlist_tracks("mix_abc") == [new_track]
+        assert mock_get.await_count == 2
+
+
+async def test_forget_playlist_tracks_drops_the_cached_tracks(
+    cached_provider: TidalProvider,
+) -> None:
+    """Test the cached tracks of a playlist are fetched anew once Music Assistant changed it."""
+    with patch.object(
+        cached_provider.media, "get_playlist_tracks", new_callable=AsyncMock
+    ) as mock_get:
+        mock_get.return_value = []
+
+        await cached_provider.get_playlist_tracks("123", page=0)
+        await wait_for_cache_writes(cached_provider.mass)
+        await cached_provider.forget_playlist_tracks("123")
+        await cached_provider.get_playlist_tracks("123", page=0)
+
+        assert mock_get.await_count == 2
+
+
 async def test_get_stream_details_delegates_to_streaming(provider: TidalProvider) -> None:
     """Test get_stream_details delegates to streaming manager."""
     with patch.object(provider.streaming, "get_stream_details", new_callable=AsyncMock) as mock_get:

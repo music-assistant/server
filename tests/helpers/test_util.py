@@ -1260,3 +1260,30 @@ def _provider_mapping(item_id: str) -> ProviderMapping:
 def test_is_disc_dir(name: str, expected: bool) -> None:
     """Only a recognized disc/volume naming pattern is treated as a disc subfolder."""
     assert util.is_disc_dir(name) is expected
+
+
+_V2_FLAGS = "fpu cx16 lahf_lm popcnt sse3 ssse3 sse4_1 sse4_2"
+_V2_FLAGS_WITH_PNI = "fpu cx16 lahf_lm popcnt pni ssse3 sse4_1 sse4_2"
+
+
+@pytest.mark.parametrize(
+    ("machine", "cpuinfo", "expected"),
+    [
+        ("x86_64", f"flags\t\t: {_V2_FLAGS}\n", False),
+        ("x86_64", f"flags\t\t: {_V2_FLAGS.replace(' sse4_2', '')}\n", True),
+        ("x86_64", f"flags\t\t: {_V2_FLAGS_WITH_PNI}\n", False),
+        ("aarch64", "flags\t\t: fpu\n", False),
+        ("x86_64", PermissionError(), False),
+    ],
+    ids=["all_v2_flags", "sse4_2_missing", "pni_as_sse3", "not_x86", "cpuinfo_unreadable"],
+)
+async def test_cpu_lacks_x86_64_v2(machine: str, cpuinfo: str | Exception, expected: bool) -> None:
+    """Only an x86_64 CPU whose flags are readable and miss x86-64-v2 is reported."""
+    with (
+        patch("music_assistant.helpers.util.platform.machine", return_value=machine),
+        patch.object(util, "Path") as path_mock,
+    ):
+        path_mock.return_value.read_text.side_effect = (
+            [cpuinfo] if isinstance(cpuinfo, str) else cpuinfo
+        )
+        assert await util.cpu_lacks_x86_64_v2() is expected
