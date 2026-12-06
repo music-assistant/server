@@ -65,17 +65,7 @@ def parse_radio(
         },
     )
 
-    images: UniqueList[MediaItemImage] = UniqueList()
-    if thumb := channel.image_url("tile", "1x1", THUMB_SIZE):
-        for image_type in (ImageType.THUMB, ImageType.LOGO):
-            images.append(
-                MediaItemImage(
-                    provider=instance_id,
-                    type=image_type,
-                    path=thumb,
-                    remotely_accessible=True,
-                )
-            )
+    images = _station_square_images(channel, instance_id)
     if banner := channel.image_url("background", "16x9", BANNER_SIZE):
         for image_type in (ImageType.BANNER, ImageType.LANDSCAPE):
             images.append(
@@ -203,11 +193,9 @@ def parse_xtra_playlist(
             )
         },
     )
-    playlist.metadata = _image_metadata(
-        channel.image_url("tile", "1x1", THUMB_SIZE),
-        instance_id,
-        description=channel.description,
-    )
+    images = _station_square_images(channel, instance_id)
+    playlist.metadata = MediaItemMetadata(images=images if images else None)
+    playlist.metadata.description = channel.description
     if channel.genre:
         playlist.metadata.genres = {channel.genre}
     return playlist
@@ -259,6 +247,48 @@ def parse_track(
     # off the track itself.
     mass_track.metadata = _image_metadata(track.image_url(*THUMB_SIZE), instance_id)
     return mass_track
+
+
+def _station_square_images(
+    channel: Channel, instance_id: str
+) -> UniqueList[MediaItemImage]:
+    """Build thumb and logo images from a channel's official artwork.
+
+    The 1x1 tile is the designed station square and is used as the thumbnail.
+    dark_logo is a color wordmark on a transparent background, so it is used
+    as the logo (better on dark UIs). Each falls back if the preferred
+    variant is missing.
+    """
+    images: UniqueList[MediaItemImage] = UniqueList()
+    thumb = (
+        channel.image_url("tile", "1x1", THUMB_SIZE)
+        or channel.image_url("dark_logo", "1x1", THUMB_SIZE)
+        or channel.image_url("logo", "1x1", THUMB_SIZE)
+    )
+    logo = (
+        channel.image_url("dark_logo", "1x1", THUMB_SIZE)
+        or channel.image_url("logo", "1x1", THUMB_SIZE)
+        or thumb
+    )
+    if thumb:
+        images.append(
+            MediaItemImage(
+                provider=instance_id,
+                type=ImageType.THUMB,
+                path=thumb,
+                remotely_accessible=True,
+            )
+        )
+    if logo:
+        images.append(
+            MediaItemImage(
+                provider=instance_id,
+                type=ImageType.LOGO,
+                path=logo,
+                remotely_accessible=True,
+            )
+        )
+    return images
 
 
 def _image_metadata(
