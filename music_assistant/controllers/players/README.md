@@ -293,12 +293,13 @@ offline record of their own provider vetoes them by its id. A protocol whose nam
 device on the network (`name_identifies_device`, set by AirPlay, as mDNS keeps a service name
 unique) is that device when it has the name the offline record has and shares a MAC address with
 it. The IP address the offline record had only counts while one of the two has no hardware MAC
-from ARP: the network hands that address to another device, and two MACs from ARP that differ are
-two devices. Then what the offline record, the outputs that ride on it and a player from before
+(the new one: none that ARP found; the offline record: none stored that is globally
+administered): the network hands that address to another device, and two hardware MACs that
+differ are two devices. Then what the offline record, the outputs that ride on it and a player from before
 2.11 reported of it rule nothing out, and the takeover drops the values the player stored of it.
 Other providers keep the default: two MPD servers of one host with the same name stay two players.
-While an offline record with its name is waiting, a new protocol of that provider gets an ARP
-lookup also when its id looks like a hardware MAC, as the random ids mostly do.
+Such a protocol always gets an ARP lookup, also when its id looks like a hardware MAC, as the
+random ids mostly do: so its record holds the MAC of its device from the first time it is seen.
 
 A group protocol and a protocol that only exists while connected match no device: without a record
 that names its player, each gets a player of its own.

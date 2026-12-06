@@ -285,6 +285,7 @@ class PlayerProtocol(ABC):
         self._config = self.mass.config.get_base_protocol_config(protocol_id, self.provider_id)
         self._extra_attributes: dict[str, Any] = {}
         self._reported_mac: str | None = None
+        self._arp_mac: str | None = None
         # called once when the protocol is detached from its player
         self._on_detach_callbacks: list[Callable[[], None]] = []
 
@@ -2083,6 +2084,23 @@ class PlayerProtocol(ABC):
         :param player: The player, or None when the protocol is detached.
         """
         self._player = player
+
+    @property
+    @final
+    def arp_mac(self) -> str | None:
+        """Return the MAC address an ARP lookup found for the device when it registered."""
+        return self._arp_mac
+
+    @final
+    def set_arp_mac(self, mac_address: str | None) -> None:
+        """
+        Set the MAC address an ARP lookup found for the device, also when it was reported.
+
+        May only be called by the PlayerController.
+
+        :param mac_address: The MAC address, or None when the lookup found none.
+        """
+        self._arp_mac = mac_address
 
     @final
     def set_reported_mac(self, mac_address: str | None) -> None:

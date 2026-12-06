@@ -46,7 +46,7 @@ from music_assistant.controllers.players.matching import (
     matches_device,
     vetoes_device,
 )
-from music_assistant.helpers.util import is_valid_mac_address
+from music_assistant.helpers.util import is_locally_administered_mac, is_valid_mac_address
 from music_assistant.models.player import OWN_PROTOCOL_ROLES, Player, get_device_name
 
 from .base import _PlayerControllerBase
@@ -323,8 +323,8 @@ class ProtocolLinkingMixin(_PlayerControllerBase):
         each time they start, so no id they report is the one they had. It is that device
         when it has the name it had and a MAC address it had - only where no other device
         can advertise that name (name_identifies_device). The IP address it had only
-        counts while one of the two has no hardware MAC from ARP: the network hands that
-        address to another device, and two MACs from ARP that differ are two devices.
+        counts while one of the two has no hardware MAC: the network hands that address to
+        another device, and two hardware MACs that differ are two devices.
 
         :param protocol: The protocol that attaches.
         :param identity: What the protocol reports about its device.
@@ -351,33 +351,16 @@ class ProtocolLinkingMixin(_PlayerControllerBase):
         macs = _mac_addresses(identity.identifiers)
         if not stored_macs.isdisjoint(macs):
             return True
-        # a reported MAC is kept beside the MAC ARP resolved where the two differ
-        stored_resolved = bool(values.get(CONF_REPORTED_MAC))
-        resolved = len(macs) > 1
-        if stored_resolved and resolved:
+        stored_mac = values.get(CONF_CACHED_ARP_MAC)
+        if (
+            protocol.arp_mac
+            and isinstance(stored_mac, str)
+            and is_valid_mac_address(stored_mac)
+            and not is_locally_administered_mac(stored_mac)
+        ):
+            # both have a hardware MAC, and they differ
             return False
         return not (stored_addresses - stored_macs).isdisjoint(addresses - macs)
-
-    def _may_return_under_new_id(self, protocol: PlayerProtocol) -> bool:
-        """
-        Return whether a new protocol may be a device that is away, under a new id.
-
-        That is while a protocol of its provider with its name is away.
-
-        :param protocol: The protocol that attaches.
-        """
-        config = self.mass.config
-        if (
-            not protocol.name_identifies_device
-            or not protocol.name
-            or config.get_protocol_record(protocol.protocol_id) is not None
-        ):
-            return False
-        return any(
-            other_id not in self._protocols
-            and (config.get_protocol_record(other_id) or {}).get("default_name") == protocol.name
-            for other_id in config.get_protocol_ids_of_provider(protocol.provider_id)
-        )
 
     def _link_applies(self, protocol: PlayerProtocol | None, player_id: str | None) -> bool:
         """

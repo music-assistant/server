@@ -1121,13 +1121,14 @@ class PlayerLifecycleMixin(_PlayerControllerBase):
 
         # Enrich device MAC address via ARP if needed
         # (handles invalid MACs, locally-administered MACs, and missing MACs)
-        # A device that makes up a new random id at every start can report a random MAC
-        # that looks like a hardware one: look up its MAC when it may be a device that is
-        # away, under a new id.
-        await enrich_device_mac_address(
-            protocol.device_info,
-            self.logger,
-            force_arp=self._may_return_under_new_id(protocol),
+        # A device whose name identifies it can come back under a new random id that looks
+        # like a hardware MAC: its MAC is looked up, which tells two such devices apart.
+        protocol.set_arp_mac(
+            await enrich_device_mac_address(
+                protocol.device_info,
+                self.logger,
+                force_arp=protocol.name_identifies_device,
+            )
         )
         # Keep the original reported MAC if it differs from the resolved MAC.
         # This enables multi-MAC matching for devices with multiple interfaces

@@ -441,6 +441,46 @@ async def test_a_receiver_of_the_same_name_with_another_hardware_mac_on_the_old_
     assert scenario.mass.config.get_protocol_record("ap0a112233440a") is not None
 
 
+async def test_a_speaker_of_the_same_name_whose_id_is_its_hardware_mac_on_the_old_address_is_new(
+    scenario: Scenario, provider: AirPlayProvider
+) -> None:
+    """
+    Two speakers with one factory name are two players when one gets the other's address.
+
+    Most speakers advertise their hardware MAC as their id, which ARP confirms: two of
+    those that differ are two devices, whatever address the network gave them.
+    """
+    scenario.arp[ADDRESS] = "00:11:22:33:44:0A"
+    first = await _announce(scenario, provider, _service("Speaker", "00:11:22:33:44:0A"))
+    player_id = _player_of(first).player_id
+    await _announce(
+        scenario, provider, _service("Speaker", "00:11:22:33:44:0A"), ServiceStateChange.Removed
+    )
+
+    scenario.arp[ADDRESS] = "00:11:22:33:44:0B"
+    other = await _announce(scenario, provider, _service("Speaker", "00:11:22:33:44:0B"))
+
+    assert _player_of(other).player_id != player_id
+
+
+async def test_a_receiver_with_a_new_random_id_comes_back_by_its_address_when_arp_fails(
+    scenario: Scenario, provider: AirPlayProvider
+) -> None:
+    """A receiver back under a new random id that ARP can not resolve is found by its address."""
+    scenario.arp[ADDRESS] = "48:7E:48:47:2D:2E"
+    tv = "Android TV"
+    first = await _announce(scenario, provider, _service(tv, "41:CE:CA:1A:5C:58"))
+    player_id = _player_of(first).player_id
+    await _announce(
+        scenario, provider, _service(tv, "41:CE:CA:1A:5C:58"), ServiceStateChange.Removed
+    )
+
+    del scenario.arp[ADDRESS]
+    second = await _announce(scenario, provider, _service(tv, "50:FA:BC:5B:D2:CC"))
+
+    assert _player_of(second).player_id == player_id
+
+
 async def test_a_rejected_password_is_published_to_clients(
     scenario: Scenario, provider: AirPlayProvider
 ) -> None:

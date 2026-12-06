@@ -2118,7 +2118,7 @@ async def enrich_device_mac_address(
     device_info: DeviceInfo,
     logger: logging.Logger | None = None,
     force_arp: bool = False,
-) -> None:
+) -> str | None:
     """
     Enrich a player's device_info with a real MAC address via ARP.
 
@@ -2132,6 +2132,7 @@ async def enrich_device_mac_address(
     :param device_info: The player's DeviceInfo to enrich in-place.
     :param logger: Optional logger for debug messages.
     :param force_arp: Look up the MAC also when the reported MAC looks like a hardware MAC.
+    :return: The MAC address the ARP lookup found, also when it is the reported one.
     """
     identifiers = device_info.identifiers
     reported_mac = identifiers.get(IdentifierType.MAC_ADDRESS)
@@ -2160,7 +2161,7 @@ async def enrich_device_mac_address(
 
     # Skip ARP enrichment if no IP available (can't do ARP lookup)
     if not ip_address:
-        return
+        return None
 
     # Always attempt ARP lookup when we have an IP address.
     # Some devices (e.g., Yamaha MusicCast) report different valid globally-unique
@@ -2180,6 +2181,7 @@ async def enrich_device_mac_address(
         # ARP failed and no reported MAC - nothing we can do
         if logger:
             logger.debug("ARP lookup failed for %s and no reported MAC", ip_address)
+    return real_mac
 
 
 class TaskManager:
