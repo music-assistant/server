@@ -9,11 +9,11 @@ queue no longer plays it.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncGenerator, Iterator
+from collections.abc import AsyncGenerator
 from contextlib import suppress
 from functools import partial
 from typing import TYPE_CHECKING, Any
-from unittest.mock import AsyncMock, MagicMock, Mock, patch
+from unittest.mock import AsyncMock, MagicMock, Mock
 
 import pytest
 from aiohttp import web
@@ -50,6 +50,8 @@ from tests.controllers.streams.stream_slot_rig import (
 
 if TYPE_CHECKING:
     from music_assistant_models.queue_item import QueueItem
+
+pytestmark = pytest.mark.usefixtures("encoder_bypassed")
 
 PLAYER_ID = "player1"
 ENDINGS = ("normal end", "disconnect", "error", "cancellation")
@@ -791,16 +793,6 @@ class _Connection:
         self._pending.put_nowait(None)
         if not await self._verdicts.get():
             raise ConnectionResetError("Cannot write to closing transport")
-
-
-@pytest.fixture(autouse=True)
-def _passthrough_encoder() -> Iterator[None]:
-    """Hand the item audio to the speaker as it comes, without an encoder in between."""
-    with patch(
-        "music_assistant.controllers.streams.controller.get_ffmpeg_stream",
-        side_effect=lambda audio_input, **_kwargs: audio_input,
-    ):
-        yield
 
 
 def _start_request(
