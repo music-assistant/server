@@ -844,7 +844,8 @@ for as long as it plays. The warning logged at the timeout shows where the holde
 
 Attaching protocols is serialized by one lock of the controller, so an object that replaces
 another under the same protocol id waits for an attach of that id that is still running. A detach
-does not wait for it: it stops an attach of its protocol that is in progress.
+does not wait for it: it stops an attach of its protocol that is in progress, and calls off a
+registration of it that still waits for the lock.
 
 ### Lock Ordering
 
