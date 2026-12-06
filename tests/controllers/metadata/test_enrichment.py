@@ -32,7 +32,12 @@ from music_assistant_models.media_items import (
     ProviderMapping,
     Track,
 )
-from music_assistant_models.media_items.metadata import LifeSpan, MediaItemMetadata
+from music_assistant_models.media_items.metadata import (
+    LifeSpan,
+    MediaItemLyrics,
+    MediaItemLyricsLine,
+    MediaItemMetadata,
+)
 from music_assistant_models.unique_list import UniqueList
 
 from music_assistant.constants import VARIOUS_ARTISTS_MBID
@@ -330,7 +335,10 @@ def _lyrics_provider(lyrics: MediaItemMetadata | Exception | None) -> MagicMock:
 
 
 def _track_with_lyrics(
-    lyrics: str | None, lrc_lyrics: str | None, *mappings: ProviderMapping
+    lyrics: str | None,
+    lrc_lyrics: str | None,
+    *mappings: ProviderMapping,
+    word_lyrics: list[MediaItemLyrics] | None = None,
 ) -> Track:
     """Return a library track with the given stored lyrics and provider mappings."""
     return Track(
@@ -338,7 +346,7 @@ def _track_with_lyrics(
         provider="library",
         name="Test Track",
         provider_mappings=set(mappings),
-        metadata=MediaItemMetadata(lyrics=lyrics, lrc_lyrics=lrc_lyrics),
+        metadata=MediaItemMetadata(lyrics=lyrics, lrc_lyrics=lrc_lyrics, word_lyrics=word_lyrics),
     )
 
 
@@ -360,9 +368,85 @@ async def test_forced_track_refresh_looks_up_the_lyrics_again() -> None:
 
     _mass(enrichment).cache.handle_refresh.assert_any_call(True)
     _replaced_lyrics(enrichment).assert_awaited_once_with(
-        "1", {"lyrics": None, "lrc_lyrics": "[00:01.00]fixed"}
+        "1",
+        {
+            "lyrics": None,
+            "lrc_lyrics": "[00:01.00]fixed",
+            "word_lyrics": None,
+        },
     )
     assert (track.metadata.lyrics, track.metadata.lrc_lyrics) == (None, "[00:01.00]fixed")
+
+
+def _word_document() -> list[MediaItemLyrics]:
+    return [MediaItemLyrics(lines=[MediaItemLyricsLine(text="wrong", start=1.0)])]
+
+
+@pytest.mark.asyncio
+async def test_forced_refresh_with_changed_line_lyrics_clears_word_lyrics() -> None:
+    """A corrected line-synced lyric does not restore the old word document."""
+    enrichment = _enrichment()
+    enrichment.providers = [  # type: ignore[misc]
+        _lyrics_provider(MediaItemMetadata(lrc_lyrics="[00:01.00]fixed"))
+    ]
+    track = _track_with_lyrics(None, "[00:01.00]wrong", word_lyrics=_word_document())
+
+    await enrichment._update_track_metadata(track, force_refresh=True)
+
+    _replaced_lyrics(enrichment).assert_awaited_once_with(
+        "1",
+        {
+            "lyrics": None,
+            "lrc_lyrics": "[00:01.00]fixed",
+            "word_lyrics": None,
+        },
+    )
+    assert track.metadata.word_lyrics is None
+
+
+@pytest.mark.asyncio
+async def test_forced_refresh_with_changed_plain_lyrics_clears_word_lyrics() -> None:
+    """A corrected plain lyric does not restore the old word document."""
+    enrichment = _enrichment()
+    enrichment.providers = [  # type: ignore[misc]
+        _lyrics_provider(MediaItemMetadata(lyrics="fixed"))
+    ]
+    track = _track_with_lyrics("wrong", None, word_lyrics=_word_document())
+
+    await enrichment._update_track_metadata(track, force_refresh=True)
+
+    _replaced_lyrics(enrichment).assert_awaited_once_with(
+        "1",
+        {
+            "lyrics": "fixed",
+            "lrc_lyrics": None,
+            "word_lyrics": None,
+        },
+    )
+    assert track.metadata.word_lyrics is None
+
+
+@pytest.mark.asyncio
+async def test_forced_refresh_with_unchanged_line_lyrics_keeps_word_lyrics() -> None:
+    """A refresh that finds the same line lyric keeps the stored word document."""
+    enrichment = _enrichment()
+    enrichment.providers = [  # type: ignore[misc]
+        _lyrics_provider(MediaItemMetadata(lrc_lyrics="[00:01.00]same"))
+    ]
+    word_lyrics = _word_document()
+    track = _track_with_lyrics(None, "[00:01.00]same", word_lyrics=word_lyrics)
+
+    await enrichment._update_track_metadata(track, force_refresh=True)
+
+    _replaced_lyrics(enrichment).assert_awaited_once_with(
+        "1",
+        {
+            "lyrics": None,
+            "lrc_lyrics": "[00:01.00]same",
+            "word_lyrics": word_lyrics,
+        },
+    )
+    assert track.metadata.word_lyrics == word_lyrics
 
 
 @pytest.mark.asyncio
@@ -449,7 +533,12 @@ async def test_forced_track_refresh_takes_the_lyrics_of_the_local_file_first() -
     await enrichment._update_track_metadata(track, force_refresh=True)
 
     _replaced_lyrics(enrichment).assert_awaited_once_with(
-        "1", {"lyrics": "local plain", "lrc_lyrics": None}
+        "1",
+        {
+            "lyrics": "local plain",
+            "lrc_lyrics": None,
+            "word_lyrics": None,
+        },
     )
     lyrics_provider.get_track_metadata.assert_not_awaited()
 

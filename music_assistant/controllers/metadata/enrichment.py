@@ -720,11 +720,16 @@ class MetadataEnrichmentMixin:
         source_missing = False
         local_source_has_lyrics = False
 
-        prev_lyrics = (track.metadata.lyrics, track.metadata.lrc_lyrics)
+        prev_lyrics = (
+            track.metadata.lyrics,
+            track.metadata.lrc_lyrics,
+            track.metadata.word_lyrics,
+        )
         if force_refresh:
             # drop the stored lyrics so they are looked up again
             track.metadata.lyrics = None
             track.metadata.lrc_lyrics = None
+            track.metadata.word_lyrics = None
 
         # collect metadata from all [music] providers
         # note that we sort the providers by priority so that we always
@@ -753,7 +758,9 @@ class MetadataEnrichmentMixin:
                 if prov_item.provider != "library":
                     sources.append((_music_source_rank(prov), prov_item.metadata))
                     local_source_has_lyrics |= not prov.is_streaming_provider and bool(
-                        prov_item.metadata.lyrics or prov_item.metadata.lrc_lyrics
+                        prov_item.metadata.lyrics
+                        or prov_item.metadata.lrc_lyrics
+                        or prov_item.metadata.word_lyrics
                     )
                 track.metadata.update(_without_description(prov_item.metadata))
                 # a provider's full track carries the ISRCs its album listing may leave out
@@ -804,7 +811,7 @@ class MetadataEnrichmentMixin:
                     continue
                 if metadata:
                     if local_source_has_lyrics:
-                        metadata = replace(metadata, lyrics=None, lrc_lyrics=None)
+                        metadata = replace(metadata, lyrics=None, lrc_lyrics=None, word_lyrics=None)
                     if prefer_local_genres:
                         metadata = replace(metadata, genres=None)
                     sources.append((_metadata_source_rank(provider), metadata))
@@ -814,14 +821,33 @@ class MetadataEnrichmentMixin:
                         track.name,
                         provider.name,
                     )
-        if force_refresh and not (track.metadata.lyrics or track.metadata.lrc_lyrics):
+        if force_refresh and not (
+            track.metadata.lyrics or track.metadata.lrc_lyrics or track.metadata.word_lyrics
+        ):
             # finding no lyrics says nothing about the stored ones, so they are kept
-            track.metadata.lyrics, track.metadata.lrc_lyrics = prev_lyrics
+            (
+                track.metadata.lyrics,
+                track.metadata.lrc_lyrics,
+                track.metadata.word_lyrics,
+            ) = prev_lyrics
         elif force_refresh:
+            # Keep the stored word document only when the refreshed line/plain
+            # lyrics are unchanged; otherwise they describe different lyrics.
+            if (
+                track.metadata.word_lyrics is None
+                and prev_lyrics[2] is not None
+                and track.metadata.lyrics == prev_lyrics[0]
+                and track.metadata.lrc_lyrics == prev_lyrics[1]
+            ):
+                track.metadata.word_lyrics = prev_lyrics[2]
             # the library keeps stored lyrics on an update, so the refreshed ones are written over
             await self.mass.music.tracks.replace_metadata(
                 track.item_id,
-                {"lyrics": track.metadata.lyrics, "lrc_lyrics": track.metadata.lrc_lyrics},
+                {
+                    "lyrics": track.metadata.lyrics,
+                    "lrc_lyrics": track.metadata.lrc_lyrics,
+                    "word_lyrics": track.metadata.word_lyrics,
+                },
             )
         if replacements := self._apply_fresh_values(
             track.metadata,

@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import AsyncGenerator
 from dataclasses import dataclass, field
 from enum import StrEnum
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple
 
 import pytest
 from music_assistant_models.auth import Scope
@@ -15,6 +15,7 @@ from music_assistant_models.config_entries import (
 from syrupy.extensions.json import JSONSnapshotExtension
 
 from music_assistant.controllers.webserver.api_docs import (
+    _get_type_schema,
     generate_commands_json,
     generate_openapi_spec,
     generate_schemas_json,
@@ -58,6 +59,13 @@ class Widget:
     owner: Widget | None = None
     count: int = 0
     enabled: bool = True
+
+
+class Pair(NamedTuple):
+    """A named tuple returned by a sample command."""
+
+    text: str | None
+    total: int | None
 
 
 class SampleController:
@@ -153,6 +161,34 @@ def test_openapi_spec(snapshot: SnapshotAssertion) -> None:
     spec = generate_openapi_spec(_handlers(), server_url="http://192.0.2.10:8095", version="2.99.0")
 
     assert spec == snapshot
+
+
+def test_named_tuple_schema_is_an_array() -> None:
+    """Named tuples are documented as positional arrays, matching their wire shape."""
+    definitions: dict[str, Any] = {}
+    assert _get_type_schema(Pair, definitions) == {"$ref": "#/components/schemas/Pair"}
+    assert definitions["Pair"] == {
+        "type": "array",
+        "items": {
+            "anyOf": [
+                {"type": "string", "nullable": True},
+                {"type": "integer", "nullable": True},
+            ]
+        },
+        "minItems": 2,
+        "maxItems": 2,
+    }
+
+    class Controller:
+        async def get_pair(self) -> Pair:
+            """Return a pair."""
+            raise NotImplementedError
+
+    handler = APICommandHandler.parse("pairs/get", Controller().get_pair)
+    schemas = generate_schemas_json({"pairs/get": handler})
+    assert schemas["Pair"] == definitions["Pair"]
+    commands = generate_commands_json({"pairs/get": handler})
+    assert commands[0]["return_type"] == "Pair"
 
 
 @pytest.mark.parametrize("generate", [generate_commands_json, generate_schemas_json])

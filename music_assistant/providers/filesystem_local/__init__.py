@@ -4198,6 +4198,8 @@ class LocalFileSystemProvider(MusicProvider):
         # the actual file location - just change the file extension
         if lrc_lyrics := await self._read_lyrics_file(file_item):
             track.metadata.lrc_lyrics = lrc_lyrics
+            if word_lyrics := lyrics.parse_enhanced_lrc(lrc_lyrics):
+                track.metadata.word_lyrics = [word_lyrics]
         elif syn_lyrics := tags.synchronized_lyrics:
             track.metadata.lrc_lyrics = lyrics.convert_to_lrc_lyrics(syn_lyrics)
 

@@ -3,10 +3,18 @@
 from __future__ import annotations
 
 import logging
+from dataclasses import replace
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
-from music_assistant_models.enums import AlbumType, ContentType, ImageType, LinkType, MediaType
+from music_assistant_models.enums import (
+    AlbumType,
+    ContentType,
+    ImageType,
+    LinkType,
+    LyricsKind,
+    MediaType,
+)
 from music_assistant_models.errors import InvalidDataError, MediaNotFoundError
 from music_assistant_models.media_items import (
     Album,
@@ -15,6 +23,10 @@ from music_assistant_models.media_items import (
     ItemMapping,
     MediaItemImage,
     MediaItemLink,
+    MediaItemLyrics,
+    MediaItemLyricsAgent,
+    MediaItemLyricsLine,
+    MediaItemLyricsWord,
     MediaItemMetadata,
     Playlist,
     Podcast,
@@ -25,6 +37,7 @@ from music_assistant_models.media_items import (
 )
 
 from music_assistant.constants import DEFAULT_AUDIOBOOK_PODCAST_GENRE, UNKNOWN_ARTIST
+from music_assistant.helpers.lyrics import TrackLyrics
 from music_assistant.helpers.tags import clean_mbid
 from music_assistant.helpers.util import infer_album_type, parse_title_and_version
 
@@ -74,7 +87,7 @@ def parse_track(  # noqa: C901, PLR0912, PLR0915
     instance_id: str,
     sonic_song: SonicSong,
     album: Album | ItemMapping | None = None,
-    lyrics: tuple[str, bool] | None = None,
+    lyrics: TrackLyrics | None = None,
 ) -> Track:
     """Parse an OpenSubsonic.Child into an MA Track."""
     # Unfortunately, the Song response type is not defined in the open subsonic spec so we have
@@ -103,11 +116,7 @@ def parse_track(  # noqa: C901, PLR0912, PLR0915
         )
 
     if lyrics:
-        ly, synced = lyrics
-        if synced:
-            metadata.lrc_lyrics = ly
-        else:
-            metadata.lyrics = ly
+        metadata.lyrics, metadata.lrc_lyrics, metadata.word_lyrics = lyrics
 
     if sonic_song.explicit_status and sonic_song.explicit_status != "clean":
         metadata.explicit = True
@@ -600,7 +609,9 @@ def parse_structured_lyrics(lyrics: StructuredLyrics) -> tuple[str, bool]:
         for line in lyrics.line:
             if line.start is None:
                 raise InvalidDataError("Open Subsonic Synced lyric missing time index")
-            ms = int(line.start) + offset
+            # OpenSubsonic defines a positive offset as "lyrics appear
+            # sooner", so it moves the displayed timing earlier.
+            ms = max(0, int(line.start) - offset)
             dt = datetime.fromtimestamp(ms / 1000, tz=UTC)
             ts = dt.strftime("%M:%S.%f")[:-4]
             lines.append(f"[{ts}]{line.value}")
@@ -608,3 +619,135 @@ def parse_structured_lyrics(lyrics: StructuredLyrics) -> tuple[str, bool]:
         for line in lyrics.line:
             lines.append(line.value)
     return ("\n".join(lines), lyrics.synced)
+
+
+def parse_word_lyrics(lyrics: StructuredLyrics) -> MediaItemLyrics | None:
+    """Parse one Open Subsonic structured lyrics entry into word-level lyrics."""
+    offset = float(lyrics.offset or 0) / 1000
+    agents = [
+        MediaItemLyricsAgent(id=agent.id, role=agent.role, name=agent.name)
+        for agent in lyrics.agents or []
+    ]
+    lines: dict[int, MediaItemLyricsLine] = {}
+    for index, line in enumerate(lyrics.line):
+        lines[index] = MediaItemLyricsLine(
+            text=line.value,
+            start=_lyrics_seconds(line.start, offset),
+            end=_lyrics_seconds(line.end, offset),
+        )
+    seen: set[int] = set()
+    extra: list[MediaItemLyricsLine] = []
+    for cue_line in lyrics.cue_line or []:
+        words = _parse_cue_words(cue_line, offset)
+        if not words:
+            continue
+        existing = lines.get(cue_line.index)
+        if cue_line.index not in seen and existing is not None:
+            seen.add(cue_line.index)
+            cue_start = _lyrics_seconds(cue_line.start, offset)
+            cue_end = _lyrics_seconds(cue_line.end, offset)
+            lines[cue_line.index] = replace(
+                existing,
+                # the per-agent cue line is the text its words spell out, not
+                # the combined fallback line used by clients without agents
+                text=cue_line.value or existing.text,
+                start=cue_start if cue_start is not None else existing.start,
+                end=cue_end if cue_end is not None else existing.end,
+                words=words,
+                agent_id=cue_line.agent_id,
+            )
+            continue
+        extra.append(
+            MediaItemLyricsLine(
+                text=cue_line.value,
+                start=_lyrics_seconds(cue_line.start, offset),
+                end=_lyrics_seconds(cue_line.end, offset),
+                words=words,
+                agent_id=cue_line.agent_id,
+            )
+        )
+    if not extra and not any(line.words for line in lines.values()):
+        return None
+    ordered = sorted(
+        [*lines.values(), *extra],
+        key=lambda line: (line.start is None, line.start or 0.0),
+    )
+    return MediaItemLyrics(
+        lines=ordered,
+        kind=LyricsKind(lyrics.kind or "main"),
+        language=lyrics.lang or None,
+        agents=agents or None,
+    )
+
+
+def _parse_cue_words(cue_line: Any, offset: float) -> list[MediaItemLyricsWord]:
+    """Turn one cueLine into words, keeping text that sits between its cues."""
+    cues = list(cue_line.cue or [])
+    if not cues:
+        return []
+    value = cue_line.value or ""
+    encoded = value.encode("utf-8")
+    if not _cue_offsets_usable(cues, len(encoded)):
+        # The offsets are malformed, so keep the cue values whole rather than
+        # guessing which parts of the line are untimed.
+        return [
+            MediaItemLyricsWord(
+                text=cue.value or "",
+                start=_lyrics_seconds(cue.start, offset),
+                end=_lyrics_seconds(cue.end, offset),
+            )
+            for cue in cues
+        ]
+
+    words: list[MediaItemLyricsWord] = []
+    cursor = 0
+    previous_end = _lyrics_seconds(cue_line.start, offset)
+    for cue in cues:
+        start = _lyrics_seconds(cue.start, offset)
+        end = _lyrics_seconds(cue.end, offset)
+        start_byte = cue.byte_start
+        end_byte = cue.byte_end
+        gap = encoded[cursor:start_byte].decode("utf-8", errors="replace")
+        if gap:
+            words.append(MediaItemLyricsWord(text=gap, start=previous_end, end=start))
+        # byteEnd is inclusive; a server may count the end one past the string
+        stop = min(end_byte + 1, len(encoded))
+        text = encoded[start_byte:stop].decode("utf-8", errors="replace")
+        cursor = stop
+        words.append(MediaItemLyricsWord(text=text, start=start, end=end))
+        previous_end = end if end is not None else start
+    if cursor < len(encoded):
+        trailing = encoded[cursor:].decode("utf-8", errors="replace")
+        words.append(
+            MediaItemLyricsWord(
+                text=trailing,
+                start=previous_end,
+                end=_lyrics_seconds(cue_line.end, offset),
+            )
+        )
+    return [word for word in words if word.text]
+
+
+def _cue_offsets_usable(cues: list[Any], length: int) -> bool:
+    """Whether every cue's byte range fits the line and does not overlap."""
+    cursor = 0
+    for cue in cues:
+        start = cue.byte_start
+        end = cue.byte_end
+        if not (
+            isinstance(start, int)
+            and isinstance(end, int)
+            and 0 <= start <= end <= length + 1
+            and start >= cursor
+        ):
+            return False
+        cursor = min(end + 1, length)
+    return True
+
+
+def _lyrics_seconds(value: float | None, offset: float) -> float | None:
+    """Convert an Open Subsonic millisecond timestamp to seconds."""
+    if value is None:
+        return None
+    # a positive offset makes the lyrics appear sooner, so it is subtracted
+    return max(0.0, float(value) / 1000 - offset)

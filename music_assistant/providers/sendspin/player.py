@@ -1520,10 +1520,14 @@ class SendspinPlayer(SendspinBasePlayer):
         self._attr_can_group_with = {provider.instance_id}
         hello_payload = initial_hello or self.api.info
         self.playback_session = SendspinPlaybackSession(self)
+        # Position follows the server-clock playback schedule of timestamped
+        # audio frames, not client-reported progress, so legacy header clients
+        # qualify too.
         self._attr_supported_features = {
             PlayerFeature.PLAY_MEDIA,
             PlayerFeature.SET_MEMBERS,
             PlayerFeature.MULTI_DEVICE_DSP,
+            PlayerFeature.ACCURATE_TIME,
         }
         if not provider.server_api.allow_noncompliant_clients:
             # Items played one by one switch format within the stream, which legacy

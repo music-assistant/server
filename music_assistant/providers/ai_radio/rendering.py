@@ -803,7 +803,9 @@ class AIRadioRenderMixin:
         try:
             # the lookup walks every metadata provider, longer than a clip about to air can wait
             async with asyncio.timeout(POST_LYRICS_TIMEOUT):
-                plain, lrc_lyrics = await self.mass.metadata.get_track_lyrics(media_item)
+                plain, lrc_lyrics, _word_lyrics = await self.mass.metadata.get_track_lyrics(
+                    media_item
+                )
         except TimeoutError:
             return None, f"lyrics lookup took longer than {POST_LYRICS_TIMEOUT:.0f}s"
         except MusicAssistantError as err:

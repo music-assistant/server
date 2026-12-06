@@ -1,9 +1,13 @@
 """Tests for the lyrics helpers."""
 
+import json
+
 from music_assistant.helpers.lyrics import (
+    TrackLyrics,
     convert_to_lrc_lyrics,
     extract_lrc_lyrics,
     normalize_lrc_lyrics,
+    parse_enhanced_lrc,
 )
 
 LRC_WITH_ID_TAGS = """[ar:Chubby Checker oppure  Beatles, The]
@@ -21,8 +25,8 @@ LRC_WITH_ID_TAGS = """[ar:Chubby Checker oppure  Beatles, The]
 [00:15.30]Some more lyrics ...
 """
 
-LRC_CLEAN = """[00:12.00]Naku Penda Piya-Naku Taka Piya-Mpenziwe
-[00:15.30]Some more lyrics ..."""
+LRC_CLEAN = """[00:11.50]Naku Penda Piya-Naku Taka Piya-Mpenziwe
+[00:14.80]Some more lyrics ..."""
 
 
 def test_normalize_strips_id_tags() -> None:
@@ -85,10 +89,10 @@ def test_normalize_full_file_with_repeats() -> None:
         "[00:30.00]Second verse line"
     )
     assert normalize_lrc_lyrics(lrc) == (
-        "[00:12.00]First verse line\n"
-        "[00:21.10]The chorus with word timing\n"
-        "[00:30.00]Second verse line\n"
-        "[01:45.00]The chorus with word timing"
+        "[00:12.20]First verse line\n"
+        "[00:21.30]The chorus with word timing\n"
+        "[00:30.20]Second verse line\n"
+        "[01:45.20]The chorus with word timing"
     )
 
 
@@ -199,3 +203,141 @@ def test_extract_tolerates_some_untimed_lines() -> None:
     """Test that LRC content with a minority of untimed lines is still detected."""
     lyrics = "[00:12.00]First line\n[00:15.30]Second line\nuntimed line"
     assert extract_lrc_lyrics(lyrics) == lyrics
+
+
+def test_parse_enhanced_lrc_words() -> None:
+    """Test word slices and line-only verses with the file offset applied."""
+    lyrics = (
+        "[ar:Some Artist]\n"
+        "[offset:+500]\n"
+        "[00:12.50]<00:12.50>Ich <00:12.90>ballalalalaler <00:13.40>Löcher in die Nacht\n"
+        "[00:15.00]instrumental\n"
+    )
+    document = parse_enhanced_lrc(lyrics)
+    assert document is not None
+    assert len(document.lines) == 2
+    line = document.lines[0]
+    assert line.start == 12.0
+    assert line.text == "Ich ballalalalaler Löcher in die Nacht"
+    assert [word.text for word in line.words or []] == [
+        "Ich ",
+        "ballalalalaler ",
+        "Löcher in die Nacht",
+    ]
+    assert [word.start for word in line.words or []] == [12.0, 12.4, 12.9]
+    assert all(word.end is None for word in line.words or [])
+    assert "".join(word.text for word in line.words or []) == line.text
+    assert document.lines[1].text == "instrumental"
+    assert document.lines[1].start == 14.5
+    assert document.lines[1].words is None
+
+
+def test_parse_enhanced_lrc_prefix_and_trailing_text() -> None:
+    """Test that text before the first tag and after the last tag stays in the words."""
+    document = parse_enhanced_lrc("[00:01.00]Hello <00:01.00>world <00:01.50>again")
+    assert document is not None
+    line = document.lines[0]
+    assert [word.text for word in line.words or []] == ["Hello world ", "again"]
+    assert "".join(word.text for word in line.words or []) == line.text
+
+
+def test_parse_enhanced_lrc_ignores_line_only_lrc() -> None:
+    """Test that plain LRC does not produce a word-level document."""
+    assert parse_enhanced_lrc("[00:12.00]No word timings here") is None
+    assert parse_enhanced_lrc(None) is None
+    assert parse_enhanced_lrc("") is None
+
+
+def test_parse_enhanced_lrc_applies_offset_written_after_the_lines() -> None:
+    """Test that a file-wide offset is applied even when the tag comes last."""
+    document = parse_enhanced_lrc("[00:10.00]<00:10.00>Hello\n[offset:+1000]")
+    assert document is not None
+    line = document.lines[0]
+    assert line.start == 9.0
+    assert line.words is not None
+    assert line.words[0].start == 9.0
+
+
+def test_normalize_applies_offset_to_line_timestamps() -> None:
+    """The fallback line lyrics use the same offset as the word document."""
+    lyrics = "[offset:+500]\n[00:12.50]<00:12.50>Hello <00:13.00>world\n"
+    document = parse_enhanced_lrc(lyrics)
+    assert document is not None
+    assert normalize_lrc_lyrics(lyrics) == "[00:12.00]Hello world"
+    assert document.lines[0].start == 12.0
+    assert document.lines[0].words is not None
+    assert document.lines[0].words[0].start == 12.0
+
+
+def test_parse_enhanced_lrc_closing_tag_sets_word_end() -> None:
+    """A closing tag without text becomes the end of the preceding word."""
+    document = parse_enhanced_lrc(
+        "[00:01.00]<00:01.00>Hello<00:02.00>\n[00:03.00]<00:03.00>world<00:03.50>\n"
+    )
+    assert document is not None
+    first = document.lines[0]
+    assert first.words is not None
+    assert [(word.text, word.start, word.end) for word in first.words] == [
+        ("Hello", 1.0, 2.0),
+    ]
+    last = document.lines[1]
+    assert last.words is not None
+    assert [(word.text, word.start, word.end) for word in last.words] == [
+        ("world", 3.0, 3.5),
+    ]
+
+
+def test_parse_enhanced_lrc_prefix_starts_at_line_time() -> None:
+    """Opening text without its own tag is highlighted from the line timestamp."""
+    document = parse_enhanced_lrc("[00:01.00]Hello <00:02.00>world\n")
+    assert document is not None
+    line = document.lines[0]
+    assert line.start == 1.0
+    assert line.text == "Hello world"
+    assert [(word.text, word.start, word.end) for word in line.words or []] == [
+        ("Hello ", 1.0, 2.0),
+        ("world", 2.0, None),
+    ]
+
+
+def test_parse_enhanced_lrc_closing_tag_keeps_space() -> None:
+    """Whitespace between a closing tag and the next word stays in the line."""
+    document = parse_enhanced_lrc("[00:01.00]<00:01.00>Hello<00:01.50> <00:02.00>world\n")
+    assert document is not None
+    line = document.lines[0]
+    assert line.text == "Hello world"
+    assert [(word.text, word.start, word.end) for word in line.words or []] == [
+        ("Hello ", 1.0, 1.5),
+        ("world", 2.0, None),
+    ]
+
+
+def test_parse_enhanced_lrc_spaces_around_timestamps() -> None:
+    """A space on both sides of a timestamp does not double in the line."""
+    document = parse_enhanced_lrc(
+        "[00:00.00]<00:00.04> When <00:00.16> the <00:00.30>music plays\n"
+    )
+    assert document is not None
+    line = document.lines[0]
+    assert line.text == "When the music plays"
+    assert "".join(word.text for word in line.words or []) == line.text
+
+
+def test_parse_enhanced_lrc_repeats_word_lines_for_each_timestamp() -> None:
+    """A repeated line gets its own copy with word timings shifted to match."""
+    document = parse_enhanced_lrc("[00:10.00][00:30.00]<00:10.00>Hello <00:10.50>world\n")
+    assert document is not None
+    assert [line.start for line in document.lines] == [10.0, 30.0]
+    assert [line.text for line in document.lines] == ["Hello world", "Hello world"]
+    assert [[word.start for word in line.words or []] for line in document.lines] == [
+        [10.0, 10.5],
+        [30.0, 30.5],
+    ]
+
+
+def test_track_lyrics_stays_a_tuple_on_the_wire() -> None:
+    """Test that the named tuple still serializes as the old three-item list."""
+    lyrics = TrackLyrics(plain="plain", lrc="[00:01.00]line", word=None)
+    assert json.loads(json.dumps(lyrics)) == ["plain", "[00:01.00]line", None]
+    assert lyrics.has_timed is True
+    assert TrackLyrics(plain="plain").has_timed is False
