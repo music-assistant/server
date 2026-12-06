@@ -458,6 +458,9 @@ same way), but on the same source, which keeps feeding, and re-anchors them on a
 lead at the source's position. The receivers are then sent their new position. A start
 is not re-synced, since that would drop the first seconds of the track. A seek within
 the long lead of a cold start lands on that start, so it lags as much as the start did.
+A session without a live timeline (not started, parked, paused, or its source ended) is
+left alone, and so is media that started while the re-sync waited for the player: each
+of those plays a new stream from the source's position anyway.
 
 ## DACP (Digital Audio Control Protocol)
 
