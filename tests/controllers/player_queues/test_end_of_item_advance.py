@@ -34,7 +34,8 @@ from music_assistant.controllers.player_queues.state import PlayerQueueData, Sle
 from tests.controllers.player_queues import player_kinds
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Callable, Coroutine
+    from collections.abc import AsyncIterator, Callable
+    from types import CoroutineType
 
     from music_assistant.controllers.player_queues.helpers import CompareState
 
@@ -90,7 +91,7 @@ class _Rig:
             started_session_id=SESSION_ID,
             played_session_id=SESSION_ID,
         )
-        self.tasks: list[Coroutine[Any, Any, None]] = []
+        self.tasks: list[CoroutineType[Any, Any, None]] = []
         ctrl = self.ctrl = PlayerQueuesController.__new__(PlayerQueuesController)
         ctrl._queue_data = {QUEUE_ID: self.queue_data}
         self.logger = ctrl.logger = MagicMock()
