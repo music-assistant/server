@@ -1143,6 +1143,9 @@ class MediaResolver:
                 # checked after resolving, as an ItemMapping child only reveals it once resolved.
                 if isinstance(entry.item, Radio) and entry.item.is_dynamic:
                     continue
+                # a live source plays when it is selected on a player, never from a queue
+                if entry.item.media_type == MediaType.AUDIO_SOURCE:
+                    continue
                 origin = entry.origin
                 if origin is None or origin.container is None:
                     # the folder's direct entries are played from the folder

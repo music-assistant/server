@@ -179,8 +179,7 @@
       }
     },
     "default_enqueue_option_live_sources": {
-      "label": "Pressing play on a radio station or live source",
-      "description": "A live source is an input such as Spotify Connect or an AirPlay receiver.",
+      "label": "Pressing play on a radio station",
       "options": {
         "play": "Keep the queue",
         "replace": "Replace the queue"

@@ -116,7 +116,7 @@ analogous to how the Player Controller pairs runtime state with the wire `Player
   afterwards nothing reaches them, and the track being started needs the source slot they hold.
 - **Shuffle is a queue setting; only the media's own order overrides it.** Shuffle stays as the
   user left it across everything they play, except when the media carries an order of its own:
-  starting an album, podcast, podcast episode, audiobook or audio source (`ORDERED_MEDIA_TYPES`)
+  starting an album, podcast, podcast episode or audiobook (`ORDERED_MEDIA_TYPES`)
   with *play* or *replace* switches shuffle off, because those are sequenced content rather than a
   pool of tracks. An artist counts as sequenced too when it plays its albums under an album
   order. Top tracks, an artist without library albums, and authors or narrators keep the queue's shuffle. An explicit `shuffle` argument on `play_media` sets the queue's shuffle for every
@@ -155,7 +155,9 @@ debounced and marked persistent, and each category is written only when its cont
 the items list only when the items change, and the state only when its persist-worthy content changes
 (volatile playback-progress fields such as elapsed time are ignored), so neither is re-serialized on
 every state tick. Restore is resilient — the queue's settings survive even if some media items no
-longer deserialize, and an incompatible cache-format version is discarded rather than misread. On
+longer deserialize, and an incompatible cache-format version is discarded rather than misread. A
+live source plays when it is selected on a player, never from a queue, so one that a stored queue
+still holds is restored in its place as an unavailable item, which playback skips. On
 player registration `PlayerQueueData.from_cache` restores both, recomputes the dynamic-source flag,
 and resets the play-action-in-progress flag in case the server was killed mid-action (the runtime-only
 fields reset to their defaults). On permanent player removal the whole record and both cache entries

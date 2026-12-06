@@ -1533,7 +1533,6 @@ class StreamsAudio:
         pcm_format: AudioFormat,
         raise_on_error: bool = True,
         display_name: str | None = None,
-        on_no_audio: Callable[[], None] | None = None,
         source_session: AudioSourceSession | None = None,
         stream_session_id: str | None = None,
     ) -> AsyncGenerator[bytes]:
@@ -1556,8 +1555,6 @@ class StreamsAudio:
         :param pcm_format: Output PCM format the consumer wants.
         :param raise_on_error: Re-raise stream errors instead of swallowing them.
         :param display_name: Name to identify the source by in the logs.
-        :param on_no_audio: Called when the stream failed without ever producing
-            audio, so the caller can mark its own copy of the source unplayable.
         :param source_session: The live source session this stream plays, whose audio the
             analysis providers that may analyse the source follow while it streams.
         :param stream_session_id: Token of the stream request that claimed source_session
@@ -1587,9 +1584,6 @@ class StreamsAudio:
                     yield chunk
         except AudioError as err:
             streamdetails.stream_error = True
-            if bytes_received == 0 and not isinstance(err, ProviderStreamLimitError):
-                if on_no_audio is not None:
-                    on_no_audio()
             if raise_on_error:
                 raise
             logger.error(
@@ -1634,9 +1628,6 @@ class StreamsAudio:
         Volume normalization and other filters are applied on-the-fly when reading
         from the buffer.
 
-        AudioSource items dispatch to ``get_audio_source_stream`` instead: they
-        are realtime and bypass the buffering/normalization/filter machinery.
-
         :param queue_item: The queue item to stream, with its stream details resolved.
         :param pcm_format: The PCM format of the output.
         :param seek_position: The position to start at in seconds.
@@ -1658,27 +1649,9 @@ class StreamsAudio:
         if seek_position_ms is not None:
             seek_position, exact_seek = seek_position_ms / 1000, True
 
-        # streamdetails are cached and reused for retries; reset this before any
-        # media-type-specific dispatch so AudioSource failures do not stick.
+        # streamdetails are cached and reused for retries; reset this so an earlier
+        # failure does not stick.
         streamdetails.stream_error = False
-
-        if queue_item.media_type == MediaType.AUDIO_SOURCE:
-
-            def _mark_item_unavailable() -> None:
-                queue_item.available = False
-
-            async with aclosing(
-                self.get_audio_source_stream(
-                    streamdetails=streamdetails,
-                    pcm_format=pcm_format,
-                    raise_on_error=raise_on_error,
-                    display_name=queue_item.name,
-                    on_no_audio=_mark_item_unavailable,
-                )
-            ) as source_pcm:
-                async for chunk in source_pcm:
-                    yield chunk
-            return
 
         logger = self.logger.getChild("queue_item_stream")
 
@@ -3919,8 +3892,8 @@ class StreamsAudio:
             self.logger.warning("seeking is not possible on duration-less streams!")
             seek_position = 0
 
-        if streamdetails.media_type in (MediaType.RADIO, MediaType.AUDIO_SOURCE):
-            # radio stations and live audio sources hand over their audio at playback pace
+        if streamdetails.media_type == MediaType.RADIO:
+            # radio stations hand over their audio at playback pace
             streamdetails.is_realtime = True
 
         # set queue_id on the streamdetails so we know what is being streamed
@@ -5446,9 +5419,9 @@ class StreamsAudio:
 
         :param queue_track: The upcoming queue item.
         """
-        # live audio (radio, plugin or audio source) cannot be flowed; let the
+        # live audio (radio or plugin) cannot be flowed; let the
         # queue controller fall back to single-item streaming for this item
-        if queue_track.media_type in (MediaType.RADIO, MediaType.AUDIO_SOURCE):
+        if queue_track.media_type == MediaType.RADIO:
             self.logger.info(
                 "Live media item %s (%s, %s) encountered in flow stream "
                 "- breaking out to single item stream",

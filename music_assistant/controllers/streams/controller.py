@@ -1259,38 +1259,8 @@ class StreamsController(CoreController):
         queue_item_id = queue_item.queue_item_id
         # the sweeps over open requests read the item from here, however the URL named it
         request[_REQUEST_QUEUE_ITEM_ID] = queue_item_id
-
-        is_audio_source = (
-            queue_item.media_item is not None
-            and queue_item.media_item.media_type == MediaType.AUDIO_SOURCE
-        )
         hls_part = request.match_info.get("hls_part")
 
-        # HEAD probes for AudioSource items return a minimal response without
-        # touching the plugin. on_source_selected is the lifecycle hook that
-        # claims ownership and fires off transfer/handoff side effects (stop
-        # the previous player, redirect on disallowed switch, etc.), and a
-        # renderer probing with HEAD before GET should not trigger any of
-        # that. The actual GET request goes through the full hook chain.
-        if request.method != "GET" and is_audio_source:
-            return await _serve_audio_source_item_head(self.mass, request, queue_item, hls_part)
-
-        # Fire on_source_selected hook for every AudioSource GET — this is the
-        # single point where exclusive plugin sources claim ownership. Firing
-        # unconditionally (regardless of whether streamdetails are cached from
-        # a previous request) means a disconnect/reconnect for the same queue
-        # item re-claims the lock with a fresh session id, instead of streaming
-        # against the stale ownership of the prior request.
-        # Source identity comes from queue_item.media_item because streamdetails
-        # may not exist yet on the first request.
-        # stream_session_id is a fresh per-request token threaded through to
-        # on_source_unselected so the provider can distinguish a stale
-        # teardown (e.g. a same-queue reconnect's first request completing
-        # AFTER its replacement has already started streaming) from the
-        # currently active session's real teardown.
-        audio_source_provider: AudioSourceMixin | None = None
-        audio_source_id: str | None = None
-        stream_session_id = uuid4().hex
         # registered before any await below: a session rotation mid-setup must be
         # able to abort this response too, or a stale request keeps its connection
         # open (gating some players' cutover) until the player times it out
@@ -1316,43 +1286,6 @@ class StreamsController(CoreController):
                 # slot this request needs; this request counts as open, so asking for a track
                 # again keeps its source
                 await self._release_abandoned_item_sources(queue_id, session_id, pq_data)
-            if (
-                is_audio_source
-                # the live HLS stream of a source selects it for as long as it runs
-                and hls_part is None
-                and queue_item.media_item is not None
-                and (prov := self.mass.get_provider(queue_item.media_item.provider))
-                and isinstance(prov, AudioSourceMixin)
-            ):
-                audio_source_id = queue_item.media_item.item_id
-                # Wire the provider into the finally block BEFORE awaiting the
-                # hook: if the provider partially mutates state (claims the lock,
-                # records the session id) and then raises a non-RuntimeError
-                # exception (buggy plugin, asyncio.CancelledError, etc.), the
-                # finally must still fire on_source_unselected so the lock gets
-                # released. The provider's session-id guard makes a spurious
-                # release a no-op if the lock was never actually claimed.
-                audio_source_provider = prov
-                try:
-                    await prov.on_source_selected(
-                        audio_source_id, player_id, queue_id, stream_session_id
-                    )
-                except RuntimeError as err:
-                    # Provider intentionally aborts the original request (e.g.
-                    # allow_player_switch=False has just redirected play_media to
-                    # the configured target). Surface as 404 so the disallowed
-                    # player drops the connection cleanly instead of treating an
-                    # uncaught 500 as transient and retrying. The provider
-                    # contract requires raising BEFORE claiming, so this is a
-                    # clean abort — but we still let the finally run, where the
-                    # session-id guard makes the unselect a no-op.
-                    self.logger.info(
-                        "AudioSource %s aborted stream for player %s: %s",
-                        audio_source_id,
-                        player_id,
-                        err,
-                    )
-                    raise web.HTTPNotFound(reason=str(err))
             await self._ensure_item_streamdetails(request, queue_item)
             if request.method == "GET" and queue_item.media_type == MediaType.PODCAST_EPISODE:
                 await self._wait_for_source_length(request, player, queue_item)
@@ -1377,31 +1310,6 @@ class StreamsController(CoreController):
             return resp
         finally:
             self._end_item_request(request, pq_data, queue_item_id, stream_entry, end_item_claim)
-            # Paired with on_source_selected — fires regardless of how streaming
-            # ended (normal completion, client disconnect, exception). Lets
-            # NAMED_PIPE plugins release ownership without depending on an
-            # external session event. The stream_session_id is the same token
-            # passed to on_source_selected; the provider must reject the
-            # callback if it does not match the currently stored active
-            # session (otherwise a stale teardown from a superseded same-queue
-            # request would clear the live claim of its replacement).
-            if audio_source_provider is not None and audio_source_id is not None:
-                # Provider teardown failures must not break the response cycle
-                # (we're already in finally for a stream that ended one way or
-                # another), but they MUST surface in logs — otherwise a buggy
-                # plugin leaks _in_use_by_queue forever and there is no trail.
-                try:
-                    await audio_source_provider.on_source_unselected(
-                        audio_source_id, queue_id, stream_session_id
-                    )
-                except Exception:
-                    self.logger.warning(
-                        "on_source_unselected raised for provider %s source %s queue %s",
-                        audio_source_provider.instance_id,
-                        audio_source_id,
-                        queue_id,
-                        exc_info=True,
-                    )
             if hold_until_played_out:
                 await self._finish_item_stream(
                     request, resp, pq_data, queue_item, session_id, player
@@ -1689,7 +1597,7 @@ class StreamsController(CoreController):
             queue = self.mass.player_queues.get(queue_id)
             queue_session_id = media.queue_session_id
             flow_mode = protocol_player is not None and protocol_player.flow_mode
-            if media.media_type in (MediaType.RADIO, MediaType.AUDIO_SOURCE):
+            if media.media_type == MediaType.RADIO:
                 # flow_mode for live/infinite streams is pointless
                 flow_mode = False
             if flow_mode:
@@ -1740,18 +1648,6 @@ class StreamsController(CoreController):
                 queue_session_id,
                 player_id,
             )
-            # mirror the on_source_selected/unselected lifecycle the HTTP route
-            # fires, so direct-PCM consumers (AirPlay, Snapcast, UGP) honour the
-            # plugin contract too
-            if (
-                queue_item.media_item is not None
-                and queue_item.media_item.media_type == MediaType.AUDIO_SOURCE
-            ):
-                inner_stream = self._wrap_with_audio_source_lifecycle(
-                    inner=inner_stream,
-                    queue_item=queue_item,
-                    player_id=player_id or media.source_id,
-                )
             # the HTTP route and the flow stream record the first chunk that goes out to the
             # player; this stream is handed to the player provider itself, so record it here, on
             # the final stream: an overlay mix that fails before emitting audio served nothing
@@ -2248,61 +2144,6 @@ class StreamsController(CoreController):
             raise AudioError(f"Unknown (or invalid) audio source session: {media.queue_session_id}")
         return session
 
-    async def _wrap_with_audio_source_lifecycle(
-        self,
-        inner: AsyncGenerator[bytes],
-        queue_item: QueueItem,
-        player_id: str,
-    ) -> AsyncGenerator[bytes]:
-        """
-        Wrap an AudioSource queue item stream with on_source_selected/unselected hooks.
-
-        Direct-PCM consumers (AirPlay, Snapcast, UGP, ...) call ``get_stream`` instead
-        of going through the HTTP route, but the plugin contract requires the
-        lifecycle hooks to fire for every actual stream request — they're what
-        claim/release the per-queue exclusive ownership and trigger acquisition
-        side effects like the Spotify Connect Web API play kick. This wrapper
-        gives those consumers the same lifecycle the HTTP route already provides.
-
-        :param inner: The underlying audio stream generator.
-        :param queue_item: The AudioSource queue item being streamed.
-        :param player_id: The id the stream is requested under.
-        """
-        media_item = queue_item.media_item
-        assert media_item is not None  # caller checked media_type == AUDIO_SOURCE
-        prov = self.mass.get_provider(media_item.provider)
-        queue_id = queue_item.queue_id
-        if not isinstance(prov, AudioSourceMixin):
-            async with aclosing(inner):
-                async for chunk in inner:
-                    yield chunk
-            return
-        source_id = media_item.item_id
-        stream_session_id = uuid4().hex
-        # single try/finally so on_source_unselected fires even when
-        # on_source_selected raises after partially claiming state; the
-        # provider's session_id guard makes a no-op claim release safe.
-        try:
-            try:
-                await prov.on_source_selected(source_id, player_id, queue_id, stream_session_id)
-            except RuntimeError as err:
-                # provider intentionally aborts the request — surface as AudioError
-                raise AudioError(str(err)) from err
-            async with aclosing(inner):
-                async for chunk in inner:
-                    yield chunk
-        finally:
-            try:
-                await prov.on_source_unselected(source_id, queue_id, stream_session_id)
-            except Exception:
-                self.logger.warning(
-                    "on_source_unselected raised for provider %s source %s queue %s",
-                    prov.instance_id,
-                    source_id,
-                    queue_id,
-                    exc_info=True,
-                )
-
     async def _count_as_output_stream(self, inner: AsyncGenerator[bytes]) -> AsyncGenerator[bytes]:
         """
         Forward a queue stream while it counts towards the active-output-stream gauge.
@@ -2479,11 +2320,10 @@ class StreamsController(CoreController):
             if queue_item.media_type != MediaType.TRACK
             else DLNA_CONTENT_FEATURES
         )
-        # a radio or live item carries its titles in the stream for a player that shows them
+        # a radio item carries its titles in the stream for a player that shows them
         icy = (
             self._icy_framing(request, lambda: queue_item, full=False)
-            if player.shows_stream_titles
-            and queue_item.media_type in (MediaType.RADIO, MediaType.AUDIO_SOURCE)
+            if player.shows_stream_titles and queue_item.media_type == MediaType.RADIO
             else None
         )
         headers = {
@@ -2590,9 +2430,9 @@ class StreamsController(CoreController):
         if (
             first_chunk_received
             and not stream_completed
-            and queue_item.media_type in (MediaType.RADIO, MediaType.AUDIO_SOURCE)
+            and queue_item.media_type == MediaType.RADIO
         ):
-            # a radio or live item never ends by itself
+            # a radio item never ends by itself
             self._watch_lost_stream(request, pq_data, session_id, player, queue_item.queue_item_id)
         if stream_completed and first_chunk_received and not queue_item.streamdetails.stream_error:
             self._mark_served_to_end(queue_id, session_id, queue_item_id)
@@ -2677,32 +2517,14 @@ class StreamsController(CoreController):
             session_id=session_id,
             queue_item_id=queue_item.queue_item_id,
         )
-        filter_params = output_plan.filter_params
-        # Fast path for live AudioSource: when the player accepts WAV at the
-        # source's exact PCM rate/depth/channels and no filters apply, we
-        # skip the encode ffmpeg entirely and just stream a WAV header
-        # followed by the raw PCM bytes — saves an ffmpeg process and the
-        # latency of its internal buffer on every realtime stream.
-        audio_bytes: AsyncGenerator[bytes]
-        if (
-            queue_item.media_type == MediaType.AUDIO_SOURCE
-            and plan.output_format.content_type == ContentType.WAV
-            and not filter_params
-            and plan.output_format.sample_rate == plan.pcm_format.sample_rate
-            and plan.output_format.bit_depth == plan.pcm_format.bit_depth
-            and plan.output_format.channels == plan.pcm_format.channels
-        ):
-            audio_bytes = _wav_passthrough_stream(audio_input, plan.output_format)
-        else:
-            pacing = pacing_profile(queue_item.media_type, queue_item.streamdetails.is_realtime)
-            audio_bytes = get_ffmpeg_stream(
-                audio_input=audio_input,
-                input_format=plan.pcm_format,
-                output_format=plan.output_format,
-                filter_params=filter_params,
-                extra_input_args=output_pacing_args(pacing),
-            )
-        return audio_bytes
+        pacing = pacing_profile(queue_item.media_type, queue_item.streamdetails.is_realtime)
+        return get_ffmpeg_stream(
+            audio_input=audio_input,
+            input_format=plan.pcm_format,
+            output_format=plan.output_format,
+            filter_params=output_plan.filter_params,
+            extra_input_args=output_pacing_args(pacing),
+        )
 
     async def _write_item_stream(
         self,
@@ -3662,7 +3484,7 @@ class StreamsController(CoreController):
                 STREAM_HEAD_START[profile],
                 lambda: queue_data.session_id == session_id,
                 self.logger,
-                window=queue_item.media_type in (MediaType.RADIO, MediaType.AUDIO_SOURCE),
+                window=queue_item.media_type == MediaType.RADIO,
             )
             self._live_hls_streams.add(url_player_id, key, live)
             self._update_audio_processing_context(
@@ -3695,7 +3517,6 @@ class StreamsController(CoreController):
                     plan.output_format,
                     plan.fade_in_pending,
                     session_id,
-                    url_player_id,
                 )
             )
         return await self._serve_live_part(request, live)
@@ -3857,13 +3678,11 @@ class StreamsController(CoreController):
         output_format: AudioFormat,
         fade_in_pending: bool,
         session_id: str,
-        url_player_id: str,
     ) -> AsyncGenerator[bytes]:
         """
         Encode the live HLS stream of a queue item, for as long as the stream runs.
 
-        The stream holds the claim on the item, and the selection of a live source, while it
-        runs.
+        The stream holds the claim on the item while it runs.
 
         :param live: The live HLS stream.
         :param queue: The queue the item plays on.
@@ -3874,7 +3693,6 @@ class StreamsController(CoreController):
         :param output_format: Format of the stream.
         :param fade_in_pending: Whether the item before mixed a fade into this one.
         :param session_id: The playback session the stream belongs to.
-        :param url_player_id: The id the player fetches the stream under.
         """
         assert queue_item.streamdetails is not None
         end_claim = self.audio.claim_item(
@@ -3883,13 +3701,6 @@ class StreamsController(CoreController):
             f"live HLS stream of {player.display_name} for {queue_item.name}",
         )
         try:
-            if (
-                queue_item.media_item is not None
-                and queue_item.media_item.media_type == MediaType.AUDIO_SOURCE
-            ):
-                audio_input = self._wrap_with_audio_source_lifecycle(
-                    audio_input, queue_item, url_player_id
-                )
             audio_input = self._follow_single_item_stream(
                 audio_input, queue_item, session_id, loads_next=True, faded_in=fade_in_pending
             )
@@ -5184,7 +4995,7 @@ class _ItemStreamPlan:
     pcm_format: AudioFormat
     output_format: AudioFormat
     headers: dict[str, str]
-    # frames the titles into the stream, for a radio or live item on a player that shows them
+    # frames the titles into the stream, for a radio item on a player that shows them
     icy: _IcyFraming | None
 
     @property
@@ -5364,44 +5175,6 @@ def _resolve_queue_item(
         if not queue_item:
             raise web.HTTPNotFound(reason=f"Unknown Queue item: {queue_item_id}")
     return queue_item
-
-
-async def _serve_audio_source_item_head(
-    mass: MusicAssistant, request: web.Request, queue_item: QueueItem, hls_part: str | None
-) -> web.StreamResponse:
-    """
-    Answer a HEAD probe for a queue item that is a live audio source, without its plugin.
-
-    :param mass: The Music Assistant instance.
-    :param request: The probe to answer.
-    :param queue_item: The queue item, whose media item is the live audio source.
-    :param hls_part: The part of an HLS stream the url names, if it names one.
-    :raises web.HTTPNotFound: When the provider of the source is gone.
-    """
-    # Validate the AudioSource provider still exists before advertising the
-    # source. Many DLNA renderers cache HEAD responses; returning 200
-    # for a URI whose provider has been unloaded would lie to the
-    # renderer and the follow-up GET would fail unrecoverably.
-    assert queue_item.media_item is not None
-    if not isinstance(mass.get_provider(queue_item.media_item.provider), AudioSourceMixin):
-        raise web.HTTPNotFound(
-            reason=f"AudioSource provider {queue_item.media_item.provider} unavailable"
-        )
-    # For PCM-fmt URLs, advertise audio/wav in HEAD: most DLNA renderers
-    # key off the HEAD Content-Type to pick a decoder and do not handle
-    # raw PCM (application/octet-stream). The actual GET response will
-    # still wrap the bytes into a WAV container if needed via the same
-    # mime-type translation downstream.
-    head_fmt = request.match_info["fmt"]
-    if ContentType.try_parse(head_fmt).is_pcm():
-        head_fmt = ContentType.WAV.value
-    if hls_part is not None:
-        head_fmt = "m3u8" if hls_part == PLAYLIST_NAME else "mp4"
-    resp = web.StreamResponse(
-        status=200, reason="OK", headers=_audio_source_headers(queue_item.name, head_fmt)
-    )
-    await resp.prepare(request)
-    return resp
 
 
 def _queue_item_key(request: web.Request, queue_item: QueueItem) -> KeptStreamKey:

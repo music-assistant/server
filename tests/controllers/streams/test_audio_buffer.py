@@ -1843,34 +1843,6 @@ async def test_stale_stream_error_reset_on_stream_start(mass_minimal: MusicAssis
     assert streamdetails.stream_error is False
 
 
-@pytest.mark.asyncio
-async def test_audio_source_stream_error_reset_on_retry(mass_minimal: MusicAssistant) -> None:
-    """A cached AudioSource stream clears a prior error before retrying."""
-    streamdetails = _make_stream_details(MediaType.AUDIO_SOURCE, duration=None, allow_seek=False)
-    streamdetails.stream_error = True
-    queue_item = QueueItem(
-        queue_id="player_a",
-        queue_item_id="source",
-        name="Source",
-        duration=0,
-        streamdetails=streamdetails,
-    )
-    controller = StreamsAudio(mass_minimal)
-
-    async def _source(
-        _streamdetails: StreamDetails, _pcm_format: AudioFormat
-    ) -> AsyncGenerator[bytes]:
-        yield ONE_SECOND_CHUNK
-
-    with patch.object(controller, "_iter_audio_source_pcm", _source):
-        chunks = [
-            chunk async for chunk in controller.get_queue_item_stream(queue_item, TEST_PCM_FORMAT)
-        ]
-
-    assert chunks == [ONE_SECOND_CHUNK]
-    assert streamdetails.stream_error is False
-
-
 # -- Provider-filled buffers --
 
 

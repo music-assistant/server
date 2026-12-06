@@ -1,7 +1,7 @@
 """
 Tests for the titles a single item stream carries for a player that shows them.
 
-A radio station or live source is one stream without an end, so a player can only learn
+A radio station is one stream without an end, so a player can only learn
 what plays from metadata inside the stream (ICY). A player kind that shows such titles gets
 them; the ICY setting of a player only applies to a queue in flow mode.
 """
@@ -98,7 +98,7 @@ async def _serve_item(
     return response
 
 
-@pytest.mark.parametrize("media_type", [MediaType.RADIO, MediaType.AUDIO_SOURCE])
+@pytest.mark.parametrize("media_type", [MediaType.RADIO])
 @pytest.mark.parametrize("icy_setting", ["disabled", "full"])
 async def test_an_item_without_an_end_carries_its_titles_for_a_player_that_shows_them(
     monkeypatch: pytest.MonkeyPatch, media_type: MediaType, icy_setting: str

@@ -189,7 +189,7 @@ their users and the streams that claim their items.
 
 A queue item becomes audio in three steps. `get_stream_details()` resolves the item to the stream details of one copy and stores them on the queue item. It runs just in time, as stream details expire. The choice of that copy is made by `SourceSelection` (`source_selection.py`, see [Stream Source Selection](#stream-source-selection)), and the stream a radio url points to is resolved by `RadioStreams` (`radio.py`). `get_audio_buffer()` then returns a ready buffer for the item. It serves one call per queue item at a time, so concurrent callers share one source, and when the provider has no free stream slot it picks another copy, stops a source that nothing needs, or makes a queue that is paused or plays the account for someone else give its slot up. Last, `get_media_stream()` decodes the source to the PCM the buffer stores, from a provider stream, a local or multi-part file, an HTTP or HLS url or a radio station, whose ICY, Shoutcast and HLS streams `RadioStreams` reads. A live audio source skips the buffer: `get_audio_source_stream()` hands its audio on as it arrives, no faster than it plays, and through ffmpeg only when the format differs.
 
-The stream a player gets is one of three. `get_queue_item_stream()` plays one item from its buffer, with volume normalization and the other filters applied as it is read. `get_queue_item_stream_with_smartfade()` plays one item with a crossfade into the next. `get_queue_flow_stream()` plays all items on one stream, which ends before a radio station or a live source. `get_overlay_mixed_stream()` mixes the queue's audio overlay into the stream that plays it.
+The stream a player gets is one of three. `get_queue_item_stream()` plays one item from its buffer, with volume normalization and the other filters applied as it is read. `get_queue_item_stream_with_smartfade()` plays one item with a crossfade into the next. `get_queue_flow_stream()` plays all items on one stream, which ends before a radio station. `get_overlay_mixed_stream()` mixes the queue's audio overlay into the stream that plays it.
 
 Each stream is built in one PCM format. A single item gets the highest rate the player supports up to the source rate, so the source is never upsampled, and the source bit depth unless crossfade, volume normalization or DSP is active, which need 32-bit float headroom (`select_pcm_format()`). The one format of a flow stream is described in [Stream Entry Points](#stream-entry-points). What the player receives, and the filters that get it there, come from `get_output_format()`, `item_output_format()` and `get_player_output_plan()`; player providers that build their own streams use these as well.
 
@@ -268,7 +268,7 @@ Music Provider -> get_media_stream() -> FFmpeg (decode to raw PCM)
 | Route or call | Handler | Serves |
 |---------------|---------|--------|
 | `/flow/{session_id}/{queue_id}/{queue_item_id}/{player_id}.{fmt}` | `serve_queue_flow_stream` | The flow stream of a queue |
-| `/single/{session_id}/{queue_id}/{queue_item_id}/{player_id}.{fmt}`, `/single/{session_id}/{queue_id}/pos/{queue_index}/{player_id}.{fmt}` | `serve_queue_item_stream` | One queue item: a track, a radio station or a live source in the queue |
+| `/single/{session_id}/{queue_id}/{queue_item_id}/{player_id}.{fmt}`, `/single/{session_id}/{queue_id}/pos/{queue_index}/{player_id}.{fmt}` | `serve_queue_item_stream` | One queue item: a track or a radio station |
 | `/source/{session_id}/{source_player_id}/{player_id}.{fmt}` | `serve_audio_source_stream` | A live source that plays on the player |
 | `/announcement/{player_id}.{fmt}` | `serve_announcement_stream` | The announcement that waits for a player |
 | `/live_announcement/{session_id}.wav` | `LiveAnnouncementManager.serve_stream` | The speech of a live announcement, for the announcement renderer (see [Inbound Audio](#inbound-audio)) |
@@ -282,7 +282,7 @@ A stream is asked for under the id of a protocol (or a player), and `PlayersCont
 
 Whether a queue plays as one continuous stream (flow mode) or one stream per item is decided at every play start, in `resolve_stream_url` and `get_stream`. The playback method setting of the protocol decides: `PlayerProtocol.flow_mode` holds when it is "continuous", and `PlayerProtocol.playback_methods` and `default_playback_method` give what a protocol offers and what it plays without a choice. A radio station or a live source never plays in flow mode.
 
-A flow stream plays in one format from its first track to its end: the sample rate of that track, snapped to a rate the player takes, and its bit depth, or 32-bit float when anything processes the audio (`select_flow_pcm_format`). Later tracks are converted to it, whatever their rate or bit depth. The stream ends early only before a radio station or a live source in the queue, which the queue controller then plays as a stream of its own. Outside flow mode, every item stream gets a format of its own (`select_pcm_format`).
+A flow stream plays in one format from its first track to its end: the sample rate of that track, snapped to a rate the player takes, and its bit depth, or 32-bit float when anything processes the audio (`select_flow_pcm_format`). Later tracks are converted to it, whatever their rate or bit depth. The stream ends early only before a radio station, which the queue controller then plays as a stream of its own. Outside flow mode, every item stream gets a format of its own (`select_pcm_format`).
 
 Crossfade, the audio overlay and a declared tail overlap do not change that decision. A protocol mixes one item into the next in flow mode, and outside it only when it gets its next item ahead of time and plays gapless (`PlayerProtocol.mixes_item_boundaries`); any other protocol plays the tracks of a queue with crossfade on without it. The audio overlay plays on the flow stream, and on a radio station's own stream. The queue controller refuses to switch either on for a player whose playback method cannot play it, with an error that names the method to pick.
 
@@ -439,7 +439,7 @@ The item meets what a file asks, apart from the codec: a known duration, normal 
 
 ### A Stream without a Length as HLS
 
-A player that takes a codec only as HLS (`Delivery.HLS` without `Delivery.STREAM`, for FLAC only, see [Players by Trait](#players-by-trait)) gets every stream without a length in that codec as a live HLS stream (`live_hls_stream.py`): the flow stream (under `/flow/.../index.m3u8`), a radio station, a live source in the queue and an item that can not declare its length (under `/single/...`), and a live source that plays on the player (under `/source/...`).
+A player that takes a codec only as HLS (`Delivery.HLS` without `Delivery.STREAM`, for FLAC only, see [Players by Trait](#players-by-trait)) gets every stream without a length in that codec as a live HLS stream (`live_hls_stream.py`): the flow stream (under `/flow/.../index.m3u8`), a radio station and an item that can not declare its length (under `/single/...`), and a live source that plays on the player (under `/source/...`).
 
 One encode runs for the stream, in fragmented MP4 as for VOD, and its fragments are listed in the playlist as they are cut. A player only ever gets a segment whose audio exists. There are no titles in the stream: FLAC in fragmented MP4 has no place for them on a Sonos speaker (only ID3 in MPEG-TS has).
 
@@ -604,7 +604,6 @@ audio stream:
 | A single item as a live HLS stream | `/single/.../index.m3u8` and its segments | The item's | [A Stream without a Length as HLS](#a-stream-without-a-length-as-hls) |
 | The flow stream | `/flow/...` (also as live HLS), `get_stream()` | One per item it plays | [Stream Entry Points](#stream-entry-points) |
 | A radio station | `/single/...` (also as live HLS), `get_stream()` | ROLLING | [Buffer Modes](#buffer-modes) |
-| A live source in a queue | `/single/...` (also as live HLS), `get_stream()` | No | [Audio Analysis](#audio-analysis), [players README](../players/README.md#sleep-timer-announcements-and-audio-sources) |
 | A live source that plays on the player | `/source/...` (also as live HLS), `open_audio_source_stream()` and `get_stream()` | No | [A Stream without a Length as HLS](#a-stream-without-a-length-as-hls), [players README](../players/README.md#sleep-timer-announcements-and-audio-sources) |
 | An announcement | `/announcement/...`, `get_stream()` | No: rendered once in memory for all its readers | [players README](../players/README.md#sleep-timer-announcements-and-audio-sources) |
 | A live announcement | `/live_announcement/{session_id}.wav`, then played as an announcement | No: the speech is kept in memory | [Inbound Audio](#inbound-audio) |

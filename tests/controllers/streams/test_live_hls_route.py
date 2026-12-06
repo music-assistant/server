@@ -20,7 +20,7 @@ from music_assistant.controllers.streams.live_hls_stream import (
     LIVE_SOURCE_IDLE_TIMEOUT,
     LiveHlsStream,
 )
-from music_assistant.models.media_capabilities import AudioSourceMixin, AudioSourceRefusedError
+from music_assistant.models.media_capabilities import AudioSourceRefusedError
 from music_assistant.models.player_protocol import Delivery, PlayableFormat
 from music_assistant.providers.bluesound.player import BluesoundPlayer
 from tests.controllers.streams.route_rig import (
@@ -426,28 +426,6 @@ async def test_a_live_stream_starts_with_its_playlist(live_rig: _LiveRig) -> Non
     assert probe.status == 200
     assert probe.headers["Content-Type"] == "application/vnd.apple.mpegurl"
     assert rig.encodes == 0
-
-
-async def test_a_live_source_in_the_queue_is_selected_by_its_stream_alone(
-    live_rig: _LiveRig,
-) -> None:
-    """The requests for its parts come and go: the stream holds the source while it runs."""
-    rig = live_rig
-    provider = MagicMock(spec=AudioSourceMixin)
-    provider.on_source_selected = AsyncMock()
-    provider.on_source_unselected = AsyncMock()
-    rig.ctrl.mass.get_provider.return_value = provider
-    rig.rig.queue_item.media_item = MagicMock(
-        media_type=MediaType.AUDIO_SOURCE, item_id="spotify_connect", provider="spotify"
-    )
-
-    answered_body(await _fetch_item(rig, "index.m3u8"))
-    await _played(rig, _fetch_item, 2)
-
-    provider.on_source_selected.assert_awaited_once()
-    assert rig.pacing == [(PacingProfile.LOW_LATENCY, 3)]
-    await rig.release()
-    provider.on_source_unselected.assert_awaited_once()
 
 
 async def test_the_flow_stream_goes_out_as_an_event_stream(live_rig: _LiveRig) -> None:

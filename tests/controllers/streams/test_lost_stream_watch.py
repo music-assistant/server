@@ -2,7 +2,7 @@
 Tests for a player that closes a stream it plays and never asks for it again.
 
 Some receivers reset the connection of a stream they play and keep reporting that they
-play. A stream that would not have ended by itself (a flow stream, a radio or live item)
+play. A stream that would not have ended by itself (a flow stream, a radio item)
 and that the player closed is watched: unless the player asks for a stream of the
 session again within the grace period, the queue restarts where it plays now.
 """
@@ -127,8 +127,8 @@ async def test_a_flow_stream_that_was_not_lost_starts_no_wait(
 
 @pytest.mark.parametrize(
     ("media_type", "watched"),
-    [(MediaType.RADIO, True), (MediaType.AUDIO_SOURCE, True), (MediaType.TRACK, False)],
-    ids=["radio", "audio_source", "track"],
+    [(MediaType.RADIO, True), (MediaType.TRACK, False)],
+    ids=["radio", "track"],
 )
 async def test_only_a_lost_item_that_never_ends_starts_the_wait(
     monkeypatch: pytest.MonkeyPatch, media_type: MediaType, watched: bool
