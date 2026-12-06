@@ -117,9 +117,10 @@ say nothing about activity. The backend follows its own device's activity (`auth
 which taking playback back needs; as its own state, a second player would believe it
 already plays and never claim the session. `activate` moves the account's session to this
 device at its track and position, so `play()` continues it when it plays the requested
-context and starts that context from its beginning otherwise. A session playing on another
-device keeps playing and lands about a second after `activate` is acknowledged, announced
-only by `device_changed`, so the backend asks for a fresh snapshot then.
+context and starts that context from its beginning otherwise. A session that moves over from
+another device, through `activate` or a pick in the Spotify app, keeps playing and is announced
+only by `device_changed` (after an `activate`, about a second after its acknowledgement), so
+the backend asks for a fresh snapshot whenever its device becomes active.
 
 An `auth_state` reporting `logged_in: false` is always a `SESSION_INACTIVE`, never an
 error: the daemon keeps advertising itself for Connect while logged out, so awaiting a

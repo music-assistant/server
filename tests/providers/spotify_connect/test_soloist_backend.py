@@ -1442,6 +1442,34 @@ async def test_session_is_reported_again_once_the_device_is_active() -> None:
     ]
 
 
+async def test_session_picked_in_the_app_is_reported_as_playing() -> None:
+    """A session handed over from the Spotify app, announced by device_changed only, plays."""
+    backend, events = _make_backend()
+    client = AsyncMock()
+    backend._client = client
+    replies: list[asyncio.Task[None]] = []
+
+    async def _reply() -> None:
+        state = _session_state("playing", is_active=True)
+        await backend._handle_event(_event("playback_state", state))
+
+    client.get_state.side_effect = lambda: replies.append(asyncio.create_task(_reply()))
+    await backend._handle_event(
+        _event("playback_state", _session_state("playing", is_active=False))
+    )
+    events.clear()
+
+    await backend._handle_event(_event("device_changed", SoloistDeviceChanged(is_active=True)))
+    await asyncio.gather(*replies)
+
+    client.get_state.assert_awaited_once()
+    assert [event.type for event in events] == [
+        BackendEventType.SESSION_ACTIVE,
+        BackendEventType.METADATA,
+        BackendEventType.PLAYING,
+    ]
+
+
 @pytest.mark.parametrize(
     ("status", "context", "resumed", "started"),
     [

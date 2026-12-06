@@ -893,15 +893,16 @@ class SoloistBackend(SpotifyConnectBackend):
         self._restart_error_count = 0
         data = event.data
         if (active := _reported_active(data)) is not None:
+            became_active = active and self._device_active is not True
             self._device_active = active
             pending = self._activation_state
-            if active and pending is not None and not pending.done():
-                if isinstance(data, SoloistPlaybackState):
+            if isinstance(data, SoloistPlaybackState):
+                if active and pending is not None and not pending.done():
                     pending.set_result(data)
-                elif self._client is not None:
-                    # a session moving over from another device lands after the activation's
-                    # state request, without a snapshot of its own
-                    await self._client.get_state()
+            elif became_active and self._client is not None:
+                # a session moving over from another device (an activation, or a pick in the
+                # Spotify app) comes without a snapshot, and its events so far were mirrored
+                await self._client.get_state()
         if self._device_active is False and isinstance(data, _SESSION_EVENTS):
             # another device's session: only its context is kept, to take playback back
             self._cache_uris(context=getattr(data, "context", None))
