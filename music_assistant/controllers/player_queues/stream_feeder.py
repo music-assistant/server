@@ -3,9 +3,8 @@ Stream feeding for the Player Queues controller.
 
 Handles handing the next queue item to the player and preparing its audio: enqueuing the upcoming
 item on the player, preloading its stream details, warming the next track's AudioBuffer ahead of
-playback, hinting it to a realtime source that can play it on, and releasing the audio of a queue
-that stops or is cleared. Owns no per-queue state; it is mixed into the controller and
-reads/mutates the controller's `PlayerQueueData` records.
+playback, and releasing the audio of a queue that stops or is cleared. Owns no per-queue state; it
+is mixed into the controller and reads/mutates the controller's `PlayerQueueData` records.
 """
 
 from __future__ import annotations
@@ -104,11 +103,10 @@ class StreamFeederMixin(_PlayerQueuesBase):
                 # unplayable items are skipped, so the prepared item can be a later one
                 queue_data.next_item_id_preparing = prepared_item.queue_item_id
                 # the queue can be replaced while the details are fetched: an item that left
-                # it no longer plays next, so it is neither prepared nor hinted to the source
-                # of the streamed item below
+                # it no longer plays next, so it is not prepared
                 if self.get_item(queue_id, prepared_item.queue_item_id) is None:
                     return
-                # nor is anything prepared or hinted for a queue whose playback ended meanwhile
+                # nor is anything prepared for a queue whose playback ended meanwhile
                 if queue_data.session_id is None:
                     return
                 if (streamed_item := self.get_item(queue_id, queue_item_id)) and (
@@ -121,11 +119,6 @@ class StreamFeederMixin(_PlayerQueuesBase):
                         prepared_item.name,
                         holder.name,
                     )
-                    if streamed_item.streamdetails and prepared_item.streamdetails:
-                        # the source may line the item up itself instead
-                        await holder.hint_next_item(
-                            streamed_item.streamdetails, prepared_item.streamdetails
-                        )
                     return
                 self.logger.debug(
                     "Preparing audio buffer for next track %s on queue %s",
@@ -177,52 +170,6 @@ class StreamFeederMixin(_PlayerQueuesBase):
         if queue_data.last_served_item_id != item_id:
             return
         self.prepare_next_audio_buffer(queue_id, item_id)
-
-    def hint_next_item(self, queue_id: str, queue_item_id: str) -> asyncio.Task[None] | None:
-        """
-        Let the source of a streamed item line up the item that follows it, without preparing it.
-
-        Call when the source of the given item nears its end, and again when another item comes
-        to follow it. Only a realtime source that holds the only stream slot of its provider
-        takes the hint, so it can play the next item on without a gap.
-
-        :param queue_id: The queue the item belongs to.
-        :param queue_item_id: The item whose source nears its end.
-        :return: The handover of the hint, or None when no item follows the given one.
-        """
-        next_item = self.get_next_item(queue_id, queue_item_id)
-        if next_item is None or next_item.queue_item_id == queue_item_id:
-            return None
-        queue_data = self._queue_data[queue_id]
-
-        async def _do_hint() -> None:
-            try:
-                upcoming_item = await self.load_next_queue_item(queue_id, queue_item_id)
-            except QueueEmpty:
-                return
-            except (AudioError, MediaNotFoundError) as err:
-                self.logger.debug("Failed to load the next item to hint: %s", err)
-                return
-            # the queue can be replaced, or its playback end, while the details are fetched
-            if (
-                self.get_item(queue_id, upcoming_item.queue_item_id) is None
-                or queue_data.session_id is None
-            ):
-                return
-            if (
-                (streamed_item := self.get_item(queue_id, queue_item_id))
-                and (holder := self._single_source_slot_holder(streamed_item, upcoming_item))
-                and streamed_item.streamdetails
-                and upcoming_item.streamdetails
-            ):
-                await holder.hint_next_item(
-                    streamed_item.streamdetails, upcoming_item.streamdetails
-                )
-
-        task_id = f"hint_next_item_{queue_id}"
-        return self.mass.create_task(
-            _do_hint(), task_id=task_id, task_name=task_id, abort_existing=True
-        )
 
     def has_stream_slot_to_take_over(self, provider_instance: str, queue_id: str) -> bool:
         """
