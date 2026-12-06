@@ -1433,7 +1433,7 @@ OWN_ARTWORK = "http://webserver:8095/imageproxy/abc?size=512&fmt=jpeg"
 # what the device is handed instead: the stream server it already fetches its audio from
 DEVICE_ARTWORK_URL = "http://streams:8097/imageproxy/abc?size=512&fmt=jpeg"
 # a cover the server has to fetch itself, scaled for the screen of the player
-PLAYER_ARTWORK_URL = "http://streams:8097/imageproxy/def?size=160&fmt=jpeg"
+PLAYER_ARTWORK_URL = "http://streams:8097/imageproxy/def?size=512&fmt=jpeg"
 
 
 def _client_of(player: SqueezelitePlayer) -> MagicMock:
