@@ -14,6 +14,7 @@ from music_assistant_models.enums import (
     ConfigEntryType,
     ContentType,
     IdentifierType,
+    ImageType,
     MediaType,
     PlaybackState,
     PlayerFeature,
@@ -21,6 +22,7 @@ from music_assistant_models.enums import (
     RepeatMode,
 )
 from music_assistant_models.errors import MusicAssistantError
+from music_assistant_models.media_items import MediaItemImage
 
 from music_assistant.constants import (
     CONF_ENTRY_SYNC_ADJUST,
@@ -30,6 +32,7 @@ from music_assistant.constants import (
     PlaybackQuality,
 )
 from music_assistant.helpers.audio import get_mime_type
+from music_assistant.helpers.images import player_image_url
 from music_assistant.models.player import DeviceInfo, PlayerMedia
 from music_assistant.models.player_protocol import PlayableFormat, PlayerProtocol
 from music_assistant.models.player_state import POSITION_JUMP_THRESHOLD
@@ -44,6 +47,7 @@ from .constants import (
     CONF_STORED_VOLUME,
     LOGITECH_FIRMWARE_DEVICE_TYPES,
     LOW_SAMPLE_RATES,
+    PLAYER_ARTWORK_SIZE,
     REPEATMODE_BY_LMS_VALUE,
     REPEATMODE_MAP,
     SAMPLE_RATES,
@@ -187,8 +191,37 @@ class SqueezelitePlayer(PlayerProtocol):
         if (bridge := self.sendspin_bridge) is not None:
             # the stream of the bridge plays on from track to track
             bridge.update_now_playing()
+        self._sync_live_stream_metadata()
         if queue := self._active_queue():
             self._report_repeat_shuffle(queue)
+
+    def player_artwork_url(self, url: str | None) -> str | None:
+        """
+        Return a cover URL the player can fetch itself, for an image URL of the current media.
+
+        :param url: The artwork URL of what the player shows as its media.
+        """
+        if not url:
+            return None
+        if url.startswith(f"{self.mass.webserver.base_url}/imageproxy"):
+            # the artwork of a queue item: ours already, on the webserver the device may not reach
+            return player_image_url(self.mass, url)
+        if url.startswith((self.mass.streams.base_url, "http://")):
+            return url
+        # a SqueezePlay fetches artwork over plain http only (measured on a Squeezebox Radio,
+        # firmware 7.7.3), so any other cover is served by our image proxy
+        image = MediaItemImage(
+            type=ImageType.THUMB,
+            path=url,
+            provider=self.provider.instance_id,
+            remotely_accessible=True,
+        )
+        return self.mass.metadata.get_image_url(
+            image,
+            size=PLAYER_ARTWORK_SIZE,
+            image_format="jpeg",
+            prefer_stream_server=True,
+        )
 
     def on_queue_updated(self, queue_id: str) -> None:
         """
@@ -402,6 +435,32 @@ class SqueezelitePlayer(PlayerProtocol):
             # We need this because some players (e.g. WiiM) keep sending increasing elapsed time
             self._attr_elapsed_time_last_updated = time.time()
         self._update_current_media()
+
+    def _sync_live_stream_metadata(self) -> None:
+        """Hand the current title, artist and cover of a radio stream to the player."""
+        if (player := self.player) is None or (live := player.current_media) is None:
+            return
+        if live.media_type != MediaType.RADIO:
+            # a track does not change what it carries while it plays, and the player may already hold the
+            # next track in its buffering media — this must not write one item's data onto another
+            return
+        if (media := self.client.current_media) is None:
+            return
+        if media.metadata.get("queue_item_id") != live.queue_item_id:
+            # the player holds the item that will play next (gapless buffering), not this one
+            return
+        if not live.title:
+            return
+        metadata = dict(media.metadata)
+        metadata["title"] = live.title
+        # written even when empty: a station that sends no ICY titles would otherwise keep the
+        # artist of the one heard before it
+        metadata["artist"] = live.artist or ""
+        if cover := self.player_artwork_url(live.image_url):
+            metadata["image_url"] = cover
+        if metadata == media.metadata:
+            return
+        self.mass.create_task(self.client.update_metadata(cast("MediaMetadata", metadata)))
 
     async def _handle_play_url_for_slimplayer(
         self,

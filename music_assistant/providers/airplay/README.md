@@ -463,6 +463,16 @@ much as the start did. A session without a live timeline (not started, parked, p
 its source ended) is left alone, and so is media that started while the re-sync waited
 for the player: each of those plays a new stream from the source's position anyway.
 
+### Lost Stream Recovery
+
+When the binary of a playing player exits unexpectedly, a group member leaves its group and
+gets a bounded re-join (`schedule_group_rejoin()`, on `AIRPLAY_REJOIN_ATTEMPT_DELAYS`). A
+solo player that played its own queue asks the queue to restart where it played
+(`player_queues.restart_lost_flow_stream()`); the queue skips that once a command halted or
+moved it on, or when it restarted too often already, and a restart that fails leaves the player
+idle. Neither happens for a stream that ended cleanly or was superseded, nor after another
+sender or source took the receiver over (`[STATUS] receiver_closed`, `device-prevent-playback`).
+
 ## DACP (Digital Audio Control Protocol)
 
 ### Purpose
@@ -886,7 +896,7 @@ Giving up on a stream — a start that raised, a protocol that never became read
 
 Leaving a shared group schedules a bounded re-join through the ordinary `SendspinGroup.add_client`, on the delays in `BRIDGE_REJOIN_ATTEMPT_DELAYS`, so a speaker that was only briefly away comes back on its own. A bridge that gives up again within `BRIDGE_TRANSPORT_RECOVERY_GUARD_SECONDS` of being put back is left out for good — that is what keeps a device which cannot hold a connection from cycling in and out of the group, since re-joining re-runs the very start that just failed. The attempt is abandoned when the speaker has meanwhile been given a group or a stream of its own, is streaming outside the bridge, or the group it left no longer exists or no longer streams. A speaker missing from discovery is not re-joined but is looked for again on the next attempt, because a device that rebooted stays absent for a while after it starts answering. A solo bridge has nothing to re-join, since leaving is what stops it.
 
-The group re-join recovery in `stream.py` only covers native AirPlay grouping — a bridged player's group membership lives on its Sendspin player, not on the AirPlay one.
+The lost stream recovery in `stream.py` only covers native AirPlay sessions — a bridged player's playback and group membership live on its Sendspin player, not on the AirPlay one.
 
 ### Stalled Receiver Clocks
 

@@ -1781,6 +1781,8 @@ class AirPlayStream:
                     if self.handle_stream_loss():
                         return
                 player.set_state_from_stream(state=PlaybackState.IDLE, elapsed_time=0, stream=self)
+                if not self.ended_cleanly:
+                    self._restart_lost_queue()
             finally:
                 if self._input_ended:
                     # the binary reports eof only once its drain is done, yet keeps the
@@ -1789,6 +1791,37 @@ class AirPlayStream:
                     self.mass.create_task(self.stop())
                 else:
                     await self.commands_pipe.remove()
+
+    def _restart_lost_queue(self) -> None:
+        """Ask the queue of a solo player that lost its stream to restart where it plays now."""
+        player = self.player
+        media = self.session.media if self.session else None
+        if self._receiver_closed or self.prevent_playback:
+            reason = "another sender or source took the device over"
+        elif (
+            media is None
+            or not media.queue_session_id
+            or player.player is None
+            or media.source_id != player.player.player_id
+        ):
+            # the stream of a group plays the queue of the group or its leader, which the
+            # group re-join covers; a Sendspin bridge stream has no session
+            reason = "it did not play the queue of this player"
+        elif self.mass.player_queues.restart_lost_flow_stream(
+            media.source_id, media.queue_session_id
+        ):
+            player.logger.debug(
+                "Requested a restart of the queue of %s after its stream was lost",
+                player.display_name,
+            )
+            return
+        else:
+            reason = "the queue was halted, moved on, played out or restarted too often"
+        player.logger.debug(
+            "Not restarting the queue of %s after its stream was lost: %s",
+            player.display_name,
+            reason,
+        )
 
     def _handle_status_line(self, line: str) -> bool:  # noqa: C901, PLR0912, PLR0915
         """Dispatch one cliairplay status line; True ends the stderr loop."""

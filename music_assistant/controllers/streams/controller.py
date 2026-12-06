@@ -1233,6 +1233,14 @@ class StreamsController(CoreController):
         self._hls_streams.release(queue_id, current_session_id)
         self._live_hls_streams.release(queue_id, current_session_id)
 
+    def release_live_source_streams(self, player_id: str) -> None:
+        """
+        Release the live HLS streams of the live source of a player, which unselects it.
+
+        :param player_id: The player whose live source streams to release.
+        """
+        self._live_source_streams.release(player_id, None)
+
     @_log_not_found
     async def serve_queue_item_stream(self, request: web.Request) -> web.StreamResponse:
         """Stream single queueitem audio to a player."""

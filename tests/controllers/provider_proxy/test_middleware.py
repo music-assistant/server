@@ -216,6 +216,15 @@ async def test_stays_direct(
     assert rig.counters() == {}
 
 
+async def test_cloudflare_bot_cookie_never_reaches_the_proxy(registered: Rig) -> None:
+    """A request with only Cloudflare's bot cookie goes through the proxy, without the cookie."""
+    rig = registered
+    assert await rig.get_json("/api/get", headers={"Cookie": "__cf_bm=bot"}) == PROXIED_BODY
+    [seen] = rig.proxy.requests
+    assert hdrs.COOKIE not in seen.headers
+    assert rig.provider.requests == []
+
+
 async def test_prefix_matches_whole_segments(
     registered: Rig, monkeypatch: pytest.MonkeyPatch
 ) -> None:

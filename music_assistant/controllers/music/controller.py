@@ -1056,7 +1056,7 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
                 setattr(result, result_fields[media_type], items)
         return result
 
-    @api_command("music/browse", required_scope=Scope.LIBRARY_READ)
+    @api_command("music/browse", required_scope=Scope.LIBRARY_READ, allow_impersonation=True)
     async def browse(
         self,
         path: str | None = None,

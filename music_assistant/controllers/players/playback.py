@@ -932,50 +932,54 @@ class PlaybackMixin(_PlayerControllerBase):
 
         :param player_id: player_id of the player to handle the command.
         """
-        player = self._get_reachable_player(player_id)
-        player.set_fake_paused(False)
-        self.mass.cancel_timer(f"fake_pause_{player_id}")
-        protocol_player = player.foreign_protocol
-        if player.active_output_protocol and player.active_output_protocol != "native":
-            protocol_player = player.attached_protocols.get(player.active_output_protocol)
-        if player.playback_state == PlaybackState.IDLE:
-            # The player already reports idle but an output protocol is still marked
-            # active: the protocol may never have received a stop at all
-            # (e.g. the source stream ended on its own before this stop command
-            # arrived). Forward an (idempotent) stop and schedule the protocol clear
-            # so no stale session lingers on the device and the next playback
-            # (re)selects the output protocol.
-            if protocol_player is not None:
-                await protocol_player.stop()
-                if len(protocol_player.group_members) <= 1:
-                    self.schedule_active_output_protocol_clear(player)
-            elif (own := player.own_protocol) is not None and own.is_active_session:
-                # a group that plays nothing can still hold its members, and can be about to
-                # play on by itself with another leader: the stop ends that as well
-                await own.stop()
-            return
-        player.mark_stop_called()
-        # Delegate to the active audio protocol if one is active
-        target_player = protocol_player or player.own_protocol
-        if target_player is None:
-            return
-        if (
-            protocol_player is not None
-            and PlayerFeature.POWER in protocol_player.supported_features
-        ):
-            # if the audio protocol supports/requires power,
-            # we power it off instead of just stopping (which also stops playback)
-            # this is rare as most protocols do not support power control (except for cast)
-            await protocol_player.power(False)
-            return
+        try:
+            player = self._get_reachable_player(player_id)
+            player.set_fake_paused(False)
+            self.mass.cancel_timer(f"fake_pause_{player_id}")
+            protocol_player = player.foreign_protocol
+            if player.active_output_protocol and player.active_output_protocol != "native":
+                protocol_player = player.attached_protocols.get(player.active_output_protocol)
+            if player.playback_state == PlaybackState.IDLE:
+                # The player already reports idle but an output protocol is still marked
+                # active: the protocol may never have received a stop at all
+                # (e.g. the source stream ended on its own before this stop command
+                # arrived). Forward an (idempotent) stop and schedule the protocol clear
+                # so no stale session lingers on the device and the next playback
+                # (re)selects the output protocol.
+                if protocol_player is not None:
+                    await protocol_player.stop()
+                    if len(protocol_player.group_members) <= 1:
+                        self.schedule_active_output_protocol_clear(player)
+                elif (own := player.own_protocol) is not None and own.is_active_session:
+                    # a group that plays nothing can still hold its members, and can be about to
+                    # play on by itself with another leader: the stop ends that as well
+                    await own.stop()
+                return
+            player.mark_stop_called()
+            # Delegate to the active audio protocol if one is active
+            target_player = protocol_player or player.own_protocol
+            if target_player is None:
+                return
+            if (
+                protocol_player is not None
+                and PlayerFeature.POWER in protocol_player.supported_features
+            ):
+                # if the audio protocol supports/requires power,
+                # we power it off instead of just stopping (which also stops playback)
+                # this is rare as most protocols do not support power control (except for cast)
+                await protocol_player.power(False)
+                return
 
-        # handle command on the protocol directly
-        await target_player.stop()
-        # Only clear active protocol if the audio protocol has no remaining group members.
-        # If there are still protocol group members, keep the protocol active so that
-        # when playback resumes it continues on the same protocol.
-        if protocol_player is None or len(protocol_player.group_members) <= 1:
-            self.schedule_active_output_protocol_clear(player)
+            # handle command on the protocol directly
+            await target_player.stop()
+            # Only clear active protocol if the audio protocol has no remaining group members.
+            # If there are still protocol group members, keep the protocol active so that
+            # when playback resumes it continues on the same protocol.
+            if protocol_player is None or len(protocol_player.group_members) <= 1:
+                self.schedule_active_output_protocol_clear(player)
+        finally:
+            # a live source that goes out as live HLS has no connection that a stop would end
+            self.mass.streams.release_live_source_streams(player_id)
 
     async def _handle_cmd_play(self, player_id: str) -> None:
         """

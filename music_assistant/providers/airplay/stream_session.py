@@ -1134,7 +1134,8 @@ class AirPlayStreamSession:
                 ],
                 return_exceptions=True,
             )
-        if not end_of_stream:
+        if not end_of_stream and self.sync_clients:
+            # a session that lost its last member has no end of stream left to hold back
             await self._end_stream_if_no_replacement_lands()
 
     async def _write_chunk_to_all_players(self, chunk: bytes) -> bool:

@@ -16,6 +16,7 @@ if TYPE_CHECKING:
     from collections.abc import Generator, Mapping
 
     from aiohttp import ClientRequest
+    from multidict import MultiMapping
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -128,6 +129,26 @@ ROUTES: Final[tuple[Route, ...]] = (
         ),
         direct_spends_shared_key=False,
     ),
+    Route(
+        key="tunein",
+        hosts=frozenset({"opml.radiotime.com"}),
+        # searches and station details; the browse menus (/Browse.ashx) stay direct, as TuneIn
+        # picks their local stations by the caller's address, and so do the streams (/Tune.ashx)
+        path_prefixes=("/Search.ashx", "/Describe.ashx"),
+        # a request for a user, such as the favourites listing, which no other install shares
+        user_credential_params=frozenset({"username"}),
+        direct_spends_shared_key=False,
+    ),
+    Route(
+        key="tidal",
+        hosts=frozenset({"openapi.tidal.com"}),
+        # the catalog, the same for every user of MA's own app in the country the request names;
+        # the account's collection (/v2/userCollection...) stays direct
+        path_prefixes=("/v2/albums", "/v2/artists", "/v2/searchResults", "/v2/tracks"),
+        shared_app_login_headers=frozenset({hdrs.AUTHORIZATION}),
+        # the direct call carries the user's login, but spends the quota of MA's own app
+        direct_spends_shared_key=True,
+    ),
 )
 
 # set while a provider sends requests on its shared app, see on_shared_app
@@ -151,6 +172,9 @@ _CREDENTIAL_PARAMS: Final = frozenset(
         "user_auth_token",
     }
 )
+# the cookies of Cloudflare's bot management, which a provider behind Cloudflare sets on every
+# caller and the shared sessions send back: they carry no login
+_CLOUDFLARE_BOT_COOKIES: Final = frozenset({"__cf_bm", "_cfuvid", "cf_clearance"})
 # the proxy refuses a path with an encoded "%", and turns an encoded "/" or "\" into a path
 # separator; a path with one of them, such as a name search for a name that holds it, stays
 # direct
@@ -222,6 +246,12 @@ def proxied_headers(headers: Mapping[str, str], token: str) -> dict[str, str]:
     return {**forwarded, hdrs.AUTHORIZATION: f"Bearer {token}"}
 
 
+def _holds_only_bot_cookies(headers: MultiMapping[str]) -> bool:
+    """Return whether the Cookie headers of a request hold no cookie but Cloudflare's bot ones."""
+    pairs = (pair.strip() for value in headers.getall(hdrs.COOKIE, ()) for pair in value.split(";"))
+    return all(pair.partition("=")[0].rstrip() in _CLOUDFLARE_BOT_COOKIES for pair in pairs if pair)
+
+
 def _host_matches(route: Route, host: str | None) -> bool:
     """Return whether a host, with the port when it is not the default one, is the route's."""
     if host is None:
@@ -240,13 +270,15 @@ def _is_routable(route: Route, req: ClientRequest) -> bool:
     params = {name.lower() for name in req.url.query}
     if not params.isdisjoint(name.lower() for name in route.user_credential_params):
         return False
-    # the proxy goes without the app's key, which it replaces by its own, and without a
-    # login to the shared app on a request made on that app
-    replaced = {name.lower() for name in route.app_key_headers}
+    # the proxy goes without the app's key, which it replaces by its own, without a login to
+    # the shared app on a request made on that app, and without Cloudflare's bot cookies
+    left_out = {name.lower() for name in route.app_key_headers}
     if _ON_SHARED_APP.get():
-        replaced.update(name.lower() for name in route.shared_app_login_headers)
+        left_out.update(name.lower() for name in route.shared_app_login_headers)
+    if _holds_only_bot_cookies(req.headers):
+        left_out.add(hdrs.COOKIE.lower())
     if any(
-        name in req.headers and name.lower() not in replaced
+        name in req.headers and name.lower() not in left_out
         for name in (*_CREDENTIAL_HEADERS, *route.shared_app_login_headers)
     ):
         return False
