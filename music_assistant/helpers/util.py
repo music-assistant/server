@@ -24,6 +24,7 @@ import urllib.request
 import weakref
 from collections.abc import (
     AsyncGenerator,
+    AsyncIterable,
     AsyncIterator,
     Awaitable,
     Callable,
@@ -1800,6 +1801,19 @@ async def close_async_generator(agen: AsyncGenerator[Any]) -> None:
     with suppress(asyncio.CancelledError, StopAsyncIteration):
         await task
     await agen.aclose()
+
+
+async def collect_cooperatively[T](items: AsyncIterable[T]) -> list[T]:
+    """
+    Return all items of an async iterable, letting other tasks run between items.
+
+    :param items: The async iterable to read to its end, such as a provider's listing.
+    """
+    collected: list[T] = []
+    async for item in items:
+        collected.append(item)
+        await asyncio.sleep(0)  # yield to eventloop
+    return collected
 
 
 async def detect_charset(data: bytes, fallback: str = "utf-8", preferred: str | None = None) -> str:
