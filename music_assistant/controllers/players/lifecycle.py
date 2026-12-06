@@ -104,17 +104,13 @@ class PlayerLifecycleMixin(_PlayerControllerBase):
         if self._teardown_in_progress(protocol):
             return
         protocol_id = protocol.protocol_id
-        queued = self._queued_registrations.setdefault(protocol_id, set())
-        queued.add(registration := object())
+        token = self._registration_tokens.setdefault(protocol_id, object())
         # the lock ensures a replacement is never swapped in while an attach of the
         # same protocol is still setting it up
         async with self._register_lock:
-            if self._queued_registrations.get(protocol_id) is not queued:
+            if self._registration_tokens.get(protocol_id) is not token:
                 # an unregister of the protocol called it off while it waited for the lock
                 return
-            queued.discard(registration)
-            if not queued:
-                del self._queued_registrations[protocol_id]
             # a teardown may have started while this waited for the lock
             if self._teardown_in_progress(protocol):
                 return
@@ -145,7 +141,7 @@ class PlayerLifecycleMixin(_PlayerControllerBase):
         # an attach that is still setting this protocol up stops at its next step
         self._attaching.pop(protocol_id, None)
         # and a registration of it that waits for the register lock does not start one
-        self._queued_registrations.pop(protocol_id, None)
+        self._registration_tokens.pop(protocol_id, None)
         if (protocol := self._protocols.get(protocol_id)) is None:
             return
         if (
