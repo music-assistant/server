@@ -10,6 +10,7 @@ import aiohttp
 import pytest
 from aiohttp import hdrs
 from multidict import CIMultiDict
+from radios import FilterBy, Order, RadioBrowser
 from yarl import URL
 
 from music_assistant.constants import MASS_USER_AGENT
@@ -30,6 +31,8 @@ from music_assistant.providers.spotify.session import API_URL as SPOTIFY_API_URL
 from music_assistant.providers.theaudiodb import API_BASE_URL as THEAUDIODB_API_URL
 
 if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable
+
     from aiohttp import ClientHandlerType, ClientRequest, ClientResponse
 
 ROUTE = Route(
@@ -55,6 +58,9 @@ APPLE_CATALOG_URL = "https://api.music.apple.com/v1/catalog/us"
 # a Spotify request as the provider sends it, with the user's login
 SPOTIFY_LOGIN = {"Authorization": "Bearer user-token"}
 SPOTIFY_PARAMS = {"market": "NL", "country": "NL"}
+# a mirror the radios library may pick by DNS, and a station's UUID
+RADIOBROWSER_MIRROR = "de1.api.radio-browser.info"
+STATION_UUID = "96062a7b-0601-11e8-ae97-52543be04c81"
 
 
 class _Matched(Exception):
@@ -316,6 +322,75 @@ async def test_spotify_request_beyond_the_catalog_stays_direct(endpoint: str) ->
     assert route is None
 
 
+@pytest.mark.parametrize(
+    ("host", "routed"),
+    [
+        ("de1.api.radio-browser.info", True),
+        ("all.api.radio-browser.info", True),
+        ("a.b.api.radio-browser.info", True),
+        ("api.radio-browser.info", False),
+        ("evil-api.radio-browser.info", False),
+        ("api.radio-browser.info.example.com", False),
+        ("evil-api.radio-browser.info.example.com", False),
+        ("de1.api.radio-browser.info:8443", False),
+    ],
+)
+async def test_subdomains_match_at_a_label_boundary(host: str, routed: bool) -> None:
+    """A route's subdomains_of matches the subdomains on the default port, nothing else."""
+    route = Route(
+        key="demo", subdomains_of=frozenset({"api.radio-browser.info"}), path_prefixes=("/json/",)
+    )
+    async with aiohttp.ClientSession(middlewares=(_raise_matched_by((route,)),)) as session:
+        with pytest.raises(_Matched) as matched:
+            await session.get(f"https://{host}/json/stats")
+    assert (matched.value.route is route) is routed
+
+
+@pytest.mark.parametrize(
+    "lookup",
+    [
+        lambda radios: radios.stats(),
+        lambda radios: radios.search(name="radio 1", limit=10),
+        lambda radios: radios.stations(
+            hide_broken=True, limit=1000, order=Order.CLICK_COUNT, reverse=True
+        ),
+        lambda radios: radios.stations(
+            filter_by=FilterBy.COUNTRY_CODE_EXACT,
+            filter_term="NL",
+            hide_broken=True,
+            limit=1000,
+            order=Order.CLICK_COUNT,
+            reverse=True,
+        ),
+        lambda radios: radios.station(uuid=STATION_UUID),
+        lambda radios: radios.countries(order=Order.NAME, hide_broken=True, limit=1000),
+        lambda radios: radios.languages(
+            order=Order.STATION_COUNT, reverse=True, hide_broken=True, limit=1000
+        ),
+        lambda radios: radios.tags(
+            hide_broken=True, order=Order.STATION_COUNT, reverse=True, limit=100
+        ),
+    ],
+    ids=["stats", "search", "stations", "by_country", "station", "countries", "languages", "tags"],
+)
+async def test_radiobrowser_directory_lookup_is_routed(
+    lookup: Callable[[RadioBrowser], Awaitable[Any]],
+) -> None:
+    """A directory lookup of the RadioBrowser provider at its mirror goes through the proxy."""
+    route = await _radiobrowser_route_of(lookup)
+    assert route is not None
+    assert route.key == "radiobrowser"
+
+
+async def test_radiobrowser_click_counter_and_streams_stay_direct() -> None:
+    """The click counter at the same mirror and the station's stream stay direct."""
+    assert await _radiobrowser_route_of(lambda radios: radios.station(uuid=STATION_UUID))
+    assert (
+        await _radiobrowser_route_of(lambda radios: radios.station_click(uuid=STATION_UUID)) is None
+    )
+    assert await _route_of("https://icecast.omroep.nl/radio1-bb-mp3") is None
+
+
 def test_url_keeps_path_and_query_byte_for_byte() -> None:
     """Path and query reach the proxy exactly as encoded, without the app's key."""
     url = URL("https://api.example.org/v2/a%2Fb/c+d?q=x%2By+z&api_key=k&n=%C3%A9", encoded=True)
@@ -397,6 +472,30 @@ async def _lastfm_route_of(method: str, *args: str, api_key: str | None = None) 
     return matched.value.route
 
 
+async def _radiobrowser_route_of(
+    lookup: Callable[[RadioBrowser], Awaitable[Any]],
+) -> Route | None:
+    """Return the route of a request as the radios library builds it at a mirror."""
+    async with aiohttp.ClientSession(middlewares=(_raise_matched,)) as session:
+        radios = RadioBrowser(user_agent=MASS_USER_AGENT, session=session)
+        # the mirror the library would otherwise pick by DNS
+        radios._host = RADIOBROWSER_MIRROR
+        with pytest.raises(_Matched) as matched:
+            await lookup(radios)
+    return matched.value.route
+
+
 async def _raise_matched(req: ClientRequest, _handler: ClientHandlerType) -> ClientResponse:
     """End a request with the route it matched, before it connects."""
     raise _Matched(match_route(ROUTES, req))
+
+
+def _raise_matched_by(
+    table: tuple[Route, ...],
+) -> Callable[[ClientRequest, ClientHandlerType], Awaitable[ClientResponse]]:
+    """Return a middleware that ends a request with the route of a table it matched."""
+
+    async def raise_matched(req: ClientRequest, _handler: ClientHandlerType) -> ClientResponse:
+        raise _Matched(match_route(table, req))
+
+    return raise_matched
