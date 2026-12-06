@@ -993,10 +993,51 @@ class TestAudioSourceSilenceKeepalive:
         assert not isinstance(source, str)
         assert [chunk async for chunk in source] == [b"audio"]
         assert wrapped_formats == [decoded_format]
-        # ffmpeg's -readrate does not pace its input, so the source is paced before it
+        # -readrate does not stop the pipe into ffmpeg from filling, so the source is
+        # paced before it
         assert paced_formats == [decoded_format]
         assert seek_position == 0
         assert extra_input_args == []
+
+    @pytest.mark.asyncio
+    async def test_source_read_without_ffmpeg_is_paced(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A source that delivers the format the stream reads is paced as well."""
+        pcm_format = _audio_format()
+        paced_formats: list[AudioFormat] = []
+
+        async def _pipe(_path: str) -> AsyncGenerator[bytes]:
+            yield b"audio"
+
+        async def _pacer(
+            inner: AsyncGenerator[bytes], pcm_format: AudioFormat
+        ) -> AsyncGenerator[bytes]:
+            paced_formats.append(pcm_format)
+            async for chunk in inner:
+                yield chunk
+
+        monkeypatch.setattr("music_assistant.controllers.streams.audio.read_named_pipe", _pipe)
+        monkeypatch.setattr(
+            "music_assistant.controllers.streams.audio.realtime_pcm_pacer",
+            _pacer,
+        )
+        controller = StreamsAudio(MagicMock())
+        streamdetails = StreamDetails(
+            provider="fake_plugin",
+            item_id="main",
+            audio_format=pcm_format,
+            media_type=MediaType.AUDIO_SOURCE,
+            stream_type=StreamType.NAMED_PIPE,
+            path="/fake/fifo",
+        )
+
+        chunks = [
+            chunk async for chunk in controller._iter_audio_source_pcm(streamdetails, pcm_format)
+        ]
+
+        assert chunks == [b"audio"]
+        assert paced_formats == [pcm_format]
 
 
 class TestAudioSourceLifecycleWrapper:
