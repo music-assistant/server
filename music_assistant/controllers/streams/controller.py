@@ -1353,43 +1353,7 @@ class StreamsController(CoreController):
                         err,
                     )
                     raise web.HTTPNotFound(reason=str(err))
-            if not queue_item.streamdetails:
-                try:
-                    queue_item.streamdetails = await self.audio.get_stream_details(
-                        queue_item=queue_item
-                    )
-                except Exception as e:  # noqa: BLE001 - provider code, any failure is answered as not found
-                    # a source capacity miss, a radio station refusing us or a provider
-                    # asking us to back off is transient, the item itself is fine.
-                    # neither is a HEAD probe a playback attempt: renderers probe
-                    # speculatively (Sonos at every track boundary), so one transient
-                    # error there must not condemn an item the following GET can play
-                    transient = isinstance(
-                        e,
-                        (
-                            ProviderStreamLimitError,
-                            RadioStreamRefusedError,
-                            ResourceTemporarilyUnavailable,
-                            RetriesExhausted,
-                        ),
-                    )
-                    if request.method != "GET":
-                        log_level = logging.DEBUG
-                    elif transient:
-                        log_level = logging.WARNING
-                    else:
-                        log_level = logging.ERROR
-                    self.logger.log(
-                        log_level,
-                        "Failed to get streamdetails for QueueItem %s: %s",
-                        queue_item_id,
-                        e,
-                    )
-                    if request.method == "GET" and not transient:
-                        queue_item.available = False
-                    raise web.HTTPNotFound(
-                        reason=f"No streamdetails for Queue item: {queue_item_id}"
-                    )
+            await self._ensure_item_streamdetails(request, queue_item)
             if request.method == "GET" and queue_item.media_type == MediaType.PODCAST_EPISODE:
                 await self._wait_for_source_length(request, player, queue_item)
 
@@ -2590,6 +2554,51 @@ class StreamsController(CoreController):
                     self._mark_served_to_end(
                         queue_item.queue_id, session_id, queue_item.queue_item_id
                     )
+
+    async def _ensure_item_streamdetails(self, request: web.Request, queue_item: QueueItem) -> None:
+        """
+        Give a queue item its stream details, unless it has them.
+
+        :param request: The request of the player for the item.
+        :param queue_item: The queue item.
+        :raises web.HTTPNotFound: When the stream details can not be had.
+        """
+        queue_item_id = queue_item.queue_item_id
+        if not queue_item.streamdetails:
+            try:
+                queue_item.streamdetails = await self.audio.get_stream_details(
+                    queue_item=queue_item
+                )
+            except Exception as e:  # noqa: BLE001 - provider code, any failure is answered as not found
+                # a source capacity miss, a radio station refusing us or a provider
+                # asking us to back off is transient, the item itself is fine.
+                # neither is a HEAD probe a playback attempt: renderers probe
+                # speculatively (Sonos at every track boundary), so one transient
+                # error there must not condemn an item the following GET can play
+                transient = isinstance(
+                    e,
+                    (
+                        ProviderStreamLimitError,
+                        RadioStreamRefusedError,
+                        ResourceTemporarilyUnavailable,
+                        RetriesExhausted,
+                    ),
+                )
+                if request.method != "GET":
+                    log_level = logging.DEBUG
+                elif transient:
+                    log_level = logging.WARNING
+                else:
+                    log_level = logging.ERROR
+                self.logger.log(
+                    log_level,
+                    "Failed to get streamdetails for QueueItem %s: %s",
+                    queue_item_id,
+                    e,
+                )
+                if request.method == "GET" and not transient:
+                    queue_item.available = False
+                raise web.HTTPNotFound(reason=f"No streamdetails for Queue item: {queue_item_id}")
 
     async def _plan_item_stream(
         self,
