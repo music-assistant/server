@@ -155,6 +155,7 @@ if TYPE_CHECKING:
     from music_assistant.models.music_provider import MusicProvider
     from music_assistant.providers.musicbrainz.models import (
         MusicBrainzArtist,
+        MusicBrainzBarcodeRelease,
         MusicBrainzRelation,
         MusicBrainzRelease,
     )
@@ -2598,7 +2599,12 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
     async def _link_musicbrainz_entity(
         self,
         db_item: ItemCls,
-        resolve: Callable[[], Coroutine[Any, Any, MusicBrainzArtist | MusicBrainzRelease | None]],
+        resolve: Callable[
+            [],
+            Coroutine[
+                Any, Any, MusicBrainzArtist | MusicBrainzRelease | MusicBrainzBarcodeRelease | None
+            ],
+        ],
     ) -> set[str]:
         """
         Link a library item to the providers MusicBrainz knows it on, before any is searched.

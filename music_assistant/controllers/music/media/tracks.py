@@ -61,6 +61,7 @@ from music_assistant.controllers.music.helpers import (
 )
 from music_assistant.controllers.music.listing import apply_listing, resolve_listing_sort
 from music_assistant.controllers.music.listing_cache import Listing, invalidate_listings
+from music_assistant.controllers.provider_proxy.aggregate import AggregateEvidence
 from music_assistant.controllers.webserver.helpers.auth_middleware import get_current_user
 from music_assistant.helpers.compare import (
     TrackMatchConfidence,
@@ -2035,7 +2036,10 @@ class TracksController(MediaControllerBase[Track]):
             raise ProviderUnavailableError("MusicBrainz is not available")
         try:
             with self._musicbrainz_request():
-                recording = await musicbrainz.get_recording_details(recording_id)
+                async with musicbrainz.aggregate_answer(
+                    MediaType.TRACK, AggregateEvidence(mbid=recording_id)
+                ):
+                    recording = await musicbrainz.get_recording_details(recording_id)
         except InvalidDataError as err:
             self.logger.debug("Recording %s could not be looked up: %s", recording_id, err)
             return None
