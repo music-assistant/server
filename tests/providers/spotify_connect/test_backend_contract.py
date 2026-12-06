@@ -1167,8 +1167,6 @@ async def test_source_selected_does_not_wait_for_volume_push() -> None:
         backend.calls.append(("set_volume", volume))
 
     mass.create_task.side_effect = _track_task
-    # the re-sync that follows a start is not what is held up here
-    provider._schedule_player_resync = MagicMock()  # type: ignore[method-assign]
     backend.on_acquire = _mark_playing
     backend.set_volume = _set_volume_until_released  # type: ignore[method-assign]
 
