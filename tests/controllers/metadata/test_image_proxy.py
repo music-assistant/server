@@ -293,6 +293,43 @@ async def test_serialize_twice_hashes_once_and_persists_once(
     assert sorted(persist_calls) == expected_ids
 
 
+async def test_proxy_id_only_for_images_the_server_can_serve(
+    metadata_controller: MetaDataController, tmp_path: Path
+) -> None:
+    """A local image gets a proxy_id only while its provider is loaded and available."""
+    loaded = _fake_image_provider("filesystem_local--loaded", str(tmp_path / "cover.jpg"))
+    unavailable = _fake_image_provider("filesystem_local--down", str(tmp_path / "cover.jpg"))
+    unavailable.available = False
+    metadata_controller.mass._providers[loaded.instance_id] = loaded
+    metadata_controller.mass._providers[unavailable.instance_id] = unavailable
+    images = {
+        "loaded": MediaItemImage(type=ImageType.THUMB, path="a.jpg", provider=loaded.instance_id),
+        "unavailable": MediaItemImage(
+            type=ImageType.THUMB, path="a.jpg", provider=unavailable.instance_id
+        ),
+        "not_loaded": MediaItemImage(
+            type=ImageType.THUMB, path="a.jpg", provider="filesystem_local--gone"
+        ),
+        "remote": MediaItemImage(
+            type=ImageType.THUMB,
+            path="https://example.com/a.jpg",
+            provider="filesystem_local--gone",
+            remotely_accessible=True,
+        ),
+    }
+    token = IMAGE_PROXY_ID_RESOLVER.set(metadata_controller.get_image_proxy_id)
+    try:
+        proxy_ids = {key: image.to_dict()["proxy_id"] for key, image in images.items()}
+    finally:
+        IMAGE_PROXY_ID_RESOLVER.reset(token)
+    assert proxy_ids == {
+        "loaded": create_thumb_hash(loaded.instance_id, "a.jpg"),
+        "unavailable": None,
+        "not_loaded": None,
+        "remote": create_thumb_hash("filesystem_local--gone", "https://example.com/a.jpg"),
+    }
+
+
 async def test_persist_skipped_when_row_already_fresh(
     metadata_controller: MetaDataController, monkeypatch: pytest.MonkeyPatch
 ) -> None:
