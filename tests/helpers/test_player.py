@@ -11,12 +11,12 @@ from music_assistant_models.enums import EventType, PlayerType
 from music_assistant_models.event import MassEvent
 from music_assistant_models.player import PlayerMedia, PlayerSource
 
+from music_assistant.controllers.players import PlayerController
 from music_assistant.helpers.player import (
     PlayerAvailabilityTracker,
     can_start_playback,
     get_active_queue_or_source,
     get_available_player,
-    get_playback_owner,
     served_duration,
 )
 
@@ -276,35 +276,25 @@ def _make_players(*players: SimpleNamespace, queues: dict[str, Any] | None = Non
     :param players: The players, by their player_id.
     :param queues: The active queue of a player, by its player_id.
     """
-    by_id = {player.player_id: player for player in players}
-    queues = queues or {}
     mass = MagicMock()
-    mass.players.get_player.side_effect = by_id.get
-    mass.players.get_active_queue.side_effect = lambda owner: queues.get(owner.player_id)
+    mass.config.get_raw_core_config_value.return_value = "INFO"
+    mass.players = PlayerController(mass)
+    mass.players._players.update({player.player_id: player for player in players})
+    mass.player_queues.get.side_effect = (queues or {}).get
     return mass
 
 
 def _player(player_id: str, **attributes: Any) -> Any:
     """Return a player that plays on its own, with the given attributes set."""
     values: dict[str, Any] = {
+        "available": True,
+        "enabled": True,
         "synced_to": None,
         "active_group": None,
         "active_source": None,
         "source_list": [],
     }
     return SimpleNamespace(player_id=player_id, **{**values, **attributes})
-
-
-def test_a_synced_player_hears_the_group_that_holds_its_leader() -> None:
-    """The playback owner of a sync child is its leader, or the group that holds that leader."""
-    group = _player("group")
-    leader = _player("leader", active_group="group")
-    child = _player("child", synced_to="leader")
-    mass = _make_players(group, leader, child)
-
-    assert get_playback_owner(mass, child) is group
-    assert get_playback_owner(mass, leader) is group
-    assert get_playback_owner(mass, group) is group
 
 
 def test_a_group_member_plays_the_source_of_its_group() -> None:

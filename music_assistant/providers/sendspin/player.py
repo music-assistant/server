@@ -101,7 +101,7 @@ from music_assistant.constants import (
 from music_assistant.controllers.config.players import create_playback_quality_config_entry
 from music_assistant.controllers.streams.audio import bit_depth_of_source
 from music_assistant.controllers.streams.audio_analysis import SMART_FADES_ANALYSIS_DOMAIN
-from music_assistant.helpers.player import get_active_queue_or_source, get_playback_owner
+from music_assistant.helpers.player import get_active_queue_or_source
 from music_assistant.helpers.util import is_valid_mac_address
 from music_assistant.models.player import (
     MEDIA_IDENTITY_KEYS,
@@ -3289,7 +3289,7 @@ class SendspinPlayer(SendspinBasePlayer):
         """Return the sync leader of this player or the group that holds it, else the player."""
         if (player := self.player) is None:
             return None
-        return get_playback_owner(self.mass, player)
+        return self.mass.players.get_playback_owner(player)
 
     def _active_queue_or_source(self) -> PlayerQueue | PlayerSource | None:
         """Return the queue the player plays, or else the source it plays."""

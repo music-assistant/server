@@ -114,7 +114,7 @@ class PowerMixin(_PlayerControllerBase):
         player = self.get_player(player_id)
         if player is not None and not powered:
             # a group reads as off itself while its start waits for its switched-off members
-            self._cancel_member_power_ons(player, self._resolve_playback_owner(player))
+            self._cancel_member_power_ons(player, self.get_playback_owner(player))
         if player is not None and powered:
             if player.offline_by_power_control:
                 # no lock while the switched off device starts up: that takes far longer

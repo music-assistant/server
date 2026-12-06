@@ -562,7 +562,7 @@ def _player_view(players: _PlayerControllerBase, player: Player) -> PlayerView:
         group_members=tuple(state.group_members),
         static_group_members=tuple(state.static_group_members),
         can_group_with=frozenset(state.can_group_with),
-        playback_owner=players._resolve_playback_owner(player).player_id,
+        playback_owner=players.get_playback_owner(player).player_id,
         own_protocol=own.protocol_id if own is not None else None,
         audio_protocols=tuple(protocol.protocol_id for protocol in player.audio_protocols),
         outputs=tuple(_output_view(player, output) for output in player.output_protocols),
