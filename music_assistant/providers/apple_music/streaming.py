@@ -59,21 +59,6 @@ class LicenseRefusedError(MediaNotFoundError):
         self.error_code = error_code
 
 
-def _raise_on_refusal(song_id: str, answer: dict[str, Any]) -> None:
-    """Raise when Apple's webPlayback answer refuses the song."""
-    if not (failure_type := answer.get("failureType")):
-        return
-    message = answer.get("customerMessage") or answer.get("failureMessage")
-    refusal = (
-        f"Apple Music refused song {song_id} "
-        f"(failure type {failure_type}): {message or 'no reason given'}"
-    )
-    if str(failure_type) == EXPLICIT_CONTENT_RESTRICTED:
-        # the song exists, so it stays available and this message reaches the user
-        raise AudioError(f"{refusal} {EXPLICIT_CONTENT_RESTRICTED_HINT}")
-    raise MediaNotFoundError(refusal)
-
-
 class AppleMusicStreamingManager:
     """Handles stream URL resolution and Widevine decryption."""
 
@@ -340,3 +325,18 @@ class AppleMusicStreamingManager:
         pssh_data.key_ids.append(key_id)
         init_data = base64.b64encode(pssh_data.SerializeToString()).decode("utf-8")
         return PSSH.new(system_id=PSSH.SystemId.Widevine, init_data=init_data)
+
+
+def _raise_on_refusal(song_id: str, answer: dict[str, Any]) -> None:
+    """Raise when Apple's webPlayback answer refuses the song."""
+    if not (failure_type := answer.get("failureType")):
+        return
+    message = answer.get("customerMessage") or answer.get("failureMessage")
+    refusal = (
+        f"Apple Music refused song {song_id} "
+        f"(failure type {failure_type}): {message or 'no reason given'}"
+    )
+    if str(failure_type) == EXPLICIT_CONTENT_RESTRICTED:
+        # the song exists, so it stays available and this message reaches the user
+        raise AudioError(f"{refusal} {EXPLICIT_CONTENT_RESTRICTED_HINT}")
+    raise MediaNotFoundError(refusal)
