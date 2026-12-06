@@ -130,16 +130,13 @@ Supporting modules in `helpers/`:
 
 ### Key Methods
 
-- `AudioBuffer.get_buffer()` - Static factory that creates or reuses a buffer. Reads config, determines mode, starts the analysis reader, starts filling
-- `AudioBuffer.get_stream()` - Get processed audio with optional filters/resampling applied
-- `AudioBuffer.get_raw_stream()` - Get unprocessed raw PCM audio (playback consumer)
-- `AudioBuffer.read_chunk_for_analysis()` - Read one chunk for a passive analysis reader without mutating the buffer; raises when the chunk has been evicted (reader fell behind)
-- `AudioBuffer.fill()` - Start filling from an async generator of PCM chunks
-- `AudioBuffer.ready` - Event set when enough chunks are buffered past the seek point (threshold-based)
-- `AudioBuffer.users` - The parties that wait for the buffer's audio or read it
-- `AudioBuffer.source_duration` - The length of the whole item, see [The Length of a Source](#the-length-of-a-source)
-- `AudioBuffer.source_length_read` - Whether ffmpeg read a length from the source at all, an estimate included
-- `AudioBuffer.release_if_unneeded()` - Give up the audio and the source of a buffer that nobody reads and that left its queue's scope
+Nothing creates a buffer directly. `AudioBuffer.get_buffer()` returns the buffer the stream details already hold when it can serve the asked position, and makes a new one otherwise: it reads the buffer size setting, picks the mode, probes the source format when it is not known, hands the buffer to the [audio analysis](#audio-analysis) when the item and the start position call for it, and starts filling it from `get_media_stream()`. A caller that asks to wait gets the buffer once its `ready` event is set. That happens when enough audio past the seek point is buffered, but also when the source ends, fails or the buffer gives its audio up, so the wait checks for those before it returns.
+
+Playback reads through `get_stream()`. It hands out the buffered chunks as they are, and runs them through ffmpeg only when filters apply or another PCM format is asked for. Underneath it, `get_raw_stream()` reads the stored PCM from the seek position on and applies the gain of volume normalization when it is given a gain stage.
+
+Analysis reads through `read_chunk_for_analysis()`, which leaves the buffer as it is: it discards nothing, does not make room for the source and does not count as activity, so analysis never changes what playback gets. An analysis reader that falls behind the played audio the buffer keeps gets `AudioBufferDiscarded` instead of its chunk.
+
+Once its source is opened, a buffer also knows the length of the item: `source_duration` is the length of the whole item when it can be trusted (see [The Length of a Source](#the-length-of-a-source)), and `source_length_read` says whether ffmpeg read a length from the source at all, an estimate included. Who uses a buffer and when it gives its audio and its source up is described in [Buffer Lifecycle](#buffer-lifecycle).
 
 ### Buffer Lifecycle
 
@@ -149,10 +146,7 @@ Supporting modules in `helpers/`:
 3. Analysis (loudness, smart fades) reads the same buffer in parallel, at lower priority
 4. Player requests stream -> get_queue_item_stream() calls buffer.get_stream()
 5. prepare_next_audio_buffer() pre-fills the item after the streamed one: 60s before the end of
-   its stream, or for a realtime source once its audio has fully arrived. A realtime source
-   that holds its provider's only slot is ahead of the player and can only line up the next
-   item while it still delivers this one, so hint_next_item() hints it that item once the
-   source itself is 60s from the end, and again when another item comes to follow
+   its stream, or for a realtime source once its audio has fully arrived
 6. The queue's release_unneeded_audio() gives up every buffer that left its scope and that
    nothing reads
 ```
@@ -191,17 +185,19 @@ their users and the streams that claim their items.
 
 ## StreamsAudio
 
-`StreamsAudio` is the audio processing sub-controller, initialized as `self.audio` on the StreamsController. It handles all audio-related logic that needs access to the MusicAssistant instance:
+`StreamsAudio` is the audio processing sub-controller, initialized as `self.audio` on the StreamsController. It holds the audio logic that needs the MusicAssistant instance (providers, queues, config); generic audio helpers that do not need it live in `helpers/audio.py`. The routes of the StreamsController, the player queues and several player providers reach the audio of a queue item through it.
 
-- **Stream acquisition**: `get_media_stream`, `get_stream_details`, HTTP/file stream helpers; a radio station is read by `RadioStreams` (`radio.py`)
-- **Queue streaming**: `get_queue_item_stream`, `get_queue_item_stream_with_smartfade`, `get_queue_flow_stream`
-- **Format selection**: `get_output_format`, `item_output_format`, `select_pcm_format`, `select_flow_pcm_format`
-- **Output plans**: `get_player_output_plan`
-- **Crossfade management**: `crossfade_allowed`, `fade_into_pending`, `fade_pending`, `clear_crossfade_handover`
+A queue item becomes audio in three steps. `get_stream_details()` resolves the item to the stream details of one copy and stores them on the queue item. It runs just in time, as stream details expire. The choice of that copy is made by `SourceSelection` (`source_selection.py`, see [Stream Source Selection](#stream-source-selection)), and the stream a radio url points to is resolved by `RadioStreams` (`radio.py`). `get_audio_buffer()` then returns a ready buffer for the item. It serves one call per queue item at a time, so concurrent callers share one source, and when the provider has no free stream slot it picks another copy, stops a source that nothing needs, or makes a queue that is paused or plays the account for someone else give its slot up. Last, `get_media_stream()` decodes the source to the PCM the buffer stores, from a provider stream, a local or multi-part file, an HTTP or HLS url or a radio station, whose ICY, Shoutcast and HLS streams `RadioStreams` reads. A live audio source skips the buffer: `get_audio_source_stream()` hands its audio on as it arrives, no faster than it plays, and through ffmpeg only when the format differs.
 
-`AudioProcessingManager`, initialized as `self.audio_processing` on the
-StreamsController, combines queue processing and per-player output plans into complete
-`AudioProcessingChain` snapshots attached to `StreamDetails`.
+The stream a player gets is one of three. `get_queue_item_stream()` plays one item from its buffer, with volume normalization and the other filters applied as it is read. `get_queue_item_stream_with_smartfade()` plays one item with a crossfade into the next. `get_queue_flow_stream()` plays all items on one stream, which ends before a radio station or a live source. `get_overlay_mixed_stream()` mixes the queue's audio overlay into the stream that plays it.
+
+Each stream is built in one PCM format. A single item gets the highest rate the player supports up to the source rate, so the source is never upsampled, and the source bit depth unless crossfade, volume normalization or DSP is active, which need 32-bit float headroom (`select_pcm_format()`). The one format of a flow stream is described in [Stream Entry Points](#stream-entry-points). What the player receives, and the filters that get it there, come from `get_output_format()`, `item_output_format()` and `get_player_output_plan()`; player providers that build their own streams use these as well.
+
+A crossfade between item streams spans two requests of the player. The stream of the outgoing item mixes the fade and hands the rest of the mix to the stream of the next item (`CrossfadeHandover`). A speaker can ask for the next item before the outgoing stream has finished that mix, so the queue can ask whether a fade into an item is still being built or waits to be played (`fade_into_pending()`, `fade_pending()`); such a fade only plays through `get_queue_item_stream_with_smartfade()`. `crossfade_allowed()` decides whether an item may be mixed into the next at all, and the queue drops a pending fade with `clear_crossfade_handover()` when it starts over or stops.
+
+The claims of the streams on the queue items they decided to play (see [Buffer Lifecycle](#buffer-lifecycle)) are kept by `ItemClaims` (`item_claims.py`); `StreamsAudio` passes `claim_item()`, `item_claimed()` and `claimed_items()` on to it, as it passes the player queues' questions about which providers can stream an item on to `SourceSelection`.
+
+`AudioProcessingManager`, initialized as `self.audio_processing` on the StreamsController, combines queue processing and per-player output plans into complete `AudioProcessingChain` snapshots attached to `StreamDetails`.
 
 ### The Title in a Radio Stream
 

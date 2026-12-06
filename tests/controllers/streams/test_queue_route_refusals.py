@@ -13,12 +13,12 @@ from aiohttp import web
 from aiohttp.test_utils import make_mocked_request
 
 from music_assistant.controllers.streams.controller import StreamsController
-from tests.controllers.streams.test_file_stream_route import (
+from tests.controllers.streams.route_rig import (
     ITEM_ID,
     PLAYER_ID,
     QUEUE_ID,
     SESSION_ID,
-    _Rig,
+    SingleItemRig,
 )
 
 ROUTES = {
@@ -32,7 +32,7 @@ REASONS = {
 }
 
 
-def _make_gone(rig: _Rig, what: str) -> None:
+def _make_gone(rig: SingleItemRig, what: str) -> None:
     """
     Take the queue, the playback session or the player a url names away.
 
@@ -64,7 +64,7 @@ async def test_a_url_that_names_what_is_gone_is_refused_with_why(
     route: str, gone: tuple[str, ...], named: str
 ) -> None:
     """The refusal names the first of them that is gone, and nothing is claimed or opened."""
-    rig = _Rig(b"", duration=180)
+    rig = SingleItemRig(b"", duration=180)
     for what in gone:
         _make_gone(rig, what)
     path = f"/{route}/{SESSION_ID}/{QUEUE_ID}/{ITEM_ID}/{PLAYER_ID}.{rig.fmt}"

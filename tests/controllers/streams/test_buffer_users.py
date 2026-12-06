@@ -12,7 +12,6 @@ import asyncio
 from collections.abc import AsyncGenerator, Iterator
 from contextlib import suppress
 from functools import partial
-from types import MethodType
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
@@ -34,6 +33,7 @@ from music_assistant.controllers.streams.audio_buffer import AudioBuffer, Buffer
 from music_assistant.controllers.streams.controller import StreamsController
 from music_assistant.controllers.streams.item_claims import ItemClaim
 from music_assistant.models.music_provider import ProviderStreamLimitError
+from tests.controllers.streams.route_rig import real_streams_controller
 from tests.controllers.streams.stream_slot_rig import (
     OTHER_QUEUE_ID,
     PCM_FORMAT,
@@ -53,6 +53,14 @@ if TYPE_CHECKING:
 
 PLAYER_ID = "player1"
 ENDINGS = ("normal end", "disconnect", "error", "cancellation")
+# the names the stream route's controller leaves a mock in these tests, and why
+ROUTE_STUBS = {
+    "get_crossfade_mode": "the queue has no crossfade",
+    "serves_as_file": "the speaker gets a stream, not a file",
+    "_select_item_crossfade_mode": "not exercised by these tests yet",
+    "_mark_served_to_end": "not exercised by these tests yet",
+    "_update_audio_processing_context": "not exercised by these tests yet",
+}
 
 
 def _track_source(ending: str, gate: asyncio.Event) -> partial[AsyncGenerator[bytes]]:
@@ -815,24 +823,14 @@ def _start_request(
     rig.audio.get_player_output_plan = MagicMock(  # type: ignore[method-assign]
         return_value=MagicMock(filter_params=[])
     )
-    ctrl = MagicMock()
+    ctrl = real_streams_controller(rig.mass, rig.audio, ROUTE_STUBS)
     ctrl.logger = Mock()
     ctrl._log_request = Mock()
     ctrl._open_item_streams = {}
     ctrl._ended_item_streams = {}
     ctrl._active_output_streams = 0
-    # bind the real helpers: the mocked self would silently swallow them otherwise
-    for helper in (
-        "_requested_item_ids",
-        "_ended_item_ids",
-        "_release_abandoned_item_sources",
-        "_item_audio_input",
-    ):
-        setattr(ctrl, helper, MethodType(getattr(StreamsController, helper), ctrl))
     ctrl.get_crossfade_mode.return_value = CrossfadeMode.DISABLED
     ctrl.serves_as_file.return_value = False
-    ctrl.mass = rig.mass
-    ctrl.audio = rig.audio
     connection = _Connection()
     request = make_mocked_request(
         "GET",

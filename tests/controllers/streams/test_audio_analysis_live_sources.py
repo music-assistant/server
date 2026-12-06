@@ -392,6 +392,7 @@ async def test_a_source_no_provider_follows_costs_nothing(
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("virtual_clock")
 async def test_slow_provider_never_holds_up_the_source(
     controller: AudioAnalysisController,
     registry: dict[str, Any],

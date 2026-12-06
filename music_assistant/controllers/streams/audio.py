@@ -1861,7 +1861,6 @@ class StreamsAudio:
             finished = False
             start_reported = False
             next_buffer_triggered = False
-            hinted_item_id: str | None = None
             stream_started_at = asyncio.get_event_loop().time()
             try:
                 async for chunk in media_stream_gen:
@@ -1903,27 +1902,6 @@ class StreamsAudio:
                     ):
                         next_buffer_triggered = True
                         self.mass.player_queues.prepare_next_audio_buffer(
-                            queue_item.queue_id, queue_item.queue_item_id
-                        )
-                    # a realtime source can only line up the next item while it still delivers
-                    # this one, and it can be well ahead of what the player read: hint by how
-                    # far the source is, and again when another item comes to follow this one
-                    if (
-                        audio_buffer.is_realtime
-                        and not audio_buffer.eof
-                        and streamdetails.duration
-                        and audio_buffer.first_buffered_chunk + audio_buffer.seconds_available
-                        >= streamdetails.duration - NEXT_ITEM_LEAD_SECONDS
-                        and (
-                            next_item := self.mass.player_queues.get_next_item(
-                                queue_item.queue_id, queue_item.queue_item_id
-                            )
-                        )
-                        and next_item.queue_item_id
-                        not in (queue_item.queue_item_id, hinted_item_id)
-                    ):
-                        hinted_item_id = next_item.queue_item_id
-                        self.mass.player_queues.hint_next_item(
                             queue_item.queue_id, queue_item.queue_item_id
                         )
                     yield chunk

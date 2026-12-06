@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-from types import MethodType
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
@@ -20,9 +19,13 @@ from music_assistant.controllers.player_queues.state import PlayerQueueData
 from music_assistant.controllers.streams.audio_buffer import AudioBuffer
 from music_assistant.controllers.streams.controller import StreamsController
 from music_assistant.models.music_provider import MusicProvider
+from tests.controllers.streams.route_rig import real_streams_controller
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Iterator
+
+# a wait of these tests ends only once nothing else can run, however busy the machine is
+pytestmark = pytest.mark.usefixtures("virtual_clock")
 
 QUEUE_ID = "q1"
 SESSION_ID = "sess1"
@@ -31,6 +34,13 @@ LIMITED = "limited--1"
 UNLIMITED = "local--1"
 # audio chunks every streamed track has
 CHUNKS = 3
+# the names the stream route's controller leaves a mock in these tests, and why
+ROUTE_STUBS = {
+    "get_crossfade_mode": "the queue has no crossfade",
+    "serves_as_file": "the speaker gets a stream, not a file",
+    "_mark_served_to_end": "not exercised by these tests yet",
+    "_update_audio_processing_context": "not exercised by these tests yet",
+}
 
 
 class _Connection:
@@ -104,21 +114,12 @@ class _Harness:
         player.stop_called = False
         player.requires_content_length = False
 
-        self.ctrl = MagicMock()
+        self.ctrl = real_streams_controller(MagicMock(), MagicMock(), ROUTE_STUBS)
         self.ctrl.logger = Mock()
         self.ctrl._log_request = Mock()
         self.ctrl._open_item_streams = {}
         self.ctrl._ended_item_streams = {}
         self.ctrl._active_output_streams = 0
-        # bind the real helpers: the mocked self would silently swallow them otherwise
-        for helper in (
-            "_requested_item_ids",
-            "_ended_item_ids",
-            "_release_abandoned_item_sources",
-            "_select_item_crossfade_mode",
-            "_item_audio_input",
-        ):
-            setattr(self.ctrl, helper, MethodType(getattr(StreamsController, helper), self.ctrl))
         self.ctrl.get_crossfade_mode.return_value = CrossfadeMode.DISABLED
         self.ctrl.mass.player_queues = player_queues
         self.ctrl.mass.players.get_output_protocol.return_value = player
