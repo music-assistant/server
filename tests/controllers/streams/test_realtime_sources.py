@@ -1179,6 +1179,7 @@ async def test_smartfade_without_incoming_audio_plays_its_whole_tail_out(
     assert "queue-1" not in audio._crossfade_handover
 
 
+@pytest.mark.usefixtures("virtual_clock")
 async def test_the_tail_is_not_played_out_faster_than_playback(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1217,12 +1218,14 @@ async def test_the_tail_is_not_played_out_faster_than_playback(
     build.assert_awaited_once()
     assert build.await_args is not None
     faded_tail = len(build.await_args.kwargs["fade_out_data"]) / pcm_format.pcm_sample_size
-    # loose bounds keep a loaded machine from failing this; an unpaced play-out
-    # leaves no tail at all
-    assert 6.75 <= faded_tail <= 7.75
+    # the play-out holds each 0.25 second slice until playback reaches it, so two slices
+    # had gone out when the incoming audio showed up; an unpaced play-out leaves no tail
+    # at all
+    assert faded_tail == 7.5
     await audio._crossfade_handover.pop("queue-1").close()
 
 
+@pytest.mark.usefixtures("virtual_clock")
 async def test_the_incoming_item_waits_for_a_fade_still_being_mixed(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1269,7 +1272,7 @@ async def test_the_incoming_item_waits_for_a_fade_still_being_mixed(
     audio._crossfade_pending["queue-1"] = ("next", asyncio.Event())
     started = asyncio.get_event_loop().time()
     assert await audio._await_pending_crossfade(queue, item, "session-1") is None
-    assert asyncio.get_event_loop().time() - started >= 0.2
+    assert asyncio.get_event_loop().time() - started == pytest.approx(0.2)
 
 
 async def test_a_realtime_item_waits_for_its_fade_within_the_speakers_patience(
