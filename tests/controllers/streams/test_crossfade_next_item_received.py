@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from types import SimpleNamespace
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import MagicMock
 
 import pytest
@@ -12,7 +12,12 @@ from music_assistant_models.errors import QueueEmpty
 
 from music_assistant.controllers.streams.audio import StreamsAudio
 from music_assistant.models.player_protocol import PlayerProtocol
-from tests.controllers.streams.route_rig import PLAYER_ID, CrossfadeQueueRig
+from tests.controllers.streams.route_rig import (
+    PLAYER_ID,
+    CrossfadeQueueRig,
+    decoded_crossfade_pair_rig,
+    passthrough_encoding,
+)
 from tests.controllers.streams.test_crossfade_same_album import (
     OTHER_PROVIDER_ALBUM,
     PROVIDER_ALBUM,
@@ -28,10 +33,6 @@ from tests.controllers.streams.test_crossfade_transition import (
     _install_item_streams as _install_flow_item_streams,
 )
 from tests.controllers.streams.test_crossfade_transition import _queue_item as _flow_item
-from tests.controllers.streams.test_file_stream_crossfade import (
-    passthrough_encoder,  # noqa: F401
-    rig,  # noqa: F401
-)
 from tests.controllers.streams.test_item_voice_over import (
     CLIP_MARKER,
     _declared_track,
@@ -48,8 +49,29 @@ from tests.controllers.streams.test_voice_over_transition import (
     _track,
 )
 
+if TYPE_CHECKING:
+    from collections.abc import Iterator
+
 CURRENT = _queue_item("track-1", PROVIDER_ALBUM)
 NEXT = _queue_item("track-2", OTHER_PROVIDER_ALBUM)
+
+
+@pytest.fixture
+def passthrough_encoder() -> Iterator[list[list[str]]]:
+    """
+    Hand the audio to the player as it comes, without an encoder in between.
+
+    Yields the pacing arguments of every encode that was started.
+    """
+    with passthrough_encoding([]) as pacing:
+        yield pacing
+
+
+@pytest.fixture
+async def rig(request: pytest.FixtureRequest) -> CrossfadeQueueRig:
+    """Return a rig with two decoded tracks, whose streams reach the player as they are made."""
+    request.getfixturevalue("passthrough_encoder")
+    return await decoded_crossfade_pair_rig()
 
 
 def _player_holds_next_item(mass: MagicMock, received: bool) -> MagicMock:
@@ -220,7 +242,7 @@ async def test_the_boundary_asks_the_player_that_renders_the_stream_by_then(
 
 
 async def test_the_stream_of_a_file_is_told_the_id_the_file_is_fetched_under(
-    rig: CrossfadeQueueRig,  # noqa: F811
+    rig: CrossfadeQueueRig,
 ) -> None:
     """A file outlives a change of leader, so its stream gets the id that names the group."""
     await rig.fetch("a")

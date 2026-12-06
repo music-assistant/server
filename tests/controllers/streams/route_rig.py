@@ -8,9 +8,10 @@ it, so a request runs the route code for real against a player and audio the tes
 from __future__ import annotations
 
 import asyncio
+from contextlib import aclosing, contextmanager
 from types import MethodType
 from typing import TYPE_CHECKING, Any, cast
-from unittest.mock import AsyncMock, MagicMock, Mock
+from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import numpy as np
 from aiohttp.test_utils import make_mocked_request
@@ -33,10 +34,11 @@ from music_assistant.controllers.streams.audio_buffer import AudioBuffer
 from music_assistant.controllers.streams.controller import StreamsController
 from music_assistant.controllers.streams.file_stream import FileStream
 from music_assistant.controllers.streams.kept_streams import KeptStreamKey, KeptStreams
+from music_assistant.helpers.ffmpeg import check_ffmpeg_version
 from music_assistant.models.player_protocol import PlayerProtocol
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, Mapping
+    from collections.abc import AsyncGenerator, Iterator, Mapping
 
     from aiohttp import web
 
@@ -711,6 +713,39 @@ def make_mixed_pair(
         "a": make_seeded_tone(seconds, 1, pcm_format),
         "b": make_seeded_tone(seconds, 2, pcm_format),
     }
+
+
+async def decoded_crossfade_pair_rig() -> CrossfadeQueueRig:
+    """Return a rig with two decoded tracks, whose streams reach the player as they are made."""
+    await check_ffmpeg_version()
+    rig = CrossfadeQueueRig(make_mixed_pair(PCM_16), output_format=WAV_16, pcm_format=PCM_16)
+    await rig.decode()
+    return rig
+
+
+@contextmanager
+def passthrough_encoding(pacing: list[list[str]]) -> Iterator[list[list[str]]]:
+    """
+    Hand the audio to the player as it comes, without an encoder in between.
+
+    Yields the list of the pacing arguments of every encode that was started.
+
+    :param pacing: The list to add the pacing arguments of every encode to.
+    """
+
+    async def _passthrough(
+        audio_input: AsyncGenerator[bytes], extra_input_args: list[str], **_kwargs: Any
+    ) -> AsyncGenerator[bytes]:
+        pacing.append(extra_input_args)
+        async with aclosing(audio_input):
+            async for chunk in audio_input:
+                yield chunk
+
+    with (
+        patch("music_assistant.controllers.streams.controller.get_ffmpeg_stream", _passthrough),
+        patch("music_assistant.controllers.streams.file_stream.PROBE_GRACE", 0.05),
+    ):
+        yield pacing
 
 
 def _run_as_task(target: Any, **_kwargs: Any) -> Any:

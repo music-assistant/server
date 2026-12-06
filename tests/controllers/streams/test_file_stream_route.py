@@ -54,6 +54,7 @@ from tests.controllers.streams.route_rig import (
     SingleItemRig,
     make_tone,
     mock_protocol,
+    passthrough_encoding,
     pcm_samples,
     require_complete_files,
     set_repeat,
@@ -77,20 +78,8 @@ def rig() -> SingleItemRig:
 @pytest.fixture
 def passthrough_encoder(rig: SingleItemRig) -> Iterator[list[list[str]]]:
     """Hand the audio to the player as it comes, and return the pacing of every encode."""
-
-    async def _passthrough(
-        audio_input: AsyncGenerator[bytes], extra_input_args: list[str], **_kwargs: Any
-    ) -> AsyncGenerator[bytes]:
-        rig.pacing.append(extra_input_args)
-        async with aclosing(audio_input):
-            async for chunk in audio_input:
-                yield chunk
-
-    with (
-        patch("music_assistant.controllers.streams.controller.get_ffmpeg_stream", _passthrough),
-        patch("music_assistant.controllers.streams.file_stream.PROBE_GRACE", 0.05),
-    ):
-        yield rig.pacing
+    with passthrough_encoding(rig.pacing) as pacing:
+        yield pacing
 
 
 def _burst(pacing: list[str]) -> float:

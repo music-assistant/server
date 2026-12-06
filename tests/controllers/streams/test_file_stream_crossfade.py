@@ -49,8 +49,10 @@ from tests.controllers.streams.route_rig import (
     WINDOW,
     CrossfadeQueueRig,
     Download,
+    decoded_crossfade_pair_rig,
     make_mixed_pair,
     make_seeded_tone,
+    passthrough_encoding,
     pcm_samples,
 )
 from tests.controllers.streams.test_crossfade_transition import (
@@ -78,20 +80,7 @@ def passthrough_encoder() -> Iterator[list[list[str]]]:
 
     Yields the pacing arguments of every encode that was started.
     """
-    pacing: list[list[str]] = []
-
-    async def _passthrough(
-        audio_input: AsyncGenerator[bytes], extra_input_args: list[str], **_kwargs: Any
-    ) -> AsyncGenerator[bytes]:
-        pacing.append(extra_input_args)
-        async with aclosing(audio_input):
-            async for chunk in audio_input:
-                yield chunk
-
-    with (
-        patch("music_assistant.controllers.streams.controller.get_ffmpeg_stream", _passthrough),
-        patch("music_assistant.controllers.streams.file_stream.PROBE_GRACE", 0.05),
-    ):
+    with passthrough_encoding([]) as pacing:
         yield pacing
 
 
@@ -99,10 +88,7 @@ def passthrough_encoder() -> Iterator[list[list[str]]]:
 async def rig(request: pytest.FixtureRequest) -> CrossfadeQueueRig:
     """Return a rig with two decoded tracks, whose streams reach the player as they are made."""
     request.getfixturevalue("passthrough_encoder")
-    await check_ffmpeg_version()
-    rig = CrossfadeQueueRig(make_mixed_pair(PCM_16), output_format=WAV_16, pcm_format=PCM_16)
-    await rig.decode()
-    return rig
+    return await decoded_crossfade_pair_rig()
 
 
 class _JoinCase(NamedTuple):
