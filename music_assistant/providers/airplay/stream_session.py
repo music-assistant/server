@@ -201,8 +201,9 @@ class AirPlayStreamSession:
 
         Spawns and connects each member's CLI, wires the per-seek ffmpeg into its
         persistent stdin and starts feeding audio, then commands one shared
-        audible start instant. On any failure the whole session is stopped so the
-        caller can fall back to a cold restart.
+        audible start instant. A member synced to the group leader that fails to
+        spawn or connect is left out and lined up to re-join; on any other failure
+        the whole session is stopped so the caller can fall back to a cold restart.
 
         :raises AudioSourceRefusedError: When the source refuses to play on the members.
         """
@@ -1393,10 +1394,10 @@ class AirPlayStreamSession:
         """
         Run one per-member step of a group start, naming the member if it fails.
 
-        A group start fans its members out over a task group and a gather, both
-        of which collapse into a single exception at the caller - so with five
-        speakers connecting, nothing in the log says which one failed. That,
-        with whatever reason its binary reported, is the whole diagnostic.
+        A group start runs its members at once and its failure does not say whose
+        it was - so with five speakers connecting, nothing in the log says which
+        one failed. That, with whatever reason its binary reported, is the whole
+        diagnostic.
 
         :param airplay_player: The member the step belongs to.
         :param step: What the member was doing, for the failure message.
