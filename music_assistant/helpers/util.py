@@ -78,14 +78,10 @@ MAC_LOOKUP_TIMEOUT = 3.0
 _PENDING_MAC_LOOKUPS: dict[str, asyncio.Future[str | None]] = {}
 
 
-async def warn_if_missing_x86_64_v2(logger: logging.Logger) -> None:
-    """
-    Log a deprecation warning if the CPU lacks x86-64-v2 support.
-
-    :param logger: Logger instance to write the warning to.
-    """
+async def cpu_lacks_x86_64_v2() -> bool:
+    """Return True when this is an x86_64 CPU that is known to lack x86-64-v2 support."""
     if platform.machine() not in ("x86_64", "AMD64"):
-        return
+        return False
 
     def _check() -> bool | None:
         try:
@@ -108,32 +104,40 @@ async def warn_if_missing_x86_64_v2(logger: logging.Logger) -> None:
         has_sse3 = bool({"sse3", "pni"} & flags)
         return required.issubset(flags) and has_sse3
 
-    if await asyncio.to_thread(_check) is False:
-        logger.warning(
-            "\n\n"
-            "########################################################"
-            "########################\n"
-            "###               CPU DEPRECATION WARNING"
-            "                                    ###\n"
-            "########################################################"
-            "########################\n"
-            "\n"
-            "Your CPU does not support the x86-64-v2 instruction "
-            "set, which will be\n"
-            "required starting with Music Assistant 2.9.\n"
-            "\n"
-            "If you are running in a virtual machine (e.g. Proxmox),"
-            " change the CPU type\n"
-            "to 'host' or select a more modern CPU type preset "
-            "(e.g. x86-64-v2 or newer).\n"
-            "\n"
-            "If your physical CPU predates 2009, you will likely "
-            "need to upgrade\n"
-            "your hardware before updating Music Assistant to 2.9.\n"
-            "\n"
-            "########################################################"
-            "########################\n"
-        )
+    return await asyncio.to_thread(_check) is False
+
+
+def log_cpu_deprecation_warning(logger: logging.Logger) -> None:
+    """
+    Log a deprecation warning that the CPU lacks x86-64-v2 support.
+
+    :param logger: Logger instance to write the warning to.
+    """
+    logger.warning(
+        "\n\n"
+        "########################################################"
+        "########################\n"
+        "###               CPU DEPRECATION WARNING"
+        "                                    ###\n"
+        "########################################################"
+        "########################\n"
+        "\n"
+        "Your CPU does not support the x86-64-v2 instruction "
+        "set, which will be\n"
+        "required starting with Music Assistant 2.12.\n"
+        "\n"
+        "If you are running in a virtual machine (e.g. Proxmox),"
+        " change the CPU type\n"
+        "to 'host' or select a more modern CPU type preset "
+        "(e.g. x86-64-v2 or newer).\n"
+        "\n"
+        "If your physical CPU predates 2009, you will likely "
+        "need to upgrade\n"
+        "your hardware before updating Music Assistant to 2.12.\n"
+        "\n"
+        "########################################################"
+        "########################\n"
+    )
 
 
 def get_total_system_memory() -> float:

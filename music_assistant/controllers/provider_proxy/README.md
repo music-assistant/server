@@ -1,6 +1,6 @@
 # Provider proxy
 
-Sends catalog and metadata requests of providers through the Music Assistant provider proxy: a caching proxy, run by the Open Home Foundation, that holds the app-level API keys of the providers. Each install signs in with its own key and spends points of its own budget on cache misses. Requests that carry a user's own login, and everything else, go to the provider directly as before.
+Sends catalog and metadata requests of providers through the Music Assistant provider proxy: a caching proxy, run by the Open Home Foundation, that holds the app-level API keys of the providers. Each install signs in with its own key and spends points of its own budget on cache misses. Everything else goes to the provider directly as before, and so does a request that carries a user's own login, unless it is made on the provider's shared app (see below).
 
 The proxy's side of the contract is its `docs/INTERFACE.md`.
 
@@ -8,11 +8,11 @@ The proxy's side of the contract is its `docs/INTERFACE.md`.
 
 The controller is active when `PROXY_BASE_URL` in `constants.py` holds the address of the hosted proxy, or when the `MASS_PROVIDER_PROXY_URL` environment variable names one (for developers). There is no config entry: the address decides, and a change takes a restart.
 
-While inactive, the shared http sessions get no middleware, no key is made, nothing is stored and no timer or request is started. `PROXY_BASE_URL` is empty and the routing table `ROUTES` in `routes.py` holds no routes yet, so for now the proxy routes nothing, active or not.
+While inactive, the shared http sessions get no middleware, no key is made, nothing is stored and no timer or request is started. `PROXY_BASE_URL` is empty, so for now the proxy is active only when a developer names one.
 
 ## Package layout
 
-- `controller.py`: `ProviderProxyController`, reachable as `mass.provider_proxy`. Holds the middleware of the shared sessions, decides per answer of the proxy what happens, and keeps the circuit breakers, the budget wait, the counters and the diagnostics.
+- `controller.py`: `ProviderProxyController`, reachable as `mass.provider_proxy`. Holds the middleware of the shared sessions and the proxy-only middlewares, decides per answer of the proxy what happens, and keeps the circuit breakers, the budget wait, the counters and the diagnostics.
 - `routes.py`: the routing table, the match of a request against it, and the rewrite of a request to the proxy.
 - `client.py`: the install's account with the proxy: the stored key, its registration and the tokens.
 - `identity.py`: the key itself and the assertions signed with it.
@@ -31,9 +31,26 @@ A request goes through the proxy only when all of these hold:
 - its host (with the port when that is not the default) is one of the route's `hosts`, over http or https;
 - its raw path lies below one of the route's `path_prefixes`; a prefix without a trailing slash matches at a segment boundary, as on the proxy. A route always names its paths, never a whole host: some providers serve audio on their API host;
 - it carries none of the route's `user_credential_headers` or `user_credential_params`;
-- it carries no `Authorization`, `Proxy-Authorization` or `Cookie` header and no query parameter with a common name for a user's login or signature (`access_token`, `token`, `sk`, `api_sig`, `password` and the others in `routes.py`), unless the route lists it as the app's key in `app_key_headers` or `app_key_params`. A user's token therefore never reaches the proxy.
+- it carries no `Authorization`, `Proxy-Authorization` or `Cookie` header and no query parameter with a common name for a user's login or signature (`access_token`, `token`, `sk`, `api_sig`, `password` and the others in `routes.py`), unless the route lists it as the app's key in `app_key_headers` or `app_key_params`, or as a login to the shared app in `shared_app_login_headers` (below). A user's token therefore never reaches the proxy.
 
 Header and parameter names match in any letter case, as on the proxy.
+
+Some providers answer catalog requests the same for every user of one app, even when the request carries the user's login: Spotify's Web API does for Music Assistant's own app. The proxy holds a key of that app, the shared app, so it can answer such a request without the login. The provider marks the requests it makes on the shared app with `on_shared_app()`, and the route names the login in `shared_app_login_headers`. A marked request goes to the proxy without the login, and only the direct call carries it. A request with that login that is not marked, such as one on a user's own app, stays direct.
+
+## Routed providers
+
+The routing table `ROUTES` in `routes.py` names these:
+
+| Route | Requests | Stays direct |
+| --- | --- | --- |
+| `lrclib` | Lyrics lookups at `lrclib.net/api/get` | A lookup at a custom LRCLIB address, which is another host |
+| `fanarttv` | Artist and album artwork at `webservice.fanart.tv/v3/music/`, without the app's `api-key`, which the proxy replaces by its own | A lookup with the user's own fanart.tv key (`client_key`) |
+| `applemusic` | Apple Music catalog requests at `api.music.apple.com/v1/catalog/`, without the app's developer token in `Authorization`, which the proxy replaces by its own | A request with the user's `Music-User-Token`, and everything outside the catalog: the account's library and stations under `/v1/me/`, stream assets, playback, licenses and the check of the developer token |
+| `spotify` | Catalog requests of the shared client, Music Assistant's own Spotify app, at `api.spotify.com`: search, artists with their albums and top tracks, albums with their tracks, and tracks, without the user's login | Requests of a custom Client ID; the account's own data (`/v1/me`), playlists (the proxy's copy would hide a change to the user's own playlist), shows, episodes, audiobooks, browse and recommendations |
+
+LRCLIB takes no key, so while the budget is used up a user's lyrics lookup goes directly. A fanart.tv or Apple Music lookup waits, as its direct call spends the app's key, and so does a Spotify request: its direct call carries the user's login, but spends the quota of Music Assistant's own app.
+
+Apple Music sends a user's own developer token, entered during setup when the app's token is rejected, in the same header as the app's. The route cannot tell them apart, so the proxy replaces that token too, and while the budget is used up such a request waits as well.
 
 ## Answers of the proxy
 
@@ -54,9 +71,21 @@ The proxy sets `X-Cache` on every answer that comes from the provider. Of its ow
 
 The proxy's timeout (`PROXY_TIMEOUT`) bounds how long a slow proxy delays the direct call. The caller's own timeout covers the request until the proxy's answer arrives; the body of that answer is read under `PROXY_TIMEOUT`, because aiohttp times a response by the request that made it.
 
-A used-up budget is respected, not bypassed: going directly with a key all installs share would undo what the budget protects. The proxy's `Retry-After` starts a wait; a later 429 with a shorter one does not end it sooner. Background work (`RequestPriority.LOW`) gets `RateLimited` with that wait, and during it is refused without a request. A user request still asks the proxy during the wait, because cache hits cost nothing; a 429 raises `RateLimited` for it too, unless the route says its direct call spends no shared key (`direct_spends_shared_key=False`: no key, or the user's own), in which case it goes directly. The same holds when the proxy fails during the wait: a route whose direct call spends a shared key gets `RateLimited` instead of the direct call.
+A used-up budget is respected, not bypassed: going directly with a key all installs share would undo what the budget protects. The proxy's `Retry-After` starts a wait; a later 429 with a shorter one does not end it sooner. Background work (`RequestPriority.LOW`) gets `ProxyBudgetUsedUpError` with that wait, and during it is refused without a request. A user request still asks the proxy during the wait, because cache hits cost nothing; a 429 raises `ProxyBudgetUsedUpError` for it too, unless the route says its direct call spends no shared key (`direct_spends_shared_key=False`: no key, or the user's own), in which case it goes directly. The same holds when the proxy fails during the wait: a route whose direct call spends a shared key gets `ProxyBudgetUsedUpError` instead of the direct call.
+
+The wait holds back only the requests the proxy would serve. `ProxyBudgetUsedUpError` is a `ResourceTemporarilyUnavailable` with the wait as its `backoff_time` and the message of a rate limit, which names a wait of more than a minute, but not a `RateLimited`: `throttle_with_retries` backs off or gives up on that one call and sets no cooldown, so the provider's throttler does not hold back its other calls.
 
 Two kinds of circuit breaker stop asking the proxy while it fails, so no request pays a timeout first: one for the proxy as a whole and one per route. Each opens after three failures in a row, then lets one request try after a pause of a minute, which doubles with each failed try up to 15 minutes. A success closes it. Each request counts once, after its answer is known; requests that waited for the same failed token request count as one failure. Real requests drive them: the proxy's health endpoints are not public.
+
+## Requests only the proxy may answer
+
+A provider that paces its requests with a throttler takes a slot before it sends one, so the middleware of the shared sessions decides between proxy and direct only after that wait: a request the proxy answers waits as long as one that goes directly. `proxy_only_middlewares` lets such a provider skip the wait for the requests the proxy answers, without opening a way to the provider that skips it.
+
+A request that carries them as its own middlewares (a request's `middlewares=` replaces the session's in aiohttp) returns the provider's answer through the proxy, or raises `ProxyUnavailableError` and is never sent to the provider: not while the proxy is inactive, not when no route matches, not on a redirect. During a used-up budget it raises `ProxyBudgetUsedUpError` instead when the route's direct call spends a shared key, as the middleware of the shared sessions would. After either error the provider sends the request the usual way: it waits for its slot, and the middleware of the shared sessions proxies it or sends it directly within that slot, or applies the used-up budget as it does for any request. The try counts no fallback; the usual way counts its own.
+
+The pacing cannot move into the middleware of the shared sessions. aiohttp starts a request's timeout before it runs the middlewares, so a slot taken there would be waited for within the caller's timeout, and a throttler that refuses from within the request would look like the provider's own rate limit to the retry helper.
+
+While the proxy is active, Spotify's shared client makes the try for user actions and playback. Its background work keeps its slot, so it never spends the budget faster than its pace, and a used-up budget never holds back the user's requests because of it.
 
 ## Identity
 

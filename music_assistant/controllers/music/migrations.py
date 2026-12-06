@@ -18,11 +18,13 @@ from datetime import datetime
 from typing import TYPE_CHECKING, Any, cast
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
-from music_assistant_models.enums import MediaType
+from music_assistant_models.enums import ContentType, MediaType
 from music_assistant_models.errors import MusicAssistantError, ProviderUnavailableError
 from music_assistant_models.helpers import create_safe_string
+from music_assistant_models.media_items import AudioFormat
 
 from music_assistant.constants import (
+    CONF_PROVIDERS,
     DB_TABLE_ALBUM_TRACKS,
     DB_TABLE_ALBUMS,
     DB_TABLE_ARTISTS,
@@ -1470,6 +1472,10 @@ async def migrate_database(  # noqa: C901, PLR0912, PLR0915
         except sqlite3.Error as err:
             logger.warning("Could not reset the checksums of multi-disc album files: %s", err)
 
+    if prev_version <= 75:
+        # Spotify lists its tracks and albums as lossless when it plays them losslessly
+        await _store_lossless_spotify_audio_format(mass, database, logger)
+
     # (re)build the FTS search tables so they are in sync with the content tables;
     # this both populates them on first migration to the FTS-enabled schema and
     # repairs them after any migration that rewrote rows without the sync triggers active
@@ -2244,3 +2250,46 @@ async def _table_columns(database: DatabaseConnection, table: str) -> set[str]:
         x["name"]
         for x in await database.get_rows_from_query(f"PRAGMA table_info({table})", limit=0)
     }
+
+
+async def _store_lossless_spotify_audio_format(
+    mass: MusicAssistant, database: DatabaseConnection, logger: logging.Logger
+) -> None:
+    """
+    Store the lossless format on the track and album mappings of lossless Spotify instances.
+
+    Never raises: the stored formats only steer source selection, never worth a library reset.
+    """
+    try:
+        # the instances that play through soloist at the lossless quality (its default)
+        instance_ids = [
+            instance_id
+            for instance_id, raw_conf in (mass.config.get(CONF_PROVIDERS) or {}).items()
+            if raw_conf.get("domain") == "spotify"
+            and mass.config.get_provider_setup_value(instance_id, "playback_backend") == "soloist"
+            and (
+                mass.config.get_raw_provider_config_value(instance_id, "audio_quality")
+                or "lossless"
+            )
+            == "lossless"
+        ]
+        if not instance_ids:
+            return
+        audio_format = AudioFormat(
+            content_type=ContentType.FLAC,
+            codec_type=ContentType.FLAC,
+            sample_rate=44100,
+            bit_depth=16,
+            channels=2,
+        )
+        placeholders = ", ".join(f":instance{index}" for index in range(len(instance_ids)))
+        await database.execute(
+            f"UPDATE {DB_TABLE_PROVIDER_MAPPINGS} SET audio_format = :audio_format "
+            f"WHERE media_type IN ('track', 'album') AND provider_instance IN ({placeholders})",
+            {
+                "audio_format": serialize_to_json(audio_format),
+                **{f"instance{index}": value for index, value in enumerate(instance_ids)},
+            },
+        )
+    except Exception as err:  # noqa: BLE001 - must not fail the migration, which resets the library
+        logger.warning("Could not store the lossless format of Spotify tracks: %s", err)

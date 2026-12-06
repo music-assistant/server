@@ -31,6 +31,7 @@ from aiosendspin.server import ClientDisconnectedEvent, ClientRemovedEvent
 from music_assistant_models.enums import IdentifierType
 from music_assistant_models.errors import PlayerCommandFailed
 from pychromecast.controllers import BaseController
+from pychromecast.controllers.receiver import LAUNCH_CANCELLED
 from pychromecast.error import PyChromecastError
 
 from music_assistant.helpers.util import format_ip_for_url, is_valid_mac_address
@@ -51,6 +52,7 @@ from music_assistant.providers.sendspin.helpers import (
 )
 
 from .constants import (
+    APP_LAUNCH_TIMEOUT,
     CAST_APP_SYNC_TIMEOUT,
     CAST_STATUS_REFRESH_TIMEOUT,
     CONF_SENDSPIN_UNSUPPORTED,
@@ -529,11 +531,6 @@ class SendspinChromecastBridge:
             "Cast device %s does not support AudioContext — audio playback unavailable",
             self.cast_player.display_name,
         )
-        # Recorded on the Cast player, not on the bridge: the re-evaluation below takes
-        # the bridge away for good, so this device is never offered again.
-        self.mass.config.set_protocol_value(
-            self.cast_player.protocol_id, CONF_SENDSPIN_UNSUPPORTED, True
-        )
         # Bubbles up to the frontend toast via play_media / set_members awaiting this
         # future. Resolved before the re-evaluation below, which tears this bridge down.
         self._resolve_cast_app_ready(
@@ -541,6 +538,15 @@ class SendspinChromecastBridge:
                 f"Sendspin isn't supported on {self.cast_player.display_name}. "
                 "Use the standard Cast protocol instead."
             )
+        )
+        await self._stop_offering_sendspin()
+
+    async def _stop_offering_sendspin(self) -> None:
+        """Record that this device cannot run the Sendspin client, and remove its Sendspin output."""
+        # Recorded on the Cast player, not on the bridge: the re-evaluation below takes
+        # the bridge away for good, so this device is never offered again.
+        self.mass.config.set_protocol_value(
+            self.cast_player.protocol_id, CONF_SENDSPIN_UNSUPPORTED, True
         )
         await self.provider.bridge_manager.evaluate_bridge(self.cast_player)
 
@@ -696,7 +702,7 @@ class SendspinChromecastBridge:
                 )
 
             await self.mass.loop.run_in_executor(None, launch)
-            await asyncio.wait_for(event.wait(), timeout=30.0)
+            await asyncio.wait_for(event.wait(), timeout=APP_LAUNCH_TIMEOUT)
             if not launched:
                 # e.g. CAST_INIT_TIMEOUT from a receiver whose Cast firmware is too old to
                 # run the app: there is no app to send the config to, nor one that will
@@ -716,6 +722,11 @@ class SendspinChromecastBridge:
                         f"the Cast receiver refused the launch ({reason})."
                     )
                 )
+                # Without a launch error the connection dropped, and a cancelled launch gave
+                # way to the launch of another app: neither says the device cannot run it.
+                if failure is not None and failure.reason != LAUNCH_CANCELLED:
+                    # a task of its own: removing the bridge cancels and awaits this launch
+                    self.mass.create_task(self._stop_offering_sendspin())
                 return
             # Send config with retry — the Cast app's message listener
             # may not be ready immediately after the launch callback fires.
@@ -728,10 +739,20 @@ class SendspinChromecastBridge:
                 self._bridge_client_id,
             )
         except TimeoutError:
+            # a receiver whose Cast firmware is too old to run the app may never answer
             self.logger.warning(
-                "Timed out launching Sendspin Cast App on %s",
+                "Cast device %s did not answer the launch of the Sendspin Cast App",
                 self.cast_player.display_name,
             )
+            self._resolve_cast_app_ready(
+                PlayerCommandFailed(
+                    f"Sendspin could not start on {self.cast_player.display_name}: "
+                    f"the Cast receiver did not answer the launch within "
+                    f"{APP_LAUNCH_TIMEOUT:.0f} seconds."
+                )
+            )
+            # a task of its own: removing the bridge cancels and awaits this launch
+            self.mass.create_task(self._stop_offering_sendspin())
         except Exception as err:  # noqa: BLE001 - library code, a failed launch is only logged
             self.logger.error(
                 "Failed to launch Sendspin Cast App on %s: %s",
@@ -914,11 +935,11 @@ class SendspinBridgeManager(SendspinBridgeManagerBase[SendspinChromecastBridge])
             return False
 
         if self.mass.config.get_protocol_value(cast_player.protocol_id, CONF_SENDSPIN_UNSUPPORTED):
-            # the receiver told us it cannot run the Sendspin client, so do not offer it
+            # the receiver showed it cannot run the Sendspin client, so do not offer it
             if self._skip_log_state.get(cast_player.protocol_id) != ("unsupported",):
                 self.logger.info(
-                    "Skipping Sendspin Cast bridge for %s — device reported it cannot run "
-                    "Sendspin (AudioContext not available); remove the player to retry",
+                    "Skipping Sendspin Cast bridge for %s — the device cannot run Sendspin; "
+                    "remove the player to retry",
                     cast_player.display_name,
                 )
                 self._skip_log_state[cast_player.protocol_id] = ("unsupported",)

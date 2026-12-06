@@ -33,7 +33,6 @@ def audio(monkeypatch: pytest.MonkeyPatch) -> tuple[StreamsAudio, MagicMock]:
 
     class _FakeBuffer:
         has_error = False
-        is_realtime = False
         pcm_format = PCM_FORMAT
 
         @classmethod

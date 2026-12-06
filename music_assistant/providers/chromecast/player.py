@@ -813,7 +813,17 @@ class ChromecastPlayer(PlayerProtocol):
         else:
             self._attr_volume_level = volume_level
         self._attr_volume_muted = status.volume_muted
-        self.update_state()
+        if (
+            self.type == PlayerType.PLAYER
+            and self.active_cast_group is None
+            and self._attr_active_source is not None
+            and cast_idle
+        ):
+            # After reconnect the receiver may report that its external app is gone
+            # without a final media status. A group member follows the group's app.
+            self._reset_to_idle()
+        else:
+            self.update_state()
         if self.on_app_status_changed is not None:
             try:
                 self.on_app_status_changed(status.app_id)

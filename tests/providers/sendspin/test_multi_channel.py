@@ -874,6 +874,13 @@ async def test_combining_that_fails_gives_the_speakers_players_of_their_own(
         _player_id(sendspin, RIGHT): SpeakerChannel.FRONT_RIGHT,
     }
     wait_for_player = sendspin._wait_for_virtual_player
+    handle_client_added = sendspin._handle_client_added
+    registrations: list[asyncio.Task[None]] = []
+
+    async def note_registration(client_id: str, event_version: int) -> None:
+        if client_id.startswith(MULTI_CHANNEL_ID_PREFIX):
+            registrations.append(cast("asyncio.Task[None]", asyncio.current_task()))
+        await handle_client_added(client_id, event_version)
 
     async def fail_on_the_way(protocol_id: str) -> Player:
         if failing_step == "wait":
@@ -892,12 +899,13 @@ async def test_combining_that_fails_gives_the_speakers_players_of_their_own(
         monkeypatch.setattr(set_protocol, "take_speakers", take_then_fail)
         return player
 
+    monkeypatch.setattr(sendspin, "_handle_client_added", note_registration)
     monkeypatch.setattr(sendspin, "_wait_for_virtual_player", fail_on_the_way)
 
     with pytest.raises(error):
         await mass.players.create_multi_channel_player("sendspin", "Kitchen", speakers)
     # a registration of the set that is still under way ends first
-    await asyncio.sleep(0.3)
+    await asyncio.gather(*registrations)
 
     assert not [
         protocol_id

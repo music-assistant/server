@@ -11,7 +11,7 @@ as well.
 from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any, Self, cast
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import MagicMock
 
 import pytest
 from music_assistant_models.enums import ContentType, MediaType
@@ -27,6 +27,7 @@ from music_assistant.providers.spotify.constants import (
     CONF_PLAYBACK_BACKEND,
     CONF_SPOTIFY_NORMALIZATION,
 )
+from music_assistant.providers.spotify.parsers import parse_album, parse_track
 from music_assistant.providers.spotify.provider import SpotifyProvider
 from music_assistant.providers.spotify_connect.base import AUDIO_QUALITY_LOSSLESS
 
@@ -199,6 +200,39 @@ def test_librespot_hands_over_the_source_untouched() -> None:
     assert fmt.bit_rate == 320
 
 
+@pytest.mark.parametrize(
+    ("setup_data", "quality", "lossless"),
+    [
+        ({CONF_PLAYBACK_BACKEND: BACKEND_SOLOIST}, None, True),
+        ({CONF_PLAYBACK_BACKEND: BACKEND_SOLOIST}, AUDIO_QUALITY_LOSSLESS, True),
+        ({CONF_PLAYBACK_BACKEND: BACKEND_SOLOIST}, "high", False),
+        ({CONF_PLAYBACK_BACKEND: BACKEND_LIBRESPOT}, AUDIO_QUALITY_LOSSLESS, False),
+        ({}, None, False),
+    ],
+)
+def test_tracks_and_albums_are_listed_at_the_quality_they_play_at(
+    setup_data: dict[str, Any], quality: str | None, lossless: bool
+) -> None:
+    """Soloist at the lossless quality lists music as CD-quality FLAC, else as Ogg 320."""
+    prov = _make_provider(setup_data)
+    cast("MagicMock", prov.config).get_value = MagicMock(return_value=quality)
+    expected = (
+        AudioFormat(
+            content_type=ContentType.FLAC,
+            codec_type=ContentType.FLAC,
+            sample_rate=44100,
+            bit_depth=16,
+            channels=2,
+        )
+        if lossless
+        else AudioFormat(content_type=ContentType.OGG, bit_rate=320)
+    )
+    track = parse_track(_TRACK_OBJ, prov)
+    album = parse_album(_ALBUM_OBJ, prov)
+    assert next(iter(track.provider_mappings)).audio_format == expected
+    assert next(iter(album.provider_mappings)).audio_format == expected
+
+
 def test_the_backend_streams_at_the_configured_quality() -> None:
     """The configured tier is what reaches the engine's prefs."""
     prov = _make_provider({CONF_PLAYBACK_BACKEND: BACKEND_SOLOIST})
@@ -250,8 +284,25 @@ def _session(*, queue_id: str, normalizes: bool = True) -> MagicMock:
     run = MagicMock()
     run.queue_id = queue_id
     run.engine_normalizes = normalizes
-    run.serves = lambda media_key: media_key == run.media_key
     return run
+
+
+_TRACK_OBJ: dict[str, Any] = {
+    "id": "track1",
+    "name": "A Track",
+    "duration_ms": 200000,
+    "external_urls": {"spotify": "https://open.spotify.com/track/track1"},
+    "is_local": False,
+    "is_playable": True,
+    "explicit": False,
+}
+_ALBUM_OBJ: dict[str, Any] = {
+    "id": "album1",
+    "name": "An Album",
+    "external_urls": {"spotify": "https://open.spotify.com/album/album1"},
+    "artists": [],
+    "album_type": "album",
+}
 
 
 def _make_provider(setup_data: dict[str, Any]) -> SpotifyProvider:
@@ -332,42 +383,3 @@ def _install_fake_librespot_process(monkeypatch: pytest.MonkeyPatch) -> list[lis
         "music_assistant.providers.spotify.backends.librespot.AsyncProcess", _FakeProcess
     )
     return captured
-
-
-def _details(media_type: MediaType, item_id: str) -> StreamDetails:
-    """Return stream details of a Spotify item for the hint tests."""
-    return StreamDetails(
-        provider="spotify--test",
-        item_id=item_id,
-        audio_format=AudioFormat(content_type=ContentType.PCM_S16LE),
-        media_type=media_type,
-    )
-
-
-@pytest.mark.parametrize(
-    ("media_type", "expected"),
-    [(MediaType.TRACK, "spotify:track:bbb"), (MediaType.PODCAST_EPISODE, "spotify:episode:bbb")],
-)
-async def test_a_hint_hands_the_backend_the_next_items_uri(
-    media_type: MediaType, expected: str
-) -> None:
-    """The backend learns which Spotify item follows the one being streamed."""
-    prov = _make_provider({CONF_PLAYBACK_BACKEND: BACKEND_SOLOIST})
-    prov.backend = MagicMock(feed_next=AsyncMock())
-    playing = _details(MediaType.TRACK, "aaa")
-    await prov.hint_next_item(playing, _details(media_type, "bbb"))
-    prov.backend.feed_next.assert_awaited_once_with(playing.uri, expected)
-
-
-@pytest.mark.parametrize("audiobook_side", ["playing", "upcoming"])
-async def test_an_audiobook_takes_no_hint(audiobook_side: str) -> None:
-    """An audiobook's next chapter follows it, so nothing is lined up around one."""
-    prov = _make_provider({CONF_PLAYBACK_BACKEND: BACKEND_SOLOIST})
-    prov.backend = MagicMock(feed_next=AsyncMock())
-    book = _details(MediaType.AUDIOBOOK, "book")
-    track = _details(MediaType.TRACK, "bbb")
-    if audiobook_side == "playing":
-        await prov.hint_next_item(book, track)
-    else:
-        await prov.hint_next_item(track, book)
-    prov.backend.feed_next.assert_not_awaited()

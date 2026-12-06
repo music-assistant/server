@@ -25,6 +25,7 @@ from music_assistant.providers.vrt_max.parsers import (
     _parse_iso,
     _parse_program_tile,
     _presenters_from_header,
+    sized_image_url,
     station_matches_query,
 )
 
@@ -349,3 +350,21 @@ def test_station_does_not_match_a_different_station() -> None:
 def test_station_match_is_case_and_punctuation_insensitive() -> None:
     """Directories punctuate station names differently."""
     assert station_matches_query("StuBru Vuurland", "studio-brussel / vuurland")
+
+
+# --- artwork renditions ---------------------------------------------------------------
+
+
+def test_sized_image_url_rewrites_the_original() -> None:
+    """Hardcoded station logos are originals too, so they go through the same rewrite."""
+    assert (
+        sized_image_url("https://images.vrt.be/orig/2025/06/19/abc.png")
+        == "https://images.vrt.be/w1280hx/2025/06/19/abc.png"
+    )
+
+
+def test_sized_image_url_leaves_other_hosts_alone() -> None:
+    """Logos on VRT's radioplayer host have no rendition service."""
+    url = "https://radioplayer.vrt.be/iframe/img/channelLogos/radio1classics.png"
+
+    assert sized_image_url(url) == url

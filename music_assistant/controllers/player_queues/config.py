@@ -41,19 +41,10 @@ from music_assistant.controllers.player_queues.autoplay import (
     AutoplayMode,
 )
 from music_assistant.controllers.player_queues.constants import (
-    CLICK_ACTION_BROWSE,
-    CLICK_ACTION_DEFAULT_VALUE,
-    CLICK_ACTION_PLAY,
     CONF_AUTOPLAY_ENABLED,
     CONF_AUTOPLAY_MODE,
     CONF_AUTOPLAY_PLAYLIST,
     CONF_CROSSFADE_ENABLED,
-    CONF_DEFAULT_CLICK_ACTION_ALBUM,
-    CONF_DEFAULT_CLICK_ACTION_ARTIST,
-    CONF_DEFAULT_CLICK_ACTION_GENRE,
-    CONF_DEFAULT_CLICK_ACTION_PLAYLIST,
-    CONF_DEFAULT_CLICK_ACTION_RADIO,
-    CONF_DEFAULT_CLICK_ACTION_TRACK,
     CONF_DEFAULT_ENQUEUE_OPTION_ALBUM,
     CONF_DEFAULT_ENQUEUE_OPTION_ARTIST,
     CONF_DEFAULT_ENQUEUE_OPTION_AUDIOBOOK,
@@ -114,10 +105,10 @@ def core_config_entries(mass: MusicAssistant) -> tuple[ConfigEntry, ...]:
     """
     Return the core-module (global) config entries for the Player Queues controller.
 
-    These are the queue-controller-wide defaults: the per-media-type enqueue behaviour, the click
-    actions clients apply to a media item, plus the global smart-shuffle, autoplay, crossfade and
-    volume-normalization settings that individual queues follow (via their "global" option) or
-    override, and how long a queue may stay paused before it is stopped.
+    These are the queue-controller-wide defaults: the per-media-type enqueue behaviour, what
+    clients start when a track from an album or playlist is played, plus the global smart-shuffle,
+    autoplay, crossfade and volume-normalization settings that individual queues follow (via their
+    "global" option) or override, and how long a queue may stay paused before it is stopped.
 
     Kept option-free (the global autoplay-playlist dropdown is populated by the config controller
     when serving the entries to the UI) so this stays cheap for the config parse/value path.
@@ -125,7 +116,7 @@ def core_config_entries(mass: MusicAssistant) -> tuple[ConfigEntry, ...]:
     :param mass: The MusicAssistant instance (read for provider/smart-fades availability).
     """
     return (
-        *_click_action_entries(),
+        *_play_action_entries(),
         *_enqueue_default_entries(),
         *_smart_shuffle_entries(per_queue=False),
         *_autoplay_entries(mass, None, per_queue=False),
@@ -272,46 +263,27 @@ def _enqueue_default_entries() -> list[ConfigEntry]:
     ]
 
 
-def _click_action_entries() -> list[ConfigEntry]:
+def _play_action_entries() -> list[ConfigEntry]:
     """
-    Define what clients do on a media item click, and what a track row's play button starts.
+    Define what clients start when a track from an album or playlist is played.
 
     Not read by the server itself: these are the shared, discoverable home for behaviour every
     client would otherwise have to define (and diverge on) locally, next to the enqueue defaults
     that already live here.
     """
-    click_options = [ConfigValueOption(CLICK_ACTION_BROWSE), ConfigValueOption(CLICK_ACTION_PLAY)]
     play_action_options = [
         ConfigValueOption(PLAY_ACTION_PLAY_FROM_HERE),
         ConfigValueOption(PLAY_ACTION_PLAY_TRACK),
     ]
-
-    def _entry(key: str, default: str, options: list[ConfigValueOption]) -> ConfigEntry:
-        return ConfigEntry(
+    return [
+        ConfigEntry(
             key=key,
             type=ConfigEntryType.STRING,
-            default_value=default,
-            options=options,
+            default_value=PLAY_ACTION_TRACK_DEFAULT_VALUE,
+            options=play_action_options,
             category=CATEGORY_CLICK_ACTIONS,
         )
-
-    return [
-        _entry(CONF_DEFAULT_CLICK_ACTION_ARTIST, CLICK_ACTION_DEFAULT_VALUE, click_options),
-        _entry(CONF_DEFAULT_CLICK_ACTION_ALBUM, CLICK_ACTION_DEFAULT_VALUE, click_options),
-        _entry(CONF_DEFAULT_CLICK_ACTION_TRACK, CLICK_ACTION_DEFAULT_VALUE, click_options),
-        _entry(CONF_DEFAULT_CLICK_ACTION_GENRE, CLICK_ACTION_DEFAULT_VALUE, click_options),
-        _entry(CONF_DEFAULT_CLICK_ACTION_RADIO, CLICK_ACTION_DEFAULT_VALUE, click_options),
-        _entry(CONF_DEFAULT_CLICK_ACTION_PLAYLIST, CLICK_ACTION_DEFAULT_VALUE, click_options),
-        _entry(
-            CONF_DEFAULT_PLAY_ACTION_ALBUM_TRACK,
-            PLAY_ACTION_TRACK_DEFAULT_VALUE,
-            play_action_options,
-        ),
-        _entry(
-            CONF_DEFAULT_PLAY_ACTION_PLAYLIST_TRACK,
-            PLAY_ACTION_TRACK_DEFAULT_VALUE,
-            play_action_options,
-        ),
+        for key in (CONF_DEFAULT_PLAY_ACTION_ALBUM_TRACK, CONF_DEFAULT_PLAY_ACTION_PLAYLIST_TRACK)
     ]
 
 

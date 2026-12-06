@@ -230,7 +230,7 @@ async def test_controller_to_provider_inband_handoff(
     audio_mass = cast("Any", audio.mass)
     audio_mass.metadata.normalize_radio_artist_name.side_effect = lambda artist: artist
     audio_mass.metadata.get_radio_stream_station_image.return_value = None
-    audio._parse_icy_metadata(b"StreamTitle='Mary Gauthier - Mercy Now';", sd)
+    audio._radio._parse_icy_metadata(b"StreamTitle='Mary Gauthier - Mercy Now';", sd)
     assert sd.data is not None
     sd.data["block_data"] = _block()
 

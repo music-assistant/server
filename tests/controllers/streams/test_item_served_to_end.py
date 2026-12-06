@@ -8,7 +8,6 @@ connection of a player that needs a content length open until it played the item
 from __future__ import annotations
 
 from contextlib import aclosing
-from functools import partial
 from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
@@ -28,6 +27,7 @@ from music_assistant_models.streamdetails import StreamDetails
 from music_assistant.controllers.player_queues.state import PlayerQueueData
 from music_assistant.controllers.streams.constants import FLOW_STREAM_MAX_LEAD_OUT_SECONDS
 from music_assistant.controllers.streams.controller import StreamsController
+from tests.controllers.streams.route_rig import real_streams_controller
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
@@ -38,9 +38,29 @@ PLAYER_ID = "player1"
 ITEM_ID = "item1"
 CHUNK = b"\0" * 1024
 CHUNKS = 4
+# the methods the controller of the item route leaves a mock in these tests, and why
+ROUTE_STUBS = {
+    "get_crossfade_mode": "the queue has no crossfade",
+    "serves_as_file": "the player gets a stream, not a file",
+    "_requested_item_ids": "no other request holds the item",
+    "_mark_served_to_end": "a spy on purpose: tests check which items were served to their end",
+    "_finish_item_stream": "a spy on purpose: tests check whether the stream was held",
+    "_select_item_crossfade_mode": (
+        "not exercised by these tests yet: the PCM format is asked for as if crossfading"
+    ),
+    "_item_audio_input": "not exercised by these tests yet",
+    "_ended_item_ids": "not exercised by these tests yet",
+    "_serve_file": "not exercised by these tests yet",
+    "_update_audio_processing_context": "not exercised by these tests yet",
+    "_log_request": "not exercised by these tests yet",
+}
+# the methods the controller that hands an item's stream to a player provider leaves a mock
+DIRECT_STUBS = {
+    "_mark_served_to_end": "a spy on purpose: tests check which items were served to their end",
+}
 
 
-def _controller(queue_item: QueueItem) -> MagicMock:
+def _controller(queue_item: QueueItem) -> Any:
     """
     Build a bare streams controller serving one queue that holds the given item.
 
@@ -55,7 +75,8 @@ def _controller(queue_item: QueueItem) -> MagicMock:
     player.stop_called = False
     player.requires_content_length = False
 
-    ctrl = MagicMock()
+    ctrl = real_streams_controller(MagicMock(), MagicMock(), ROUTE_STUBS)
+    ctrl.logger = MagicMock()
     ctrl._open_item_streams = {}
     ctrl._ended_item_streams = {}
     ctrl._active_output_streams = 0
@@ -99,7 +120,7 @@ async def _encoded(**_kwargs: Any) -> AsyncGenerator[bytes]:
         yield CHUNK
 
 
-async def _serve(ctrl: MagicMock, writes_before_drop: int | None) -> None:
+async def _serve(ctrl: Any, writes_before_drop: int | None) -> None:
     """
     Serve the item to a player.
 
@@ -184,12 +205,10 @@ def test_the_record_holds_the_items_of_the_latest_session() -> None:
     assert not ctrl.served_to_end(QUEUE_ID, "s1", "a")
 
 
-def _direct_controller() -> MagicMock:
+def _direct_controller() -> Any:
     """Return a streams controller that hands the stream of an item to a player provider."""
-    ctrl = MagicMock()
-    ctrl._follow_single_item_stream = lambda *args, **kwargs: (
-        StreamsController._follow_single_item_stream(ctrl, *args, **kwargs)
-    )
+    ctrl = real_streams_controller(MagicMock(), MagicMock(), DIRECT_STUBS)
+    ctrl.logger = MagicMock()
     ctrl.mass.player_queues.queue_data_or_none.return_value.session_id = SESSION_ID
     return ctrl
 
@@ -319,8 +338,7 @@ class _PlayOut:
         self.protocol = MagicMock(corrected_elapsed_time=0.0)
         self.request = MagicMock()
         self.resp = MagicMock()
-        self.ctrl = MagicMock()
-        self.ctrl._item_played_out = partial(StreamsController._item_played_out, self.ctrl)
+        self.ctrl = real_streams_controller(MagicMock(), MagicMock(), {})
         self.waits = 0
 
     async def _wait(self, _seconds: float) -> None:
