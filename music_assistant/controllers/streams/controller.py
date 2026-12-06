@@ -942,11 +942,7 @@ class StreamsController(CoreController):
             return media.uri
         # Determine flow_mode from the playback method setting of the protocol that plays it.
         # This is done here (just-in-time) because the player's protocol determines this
-        flow_mode = (
-            protocol_player is not None
-            and protocol_player.flow_mode
-            and media.media_type not in (MediaType.RADIO, MediaType.AUDIO_SOURCE)
-        )
+        flow_mode = _plays_as_flow(protocol_player, media.media_type)
         if protocol_player is not None:
             # the flow stream is not the stream of the item it starts with. A position-based
             # url plays whatever the queue holds there once it is fetched, so it is not tied
@@ -1787,10 +1783,7 @@ class StreamsController(CoreController):
             queue_id = media.source_id
             queue = self.mass.player_queues.get(queue_id)
             queue_session_id = media.queue_session_id
-            flow_mode = protocol_player is not None and protocol_player.flow_mode
-            if media.media_type == MediaType.RADIO:
-                # flow_mode for live/infinite streams is pointless
-                flow_mode = False
+            flow_mode = _plays_as_flow(protocol_player, media.media_type)
             if flow_mode:
                 # flow stream request
                 assert queue
@@ -5032,6 +5025,24 @@ def _item_mix_mode(crossfade_mode: CrossfadeMode, fade_in_pending: bool) -> Cros
     if crossfade_mode != CrossfadeMode.DISABLED or fade_in_pending:
         return crossfade_mode
     return None
+
+
+def _plays_as_flow(protocol_player: PlayerProtocol | None, media_type: MediaType) -> bool:
+    """
+    Return whether a queue plays as one continuous (flow) stream rather than one per item.
+
+    The playback method setting of the protocol decides; a radio station or a live source
+    never plays in flow mode.
+
+    :param protocol_player: The protocol that plays the queue, None when none is known.
+    :param media_type: The media type of what starts to play.
+    """
+    return (
+        protocol_player is not None
+        and protocol_player.flow_mode
+        # flow_mode for live/infinite streams is pointless
+        and media_type not in (MediaType.RADIO, MediaType.AUDIO_SOURCE)
+    )
 
 
 def _resolve_queue_request(
