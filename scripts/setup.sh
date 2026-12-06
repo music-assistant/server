@@ -39,8 +39,11 @@ export URLLIB3_NO_OVERRIDE=1
 [[ -f requirements_all.txt ]] && uv pip install --index-strategy unsafe-best-match -r requirements_all.txt
 
 
-# Install pre-commit hooks if pre-commit is available
-if command -v pre-commit &>/dev/null; then
+# Install pre-commit hooks if pre-commit is available. A worktree shares the main checkout's hook
+# and leaves it alone, so the hook never points at a venv that goes away with the worktree.
+if [[ "$(git rev-parse --path-format=absolute --git-dir)" != "$(git rev-parse --path-format=absolute --git-common-dir)" ]]; then
+  echo "Skipping pre-commit install: this worktree shares the hook of the main checkout, where scripts/setup.sh installs it."
+elif command -v pre-commit &>/dev/null; then
   pre-commit install
 else
   echo "⚠️  pre-commit not available. Install with: uv pip install pre-commit"

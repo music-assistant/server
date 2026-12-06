@@ -351,6 +351,15 @@ class SoloistBackend(SpotifyConnectBackend):
             extra_input_args=["-readrate", "1", "-readrate_initial_burst", "0.5"],
         )
 
+    async def discard_unread_audio(self) -> None:
+        """Empty the capture sink's FIFO of the audio left from before this stream."""
+        sink = self._sink
+        server = self._server
+        if sink is None or server is None or self._sink_generation != server.generation:
+            return
+        if discarded := await sink.discard_unread_audio():
+            self.logger.debug("Discarded %d unread bytes from the capture sink", discarded)
+
     def get_audio_reader(self) -> AudioChunkReader | None:
         """Return None: the audio is delivered through the NAMED_PIPE stream source."""
         return None

@@ -421,6 +421,24 @@ async def test_a_device_native_source_orders_its_own_content() -> None:
     assert protocol.repeat_calls == [RepeatMode.ONE]
 
 
+async def test_a_refusal_names_the_player_an_input_of_another_player_belongs_to() -> None:
+    """An input of another player is named with that player, its own name alone is ambiguous."""
+    controller, protocol = _native_source_controller(active_source="line-in")
+    other = MockProvider(
+        "test_provider", instance_id="test_2", mass=cast("MagicMock", controller.mass)
+    )
+    attach_mock(other, "device_2", "Kitchen", player_id="kitchen")
+    protocol._attr_source_list = [
+        PlayerSource(id="line-in", name="Line-in", owner_player_id="kitchen", can_seek=False)
+    ]
+    player = controller.get_player(PLAYER_ID)
+    assert player is not None
+    player.update_state(signal_event=False)
+
+    with pytest.raises(PlayerCommandFailed, match=r"active source \(Line-in \(Kitchen\)\)"):
+        await controller.cmd_seek(PLAYER_ID, 10)
+
+
 @pytest.mark.parametrize(
     ("command", "kwargs"),
     [("cmd_shuffle", {"shuffle_enabled": True}), ("cmd_repeat", {"repeat_mode": RepeatMode.ALL})],

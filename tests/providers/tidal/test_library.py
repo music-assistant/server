@@ -622,6 +622,52 @@ async def test_remove_item_track_redirects_cached_stale_id(
     )
 
 
+async def test_remove_item_track_sends_cached_original_id(
+    library_manager: TidalLibraryManager, provider_mock: Mock
+) -> None:
+    """Test a replaced track is removed under both its live and original collection id."""
+    provider_mock.get_collection_original_id = AsyncMock(return_value="123_original")
+
+    assert await library_manager.remove_item("123", MediaType.TRACK) is True
+
+    provider_mock.get_collection_original_id.assert_called_once_with("123")
+    provider_mock.api.write_jsonapi.assert_called_once_with(
+        "DELETE",
+        "userCollectionTracks/me/relationships/items",
+        {"data": [{"type": "tracks", "id": "123"}, {"type": "tracks", "id": "123_original"}]},
+    )
+
+
+async def test_remove_item_track_redirects_stale_id_and_sends_its_original_id(
+    library_manager: TidalLibraryManager, provider_mock: Mock
+) -> None:
+    """Test a stale stored id is redirected to live and sent with the live id's original id."""
+    provider_mock.redirect_cached_id = AsyncMock(return_value="123_live")
+    provider_mock.get_collection_original_id = AsyncMock(return_value="123_original")
+
+    assert await library_manager.remove_item("123", MediaType.TRACK) is True
+
+    provider_mock.get_collection_original_id.assert_called_once_with("123_live")
+    provider_mock.api.write_jsonapi.assert_called_once_with(
+        "DELETE",
+        "userCollectionTracks/me/relationships/items",
+        {"data": [{"type": "tracks", "id": "123_live"}, {"type": "tracks", "id": "123_original"}]},
+    )
+
+
+async def test_remove_item_track_without_original_id_sends_one_id(
+    library_manager: TidalLibraryManager, provider_mock: Mock
+) -> None:
+    """Test a track with no cached original id is removed under its own id only."""
+    assert await library_manager.remove_item("123", MediaType.TRACK) is True
+
+    provider_mock.api.write_jsonapi.assert_called_once_with(
+        "DELETE",
+        "userCollectionTracks/me/relationships/items",
+        {"data": [{"type": "tracks", "id": "123"}]},
+    )
+
+
 async def test_remove_item_track_no_healing(
     library_manager: TidalLibraryManager, provider_mock: Mock
 ) -> None:

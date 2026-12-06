@@ -581,6 +581,7 @@ async def test_streaming_mode_offered_for_non_apple_airplay2(
     entries = await airplay_player.get_config_entries()
     entry = next((entry for entry in entries if entry.key == CONF_STREAMING_MODE), None)
     assert entry is not None
+    assert not entry.hidden
     assert entry.default_value == STREAMING_MODE_AUTO
     # advanced-only: it is a workaround, not a routine protocol choice
     assert entry.advanced is True
@@ -610,10 +611,12 @@ async def test_streaming_mode_on_apple_offers_every_lane() -> None:
 
 @pytest.mark.asyncio
 async def test_streaming_mode_hidden_for_raop_only(airplay_player: AirPlayPlayer) -> None:
-    """A RAOP-only device has no alternative lane to pin, so no entry is offered."""
+    """A RAOP-only device has no alternative lane to pin, so the entry is hidden."""
     _set_discovery_info(airplay_player, raop=True, airplay=False)
     entries = await airplay_player.get_config_entries()
-    assert all(entry.key != CONF_STREAMING_MODE for entry in entries)
+    entry = next((entry for entry in entries if entry.key == CONF_STREAMING_MODE), None)
+    assert entry is not None
+    assert entry.hidden
 
 
 @pytest.mark.asyncio

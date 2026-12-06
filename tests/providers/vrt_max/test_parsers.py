@@ -25,6 +25,7 @@ from music_assistant.providers.vrt_max.parsers import (
     _parse_iso,
     _parse_program_tile,
     _presenters_from_header,
+    sized_image_url,
 )
 
 
@@ -301,3 +302,21 @@ def test_favourite_id_only_accepts_podcast_tiles() -> None:
     assert _favourite_id(node) == "/vrtmax/luister/radio/s/show~1-2/ep/"
     assert _favourite_id(_tile(__typename="AudioLivestreamTile")) is None
     assert _favourite_id(None) is None
+
+
+# --- artwork renditions ---------------------------------------------------------------
+
+
+def test_sized_image_url_rewrites_the_original() -> None:
+    """Hardcoded station logos are originals too, so they go through the same rewrite."""
+    assert (
+        sized_image_url("https://images.vrt.be/orig/2025/06/19/abc.png")
+        == "https://images.vrt.be/w1280hx/2025/06/19/abc.png"
+    )
+
+
+def test_sized_image_url_leaves_other_hosts_alone() -> None:
+    """Logos on VRT's radioplayer host have no rendition service."""
+    url = "https://radioplayer.vrt.be/iframe/img/channelLogos/radio1classics.png"
+
+    assert sized_image_url(url) == url

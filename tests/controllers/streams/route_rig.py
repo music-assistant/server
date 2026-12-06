@@ -1,0 +1,718 @@
+"""
+The rigs for tests of the stream routes, and the helpers and constants they share.
+
+Each rig is a mocked streams controller with the real controller methods of a route bound onto
+it, so a request runs the route code for real against a player and audio the test controls.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from types import MethodType
+from typing import TYPE_CHECKING, Any, cast
+from unittest.mock import AsyncMock, MagicMock, Mock
+
+import numpy as np
+from aiohttp.test_utils import make_mocked_request
+from music_assistant_models.enums import (
+    ContentType,
+    CrossfadeMode,
+    MediaType,
+    PlayerFeature,
+    RepeatMode,
+    StreamType,
+)
+from music_assistant_models.errors import QueueEmpty
+from music_assistant_models.media_items import AudioFormat
+from music_assistant_models.queue_item import QueueItem
+from music_assistant_models.streamdetails import StreamDetails
+
+from music_assistant.controllers.player_queues.state import PlayerQueueData
+from music_assistant.controllers.streams.audio import StreamsAudio
+from music_assistant.controllers.streams.audio_buffer import AudioBuffer
+from music_assistant.controllers.streams.controller import StreamsController
+from music_assistant.controllers.streams.file_stream import FileStream
+from music_assistant.controllers.streams.kept_streams import KeptStreamKey, KeptStreams
+from music_assistant.models.player_protocol import PlayerProtocol
+
+if TYPE_CHECKING:
+    from collections.abc import AsyncGenerator, Mapping
+
+    from aiohttp import web
+
+QUEUE_ID = "q1"
+SESSION_ID = "sess1"
+PLAYER_ID = "player1"
+ITEM_ID = "item1"
+BASE_URL = "http://192.168.1.10:8097"
+# the address of the player, and of a second speaker that asks for the same file
+PLAYER_ADDRESS, OTHER_ADDRESS = "192.168.1.20", "192.168.1.21"
+PCM_16 = AudioFormat(content_type=ContentType.PCM_S16LE, sample_rate=44100, bit_depth=16)
+WAV_16 = AudioFormat(content_type=ContentType.WAV, sample_rate=44100, bit_depth=16)
+BYTES_PER_SECOND = 44100 * 4
+HEADER_SIZE = 44
+KIB_16 = 16384
+MP3_44K = AudioFormat(content_type=ContentType.MP3, sample_rate=44100, bit_depth=16)
+
+RATE = 44100
+PCM_F32 = AudioFormat(content_type=ContentType.PCM_F32LE, sample_rate=RATE, bit_depth=32)
+# the crossfade of the queue, and what its mix cuts off the end of a track before it blends
+WINDOW = 4
+TRIMMED = 0.2 - 1 / RATE
+TRACK_SECONDS = 12
+# the tracks whose parts are joined: long enough to seek in before a mix starts
+JOIN_SECONDS = 16
+
+# The most two encodes of the same audio differ by when they go from more bits to 16: each
+# adds its own dither. A filter that has not settled at a join differs by fifty times that.
+DITHER = 3
+
+# The methods the route rigs leave a mock on their real streams controller, and why. Every other
+# method of the controller is the real one.
+ROUTE_STUBS = {
+    "get_crossfade_mode": "the rig sets the crossfade of the queue",
+    "_requested_item_ids": "the rig lets no other request hold the item",
+    "_mark_served_to_end": "a spy on purpose: tests check which items were served to their end",
+    "_ended_item_ids": "not exercised by these tests yet",
+    "_update_audio_processing_context": "not exercised by these tests yet",
+    "_log_request": "not exercised by these tests yet",
+    "_watch_lost_stream": "not exercised by these tests yet",
+    "_icy_framing": "not exercised by these tests yet",
+    "_get_flow_start_item": "the live HLS tests set the item a flow starts at",
+    "flow_stream_blends_items": "the live HLS tests set whether a flow blends its items",
+    "_resolve_audio_source_request": "the live HLS tests set the source a request names",
+}
+CROSSFADE_STUBS = {**ROUTE_STUBS, "_log_cut_off": "not exercised by these tests yet"}
+
+
+def real_streams_controller(mass: Any, audio: Any, stubs: Mapping[str, str]) -> Any:
+    """
+    Return a real streams controller, built without its set-up, that leaves some methods a mock.
+
+    Every other method is the real one, and an attribute the caller does not set raises
+    AttributeError.
+
+    :param mass: The Music Assistant instance of the controller.
+    :param audio: The audio side of the controller.
+    :param stubs: The methods that are a mock, with the reason for each.
+    """
+    ctrl: Any = object.__new__(StreamsController)
+    ctrl.mass = mass
+    ctrl.audio = audio
+    for name in stubs:
+        # the stub of a method that was renamed would leave the renamed one real, unnoticed
+        assert hasattr(StreamsController, name), f"StreamsController has no {name}"
+        setattr(ctrl, name, MagicMock())
+    return ctrl
+
+
+def mock_protocol(**attributes: Any) -> MagicMock:
+    """
+    Return a player protocol with the given attributes, which picks its deliveries for real.
+
+    :param attributes: The attributes of the protocol.
+    """
+    protocol = MagicMock(**attributes)
+    protocol.deliveries_for = MethodType(PlayerProtocol.deliveries_for, protocol)
+    return protocol
+
+
+def make_tone(seconds: float, pcm_format: AudioFormat = PCM_16) -> bytes:
+    """
+    Make audio that differs from one moment to the next, with tones over the whole spectrum.
+
+    :param seconds: Length of the audio.
+    :param pcm_format: The format of the audio, 16 or 24 bit.
+    """
+    rate = pcm_format.sample_rate
+    time = np.arange(round(seconds * rate)) / rate
+    signal = sum(
+        np.sin(2 * np.pi * frequency * time + phase) * (1 + 0.5 * np.sin(2 * np.pi * beat * time))
+        for frequency, phase, beat in ((110, 0.0, 0.31), (990, 1.0, 0.47), (6200, 2.0, 0.73))
+    )
+    signal = signal / 4.5 * 0.25 + np.random.default_rng(7).normal(0, 0.01, len(time))
+    stereo = np.stack([signal, signal[::-1]], axis=1)
+    if pcm_format.bit_depth == 16:
+        return (stereo * 32767).astype("<i2").tobytes()
+    samples = (stereo * 8388607).astype("<i4")
+    return samples.view(np.uint8).reshape(-1, 4)[:, :3].tobytes()
+
+
+def make_seeded_tone(seconds: float, seed: int, pcm_format: AudioFormat = PCM_F32) -> bytes:
+    """
+    Make audio that differs from one moment to the next, and from one track to the next.
+
+    :param seconds: Length of the audio.
+    :param seed: What makes the audio of one track differ from another.
+    :param pcm_format: The format of the audio.
+    """
+    rate = pcm_format.sample_rate
+    time = np.arange(round(seconds * rate)) / rate
+    signal = sum(
+        np.sin(2 * np.pi * frequency * (1 + seed / 7) * time + phase)
+        * (1 + 0.5 * np.sin(2 * np.pi * beat * time))
+        for frequency, phase, beat in ((110, 0.0, 0.31), (990, 1.0, 0.47), (6200, 2.0, 0.73))
+    )
+    signal = signal / 4.5 * 0.25 + np.random.default_rng(seed).normal(0, 0.01, len(time))
+    stereo = np.stack([signal, signal[::-1]], axis=1)
+    if pcm_format.content_type == ContentType.PCM_F32LE:
+        return stereo.astype("<f4").tobytes()
+    if pcm_format.bit_depth == 16:
+        return (stereo * 32767).astype("<i2").tobytes()
+    samples = (stereo * 8388607).astype("<i4")
+    return samples.view(np.uint8).reshape(-1, 4)[:, :3].tobytes()
+
+
+async def no_audio() -> AsyncGenerator[bytes]:
+    """Yield nothing."""
+    nothing: tuple[bytes, ...] = ()
+    for chunk in nothing:
+        yield chunk
+
+
+def pcm_samples(pcm: bytes) -> np.ndarray[Any, np.dtype[np.int32]]:
+    """Return 16 bit audio as numbers."""
+    return np.frombuffer(pcm, dtype="<i2").astype(np.int32)
+
+
+class Download:
+    """One request of a player, which hangs up once it has the bytes it wants."""
+
+    def __init__(
+        self, wanted: int | None = None, stall_at: int | None = None, address: str = PLAYER_ADDRESS
+    ) -> None:
+        """
+        Initialize the download.
+
+        :param wanted: The bytes after which the player hangs up, None for all it gets.
+        :param stall_at: The bytes after which the player stops reading until `resume` is set.
+        :param address: The address the request comes from.
+        """
+        self._wanted = wanted
+        self._stall_at = stall_at
+        self.body = bytearray()
+        # the bytes handed to the player: those it got, and the write that is under way
+        self.handed = 0
+        self.transport = Mock()
+        self.transport.get_extra_info.return_value = None
+        self.transport.is_closing.return_value = False
+        self.transport.abort.side_effect = self.hang_up
+        self.protocol = Mock()
+        self.protocol.peername = (address, 49152)
+        self.writer = Mock()
+        self.writer.write_headers = AsyncMock()
+        self.writer.write = AsyncMock(side_effect=self._write)
+        self.writer.write_eof = AsyncMock()
+        self.writer.drain = AsyncMock()
+        self.stalled = asyncio.Event()
+        self.resume = asyncio.Event()
+
+    @property
+    def connected(self) -> bool:
+        """Return whether the player still holds its connection."""
+        return self.protocol.transport is not None
+
+    def hang_up(self) -> None:
+        """Close the connection, as a player does when it pauses or seeks."""
+        # what aiohttp does as soon as it reads the close
+        self.protocol.transport = None
+
+    async def _write(self, data: bytes) -> None:
+        self.handed = len(self.body) + len(data)
+        if self._stall_at is not None and len(self.body) >= self._stall_at:
+            self.stalled.set()
+            await self.resume.wait()
+        if not self.connected:
+            raise ConnectionResetError("Cannot write to closing transport")
+        self.body += data
+        if self._wanted is not None and len(self.body) >= self._wanted:
+            del self.body[self._wanted :]
+            self.hang_up()
+
+
+class SingleItemRig:
+    """A streams controller that serves one track from a decoded buffer to one player."""
+
+    def __init__(
+        self,
+        pcm: bytes,
+        *,
+        duration: int,
+        pcm_format: AudioFormat = PCM_16,
+        output_format: AudioFormat = WAV_16,
+        filter_params: tuple[str, ...] = (),
+        seek_position: int = 0,
+        media_type: MediaType = MediaType.TRACK,
+    ) -> None:
+        """
+        Initialize the rig.
+
+        :param pcm: The decoded audio of the whole track.
+        :param duration: The duration of the track as its provider gives it.
+        :param pcm_format: Format of the decoded audio.
+        :param output_format: Format the player gets.
+        :param filter_params: The filters of the player.
+        :param seek_position: The position the queue item starts at.
+        :param media_type: The kind of media the queue item is.
+        """
+        self.pcm = pcm
+        self.pcm_format = pcm_format
+        self.fmt = output_format.content_type.value
+        self.buffer = AudioBuffer(pcm_format)
+        self.queue_item = QueueItem(
+            queue_id=QUEUE_ID, queue_item_id=ITEM_ID, name=ITEM_ID, duration=duration
+        )
+        self.queue_item.streamdetails = StreamDetails(
+            provider="local--1",
+            item_id=ITEM_ID,
+            audio_format=AudioFormat(content_type=ContentType.FLAC),
+            media_type=media_type,
+            stream_type=StreamType.LOCAL_FILE,
+            path="/music/item1.flac",
+            duration=duration,
+            allow_seek=True,
+        )
+        self.queue_item.streamdetails.seek_position = seek_position
+        self.queue_item.streamdetails.buffer = self.buffer
+        self.queue_data = PlayerQueueData(
+            queue=MagicMock(
+                queue_id=QUEUE_ID, display_name="Queue", repeat_mode=RepeatMode.OFF, items=3
+            ),
+            items=[self.queue_item],
+            session_id=SESSION_ID,
+        )
+        self.player = mock_protocol(
+            protocol_id=PLAYER_ID,
+            group_members=[],
+            fetches_files=True,
+            requires_complete_files=False,
+        )
+        self.player.get_supported_sample_rates.return_value = [(44100, 16), (48000, 24)]
+        # the pacing arguments of every encode that was started
+        self.pacing: list[list[str]] = []
+
+        ctrl = self.ctrl = real_streams_controller(MagicMock(), MagicMock(), ROUTE_STUBS)
+        # a spy: tests check what the route logs
+        ctrl.logger = MagicMock()
+        ctrl._base_url = BASE_URL
+        ctrl._open_item_streams = {}
+        ctrl._ended_item_streams = {}
+        ctrl._active_output_streams = 0
+        ctrl._requested_item_ids.return_value = set()
+        ctrl._release_abandoned_item_sources = AsyncMock()
+        ctrl._file_streams = KeptStreams()
+        ctrl._delivery_choices = {}
+        ctrl._lossy_sources = {}
+        ctrl.get_crossfade_mode.return_value = CrossfadeMode.DISABLED
+        ctrl.mass.player_queues.get.return_value = self.queue_data.queue
+        ctrl.mass.player_queues.queue_data.return_value = self.queue_data
+        ctrl.mass.player_queues.get_item.return_value = self.queue_item
+        ctrl.mass.players.get_output_protocol.return_value = self.player
+        ctrl.mass.config.get_raw_core_config_value.return_value = 8
+        ctrl.audio.select_pcm_format = AsyncMock(return_value=pcm_format)
+        ctrl.audio.get_output_format = AsyncMock(return_value=output_format)
+        ctrl.audio.item_output_format.return_value = output_format
+        ctrl.audio.fade_into_pending.return_value = False
+        ctrl.audio.get_player_output_plan.return_value = MagicMock(
+            filter_params=list(filter_params)
+        )
+        ctrl.audio.get_queue_item_stream = MagicMock(side_effect=self._item_stream)
+        # a source that is asked to open has nothing more to tell, unless a test lets it
+        ctrl.audio.get_audio_buffer = AsyncMock(return_value=self.buffer)
+        ctrl.mass.create_task = MagicMock(side_effect=_run_as_task)
+
+    @property
+    def encodes(self) -> int:
+        """Return how many encodes were started."""
+        return int(self.ctrl.audio.get_queue_item_stream.call_count)
+
+    @property
+    def file(self) -> FileStream:
+        """Return the file the player fetches the track as."""
+        (file,) = self.ctrl._file_streams._streams[PLAYER_ID].values()
+        assert isinstance(file, FileStream)
+        return file
+
+    async def decode(self, *, finished: bool = True) -> None:
+        """
+        Put the audio of the track in its buffer.
+
+        :param finished: Whether the source was read out, so the buffer knows it holds it all.
+        """
+        second = self.pcm_format.pcm_sample_size
+        for start in range(0, len(self.pcm), second):
+            await self.buffer._put(self.pcm[start : start + second])
+        if finished:
+            await self.buffer._set_eof()
+
+    def request(
+        self,
+        byte_range: str | None = None,
+        *,
+        method: str = "GET",
+        wanted: int | None = None,
+        stall_at: int | None = None,
+        address: str = PLAYER_ADDRESS,
+    ) -> tuple[web.Request, Download]:
+        """
+        Build a request of the player for the track.
+
+        :param byte_range: The value of its Range header, if it has one.
+        :param method: The method of the request.
+        :param wanted: The bytes after which the player hangs up, None for all it gets.
+        :param stall_at: The bytes after which the player stops reading for a while.
+        :param address: The address the request comes from.
+        """
+        download = Download(wanted, stall_at, address)
+        request = make_mocked_request(
+            method,
+            f"/single/{SESSION_ID}/{QUEUE_ID}/{ITEM_ID}/{PLAYER_ID}.{self.fmt}",
+            headers={"Range": byte_range} if byte_range else None,
+            match_info={
+                "session_id": SESSION_ID,
+                "queue_id": QUEUE_ID,
+                "queue_item_id": ITEM_ID,
+                "player_id": PLAYER_ID,
+                "fmt": self.fmt,
+            },
+            writer=download.writer,
+            protocol=download.protocol,
+            transport=download.transport,
+        )
+        return request, download
+
+    async def fetch(
+        self, byte_range: str | None = None, *, method: str = "GET", wanted: int | None = None
+    ) -> tuple[web.StreamResponse, bytes]:
+        """
+        Let the player fetch the track, or a part of it, and return the response and its body.
+
+        :param byte_range: The value of the Range header, if the request has one.
+        :param method: The method of the request.
+        :param wanted: The bytes after which the player hangs up, None for all it gets.
+        """
+        request, download = self.request(byte_range, method=method, wanted=wanted)
+        resp = await StreamsController.serve_queue_item_stream(self.ctrl, request)
+        return resp, bytes(download.body)
+
+    async def fetch_from(
+        self, address: str, byte_range: str | None = None, *, wanted: int | None = None
+    ) -> bytes:
+        """
+        Let a player at another address fetch the track, or a part of it, and return the body.
+
+        :param address: The address the request comes from.
+        :param byte_range: The value of the Range header, if the request has one.
+        :param wanted: The bytes after which the player hangs up, None for all it gets.
+        """
+        request, download = self.request(byte_range, wanted=wanted, address=address)
+        await StreamsController.serve_queue_item_stream(self.ctrl, request)
+        return bytes(download.body)
+
+    def _item_stream(
+        self, queue_item: QueueItem, pcm_format: AudioFormat, seek_position_ms: int, **kwargs: Any
+    ) -> AsyncGenerator[bytes]:
+        assert queue_item is self.queue_item
+        if not kwargs["consumer_connected"]():
+            # nothing is read for a player that has gone, and that is no failure
+            return no_audio()
+        return self.buffer.get_stream(
+            output_format=pcm_format, seek_position_ms=seek_position_ms, exact_seek=True
+        )
+
+
+def require_complete_files(
+    rig: SingleItemRig,
+    *,
+    gapless: bool = False,
+    crossfade: bool = False,
+    fade_pending: bool = False,
+) -> None:
+    """
+    Let the player of a rig need complete files.
+
+    :param rig: The rig.
+    :param gapless: Whether the player plays gapless, so its tracks can be mixed.
+    :param crossfade: Whether the queue fades its tracks into each other.
+    :param fade_pending: Whether the item before has mixed a fade into the track.
+    """
+    rig.player.requires_complete_files = True
+    rig.player.supported_features = {PlayerFeature.GAPLESS_PLAYBACK} if gapless else set()
+    if crossfade:
+        rig.ctrl.get_crossfade_mode.return_value = CrossfadeMode.STANDARD_CROSSFADE
+    rig.ctrl.audio.fade_into_pending.return_value = fade_pending
+
+
+def set_repeat(
+    rig: SingleItemRig, repeat_mode: RepeatMode, *, crossfade: bool, items: int = 1
+) -> None:
+    """
+    Let the queue of a rig repeat.
+
+    :param rig: The rig.
+    :param repeat_mode: What the queue repeats.
+    :param crossfade: Whether the queue fades its tracks into each other.
+    :param items: The number of items of the queue.
+    """
+    queue = rig.queue_data.queue
+    queue.repeat_mode, queue.items = repeat_mode, items
+    if crossfade:
+        rig.ctrl.get_crossfade_mode.return_value = CrossfadeMode.STANDARD_CROSSFADE
+
+
+class CrossfadeQueueRig:
+    """A streams controller that serves the tracks of a queue with crossfade to one player."""
+
+    def __init__(
+        self,
+        tracks: dict[str, bytes],
+        *,
+        output_format: AudioFormat,
+        pcm_format: AudioFormat = PCM_F32,
+        buffer_format: AudioFormat | None = None,
+        track_filters: tuple[str, ...] = (),
+        player_filters: tuple[str, ...] = (),
+        crossfade_mode: CrossfadeMode = CrossfadeMode.STANDARD_CROSSFADE,
+    ) -> None:
+        """
+        Initialize the rig.
+
+        :param tracks: The decoded audio of every track of the queue, by queue item id.
+        :param output_format: Format the player gets.
+        :param pcm_format: Format the streams of the tracks are made in.
+        :param buffer_format: Format of the decoded audio, when it differs from that.
+        :param track_filters: Filters between the decoded audio and the stream of a track.
+        :param player_filters: The filters of the player.
+        :param crossfade_mode: The crossfade of the queue.
+        """
+        self.tracks = tracks
+        self.pcm_format = pcm_format
+        self.buffer_format = buffer_format or pcm_format
+        self.output_format = output_format
+        self.track_filters = track_filters
+        self.items: dict[str, QueueItem] = {}
+        # every read of the decoded audio of a track: the item and the position in it
+        self.opened: list[tuple[str, int]] = []
+        for item_id, pcm in tracks.items():
+            duration = len(pcm) // self.buffer_format.pcm_sample_size
+            item = QueueItem(
+                queue_id=QUEUE_ID, queue_item_id=item_id, name=item_id, duration=duration
+            )
+            item.streamdetails = StreamDetails(
+                provider="local--1",
+                item_id=item_id,
+                audio_format=AudioFormat(content_type=ContentType.FLAC),
+                media_type=MediaType.TRACK,
+                stream_type=StreamType.LOCAL_FILE,
+                path=f"/music/{item_id}.flac",
+                duration=duration,
+                allow_seek=True,
+            )
+            item.streamdetails.buffer = AudioBuffer(self.buffer_format)
+            self.items[item_id] = item
+        self.queue_data = PlayerQueueData(
+            queue=MagicMock(
+                queue_id=QUEUE_ID,
+                display_name="Queue",
+                repeat_mode=RepeatMode.OFF,
+                items=len(tracks),
+            ),
+            items=list(self.items.values()),
+            session_id=SESSION_ID,
+        )
+        self.player = mock_protocol(
+            protocol_id=PLAYER_ID,
+            group_members=[],
+            fetches_files=True,
+            requires_complete_files=False,
+            supported_features={PlayerFeature.GAPLESS_PLAYBACK},
+        )
+
+        mass = self.mass = MagicMock()
+        mass.player_queues.get.return_value = self.queue_data.queue
+        mass.player_queues.queue_data.return_value = self.queue_data
+        mass.player_queues.get_item.side_effect = lambda _queue_id, item_id: self.items.get(item_id)
+        mass.player_queues.load_next_queue_item = AsyncMock(side_effect=self._load_next)
+        mass.player_queues.prepare_next_audio_buffer.return_value = None
+        mass.players.get_output_protocol.return_value = self.player
+        mass.config.get_raw_core_config_value.return_value = WINDOW
+        mass.create_task.side_effect = lambda coro, **_kwargs: coro.close()
+        # no track has been analysed
+        mass.streams.audio_analysis.get_audio_analysis = AsyncMock(return_value=None)
+
+        # the real stream of a track with its mixes, and the real mixer
+        audio = self.audio = StreamsAudio(cast("Any", mass))
+        audio.setup()
+        audio.select_pcm_format = AsyncMock(return_value=pcm_format)  # type: ignore[method-assign]
+        audio.get_output_format = AsyncMock(return_value=output_format)  # type: ignore[method-assign]
+        audio.item_output_format = MagicMock(return_value=output_format)  # type: ignore[method-assign]
+        audio.get_player_output_plan = MagicMock(  # type: ignore[method-assign]
+            return_value=MagicMock(filter_params=list(player_filters))
+        )
+        audio.get_queue_item_stream = self._item_stream  # type: ignore[method-assign,assignment]
+        self.streams = MagicMock(wraps=audio.get_queue_item_stream_with_smartfade)
+        audio.get_queue_item_stream_with_smartfade = self.streams  # type: ignore[method-assign]
+        self.mixes = AsyncMock(wraps=audio.smart_fades_mixer.build)
+        audio.smart_fades_mixer.build = self.mixes  # type: ignore[method-assign]
+
+        ctrl = self.ctrl = real_streams_controller(mass, audio, CROSSFADE_STUBS)
+        ctrl.logger = MagicMock()
+        ctrl._open_item_streams = {}
+        ctrl._ended_item_streams = {}
+        ctrl._active_output_streams = 0
+        ctrl._requested_item_ids.return_value = set()
+        ctrl._release_abandoned_item_sources = AsyncMock()
+        ctrl._file_streams = KeptStreams()
+        ctrl._delivery_choices = {}
+        ctrl.get_crossfade_mode.return_value = crossfade_mode
+
+    @property
+    def passes(self) -> list[int | None]:
+        """Return the position every pass over a track started at, None for its start."""
+        return [call.kwargs["start_ms"] for call in self.streams.call_args_list]
+
+    async def decode(self) -> None:
+        """Put the audio of every track in its buffer."""
+        second = self.buffer_format.pcm_sample_size
+        for item_id, pcm in self.tracks.items():
+            streamdetails = self.items[item_id].streamdetails
+            assert streamdetails is not None
+            for start in range(0, len(pcm), second):
+                await streamdetails.buffer._put(pcm[start : start + second])
+            await streamdetails.buffer._set_eof()
+
+    def file(self, item_id: str) -> FileStream:
+        """
+        Return the file the player fetches a track as.
+
+        :param item_id: The queue item id of the track.
+        """
+        file = self.ctrl._file_streams.get(
+            PLAYER_ID, KeptStreamKey(SESSION_ID, QUEUE_ID, item_id, 0)
+        )
+        assert isinstance(file, FileStream)
+        return file
+
+    def offset(self, seconds: float) -> int:
+        """
+        Return the offset in a file of a moment in its stream.
+
+        :param seconds: The moment, in seconds from the start of the stream.
+        """
+        return HEADER_SIZE + round(seconds * RATE) * (self.output_format.bit_depth // 8) * 2
+
+    def request(
+        self,
+        item_id: str,
+        byte_range: str | None = None,
+        *,
+        method: str = "GET",
+        wanted: int | None = None,
+        stall_at: int | None = None,
+        address: str = PLAYER_ADDRESS,
+    ) -> tuple[web.Request, Download]:
+        """
+        Build a request of the player for a track.
+
+        :param item_id: The queue item id of the track.
+        :param byte_range: The value of its Range header, if it has one.
+        :param method: The method of the request.
+        :param wanted: The bytes after which the player hangs up, None for all it gets.
+        :param stall_at: The bytes after which the player stops reading for a while.
+        :param address: The address the request comes from.
+        """
+        download = Download(wanted, stall_at, address)
+        fmt = self.output_format.content_type.value
+        request = make_mocked_request(
+            method,
+            f"/single/{SESSION_ID}/{QUEUE_ID}/{item_id}/{PLAYER_ID}.{fmt}",
+            headers={"Range": byte_range} if byte_range else None,
+            match_info={
+                "session_id": SESSION_ID,
+                "queue_id": QUEUE_ID,
+                "queue_item_id": item_id,
+                "player_id": PLAYER_ID,
+                "fmt": fmt,
+            },
+            writer=download.writer,
+            protocol=download.protocol,
+            transport=download.transport,
+        )
+        return request, download
+
+    async def fetch(
+        self,
+        item_id: str,
+        byte_range: str | None = None,
+        *,
+        method: str = "GET",
+        wanted: int | None = None,
+        address: str = PLAYER_ADDRESS,
+    ) -> tuple[web.StreamResponse, bytes]:
+        """
+        Let the player fetch a track, or a part of it, and return the response and its body.
+
+        :param item_id: The queue item id of the track.
+        :param byte_range: The value of the Range header, if the request has one.
+        :param method: The method of the request.
+        :param wanted: The bytes after which the player hangs up, None for all it gets.
+        :param address: The address the request comes from.
+        """
+        request, download = self.request(
+            item_id, byte_range, method=method, wanted=wanted, address=address
+        )
+        resp = await StreamsController.serve_queue_item_stream(self.ctrl, request)
+        return resp, bytes(download.body)
+
+    async def _load_next(self, _queue_id: str, item_id: str) -> QueueItem:
+        ids = list(self.items)
+        if (index := ids.index(item_id) + 1) == len(ids):
+            raise QueueEmpty("No more tracks left in the queue.")
+        return self.items[ids[index]]
+
+    def _item_stream(
+        self,
+        queue_item: QueueItem,
+        pcm_format: AudioFormat,
+        seek_position: float = 0,
+        **kwargs: Any,
+    ) -> AsyncGenerator[bytes]:
+        connected = kwargs.get("consumer_connected")
+        if connected is not None and not connected():
+            # nothing is read for a player that has gone, and that is no failure
+            return no_audio()
+        position_ms = kwargs.get("seek_position_ms")
+        exact_seek = kwargs.get("exact_seek", False) or position_ms is not None
+        if position_ms is None:
+            position_ms = int(seek_position * 1000)
+        self.opened.append((queue_item.queue_item_id, position_ms))
+        assert queue_item.streamdetails is not None
+        return cast(
+            "AsyncGenerator[bytes]",
+            queue_item.streamdetails.buffer.get_stream(
+                output_format=pcm_format,
+                seek_position_ms=position_ms,
+                filter_params=list(self.track_filters) or None,
+                exact_seek=exact_seek,
+            ),
+        )
+
+
+def make_mixed_pair(
+    pcm_format: AudioFormat = PCM_F32, seconds: float = TRACK_SECONDS
+) -> dict[str, bytes]:
+    """
+    Return the audio of two tracks that are mixed into each other.
+
+    :param pcm_format: Format of the audio.
+    :param seconds: Length of each track.
+    """
+    return {
+        "a": make_seeded_tone(seconds, 1, pcm_format),
+        "b": make_seeded_tone(seconds, 2, pcm_format),
+    }
+
+
+def _run_as_task(target: Any, **_kwargs: Any) -> Any:
+    """Run a coroutine as a task, as the server does, and leave what a mock made alone."""
+    return asyncio.ensure_future(target) if asyncio.iscoroutine(target) else MagicMock()

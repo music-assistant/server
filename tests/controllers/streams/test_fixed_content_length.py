@@ -25,6 +25,7 @@ from music_assistant.controllers.player_queues.state import PlayerQueueData
 from music_assistant.controllers.streams.controller import StreamsController
 from music_assistant.helpers.audio import calculate_content_length
 from tests.common import MockProtocol, MockProvider
+from tests.controllers.streams.route_rig import real_streams_controller
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
@@ -35,6 +36,23 @@ PLAYER_ID = "player1"
 ITEM_ID = "item1"
 OUTPUT_FORMAT = AudioFormat(content_type=ContentType.FLAC, sample_rate=44100)
 PLACEHOLDER_LENGTH = calculate_content_length(OUTPUT_FORMAT, 12 * 3600)
+# the methods the controller leaves a mock in these tests, and why
+CONTROLLER_STUBS = {
+    "get_crossfade_mode": "the queue has no crossfade",
+    "serves_as_file": "the player gets a stream, not a file",
+    "_requested_item_ids": "no other request holds the item",
+    "_get_flow_start_item": "the flow starts at the item of the test",
+    "_select_item_crossfade_mode": (
+        "not exercised by these tests yet: the PCM format is asked for as if crossfading"
+    ),
+    "_item_audio_input": "not exercised by these tests yet",
+    "_ended_item_ids": "not exercised by these tests yet",
+    "_mark_served_to_end": "not exercised by these tests yet",
+    "_update_audio_processing_context": "not exercised by these tests yet",
+    "_log_request": "not exercised by these tests yet",
+    "_icy_framing": "not exercised by these tests yet",
+    "flow_stream_blends_items": "not exercised by these tests yet",
+}
 MATCH_INFO = {
     "session_id": SESSION_ID,
     "queue_id": QUEUE_ID,
@@ -84,7 +102,7 @@ def _queue_item(duration: int | None) -> QueueItem:
     return queue_item
 
 
-def _controller(queue_item: QueueItem, fixed_content_length: bool) -> MagicMock:
+def _controller(queue_item: QueueItem, fixed_content_length: bool) -> Any:
     """
     Build a bare streams controller serving one queue that holds the given item.
 
@@ -96,7 +114,7 @@ def _controller(queue_item: QueueItem, fixed_content_length: bool) -> MagicMock:
         items=[queue_item],
         session_id=SESSION_ID,
     )
-    ctrl = MagicMock()
+    ctrl = real_streams_controller(MagicMock(), MagicMock(), CONTROLLER_STUBS)
     player = (
         _TrackByTrackProtocol(MockProvider("test", mass=ctrl.mass), PLAYER_ID, "Player")
         if fixed_content_length
@@ -125,7 +143,7 @@ def _controller(queue_item: QueueItem, fixed_content_length: bool) -> MagicMock:
     return ctrl
 
 
-async def _serve_item(ctrl: MagicMock, version: HttpVersion = HttpVersion11) -> web.StreamResponse:
+async def _serve_item(ctrl: Any, version: HttpVersion = HttpVersion11) -> web.StreamResponse:
     """
     Answer a player's probe of the single item stream and return the prepared response.
 
@@ -138,7 +156,7 @@ async def _serve_item(ctrl: MagicMock, version: HttpVersion = HttpVersion11) -> 
     return await StreamsController.serve_queue_item_stream(ctrl, request)
 
 
-async def _stream_item(ctrl: MagicMock) -> web.StreamResponse:
+async def _stream_item(ctrl: Any) -> web.StreamResponse:
     """
     Stream the single item to a player that reads it to its end, and return the response.
 
@@ -156,7 +174,7 @@ async def _stream_item(ctrl: MagicMock) -> web.StreamResponse:
         return await StreamsController.serve_queue_item_stream(ctrl, request)
 
 
-async def _serve_flow(ctrl: MagicMock, version: HttpVersion = HttpVersion11) -> web.StreamResponse:
+async def _serve_flow(ctrl: Any, version: HttpVersion = HttpVersion11) -> web.StreamResponse:
     """
     Answer a player's probe of the flow stream and return the prepared response.
 

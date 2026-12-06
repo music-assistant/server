@@ -200,8 +200,8 @@ async def test_an_unplayable_track_plays_from_a_copy_the_strict_match_found() ->
     mass = _mass([_provider(IHEART), spotify])
     mass.music.tracks.match_provider = AsyncMock(return_value=[_spotify_mapping()])
     audio = StreamsAudio(mass)
-    discover = AsyncMock(wraps=audio._discover_alternative_provider_mappings)
-    audio._discover_alternative_provider_mappings = discover  # type: ignore[method-assign]
+    discover = AsyncMock(wraps=audio._source_selection.discover_alternative_provider_mappings)
+    audio._source_selection.discover_alternative_provider_mappings = discover  # type: ignore[method-assign]
 
     streamdetails = await audio.get_stream_details(_queue_item())
 
@@ -256,7 +256,7 @@ async def test_a_busy_service_is_not_searched_to_rescue_a_stream_limit() -> None
     mass = _mass([_provider(IHEART), _provider(SPOTIFY, has_slot=False)])
     audio = StreamsAudio(mass)
 
-    found = await audio._discover_alternative_provider_mappings(
+    found = await audio._source_selection.discover_alternative_provider_mappings(
         _queue_item(available=True), set(), 5.0, None, [], "testing"
     )
 
@@ -278,7 +278,7 @@ async def test_another_account_stands_in_for_a_busy_account_of_a_service(busy_ac
     audio = StreamsAudio(mass)
     excluded = {SPOTIFY} if busy_account == "excluded" else set()
 
-    await audio._discover_alternative_provider_mappings(
+    await audio._source_selection.discover_alternative_provider_mappings(
         _queue_item(available=True), excluded, 5.0, None, [], "testing"
     )
 
@@ -398,7 +398,7 @@ async def test_a_copy_found_to_rescue_a_stream_limit_is_not_stored_on_a_row() ->
     mass.music.tracks.match_provider = AsyncMock(return_value=[_spotify_mapping()])
     audio = StreamsAudio(mass)
 
-    found = await audio._discover_alternative_provider_mappings(
+    found = await audio._source_selection.discover_alternative_provider_mappings(
         _queue_item(available=True), set(), 5.0, None, [], "testing"
     )
     await _background_tasks()

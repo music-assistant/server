@@ -38,7 +38,10 @@ steady stream in the source's own format.
   client starts streaming, so the stream details wait for its first audio
   (falling back to 48 kHz / 24-bit / stereo when none arrives). The bridge
   keeps converting to that declared format when the source later restarts
-  in another one, so the stream never changes format mid-play.
+  in another one, so the stream never changes format mid-play. A source
+  wider than stereo sends its channels in the FLAC order, so the stream
+  details name that layout for FFmpeg, whose default order for 3 and 4
+  channels differs.
 - **Clock bridge.** The client's capture clock (its ADC) and the consuming
   player's clock drift relative to each other, and capture timestamps can be
   gappy. The bridge holds a target latency of 500 ms and folds drift
@@ -293,6 +296,20 @@ Sendspin players support:
 - **Metadata display** - Track info, artwork, progress
 - **Playback control** - Play, pause, stop, next, previous
 - **Repeat/Shuffle** - Queue control from clients, or control of the external source that plays, such as Spotify Connect. Clients are not offered the commands that source cannot do
+
+## Sending ahead
+
+A session sends its audio up to 30 seconds ahead of play time, which carries a remote
+player through a stall of its network. A source that hands its audio over just-in-time
+(`StreamDetails.is_realtime`: Spotify on its Soloist backend, YouTube Music) delivers only a
+little faster than it plays, and on a queue that crossfades the streams controller holds the
+end of such a track back for the fade out of what that source delivered beyond what the
+session read of it. So on such a queue, for a track from such a source the session starts with
+a send-ahead of 5 seconds (or more when its players need more) for the first 5 minutes it
+streams that track, which then grows evenly to the 30 seconds over the next 10 minutes. The
+source gets ahead of the session, and the first track changes fade the way they do on a player
+that reads at play time. On a queue that does not crossfade, the session sends 30 seconds
+ahead of every source.
 
 ## Announcements
 

@@ -12,7 +12,6 @@ import asyncio
 from collections.abc import AsyncGenerator, Iterator
 from contextlib import suppress
 from functools import partial
-from types import MethodType
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
@@ -30,10 +29,11 @@ from music_assistant_models.errors import AudioError
 from music_assistant_models.media_items import AudioFormat
 from music_assistant_models.player import PlayerMedia
 
-import music_assistant.controllers.streams.audio as audio_mod
 from music_assistant.controllers.streams.audio_buffer import AudioBuffer, BufferUser
 from music_assistant.controllers.streams.controller import StreamsController
+from music_assistant.controllers.streams.item_claims import ItemClaim
 from music_assistant.models.music_provider import ProviderStreamLimitError
+from tests.controllers.streams.route_rig import real_streams_controller
 from tests.controllers.streams.stream_slot_rig import (
     OTHER_QUEUE_ID,
     PCM_FORMAT,
@@ -53,6 +53,14 @@ if TYPE_CHECKING:
 
 PLAYER_ID = "player1"
 ENDINGS = ("normal end", "disconnect", "error", "cancellation")
+# the names the stream route's controller leaves a mock in these tests, and why
+ROUTE_STUBS = {
+    "get_crossfade_mode": "the queue has no crossfade",
+    "serves_as_file": "the speaker gets a stream, not a file",
+    "_select_item_crossfade_mode": "not exercised by these tests yet",
+    "_mark_served_to_end": "not exercised by these tests yet",
+    "_update_audio_processing_context": "not exercised by these tests yet",
+}
 
 
 def _track_source(ending: str, gate: asyncio.Event) -> partial[AsyncGenerator[bytes]]:
@@ -358,8 +366,8 @@ async def test_a_claim_holds_its_item_for_the_playback_it_was_made_in_only(rig: 
     assert may_release(capture)
 
     # a stream of this playback decided to play the track
-    claim = audio_mod._ItemClaim("stream", SESSION_ID)
-    rig.audio._claim_item(claim, prepared)
+    claim = ItemClaim("stream", SESSION_ID)
+    rig.audio._item_claims.move_claim(claim, prepared)
     assert not may_release(capture)
     # playback started over on the queue since
     queue_data.session_id = "session-after"
@@ -367,11 +375,11 @@ async def test_a_claim_holds_its_item_for_the_playback_it_was_made_in_only(rig: 
     # the queue stopped, and a stream that starts while nothing plays there holds nothing
     queue_data.session_id = None
     assert may_release(capture)
-    idle_claim = audio_mod._ItemClaim("idle stream", None)
-    rig.audio._claim_item(idle_claim, prepared)
+    idle_claim = ItemClaim("idle stream", None)
+    rig.audio._item_claims.move_claim(idle_claim, prepared)
     assert may_release(capture)
     queue_data.session_id = SESSION_ID
-    rig.audio._claim_item(idle_claim, None)
+    rig.audio._item_claims.move_claim(idle_claim, None)
     assert not may_release(capture)
     # the track moved to the queue of another player, which plays in a session of its own
     rig.play("track 7", "track 8", queue_id=OTHER_QUEUE_ID, session_id="session-b")
@@ -379,18 +387,51 @@ async def test_a_claim_holds_its_item_for_the_playback_it_was_made_in_only(rig: 
     prepared.queue_id = OTHER_QUEUE_ID
     assert may_release(capture)
     # a stream of that playback holds it there
-    claim_there = audio_mod._ItemClaim("stream there", "session-b")
-    rig.audio._claim_item(claim_there, prepared)
+    claim_there = ItemClaim("stream there", "session-b")
+    rig.audio._item_claims.move_claim(claim_there, prepared)
     assert not may_release(capture)
 
     # the track gives its source up when the claim that held it ends
-    rig.audio._claim_item(claim, None)
+    rig.audio._item_claims.move_claim(claim, None)
     await rig.settle()
     assert rig.fills(capture)
-    rig.audio._claim_item(claim_there, None)
+    rig.audio._item_claims.move_claim(claim_there, None)
     await rig.settle()
     assert not rig.fills(capture)
-    assert rig.audio._item_claims == set()
+    assert rig.audio._item_claims._claims == set()
+
+
+async def test_an_item_claimed_in_the_playback_its_queue_plays_is_claimed_for_that_queue(
+    rig: SlotRig,
+) -> None:
+    """A claimed item is claimed, and listed for its own queue only, until the claim ends."""
+    _playing, prepared, later = rig.play("track 0", "track 1", "track 2")
+    rig.play("track 7", queue_id=OTHER_QUEUE_ID, session_id="session-b")
+
+    end_claim = rig.audio.claim_item(prepared, SESSION_ID, "stream")
+
+    assert rig.audio.item_claimed(prepared)
+    assert not rig.audio.item_claimed(later)
+    assert rig.audio.claimed_items(QUEUE_ID) == [prepared]
+    assert rig.audio.claimed_items(OTHER_QUEUE_ID) == []
+    end_claim()
+    assert not rig.audio.item_claimed(prepared)
+    assert rig.audio.claimed_items(QUEUE_ID) == []
+
+
+@pytest.mark.parametrize("session_now", ["session-after", None], ids=["another", "none"])
+async def test_a_claim_no_longer_holds_once_its_queue_plays_in_another_session(
+    rig: SlotRig, session_now: str | None
+) -> None:
+    """An item claimed in an earlier playback session of its queue is neither claimed nor listed."""
+    _playing, prepared = rig.play("track 0", "track 1")
+    end_claim = rig.audio.claim_item(prepared, SESSION_ID, "stream")
+
+    rig.queues._queue_data[QUEUE_ID].session_id = session_now
+
+    assert not rig.audio.item_claimed(prepared)
+    assert rig.audio.claimed_items(QUEUE_ID) == []
+    end_claim()
 
 
 async def test_a_request_that_took_the_source_keeps_it_until_the_request_ends(
@@ -502,7 +543,7 @@ async def test_a_speakers_request_uses_the_buffer_until_the_request_ends(
         await request
 
     assert list(buffer.users) == []
-    assert rig.audio._item_claims == set()
+    assert rig.audio._item_claims._claims == set()
 
 
 async def _request_in_setup(
@@ -566,7 +607,7 @@ async def test_a_track_a_speaker_asked_for_keeps_its_audio_while_its_request_is_
     # the speaker got the audio that was prepared for it: its source was not opened again
     assert rig.opened["track 1"] == 1
     assert connection.writer.write.await_count > 0
-    assert rig.audio._item_claims == set()
+    assert rig.audio._item_claims._claims == set()
 
 
 @pytest.mark.parametrize("ending", ["cancelled", "refused", "failed", "client gone"])
@@ -591,7 +632,7 @@ async def test_a_request_that_ends_before_it_streams_lets_go_of_its_track(
         request.cancel()
         await asyncio.gather(request, return_exceptions=True)
 
-    assert rig.audio._item_claims == set()
+    assert rig.audio._item_claims._claims == set()
     # nothing else needs the track any more, so its audio goes with the request
     assert capture.cancelled
     assert rig.opened["track 1"] == 1
@@ -613,7 +654,7 @@ async def test_a_direct_pcm_consumer_uses_the_buffer_until_its_stream_ends(
     await _end(stream, ending, gate)
 
     assert list(buffer.users) == []
-    assert rig.audio._item_claims == set()
+    assert rig.audio._item_claims._claims == set()
 
 
 @pytest.mark.parametrize("ending", ENDINGS)
@@ -640,7 +681,7 @@ async def test_a_flow_stream_uses_the_buffer_of_the_track_it_plays_until_it_ends
     await _end(stream, ending, gate)
 
     assert list(buffer.users) == []
-    assert rig.audio._item_claims == set()
+    assert rig.audio._item_claims._claims == set()
 
 
 @pytest.mark.parametrize("ending", ENDINGS)
@@ -667,7 +708,7 @@ async def test_a_flow_prefetch_uses_the_buffer_of_the_next_track_until_it_ends(
     await _end(stream, ending, gate)
 
     assert list(buffer.users) == []
-    assert rig.audio._item_claims == set()
+    assert rig.audio._item_claims._claims == set()
 
 
 @pytest.mark.parametrize("ending", ENDINGS)
@@ -706,7 +747,7 @@ async def test_a_fade_outside_flow_mode_uses_the_buffer_of_the_next_track_until_
         await _end(_fading_stream(rig, upcoming), ending, gate)
 
     assert list(buffer.users) == []
-    assert rig.audio._item_claims == set()
+    assert rig.audio._item_claims._claims == set()
 
 
 class _Connection:
@@ -782,24 +823,14 @@ def _start_request(
     rig.audio.get_player_output_plan = MagicMock(  # type: ignore[method-assign]
         return_value=MagicMock(filter_params=[])
     )
-    ctrl = MagicMock()
+    ctrl = real_streams_controller(rig.mass, rig.audio, ROUTE_STUBS)
     ctrl.logger = Mock()
     ctrl._log_request = Mock()
     ctrl._open_item_streams = {}
     ctrl._ended_item_streams = {}
     ctrl._active_output_streams = 0
-    # bind the real helpers: the mocked self would silently swallow them otherwise
-    for helper in (
-        "_requested_item_ids",
-        "_ended_item_ids",
-        "_release_abandoned_item_sources",
-        "_item_audio_input",
-    ):
-        setattr(ctrl, helper, MethodType(getattr(StreamsController, helper), ctrl))
     ctrl.get_crossfade_mode.return_value = CrossfadeMode.DISABLED
     ctrl.serves_as_file.return_value = False
-    ctrl.mass = rig.mass
-    ctrl.audio = rig.audio
     connection = _Connection()
     request = make_mocked_request(
         "GET",

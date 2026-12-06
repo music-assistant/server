@@ -285,7 +285,7 @@ class AnnouncementsMixin(_PlayerControllerBase):
         announce_player = self._resolve_announce_player(player)
         if announce_player is None:
             return True
-        return AnnouncementFeature.SUPPORTS_VOLUME in announce_player.announcement_features
+        return self._native_route_takes_volume(player, announce_player)
 
     async def _run_announcement(
         self,
@@ -725,33 +725,26 @@ class AnnouncementsMixin(_PlayerControllerBase):
             for member_id in self._announcement_audience(player)
             if (muted_player := self.get_player(member_id)) and muted_player.volume_muted
         ]
-        # filled while the announcement volume is applied below
-        prev_volumes: dict[str, int] = {}
         try:
             async with TaskManager(self.mass) as tg:
                 for muted_player in muted_players:
                     tg.create_task(self._set_announcement_mute(muted_player, False))
             announcement_volume = self.get_announcement_volume(player.player_id, volume_level)
-            if (
-                announcement_volume is not None
-                and AnnouncementFeature.APPLIES_VOLUME not in announce_player.announcement_features
-                and not self._output_owns_volume(player, announce_player)
+            if announcement_volume is not None and not self._native_route_takes_volume(
+                player, announce_player
             ):
-                # The level is resolved on the scale of the control that owns the player's
-                # volume, so an output that does not own it cannot apply it: whatever that
-                # output sets is either discarded or stacks on top of the control that is
-                # already attenuating on the device. Apply it through the control instead
-                # and let the provider announce at the level the device now plays at.
-                await self._set_announcement_volume(player, announcement_volume, prev_volumes)
+                # the player's volume control is left alone: it may serve other sources besides
+                # this player (such as a receiver a TV plays through)
+                self.logger.info(
+                    "Announcement to player %s - its volume can not be adjusted for the "
+                    "announcement, ignoring volume %s",
+                    player.name,
+                    announcement_volume,
+                )
                 announcement_volume = None
             await announce_player.play_announcement(announcement, announcement_volume)
         finally:
             # the provider only returns once the announcement finished playing
-            async with TaskManager(self.mass) as tg:
-                for volume_player_id, prev_volume in prev_volumes.items():
-                    tg.create_task(self._handle_cmd_volume_set(volume_player_id, prev_volume))
-            # restore mute after the volume: a fake mute is simulated with the volume itself,
-            # so it only sticks once the level it hides behind is back in place
             async with TaskManager(self.mass) as tg:
                 for muted_player in muted_players:
                     tg.create_task(self._set_announcement_mute(muted_player, True))
@@ -792,6 +785,15 @@ class AnnouncementsMixin(_PlayerControllerBase):
         if prev_group and player.player_id not in prev_group.group_members:
             # it fell out of the playback of the group, which plays on without it
             prev_group = None
+        # a group with fixed members may play on without the player for the clip, and keep it
+        lending_group = (
+            group_protocol
+            if prev_group
+            and player.player_id in prev_group.static_group_members
+            and (group_protocol := prev_group.own_protocol)
+            and group_protocol.lets_out_for_announcement(player.player_id)
+            else None
+        )
         # a player that leads others plays the announcement alone: its members leave it
         # for the clip and join it again afterwards
         prev_members = (
@@ -826,6 +828,7 @@ class AnnouncementsMixin(_PlayerControllerBase):
                 prev_state=prev_state,
                 prev_synced_to=prev_synced_to,
                 prev_group=prev_group,
+                lending_group=lending_group,
                 prev_members=prev_members,
                 prev_media_name=prev_media_name,
                 prev_volumes=prev_volumes,
@@ -885,6 +888,7 @@ class AnnouncementsMixin(_PlayerControllerBase):
                 prev_muted=prev_muted,
                 prev_synced_to=prev_synced_to,
                 prev_group=prev_group,
+                lending_group=lending_group,
                 prev_members=prev_members,
                 prev_source=prev_source,
                 prev_media=prev_media,
@@ -899,6 +903,7 @@ class AnnouncementsMixin(_PlayerControllerBase):
         prev_state: PlaybackState,
         prev_synced_to: str | None,
         prev_group: Player | None,
+        lending_group: PlayerProtocol | None,
         prev_members: list[str],
         prev_media_name: str | None,
         prev_volumes: dict[str, int],
@@ -912,6 +917,8 @@ class AnnouncementsMixin(_PlayerControllerBase):
         :param prev_state: The playback state the player had before the announcement.
         :param prev_synced_to: Player ID of the sync leader the player is synced to (if any).
         :param prev_group: The group player the player is a member of (if any).
+        :param lending_group: The protocol of the group player that plays on without the
+            player and keeps it as a member (if any).
         :param prev_members: Player IDs of the members the player leads, which leave it.
         :param prev_media_name: Name of the media the player was playing (for logging).
         :param prev_volumes: Mapping that is filled in-place with the previous volume level
@@ -919,7 +926,14 @@ class AnnouncementsMixin(_PlayerControllerBase):
         :param prev_muted: Set that is filled in-place with the ids of the players that were
             muted, so the caller can restore the mute state even if this call fails.
         """
-        if prev_synced_to:
+        if lending_group is not None:
+            self.logger.debug(
+                "Announcement to player %s - taking it out of the playback of group player %s...",
+                player.name,
+                lending_group.display_name,
+            )
+            await lending_group.take_out_for_announcement(player.player_id)
+        elif prev_synced_to:
             # ungroup player if its currently synced
             self.logger.debug(
                 "Announcement to player %s - ungrouping player from %s...",
@@ -1011,7 +1025,7 @@ class AnnouncementsMixin(_PlayerControllerBase):
                     )
                 )
 
-    async def _restore_after_announcement(
+    async def _restore_after_announcement(  # noqa: PLR0913 - the state captured before the clip
         self,
         player: Player,
         *,
@@ -1020,6 +1034,7 @@ class AnnouncementsMixin(_PlayerControllerBase):
         prev_muted: set[str],
         prev_synced_to: str | None,
         prev_group: Player | None,
+        lending_group: PlayerProtocol | None,
         prev_members: list[str],
         prev_source: str | None,
         prev_media: PlayerMedia | None,
@@ -1037,6 +1052,8 @@ class AnnouncementsMixin(_PlayerControllerBase):
         :param prev_muted: The ids of the players that were muted before the announcement.
         :param prev_synced_to: Player ID of the sync leader the player was synced to (if any).
         :param prev_group: The group player the player was a member of (if any).
+        :param lending_group: The protocol of the group player that played on without the
+            player, which takes it back (if any).
         :param prev_members: Player IDs of the members the player led, which join it again.
         :param prev_source: The source that was active before the announcement.
         :param prev_media: The media that was loaded before the announcement.
@@ -1065,7 +1082,14 @@ class AnnouncementsMixin(_PlayerControllerBase):
                 )
                 await self._handle_cmd_power(player.player_id, False)
                 return
-            if prev_synced_to:
+            if lending_group is not None:
+                self.logger.debug(
+                    "Announcement to player %s - taking it back into group player %s...",
+                    player.name,
+                    lending_group.display_name,
+                )
+                await lending_group.take_back_after_announcement(player.player_id)
+            elif prev_synced_to:
                 self.logger.debug(
                     "Announcement to player %s - syncing back to %s...",
                     player.name,
@@ -1153,9 +1177,29 @@ class AnnouncementsMixin(_PlayerControllerBase):
         )
         await self._handle_cmd_volume_set(volume_player.player_id, announcement_volume)
 
+    def _native_route_takes_volume(self, player: Player, announce_player: PlayerProtocol) -> bool:
+        """
+        Return True if a protocol that announces natively plays the clip at a requested volume.
+
+        Only one that handles the volume of the player itself does, and not on a device with a
+        static volume (such as a fixed line-out): any other plays it at the level it plays at.
+
+        :param player: The player the announcement is played on.
+        :param announce_player: The protocol of the player that plays the announcement.
+        """
+        features = announce_player.announcement_features
+        if AnnouncementFeature.APPLIES_VOLUME in features:
+            return True
+        return (
+            AnnouncementFeature.SUPPORTS_VOLUME in features
+            and PlayerFeature.VOLUME_SET in announce_player.supported_features
+            # the level is resolved on the scale of the control that owns the player's volume
+            and self._output_owns_volume(player, announce_player)
+        )
+
     def _output_owns_volume(self, player: Player, announce_player: PlayerProtocol) -> bool:
         """
-        Return True if the announcing output can apply the announcement volume itself.
+        Return True if the volume of the player is handled by the announcing output.
 
         :param player: The player the announcement is played on.
         :param announce_player: The protocol of the player that plays the announcement.
@@ -1172,30 +1216,6 @@ class AnnouncementsMixin(_PlayerControllerBase):
         if control_protocol := player.attached_protocols.get(volume_control):
             return control_protocol.underlying_protocol_id == announce_player.protocol_id
         return False
-
-    async def _set_announcement_volume(
-        self, player: Player, announcement_volume: int, prev_volumes: dict[str, int]
-    ) -> None:
-        """
-        Apply the announcement volume through the player's own volume control.
-
-        :param player: The player to set the announcement volume on.
-        :param announcement_volume: The resolved announcement volume level.
-        :param prev_volumes: Mapping that is filled in-place with the previous volume level
-            per player id, so the caller can restore the volume even if this call fails.
-        """
-        if player.volume_control == PLAYER_CONTROL_NONE:
-            # nothing in the signal path can set a volume at all
-            return
-        if (prev_volume := player.volume_level) is None or prev_volume == announcement_volume:
-            return
-        prev_volumes[player.player_id] = prev_volume
-        self.logger.debug(
-            "Announcement to player %s - setting temporary volume (%s)...",
-            player.name,
-            announcement_volume,
-        )
-        await self._handle_cmd_volume_set(player.player_id, announcement_volume)
 
     async def _set_announcement_mute(self, player: Player, muted: bool) -> None:
         """

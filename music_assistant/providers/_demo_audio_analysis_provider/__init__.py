@@ -130,6 +130,54 @@ class DemoAudioAnalysisProvider(AudioAnalysisProvider):
         """
         self.logger.debug("Demo Audio Analysis Provider loaded in Music Assistant")
 
+    async def process_pcm_chunk(
+        self,
+        session_id: str,
+        pcm_chunk: bytes,
+    ) -> None:
+        """
+        Process a PCM audio chunk.
+
+        Called for each 1-second chunk of raw PCM audio during streaming.
+        A real provider would feed this data into its analysis algorithm
+        (e.g. beat tracker, key detector, loudness analyzer).
+
+        The audio format is available via self._sessions[session_id].audio_format.
+
+        :param session_id: The analysis session ID.
+        :param pcm_chunk: Raw PCM audio data (1 second of audio).
+        """
+        self.logger.debug(
+            "Processing chunk for session %s (%d bytes)",
+            session_id,
+            len(pcm_chunk),
+        )
+
+    async def cancel(self, session_id: str) -> None:
+        """
+        Cancel an in-progress analysis session.
+
+        Called when the stream is interrupted (e.g. user skips the track,
+        buffer is cleared). A real provider should discard any partial state
+        for this session. The base class removes the session from self._sessions.
+
+        :param session_id: The analysis session ID.
+        """
+        self.logger.debug("Cancelling analysis session %s", session_id)
+        await super().cancel(session_id)
+
+    async def unload(self, is_removed: bool = False) -> None:
+        """
+        Handle unload/removal of the provider.
+
+        Called when the provider is being unloaded or removed. The base class
+        cancels all active sessions automatically.
+
+        :param is_removed: Whether the provider is being permanently removed.
+        """
+        self.logger.debug("Unloading Demo Audio Analysis Provider (removed=%s)", is_removed)
+        await super().unload(is_removed)
+
     async def _start_analysis(
         self,
         session_id: str,
@@ -156,29 +204,6 @@ class DemoAudioAnalysisProvider(AudioAnalysisProvider):
         )
         return True
 
-    async def process_pcm_chunk(
-        self,
-        session_id: str,
-        pcm_chunk: bytes,
-    ) -> None:
-        """
-        Process a PCM audio chunk.
-
-        Called for each 1-second chunk of raw PCM audio during streaming.
-        A real provider would feed this data into its analysis algorithm
-        (e.g. beat tracker, key detector, loudness analyzer).
-
-        The audio format is available via self._sessions[session_id].audio_format.
-
-        :param session_id: The analysis session ID.
-        :param pcm_chunk: Raw PCM audio data (1 second of audio).
-        """
-        self.logger.debug(
-            "Processing chunk for session %s (%d bytes)",
-            session_id,
-            len(pcm_chunk),
-        )
-
     async def _finalize(self, session_id: str) -> None:
         """
         Finalize analysis and return the result.
@@ -201,28 +226,3 @@ class DemoAudioAnalysisProvider(AudioAnalysisProvider):
         :param session_id: The analysis session ID.
         """
         self.logger.debug("Finalizing analysis session %s", session_id)
-
-    async def cancel(self, session_id: str) -> None:
-        """
-        Cancel an in-progress analysis session.
-
-        Called when the stream is interrupted (e.g. user skips the track,
-        buffer is cleared). A real provider should discard any partial state
-        for this session. The base class removes the session from self._sessions.
-
-        :param session_id: The analysis session ID.
-        """
-        self.logger.debug("Cancelling analysis session %s", session_id)
-        await super().cancel(session_id)
-
-    async def unload(self, is_removed: bool = False) -> None:
-        """
-        Handle unload/removal of the provider.
-
-        Called when the provider is being unloaded or removed. The base class
-        cancels all active sessions automatically.
-
-        :param is_removed: Whether the provider is being permanently removed.
-        """
-        self.logger.debug("Unloading Demo Audio Analysis Provider (removed=%s)", is_removed)
-        await super().unload(is_removed)

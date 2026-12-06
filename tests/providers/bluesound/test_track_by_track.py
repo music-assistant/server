@@ -145,7 +145,7 @@ async def test_a_new_player_plays_track_by_track_in_wav(scenario: Scenario) -> N
 
 
 async def test_flac_is_offered_with_every_playback_method(scenario: Scenario) -> None:
-    """FLAC goes out as HLS, which gives a track its exact length, also track by track."""
+    """FLAC goes out as HLS, which gives a track its exact length, or else as a stream."""
     protocol = await _register(scenario)
 
     def disabled_levels() -> set[str]:
@@ -153,10 +153,10 @@ async def test_flac_is_offered_with_every_playback_method(scenario: Scenario) ->
         return {str(option.value) for option in entry.options if option.disabled}
 
     assert disabled_levels() == set()
-    assert protocol.deliveries_for(ContentType.FLAC) == (Delivery.HLS,)
+    assert protocol.deliveries_for(ContentType.FLAC) == (Delivery.HLS, Delivery.STREAM)
     await _save(scenario, {CONF_PLAYBACK_METHOD: PlaybackMethod.CONTINUOUS.value})
     assert disabled_levels() == set()
-    assert protocol.deliveries_for(ContentType.FLAC) == (Delivery.HLS,)
+    assert protocol.deliveries_for(ContentType.FLAC) == (Delivery.HLS, Delivery.STREAM)
 
 
 async def test_a_stored_flac_choice_plays_flac_track_by_track(scenario: Scenario) -> None:

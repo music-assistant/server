@@ -68,7 +68,8 @@ CLAUDE_MORE_HIGHLIGHTS_TEXT = "…and more"
 NO_HIGHLIGHTS_TEXT = "Mostly fixes this round, keep testing! 🙏"
 BLOG_LINK_TEXT = "Read all about it in our release blog: {url}"
 NOTES_LINK_TEXT = "Read all about it in the release notes: {url}"
-DRAFT_BLOG_LINK_TEXT = "Get a sneak peek of what's coming in our draft release blog: {url}"
+# the angle brackets keep Discord from adding an embed: only the release link gets one
+DRAFT_BLOG_LINK_TEXT = "Get a sneak peek of what's coming in our [draft release blog](<{url}>)"
 
 RELEASE_URL = "https://github.com/music-assistant/server/releases/tag/{version}"
 WEBSITE_URL = "https://www.music-assistant.io"

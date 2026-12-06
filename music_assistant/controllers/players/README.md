@@ -437,8 +437,8 @@ output.
 ## Configuration Storage
 
 Every player has a record under `players/{player_id}` (base keys, its name, and the values of the
-entries every player gets: controls, volume limits, announcement settings, icon, visibility,
-preferred output, plus what the player stores itself: legacy ids, last seen, device info, the defaults of its own
+entries every player gets: icon, visibility, preferred output, and for a player that renders audio
+also controls, volume limits and announcement settings, plus what the player stores itself: legacy ids, last seen, device info, the defaults of its own
 protocol (`protocol_defaults`), `session_only`, `created_at`). Every protocol has a record under `player_protocols/{protocol_id}`:
 its provider, the id of its player (the edge), its role, whether it is used as an output of its
 player (`enabled`), the values of the entries it declares, the audio settings of its output, what
@@ -718,10 +718,20 @@ and still waits for another one, holds that off.
   level. And when a protocol turns out unable to play the announcement natively after all: it raises
   `NativeAnnouncementUnavailable` before anything of it is heard, and the announcement is played as
   media instead, from the audio that is rendered already, by the group when none of its members
-  played it.
+  played it. A protocol that plays its own clip, such as Sonos, applies the announcement volume
+  itself when it handles the volume of the player, and the volume control of the player is not
+  changed for it: that control (a receiver behind a Home Assistant entity, say) may serve other
+  sources as well. On a player whose volume another device handles, or on a device with a static
+  volume (such as a fixed line-out), such a protocol plays the clip at the level it plays at, and
+  the player adjusts no volume for announcements by default. AirPlay and Sendspin mix the clip
+  into what they play and set its level through the volume control of the player themselves.
   An announcement to a player plays on that player alone, also when it is a member of a group
   or leads others: played as media, it takes the player out of its group, or the members off the
-  leader, for the clip and puts them back afterwards. An announcement to a group player plays on all
+  leader, for the clip and puts them back afterwards. A group with fixed members keeps such a
+  player as its member and plays on without it when it can (`lets_out_for_announcement` on the
+  group: a sync group for a member that follows its leader, a universal group while another member
+  plays its stream); otherwise the group stops for the clip and plays again afterwards. An
+  announcement to a group player plays on all
   its members: it goes to each member when they can start it together, else the group plays it as
   media. Starting together comes first there: the members play it through protocols of one
   provider, the first one in the order the first member prefers that all of them can start it in
@@ -732,6 +742,10 @@ and still waits for another one, holds that off.
   alone, so announcements to several members of one group play at the same time. A player whose
   music stops for an announcement played as media stays published as playing, with its queue at the
   position the music stopped at, until the music plays again.
+  Play, pause, play/pause, next and previous commands received during an announcement on the
+  player or its playback owner are discarded rather than waiting to act on the music afterwards.
+  The task restoring playback after the announcement may still issue these commands. Volume
+  and stop keep their normal handling.
 - **Audio sources** ([audio_sources.py](audio_sources.py)): a live source of a provider (an
   `AudioSource`, such as Spotify Connect) plays on a player independently of its queue. Any
   provider type can deliver them by mixing in `AudioSourceMixin`
@@ -747,10 +761,16 @@ and still waits for another one, holds that off.
   own queue on a player that can not pause, or whose output would stop for it
   (`PlayerProtocol.stops_on_pause`): the queue is stopped with its session, the output silenced
   with `hold`, and play starts the queue again from where it was paused. A source carries
-  its own name and the player it belongs to; `get_audio_source_name` composes the name for where it
-  is shown: the name alone on that player, with the player's name after it elsewhere. An input a
-  speaker offers from another speaker of its system, such as the line-in of another Sonos speaker,
-  names that player in `owner_player_id` of its source list entry and is named by the same rule.
+  its own name and the player it belongs to, and clients get them separately to show that player
+  on a second line: every entry of a source list has the source's own name, and names that player in
+  `owner_player_id` where it is another player than the one listing it and not a player that is
+  only an input (`get_audio_source_shown_owner`). The list of live sources, which belongs to no
+  player, names the player of every source. What the player shows as playing has the source's
+  name as its title and that player on the line below while the source reports no title or artist.
+  An input a speaker offers from another speaker of its system, such as the line-in of another
+  Sonos speaker, names that player in `owner_player_id` of its source list entry as well. Where one
+  string has to do, in log lines, error messages and the `icy-name` header of its stream,
+  `get_audio_source_name` puts the name of that player after the source's by the same rule.
 - **An app from outside**: an app Music Assistant did not start can play on an audio protocol of the
   player, such as a stream cast from a phone to its Chromecast receiver. The player shows it unless
   an audio protocol is its active output, its own protocol plays (a paused player keeps its place
@@ -828,7 +848,8 @@ for as long as it plays. The warning logged at the timeout shows where the holde
 
 Attaching protocols is serialized by one lock of the controller, so an object that replaces
 another under the same protocol id waits for an attach of that id that is still running. A detach
-does not wait for it: it stops an attach of its protocol that is in progress.
+does not wait for it: it stops an attach of its protocol that is in progress, and calls off a
+registration of it that still waits for the lock.
 
 ### Lock Ordering
 

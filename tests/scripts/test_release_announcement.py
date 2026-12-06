@@ -100,7 +100,7 @@ FIXES_ONLY_NOTES = """## 📦 Beta Release
 """
 FEED_WITHOUT_2_11 = FEED.replace(POST_2_11, "")
 WARNING = "⚠️ Back up before you update.\nThe add-on moves to a new slug."
-SNEAK_PEEK = f"Get a sneak peek of what's coming in our draft release blog: {BETA_BLOG_URL}"
+SNEAK_PEEK = f"Get a sneak peek of what's coming in our [draft release blog](<{BETA_BLOG_URL}>)"
 
 
 class AnthropicError(Exception):
