@@ -258,6 +258,7 @@ CONF_PROTOCOL_EXPERIMENTAL_NOTE: Final[str] = "protocol_experimental_note"
 CONF_PROTOCOL_OFF_BY_DEFAULT: Final[str] = "protocol_off_by_default"
 CONF_CACHED_ARP_MAC: Final[str] = "cached_arp_mac"  # cached ARP-resolved MAC for fast restart
 CONF_REPORTED_MAC: Final[str] = "reported_mac"  # original MAC reported by provider (before ARP)
+CONF_ARP_MAC: Final[str] = "arp_mac"  # MAC an ARP lookup found, also when it was reported
 CONF_PLAYBACK_QUALITY: Final[str] = "playback_quality"
 CONF_LIVE_SOURCE_PLAYBACK_QUALITY: Final[str] = "live_source_playback_quality"
 CONF_RADIO_PLAYBACK_QUALITY: Final[str] = "radio_playback_quality"

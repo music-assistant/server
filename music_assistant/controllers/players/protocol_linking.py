@@ -24,6 +24,7 @@ from music_assistant_models.enums import (
 )
 
 from music_assistant.constants import (
+    CONF_ARP_MAC,
     CONF_CACHED_ARP_MAC,
     CONF_CREATED_AT,
     CONF_DEVICE_IDENTIFIERS,
@@ -46,7 +47,7 @@ from music_assistant.controllers.players.matching import (
     matches_device,
     vetoes_device,
 )
-from music_assistant.helpers.util import is_locally_administered_mac, is_valid_mac_address
+from music_assistant.helpers.util import is_valid_mac_address
 from music_assistant.models.player import OWN_PROTOCOL_ROLES, Player, get_device_name
 
 from .base import _PlayerControllerBase
@@ -323,8 +324,8 @@ class ProtocolLinkingMixin(_PlayerControllerBase):
         each time they start, so no id they report is the one they had. It is that device
         when it has the name it had and a MAC address it had - only where no other device
         can advertise that name (name_identifies_device). The IP address it had only
-        counts while one of the two has no hardware MAC: the network hands that address to
-        another device, and two hardware MACs that differ are two devices.
+        counts while one of the two has no hardware MAC from ARP: the network hands that
+        address to another device, and two hardware MACs that differ are two devices.
 
         :param protocol: The protocol that attaches.
         :param identity: What the protocol reports about its device.
@@ -351,14 +352,11 @@ class ProtocolLinkingMixin(_PlayerControllerBase):
         macs = _mac_addresses(identity.identifiers)
         if not stored_macs.isdisjoint(macs):
             return True
-        stored_mac = values.get(CONF_CACHED_ARP_MAC)
-        if (
-            protocol.arp_mac
-            and isinstance(stored_mac, str)
-            and is_valid_mac_address(stored_mac)
-            and not is_locally_administered_mac(stored_mac)
-        ):
-            # both have a hardware MAC, and they differ
+        # what was stored as the MAC of a record is what its device reported where no ARP
+        # lookup found one: a random id, often, that looks like a hardware MAC
+        stored_mac = values.get(CONF_ARP_MAC)
+        if protocol.arp_mac and isinstance(stored_mac, str) and is_valid_mac_address(stored_mac):
+            # both have a hardware MAC from ARP, and they differ
             return False
         return not (stored_addresses - stored_macs).isdisjoint(addresses - macs)
 
@@ -735,6 +733,9 @@ class ProtocolLinkingMixin(_PlayerControllerBase):
             # the MAC the provider reported where ARP resolved another one, which enables
             # multi-MAC matching for devices with multiple interfaces (e.g., WiFi + Ethernet)
             (CONF_REPORTED_MAC, reported_mac),
+            # the MAC an ARP lookup found, which is a hardware MAC, unlike a reported one;
+            # kept while a later lookup finds none
+            (CONF_ARP_MAC, protocol.arp_mac or values.get(CONF_ARP_MAC)),
             # the derived-transport edge, so a derived output keeps its base reference
             # also while it is not attached
             (CONF_UNDERLYING_PLAYER_ID, protocol.underlying_protocol_id),
@@ -766,7 +767,12 @@ class ProtocolLinkingMixin(_PlayerControllerBase):
         for key in ("values", "setup_data"):
             record[key] = {**(replaced.get(key) or {}), **(current.get(key) or {})}
         # what identifies the old protocol is not carried over
-        for key in (CONF_PROTOCOL_IDENTIFIERS, CONF_CACHED_ARP_MAC, CONF_REPORTED_MAC):
+        for key in (
+            CONF_PROTOCOL_IDENTIFIERS,
+            CONF_CACHED_ARP_MAC,
+            CONF_REPORTED_MAC,
+            CONF_ARP_MAC,
+        ):
             if key not in (current.get("values") or {}):
                 record["values"].pop(key, None)
         config.set(f"{CONF_PLAYER_PROTOCOLS}/{protocol_id}", deepcopy(record))

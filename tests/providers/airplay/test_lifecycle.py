@@ -481,6 +481,28 @@ async def test_a_receiver_with_a_new_random_id_comes_back_by_its_address_when_ar
     assert _player_of(second).player_id == player_id
 
 
+async def test_a_receiver_whose_record_holds_a_random_id_as_its_mac_comes_back_by_its_address(
+    scenario: Scenario, provider: AirPlayProvider
+) -> None:
+    """
+    A record from before ARP found the MAC of its receiver holds no hardware MAC.
+
+    It stored the random id the receiver reported, which looks globally administered: the
+    receiver that comes back under a new id with a MAC from ARP is found by its address.
+    """
+    tv = "Android TV"
+    first = await _announce(scenario, provider, _service(tv, "41:CE:CA:1A:5C:58"))
+    player_id = _player_of(first).player_id
+    await _announce(
+        scenario, provider, _service(tv, "41:CE:CA:1A:5C:58"), ServiceStateChange.Removed
+    )
+
+    scenario.arp[ADDRESS] = "48:7E:48:47:2D:2E"
+    second = await _announce(scenario, provider, _service(tv, "50:FA:BC:5B:D2:CC"))
+
+    assert _player_of(second).player_id == player_id
+
+
 async def test_a_rejected_password_is_published_to_clients(
     scenario: Scenario, provider: AirPlayProvider
 ) -> None:
