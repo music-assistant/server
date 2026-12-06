@@ -31,6 +31,7 @@ from music_assistant.controllers.webserver.helpers.auth_middleware import (
     has_player_access,
 )
 from music_assistant.helpers.api import api_command
+from music_assistant.helpers.player import get_playback_owner
 from music_assistant.models.core_controller import CoreController
 from music_assistant.models.player import Player, PlayerState
 
@@ -70,6 +71,7 @@ class _PlayerControllerBase(CoreController):
     _protocols: dict[str, PlayerProtocol]
     _unattached: weakref.WeakValueDictionary[str, PlayerProtocol]
     _attaching: dict[str, _Attach]
+    _registration_tokens: dict[str, object]
     _removing: set[str]
     _providers_loaded_at: dict[str, float]
     _last_polls: dict[str, float]
@@ -609,16 +611,7 @@ class _PlayerControllerBase(CoreController):
 
         :param player: The player to resolve the playback owner for.
         """
-        owner = player
-        if owner.synced_to and (sync_leader := self.get_player(owner.synced_to)):
-            owner = sync_leader
-        # a captured sync leader hands its playback on to its group, whose lock has
-        # to be taken first (see get_group_and_player_lock). Around a leader switch the
-        # new leader reports that group a moment later than its members do
-        group_id = owner.active_group or player.active_group
-        if group_id and (group := self.get_player(group_id)):
-            owner = group
-        return owner
+        return get_playback_owner(self.mass, player)
 
     def _playback_owner_id(self, player_id: str) -> str:
         """

@@ -33,6 +33,7 @@ from music_assistant.providers.spotify_connect.base import (
 from music_assistant.providers.spotify_connect.go_librespot.backend import (
     API_PORT_RANGE_END,
     API_PORT_RANGE_START,
+    SPOTIFY_REFUSAL_WARNINGS,
     GoLibrespotBackend,
 )
 from music_assistant.providers.spotify_connect.go_librespot.client import GoLibrespotClient
@@ -55,6 +56,17 @@ from tests.common import MockProvider, attach_mock, mock_player_mass
 
 # the connected player the tested daemon is bound to; doubles as the source item_id
 _PLAYER_ID = "player1"
+
+# go-librespot log lines of Spotify refusing the login and a track's audio key
+_LOGIN_REFUSED_LINE = (
+    'level=error msg="failed creating new session from iPhone" error="failed authenticating '
+    'with login5: failed authenticating with login5: INVALID_CREDENTIALS"'
+)
+_AUDIO_KEY_REFUSED_LINE = (
+    'level=warning msg="failed handling dealer request" error="failed loading current track '
+    "(transfer): failed creating stream for spotify:track:abc: failed retrieving audio key: "
+    'failed retrieving aes key with code 1"'
+)
 
 
 def _make_daemon(publish_name: str = "Test Speaker") -> _PlayerDaemon:
@@ -215,6 +227,86 @@ async def test_daemon_runner_reselects_api_port_when_taken(tmp_path: Path) -> No
     assert backend._client.base_url == "http://127.0.0.1:38801"
     # the daemon config pins the advertisement to the player-facing interface
     write_config.assert_called_once_with("192.168.1.5")
+
+
+@pytest.mark.parametrize(
+    ("stderr_lines", "expected_markers"),
+    [
+        pytest.param(
+            [_LOGIN_REFUSED_LINE, _LOGIN_REFUSED_LINE],
+            ["INVALID_CREDENTIALS"],
+            id="login_refused",
+        ),
+        pytest.param(
+            [_AUDIO_KEY_REFUSED_LINE, _AUDIO_KEY_REFUSED_LINE],
+            ["failed retrieving aes key"],
+            id="audio_key_refused",
+        ),
+        pytest.param(
+            [_AUDIO_KEY_REFUSED_LINE, _LOGIN_REFUSED_LINE, _AUDIO_KEY_REFUSED_LINE],
+            ["failed retrieving aes key", "INVALID_CREDENTIALS"],
+            id="both_refused",
+        ),
+        pytest.param(
+            [
+                'level=info msg="authenticated Login5" username="user"',
+                'level=warning msg="failed loading track" error="track is not available"',
+            ],
+            [],
+            id="unrelated",
+        ),
+    ],
+)
+async def test_daemon_runner_warns_once_per_spotify_refusal(
+    tmp_path: Path, stderr_lines: list[str], expected_markers: list[str]
+) -> None:
+    """Spotify refusing the daemon logs one warning per kind, also across daemon restarts."""
+    mass = MagicMock()
+    mass.cache_path = str(tmp_path)
+    mass.streams.get_source_ip = AsyncMock(return_value=None)
+    logger = MagicMock()
+    backend = GoLibrespotBackend(
+        mass,
+        identity_key="identity",
+        publish_name="Test Speaker",
+        name="Spotify Test",
+        logger=logger,
+        event_callback=AsyncMock(),
+    )
+    backend._binary = "/usr/bin/go-librespot"
+    backend._client = GoLibrespotClient(mass, "http://127.0.0.1:38800", logger)
+    # exit the supervisor loop after a single daemon run
+    backend._stop_called = True
+
+    def _daemon_process(*_args: Any, **_kwargs: Any) -> MagicMock:
+        async def _stderr() -> AsyncGenerator[str]:
+            for line in stderr_lines:
+                yield line
+
+        proc = MagicMock()
+        proc.start = AsyncMock()
+        proc.close = AsyncMock()
+        proc.iter_stderr = _stderr
+        return proc
+
+    with (
+        patch(
+            "music_assistant.providers.spotify_connect.go_librespot.backend.is_port_in_use",
+            new=AsyncMock(return_value=False),
+        ),
+        patch(
+            "music_assistant.providers.spotify_connect.go_librespot.backend.AsyncProcess",
+            side_effect=_daemon_process,
+        ),
+        patch.object(GoLibrespotBackend, "_write_config"),
+    ):
+        # a restarted daemon logs the same refusals again
+        await backend._daemon_runner()
+        await backend._daemon_runner()
+
+    assert [call.args for call in logger.warning.call_args_list] == [
+        (SPOTIFY_REFUSAL_WARNINGS[marker], "Test Speaker") for marker in expected_markers
+    ]
 
 
 async def test_deactivate_keeps_reading_until_the_daemon_stopped() -> None:
