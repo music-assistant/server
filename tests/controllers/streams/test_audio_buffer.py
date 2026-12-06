@@ -1662,6 +1662,7 @@ async def _stream_until_prebuffer_window(
     next_item_media_type: MediaType,
     queue_id: str,
     is_realtime: bool = False,
+    next_item_id: str = "next",
 ) -> list[str]:
     """
     Drive get_queue_item_stream for a 90s current TRACK item past the pre-buffer trigger point.
@@ -1674,6 +1675,8 @@ async def _stream_until_prebuffer_window(
 
     :param is_realtime: Whether the current item's source hands over its audio
         just-in-time.
+    :param next_item_id: The id of the item that follows, "current" for the streamed item
+        itself.
     :return: The item ids the successor was looked up for.
     """
     streamdetails = _make_stream_details(MediaType.TRACK, duration=90, allow_seek=True)
@@ -1686,7 +1689,7 @@ async def _stream_until_prebuffer_window(
         duration=90,
         streamdetails=streamdetails,
     )
-    next_item = SimpleNamespace(queue_item_id="next", media_type=next_item_media_type)
+    next_item = SimpleNamespace(queue_item_id=next_item_id, media_type=next_item_media_type)
     queue = SimpleNamespace(next_item=current_item)
     mass.player_queues.get_active_queue = lambda _player_id: queue  # type: ignore[method-assign, assignment, return-value]
     looked_up: list[str] = []
@@ -1773,6 +1776,27 @@ async def test_prebuffer_trigger_follows_the_streamed_item(mass_minimal: MusicAs
 
     assert looked_up == ["current"]
     assert calls == [("player_a", "current")]
+
+
+@pytest.mark.asyncio
+async def test_a_repeated_item_is_not_prepared_again_while_it_plays(
+    mass_minimal: MusicAssistant,
+) -> None:
+    """With repeat one the item that follows is the streamed item, which is not prepared again."""
+    calls: list[tuple[str, str]] = []
+    mass_minimal.player_queues.prepare_next_audio_buffer = (  # type: ignore[method-assign]
+        lambda queue_id, queue_item_id, **_kwargs: calls.append((queue_id, queue_item_id))
+    )
+
+    looked_up = await _stream_until_prebuffer_window(
+        mass_minimal,
+        next_item_media_type=MediaType.TRACK,
+        queue_id="player_a",
+        next_item_id="current",
+    )
+
+    assert set(looked_up) == {"current"}
+    assert calls == []
 
 
 @pytest.mark.asyncio
