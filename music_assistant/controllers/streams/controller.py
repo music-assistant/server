@@ -144,7 +144,11 @@ from music_assistant.controllers.streams.live_announcements import (
     LIVE_ANNOUNCEMENT_STREAM_PATH,
     LiveAnnouncementManager,
 )
-from music_assistant.controllers.streams.live_hls_stream import LIVE_SEGMENT_SECONDS, LiveHlsStream
+from music_assistant.controllers.streams.live_hls_stream import (
+    LIVE_SEGMENT_SECONDS,
+    LIVE_SOURCE_IDLE_TIMEOUT,
+    LiveHlsStream,
+)
 from music_assistant.controllers.streams.mixed_track import SMART_FADE_STRETCH, MixedTrack
 from music_assistant.controllers.streams.smart_fades.helpers import SMART_CROSSFADE_DURATION
 from music_assistant.controllers.streams.source_length import (
@@ -3719,6 +3723,7 @@ class StreamsController(CoreController):
                 ),
                 self.logger,
                 window=True,
+                idle_timeout=LIVE_SOURCE_IDLE_TIMEOUT,
             )
             self._live_source_streams.add(url_player_id, key, live)
             live.start(

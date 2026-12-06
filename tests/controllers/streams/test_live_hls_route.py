@@ -12,10 +12,14 @@ from aiohttp.test_utils import make_mocked_request
 from music_assistant_models.enums import ContentType, CrossfadeMode, MediaType, PlayerFeature
 from music_assistant_models.player import PlayerMedia
 
+from music_assistant.controllers.streams import live_hls_stream
 from music_assistant.controllers.streams.constants import PacingProfile
 from music_assistant.controllers.streams.controller import AudioSourceStream, StreamsController
 from music_assistant.controllers.streams.kept_streams import KeptStreamKey, KeptStreams
-from music_assistant.controllers.streams.live_hls_stream import LiveHlsStream
+from music_assistant.controllers.streams.live_hls_stream import (
+    LIVE_SOURCE_IDLE_TIMEOUT,
+    LiveHlsStream,
+)
 from music_assistant.models.media_capabilities import AudioSourceMixin, AudioSourceRefusedError
 from music_assistant.models.player_protocol import Delivery, PlayableFormat
 from music_assistant.providers.bluesound.player import BluesoundPlayer
@@ -28,6 +32,7 @@ from tests.controllers.streams.route_rig import (
     QUEUE_ID,
     SESSION_ID,
     Download,
+    ManualMonotonicTime,
     SingleItemRig,
     answered_body,
     decode_fmp4,
@@ -541,6 +546,92 @@ async def test_releasing_the_live_source_streams_of_a_player_releases_its_source
     assert rig.ctrl._live_source_streams.get(PLAYER_ID, key) is None
     with pytest.raises(web.HTTPNotFound):
         await _fetch_source(rig, "2.m4s")
+
+
+async def test_a_live_source_nobody_asks_for_is_released_after_its_own_idle_timeout(
+    live_rig: _LiveRig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A speaker stopped from its own app asks for nothing more, and lets the source go."""
+    rig = live_rig
+    clock = ManualMonotonicTime()
+    monkeypatch.setattr(live_hls_stream, "time", clock)
+    stream_session_id = "source-stream"
+    session = MagicMock(
+        playback_session_id=SOURCE_SESSION_ID,
+        stream_session_id=stream_session_id,
+        player_id=SOURCE_PLAYER_ID,
+        source_id="line_in",
+    )
+    rig.ctrl.mass.players.get_audio_source_session.return_value = session
+    rig.ctrl._resolve_audio_source_request.return_value = (session, rig.rig.player, MagicMock())
+    rig.ctrl._audio_source_formats = AsyncMock(return_value=(PCM_16, FLAC_16))
+    rig.rig.player.live_stream_head_start.return_value = 0
+    provider = MagicMock(on_source_unselected=AsyncMock())
+    drained = asyncio.Event()
+    more = asyncio.Event()
+
+    async def _source(**kwargs: Any) -> AsyncGenerator[bytes]:
+        # a live source runs on until it is stopped, here with the audio the test lets through
+        while True:
+            async for chunk in rig.rig.buffer.get_stream(
+                output_format=kwargs["pcm_format"], seek_position_ms=0, exact_seek=True
+            ):
+                yield chunk
+            drained.set()
+            await more.wait()
+            more.clear()
+
+    rig.ctrl.audio.get_audio_source_stream = MagicMock(side_effect=_source)
+    rig.ctrl._open_audio_source_stream = AsyncMock(
+        return_value=AudioSourceStream(
+            rig.ctrl, session, provider, MagicMock(), SOURCE_SESSION_ID, stream_session_id
+        )
+    )
+    request = _part_request(
+        "source", "index.m3u8", session_id=SOURCE_SESSION_ID, source_player_id=SOURCE_PLAYER_ID
+    )
+    await StreamsController.serve_audio_source_stream(rig.ctrl, request)
+    live = rig.ctrl._live_source_streams.get(
+        PLAYER_ID, KeptStreamKey(SOURCE_SESSION_ID, SOURCE_PLAYER_ID, "line_in", 0)
+    )
+    assert live is not None
+    assert live._task is not None
+    async with asyncio.timeout(10):
+        await drained.wait()
+    assert not live._task.done()
+
+    clock.now += LIVE_SOURCE_IDLE_TIMEOUT
+    more.set()
+    await asyncio.wait({live._task}, timeout=2)
+
+    assert live._task.done()
+    provider.on_source_unselected.assert_awaited_once_with(
+        "line_in", SOURCE_PLAYER_ID, stream_session_id
+    )
+
+
+@pytest.mark.parametrize("media_type", [MediaType.RADIO, MediaType.TRACK])
+async def test_a_station_or_track_runs_on_without_a_request_past_the_live_source_timeout(
+    live_rig: _LiveRig, monkeypatch: pytest.MonkeyPatch, media_type: MediaType
+) -> None:
+    """A paused player asks for nothing: its queue stops it at its pause timeout."""
+    rig = live_rig
+    clock = ManualMonotonicTime()
+    monkeypatch.setattr(live_hls_stream, "time", clock)
+    monkeypatch.setattr(live_hls_stream, "_CHECK_INTERVAL", 0.01)
+    rig.rig.queue_item.media_item = MagicMock(media_type=media_type)
+    streamdetails = rig.rig.queue_item.streamdetails
+    assert streamdetails is not None
+    streamdetails.allow_seek = False
+
+    answered_body(await _fetch_item(rig, "index.m3u8"))
+    live = rig.live(KeptStreamKey(SESSION_ID, QUEUE_ID, ITEM_ID, 0))
+    assert live._task is not None
+    clock.now += LIVE_SOURCE_IDLE_TIMEOUT + 1
+    await asyncio.wait({live._task}, timeout=0.2)
+
+    assert not live._task.done()
+    assert live.wanted()
 
 
 async def test_the_first_request_settles_whether_an_item_goes_out_with_its_length(
