@@ -197,12 +197,12 @@ async def test_a_track_goes_out_as_hls_where_the_player_takes_its_codec_as_hls()
     rig = await _hls_rig()
 
     assert rig.ctrl.item_delivery(rig.player, rig.queue_item, ContentType.FLAC) == Delivery.HLS
-    assert rig.ctrl._delivery_choice(QUEUE_ID, ITEM_ID) is None
+    assert rig.ctrl._item_delivery.delivery_choice(QUEUE_ID, ITEM_ID) is None
     assert (
         rig.ctrl.item_delivery(rig.player, rig.queue_item, ContentType.FLAC, FLAC_16)
         == Delivery.HLS
     )
-    assert rig.ctrl._delivery_choice(QUEUE_ID, ITEM_ID) == Delivery.HLS
+    assert rig.ctrl._item_delivery.delivery_choice(QUEUE_ID, ITEM_ID) == Delivery.HLS
     assert rig.ctrl.serves_in_parts(rig.player, rig.queue_item)
     assert not rig.ctrl.serves_as_file(rig.player, rig.queue_item, ContentType.FLAC)
     # what comes to light later does not change what the player was handed
@@ -230,7 +230,7 @@ async def test_an_item_without_a_length_to_declare_goes_out_as_a_live_hls_stream
         == Delivery.STREAM
     )
     # live from here on
-    assert rig.ctrl._delivery_choice(QUEUE_ID, ITEM_ID) == Delivery.STREAM
+    assert rig.ctrl._item_delivery.delivery_choice(QUEUE_ID, ITEM_ID) == Delivery.STREAM
     assert not rig.ctrl.serves_in_parts(rig.player, rig.queue_item)
     # the live stream waits for the player while it pauses
     assert rig.ctrl.pauses_in_place(rig.player, rig.queue_item)
@@ -266,7 +266,7 @@ async def test_an_item_that_is_no_hls_stream_with_its_length_settles_nothing(cha
         rig.player.playable_formats = [PlayableFormat(ContentType.FLAC, (44100,), (16,))]
 
     assert rig.ctrl.item_delivery(rig.player, rig.queue_item, ContentType.FLAC) == Delivery.STREAM
-    assert rig.ctrl._delivery_choice(QUEUE_ID, ITEM_ID) is None
+    assert rig.ctrl._item_delivery.delivery_choice(QUEUE_ID, ITEM_ID) is None
     assert not rig.ctrl.pauses_in_place(rig.player, rig.queue_item)
 
 
@@ -296,7 +296,7 @@ async def test_the_url_of_an_hls_item_is_its_playlist() -> None:
     rig.queue_item.duration = None
     assert await rig.ctrl.resolve_stream_url(PLAYER_ID, media) == PLAYLIST_URL
     # the url settles nothing: the first request for the audio does
-    assert rig.ctrl._delivery_choice(QUEUE_ID, ITEM_ID) is None
+    assert rig.ctrl._item_delivery.delivery_choice(QUEUE_ID, ITEM_ID) is None
     # FLAC that the player also takes as a stream goes out as one
     rig.player.playable_formats = [
         PlayableFormat(ContentType.FLAC, (44100,), (16,), (Delivery.HLS, Delivery.STREAM))
@@ -331,7 +331,7 @@ async def test_a_player_fetches_the_playlist_the_init_segment_and_the_segments()
     assert rig.encodes == 1
     rig.ctrl.mass.player_queues.track_loaded_in_buffer.assert_called_once_with(QUEUE_ID, ITEM_ID)
     rig.ctrl._mark_served_to_end.assert_called_once_with(QUEUE_ID, SESSION_ID, ITEM_ID)
-    assert rig.ctrl._delivery_choice(QUEUE_ID, ITEM_ID) == Delivery.HLS
+    assert rig.ctrl._item_delivery.delivery_choice(QUEUE_ID, ITEM_ID) == Delivery.HLS
     # a seek by the queue goes to the player's own seek, as in a file
     assert rig.ctrl.sent_in_parts(QUEUE_ID, ITEM_ID)
     await _release(rig.ctrl)
