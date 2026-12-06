@@ -59,6 +59,9 @@ from aioaudiobookshelf.schema.library import (
     LibraryItemExpandedPodcast as AbsLibraryItemExpandedPodcast,
 )
 from aioaudiobookshelf.schema.library import LibraryMediaType as AbsLibraryMediaType
+from aioaudiobookshelf.schema.media_progress import (
+    MediaProgress,  # noqa: TC002 - used in @use_cache
+)
 from aioaudiobookshelf.schema.playlist import PlaylistExpanded as AbsPlaylistExpanded
 from aioaudiobookshelf.schema.playlist import PlaylistItem as AbsPlaylistItem
 from aioaudiobookshelf.schema.playlist import (
@@ -128,7 +131,7 @@ from music_assistant.constants import (
     PLAYBACK_REPORT_INTERVAL_SECONDS,
     PlaylistPlayableItem,
 )
-from music_assistant.controllers.cache import use_cache
+from music_assistant.controllers.cache import forget_cached, use_cache
 from music_assistant.helpers.datetime import from_utc_timestamp
 from music_assistant.helpers.playlists import move_playlist_block
 from music_assistant.models.music_provider import MusicProvider
@@ -154,6 +157,7 @@ from .constants import (
     CONF_HIDE_EMPTY_PODCASTS,
     CONF_OLD_TOKEN,
     CONF_URL,
+    MEDIA_PROGRESS_CACHE_SECONDS,
     PART_STREAM_CHUNK_SIZE,
     PART_STREAM_HEADERS,
     PART_STREAM_TIMEOUT,
@@ -167,7 +171,6 @@ from .helpers import LibrariesHelper, LibraryHelper, NarratorHelper, ProgressGua
 
 if TYPE_CHECKING:
     from aioaudiobookshelf.schema.events_socket import AuthorRemoved, LibraryItemRemoved
-    from aioaudiobookshelf.schema.media_progress import MediaProgress
     from aioaudiobookshelf.schema.user import User
     from music_assistant_models.provider import ProviderManifest
 
@@ -653,8 +656,7 @@ for more details.
                 )
             return []
         # the user has the progress of all items, one call instead of one per item
-        user = await self._client.get_my_user()
-        progresses = {(x.library_item_id, x.episode_id): x for x in user.media_progress}
+        progresses = {(x.library_item_id, x.episode_id): x for x in await self._media_progress()}
         for item in playlist.items:
             if isinstance(item, AbsPlaylistItemExpandedBook):
                 progress = progresses.get((item.library_item.id_, None))
@@ -897,17 +899,6 @@ for more details.
         await self._client.remove_my_bookmark(item_id=prov_item_id, time=start)
 
     @handle_refresh_token
-    async def _get_abs_expanded_podcast(
-        self, prov_podcast_id: str
-    ) -> AbsLibraryItemExpandedPodcast:
-        abs_podcast = await self._client.get_library_item_podcast(
-            podcast_id=prov_podcast_id, expanded=True
-        )
-        assert isinstance(abs_podcast, AbsLibraryItemExpandedPodcast)
-
-        return abs_podcast
-
-    @handle_refresh_token
     async def get_podcast(self, prov_podcast_id: str) -> Podcast:
         """Get single podcast."""
         abs_podcast = await self._get_abs_expanded_podcast(prov_podcast_id=prov_podcast_id)
@@ -929,10 +920,9 @@ for more details.
         # the user has the progress of all media items
         # so we use a single api call here to obtain possibly many
         # progresses for episodes
-        user = await self._client.get_my_user()
         abs_progresses = {
             x.episode_id: x
-            for x in user.media_progress
+            for x in await self._media_progress()
             if x.episode_id is not None and x.library_item_id == prov_podcast_id
         }
         for abs_episode in abs_podcast.media.episodes:
@@ -1012,17 +1002,6 @@ for more details.
                     yield mass_audiobook
 
     @handle_refresh_token
-    async def _get_abs_expanded_audiobook(
-        self, prov_audiobook_id: str
-    ) -> AbsLibraryItemExpandedBook:
-        abs_audiobook = await self._client.get_library_item_book(
-            book_id=prov_audiobook_id, expanded=True
-        )
-        assert isinstance(abs_audiobook, AbsLibraryItemExpandedBook)
-
-        return abs_audiobook
-
-    @handle_refresh_token
     async def get_audiobook(self, prov_audiobook_id: str) -> Audiobook:
         """
         Get a single audiobook.
@@ -1052,6 +1031,274 @@ for more details.
                 session, item_id=item_id, media_type=media_type
             )
         raise MediaNotFoundError("Stream unknown")
+
+    @handle_refresh_token
+    async def get_resume_position(
+        self, item_id: str, media_type: MediaType
+    ) -> tuple[bool, int, datetime | None]:
+        """Return finished:bool, position_ms: int."""
+        # do not create a session here, as this method is called outside of stream acquisition
+        item_ids = item_id.split(" ")
+        abs_item_id = item_ids[0]
+        episode_id = item_ids[1] if len(item_ids) == 2 else None
+        progress = await self._client.get_my_media_progress(
+            item_id=abs_item_id, episode_id=episode_id
+        )
+        if progress is None:
+            # fallback to internal position
+            raise NotImplementedError
+        # The progress' last_update is in ms epoch
+        timestamp = from_utc_timestamp(progress.last_update / 1000) if progress else None
+        current_time = progress.current_time if progress.current_time is not None else 0.0
+        self.logger.debug(
+            "Acquired resume position %s for %s with item_id %s.",
+            current_time,
+            media_type.value,
+            item_id,
+        )
+        return (
+            progress.is_finished,
+            int(current_time * 1000),
+            timestamp,
+        )
+
+    @handle_refresh_token
+    async def on_played(
+        self,
+        media_type: MediaType,
+        prov_item_id: str,
+        fully_played: bool,
+        position: int,
+        media_item: MediaItemType,
+        is_playing: bool = False,
+    ) -> None:
+        """
+        Update progress in Audiobookshelf.
+
+        In our case media_type may have 3 values:
+            - PODCAST
+            - PODCAST_EPISODE
+            - AUDIOBOOK
+        We ignore PODCAST (function is called on adding a podcast with position=None)
+
+        """
+
+        async def _update_by_session(session_helper: SessionHelper, duration: float) -> bool:
+            now = time.time()
+            time_listened = now - session_helper.last_sync_time
+            if time_listened > PLAYBACK_REPORT_INTERVAL_SECONDS * 2 + 10:
+                # See player_queues controller, we get an update every 30s, and immediately on pause
+                # or play.
+                # We reset after two missed updates, as this indicates a trigger after a longer
+                # absence and should not count into abs' statistics
+                self.logger.debug("Resetting time_listened due to longer absence.")
+                time_listened = 0.0
+            try:
+                await self._client.sync_open_session(
+                    session_id=session_helper.abs_session_id,
+                    parameters=SyncOpenSessionParameters(
+                        current_time=position,
+                        time_listened=time_listened,
+                        duration=duration,
+                    ),
+                )
+                session_helper.last_sync_time = now
+                self.logger.debug("Synced playback session, position %s s.", position)
+                return True
+            except AbsSessionSyncNotFoundError:
+                # only a session gone in abs frees its device, not a replacement opened meanwhile
+                if self.sessions.get(prov_item_id) is session_helper:
+                    del self.sessions[prov_item_id]
+            except AbsSessionSyncError:
+                self.logger.debug(
+                    "Unable to sync session %s, falling back to non-session approach.",
+                    session_helper.abs_session_id,
+                )
+            return False
+
+        if media_type == MediaType.PODCAST_EPISODE:
+            abs_podcast_id, abs_episode_id = prov_item_id.split(" ")
+
+            # guard, see progress guard class docstrings for explanation
+            if not self.progress_guard.guard_ok_mass(
+                item_id=abs_podcast_id, episode_id=abs_episode_id
+            ):
+                return
+            self.progress_guard.add_progress(item_id=abs_podcast_id, episode_id=abs_episode_id)
+
+            if media_item is None or not isinstance(media_item, PodcastEpisode):
+                return
+
+            if fully_played and position < media_item.duration - PLAYBACK_REPORT_INTERVAL_SECONDS:
+                # faulty position update
+                # occurs sometimes, if a player disconnects unexpectedly, or reports
+                # a false position - seen this for MC players, but not for sendspin
+                return
+
+            if position == 0 and not fully_played:
+                # marked unplayed
+                mp = await self._client.get_my_media_progress(
+                    item_id=abs_podcast_id, episode_id=abs_episode_id
+                )
+                if mp is not None:
+                    await self._client.remove_my_media_progress(media_progress_id=mp.id_)
+                    await forget_cached(self._media_progress)
+                    self.logger.debug("Removed media progress of %s.", media_type.value)
+                return
+
+            duration = media_item.duration
+            updated = False
+            if session_helper := self.sessions.get(prov_item_id):
+                updated = await _update_by_session(session_helper=session_helper, duration=duration)
+            # a session sync can't mark the item finished
+            if not updated or fully_played:
+                self.logger.debug(
+                    "Updating media progress of %s, title %s.", media_type.value, media_item.name
+                )
+                await self._client.update_my_media_progress(
+                    item_id=abs_podcast_id,
+                    episode_id=abs_episode_id,
+                    duration_seconds=duration,
+                    progress_seconds=position,
+                    is_finished=fully_played,
+                )
+            await forget_cached(self._media_progress)
+
+        if media_type == MediaType.AUDIOBOOK:
+            # guard, see progress guard class docstrings for explanation
+            if not self.progress_guard.guard_ok_mass(item_id=prov_item_id):
+                return
+            self.progress_guard.add_progress(item_id=prov_item_id)
+
+            if media_item is None or not isinstance(media_item, Audiobook):
+                return
+
+            if fully_played and position < media_item.duration - PLAYBACK_REPORT_INTERVAL_SECONDS:
+                # faulty position update, see above
+                return
+
+            if position == 0 and not fully_played:
+                # marked unplayed
+                mp = await self._client.get_my_media_progress(item_id=prov_item_id)
+                if mp is not None:
+                    await self._client.remove_my_media_progress(media_progress_id=mp.id_)
+                    await forget_cached(self._media_progress)
+                    self.logger.debug("Removed media progress of %s.", media_type.value)
+                return
+
+            duration = media_item.duration
+            updated = False
+            if session_helper := self.sessions.get(prov_item_id):
+                updated = await _update_by_session(session_helper=session_helper, duration=duration)
+            if not updated or fully_played:
+                self.logger.debug(
+                    "Updating %s named %s progress", media_type.value, media_item.name
+                )
+                await self._client.update_my_media_progress(
+                    item_id=prov_item_id,
+                    duration_seconds=duration,
+                    progress_seconds=position,
+                    is_finished=fully_played,
+                )
+            await forget_cached(self._media_progress)
+
+    @handle_refresh_token
+    async def browse(self, path: str) -> Sequence[MediaItemType | ItemMapping | BrowseFolder]:
+        """
+        Browse for audiobookshelf.
+
+        Generates this view:
+        Library_Name_A (Audiobooks)
+            Audiobooks
+                Audiobook_1
+                Audiobook_2
+            Series
+                Series_1 (collection)
+                Series_2 (collection)
+            Collections
+                Collection_1
+                    Audiobook_1
+                    Audiobook_2
+                Collection_2
+                    Audiobook_3
+                    Audiobook_4
+            Authors
+                Author_1 (artist)
+                Author_2 (artist)
+            Narrators
+                Narrator_1 (artist)
+        Library_Name_B (Podcasts)
+            Podcast_1
+            Podcast_2
+        """
+        item_path = path.split("://", 1)[1]
+        if not item_path:
+            return self._browse_root()
+        sub_path = item_path.split("/")
+        lib_key, lib_id = sub_path[0].split(" ")
+        if len(sub_path) == 1:
+            if lib_key == AbsBrowsePaths.LIBRARIES_PODCAST:
+                return self._browse_lib_podcasts(current_path=path)
+            return self._browse_lib_audiobooks(current_path=path)
+        if len(sub_path) == 2:
+            item_key = sub_path[1]
+            match item_key:
+                case AbsBrowsePaths.AUTHORS:
+                    authors = await self._client.get_library_authors(library_id=lib_id)
+                    return await self._browse_artists([x.id_ for x in authors])
+                case AbsBrowsePaths.NARRATORS:
+                    narrators = await self._client.get_library_narrators(library_id=lib_id)
+                    return await self._browse_artists([x.id_ for x in narrators])
+                case AbsBrowsePaths.SERIES:
+                    return await self._browse_series(library_id=lib_id)
+                case AbsBrowsePaths.COLLECTIONS:
+                    return await self._browse_collections(current_path=path, library_id=lib_id)
+                case AbsBrowsePaths.AUDIOBOOKS:
+                    return await self._browse_books(library_id=lib_id)
+                case AbsBrowsePaths.PODCASTS:
+                    return await self._browse_podcasts(library_id=lib_id)
+                case AbsBrowsePaths.PLAYLISTS:
+                    return await self._browse_playlists(library_id=lib_id, browse_path=lib_key)
+        elif len(sub_path) == 3 and sub_path[1] == AbsBrowsePaths.COLLECTIONS:
+            return await self._browse_collection_books(collection_id=sub_path[2])
+        return []
+
+    async def reauthenticate(self) -> None:
+        """Reauthorize the abs session config if refresh token expired."""
+        # some safe guarding should that function be called simultaneously
+        if self.reauthenticate_lock.locked() or time.time() - self.reauthenticate_last < 5:
+            while True:
+                if not self.reauthenticate_lock.locked():
+                    return
+                await asyncio.sleep(0.5)
+        async with self.reauthenticate_lock:
+            await self._client.session_config.authenticate(
+                username=str(self.get_setup_value(CONF_USERNAME)),
+                password=str(self.get_setup_value(CONF_PASSWORD)),
+            )
+            self.reauthenticate_last = time.time()
+
+    @handle_refresh_token
+    async def _get_abs_expanded_podcast(
+        self, prov_podcast_id: str
+    ) -> AbsLibraryItemExpandedPodcast:
+        abs_podcast = await self._client.get_library_item_podcast(
+            podcast_id=prov_podcast_id, expanded=True
+        )
+        assert isinstance(abs_podcast, AbsLibraryItemExpandedPodcast)
+
+        return abs_podcast
+
+    @handle_refresh_token
+    async def _get_abs_expanded_audiobook(
+        self, prov_audiobook_id: str
+    ) -> AbsLibraryItemExpandedBook:
+        abs_audiobook = await self._client.get_library_item_book(
+            book_id=prov_audiobook_id, expanded=True
+        )
+        assert isinstance(abs_audiobook, AbsLibraryItemExpandedBook)
+
+        return abs_audiobook
 
     async def _get_stream_details_session(
         self,
@@ -1215,36 +1462,6 @@ for more details.
                 self.logger.warning("Audiobookshelf interrupted part %s: %s", part_id, err)
         return response
 
-    @handle_refresh_token
-    async def get_resume_position(
-        self, item_id: str, media_type: MediaType
-    ) -> tuple[bool, int, datetime | None]:
-        """Return finished:bool, position_ms: int."""
-        # do not create a session here, as this method is called outside of stream acquisition
-        item_ids = item_id.split(" ")
-        abs_item_id = item_ids[0]
-        episode_id = item_ids[1] if len(item_ids) == 2 else None
-        progress = await self._client.get_my_media_progress(
-            item_id=abs_item_id, episode_id=episode_id
-        )
-        if progress is None:
-            # fallback to internal position
-            raise NotImplementedError
-        # The progress' last_update is in ms epoch
-        timestamp = from_utc_timestamp(progress.last_update / 1000) if progress else None
-        current_time = progress.current_time if progress.current_time is not None else 0.0
-        self.logger.debug(
-            "Acquired resume position %s for %s with item_id %s.",
-            current_time,
-            media_type.value,
-            item_id,
-        )
-        return (
-            progress.is_finished,
-            int(current_time * 1000),
-            timestamp,
-        )
-
     async def _recommendations_iter_shelves(
         self,
         shelves: list[ShelfBook | ShelfPodcast | ShelfAuthors | ShelfEpisode | ShelfSeries],
@@ -1353,203 +1570,6 @@ for more details.
             items_collected = items_by_shelf_id.get(shelf.id_, [])
             items_collected.append(items)
             items_by_shelf_id[shelf.id_] = items_collected
-
-    @handle_refresh_token
-    async def on_played(
-        self,
-        media_type: MediaType,
-        prov_item_id: str,
-        fully_played: bool,
-        position: int,
-        media_item: MediaItemType,
-        is_playing: bool = False,
-    ) -> None:
-        """
-        Update progress in Audiobookshelf.
-
-        In our case media_type may have 3 values:
-            - PODCAST
-            - PODCAST_EPISODE
-            - AUDIOBOOK
-        We ignore PODCAST (function is called on adding a podcast with position=None)
-
-        """
-
-        async def _update_by_session(session_helper: SessionHelper, duration: int) -> bool:
-            now = time.time()
-            time_listened = now - session_helper.last_sync_time
-            if time_listened > PLAYBACK_REPORT_INTERVAL_SECONDS * 2 + 10:
-                # See player_queues controller, we get an update every 30s, and immediately on pause
-                # or play.
-                # We reset after two missed updates, as this indicates a trigger after a longer
-                # absence and should not count into abs' statistics
-                self.logger.debug("Resetting time_listened due to longer absence.")
-                time_listened = 0.0
-            try:
-                await self._client.sync_open_session(
-                    session_id=session_helper.abs_session_id,
-                    parameters=SyncOpenSessionParameters(
-                        current_time=position,
-                        time_listened=time_listened,
-                        duration=duration,
-                    ),
-                )
-                session_helper.last_sync_time = now
-                self.logger.debug("Synced playback session, position %s s.", position)
-                return True
-            except AbsSessionSyncNotFoundError:
-                # only a session gone in abs frees its device, not a replacement opened meanwhile
-                if self.sessions.get(prov_item_id) is session_helper:
-                    del self.sessions[prov_item_id]
-            except AbsSessionSyncError:
-                self.logger.debug(
-                    "Unable to sync session %s, falling back to non-session approach.",
-                    session_helper.abs_session_id,
-                )
-            return False
-
-        if media_type == MediaType.PODCAST_EPISODE:
-            abs_podcast_id, abs_episode_id = prov_item_id.split(" ")
-
-            # guard, see progress guard class docstrings for explanation
-            if not self.progress_guard.guard_ok_mass(
-                item_id=abs_podcast_id, episode_id=abs_episode_id
-            ):
-                return
-            self.progress_guard.add_progress(item_id=abs_podcast_id, episode_id=abs_episode_id)
-
-            if media_item is None or not isinstance(media_item, PodcastEpisode):
-                return
-
-            if fully_played and position < media_item.duration - PLAYBACK_REPORT_INTERVAL_SECONDS:
-                # faulty position update
-                # occurs sometimes, if a player disconnects unexpectedly, or reports
-                # a false position - seen this for MC players, but not for sendspin
-                return
-
-            if position == 0 and not fully_played:
-                # marked unplayed
-                mp = await self._client.get_my_media_progress(
-                    item_id=abs_podcast_id, episode_id=abs_episode_id
-                )
-                if mp is not None:
-                    await self._client.remove_my_media_progress(media_progress_id=mp.id_)
-                    self.logger.debug("Removed media progress of %s.", media_type.value)
-                return
-
-            duration = media_item.duration
-            updated = False
-            if session_helper := self.sessions.get(prov_item_id):
-                updated = await _update_by_session(session_helper=session_helper, duration=duration)
-            # a session sync can't mark the item finished
-            if not updated or fully_played:
-                self.logger.debug(
-                    "Updating media progress of %s, title %s.", media_type.value, media_item.name
-                )
-                await self._client.update_my_media_progress(
-                    item_id=abs_podcast_id,
-                    episode_id=abs_episode_id,
-                    duration_seconds=duration,
-                    progress_seconds=position,
-                    is_finished=fully_played,
-                )
-
-        if media_type == MediaType.AUDIOBOOK:
-            # guard, see progress guard class docstrings for explanation
-            if not self.progress_guard.guard_ok_mass(item_id=prov_item_id):
-                return
-            self.progress_guard.add_progress(item_id=prov_item_id)
-
-            if media_item is None or not isinstance(media_item, Audiobook):
-                return
-
-            if fully_played and position < media_item.duration - PLAYBACK_REPORT_INTERVAL_SECONDS:
-                # faulty position update, see above
-                return
-
-            if position == 0 and not fully_played:
-                # marked unplayed
-                mp = await self._client.get_my_media_progress(item_id=prov_item_id)
-                if mp is not None:
-                    await self._client.remove_my_media_progress(media_progress_id=mp.id_)
-                    self.logger.debug("Removed media progress of %s.", media_type.value)
-                return
-
-            duration = media_item.duration
-            updated = False
-            if session_helper := self.sessions.get(prov_item_id):
-                updated = await _update_by_session(session_helper=session_helper, duration=duration)
-            if not updated or fully_played:
-                self.logger.debug(
-                    "Updating %s named %s progress", media_type.value, media_item.name
-                )
-                await self._client.update_my_media_progress(
-                    item_id=prov_item_id,
-                    duration_seconds=duration,
-                    progress_seconds=position,
-                    is_finished=fully_played,
-                )
-
-    @handle_refresh_token
-    async def browse(self, path: str) -> Sequence[MediaItemType | ItemMapping | BrowseFolder]:
-        """
-        Browse for audiobookshelf.
-
-        Generates this view:
-        Library_Name_A (Audiobooks)
-            Audiobooks
-                Audiobook_1
-                Audiobook_2
-            Series
-                Series_1 (collection)
-                Series_2 (collection)
-            Collections
-                Collection_1
-                    Audiobook_1
-                    Audiobook_2
-                Collection_2
-                    Audiobook_3
-                    Audiobook_4
-            Authors
-                Author_1 (artist)
-                Author_2 (artist)
-            Narrators
-                Narrator_1 (artist)
-        Library_Name_B (Podcasts)
-            Podcast_1
-            Podcast_2
-        """
-        item_path = path.split("://", 1)[1]
-        if not item_path:
-            return self._browse_root()
-        sub_path = item_path.split("/")
-        lib_key, lib_id = sub_path[0].split(" ")
-        if len(sub_path) == 1:
-            if lib_key == AbsBrowsePaths.LIBRARIES_PODCAST:
-                return self._browse_lib_podcasts(current_path=path)
-            return self._browse_lib_audiobooks(current_path=path)
-        if len(sub_path) == 2:
-            item_key = sub_path[1]
-            match item_key:
-                case AbsBrowsePaths.AUTHORS:
-                    authors = await self._client.get_library_authors(library_id=lib_id)
-                    return await self._browse_artists([x.id_ for x in authors])
-                case AbsBrowsePaths.NARRATORS:
-                    narrators = await self._client.get_library_narrators(library_id=lib_id)
-                    return await self._browse_artists([x.id_ for x in narrators])
-                case AbsBrowsePaths.SERIES:
-                    return await self._browse_series(library_id=lib_id)
-                case AbsBrowsePaths.COLLECTIONS:
-                    return await self._browse_collections(current_path=path, library_id=lib_id)
-                case AbsBrowsePaths.AUDIOBOOKS:
-                    return await self._browse_books(library_id=lib_id)
-                case AbsBrowsePaths.PODCASTS:
-                    return await self._browse_podcasts(library_id=lib_id)
-                case AbsBrowsePaths.PLAYLISTS:
-                    return await self._browse_playlists(library_id=lib_id, browse_path=lib_key)
-        elif len(sub_path) == 3 and sub_path[1] == AbsBrowsePaths.COLLECTIONS:
-            return await self._browse_collection_books(collection_id=sub_path[2])
-        return []
 
     def _browse_root(self, append_mediatype_suffix: bool = True) -> Sequence[BrowseFolder]:
         items = []
@@ -1858,6 +1878,7 @@ for more details.
             return
 
         self.logger.debug("Updated progress of item %s via socket.", progress.library_item_id)
+        await forget_cached(self._media_progress)
 
         if progress.episode_id is None:
             await self._update_playlog_book(progress)
@@ -1879,6 +1900,7 @@ for more details.
             await asyncio.sleep(USER_UPDATED_DEBOUNCE_SECONDS)
             user = self._pending_user_update
             self._pending_user_update = None
+            await forget_cached(self._media_progress)
             await self._set_playlog_from_user(user)
 
     async def _socket_abs_playlist_changed(self, abs_playlist: AbsPlaylistExpanded) -> None:
@@ -2001,21 +2023,6 @@ for more details.
 
     async def _socket_abs_refresh_token_expired(self) -> None:
         await self.reauthenticate()
-
-    async def reauthenticate(self) -> None:
-        """Reauthorize the abs session config if refresh token expired."""
-        # some safe guarding should that function be called simultaneously
-        if self.reauthenticate_lock.locked() or time.time() - self.reauthenticate_last < 5:
-            while True:
-                if not self.reauthenticate_lock.locked():
-                    return
-                await asyncio.sleep(0.5)
-        async with self.reauthenticate_lock:
-            await self._client.session_config.authenticate(
-                username=str(self.get_setup_value(CONF_USERNAME)),
-                password=str(self.get_setup_value(CONF_PASSWORD)),
-            )
-            self.reauthenticate_last = time.time()
 
     def _get_all_known_item_ids(self) -> set[str]:
         known_ids = set()
@@ -2165,6 +2172,12 @@ for more details.
                 provider_instance_id=self.instance_id,
                 progress_timestamp=progress.last_update // 1000,
             )
+
+    # the user payload also holds the login tokens, so only the progress is kept
+    @use_cache(MEDIA_PROGRESS_CACHE_SECONDS)
+    async def _media_progress(self) -> list[MediaProgress]:
+        """Return the user's progress of every item."""
+        return (await self._client.get_my_user()).media_progress
 
     # other abs clients report the progress of a playing episode every 15s
     @use_cache(300)

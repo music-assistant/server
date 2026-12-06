@@ -368,20 +368,6 @@ class PhishInProvider(MusicProvider):
             self.logger.error("Failed to get stream details for %s: %s", item_id, err)
             raise ProviderUnavailableError(f"Stream error: {err}") from err
 
-    @use_cache(expiration=86400)  # 24 hours - Current year gets new shows added throughout the year
-    async def _get_years_data(self) -> Any:
-        """Get years data with caching."""
-        return await api_request(self, ENDPOINTS["years"])
-
-    @use_cache(expiration=86400)  # 24 hours - recent shows could update daily
-    async def _get_recent_shows(self) -> Any:
-        """Get recent shows with caching."""
-        return await api_request(
-            self,
-            ENDPOINTS["shows"],
-            params={"per_page": 20, "sort": "date:desc", "audio_status": "complete_or_partial"},
-        )
-
     async def get_library_playlists(self) -> AsyncGenerator[Playlist]:
         """Retrieve library playlists from the provider."""
         try:
@@ -469,6 +455,20 @@ class PhishInProvider(MusicProvider):
             return await self._browse_top_tracks()
 
         return []
+
+    @use_cache(expiration=86400)  # 24 hours - Current year gets new shows added throughout the year
+    async def _get_years_data(self) -> Any:
+        """Get years data with caching."""
+        return await api_request(self, ENDPOINTS["years"])
+
+    @use_cache(expiration=86400)  # 24 hours - recent shows could update daily
+    async def _get_recent_shows(self) -> Any:
+        """Get recent shows with caching."""
+        return await api_request(
+            self,
+            ENDPOINTS["shows"],
+            params={"per_page": 20, "sort": "date:desc", "audio_status": "complete_or_partial"},
+        )
 
     def _browse_root(self, path: str) -> list[BrowseFolder]:
         """Root level browse options."""

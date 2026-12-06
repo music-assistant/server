@@ -17,12 +17,7 @@ from music_assistant.controllers.player_queues.state import PlayerQueueData
 
 # the real server with fake providers, which migrates the stored config at its boot
 from tests.scenarios.conftest import scenario  # noqa: F401
-from tests.scenarios.test_lifecycle import (
-    DEN,
-    PRE_SPLIT_DEN_TV,
-    PRE_SPLIT_WEB_PLAYER,
-    WEB_PLAYER,
-)
+from tests.scenarios.players import DEN, PRE_SPLIT_DEN_TV, PRE_SPLIT_WEB_PLAYER, WEB_PLAYER
 
 if TYPE_CHECKING:
     from tests.scenarios.harness import Scenario

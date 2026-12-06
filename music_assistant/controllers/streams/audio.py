@@ -11,22 +11,19 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
-import re
 import time
 from collections import OrderedDict, deque
-from collections.abc import AsyncGenerator, Awaitable, Callable, Iterable
-from contextlib import aclosing, asynccontextmanager, nullcontext, suppress
+from collections.abc import AsyncGenerator, Callable, Iterable, Iterator, Sequence
+from contextlib import aclosing, nullcontext, suppress
 from dataclasses import dataclass, replace
 from functools import partial
-from typing import TYPE_CHECKING, Any, cast
-from urllib.parse import urljoin, urlparse
+from typing import TYPE_CHECKING, Protocol, cast
 from weakref import WeakValueDictionary
 
 import aiofiles
 import aiofiles.os
 import aiohttp
 import shortuuid
-from aiohttp import ClientConnectorSSLError, ClientResponseError, ClientTimeout
 from music_assistant_models.audio_processing import (
     AudioDSPDetails,
     AudioOutputDetails,
@@ -38,6 +35,9 @@ from music_assistant_models.dsp import (
     DSPConfig,
     DSPFilter,
     DSPState,
+    HighLowPassFilter,
+    HighLowPassMode,
+    HighLowPassSlope,
 )
 from music_assistant_models.enums import (
     ContentType,
@@ -45,7 +45,6 @@ from music_assistant_models.enums import (
     MediaType,
     PlayerFeature,
     PlayerType,
-    ProviderFeature,
     ProviderType,
     SpeakerChannel,
     StreamType,
@@ -56,24 +55,22 @@ from music_assistant_models.errors import (
     InvalidDataError,
     MediaNotFoundError,
     MusicAssistantError,
-    ProviderPermissionDenied,
     ProviderUnavailableError,
     QueueEmpty,
-    RateLimited,
     ResourceTemporarilyUnavailable,
     RetriesExhausted,
 )
 from music_assistant_models.media_items import Album, AudioFormat, Playlist, Track
 from music_assistant_models.player_queue import PlayLogEntry
-from music_assistant_models.streamdetails import MultiPartPath, StreamMetadata
 
 from music_assistant.constants import (
-    CONF_CROSSFADE_DURATION,
+    CONF_CROSSOVER_FREQUENCY,
     CONF_ENTRY_CROSSFADE_DIFFERENT_SAMPLE_RATES,
     CONF_ENTRY_VOLUME_NORMALIZATION_TARGET,
-    CONF_FLOW_MODE_SAMPLE_RATE,
+    CONF_HIGH_PASS_MAIN_SPEAKERS,
     CONF_OUTPUT_CHANNELS,
-    CONF_PLAYER_QUEUES,
+    CONF_SUBWOOFER_LEVEL,
+    CONF_SUBWOOFER_OWN_CROSSOVER,
     CONF_VALUE_DISABLED,
     CONF_VALUE_ENABLED,
     CONF_VOLUME_NORMALIZATION,
@@ -82,16 +79,14 @@ from music_assistant.constants import (
     CONF_VOLUME_NORMALIZATION_RADIO,
     CONF_VOLUME_NORMALIZATION_TARGET,
     CONF_VOLUME_NORMALIZATION_TRACKS,
+    DEFAULT_CROSSOVER_FREQUENCY,
+    DEFAULT_HIGH_PASS_MAIN_SPEAKERS,
+    DEFAULT_SUBWOOFER_LEVEL,
+    DEFAULT_SUBWOOFER_OWN_CROSSOVER,
     DSP_IRS_DIRNAME,
     EXTERNAL_ID_PROVIDER,
-    FLOW_MODE_SAMPLE_RATE_48000,
-    FLOW_MODE_SAMPLE_RATE_96000,
-    FLOW_MODE_SAMPLE_RATE_BIT_PERFECT,
-    FLOW_MODE_SAMPLE_RATE_HIGHEST,
-    FLOW_MODE_SAMPLE_RATE_SMART,
     INTERNAL_PCM_FORMAT,
     MASS_LOGGER_NAME,
-    RADIO_STREAM_READ_TIMEOUT,
     STREAM_STALL_TIMEOUT,
     STREAM_START_TIMEOUT,
     VERBOSE_LOG_LEVEL,
@@ -103,67 +98,77 @@ from music_assistant.controllers.streams.audio_buffer import (
     AudioBuffer,
     AudioNotWanted,
     BufferUser,
+    read_position_ms,
 )
 from music_assistant.controllers.streams.audio_processing import (
     AudioOutputPlan,
     get_normalization_details,
 )
 from music_assistant.controllers.streams.constants import (
-    CACHE_CATEGORY_NO_TRACK_MATCH,
-    CACHE_CATEGORY_RESOLVED_RADIO_URL,
-    CACHE_PROVIDER,
     CONF_ALLOW_CROSSFADE_SAME_ALBUM,
     DEFAULT_VOLUME_NORMALIZATION_MODE,
     HLS_RADIO_INPUT_BURST,
-    HLS_RADIO_LIVE_START_SECONDS,
-    HLS_RADIO_MIN_START_SEGMENTS,
     HLS_RADIO_SEGMENT_RETRIES,
-    ICY_PLACEHOLDER_IMAGE_URLS,
+    LOUDNESS_ESTIMATE_WAIT_SECONDS,
     MIN_VOICE_OVER_DURATION,
-    NO_TRACK_MATCH_EXPIRATION,
+    NEXT_ITEM_LEAD_SECONDS,
     NORMALIZATION_LIMITER_CEILING_DB,
     OUTCOME_ONLY_NORMALIZATION_MODES,
     STREAM_SLOT_MATCH_TIMEOUT,
     STREAM_SLOT_PLAYBACK_WAIT_TIMEOUT,
     STREAM_SLOT_WAIT_TIMEOUT,
-    STREAMDETAILS_INBAND_TITLE_HANDOFF_KEY,
-    STREAMDETAILS_INBAND_TITLE_KEY,
+    STREAMDETAILS_HLS_START_SECONDS_KEY,
+    UNPLAYABLE_TRACK_MATCH_TIMEOUT,
     VOICE_OVER_RAMP,
+    BufferMode,
+    get_standard_crossfade_duration,
+)
+from music_assistant.controllers.streams.errors import RadioStreamRefusedError
+from music_assistant.controllers.streams.item_claims import ItemClaim, ItemClaims
+from music_assistant.controllers.streams.item_gain import (
+    GainStage,
+    ItemGain,
+    ItemGains,
+    corrected_gain,
 )
 from music_assistant.controllers.streams.ogg_handler import get_chained_ogg_stream
+from music_assistant.controllers.streams.radio import RadioStreams
 from music_assistant.controllers.streams.smart_fades import SmartFadesMixer
 from music_assistant.controllers.streams.smart_fades.fades import SmartFade, StandardCrossFade
 from music_assistant.controllers.streams.smart_fades.helpers import SMART_CROSSFADE_DURATION
+from music_assistant.controllers.streams.source_length import (
+    apply_measured_duration,
+    confirmed_source_length,
+    lookup_result,
+    measured_or_reported_length,
+    reported_source_length,
+    take_source_length,
+)
+from music_assistant.controllers.streams.source_selection import SourceSelection
 from music_assistant.controllers.streams.stream_sources import (
     QualityTier,
-    SourceCandidate,
     StreamSourceMode,
-    StreamSourcePolicy,
     below_upgrade_quality,
+    listed_as_unplayable,
     quality_tier,
-    rank_provider_mappings,
-    rank_stream_sources,
     read_stream_source_policy,
 )
-from music_assistant.helpers import ssl as ssl_util
-from music_assistant.helpers.aiohttp_client import encoded_request_url
 from music_assistant.helpers.audio import (
-    HTTP_HEADERS,
-    HTTP_HEADERS_ICY,
     arriving_audio_format,
     audio_source_silence_keepalive,
     build_concat_filelist,
     calculate_content_length,
     decoded_pcm_format,
     get_bit_rate,
+    get_measured_duration,
     get_normalization_mode,
     get_parts_from_position,
     is_grouping_preventing_dsp,
     iter_pcm_slices,
-    parse_extinf_metadata,
     realtime_pcm_pacer,
     resample_pcm_audio,
     resolve_output_player_ids,
+    store_measured_duration,
 )
 from music_assistant.helpers.compare import compare_item_ids
 from music_assistant.helpers.dsp import ComplexFilter, filter_to_ffmpeg_params
@@ -172,6 +177,8 @@ from music_assistant.helpers.ffmpeg import (
     add_input_fflag,
     get_ffmpeg_overlay_stream,
     get_ffmpeg_stream,
+    mask_ffmpeg_log,
+    seeks_by_byte_offset,
 )
 from music_assistant.helpers.mp3 import (
     NO_SEEK_HINTS,
@@ -181,44 +188,40 @@ from music_assistant.helpers.mp3 import (
 )
 from music_assistant.helpers.named_pipe import read_named_pipe
 from music_assistant.helpers.playlists import (
-    HLS_CONTENT_TYPES,
-    PLAYLIST_CONTENT_TYPES,
-    PLAYLIST_READ_TIMEOUT,
-    IsHLSPlaylist,
     PlaylistItem,
-    parse_m3u,
-    parse_playlist_data,
-    read_playlist_body,
 )
 from music_assistant.helpers.process import descriptor_path
 from music_assistant.helpers.provider_access import exact_provider, playback_sources
 from music_assistant.helpers.throttle_retry import RequestPriority, request_priority
 from music_assistant.helpers.util import (
-    clean_stream_title,
-    detect_charset,
-    parse_station_stream_title,
-    parse_title_and_version,
     remove_file,
 )
 from music_assistant.models.media_capabilities import AudioStreamMixin
-from music_assistant.models.music_provider import MusicProvider, ProviderStreamLimitError
+from music_assistant.models.music_provider import (
+    MusicProvider,
+    ProviderPlayingElsewhereError,
+    ProviderStreamLimitError,
+)
 
 if TYPE_CHECKING:
-    from music_assistant_models.media_items import MediaItemType, ProviderMapping
+    from music_assistant_models.media_items import (
+        PlayableMediaItemType,
+        ProviderMapping,
+    )
     from music_assistant_models.player_queue import PlayerQueue
     from music_assistant_models.queue_item import QueueItem
-    from music_assistant_models.streamdetails import StreamDetails
+    from music_assistant_models.streamdetails import StreamDetails, TailOverlap
 
     from music_assistant.controllers.players.audio_sources import AudioSourceSession
-    from music_assistant.controllers.streams.audio_analysis import AudioAnalysisController
+    from music_assistant.controllers.streams.audio_analysis import (
+        AudioAnalysisController,
+        RelatedLoudness,
+    )
+    from music_assistant.controllers.streams.smart_fades.models import CrossfadeTimingInfo
     from music_assistant.mass import MusicAssistant
     from music_assistant.models.player_protocol import PlayerProtocol
     from music_assistant.models.provider import Provider
 
-# ruff: noqa: PLR0915
-
-# Seconds of PCM at the start of a track that are yielded straight to the player,
-# never held back for a crossfade.
 # Minimum overlap worth blending; below this the tail plays out and the boundary
 # is a hard cut. The configured mode picks the fade, this only decides whether a
 # boundary can carry one at all.
@@ -253,20 +256,6 @@ AUDIO_SOURCE_CHUNK_SECONDS = 0.02
 MP3_SEEK_HINTS_CACHE_SIZE = 64
 MP3_SEEK_PROBE_RETRY_SECONDS = 60
 
-# Terminal errors get_icy_radio_stream raises once a single mirror is exhausted; the
-# multi-mirror reader treats these as the signal to fail over to the next URL.
-RADIO_MIRROR_FAILOVER_ERRORS = (
-    MediaNotFoundError,
-    ProviderPermissionDenied,
-    ProviderUnavailableError,
-    RetriesExhausted,
-    InvalidDataError,
-)
-
-HLS_RADIO_PLAYLIST_TIMEOUT = 10
-STREAMDETAILS_HLS_START_SECONDS_KEY = "hls_start_seconds"
-_EXTINF_DURATION = re.compile(r"^#EXTINF:\s*(\d+(?:\.\d+)?)", re.MULTILINE)
-
 # Signed radio urls expire, so a failing station restarts on fresh stream details. Runs
 # shorter than the minimum playtime count toward the limit so its provider is not hammered.
 RADIO_MAX_FAILED_RESTARTS = 3
@@ -277,6 +266,8 @@ RADIO_RESTART_DELAY = 1.0
 SPEAKER_CHANNEL_OUTPUT = {
     SpeakerChannel.FRONT_LEFT: "left",
     SpeakerChannel.FRONT_RIGHT: "right",
+    SpeakerChannel.FRONT_CENTER: "mono",
+    SpeakerChannel.LFE: "mono",
 }
 
 
@@ -295,8 +286,6 @@ class CrossfadeHandover:
     crossfade_mode: CrossfadeMode = CrossfadeMode.DISABLED
     # Offset for the fade_in track's elapsed time calculation, to account for crossfade duration and trim
     elapsed_time_offset: float = 0.0
-    # Normalization mode the intro PCM was baked with, used to pin the next track's body to the same mode
-    normalization_mode: VolumeNormalizationMode | None = None
     # the running mix underneath the continuation: closing an unstarted generator
     # wrapper never runs its finally, so the source needs closing of its own
     source: AsyncGenerator[bytes] | None = None
@@ -315,6 +304,25 @@ class CrossfadeHandover:
             self.source = None
 
 
+class ItemStreamMarks(Protocol):
+    """Takes the two points that divide the stream of a queue item with a fade at either end."""
+
+    def lead_in_ended(self, size: int, position_ms: int) -> None:
+        """
+        Take the point where the fade into the item ends and its own audio goes on.
+
+        :param size: The bytes the stream has yielded up to this point.
+        :param position_ms: The position in the item its own audio goes on from.
+        """
+
+    def source_read_out(self, size: int) -> None:
+        """
+        Take the point from where the stream yields the held tail of the item and its fade out.
+
+        :param size: The bytes the stream has yielded up to this point.
+        """
+
+
 def _snap_supported_rate_up(target: int, supported_sample_rates: list[int]) -> int:
     """Snap target up, falling back to its highest supported divisor or the maximum."""
     if target in supported_sample_rates:
@@ -326,12 +334,22 @@ def _snap_supported_rate_up(target: int, supported_sample_rates: list[int]) -> i
     return max(same_family) if same_family else max(supported_sample_rates)
 
 
-def _snap_supported_rate_down(target: int, supported_sample_rates: list[int]) -> int:
-    """Snap target down to the highest supported rate <= target, falling back to min."""
-    if target in supported_sample_rates:
-        return target
-    lower = [r for r in supported_sample_rates if r < target]
-    return max(lower) if lower else min(supported_sample_rates)
+def _item_sample_rate(player: PlayerProtocol, streamdetails: StreamDetails) -> int:
+    """
+    Return the sample rate a single queue item is read in for a player.
+
+    :param player: The player the item is streamed to.
+    :param streamdetails: The stream details of the item.
+    """
+    supported_sample_rates = [sr for sr, _ in player.get_supported_sample_rates()]
+    # snap-down: pick the highest supported rate <= source. when the source rate
+    # is below every supported rate (e.g. 22 kHz content on a 44.1k-only player),
+    # fall back to the lowest supported rate instead of a hardcoded 48 kHz that
+    # the player may not actually support.
+    return max(
+        (r for r in supported_sample_rates if r <= streamdetails.audio_format.sample_rate),
+        default=min(supported_sample_rates),
+    )
 
 
 async def _continue_mix(head: bytes, mix: AsyncGenerator[bytes]) -> AsyncGenerator[bytes]:
@@ -394,6 +412,130 @@ def tail_hold_target(queue_item: QueueItem, max_bytes: int, frame_size: int) -> 
     return max_bytes // frame_size * frame_size
 
 
+def tail_release_sizes(
+    held_bytes: int, hold_target: int, frame_size: int, max_slice_bytes: int
+) -> Iterator[int]:
+    """
+    Yield the sizes of the slices to release from a held tail, oldest audio first.
+
+    Together they release everything above the hold target in whole frames, so what
+    stays held is exactly the target however the audio came in.
+
+    :param held_bytes: How many bytes are held right now.
+    :param hold_target: How many bytes may stay held (see ``tail_hold_target``).
+    :param frame_size: PCM frame size; ``max_slice_bytes`` must be a multiple of it.
+    :param max_slice_bytes: The largest slice to release at once.
+    """
+    excess = (held_bytes - hold_target) // frame_size * frame_size
+    while excess > 0:
+        slice_size = min(excess, max_slice_bytes)
+        yield slice_size
+        excess -= slice_size
+
+
+def frame_aligned_pcm_size(seconds: float, pcm_format: AudioFormat) -> int:
+    """
+    Return the size in bytes of a duration of PCM audio, rounded down to whole frames.
+
+    :param seconds: The duration.
+    :param pcm_format: The PCM format of the audio.
+    """
+    frame_size = pcm_format.bit_depth // 8 * pcm_format.channels
+    return int(pcm_format.pcm_sample_size * seconds) // frame_size * frame_size
+
+
+def held_tail_seconds(
+    tail_overlap: TailOverlap | None,
+    crossfade_mode: CrossfadeMode,
+    standard_crossfade_duration: float,
+    item_duration: float | None,
+) -> float:
+    """
+    Return how many seconds of an item's tail to hold back for the fade into the next item.
+
+    A declared tail overlap is held exactly; otherwise the window of the crossfade mode,
+    at most half the item. Zero when that is too short to carry a fade.
+
+    :param tail_overlap: The overlap the item declares into the next item, when it is used.
+    :param crossfade_mode: The mode of the fade out of the item.
+    :param standard_crossfade_duration: The configured standard crossfade duration.
+    :param item_duration: The duration of the item, if known.
+    """
+    if tail_overlap is not None:
+        # a declared overlap is held back exactly
+        if tail_overlap.duration < MIN_VOICE_OVER_DURATION:
+            return 0
+        return tail_overlap.duration
+    window: float = (
+        SMART_CROSSFADE_DURATION
+        if crossfade_mode == CrossfadeMode.SMART_CROSSFADE
+        else standard_crossfade_duration
+    )
+    window = min(window, int(item_duration / 2) if item_duration else window)
+    # skip crossfade if buffer would be too small to be meaningful
+    if window < MIN_CROSSFADE_DURATION:
+        return 0
+    return window
+
+
+def min_fade_out_size(crossfade_mode: CrossfadeMode, pcm_format: AudioFormat) -> int:
+    """
+    Return the smallest held tail in bytes that a fade out of an item can be made from.
+
+    :param crossfade_mode: The mode of the fade out of the item.
+    :param pcm_format: The PCM format of the held tail.
+    """
+    return int(
+        pcm_format.pcm_sample_size
+        * (
+            MIN_VOICE_OVER_DURATION
+            if crossfade_mode == CrossfadeMode.VOICE_OVER
+            else MIN_CROSSFADE_DURATION
+        )
+    )
+
+
+def applied_crossfade_mode(smart_fade: SmartFade, requested_mode: CrossfadeMode) -> CrossfadeMode:
+    """
+    Return the crossfade mode a built fade really applies.
+
+    :param smart_fade: The fade the mixer built for the requested mode.
+    :param requested_mode: The mode the fade was built for.
+    """
+    # the mixer degrades to a standard fade when the smart one cannot be planned
+    if isinstance(smart_fade, StandardCrossFade):
+        return CrossfadeMode.STANDARD_CROSSFADE
+    return requested_mode
+
+
+def fade_out_share_size(timing: CrossfadeTimingInfo, pcm_format: AudioFormat) -> int:
+    """
+    Return how many bytes at the start of a mix's output belong to the outgoing track.
+
+    That is its pre-fade part and the overlap; what follows belongs to the incoming track.
+
+    :param timing: The timing of the mix.
+    :param pcm_format: The PCM format of the mix.
+    """
+    return frame_aligned_pcm_size(
+        timing.pre_crossfade_duration + timing.crossfade_duration, pcm_format
+    )
+
+
+def bit_depth_of_source(streamdetails: StreamDetails) -> int:
+    """
+    Return the bit depth that carries all of the audio of a source.
+
+    That is the depth its audio is decoded to, or 16 bit for a lossy source, whatever
+    depth its decoder gives.
+
+    :param streamdetails: Stream details of the source.
+    """
+    if quality_tier(streamdetails.audio_format) in (QualityTier.LOSSY_HIGH, QualityTier.LOSSY_LOW):
+        return 16
+    return decoded_pcm_format(streamdetails).bit_depth
+
+
 async def _incoming_overlap_stream(
     collected: bytes,
     stream: AsyncGenerator[bytes],
@@ -432,15 +574,10 @@ async def _incoming_overlap_stream(
         yield part
 
 
-@dataclass(eq=False)
-class _ItemClaim:
-    """A stream's decision to play a queue item, from before it has read any of the item."""
+class _FlowLog(list[PlayLogEntry]):
+    """The play log of one flow stream, which knows whether that stream still runs."""
 
-    # who claims, for log lines
-    name: str
-    # the playback session the stream is part of, the only one the claim holds the item for
-    session_id: str | None
-    queue_item: QueueItem | None = None
+    running = True
 
 
 class _IncomingFadePrefetcher:
@@ -639,7 +776,7 @@ class _IncomingFadePrefetcher:
             # the target is kept clear of the track's end, so running out here means the
             # source gave up early and the flow stream is better off opening it again
             self._failed = True
-        except Exception as err:
+        except Exception as err:  # noqa: BLE001 - see the comment below
             # the flow stream opens the track itself rather than inheriting a dead stream
             self._failed = True
             self._audio.logger.warning("Failed to prefetch the incoming fade-in: %s", err)
@@ -653,21 +790,6 @@ class _IncomingFadePrefetcher:
                 yield chunks.popleft()
             async for chunk in stream:
                 yield chunk
-
-
-def _segments_for_seconds(durations: list[float], seconds: float) -> int:
-    """
-    Return how many segments from the end of a playlist cover the given seconds.
-
-    :param durations: The durations of the segments of the playlist, oldest first.
-    :param seconds: The seconds to cover, all segments are returned when they cover less.
-    """
-    covered = 0.0
-    for count, duration in enumerate(reversed(durations), start=1):
-        covered += duration
-        if covered >= seconds:
-            return count
-    return len(durations)
 
 
 class _SourceAnalysisTap:
@@ -695,7 +817,7 @@ class _SourceAnalysisTap:
             self._session_key = audio_analysis.start_source_analysis(
                 source_session, stream_session_id, streamdetails, pcm_format
             )
-        except Exception as err:
+        except Exception as err:  # noqa: BLE001 - analysis must never break playback
             self._log_failure(err)
 
     def feed(self, chunk: bytes) -> None:
@@ -704,7 +826,7 @@ class _SourceAnalysisTap:
             return
         try:
             self._audio_analysis.feed_source_analysis(self._session_key, chunk)
-        except Exception as err:
+        except Exception as err:  # noqa: BLE001 - analysis must never break playback
             self._log_failure(err)
             self.stop()
 
@@ -715,7 +837,7 @@ class _SourceAnalysisTap:
             return
         try:
             self._audio_analysis.stop_source_analysis(session_key)
-        except Exception as err:
+        except Exception as err:  # noqa: BLE001 - analysis must never break playback
             self._log_failure(err)
 
     def _log_failure(self, err: Exception) -> None:
@@ -735,15 +857,15 @@ class StreamsAudio:
         """
         self.mass = mass
         self.logger = logging.getLogger(f"{MASS_LOGGER_NAME}.streams.audio")
+        # the gains of the items that play with Automatic normalization on an estimate
+        self.item_gains = ItemGains()
         self._crossfade_handover: dict[str, CrossfadeHandover] = {}
         # queue_id -> (item the fade is being built for, set once its data is stored).
         # The speaker asks for the next item's url before the outgoing stream is done,
         # so without this the handoff is a race the fade loses.
         self._crossfade_pending: dict[str, tuple[str, asyncio.Event]] = {}
-        # the queue items that streams decided to play. An item keeps the source of whichever
-        # buffer it has or gets for as long as it is claimed, also before any of it is read,
-        # in the playback session of the stream that claims it
-        self._item_claims: set[_ItemClaim] = set()
+        self._item_claims = ItemClaims(mass)
+        self._radio = RadioStreams(mass, self.logger)
         self._smart_fades_mixer: SmartFadesMixer | None = None
         # serializes buffer preparation per queue item, so concurrent callers share
         # the single source (and the single capacity reselection) instead of racing
@@ -760,11 +882,7 @@ class StreamsAudio:
         self._stream_details_locks: WeakValueDictionary[tuple[str, str], asyncio.Lock] = (
             WeakValueDictionary()
         )
-        # queue items whose track was searched for a better copy, so it is searched only once
-        # per item; an entry goes with its queue item
-        self._better_copy_searched: WeakValueDictionary[tuple[str, str], QueueItem] = (
-            WeakValueDictionary()
-        )
+        self._source_selection = SourceSelection(mass, self.logger)
 
     def setup(self) -> None:
         """Set up the audio sub-controller (called after all core controllers are created)."""
@@ -817,6 +935,9 @@ class StreamsAudio:
                 excluded_provider_instances,
             )
             queue_item.streamdetails = streamdetails
+            self.mass.streams.audio_analysis.record_related_items(
+                streamdetails, queue_item.media_item
+            )
             return streamdetails
 
     async def get_audio_buffer(
@@ -826,7 +947,7 @@ class StreamsAudio:
         reason: str = "",
         capacity_wait_timeout: float = STREAM_SLOT_PLAYBACK_WAIT_TIMEOUT,
         allow_provider_match: bool = True,
-        stop_paused_queues: bool = True,
+        take_over_slots: bool = True,
         consumer_connected: Callable[[], bool] | None = None,
         user: BufferUser | None = None,
     ) -> AudioBuffer | None:
@@ -835,7 +956,8 @@ class StreamsAudio:
 
         Compatible provider mappings are reselected while the owning provider has no free
         source-stream slot. A source that holds such a slot and that nothing needs is stopped
-        first, and a paused queue holding that slot is stopped to hand it over.
+        first, and another queue holding that slot is made to give it up when it is paused, or
+        when it plays the account for someone other than the owner this playback is for.
         Other AudioErrors propagate as on a direct buffer request.
 
         :param queue_item: Queue item whose source should be buffered.
@@ -844,8 +966,8 @@ class StreamsAudio:
         :param capacity_wait_timeout: Total seconds to spend waiting for source capacity.
         :param allow_provider_match: Whether an on-demand cross-provider match may widen
             the candidates when all are saturated.
-        :param stop_paused_queues: Whether another queue that is paused may be stopped to
-            hand over the slot it holds.
+        :param take_over_slots: Whether another queue may be made to give up the slot it
+            holds, as a paused queue or one playing the account for someone else does.
         :param consumer_connected: Reports whether the consumer this audio is for is still
             connected; once it reports False, no source is opened for it.
         :param user: The party the buffer is for, which uses it from here until it calls
@@ -867,7 +989,7 @@ class StreamsAudio:
                 reason,
                 capacity_wait_timeout,
                 allow_provider_match,
-                stop_paused_queues,
+                take_over_slots,
                 consumer_connected,
                 user,
             )
@@ -904,17 +1026,11 @@ class StreamsAudio:
             gets no audio: its source is not opened.
         :raises ProviderStreamLimitError: If the provider has no free slot within the timeout.
         """
-        get_stream = (
-            self._get_restarting_radio_media_stream
+        media_args = (streamdetails, pcm_format, seek_position, filter_params, chunk_seconds)
+        media_stream = (
+            self._get_restarting_radio_media_stream(*media_args)
             if streamdetails.media_type == MediaType.RADIO
-            else self._get_media_stream
-        )
-        media_stream = get_stream(
-            streamdetails,
-            pcm_format,
-            seek_position,
-            filter_params,
-            chunk_seconds,
+            else self._get_media_stream(*media_args, slot_holder)
         )
         # resolve the exact owning instance (even when flagged unavailable) so the
         # slot is charged to the account that issued the streamdetails
@@ -945,345 +1061,17 @@ class StreamsAudio:
             async for chunk in media_stream:
                 yield chunk
 
-    async def resolve_radio_stream(self, url: str) -> tuple[str, StreamType]:
-        """
-        Resolve a streaming radio URL.
-
-        Unwraps playlists and determines stream type (ICY, HLS, SHOUTCAST, IN_BAND, HTTP).
-
-        :param url: Radio stream URL to resolve
-        """
-        mass = self.mass
-        if cache := await mass.cache.get(
-            key=url, provider=CACHE_PROVIDER, category=CACHE_CATEGORY_RESOLVED_RADIO_URL
-        ):
-            if TYPE_CHECKING:
-                cache = cast("tuple[str, str]", cache)
-            return (cache[0], StreamType(cache[1]))
-
-        stream_type = StreamType.HTTP
-        timeout = ClientTimeout(total=None, connect=10, sock_read=5)
-        playlist_data: bytes | None = None
-        playlist_charset: str | None = None
-
-        try:
-            async with self._connect_radio_stream(
-                url, headers=HTTP_HEADERS_ICY, allow_redirects=True, timeout=timeout
-            ) as resp:
-                headers = resp.headers
-                resp.raise_for_status()
-                if not resp.headers:
-                    raise InvalidDataError("no headers found")
-                # media types are case insensitive, the comparisons below are all lower case
-                content_type = headers.get("content-type", "").lower()
-                # a server declaring HLS settles it: a media playlist is free to carry none
-                # of the tags the parser recognises an HLS playlist by
-                is_hls = any(hls_type in content_type for hls_type in HLS_CONTENT_TYPES)
-                if not is_hls and (
-                    url.endswith((".m3u", ".m3u8", ".pls"))
-                    or ".m3u?" in url
-                    or ".m3u8?" in url
-                    or ".pls?" in url
-                    or any(
-                        playlist_type in content_type for playlist_type in PLAYLIST_CONTENT_TYPES
-                    )
-                ):
-                    # take the playlist from this very response: a separate request would
-                    # go out with another user agent and stricter TLS than the rest of the
-                    # radio paths, so a host could answer it differently
-                    try:
-                        # the probe has no total timeout, so bound the body on its own:
-                        # a server trickling bytes would otherwise stall resolving for hours
-                        async with asyncio.timeout(PLAYLIST_READ_TIMEOUT):
-                            playlist_data = await read_playlist_body(resp.content)
-                    except aiohttp.ClientError as err:
-                        # the endpoint answered as a playlist, so a truncated body is a bad
-                        # playlist - not a reason to fall back to streaming the URL directly
-                        raise InvalidDataError(f"Error while fetching playlist {url}") from err
-                    playlist_charset = resp.charset
-
-            if headers.get("icy-metaint") is not None:
-                stream_type = StreamType.ICY
-            elif is_hls:
-                stream_type = StreamType.HLS
-            elif content_type in ("application/ogg", "audio/ogg"):
-                # Ogg streams (Opus/Vorbis) have in-band metadata via Vorbis comments
-                stream_type = StreamType.IN_BAND
-
-            if playlist_data is not None:
-                try:
-                    substreams = await parse_playlist_data(url, playlist_data, playlist_charset)
-                    if not any(x for x in substreams if x.length):
-                        for line in substreams:
-                            if not line.is_url:
-                                continue
-                            return await self.resolve_radio_stream(line.path)
-                        raise InvalidDataError("No content found in playlist")
-                except IsHLSPlaylist:
-                    stream_type = StreamType.HLS
-
-        except TimeoutError as err:
-            self.logger.warning("Timeout while parsing radio URL %s", url)
-            raise InvalidDataError(f"Timeout connecting to {url}") from err
-
-        except aiohttp.ClientResponseError as err:
-            if err.status == 404:
-                raise MediaNotFoundError(f"Radio stream not found: {url}") from err
-            if err.status == 403:
-                raise InvalidDataError(f"Access denied to radio stream: {url}") from err
-            if err.status >= 500:
-                raise InvalidDataError(
-                    f"Radio stream server error (HTTP {err.status}): {url}"
-                ) from err
-            if err.status == 400:
-                # 400 errors might be from legacy Shoutcast servers
-                return await self._handle_client_error_for_radio_stream(url, err, stream_type)
-            raise InvalidDataError(f"HTTP error {err.status} from {url}") from err
-
-        except aiohttp.ClientError as err:
-            return await self._handle_client_error_for_radio_stream(url, err, stream_type)
-
-        return await self._cache_radio_result(url, stream_type)
-
-    async def get_icy_radio_stream(
-        self, url: str, streamdetails: StreamDetails
-    ) -> AsyncGenerator[bytes]:
-        """
-        Stream radio audio with ICY metadata support, reconnecting on disconnect.
-
-        Requires icy-metaint header support. Stream type should be validated
-        by resolve_radio_stream() before calling this function.
-
-        :param url: Radio stream URL
-        :param streamdetails: StreamDetails to update with metadata
-        """
-        self.logger.debug("Start streaming radio with ICY metadata from url %s", url)
-        timeout = ClientTimeout(total=0, connect=30, sock_read=RADIO_STREAM_READ_TIMEOUT)
-        # Budget for *consecutive* reconnects that delivered no audio. A connection
-        # that actually streamed data resets it, so a healthy long-running stream can
-        # reconnect indefinitely while a dead/looping one bails out instead of spinning.
-        failed_reconnects = 0
-        max_failed_reconnects = 25
-
-        while True:
-            streamed_data = False
-            try:
-                async with self._connect_radio_stream(
-                    url, allow_redirects=True, headers=HTTP_HEADERS_ICY, timeout=timeout
-                ) as resp:
-                    # surface a non-200 (e.g. on reconnect) as a ClientResponseError so the
-                    # terminal/HTTP handling below applies instead of failing on the header
-                    resp.raise_for_status()
-                    meta_int_str = resp.headers.get("icy-metaint")
-                    if not meta_int_str:
-                        raise InvalidDataError(f"No icy-metaint header for radio stream: {url}")
-                    try:
-                        meta_int = int(meta_int_str)
-                    except ValueError as err:
-                        raise InvalidDataError(
-                            f"Invalid icy-metaint value for radio stream: {url}"
-                        ) from err
-                    if meta_int <= 0:
-                        raise InvalidDataError(f"Invalid icy-metaint value for radio stream: {url}")
-                    # readexactly raises IncompleteReadError when the server closes the
-                    # connection mid-frame; that (and the network errors below) drops us
-                    # out to the reconnect handler so a live stream survives the blip.
-                    while True:
-                        chunk = await resp.content.readexactly(meta_int)
-                        streamed_data = True
-                        yield chunk
-                        meta_byte = await resp.content.readexactly(1)
-                        if meta_byte == b"\x00":
-                            continue
-                        meta_length = ord(meta_byte) * 16
-                        meta_data = await resp.content.readexactly(meta_length)
-                        self._parse_icy_metadata(meta_data, streamdetails)
-            except asyncio.CancelledError:
-                self.logger.debug("ICY radio stream cancelled for %s", url)
-                raise
-            except aiohttp.ClientResponseError as err:
-                if err.status == 404:
-                    raise MediaNotFoundError(f"Radio stream not found: {url}") from err
-                if err.status == 403:
-                    raise ProviderPermissionDenied(f"Radio stream access denied: {url}") from err
-                raise ProviderUnavailableError(
-                    f"Radio stream returned HTTP {err.status}: {err}"
-                ) from err
-            except (
-                asyncio.IncompleteReadError,
-                aiohttp.ClientConnectionError,
-                aiohttp.ClientPayloadError,
-                aiohttp.ServerDisconnectedError,
-            ) as err:
-                if streamed_data:
-                    # a healthy session that dropped - reconnect without spending budget
-                    failed_reconnects = 0
-                    self.logger.debug("ICY radio stream dropped, reconnecting: %s", err)
-                else:
-                    failed_reconnects += 1
-                    if failed_reconnects > max_failed_reconnects:
-                        raise RetriesExhausted(
-                            f"ICY radio stream failed after {max_failed_reconnects} "
-                            f"reconnects without data: {err}"
-                        ) from err
-                    self.logger.warning(
-                        "ICY radio stream reconnect produced no data (%d/%d): %s",
-                        failed_reconnects,
-                        max_failed_reconnects,
-                        err,
-                    )
-                await asyncio.sleep(0.5)
-
-    async def get_reconnecting_icy_radio_stream(
-        self, url: str | list[MultiPartPath], streamdetails: StreamDetails
-    ) -> AsyncGenerator[bytes]:
-        """
-        Yield ICY radio audio with metadata, failing over across mirror URLs.
-
-        A single URL is delegated to :meth:`get_icy_radio_stream`, which already reconnects
-        on disconnect. Multiple URLs are treated as interchangeable mirrors and tried in turn;
-        a mirror that delivers audio resets the failover budget, so a healthy mirror keeps
-        streaming while a set of unreachable mirrors raises the last error instead of spinning.
-
-        :param url: One stream URL, or a list of mirror URLs to fail over between.
-        :param streamdetails: StreamDetails to update with metadata.
-        """
-        urls = self._normalize_reconnecting_urls(url)
-        if len(urls) == 1:
-            async for chunk in self.get_icy_radio_stream(urls[0], streamdetails):
-                yield chunk
-            return
-
-        url_index = 0
-        failed_rotations = 0
-        max_failed_rotations = len(urls) * 2
-        last_err: MusicAssistantError | None = None
-        while failed_rotations <= max_failed_rotations:
-            current_url = urls[url_index % len(urls)]
-            url_index += 1
-            delivered_audio = False
-            try:
-                async for chunk in self.get_icy_radio_stream(current_url, streamdetails):
-                    delivered_audio = True
-                    failed_rotations = 0
-                    # release the previous failure while healthy: it pins the full
-                    # exception traceback (with frames) for the lifetime of the stream
-                    last_err = None
-                    yield chunk
-                return
-            except RADIO_MIRROR_FAILOVER_ERRORS as err:
-                last_err = err
-                if not delivered_audio:
-                    failed_rotations += 1
-                self.logger.warning(
-                    "ICY radio mirror %s failed, trying next url (%d/%d): %s",
-                    current_url,
-                    failed_rotations,
-                    max_failed_rotations,
-                    err,
-                )
-        if last_err is not None:
-            raise last_err
-
-    async def get_reconnecting_radio_stream(self, url: str) -> AsyncGenerator[bytes]:
+    def get_reconnecting_radio_stream(self, url: str) -> AsyncGenerator[bytes]:
         """
         Yield continuous radio stream data, automatically reconnecting on disconnect.
 
         :param url: URL of the radio stream.
         """
-        timeout = ClientTimeout(total=None, connect=30, sock_read=RADIO_STREAM_READ_TIMEOUT)
-        # Consecutive reconnects that delivered no audio; any audio resets it.
-        reconnect_count = 0
-        max_reconnects = 1000
-
-        while reconnect_count <= max_reconnects:
-            chunk_count = 0
-            try:
-                async with self._connect_radio_stream(
-                    url, allow_redirects=True, headers=HTTP_HEADERS, timeout=timeout
-                ) as resp:
-                    async for chunk in resp.content.iter_any():
-                        chunk_count += 1
-                        yield chunk
-
-                    # Connection closed normally - reconnect
-                    self.logger.debug(
-                        "Radio stream connection closed after %d chunks, reconnecting... "
-                        "(reconnect #%d)",
-                        chunk_count,
-                        reconnect_count,
-                    )
-                    reconnect_count = 0 if chunk_count else reconnect_count + 1
-                    await asyncio.sleep(0.1)  # Brief delay before reconnect
-
-            except asyncio.CancelledError:
-                self.logger.debug("Radio stream cancelled for %s", url)
-                raise
-            except (
-                aiohttp.ClientConnectionError,
-                aiohttp.ClientPayloadError,
-                aiohttp.ServerDisconnectedError,
-            ) as err:
-                # Transient network errors - retry
-                self.logger.warning("Radio stream error (reconnect #%d): %s", reconnect_count, err)
-                reconnect_count = 0 if chunk_count else reconnect_count + 1
-                if reconnect_count > max_reconnects:
-                    raise RetriesExhausted(
-                        f"Radio stream failed after {max_reconnects} reconnects: {err}"
-                    ) from err
-                await asyncio.sleep(0.5)
-            except aiohttp.ClientResponseError as err:
-                if err.status == 404:
-                    raise MediaNotFoundError(f"Radio stream not found: {url}") from err
-                if err.status == 403:
-                    raise ProviderPermissionDenied(f"Radio stream access denied: {url}") from err
-                # Other HTTP errors (5xx etc) - could be temporary
-                raise ProviderUnavailableError(
-                    f"Radio stream returned HTTP {err.status}: {err}"
-                ) from err
-
-        self.logger.warning("Radio stream reached max reconnects (%d) for %s", max_reconnects, url)
+        return self._radio.get_reconnecting_radio_stream(url)
 
     async def get_hls_substream(self, url: str) -> PlaylistItem:
         """Select the (highest quality) HLS substream for given HLS playlist/URL."""
-        mass = self.mass
-        timeout = ClientTimeout(total=None, connect=30, sock_read=5 * 60)
-        # fetch master playlist and select (best) child playlist
-        # https://datatracker.ietf.org/doc/html/draft-pantos-http-live-streaming-19#section-10
-        async with mass.http_session_no_ssl.get(
-            encoded_request_url(url), allow_redirects=True, headers=HTTP_HEADERS, timeout=timeout
-        ) as resp:
-            resp.raise_for_status()
-            raw_data = await resp.read()
-            encoding = await detect_charset(raw_data, preferred=resp.charset)
-            master_m3u_data = raw_data.decode(encoding, errors="replace")
-            # replaces the current selected url with the actual url if there was a 302 forward
-            if url != str(resp.real_url):
-                url = str(resp.real_url)
-        substreams = parse_m3u(master_m3u_data)
-        # There is a chance that we did not get a master playlist with subplaylists
-        # but just a single master/sub playlist with the actual audio stream(s)
-        # so we need to detect if the playlist child's contain audio streams or
-        # sub-playlists.
-        if any(
-            x
-            for x in substreams
-            if (x.length or x.path.endswith((".mp4", ".aac")))
-            and not x.path.endswith((".m3u", ".m3u8"))
-        ):
-            return PlaylistItem(path=url, key=substreams[0].key)
-        # sort substreams on best quality (highest bandwidth) when available
-        if any(x for x in substreams if x.stream_info):
-            substreams.sort(
-                key=lambda x: int(
-                    x.stream_info.get("BANDWIDTH", "0") if x.stream_info is not None else 0
-                ),
-                reverse=True,
-            )
-        substream = substreams[0]
-        if not urlparse(substream.path).scheme:
-            substream.path = urljoin(url, substream.path)
-        return substream
+        return await self._radio.get_hls_substream(url)
 
     async def get_multi_file_stream(
         self,
@@ -1293,8 +1081,9 @@ class StreamsAudio:
         """
         Return audio stream for a concatenation of multiple files.
 
-        Arguments:
-        seek_position: The position to seek to in seconds
+        :param streamdetails: Stream details whose path is the list of parts to play.
+        :param seek_position: The position to seek to in seconds.
+        :raises InvalidDataError: When the path of the stream details is not a list of parts.
         """
         if not isinstance(streamdetails.path, list):
             raise InvalidDataError("Multi-file streamdetails requires a list of MultiPartPath")
@@ -1375,7 +1164,7 @@ class StreamsAudio:
             raise
         return inputs, tuple(fds)
 
-    def get_player_output_plan(
+    def get_player_output_plan(  # noqa: PLR0915
         self,
         protocol_id: str,
         input_format: AudioFormat,
@@ -1387,6 +1176,7 @@ class StreamsAudio:
         session_id: str | None = None,
         queue_item_id: str | None = None,
         channel: SpeakerChannel | None = None,
+        with_subwoofer: bool = False,
     ) -> AudioOutputPlan:
         """
         Return executable filters and matching output details for a player.
@@ -1403,6 +1193,8 @@ class StreamsAudio:
         :param queue_item_id: Queue item for a single-item output path.
         :param channel: The channel a speaker of the multi-channel player plays, in place
             of the configured output channels.
+        :param with_subwoofer: Whether the subwoofer of that multi-channel player plays along,
+            which takes over the bass of this speaker.
         """
         filter_params: list[str | ComplexFilter] = []
         player = self.mass.players.get_output_protocol(protocol_id)
@@ -1458,7 +1250,7 @@ class StreamsAudio:
         channel_value = (
             SPEAKER_CHANNEL_OUTPUT.get(channel, "stereo")
             if channel is not None
-            else self._get_output_channels(player, protocol_id)
+            else self.get_output_channels(player, protocol_id)
         )
         source_channel = None
         channel_mix = ""
@@ -1484,6 +1276,13 @@ class StreamsAudio:
                 filter_params.append(f"pan=mono|c0={channel_mix}")
             else:
                 filter_params.append(f"pan=stereo|c0={channel_mix}|c1={channel_mix}")
+        splits_bass = channel == SpeakerChannel.LFE or with_subwoofer
+        if splits_bass:
+            filter_params.extend(
+                self._get_crossover_params(
+                    protocol_id, input_format, subwoofer=channel == SpeakerChannel.LFE
+                )
+            )
 
         output_details = AudioOutputDetails(
             player_ids=sorted(destination_player_ids),
@@ -1494,13 +1293,23 @@ class StreamsAudio:
                 output_gain=dsp.output_gain if dsp.enabled else 0.0,
                 preset_id=dsp.preset_id,
             ),
-            # together the speakers of a multi-channel player play every channel
-            source_channel=source_channel if channel is None else None,
+            # together the speakers of a multi-channel player play every channel, so of a
+            # speaker only the mono sum is reported
+            source_channel=(
+                source_channel if channel is None or source_channel == AudioChannel.ALL else None
+            ),
             output_format=output_format,
         )
         output_plan = AudioOutputPlan(
             filter_params=filter_params,
             output_details=output_details,
+            # the crossover is no filter of the user, so it is not listed with those. It
+            # counts for every speaker of the player, also for one it leaves as it is
+            alters_audio=splits_bass
+            and any(
+                self._get_crossover_params(protocol_id, input_format, subwoofer=subwoofer)
+                for subwoofer in (True, False)
+            ),
             input_format=input_format,
             handoff_format=handoff_format,
             dsp_config_id=dsp_config_id,
@@ -1539,47 +1348,64 @@ class StreamsAudio:
         :param content_sample_rate: Sample rate of the internal PCM being encoded.
         :param content_bit_depth: Bit depth of the internal PCM being encoded.
         :param media_type: Media type being streamed.
-        :param source_bit_depth: Bit depth the source itself declares, which is not the
-            same as ``content_bit_depth`` once the internal PCM is widened for processing.
+        :param source_bit_depth: Bit depth of the source (see ``bit_depth_of_source``), which
+            is not the same as ``content_bit_depth`` once the internal PCM is widened for
+            processing.
         """
-        content_type: ContentType = ContentType.try_parse(output_format_str)
-        player_supported_rates = player.get_supported_sample_rates()
-        supported_sample_rates = [sr for sr, _ in player_supported_rates]
-        if content_sample_rate in supported_sample_rates:
-            output_sample_rate = content_sample_rate
-        else:
-            output_sample_rate = max(supported_sample_rates)
-        # only consider bit depths that are actually paired with the chosen sample rate
-        bit_depths_for_rate = [
-            bd for (sr, bd) in player_supported_rates if sr == output_sample_rate
-        ]
-        output_bit_depth = min(content_bit_depth, max(bit_depths_for_rate, default=16))
-
-        if not content_type.is_lossless():
-            # no point in having a higher bit depth for lossy formats
-            output_bit_depth = 16
-            output_sample_rate = min(48000, output_sample_rate)
-        if media_type not in (MediaType.TRACK, MediaType.AUDIO_SOURCE, MediaType.FLOW_STREAM):
-            # content_bit_depth is the internal PCM depth (32 bit float once normalization
-            # or DSP runs), so cap on the source instead: a lossy station or TTS stays
-            # 16 bit while a hi-res radio stream keeps its own depth. Round up to a
-            # container width, which is what the encoders and content length headers assume.
-            source_container_bit_depth = (
-                16 if source_bit_depth <= 16 else 24 if source_bit_depth <= 24 else 32
-            )
-            output_bit_depth = min(output_bit_depth, source_container_bit_depth)
-        if output_format_str == "pcm":
-            content_type = ContentType.from_bit_depth(output_bit_depth)
-
-        output_channels_str = self._get_output_channels(player, player.protocol_id)
-        fmt = AudioFormat(
-            content_type=content_type,
-            sample_rate=output_sample_rate,
-            bit_depth=output_bit_depth,
-            channels=1 if output_channels_str != "stereo" else 2,
+        return self._output_format(
+            output_format_str,
+            player,
+            content_sample_rate,
+            content_bit_depth,
+            media_type,
+            source_bit_depth,
         )
-        fmt.bit_rate = get_bit_rate(fmt)
-        return fmt
+
+    def get_output_channels(self, player: PlayerProtocol | None, protocol_id: str) -> str:
+        """
+        Return the configured output channels for the rendering protocol.
+
+        A protocol that rides on another one (such as a Sendspin bridge on an AirPlay
+        output) plays the value stored on the protocol it rides on; any other protocol
+        plays the value stored on itself (the protocol section of the config UI). Else
+        the value stored on the own protocol of its player (the native section) applies,
+        else stereo.
+
+        :param player: The protocol that renders the audio, if it is attached.
+        :param protocol_id: The id of the protocol that renders the audio.
+        """
+        own = player.player.own_protocol if player and player.player else None
+        fallback = (
+            self.mass.config.get_protocol_value(own.protocol_id, CONF_OUTPUT_CHANNELS, "stereo")
+            if own
+            else "stereo"
+        )
+        source_id = protocol_id
+        if player:
+            source_id = player.underlying_protocol_id or player.protocol_id
+        return self.mass.config.get_protocol_value(source_id, CONF_OUTPUT_CHANNELS, fallback)
+
+    def item_output_format(
+        self, output_codec: ContentType, player: PlayerProtocol, streamdetails: StreamDetails
+    ) -> AudioFormat:
+        """
+        Return the format a single queue item will be streamed to a player in.
+
+        For whoever needs it before the stream of the item is asked for.
+
+        :param output_codec: The codec the item is streamed in.
+        :param player: The player the audio is encoded for.
+        :param streamdetails: The stream details of the item.
+        """
+        return self._output_format(
+            output_codec.value,
+            player,
+            _item_sample_rate(player, streamdetails),
+            # the depth an item is processed in is never below that of its source
+            INTERNAL_PCM_FORMAT.bit_depth,
+            streamdetails.media_type,
+            bit_depth_of_source(streamdetails),
+        )
 
     async def select_pcm_format(
         self,
@@ -1606,15 +1432,7 @@ class StreamsAudio:
         """
         if streamdetails.media_type == MediaType.AUDIO_SOURCE:
             return self._select_audio_source_pcm_format(player, streamdetails)
-        supported_sample_rates = [sr for sr, _ in player.get_supported_sample_rates()]
-        # snap-down: pick the highest supported rate <= source. when the source rate
-        # is below every supported rate (e.g. 22 kHz content on a 44.1k-only player),
-        # fall back to the lowest supported rate instead of a hardcoded 48 kHz that
-        # the player may not actually support.
-        output_sample_rate = max(
-            (r for r in supported_sample_rates if r <= streamdetails.audio_format.sample_rate),
-            default=min(supported_sample_rates),
-        )
+        output_sample_rate = _item_sample_rate(player, streamdetails)
         content_type, bit_depth = self._pick_pcm_bit_depth(
             (player,),
             streamdetails,
@@ -1647,21 +1465,18 @@ class StreamsAudio:
         Select the internal PCM format for a Queue Flow Mode stream.
 
         Used by the gapless flow path that stitches multiple queue items into one
-        continuous PCM stream. The sample rate is driven by the player's
-        ``CONF_FLOW_MODE_SAMPLE_RATE`` setting (smart/bit_perfect/48k/96k/highest)
-        — for the anchored modes it follows the first track's rate, for the fixed
-        modes it snaps to the configured rate. The bit depth follows the first
-        track's source unless audio processing is active (then F32 for headroom),
-        avoiding an unnecessary up-convert to 32-bit when none of the consumers
-        will benefit from it. When the first item is a realtime AudioSource, the
-        flow mode config is ignored and a pure passthrough format is used so the
-        source audio is delivered with minimum overhead and latency.
+        continuous PCM stream, which keeps this format for all its items. The sample
+        rate is the first track's rate, snapped to a rate every player supports.
+        The bit depth follows the first track's source unless audio processing is active
+        (then F32 for headroom), avoiding an unnecessary up-convert to 32-bit when none of
+        the consumers will benefit from it. When the first item is a realtime AudioSource,
+        a pure passthrough format is used so the source audio is delivered with minimum
+        overhead and latency.
 
         :param player: The player the flow stream is being prepared for.
-        :param start_streamdetails: Stream details of the first track in the flow.
-            Required for the anchored modes ('smart' / 'bit_perfect') and for the
-            bit-depth optimization. May be omitted for the fixed-rate modes — when
-            omitted the bit depth defaults to F32.
+        :param start_streamdetails: Stream details of the first track in the flow. When
+            omitted the sample rate is the fallback rate (or the highest supported one)
+            and the bit depth defaults to F32.
         :param crossfade_enabled: Whether the queue will use crossfade transitions.
         :param overlay_active: Whether an audio overlay will be mixed into the stream.
         :param fallback_sample_rate: Preferred rate when the first item format is unknown.
@@ -1689,33 +1504,18 @@ class StreamsAudio:
                 start_streamdetails,
                 supported_sample_rates=supported_sample_rates,
             )
-        flow_mode_conf = cast(
-            "str",
-            player.config.get_value(CONF_FLOW_MODE_SAMPLE_RATE, FLOW_MODE_SAMPLE_RATE_SMART),
-        )
-
-        if flow_mode_conf == FLOW_MODE_SAMPLE_RATE_HIGHEST:
-            output_sample_rate = max(supported_sample_rates)
-        elif flow_mode_conf == FLOW_MODE_SAMPLE_RATE_48000:
-            # for the fixed-rate modes, the user picked a specific bandwidth/quality
-            # ceiling; prefer the highest supported rate <= target
-            output_sample_rate = _snap_supported_rate_down(48000, supported_sample_rates)
-        elif flow_mode_conf == FLOW_MODE_SAMPLE_RATE_96000:
-            output_sample_rate = _snap_supported_rate_down(96000, supported_sample_rates)
-        else:
-            # smart or bit_perfect (default): anchor the flow at the starting track's
-            # sample rate; if the player doesn't natively support it, upsample to the
-            # closest higher supported rate
-            target_rate = (
-                start_streamdetails.audio_format.sample_rate
-                if start_streamdetails
-                else (
-                    fallback_sample_rate
-                    if fallback_sample_rate is not None
-                    else max(supported_sample_rates)
-                )
+        # anchor the flow at the starting track's sample rate; if the player doesn't
+        # natively support it, upsample to the closest higher supported rate
+        target_rate = (
+            start_streamdetails.audio_format.sample_rate
+            if start_streamdetails
+            else (
+                fallback_sample_rate
+                if fallback_sample_rate is not None
+                else max(supported_sample_rates)
             )
-            output_sample_rate = _snap_supported_rate_up(target_rate, supported_sample_rates)
+        )
+        output_sample_rate = _snap_supported_rate_up(target_rate, supported_sample_rates)
 
         content_type, bit_depth = self._pick_pcm_bit_depth(
             players, start_streamdetails, crossfade_enabled, overlay_active
@@ -1779,11 +1579,12 @@ class StreamsAudio:
             else None
         )
         try:
-            async for chunk in self._iter_audio_source_pcm(streamdetails, pcm_format):
-                bytes_received += len(chunk)
-                if analysis_tap is not None:
-                    analysis_tap.feed(chunk)
-                yield chunk
+            async with aclosing(self._iter_audio_source_pcm(streamdetails, pcm_format)) as pcm:
+                async for chunk in pcm:
+                    bytes_received += len(chunk)
+                    if analysis_tap is not None:
+                        analysis_tap.feed(chunk)
+                    yield chunk
         except AudioError as err:
             streamdetails.stream_error = True
             if bytes_received == 0 and not isinstance(err, ProviderStreamLimitError):
@@ -1813,18 +1614,18 @@ class StreamsAudio:
                 analysis_tap.stop()
             streamdetails.seconds_streamed = bytes_received / pcm_format.pcm_sample_size
 
-    async def get_queue_item_stream(  # noqa: C901, PLR0912
+    async def get_queue_item_stream(  # noqa: C901, PLR0912, PLR0915
         self,
         queue_item: QueueItem,
         pcm_format: AudioFormat,
         seek_position: float = 0,
         playback_speed: float = 1.0,
         raise_on_error: bool = True,
-        normalization_override: VolumeNormalizationMode | None = None,
         session_id: str | None = None,
         prepared_buffer: AudioBuffer | None = None,
         exact_seek: bool = False,
         consumer_connected: Callable[[], bool] | None = None,
+        seek_position_ms: int | None = None,
     ) -> AsyncGenerator[bytes]:
         """
         Get the (PCM) audio stream for a single queue item.
@@ -1836,9 +1637,12 @@ class StreamsAudio:
         AudioSource items dispatch to ``get_audio_source_stream`` instead: they
         are realtime and bypass the buffering/normalization/filter machinery.
 
-        :param normalization_override: Force this volume normalization mode instead of
-            re-evaluating it from the (possibly just-updated) loudness measurement. Used by
-            the crossfade path to keep a track's replayed intro and its body on the same mode.
+        :param queue_item: The queue item to stream, with its stream details resolved.
+        :param pcm_format: The PCM format of the output.
+        :param seek_position: The position to start at in seconds.
+        :param playback_speed: The speed to play the item at (1.0 is normal speed).
+        :param raise_on_error: Raise when the item fails to stream, instead of logging it and
+            ending the stream.
         :param session_id: Queue session this stream plays in, which owns processing-detail
             updates.
         :param prepared_buffer: Existing buffer that must be used without opening a new source.
@@ -1846,9 +1650,13 @@ class StreamsAudio:
         :param consumer_connected: Reports whether the consumer of this stream is still
             connected; once it reports False before the source is opened, the stream ends
             without audio and without marking the item.
+        :param seek_position_ms: The position to start at in whole milliseconds, read
+            exactly; takes the place of ``seek_position``.
         """
         streamdetails = queue_item.streamdetails
         assert streamdetails
+        if seek_position_ms is not None:
+            seek_position, exact_seek = seek_position_ms / 1000, True
 
         # streamdetails are cached and reused for retries; reset this before any
         # media-type-specific dispatch so AudioSource failures do not stick.
@@ -1859,71 +1667,72 @@ class StreamsAudio:
             def _mark_item_unavailable() -> None:
                 queue_item.available = False
 
-            async for chunk in self.get_audio_source_stream(
-                streamdetails=streamdetails,
-                pcm_format=pcm_format,
-                raise_on_error=raise_on_error,
-                display_name=queue_item.name,
-                on_no_audio=_mark_item_unavailable,
-            ):
-                yield chunk
+            async with aclosing(
+                self.get_audio_source_stream(
+                    streamdetails=streamdetails,
+                    pcm_format=pcm_format,
+                    raise_on_error=raise_on_error,
+                    display_name=queue_item.name,
+                    on_no_audio=_mark_item_unavailable,
+                )
+            ) as source_pcm:
+                async for chunk in source_pcm:
+                    yield chunk
             return
-        filter_params: list[str] = []
 
         logger = self.logger.getChild("queue_item_stream")
 
         # the item is this stream's from here on, whichever buffer it has or gets: also
         # while the stream waits for the item's lock, for a source slot or for its first read
-        claim = _ItemClaim(
-            f"stream of {queue_item.name}", session_id or self._playback_session(queue_item)
+        claim = ItemClaim(
+            f"stream of {queue_item.name}",
+            session_id or self._item_claims.playback_session(queue_item),
         )
         buffer_user = BufferUser(claim.name)
-        self._claim_item(claim, queue_item)
+        self._item_claims.move_claim(claim, queue_item)
+        # the lookup of the loudness estimate, with the stream details it was started for
+        loudness_estimate: tuple[StreamDetails, asyncio.Task[RelatedLoudness | None]] | None = None
         try:
-            if normalization_override is not None:
-                # crossfade path pins the body to the intro's mode; skip hydration/re-eval that could flip it
-                streamdetails.volume_normalization_mode = normalization_override
-            else:
-                # hydrate loudness from audio analysis (just-in-time, so that a measurement
-                # completed during a previous play is picked up here). A live analyzer run
-                # may have already populated streamdetails.loudness in memory — don't clobber
-                # that, and don't clobber a value set upstream by the music provider.
-                if streamdetails.loudness is None:
-                    if analysis := await self.mass.streams.audio_analysis.get_audio_analysis(
-                        streamdetails.item_id,
-                        streamdetails.provider,
-                        media_type=streamdetails.media_type,
-                        # provider loudness wins; the builtin measurement is the per-field fallback
-                        priority=LOUDNESS_PROVIDER_PRIORITY,
-                    ):
-                        if analysis.loudness_integrated is not None:
-                            streamdetails.loudness = round(analysis.loudness_integrated, 2)
-                        if (
-                            analysis.loudness_album is not None
-                            and streamdetails.loudness_album is None
-                        ):
-                            streamdetails.loudness_album = round(analysis.loudness_album, 2)
+            # hydrate loudness from audio analysis (just-in-time, so that a measurement
+            # completed during a previous play is picked up here). A live analyzer run
+            # may have already populated streamdetails.loudness in memory — don't clobber
+            # that, and don't clobber a value set upstream by the music provider.
+            if streamdetails.loudness is None:
+                if analysis := await self.mass.streams.audio_analysis.get_audio_analysis(
+                    streamdetails.item_id,
+                    streamdetails.provider,
+                    media_type=streamdetails.media_type,
+                    # provider loudness wins; the builtin measurement is the per-field fallback
+                    priority=LOUDNESS_PROVIDER_PRIORITY,
+                ):
+                    if analysis.loudness_integrated is not None:
+                        streamdetails.loudness = round(analysis.loudness_integrated, 2)
+                    if analysis.loudness_album is not None and streamdetails.loudness_album is None:
+                        streamdetails.loudness_album = round(analysis.loudness_album, 2)
 
-                # re-evaluate normalization mode: the background loudness analyzer may have
-                # updated streamdetails.loudness since get_stream_details was called
-                if streamdetails.queue_id:
-                    volume_normalization_enabled = (
-                        self.mass.config.get_effective_player_queue_config_value(
-                            streamdetails.queue_id, CONF_VOLUME_NORMALIZATION, CONF_VALUE_ENABLED
-                        )
-                        != CONF_VALUE_DISABLED
-                    )
-                    streamdetails.volume_normalization_mode = get_normalization_mode(
-                        self._get_volume_normalization_preference(streamdetails),
-                        volume_normalization_enabled,
-                        streamdetails,
-                        self.mass.streams.source_normalizes_audio(streamdetails),
-                    )
+            # re-evaluate normalization mode: the background loudness analyzer may have
+            # updated streamdetails.loudness since get_stream_details was called
+            if streamdetails.queue_id:
+                streamdetails.volume_normalization_mode = self._resolve_normalization_mode(
+                    streamdetails, streamdetails.queue_id
+                )
+            if (
+                streamdetails.volume_normalization_mode == VolumeNormalizationMode.DYNAMIC
+                and self.item_gains.get(streamdetails) is None
+            ):
+                # looked up while the buffer gets ready, so it never delays the first audio
+                loudness_estimate = (
+                    streamdetails,
+                    asyncio.create_task(
+                        self._get_related_loudness(streamdetails, queue_item.media_item)
+                    ),
+                )
 
             # get or create the AudioBuffer (stores raw decoded PCM). This runs before the
             # filters are built because a source-capacity reselection can hand back another
             # provider's streamdetails, which everything below must then work with.
-            seek_position_ms = int(seek_position * 1000)
+            if seek_position_ms is None:
+                seek_position_ms = int(seek_position * 1000)
             audio_buffer: AudioBuffer | None
             try:
                 if prepared_buffer is not None:
@@ -1962,55 +1771,9 @@ class StreamsAudio:
                 return
             streamdetails = queue_item.streamdetails
             assert streamdetails  # for type checking
-            if normalization_override is not None:
-                # a capacity reselection hands back freshly resolved details, so the
-                # crossfade's intro/body normalization pin must be re-applied to them
-                streamdetails.volume_normalization_mode = normalization_override
-
-            # handle volume normalization
-            gain_correct: float | None = None
-            if streamdetails.volume_normalization_mode == VolumeNormalizationMode.DYNAMIC:
-                filter_rule = (
-                    f"loudnorm=I={streamdetails.target_loudness}"
-                    ":TP=-2.0:LRA=10.0:offset=0.0:print_format=json"
-                )
-                filter_params.append(filter_rule)
-            elif streamdetails.volume_normalization_mode == VolumeNormalizationMode.FIXED_GAIN:
-                config_key = (
-                    CONF_VOLUME_NORMALIZATION_FIXED_GAIN_TRACKS
-                    if streamdetails.media_type == MediaType.TRACK
-                    else CONF_VOLUME_NORMALIZATION_FIXED_GAIN_RADIO
-                )
-                gain_value = self.mass.streams.get_config_value(config_key, return_type=float)
-                gain_correct = round(gain_value, 2)
-                filter_params.append(f"volume={gain_correct}dB")
-            elif (
-                streamdetails.volume_normalization_mode == VolumeNormalizationMode.MEASUREMENT_ONLY
-            ):
-                target_loudness = (
-                    float(streamdetails.target_loudness)
-                    if streamdetails.target_loudness is not None
-                    else 0.0
-                )
-                if streamdetails.prefer_album_loudness and streamdetails.loudness_album is not None:
-                    gain_correct = target_loudness - float(streamdetails.loudness_album)
-                elif streamdetails.loudness is not None:
-                    gain_correct = target_loudness - float(streamdetails.loudness)
-                else:
-                    gain_correct = 0.0
-                gain_correct = round(gain_correct, 2)
-                filter_params.append(f"volume={gain_correct}dB")
-            streamdetails.volume_normalization_gain_correct = gain_correct
-            # a positive gain can push peaks past full scale; a player's DSP chain owns its limiting
-            if (
-                gain_correct is not None
-                and gain_correct > 0
-                and not self._is_dsp_active_for_queue(streamdetails.queue_id)
-            ):
-                filter_params.append(
-                    f"alimiter=limit={NORMALIZATION_LIMITER_CEILING_DB}dB"
-                    ":level=false:asc=true:latency=true"
-                )
+            filter_params, gain_stage, gain_correct = await self._prepare_volume_normalization(
+                queue_item, streamdetails, audio_buffer, seek_position_ms, loudness_estimate
+            )
 
             # handle playback speed
             if playback_speed != 1.0:
@@ -2057,6 +1820,7 @@ class StreamsAudio:
                 seek_position_ms=seek_position_ms,
                 filter_params=filter_params or None,
                 exact_seek=exact_seek,
+                gain_stage=gain_stage,
             )
 
             first_chunk_received = False
@@ -2094,7 +1858,7 @@ class StreamsAudio:
                         not next_buffer_triggered
                         and streamdetails.duration
                         and (bytes_received / pcm_format.pcm_sample_size + seek_position)
-                        >= streamdetails.duration - 60
+                        >= streamdetails.duration - NEXT_ITEM_LEAD_SECONDS
                         and (
                             next_item := self.mass.player_queues.get_next_item(
                                 queue_item.queue_id, queue_item.queue_item_id
@@ -2113,7 +1877,9 @@ class StreamsAudio:
             except AudioError as err:
                 streamdetails.stream_error = True
                 # revoke availability when the stream never produced any audio
-                if bytes_received == 0 and not isinstance(err, ProviderStreamLimitError):
+                if bytes_received == 0 and not isinstance(
+                    err, ProviderStreamLimitError | RadioStreamRefusedError
+                ):
                     queue_item.available = False
                 # the source failed, as opposed to the reading of the audio it delivered
                 if audio_buffer.has_error and not isinstance(err, ProviderStreamLimitError):
@@ -2155,10 +1921,12 @@ class StreamsAudio:
                 # this reader leave when the stream ends
                 await media_stream_gen.aclose()
         finally:
-            self._claim_item(claim, None)
+            if loudness_estimate is not None and not loudness_estimate[1].done():
+                loudness_estimate[1].cancel()
+            self._item_claims.move_claim(claim, None)
             buffer_user.release()
 
-    async def get_queue_item_stream_with_smartfade(  # noqa: C901, PLR0912
+    async def get_queue_item_stream_with_smartfade(  # noqa: C901, PLR0912, PLR0915
         self,
         player: PlayerProtocol,
         queue_item: QueueItem,
@@ -2167,6 +1935,9 @@ class StreamsAudio:
         standard_crossfade_duration: int = 10,
         session_id: str | None = None,
         consumer_connected: Callable[[], bool] | None = None,
+        start_ms: int | None = None,
+        marks: ItemStreamMarks | None = None,
+        player_id: str | None = None,
     ) -> AsyncGenerator[bytes]:
         """
         Return one queue item with a crossfade into the next item.
@@ -2182,6 +1953,14 @@ class StreamsAudio:
         :param consumer_connected: Reports whether the consumer of this stream is still
             connected; once it reports False, no source is opened for the item and no
             fade into the next item is prepared.
+        :param start_ms: The position in the item to go on from, for a stream that takes
+            over where another stream of the item was left: it plays no fade into the
+            item, reports none and stores no duration.
+        :param marks: Takes the points where the fade into the item ends and where the
+            held tail of the item starts.
+        :param player_id: The id the stream was asked for under. The fade into the next item
+            is made for the player that renders under that id by then, such as the new
+            leader of a group.
         """
         queue = self.mass.player_queues.get(queue_item.queue_id)
         if not queue:
@@ -2192,9 +1971,14 @@ class StreamsAudio:
         # Popped only when it is this item's: the mix continuation is a one-shot
         # generator, so a duplicate prefetch of the same url must not consume its
         # twin's audio - while a request for another item must not steal (and
-        # close) a boundary that still belongs to the item after it.
-        handover = await self._claim_crossfade_handover(queue, queue_item, session_id)
-        if handover is None and not streamdetails.seek_position:
+        # close) a boundary that still belongs to the item after it. A stream that
+        # goes on mid-item leaves it to the stream of the item's start.
+        handover = (
+            None
+            if start_ms is not None
+            else await self._claim_crossfade_handover(queue, queue_item, session_id)
+        )
+        if handover is None and start_ms is None and not streamdetails.seek_position:
             # the outgoing stream may still be building this item's fade. A seek
             # discards the fade below either way, and waiting for one would only
             # hold the response open on audio that is about to be thrown away.
@@ -2230,15 +2014,16 @@ class StreamsAudio:
         )
         # report the fade this item was actually faded into; the fade leaving it is
         # only known once the next item's overlap has been selected further down
-        self._report_crossfade_mode(
-            queue.queue_id,
-            queue_item,
-            pcm_format,
-            handover.crossfade_mode if handover else CrossfadeMode.DISABLED,
-            session_id,
-            # only radio carries an overlay outside flow mode, and radio never takes this path
-            overlay_enabled=False,
-        )
+        if start_ms is None:
+            self._report_crossfade_mode(
+                queue.queue_id,
+                queue_item,
+                pcm_format,
+                handover.crossfade_mode if handover else CrossfadeMode.DISABLED,
+                session_id,
+                # only radio carries an overlay outside flow mode, and radio never takes this path
+                overlay_enabled=False,
+            )
 
         # Passes chunks straight through until the source has delivered the whole
         # item (the hold target is zero until buffer EOF); from that moment it
@@ -2253,33 +2038,14 @@ class StreamsAudio:
         crossfade_buffer_duration: float
         if crossfade_mode == CrossfadeMode.DISABLED:
             crossfade_buffer_duration = 0
-        elif tail_overlap is not None:
-            # a declared overlap is held back exactly
-            crossfade_buffer_duration = tail_overlap.duration
-            if crossfade_buffer_duration < MIN_VOICE_OVER_DURATION:
-                crossfade_buffer_duration = 0
         else:
-            crossfade_buffer_duration = (
-                SMART_CROSSFADE_DURATION
-                if crossfade_mode == CrossfadeMode.SMART_CROSSFADE
-                else standard_crossfade_duration
+            crossfade_buffer_duration = held_tail_seconds(
+                tail_overlap, crossfade_mode, standard_crossfade_duration, streamdetails.duration
             )
-            crossfade_buffer_duration = min(
-                crossfade_buffer_duration,
-                int(streamdetails.duration / 2)
-                if streamdetails.duration
-                else crossfade_buffer_duration,
-            )
-            # skip crossfade if buffer would be too small to be meaningful
-            if crossfade_buffer_duration < MIN_CROSSFADE_DURATION:
-                crossfade_buffer_duration = 0
-        # Ensure crossfade buffer size is aligned to frame boundaries
         # Frame size = bytes_per_sample * channels
         bytes_per_sample = pcm_format.bit_depth // 8
         frame_size = bytes_per_sample * pcm_format.channels
-        crossfade_buffer_size = int(pcm_format.pcm_sample_size * crossfade_buffer_duration)
-        # Round down to nearest frame boundary
-        crossfade_buffer_size = (crossfade_buffer_size // frame_size) * frame_size
+        crossfade_buffer_size = frame_aligned_pcm_size(crossfade_buffer_duration, pcm_format)
         fade_out_data: bytes | None = None
         uncredited_tail_bytes = 0
         # a declared overlap names the item it plays into, so its handoff is claimed
@@ -2293,12 +2059,8 @@ class StreamsAudio:
             claimed_for = tail_overlap.next_queue_item_id
             self._crossfade_pending[queue.queue_id] = (claimed_for, handoff)
 
-        # pin the body to DYNAMIC when the intro was baked DYNAMIC,
-        # else a late measurement flips it and causes a volume jump
-        norm_override: VolumeNormalizationMode | None = None
-        if handover and handover.normalization_mode == VolumeNormalizationMode.DYNAMIC:
-            norm_override = VolumeNormalizationMode.DYNAMIC
-
+        # a crossfade moves the position too, but only a seek of the request resumes the item
+        resumed = handover is None and bool(streamdetails.seek_position)
         exact_buffer_seek = handover is not None
         if handover:
             # reported media-time (TRIM + CF) is decoupled from the raw buffer seek below (X)
@@ -2328,6 +2090,16 @@ class StreamsAudio:
             handover = None
         else:
             discard_position = float(streamdetails.seek_position)
+        if start_ms is not None:
+            discard_position, exact_buffer_seek = start_ms / 1000, True
+        elif marks is not None:
+            # the position the buffer cuts the item's own audio at
+            marks.lead_in_ended(
+                bytes_written,
+                read_position_ms(int(discard_position * 1000), exact_buffer_seek),
+            )
+        # a repeat of this item loads its details again while this pass still streams
+        start_position = streamdetails.seek_position
 
         total_chunks_received = 0
         # the buffer this item plays from, as of its first chunk: a stop detaches it from
@@ -2339,10 +2111,10 @@ class StreamsAudio:
             pcm_format,
             seek_position=discard_position,
             playback_speed=playback_speed,
-            normalization_override=norm_override,
             session_id=session_id,
             exact_seek=exact_buffer_seek,
             consumer_connected=consumer_connected,
+            seek_position_ms=start_ms,
         )
         try:
             async for chunk in item_stream:
@@ -2355,12 +2127,15 @@ class StreamsAudio:
                 if len(tail_window) <= hold_target:
                     await asyncio.sleep(0)
                     continue
-                # yield everything above the window; the slice can run short of a
-                # whole second when the window is small, so credit what is actually
-                # yielded - a nominal full-second credit inflates the play log and
-                # the reported duration
-                while len(tail_window) > hold_target:
-                    pcm_slice = bytes(tail_window[: pcm_format.pcm_sample_size])
+                # yield everything above the window, in whole frames, so the window is
+                # cut at exactly its size however the audio came in; a slice can run
+                # short of a whole second, so credit what is actually yielded - a
+                # nominal full-second credit inflates the play log and the reported
+                # duration
+                for slice_size in tail_release_sizes(
+                    len(tail_window), hold_target, frame_size, pcm_format.pcm_sample_size
+                ):
+                    pcm_slice = bytes(tail_window[:slice_size])
                     yield pcm_slice
                     bytes_written += len(pcm_slice)
                     del tail_window[: len(pcm_slice)]
@@ -2374,6 +2149,8 @@ class StreamsAudio:
                 return
 
             #### HANDLE END OF TRACK
+            if marks is not None:
+                marks.source_read_out(bytes_written)
 
             # get next track for crossfade; without a fade out of this item, the next
             # item's own request loads it
@@ -2387,18 +2164,14 @@ class StreamsAudio:
                     next_queue_item = await self.mass.player_queues.load_next_queue_item(
                         queue.queue_id, queue_item.queue_item_id
                     )
-                    # set index_in_buffer to prevent our next track is overwritten while
-                    # preloading
                     if next_queue_item.streamdetails is None:
                         raise InvalidDataError(
                             f"No streamdetails for next queue item {next_queue_item.queue_item_id}"
                         )
-                    queue.index_in_buffer = self.mass.player_queues.index_by_id(
+                    # prevent our next track from being overwritten while preloading
+                    self.mass.player_queues.fading_into(
                         queue.queue_id, next_queue_item.queue_item_id
                     )
-                    # no audio is asked for when the next item's is in hand already, so
-                    # what left the queue's scope with this move is released here
-                    self.mass.player_queues.release_unneeded_audio(queue.queue_id)
                 except QueueEmpty:
                     # end of queue reached, no next item
                     next_queue_item = None
@@ -2423,14 +2196,7 @@ class StreamsAudio:
         fade_in_playback_speed = 1.0
         # a fade needs enough of the outgoing track to overlap with; a holdback that
         # armed late (or not at all) leaves less than that
-        min_fade_out_size = int(
-            pcm_format.pcm_sample_size
-            * (
-                MIN_VOICE_OVER_DURATION
-                if crossfade_mode == CrossfadeMode.VOICE_OVER
-                else MIN_CROSSFADE_DURATION
-            )
-        )
+        min_fade_out_bytes = min_fade_out_size(crossfade_mode, pcm_format)
         # Claim the handoff the moment the next item is known, before the awaits that
         # size the fade: the speaker can ask for that item's url during them, and a
         # marker registered afterwards would arrive too late to be waited for.
@@ -2446,22 +2212,26 @@ class StreamsAudio:
             )
         try:
             if (
-                len(tail_window) >= min_fade_out_size
+                len(tail_window) >= min_fade_out_bytes
                 and next_queue_item
                 and next_queue_item.streamdetails
             ):
                 fade_in_playback_speed = cast(
                     "float", next_queue_item.extra_attributes.get("playback_speed", 1.0)
                 )
+                # the next item plays on the player that renders by now
+                renderer = (
+                    self.mass.players.get_output_protocol(player_id) if player_id else None
+                ) or player
                 next_pcm = await self.select_pcm_format(
-                    player=player,
+                    player=renderer,
                     streamdetails=next_queue_item.streamdetails,
                     crossfade_enabled=True,
                 )
                 crossfade_allowed = self.crossfade_allowed(
                     queue_item,
                     crossfade_mode=crossfade_mode,
-                    protocol_id=player.protocol_id,
+                    protocol_id=renderer.protocol_id,
                     flow_mode=False,
                     next_queue_item=next_queue_item,
                     sample_rate=pcm_format.sample_rate,
@@ -2506,8 +2276,7 @@ class StreamsAudio:
                 # the remaining buffer is the fade-out tail of the current track
                 fade_out_data = bytes(tail_window)
                 tail_window = bytearray()
-                fade_in_buffer_size = int(pcm_format.pcm_sample_size * fade_in_buffer_duration)
-                fade_in_buffer_size = (fade_in_buffer_size // frame_size) * frame_size
+                fade_in_buffer_size = frame_aligned_pcm_size(fade_in_buffer_duration, pcm_format)
                 # initialized before the try block — the except handler reads it
                 first_part_written = 0
                 try:
@@ -2520,12 +2289,7 @@ class StreamsAudio:
                         fade_out_data=fade_out_data,
                         fade_in_bytes_len=fade_in_buffer_size,
                     )
-                    # the mixer degrades to a standard fade when the smart one cannot be planned
-                    applied_mode = (
-                        CrossfadeMode.STANDARD_CROSSFADE
-                        if isinstance(smart_fade, StandardCrossFade)
-                        else transition_mode
-                    )
+                    applied_mode = applied_crossfade_mode(smart_fade, transition_mode)
                     crossfade_timing = smart_fade.timing_info
                     next_handover = CrossfadeHandover(
                         stream=None,
@@ -2538,7 +2302,6 @@ class StreamsAudio:
                             + crossfade_timing.crossfade_duration
                         )
                         * fade_in_playback_speed,
-                        normalization_mode=next_queue_item.streamdetails.volume_normalization_mode,
                         session_id=session_id,
                     )
 
@@ -2572,14 +2335,7 @@ class StreamsAudio:
 
                     # Split mix output at end-of-overlap: PRE+CF to this stream, POST is
                     # handed over live to the next item's request.
-                    fadeout_share_bytes = int(
-                        (
-                            crossfade_timing.pre_crossfade_duration
-                            + crossfade_timing.crossfade_duration
-                        )
-                        * pcm_format.pcm_sample_size
-                    )
-                    fadeout_share_bytes = (fadeout_share_bytes // frame_size) * frame_size
+                    fadeout_share_bytes = fade_out_share_size(crossfade_timing, pcm_format)
                     fade_in_part = _limited_fade_in()
                     mix_stream = self.smart_fades_mixer.mix(
                         smart_fade,
@@ -2626,12 +2382,6 @@ class StreamsAudio:
                             # may await, or a cleanup landing in that window is
                             # overridden by the publish.
                             raise AudioError("the boundary was cleared during its mix")
-                        # starting the fade-in stream can settle the next item's
-                        # normalization mode: record what the intro was actually
-                        # rendered with, or the pinned body jumps in volume
-                        next_handover.normalization_mode = (
-                            next_queue_item.streamdetails.volume_normalization_mode
-                        )
                         next_handover.stream = _continue_mix(split_leftover, mix_stream)
                         next_handover.source = mix_stream
                         self._crossfade_handover[queue_item.queue_id] = next_handover
@@ -2696,16 +2446,19 @@ class StreamsAudio:
         # an externally aborted source ends in a clean EOF mid-track, so the
         # streamed length must not be written back as the item's duration
         source_buffer = source_buffer or streamdetails.buffer
-        if source_buffer is None or not source_buffer.cancelled:
+        if start_ms is None and (source_buffer is None or not source_buffer.cancelled):
             uncredited_tail_seconds = uncredited_tail_bytes / pcm_format.pcm_sample_size
             # streamdetails.duration is in media-time; seconds_streamed is stream-time
             # (post-atempo), so we scale by playback_speed to recover media-time.
-            streamdetails.duration = int(
-                streamdetails.seek_position
-                + (seconds_streamed + uncredited_tail_seconds) * playback_speed
+            written_seconds = (
+                start_position + (seconds_streamed + uncredited_tail_seconds) * playback_speed
             )
-            # propagate accurate duration to queue_item so UI displays it
-            queue_item.duration = streamdetails.duration
+            apply_measured_duration(
+                streamdetails,
+                written_seconds,
+                queue_item=queue_item,
+                resumed=resumed,
+            )
         self.logger.debug(
             "Finished Streaming queue track: %s (%s) on queue %s "
             "- crossfade data prepared for next track: %s",
@@ -2719,38 +2472,28 @@ class StreamsAudio:
             ),
         )
 
-    async def get_queue_flow_stream(  # noqa: C901, PLR0912
+    async def get_queue_flow_stream(  # noqa: C901, PLR0912, PLR0915
         self,
         queue: PlayerQueue,
         start_queue_item: QueueItem,
         pcm_format: AudioFormat,
         session_id: str | None = None,
-        protocol_player: PlayerProtocol | None = None,
         consumer_connected: Callable[[], bool] | None = None,
-        flow_restart: Callable[[StreamDetails], Awaitable[bool]] | None = None,
     ) -> AsyncGenerator[bytes]:
         """
         Get a flow stream of all tracks in the queue as raw PCM audio.
 
-        yields chunks of exactly 1 second of audio in the given pcm_format.
+        Yields audio in the given pcm_format, in chunks of varying size. Every item
+        plays in that format; the stream ends before a radio station or a live source.
 
         :param queue: Queue being streamed.
         :param start_queue_item: First queue item in the flow stream.
         :param pcm_format: Shared PCM format for the complete flow stream.
         :param session_id: Queue session that owns processing-detail updates.
-        :param protocol_player: The protocol actually consuming the flow stream.
-            Must be the same protocol that was used to select ``pcm_format`` so
-            restart decisions are made against the correct supported sample rates
-            and flow mode configuration. Falls back to the protocol that renders for the
-            queue's player when omitted.
         :param consumer_connected: Reports whether the consumer of this stream is still
             connected; once it reports False, the stream ends before its next item and
             does not report the queue completed.
-        :param flow_restart: Returns whether the stream restarts for an item, for a consumer
-            that picks the rate of its flow streams itself (such as a group that serves
-            several players with one stream). It takes the place of the sample rate check.
         """
-        # ruff: noqa: PLR0915
         assert pcm_format.content_type.is_pcm()
         queue_track = None
         last_fadeout_part: bytes = b""
@@ -2792,7 +2535,8 @@ class StreamsAudio:
         # probe the audio. Append to the list published here rather than to whatever the
         # queue currently holds, so the entries of a producer that has since been replaced
         # end up in a list nobody reads instead of interleaving with the live one's.
-        flow_log: list[PlayLogEntry] = []
+        flow_log = _FlowLog()
+        replaced_log = pq_data.flow_mode_stream_log
         pq_data.flow_mode_stream_log = flow_log
         if not start_queue_item:
             # this can happen in some (edge case) race conditions
@@ -2804,14 +2548,7 @@ class StreamsAudio:
             standard_crossfade_duration = 0
         else:
             crossfade_mode = self.mass.streams.get_crossfade_mode(queue)
-            # crossfade duration is a global (queue controller) setting; fallback matches
-            # CONF_ENTRY_CROSSFADE_DURATION's default
-            standard_crossfade_duration = self.mass.config.get_raw_core_config_value(
-                CONF_PLAYER_QUEUES, CONF_CROSSFADE_DURATION, 8
-            )
-        flow_mode_sample_rate_conf, flow_supported_sample_rates = self._flow_restart_context(
-            queue.queue_id, protocol_player
-        )
+            standard_crossfade_duration = get_standard_crossfade_duration(self.mass)
         # note: get_crossfade_mode() already falls back to standard when smart fades aren't
         # available (no analysis provider / minimal buffer), so crossfade_mode is safe to use.
         self.logger.info(
@@ -2831,7 +2568,7 @@ class StreamsAudio:
         queue_exhausted = False
         incoming_prefetcher = _IncomingFadePrefetcher(self, pcm_format, flow_session_id)
         # this stream's claim on the track it selected, which no other stream can take away
-        flow_claim = _ItemClaim(f"flow stream of {queue.display_name}", flow_session_id)
+        flow_claim = ItemClaim(f"flow stream of {queue.display_name}", flow_session_id)
         try:
             while True:
                 # bail out early if a newer producer has taken over this queue,
@@ -2866,23 +2603,9 @@ class StreamsAudio:
                         return
                 # the track is this stream's from here on, whether or not it is prepared
                 # yet, and while the fade into it is still being built
-                self._claim_item(flow_claim, queue_track)
+                self._item_claims.move_claim(flow_claim, queue_track)
 
-                consumer_restarts = (
-                    await flow_restart(queue_track.streamdetails)
-                    if flow_restart is not None
-                    and queue_track.streamdetails is not None
-                    and queue_track is not start_queue_item
-                    else None
-                )
-                if self._flow_stream_needs_restart(
-                    queue_track,
-                    pcm_format,
-                    flow_supported_sample_rates,
-                    flow_mode_sample_rate_conf,
-                    is_first_track=queue_track is start_queue_item,
-                    consumer_restarts=consumer_restarts,
-                ):
+                if self._flow_stream_needs_restart(queue_track):
                     break
 
                 if queue_track.streamdetails is None:
@@ -2901,9 +2624,7 @@ class StreamsAudio:
                     item_crossfade_mode = CrossfadeMode.DISABLED
                 else:
                     item_crossfade_mode = self.mass.streams.get_crossfade_mode(queue)
-                    standard_crossfade_duration = self.mass.config.get_raw_core_config_value(
-                        CONF_PLAYER_QUEUES, CONF_CROSSFADE_DURATION, 8
-                    )
+                    standard_crossfade_duration = get_standard_crossfade_duration(self.mass)
                 # the item before fades into this one as the queue is set; a declared
                 # overlap only concerns this item's own tail, into the item after it
                 incoming_mode = item_crossfade_mode
@@ -2936,34 +2657,18 @@ class StreamsAudio:
                     "float", queue_track.extra_attributes.get("playback_speed", 1.0)
                 )
                 # calculate crossfade buffer size: the ceiling for this item's holdback
-                crossfade_buffer_duration: float
-                if tail_overlap is not None:
-                    # a declared overlap is held back exactly
-                    crossfade_buffer_duration = tail_overlap.duration
-                    if crossfade_buffer_duration < MIN_VOICE_OVER_DURATION:
-                        crossfade_buffer_duration = 0
-                else:
-                    crossfade_buffer_duration = (
-                        SMART_CROSSFADE_DURATION
-                        if item_crossfade_mode == CrossfadeMode.SMART_CROSSFADE
-                        else standard_crossfade_duration
-                    )
-                    crossfade_buffer_duration = min(
-                        crossfade_buffer_duration,
-                        int(queue_track.streamdetails.duration / 2)
-                        if queue_track.streamdetails.duration
-                        else crossfade_buffer_duration,
-                    )
-                    # skip crossfade if buffer would be too small to be meaningful
-                    if crossfade_buffer_duration < MIN_CROSSFADE_DURATION:
-                        crossfade_buffer_duration = 0
-                # Ensure crossfade buffer size is aligned to frame boundaries
+                crossfade_buffer_duration = held_tail_seconds(
+                    tail_overlap,
+                    item_crossfade_mode,
+                    standard_crossfade_duration,
+                    queue_track.streamdetails.duration,
+                )
                 # Frame size = bytes_per_sample * channels
                 bytes_per_sample = pcm_format.bit_depth // 8
                 frame_size = bytes_per_sample * pcm_format.channels
-                crossfade_buffer_size = int(pcm_format.pcm_sample_size * crossfade_buffer_duration)
-                # Round down to nearest frame boundary
-                crossfade_buffer_size = (crossfade_buffer_size // frame_size) * frame_size
+                crossfade_buffer_size = frame_aligned_pcm_size(
+                    crossfade_buffer_duration, pcm_format
+                )
 
                 # raw_seek_position feeds the PCM buffer; streamdetails.seek_position
                 # (overwritten below) only drives reported elapsed time.
@@ -3036,14 +2741,10 @@ class StreamsAudio:
                         incoming_audio_buffer = cast(
                             "AudioBuffer", queue_track.streamdetails.buffer
                         )
-                        incoming_crossfade_size = int(
-                            pcm_format.pcm_sample_size * incoming_duration
+                        incoming_crossfade_size = frame_aligned_pcm_size(
+                            incoming_duration, pcm_format
                         )
-                        incoming_crossfade_size = (
-                            incoming_crossfade_size // frame_size
-                        ) * frame_size
                         collect_resident = incoming_audio_buffer.duration_available
-                        applied_mode = transition_mode
                         build_started = asyncio.get_event_loop().time()
                         crossfade_smart_fade = await self.smart_fades_mixer.build(
                             fade_in_streamdetails=queue_track.streamdetails,
@@ -3056,10 +2757,8 @@ class StreamsAudio:
                         )
                         build_seconds = asyncio.get_event_loop().time() - build_started
                         timing_info = crossfade_smart_fade.timing_info
+                        applied_mode = applied_crossfade_mode(crossfade_smart_fade, transition_mode)
                         if isinstance(crossfade_smart_fade, StandardCrossFade):
-                            # the mixer degrades to a standard fade when the smart one
-                            # cannot be planned, so that is what will really be applied
-                            applied_mode = CrossfadeMode.STANDARD_CROSSFADE
                             # A standard fade blends its overlap and passes everything after it
                             # through untouched, so only the overlap has to be in hand before
                             # the transition can start. Holding back the rest buys nothing and
@@ -3068,10 +2767,9 @@ class StreamsAudio:
                             blended_seconds = (
                                 timing_info.fadein_trimmed_duration + timing_info.crossfade_duration
                             )
-                            blended_size = int(pcm_format.pcm_sample_size * blended_seconds)
                             incoming_crossfade_size = min(
                                 incoming_crossfade_size,
-                                (blended_size // frame_size) * frame_size,
+                                frame_aligned_pcm_size(blended_seconds, pcm_format),
                             )
                         queue_track.streamdetails.seek_position = (
                             raw_seek_position
@@ -3218,12 +2916,7 @@ class StreamsAudio:
                             # for the whole (source-paced) duration of the blend. The
                             # pre-counted tail makes way for that live credit.
                             fadeout_timing = crossfade_smart_fade.timing_info
-                            fadeout_share_seconds = (
-                                fadeout_timing.pre_crossfade_duration
-                                + fadeout_timing.crossfade_duration
-                            )
-                            fadeout_share = int(fadeout_share_seconds * pcm_sample_size)
-                            fadeout_share = (fadeout_share // frame_size) * frame_size
+                            fadeout_share = fade_out_share_size(fadeout_timing, pcm_format)
                             assert last_play_log_entry.seconds_streamed is not None
                             last_play_log_entry.seconds_streamed -= (
                                 len(last_fadeout_part) / pcm_sample_size
@@ -3333,13 +3026,15 @@ class StreamsAudio:
                             last_queue_track = None
                             crossfade_buffer = bytearray()
 
-                        # yield everything above the current holdback window; the
-                        # slice can run short of a whole second when the window is
-                        # small, so credit what is actually yielded - a nominal
-                        # full-second credit inflates the play log and pins the
-                        # queue's position mapping to the wrong track
-                        while len(crossfade_buffer) > hold_target:
-                            pcm_slice = bytes(crossfade_buffer[:pcm_sample_size])
+                        # yield everything above the current holdback window, in whole
+                        # frames, so the window is cut at exactly its size; the slice
+                        # can run short of a whole second, so credit what is actually
+                        # yielded - a nominal full-second credit inflates the play log
+                        # and pins the queue's position mapping to the wrong track
+                        for slice_size in tail_release_sizes(
+                            len(crossfade_buffer), hold_target, frame_size, pcm_sample_size
+                        ):
+                            pcm_slice = bytes(crossfade_buffer[:slice_size])
                             yield pcm_slice
                             bytes_written += len(pcm_slice)
                             del crossfade_buffer[: len(pcm_slice)]
@@ -3405,15 +3100,8 @@ class StreamsAudio:
                     last_fadeout_part = b""
                 # a fade needs enough of the outgoing track to overlap with; a holdback that
                 # armed late (or not at all) leaves less than that
-                min_fade_out_size = int(
-                    pcm_sample_size
-                    * (
-                        MIN_VOICE_OVER_DURATION
-                        if item_crossfade_mode == CrossfadeMode.VOICE_OVER
-                        else MIN_CROSSFADE_DURATION
-                    )
-                )
-                if len(crossfade_buffer) >= min_fade_out_size and self.crossfade_allowed(
+                min_fade_out_bytes = min_fade_out_size(item_crossfade_mode, pcm_format)
+                if len(crossfade_buffer) >= min_fade_out_bytes and self.crossfade_allowed(
                     queue_track,
                     crossfade_mode=item_crossfade_mode,
                     flow_mode=True,
@@ -3454,13 +3142,17 @@ class StreamsAudio:
                     # streamdetails.duration is in media-time; seconds_streamed is stream-time
                     # (post-atempo), so we scale by the track's playback_speed to recover media-time.
                     assert play_log_entry.seek_position is not None
-                    queue_track.streamdetails.duration = int(
+                    written_seconds = (
                         play_log_entry.seek_position
                         + (seconds_streamed + tail_seconds) * track_playback_speed
                     )
-                    # propagate accurate duration to queue_item so UI displays it
-                    queue_track.duration = queue_track.streamdetails.duration
-                    play_log_entry.duration = queue_track.streamdetails.duration
+                    apply_measured_duration(
+                        queue_track.streamdetails,
+                        written_seconds,
+                        queue_item=queue_track,
+                        play_log_entry=play_log_entry,
+                        resumed=bool(raw_seek_position),
+                    )
                 if last_play_log_entry is play_log_entry and last_fadeout_part:
                     # Pre-count the full crossfade tail so the queue index calculation
                     # doesn't undercount while waiting for the next track's crossfade mix.
@@ -3474,7 +3166,18 @@ class StreamsAudio:
                     queue.display_name,
                 )
         finally:
-            self._claim_item(flow_claim, None)
+            flow_log.running = False
+            # a request that ends before it finished an item, while the stream it replaced
+            # still runs, only probed the url: hand the play log back to that stream
+            if (
+                pq_data.flow_mode_stream_log is flow_log
+                and not _superseded()
+                and all(entry.seconds_streamed is None for entry in flow_log)
+                and isinstance(replaced_log, _FlowLog)
+                and replaced_log.running
+            ):
+                pq_data.flow_mode_stream_log = replaced_log
+            self._item_claims.move_claim(flow_claim, None)
             await incoming_prefetcher.close()
         #### HANDLE END OF QUEUE FLOW STREAM
         # skip end-of-queue bookkeeping if a newer producer has superseded us;
@@ -3495,16 +3198,11 @@ class StreamsAudio:
                 await asyncio.sleep(0)
             # correct seconds streamed - the duration already includes the tail
             last_part_seconds = len(last_fadeout_part) / pcm_sample_size
-            streamdetails = queue_track.streamdetails
+            streamdetails = last_streamdetails
             assert streamdetails is not None
             streamdetails.seconds_streamed = (
                 streamdetails.seconds_streamed or 0
             ) + last_part_seconds
-            # also update the play log entry so elapsed time tracking stays in sync
-            if last_play_log_entry:
-                assert last_play_log_entry.seconds_streamed is not None
-                # full tail was pre-counted and is now yielded as-is
-                last_play_log_entry.duration = streamdetails.duration
             last_fadeout_part = b""
         self.logger.info("Finished Queue Flow stream for Queue %s", queue.display_name)
         # only signal completion if we are still the active producer — a later
@@ -3602,6 +3300,13 @@ class StreamsAudio:
                     next_sample_rate,
                 )
                 return False
+            if not self._player_has_next_item(protocol_id, flow_mode, next_item):
+                self.logger.debug(
+                    "Skipping the tail overlap of %s: the player has not received %s yet",
+                    queue_item.name,
+                    next_item.name,
+                )
+                return False
             return True
         if crossfade_mode == CrossfadeMode.DISABLED:
             return False
@@ -3643,6 +3348,13 @@ class StreamsAudio:
             )
             return False
 
+        if not self._player_has_next_item(protocol_id, flow_mode, next_item):
+            self.logger.debug(
+                "Skipping crossfade: the player has not received %s as its next item yet",
+                next_item.name,
+            )
+            return False
+
         return True
 
     def fade_into_pending(self, queue_id: str, queue_item_id: str) -> bool:
@@ -3659,6 +3371,10 @@ class StreamsAudio:
             return True
         pending = self._crossfade_pending.get(queue_id)
         return pending is not None and pending[0] == queue_item_id
+
+    def fade_pending(self, queue_id: str) -> bool:
+        """Return whether an item of the queue has mixed, or is mixing, a fade into the next one."""
+        return queue_id in self._crossfade_handover or queue_id in self._crossfade_pending
 
     def clear_crossfade_handover(self, queue_id: str) -> None:
         """
@@ -3680,7 +3396,7 @@ class StreamsAudio:
 
         :param queue_item: The queue item to check.
         """
-        return any(self._claim_holds(claim, queue_item) for claim in self._item_claims)
+        return self._item_claims.item_claimed(queue_item)
 
     def claim_item(self, queue_item: QueueItem, session_id: str, name: str) -> Callable[[], None]:
         """
@@ -3694,9 +3410,7 @@ class StreamsAudio:
         :param name: Who claims, for log lines.
         :return: Ends the claim. To be called exactly once, however the consumer ends.
         """
-        claim = _ItemClaim(name, session_id)
-        self._claim_item(claim, queue_item)
-        return partial(self._claim_item, claim, None)
+        return self._item_claims.claim_item(queue_item, session_id, name)
 
     def claimed_items(self, queue_id: str) -> list[QueueItem]:
         """
@@ -3704,13 +3418,7 @@ class StreamsAudio:
 
         :param queue_id: The queue to look at.
         """
-        return [
-            queue_item
-            for claim in self._item_claims
-            if (queue_item := claim.queue_item) is not None
-            and queue_item.queue_id == queue_id
-            and self._claim_holds(claim, queue_item)
-        ]
+        return self._item_claims.claimed_items(queue_id)
 
     def get_stream_providers(
         self, mapping: ProviderMapping, allowed: list[str] | None
@@ -3721,7 +3429,7 @@ class StreamsAudio:
         :param mapping: The provider mapping of the item.
         :param allowed: Music sources the playback user may use, or None for all of them.
         """
-        return self._get_mapping_providers(mapping, allowed)
+        return self._source_selection.get_stream_providers(mapping, allowed)
 
     def get_stream_candidates(
         self,
@@ -3736,34 +3444,9 @@ class StreamsAudio:
         :param allowed: Music sources the playback user may use, or None for all of them.
         :param excluded_provider_instances: Provider instances to leave out, if any.
         """
-        mappings = list(provider_mappings)
-        candidates: dict[tuple[str, str], tuple[ProviderMapping, Provider]] = {}
-        # an account that no longer finds an item id is no stand-in for it either
-        unavailable = {
-            (mapping.provider_instance, mapping.item_id)
-            for mapping in mappings
-            if not mapping.available
-        }
-        # best mapping first, so an account standing in for a sibling's item id is backed by
-        # the sibling's best mapping
-        for mapping in rank_provider_mappings(mappings):
-            if not mapping.available:
-                self.logger.debug("Skipping unavailable %s", mapping)
-                continue
-            for provider in self._get_mapping_providers(mapping, allowed):
-                if excluded_provider_instances and (
-                    provider.instance_id in excluded_provider_instances
-                ):
-                    continue
-                candidate_id = (provider.instance_id, mapping.item_id)
-                if candidate_id in unavailable:
-                    continue
-                # a sibling account only stands in for an item id when the item has no
-                # mapping of its own on that account
-                if candidate_id in candidates and provider.instance_id != mapping.provider_instance:
-                    continue
-                candidates[candidate_id] = (mapping, provider)
-        return list(candidates.values())
+        return self._source_selection.get_stream_candidates(
+            provider_mappings, allowed, excluded_provider_instances
+        )
 
     def has_alternative_match_providers(
         self, media_item: Playlist | Album | Track, allowed: list[str] | None
@@ -3774,107 +3457,24 @@ class StreamsAudio:
         :param media_item: The item whose own mappings define the providers it is known on.
         :param allowed: Music sources the playback user may use, or None for all of them.
         """
-        return self._has_alternative_match_providers(media_item, allowed)
+        return self._source_selection.has_alternative_match_providers(media_item, allowed)
 
-    async def get_shoutcast_stream(
-        self, url: str, streamdetails: StreamDetails
-    ) -> AsyncGenerator[bytes]:
+    async def has_searchable_match_providers(
+        self, track: Track, allowed: list[str] | None, preferred: list[str]
+    ) -> bool:
         """
-        Yield audio from a legacy Shoutcast server, with ICY metadata parsed inline.
+        Return whether a search at stream time would still look for the track elsewhere.
 
-        :param url: Shoutcast stream URL.
-        :param streamdetails: StreamDetails to update with ICY metadata as it arrives.
+        That is a streaming provider the track has no mapping on, unless it recently found no
+        match for the track.
+
+        :param track: The track to search a match for.
+        :param allowed: Music sources the playback user may use, or None for all of them.
+        :param preferred: Music sources the playback user owns, searched ahead of the rest.
         """
-        self.logger.debug("Start streaming from legacy Shoutcast server: %s", url)
-
-        parsed = urlparse(url)
-        host = parsed.hostname
-        port = parsed.port or 80
-        path = parsed.path or "/"
-        if parsed.query:
-            path = f"{path}?{parsed.query}"
-
-        try:
-            # Open raw socket connection
-            reader, writer = await asyncio.wait_for(asyncio.open_connection(host, port), timeout=30)
-        except TimeoutError as err:
-            raise AudioError(f"Timeout connecting to Shoutcast stream {url}") from err
-        except (OSError, ConnectionError) as err:
-            raise AudioError(f"Failed to connect to Shoutcast stream {url}") from err
-
-        try:
-            # Send HTTP request with ICY metadata header
-            request = (
-                f"GET {path} HTTP/1.1\r\n"
-                f"Host: {host}\r\n"
-                f"User-Agent: {HTTP_HEADERS['User-Agent']}\r\n"
-                f"Icy-MetaData: 1\r\n\r\n"
-            )
-            writer.write(request.encode())
-            await writer.drain()
-
-            # Read and parse response line
-            try:
-                response_line = await asyncio.wait_for(reader.readline(), timeout=10)
-            except TimeoutError as err:
-                raise AudioError("Timeout reading Shoutcast response") from err
-
-            if not response_line.startswith(b"ICY"):
-                raise InvalidDataError("Invalid Shoutcast response")
-
-            # Read headers until empty line
-            headers: dict[str, str] = {}
-            while True:
-                try:
-                    line = await asyncio.wait_for(reader.readline(), timeout=5)
-                except TimeoutError as err:
-                    raise AudioError("Timeout reading Shoutcast headers") from err
-
-                if line in (b"\r\n", b"\n", b""):
-                    break
-
-                if b":" in line:
-                    try:
-                        key, value = line.decode("latin-1", errors="ignore").split(":", 1)
-                        headers[key.strip().lower()] = value.strip()
-                    except UnicodeDecodeError, ValueError:
-                        continue
-
-            # Get metadata interval
-            meta_int_str = headers.get("icy-metaint")
-            if not meta_int_str:
-                raise InvalidDataError("No icy-metaint header in Shoutcast response")
-
-            try:
-                meta_int = int(meta_int_str)
-            except ValueError as err:
-                raise InvalidDataError("Invalid icy-metaint value") from err
-
-            self.logger.debug("Connected to Shoutcast stream %s (icy-metaint: %s)", url, meta_int)
-
-            # Stream audio data with metadata parsing
-            while True:
-                try:
-                    # Read audio chunk
-                    audio_chunk = await reader.readexactly(meta_int)
-                    yield audio_chunk
-
-                    # Read metadata length
-                    meta_byte = await reader.readexactly(1)
-                    if meta_byte == b"\x00":
-                        continue
-
-                    meta_length = ord(meta_byte) * 16
-                    meta_data = await reader.readexactly(meta_length)
-                    self._parse_icy_metadata(meta_data, streamdetails)
-
-                except asyncio.exceptions.IncompleteReadError:
-                    # End of stream
-                    break
-
-        finally:
-            writer.close()
-            await writer.wait_closed()
+        return await self._source_selection.has_searchable_match_providers(
+            track, allowed, preferred
+        )
 
     # --- Private methods ---
 
@@ -3922,6 +3522,216 @@ class StreamsAudio:
             return None
         return cast("MusicProvider", provider)
 
+    async def _prepare_volume_normalization(
+        self,
+        queue_item: QueueItem,
+        streamdetails: StreamDetails,
+        audio_buffer: AudioBuffer,
+        seek_position_ms: int,
+        loudness_estimate: tuple[StreamDetails, asyncio.Task[RelatedLoudness | None]] | None,
+    ) -> tuple[list[str], GainStage | None, float | None]:
+        """
+        Prepare the volume normalization of a queue item stream whose buffer is ready.
+
+        Sets the normalization mode and gain correction of the stream details to what the
+        stream applies.
+
+        :param queue_item: The queue item to stream.
+        :param streamdetails: The stream details the buffer was prepared for.
+        :param audio_buffer: The buffer the stream reads from.
+        :param seek_position_ms: The position the stream starts at, in milliseconds.
+        :param loudness_estimate: The lookup of the item's related loudness, if one was
+            started, with the stream details it was started for.
+        :return: The filter params that apply the gain and its limiter, the gain stage that
+            applies the gain instead of a filter, and the gain correction in dB.
+        """
+        filter_params: list[str] = []
+        if (
+            streamdetails.queue_id
+            and streamdetails.volume_normalization_mode == VolumeNormalizationMode.DYNAMIC
+        ):
+            # a measurement may have finished ahead in the buffer while it got ready
+            streamdetails.volume_normalization_mode = self._resolve_normalization_mode(
+                streamdetails, streamdetails.queue_id
+            )
+
+        # handle volume normalization
+        gain_correct: float | None = None
+        gain_stage: GainStage | None = None
+        if streamdetails.volume_normalization_mode == VolumeNormalizationMode.DYNAMIC:
+            if (item_gain := self.item_gains.get(streamdetails)) is None:
+                start_gain = await self._estimate_start_gain(
+                    queue_item, streamdetails, loudness_estimate
+                )
+                item_gain = self.item_gains.get_or_create(streamdetails, start_gain)
+            if GainStage.supports(audio_buffer.pcm_format):
+                if audio_buffer.mode == BufferMode.ROLLING:
+                    item_gain.follow_rolling_buffer(audio_buffer)
+                await GainStage.load()
+                gain_stage = GainStage(
+                    item_gain,
+                    audio_buffer.pcm_format,
+                    partial(self._correct_item_gain, streamdetails, item_gain),
+                )
+            gain_correct = round(item_gain.gain_at(seek_position_ms / 1000), 2)
+            if gain_stage is None:
+                filter_params.append(f"volume={gain_correct}dB")
+        elif streamdetails.volume_normalization_mode == VolumeNormalizationMode.FIXED_GAIN:
+            gain_correct = self._fixed_normalization_gain(streamdetails)
+            filter_params.append(f"volume={gain_correct}dB")
+        elif streamdetails.volume_normalization_mode == VolumeNormalizationMode.MEASUREMENT_ONLY:
+            target_loudness = (
+                float(streamdetails.target_loudness)
+                if streamdetails.target_loudness is not None
+                else 0.0
+            )
+            if streamdetails.prefer_album_loudness and streamdetails.loudness_album is not None:
+                gain_correct = target_loudness - float(streamdetails.loudness_album)
+            elif streamdetails.loudness is not None:
+                gain_correct = target_loudness - float(streamdetails.loudness)
+            else:
+                gain_correct = 0.0
+            gain_correct = round(gain_correct, 2)
+            filter_params.append(f"volume={gain_correct}dB")
+        streamdetails.volume_normalization_gain_correct = gain_correct
+        # a positive gain can push peaks past full scale, and the gain of a stage can still
+        # be corrected upwards; a player's DSP chain owns its limiting
+        if (
+            gain_stage is not None or (gain_correct is not None and gain_correct > 0)
+        ) and not self._is_dsp_active_for_queue(streamdetails.queue_id):
+            filter_params.append(
+                f"alimiter=limit={NORMALIZATION_LIMITER_CEILING_DB}dB"
+                ":level=false:asc=true:latency=true"
+            )
+        return filter_params, gain_stage, gain_correct
+
+    def _resolve_normalization_mode(
+        self, streamdetails: StreamDetails, queue_id: str
+    ) -> VolumeNormalizationMode:
+        """
+        Return the volume normalization mode to apply to a stream as things are now.
+
+        :param streamdetails: The stream details of the item.
+        :param queue_id: The queue the item plays in.
+        """
+        volume_normalization_enabled = (
+            self.mass.config.get_effective_player_queue_config_value(
+                queue_id, CONF_VOLUME_NORMALIZATION, CONF_VALUE_ENABLED
+            )
+            != CONF_VALUE_DISABLED
+        )
+        preference = self._get_volume_normalization_preference(streamdetails)
+        mode = get_normalization_mode(
+            preference,
+            volume_normalization_enabled,
+            streamdetails,
+            self.mass.streams.source_normalizes_audio(streamdetails),
+        )
+        if (
+            mode == VolumeNormalizationMode.MEASUREMENT_ONLY
+            and preference == VolumeNormalizationMode.FALLBACK_DYNAMIC
+            and self.item_gains.get(streamdetails) is not None
+        ):
+            # an item keeps the gain it started with, whatever was measured since
+            return VolumeNormalizationMode.DYNAMIC
+        return mode
+
+    def _correct_item_gain(self, streamdetails: StreamDetails, item_gain: ItemGain) -> None:
+        """
+        Make the one correction of the gain of an item once what is measured of it calls for one.
+
+        :param streamdetails: The stream details of the item.
+        :param item_gain: The gain of the item.
+        """
+        if item_gain.corrected or streamdetails.target_loudness is None:
+            return
+        gain = corrected_gain(
+            item_gain,
+            streamdetails.target_loudness,
+            streamdetails.loudness,
+            self.mass.streams.audio_analysis.get_running_loudness(streamdetails),
+            spoken=streamdetails.media_type != MediaType.TRACK,
+        )
+        if gain is None or not item_gain.correct(gain) or item_gain.correction is None:
+            return
+        self.logger.debug(
+            "Volume normalization gain of %s moves from %s dB to %s dB from %s s on",
+            streamdetails.uri,
+            item_gain.start_gain,
+            item_gain.correction.gain,
+            item_gain.correction.start,
+        )
+
+    async def _estimate_start_gain(
+        self,
+        queue_item: QueueItem,
+        streamdetails: StreamDetails,
+        loudness_estimate: tuple[StreamDetails, asyncio.Task[RelatedLoudness | None]] | None,
+    ) -> float:
+        """
+        Return the gain an item without a loudness value of its own starts at.
+
+        Waits at most LOUDNESS_ESTIMATE_WAIT_SECONDS for the estimate.
+
+        :param queue_item: The queue item.
+        :param streamdetails: The stream details of the item.
+        :param loudness_estimate: The lookup of its related loudness, if one was started, with
+            the stream details it was started for.
+        """
+        if loudness_estimate is not None and loudness_estimate[0] is streamdetails:
+            lookup = loudness_estimate[1]
+        else:
+            # none was started, or for stream details another copy of the item has replaced
+            if loudness_estimate is not None:
+                loudness_estimate[1].cancel()
+            lookup = asyncio.create_task(
+                self._get_related_loudness(streamdetails, queue_item.media_item)
+            )
+        related: RelatedLoudness | None = None
+        try:
+            related = await asyncio.wait_for(lookup, LOUDNESS_ESTIMATE_WAIT_SECONDS)
+        except TimeoutError:
+            self.logger.debug("Loudness estimate for %s is late", streamdetails.uri)
+        if related is None or streamdetails.target_loudness is None:
+            gain = self._fixed_normalization_gain(streamdetails)
+            self.logger.debug(
+                "No loudness estimate for %s, starting at the fixed gain of %s dB",
+                streamdetails.uri,
+                gain,
+            )
+            return gain
+        gain = round(streamdetails.target_loudness - related.loudness, 2)
+        self.logger.debug(
+            "Loudness of %s estimated at %.1f LUFS from its %s (%d items), starting at %s dB",
+            streamdetails.uri,
+            related.loudness,
+            related.basis,
+            related.sample_count,
+            gain,
+        )
+        return gain
+
+    async def _get_related_loudness(
+        self, streamdetails: StreamDetails, media_item: PlayableMediaItemType | None
+    ) -> RelatedLoudness | None:
+        """Return the loudness estimate of an item from related audio, or None on any failure."""
+        try:
+            return await self.mass.streams.audio_analysis.get_related_loudness(
+                streamdetails, media_item
+            )
+        except Exception as err:  # noqa: BLE001 - an estimate must never fail a stream start
+            self.logger.debug("Loudness estimate for %s failed: %s", streamdetails.uri, err)
+            return None
+
+    def _fixed_normalization_gain(self, streamdetails: StreamDetails) -> float:
+        """Return the configured fixed gain in dB for the media type of a stream."""
+        config_key = (
+            CONF_VOLUME_NORMALIZATION_FIXED_GAIN_RADIO
+            if streamdetails.media_type == MediaType.RADIO
+            else CONF_VOLUME_NORMALIZATION_FIXED_GAIN_TRACKS
+        )
+        return round(self.mass.streams.get_config_value(config_key, return_type=float), 2)
+
     def _get_volume_normalization_preference(
         self, streamdetails: StreamDetails
     ) -> VolumeNormalizationMode:
@@ -3940,106 +3750,7 @@ class StreamsAudio:
             return DEFAULT_VOLUME_NORMALIZATION_MODE
         return preference
 
-    def _update_radio_stream_metadata(
-        self,
-        streamdetails: StreamDetails,
-        artist: str | None,
-        title: str,
-        image_url: str | None = None,
-        album: str | None = None,
-    ) -> None:
-        """
-        Update radio stream metadata and trigger artwork lookup.
-
-        :param streamdetails: The stream details to update.
-        :param artist: Artist name (will be normalized).
-        :param title: Track title (will be cleaned for display).
-        :param image_url: Optional image URL from stream metadata.
-        :param album: Optional album name.
-        """
-        station_image_url = image_url or self.mass.metadata.get_radio_stream_station_image(
-            streamdetails
-        )
-        artist_normalized = (
-            self.mass.metadata.normalize_radio_artist_name(artist) if artist else None
-        )
-        display_title, _ = parse_title_and_version(title, strip_for_display=True)
-
-        streamdetails.stream_metadata = StreamMetadata(
-            title=display_title,
-            artist=artist_normalized,
-            album=album,
-            image_url=station_image_url,
-        )
-        streamdetails.stream_metadata_last_updated = time.time()
-        if streamdetails.queue_id:
-            self.mass.player_queues.signal_update(streamdetails.queue_id)
-
-        # Fetch artwork in background (track, album then artist)
-        if artist and title and not image_url:
-            self.mass.call_later(
-                0.2,
-                self.mass.metadata.update_radio_stream_artwork,
-                streamdetails,
-                task_id=f"update_radio_artwork_{streamdetails.queue_id}",
-            )
-
-    async def _cache_radio_result(
-        self,
-        url: str,
-        stream_type: StreamType,
-        resolved_url: str | None = None,
-    ) -> tuple[str, StreamType]:
-        """Cache and return a radio stream resolution result."""
-        result = (resolved_url or url, stream_type)
-        await self.mass.cache.set(
-            url,
-            result,
-            expiration=3600 * 3,
-            provider=CACHE_PROVIDER,
-            category=CACHE_CATEGORY_RESOLVED_RADIO_URL,
-        )
-        return result
-
-    async def _handle_client_error_for_radio_stream(
-        self, url: str, err: aiohttp.ClientError, fallback_stream_type: StreamType
-    ) -> tuple[str, StreamType]:
-        """Handle aiohttp client errors during radio stream resolution."""
-        # Prefer the final post-redirect URL: aiohttp follows redirects before raising,
-        # but the original url may just point at a redirector rather than the ICY endpoint.
-        request_info = getattr(err, "request_info", None)
-        validate_url = str(request_info.url) if request_info is not None else url
-
-        # Check if this is a Shoutcast/ICY response that aiohttp can't parse
-        if isinstance(err, aiohttp.ClientResponseError) and "ICY" in str(err).upper():
-            self.logger.debug(
-                "ICY response detected for %s, validating Shoutcast stream", validate_url
-            )
-            if await self._validate_shoutcast_stream(validate_url):
-                return await self._cache_radio_result(
-                    url, StreamType.SHOUTCAST, resolved_url=validate_url
-                )
-            self.logger.warning(
-                "ICY response detected but Shoutcast validation failed for %s", validate_url
-            )
-            return await self._cache_radio_result(
-                url, fallback_stream_type, resolved_url=validate_url
-            )
-
-        # Other aiohttp errors - might still be Shoutcast, check it
-        self.logger.debug("aiohttp error for %s, checking if legacy Shoutcast stream", validate_url)
-        if await self._validate_shoutcast_stream(validate_url):
-            return await self._cache_radio_result(
-                url, StreamType.SHOUTCAST, resolved_url=validate_url
-            )
-
-        # Unknown error - still try to stream
-        self.logger.warning(
-            "Failed to parse radio URL %s: %s - attempting direct stream", validate_url, str(err)
-        )
-        return await self._cache_radio_result(url, fallback_stream_type, resolved_url=validate_url)
-
-    async def _get_stream_details(
+    async def _get_stream_details(  # noqa: PLR0915
         self,
         queue_item: QueueItem,
         seek_position: int,
@@ -4071,26 +3782,40 @@ class StreamsAudio:
 
         # the playback user's own music sources are steered to first, the ones they
         # may not use at all are dropped
-        allowed, preferred_providers = await playback_sources(mass, queue_item.queue_id)
+        sources = await playback_sources(mass, queue_item)
+        allowed, preferred_providers = sources.allowed, sources.preferred
 
+        # reuse if the buffer can serve this seek position (fast seek path)
+        buffered = bool(
+            queue_item.streamdetails
+            and queue_item.streamdetails.buffer
+            and queue_item.streamdetails.buffer.is_valid(int(seek_position * 1000))
+        )
         if (
             queue_item.streamdetails
             # cached details of an excluded instance are exactly what we select away from
             and queue_item.streamdetails.provider not in excluded_provider_instances
-            # nor of a source that is no longer one of the playback user's
-            and self._may_serve_playback(queue_item.streamdetails.provider, allowed)
+            # nor of a source that is no longer one of the playback user's; an account that
+            # stepped in only keeps the item for as long as its audio is there
+            and self._source_selection.may_serve_playback(
+                queue_item.streamdetails.provider, sources.usable if buffered else allowed
+            )
             and (
-                # reuse if the buffer can serve this seek position (fast seek path)
-                (
-                    queue_item.streamdetails.buffer
-                    and queue_item.streamdetails.buffer.is_valid(int(seek_position * 1000))
-                )
+                buffered
                 # or reuse if streamdetails hasn't expired yet (new buffer will be created)
                 or (queue_item.streamdetails.created_at + queue_item.streamdetails.expiration)
                 > time.time()
             )
         ):
             streamdetails = queue_item.streamdetails
+            if not buffered:
+                # a radio station whose check failed earlier is checked again for the new
+                # buffer; a station checked fine answers from the cache
+                try:
+                    await self._radio.resolve_radio_stream_details(streamdetails)
+                except MusicAssistantError as err:
+                    # the stored details played before, a failed re-check is no reason to drop them
+                    self.logger.debug("Radio re-check failed for %s: %s", streamdetails.uri, err)
         else:
             # need to (re)create streamdetails
             # retrieve streamdetails from provider
@@ -4112,56 +3837,70 @@ class StreamsAudio:
                 policy = replace(policy, upgrade_below=None)
                 if policy.mode == StreamSourceMode.BEST_QUALITY_PER_TRACK:
                     policy = replace(policy, mode=StreamSourceMode.BEST_QUALITY)
-            candidates = self._get_streamdetail_candidates(
-                media_item.provider_mappings,
-                preferred_providers,
-                excluded_provider_instances,
-                allowed,
-                policy,
-                pinned=pinned,
-            )
-            if not candidates and allowed is not None:
-                # tell an item blocked by the user's music sources apart from one whose
-                # sources are merely unreachable, by rebuilding without the restriction
-                blocked = self._get_streamdetail_candidates(
+
+            def streamdetail_candidates(
+                allowed_sources: list[str] | None, stand_ins: Sequence[str] = ()
+            ) -> list[tuple[ProviderMapping, Provider]]:
+                return self._source_selection.get_streamdetail_candidates(
                     media_item.provider_mappings,
                     preferred_providers,
                     excluded_provider_instances,
-                    None,
+                    allowed_sources,
                     policy,
                     pinned=pinned,
+                    stand_ins=stand_ins,
                 )
+
+            candidates = streamdetail_candidates(allowed, sources.stand_ins)
+            if not candidates and allowed is not None:
+                # tell an item blocked by the user's music sources apart from one whose
+                # sources are merely unreachable, by rebuilding without the restriction
+                blocked = streamdetail_candidates(None)
                 if blocked:
                     msg = f"{queue_item.name} is not available on any music source of this user"
                     raise MediaNotFoundError(msg, translation_key="media_not_available_for_user")
+            if (
+                not candidates
+                # a reselection around a source at its stream limit follows a selection that
+                # searched already
+                and not excluded_provider_instances
+                and isinstance(media_item, Track)
+                # not a track whose sources are merely unreachable
+                and listed_as_unplayable(media_item.provider_mappings)
+                and await self._source_selection.discover_alternative_provider_mappings(
+                    queue_item,
+                    set(),
+                    UNPLAYABLE_TRACK_MATCH_TIMEOUT,
+                    allowed,
+                    preferred_providers,
+                    "its own sources list it as unplayable",
+                    no_playable_copy=True,
+                )
+            ):
+                candidates = streamdetail_candidates(allowed, sources.stand_ins)
             if (
                 policy.upgrade_below is not None
                 # a reselection around a source at its stream limit wants any copy that plays
                 and not excluded_provider_instances
                 and candidates
                 and below_upgrade_quality(candidates[0][0].audio_format, policy)
-                and await self._search_better_copy(
+                and await self._source_selection.search_better_copy(
                     queue_item, policy.upgrade_below, allowed, preferred_providers
                 )
             ):
-                candidates = self._get_streamdetail_candidates(
-                    media_item.provider_mappings,
-                    preferred_providers,
-                    excluded_provider_instances,
-                    allowed,
-                    policy,
-                    pinned=pinned,
-                )
-            streamdetails = await self._request_streamdetails(candidates, media_item)
+                candidates = streamdetail_candidates(allowed, sources.stand_ins)
+            streamdetails = await self._source_selection.request_streamdetails(
+                candidates, media_item
+            )
 
             if not streamdetails:
                 msg = f"Unable to retrieve streamdetails for {queue_item.name} ({queue_item.uri})"
                 raise MediaNotFoundError(msg)
             if media_item.provider == "library":
-                self._fill_in_mapping_audio_format(media_item, streamdetails)
+                self._source_selection.fill_in_mapping_audio_format(media_item, streamdetails)
 
             # work out how to handle radio stream
-            await self._resolve_radio_stream_details(streamdetails)
+            await self._radio.resolve_radio_stream_details(streamdetails)
 
         # providers report an unknown duration as either None or 0
         if not streamdetails.duration:
@@ -4210,17 +3949,8 @@ class StreamsAudio:
                 CONF_ENTRY_VOLUME_NORMALIZATION_TARGET.default_value,
             )
         streamdetails.target_loudness = conf_volume_normalization_target
-        volume_normalization_enabled = (
-            mass.config.get_effective_player_queue_config_value(
-                streamdetails.queue_id, CONF_VOLUME_NORMALIZATION, CONF_VALUE_ENABLED
-            )
-            != CONF_VALUE_DISABLED
-        )
-        streamdetails.volume_normalization_mode = get_normalization_mode(
-            self._get_volume_normalization_preference(streamdetails),
-            volume_normalization_enabled,
-            streamdetails,
-            self.mass.streams.source_normalizes_audio(streamdetails),
+        streamdetails.volume_normalization_mode = self._resolve_normalization_mode(
+            streamdetails, queue_item.queue_id
         )
 
         self.logger.debug(
@@ -4230,14 +3960,14 @@ class StreamsAudio:
         )
         return streamdetails
 
-    async def _get_audio_buffer(
+    async def _get_audio_buffer(  # noqa: C901, PLR0912, PLR0915
         self,
         queue_item: QueueItem,
         seek_position_ms: int,
         reason: str,
         capacity_wait_timeout: float,
         allow_provider_match: bool,
-        stop_paused_queues: bool,
+        take_over_slots: bool,
         consumer_connected: Callable[[], bool] | None,
         user: BufferUser | None,
     ) -> AudioBuffer | None:
@@ -4250,8 +3980,8 @@ class StreamsAudio:
         :param capacity_wait_timeout: Total seconds to spend waiting for source capacity.
         :param allow_provider_match: Whether an on-demand cross-provider match may widen
             the candidates when all are saturated.
-        :param stop_paused_queues: Whether another queue that is paused may be stopped to
-            hand over the slot it holds.
+        :param take_over_slots: Whether another queue may be made to give up the slot it
+            holds, as a paused queue or one playing the account for someone else does.
         :param consumer_connected: Reports whether the consumer this audio is for is still
             connected, or None when there is no consumer to lose.
         :param user: The party the buffer is for, or None when it is only waited for.
@@ -4272,14 +4002,15 @@ class StreamsAudio:
         )
         # what left the queue's scope gives its audio, and the slot of its source, up first
         self.mass.player_queues.release_unneeded_audio(queue_item.queue_id)
-        allowed, preferred = await playback_sources(self.mass, queue_item.queue_id)
+        sources = await playback_sources(self.mass, queue_item)
+        allowed, preferred = sources.allowed, sources.preferred
         all_candidate_instances = {
             provider.instance_id
             for mapping in (
                 queue_item.media_item.provider_mappings if queue_item.media_item else ()
             )
             if mapping.available
-            for provider in self._get_mapping_providers(mapping, allowed)
+            for provider in self.get_stream_providers(mapping, sources.usable)
         }
         if initial_streamdetails is not None:
             all_candidate_instances.add(initial_streamdetails.provider)
@@ -4288,11 +4019,14 @@ class StreamsAudio:
         match_pending = (
             allow_provider_match
             and isinstance(queue_item.media_item, Track)
-            and self._has_alternative_match_providers(queue_item.media_item, allowed)
+            and self.has_alternative_match_providers(queue_item.media_item, allowed)
         )
 
         deadline = loop.time() + capacity_wait_timeout
         busy_instances: set[str] = set()
+        # the busy candidates whose account plays outside Music Assistant, which can start
+        # at once if their provider lets the stream take the account over
+        playing_elsewhere_instances: set[str] = set()
         final_pass = False
         last_capacity_error: ProviderStreamLimitError | None = None
         last_failed_streamdetails: StreamDetails | None = None
@@ -4358,12 +4092,12 @@ class StreamsAudio:
             alternatives_left = bool(
                 all_candidate_instances - busy_instances - {streamdetails.provider}
             )
-            # a paused queue hands over its slot once an attempt finds none free, so that
-            # attempt has to be a probe rather than a wait behind the paused queue
-            paused_holder = (
-                stop_paused_queues
+            # another queue gives its slot up once an attempt finds none free, so that
+            # attempt has to be a probe rather than a wait behind that queue
+            slot_to_take_over = (
+                take_over_slots
                 and not final_pass
-                and self.mass.player_queues.has_paused_stream_slot_holder(
+                and self.mass.player_queues.has_stream_slot_to_take_over(
                     streamdetails.provider, queue_item.queue_id
                 )
             )
@@ -4371,7 +4105,7 @@ class StreamsAudio:
             # acquired instantly, while a busy one fails fast instead of spending the
             # whole budget on this candidate. Block only on the last resort.
             last_resort = final_pass or not (
-                alternatives_left or busy_instances or match_pending or paused_holder
+                alternatives_left or busy_instances or match_pending or slot_to_take_over
             )
             if last_resort and not resumes:
                 # a realtime source keeps its slot until its item ends, so the budget would
@@ -4390,11 +4124,11 @@ class StreamsAudio:
                             self._leaves_stream_slot_line,
                             streamdetails.provider,
                             queue_item.queue_id,
-                            stop_paused_queues,
+                            take_over_slots,
                         ),
                         partial(self._wants_stream_slot, queue_item, consumer_connected),
                     )
-                    # the slot is kept for the queue now, or a paused queue hands its slot over
+                    # the slot is kept for the queue now, or another queue gives its slot up
                     continue
             source_wait = remaining if last_resort else 0.0
             # record whose audio this is before it exists: a queue stop releases only the
@@ -4409,6 +4143,10 @@ class StreamsAudio:
                 else None
             )
             try:
+                if not resumes:
+                    await self._refuse_source_playing_elsewhere(
+                        streamdetails.provider, alternative_available=not last_resort
+                    )
                 return await AudioBuffer.get_buffer(
                     mass=self.mass,
                     streamdetails=streamdetails,
@@ -4434,12 +4172,17 @@ class StreamsAudio:
             except ProviderStreamLimitError as err:
                 last_capacity_error = err
                 last_failed_streamdetails = streamdetails
-                if paused_holder and await self._take_paused_stream_slot(
+                if slot_to_take_over and await self._take_over_stream_slot(
                     err.provider_instance, queue_item.queue_id, deadline
                 ):
-                    # the paused queue stopped and its slot comes free: wait for it here
+                    # the other queue gave its slot up and it comes free: wait for it here
                     final_pass = True
                     continue
+                if isinstance(err, ProviderPlayingElsewhereError):
+                    if last_resort:
+                        # its provider was told that no other source can play the item
+                        raise
+                    playing_elsewhere_instances.add(err.provider_instance)
                 busy_instances.add(err.provider_instance)
                 if final_pass or loop.time() >= deadline:
                     raise
@@ -4448,15 +4191,17 @@ class StreamsAudio:
                     if match_pending:
                         match_pending = False
                         try:
-                            discovered = await self._discover_alternative_provider_mappings(
-                                queue_item,
-                                busy_instances,
-                                max(deadline - loop.time(), 0),
-                                allowed,
-                                preferred,
-                                "all known sources are at their stream limit",
+                            discovered = (
+                                await self._source_selection.discover_alternative_provider_mappings(
+                                    queue_item,
+                                    busy_instances,
+                                    min(STREAM_SLOT_MATCH_TIMEOUT, max(deadline - loop.time(), 0)),
+                                    allowed,
+                                    preferred,
+                                    "all known sources are at their stream limit",
+                                )
                             )
-                        except Exception as err:
+                        except Exception as err:  # noqa: BLE001 - see the comment below
                             # discovery is best-effort: any failure falls back to the
                             # final blocking wait instead of replacing the typed error
                             self.logger.warning(
@@ -4467,8 +4212,12 @@ class StreamsAudio:
                     if discovered:
                         all_candidate_instances.update(discovered)
                     else:
-                        # every candidate is saturated: one last blocking wait on the best one
-                        busy_instances.clear()
+                        # every candidate is saturated: one last blocking wait on the best one,
+                        # or one last try on the best one that plays outside Music Assistant
+                        if playing_elsewhere_instances:
+                            busy_instances -= playing_elsewhere_instances
+                        else:
+                            busy_instances.clear()
                         final_pass = True
                 queue_item.streamdetails = None
             except AudioError:
@@ -4488,63 +4237,19 @@ class StreamsAudio:
         """
         return not self.mass.player_queues.audio_in_scope(queue_item, audio_buffer)
 
-    def _claim_item(self, claim: _ItemClaim, queue_item: QueueItem | None) -> None:
-        """
-        Move a stream's claim to the queue item it decided to play, or end it.
-
-        :param claim: The stream's claim.
-        :param queue_item: The item the stream plays from here on, or None when it is done.
-        """
-        let_go, claim.queue_item = claim.queue_item, queue_item
-        if queue_item is None:
-            self._item_claims.discard(claim)
-        else:
-            self._item_claims.add(claim)
-        if let_go is None or let_go is queue_item:
-            return
-        # nothing may need the source of the item the stream let go of any more
-        if (streamdetails := let_go.streamdetails) is not None and (
-            audio_buffer := cast("AudioBuffer | None", streamdetails.buffer)
-        ) is not None:
-            audio_buffer.release_if_unneeded()
-
-    def _claim_holds(self, claim: _ItemClaim, queue_item: QueueItem) -> bool:
-        """
-        Return whether a stream's claim holds a queue item.
-
-        A claim holds its item for the playback it was made for only: no longer once that
-        session ended, and not on the queue the item moved to.
-
-        :param claim: The stream's claim.
-        :param queue_item: The queue item to hold.
-        """
-        if claim.queue_item is not queue_item:
-            return False
-        session_id = self._playback_session(queue_item)
-        return session_id is not None and claim.session_id == session_id
-
-    def _playback_session(self, queue_item: QueueItem) -> str | None:
-        """
-        Return the playback session of the queue an item is on, or None if nothing plays there.
-
-        :param queue_item: The queue item to look up.
-        """
-        queue_data = self.mass.player_queues.queue_data_or_none(queue_item.queue_id)
-        return queue_data.session_id if queue_data is not None else None
-
     def _leaves_stream_slot_line(
-        self, provider_instance: str, queue_id: str, stop_paused_queues: bool
+        self, provider_instance: str, queue_id: str, take_over_slots: bool
     ) -> bool:
         """
-        Return whether a start that waits for a slot takes a paused queue's slot over instead.
+        Return whether a start that waits for a slot takes another queue's slot over instead.
 
         :param provider_instance: The provider instance a slot is needed on.
         :param queue_id: The queue that needs the slot.
-        :param stop_paused_queues: Whether a paused queue may be stopped to hand its slot over.
+        :param take_over_slots: Whether another queue may be made to give its slot up.
         :raises ProviderStreamLimitError: When another queue's realtime playback holds the slot.
         """
         self.mass.player_queues.refuse_held_stream_slot(provider_instance, queue_id)
-        return stop_paused_queues and self.mass.player_queues.has_paused_stream_slot_holder(
+        return take_over_slots and self.mass.player_queues.has_stream_slot_to_take_over(
             provider_instance, queue_id
         )
 
@@ -4624,10 +4329,9 @@ class StreamsAudio:
         :param audio_buffer: The buffer to describe.
         """
         users = list(audio_buffer.users)
-        for claim in self._item_claims:
+        for claim in self._item_claims.holding_claims():
             if (
                 (queue_item := claim.queue_item) is not None
-                and self._claim_holds(claim, queue_item)
                 and (streamdetails := queue_item.streamdetails) is not None
                 and streamdetails.buffer is audio_buffer
                 # a stream that has the buffer is one of its users already
@@ -4636,483 +4340,57 @@ class StreamsAudio:
                 users.append(f"{claim.name} (claims it)")
         return users
 
-    async def _take_paused_stream_slot(
+    async def _refuse_source_playing_elsewhere(
+        self, provider_instance: str, alternative_available: bool
+    ) -> None:
+        """
+        Raise when a provider asks not to take its account from a device outside Music Assistant.
+
+        :param provider_instance: The provider instance a source is about to open on.
+        :param alternative_available: Whether another source can still play the item.
+        :raises ProviderPlayingElsewhereError: Naming the device the account plays on.
+        """
+        provider = self.mass.get_provider(provider_instance, return_unavailable=True)
+        if not isinstance(provider, MusicProvider):
+            return
+        # nothing depends on the answer, so it waits out a cooldown instead of sending into it
+        with request_priority(RequestPriority.NORMAL):
+            device_name = await provider.playing_elsewhere(alternative_available)
+        if device_name is not None:
+            raise ProviderPlayingElsewhereError(provider, device_name)
+
+    async def _take_over_stream_slot(
         self, provider_instance: str, queue_id: str, deadline: float
     ) -> bool:
         """
-        Stop a paused queue that holds a slot of the given provider, within the capacity budget.
+        Make another queue give up a slot of the given provider, within the capacity budget.
 
         :param provider_instance: The provider instance a slot is needed on.
         :param queue_id: The queue that needs the slot.
         :param deadline: Event loop time by which the handover has to be done.
-        :return: Whether a paused queue's session was ended, which frees its slot shortly.
+        :return: Whether the other queue's session was ended, which frees its slot shortly.
         """
         remaining = deadline - asyncio.get_running_loop().time()
         if remaining <= 0:
             return False
         try:
-            # the paused queue's lock and its device stop can both take longer than the
-            # budget of the playback waiting for them
+            # the other queue's lock, its device stop and the wait to keep the slot can all
+            # take longer than the budget of the playback waiting for them
             async with asyncio.timeout(remaining):
-                return await self.mass.player_queues.release_paused_stream_slot(
+                return await self.mass.player_queues.take_over_stream_slot(
                     provider_instance, queue_id
                 )
         except TimeoutError:
             return False
 
-    def _get_streamdetail_candidates(
-        self,
-        provider_mappings: Iterable[ProviderMapping],
-        preferred_providers: list[str],
-        excluded_provider_instances: set[str],
-        allowed: list[str] | None,
-        policy: StreamSourcePolicy,
-        pinned: tuple[str, str] | None = None,
-    ) -> list[tuple[ProviderMapping, Provider]]:
-        """
-        Return the mapping candidates that may serve a stream, in the order to try them.
-
-        Every mapping is expanded to the instances that can resolve it; the stream source
-        ranking then orders the candidates.
-
-        :param provider_mappings: Mappings attached to the media item.
-        :param preferred_providers: Provider instances the playback user owns, tried first.
-        :param excluded_provider_instances: Provider instances unavailable to this attempt.
-        :param allowed: Music sources the playback user may use, or None for all of them.
-        :param policy: The source selection settings to rank under.
-        :param pinned: The (provider instance, item id) the item is to be played from, if any.
-        :return: Ordered provider mapping candidates.
-        """
-        candidates = [
-            SourceCandidate(
-                mapping=mapping,
-                provider=provider,
-                is_streaming=isinstance(provider, MusicProvider) and provider.is_streaming_provider,
-            )
-            for mapping, provider in self.get_stream_candidates(
-                provider_mappings, allowed, excluded_provider_instances
-            )
-        ]
-        ranked = rank_stream_sources(
-            candidates, pinned=pinned, preferred=preferred_providers, policy=policy
-        )
-        if ranked and self.logger.isEnabledFor(logging.DEBUG):
-            self.logger.debug(
-                "Stream source order: %s",
-                ", ".join(
-                    f"{candidate.provider.instance_id}/{candidate.mapping.item_id} "
-                    f"({candidate.reason})"
-                    for candidate in ranked
-                ),
-            )
-        return [(candidate.mapping, candidate.provider) for candidate in ranked]
-
-    def _may_serve_playback(self, instance_id: str, allowed: list[str] | None) -> bool:
-        """
-        Return whether the given provider instance may serve this playback.
-
-        :param instance_id: The provider instance to check.
-        :param allowed: Music sources the playback user may use, or None for all of them.
-        """
-        if allowed is None:
-            return True
-        # a plugin provider (ai_radio, smart_playlist) carries no access record of its
-        # own, so only music sources are narrowed down to what this user may use
-        provider = self.mass.get_provider(instance_id, return_unavailable=True)
-        return provider is not None and (
-            provider.type != ProviderType.MUSIC or instance_id in allowed
-        )
-
-    def _get_mapping_providers(
-        self, mapping: ProviderMapping, allowed: list[str] | None
-    ) -> list[Provider]:
-        """
-        Return the mapped provider followed by compatible instances of its streaming catalog.
-
-        :param mapping: Provider mapping whose item ID will be requested.
-        :param allowed: Music sources the playback user may use, or None for all of them.
-        :return: Loaded provider instances that can resolve the mapping.
-        """
-        providers: list[Provider] = []
-        if (
-            (
-                primary_provider := self.mass.get_provider(
-                    mapping.provider_instance, return_unavailable=True
-                )
-            )
-            and primary_provider.available
-            # a plugin provider (ai_radio, smart_playlist) carries no access record of its
-            # own, so only music sources are narrowed down to what this user may use
-            and (
-                allowed is None
-                or primary_provider.type != ProviderType.MUSIC
-                or primary_provider.instance_id in allowed
-            )
-        ):
-            providers.append(primary_provider)
-        # another account of the same streaming catalog serves the same item ID,
-        # so it can stand in when the mapped instance can not
-        for provider in self.mass.providers:
-            if (
-                not isinstance(provider, MusicProvider)
-                or not provider.available
-                or not provider.is_streaming_provider
-                or provider.domain != mapping.provider_domain
-                or provider in providers
-                or (allowed is not None and provider.instance_id not in allowed)
-            ):
-                continue
-            providers.append(provider)
-        if not providers:
-            self.logger.debug("Skipping %s - provider not available", mapping)
-        return providers
-
-    def _is_match_candidate_provider(
-        self, provider: MusicProvider, known_domains: set[str], allowed: list[str] | None
-    ) -> bool:
-        """
-        Return whether a provider is eligible to search a track match on.
-
-        :param provider: Music provider to check.
-        :param known_domains: Provider domains the track already has mappings for.
-        :param allowed: Music sources the playback user may use, or None for all of them.
-        """
-        return (
-            provider.available
-            and provider.is_streaming_provider
-            and ProviderFeature.SEARCH in provider.supported_features
-            and provider.domain not in known_domains
-            and MediaType.TRACK in provider.supported_media_types
-            and (allowed is None or provider.instance_id in allowed)
-        )
-
-    def _has_alternative_match_providers(
-        self, media_item: Playlist | Album | Track, allowed: list[str] | None
-    ) -> bool:
-        """
-        Return whether any configured streaming provider could carry an unmapped match.
-
-        :param media_item: Item whose existing mappings define the known provider domains.
-        :param allowed: Music sources the playback user may use, or None for all of them.
-        """
-        known_domains = {mapping.provider_domain for mapping in media_item.provider_mappings}
-        return any(
-            self._is_match_candidate_provider(provider, known_domains, allowed)
-            for provider in self.mass.music.providers
-        )
-
-    async def _discover_alternative_provider_mappings(
-        self,
-        queue_item: QueueItem,
-        excluded: set[str],
-        remaining: float,
-        allowed: list[str] | None,
-        preferred: list[str],
-        reason: str,
-        min_tier: QualityTier | None = None,
-    ) -> set[str]:
-        """
-        Search other streaming providers for the queue item's track and widen its mappings.
-
-        Without a quality to reach, only providers that can start a stream right now are
-        searched, up to the first match. With one, the search goes on past a poorer match
-        until a match of that quality is found, and a match of unknown quality is only stored.
-        A found mapping is added to the media item, and stored for a library item without
-        merging another library item into it, so the selection can continue on the discovered
-        provider. A provider that recently found no match for a library track is not searched
-        for it again.
-
-        :param queue_item: Queue item whose track should be matched on another provider.
-        :param excluded: Provider instances not to search on.
-        :param remaining: Seconds the caller can spare for the search.
-        :param allowed: Music sources the playback user may use, or None for all of them.
-        :param preferred: Music sources the playback user owns, searched ahead of the rest.
-        :param reason: Why the search runs, for the log.
-        :param min_tier: The quality a match is searched for, or None for any match a
-            provider can stream right now.
-        :return: Provider instances able to serve the discovered mappings.
-        """
-        media_item = queue_item.media_item
-        if not isinstance(media_item, Track):
-            return set()
-        known_domains = {mapping.provider_domain for mapping in media_item.provider_mappings}
-        eligible = [
-            provider
-            for provider in self.mass.music.providers
-            if self._is_match_candidate_provider(provider, known_domains, allowed)
-            and provider.instance_id not in excluded
-            # a copy that rescues this playback has to stream right now, while a better copy
-            # waits for a free slot like any other copy
-            and (min_tier is not None or provider.has_available_stream_slot)
-        ]
-        if not eligible:
-            return set()
-        # mirror the playback user's provider steering for the search order
-        preferred_instances = set(preferred)
-        eligible.sort(key=lambda provider: provider.instance_id not in preferred_instances)
-        # one instance per domain: a found mapping widens to sibling instances anyway
-        candidates: list[MusicProvider] = []
-        for provider in eligible:
-            if provider.domain in known_domains:
-                continue
-            known_domains.add(provider.domain)
-            candidates.append(provider)
-        # the track's own album is free, sufficient evidence for the strict compare and
-        # avoids match_provider's multi-provider album lookup on every call
-        ref_albums = [media_item.album] if isinstance(media_item.album, Album) else []
-        library_track = media_item.provider == "library"
-        matches: list[ProviderMapping] = []
-        try:
-            # one time budget for the whole search, whatever the number of providers
-            async with asyncio.timeout(min(STREAM_SLOT_MATCH_TIMEOUT, remaining)):
-                for provider in candidates:
-                    if library_track and await self._had_no_match(media_item, provider):
-                        continue
-                    # one failing provider must not end the search on the others
-                    try:
-                        found = await self.mass.music.tracks.match_provider(
-                            media_item, provider, strict=True, ref_albums=ref_albums
-                        )
-                    except Exception as err:
-                        self.logger.debug("Searching a match on %s failed: %s", provider.name, err)
-                        continue
-                    if not found and library_track:
-                        self._remember_no_match(media_item, provider)
-                    matches += found
-                    if found and (
-                        min_tier is None
-                        or max(quality_tier(mapping.audio_format) for mapping in found) >= min_tier
-                    ):
-                        break
-        except TimeoutError:
-            self.logger.debug("Searching an alternative provider for %s timed out", media_item.name)
-        if not matches:
-            return set()
-        # a copy of unknown quality can not be judged against the quality searched for: it is
-        # kept for later plays, which learn its quality, but takes no part in this selection
-        usable = (
-            matches
-            if min_tier is None
-            else [
-                mapping
-                for mapping in matches
-                if quality_tier(mapping.audio_format) != QualityTier.UNKNOWN
-            ]
-        )
-        media_item.provider_mappings.update(usable)
-        if media_item.provider == "library":
-            # persist in the background so future plays have the mapping ahead of time;
-            # cancellation of this playback must never interrupt the library write
-            self.mass.create_task(
-                self.mass.music.tracks.add_unclaimed_provider_mappings(media_item.item_id, matches)
-            )
-        self.logger.info(
-            "Found %s on %s (searched because %s)",
-            media_item.name,
-            ", ".join(dict.fromkeys(mapping.provider_domain for mapping in matches)),
-            reason,
-        )
-        return {
-            provider.instance_id
-            for mapping in usable
-            for provider in self._get_mapping_providers(mapping, allowed)
-        }
-
-    async def _search_better_copy(
-        self,
-        queue_item: QueueItem,
-        upgrade_below: QualityTier,
-        allowed: list[str] | None,
-        preferred: list[str],
-    ) -> bool:
-        """
-        Search the other streaming providers for a better copy of a library track.
-
-        Only the first search of a queue item runs; one that finds nothing leaves the chosen
-        copy to play.
-
-        :param queue_item: Queue item whose chosen copy is below the upgrade quality.
-        :param upgrade_below: The upgrade quality a better copy is searched for.
-        :param allowed: Music sources the playback user may use, or None for all of them.
-        :param preferred: Music sources the playback user owns, searched ahead of the rest.
-        :return: Whether a copy was found and added to the item's mappings.
-        """
-        media_item = queue_item.media_item
-        key = (queue_item.queue_id, queue_item.queue_item_id)
-        if (
-            not isinstance(media_item, Track)
-            or media_item.provider != "library"
-            or key in self._better_copy_searched
-        ):
-            return False
-        found = await self._discover_alternative_provider_mappings(
-            queue_item,
-            set(),
-            STREAM_SLOT_MATCH_TIMEOUT,
-            allowed,
-            preferred,
-            "the chosen copy is below the upgrade quality",
-            min_tier=upgrade_below,
-        )
-        # marked only once done, so a search cut short by a cancellation runs again
-        self._better_copy_searched[key] = queue_item
-        if not found:
-            self.logger.debug("No better copy of %s found, it plays as chosen", queue_item.name)
-        return bool(found)
-
-    async def _had_no_match(self, track: Track, provider: MusicProvider) -> bool:
-        """
-        Return whether the provider recently found no match for the library track.
-
-        :param track: The library track to match.
-        :param provider: The provider to search the match on.
-        """
-        return bool(
-            await self.mass.cache.get(
-                self._no_match_key(track, provider),
-                provider=CACHE_PROVIDER,
-                category=CACHE_CATEGORY_NO_TRACK_MATCH,
-            )
-        )
-
-    def _remember_no_match(self, track: Track, provider: MusicProvider) -> None:
-        """
-        Remember for a while that the provider found no match for the library track.
-
-        :param track: The library track that was matched.
-        :param provider: The provider the match was searched on.
-        """
-        # stored in the background, so a cut short playback never interrupts the write
-        self.mass.create_task(
-            self.mass.cache.set(
-                self._no_match_key(track, provider),
-                True,
-                expiration=NO_TRACK_MATCH_EXPIRATION,
-                provider=CACHE_PROVIDER,
-                category=CACHE_CATEGORY_NO_TRACK_MATCH,
-            )
-        )
-
-    @staticmethod
-    def _no_match_key(track: Track, provider: MusicProvider) -> str:
-        """Return the cache key that records a provider without a match for a library track."""
-        return f"{track.item_id}/{provider.instance_id}"
-
-    async def _request_streamdetails(
-        self,
-        candidates: Iterable[tuple[ProviderMapping, Provider]],
-        media_item: MediaItemType,
-    ) -> StreamDetails | None:
-        """
-        Request stream details from ordered provider mapping candidates.
-
-        A library item's mapping whose own provider no longer finds the item is marked
-        unavailable.
-
-        :param candidates: Candidates in mapping and compatible-instance order.
-        :param media_item: The media item the candidates belong to.
-        :return: The first resolved stream details, or None when every candidate failed.
-        :raises RateLimited: When no candidate resolved and a provider is rate limited.
-        :raises RetriesExhausted: When no candidate resolved and a provider gave up retrying.
-        :raises AudioError: The last (actionable) audio error when no candidate resolved.
-        """
-        last_audio_error: AudioError | None = None
-        temporary_error: RateLimited | RetriesExhausted | None = None
-        for mapping, provider in candidates:
-            # any provider that streams its own items can own the mapping
-            try:
-                stream_prov = cast("AudioStreamMixin", provider)
-                with request_priority(RequestPriority.HIGH):
-                    return await stream_prov.get_stream_details(
-                        mapping.item_id, media_item.media_type
-                    )
-            except AudioError as err:
-                # remember the last one so its (actionable) message can be re-raised
-                last_audio_error = err
-                self.logger.warning("%s", err)
-            except MediaNotFoundError as err:
-                self.logger.warning("%s", err)
-                # another account of the same service may simply lack the item
-                if provider.instance_id == mapping.provider_instance:
-                    self.mass.create_task(
-                        self.mass.music.mark_provider_mapping_unavailable(media_item, mapping)
-                    )
-            except (RateLimited, RetriesExhausted) as err:
-                # the provider asked us to back off, the item may well play once it clears
-                temporary_error = err
-                self.logger.warning("%s", err)
-            except MusicAssistantError as err:
-                self.logger.warning("%s", err)
-        if temporary_error is not None:
-            raise temporary_error
-        if last_audio_error is not None:
-            raise last_audio_error
-        return None
-
-    def _fill_in_mapping_audio_format(
-        self, media_item: MediaItemType, streamdetails: StreamDetails
-    ) -> None:
-        """
-        Store the audio format a stream revealed on the library mapping that served it.
-
-        A mapping added without fetching the provider item (e.g. from a MusicBrainz link)
-        ranks last among the item's sources until its format is known; the streamdetails
-        supply it at no extra provider request. A mapping that already has a format keeps
-        it, unless its provider declares that the stream's format supersedes the catalog's.
-        Only the mapping of the instance that served the stream is written: another account
-        of the same service may be on a different tier.
-
-        :param media_item: The library item being played.
-        :param streamdetails: The streamdetails a provider resolved for it.
-        """
-        mapping = next(
-            (
-                mapping
-                for mapping in media_item.provider_mappings
-                if mapping.provider_instance == streamdetails.provider
-                and mapping.item_id == streamdetails.item_id
-            ),
-            None,
-        )
-        if mapping is None or streamdetails.audio_format.content_type == ContentType.UNKNOWN:
-            return
-        if mapping.audio_format.content_type != ContentType.UNKNOWN:
-            provider = self.mass.get_provider(streamdetails.provider)
-            if (
-                not isinstance(provider, MusicProvider)
-                or not provider.stream_format_supersedes_catalog
-                or mapping.audio_format == streamdetails.audio_format
-            ):
-                return
-        # ffmpeg fills in more of the streamdetails' format once the stream runs, so the
-        # mapping gets its own copy of what the provider declared
-        audio_format = replace(streamdetails.audio_format)
-        # the queue keeps this media item, so its next selection ranks on the format
-        # right away instead of writing it again
-        mapping.audio_format = audio_format
-        self.mass.create_task(self._update_mapping_audio_format(media_item, mapping, audio_format))
-
-    async def _update_mapping_audio_format(
-        self, media_item: MediaItemType, mapping: ProviderMapping, audio_format: AudioFormat
-    ) -> None:
-        """Persist the audio format on a library item's provider mapping."""
-        # the item or its mapping may be gone by now, e.g. removed while the queue held it
-        with suppress(MediaNotFoundError):
-            await self.mass.music.update_provider_mapping(
-                media_item.media_type,
-                media_item.item_id,
-                mapping.provider_instance,
-                mapping.item_id,
-                audio_format=audio_format,
-            )
-
-    async def _get_media_stream(
+    async def _get_media_stream(  # noqa: PLR0912, PLR0915
         self,
         streamdetails: StreamDetails,
         pcm_format: AudioFormat,
         seek_position: int,
         filter_params: list[str] | None,
         chunk_seconds: float,
+        audio_buffer: AudioBuffer | None = None,
     ) -> AsyncGenerator[bytes]:
         """
         Stream one provider source as raw PCM.
@@ -5122,6 +4400,8 @@ class StreamsAudio:
         :param seek_position: Requested seek offset in seconds.
         :param filter_params: Optional ffmpeg filter expressions.
         :param chunk_seconds: Size of each yielded chunk in seconds of audio.
+        :param audio_buffer: The audio buffer this stream fills, which is told the length
+            an earlier stream of the item measured, or the one its source reports.
         """
         mass = self.mass
         logger = self.logger.getChild("media_stream")
@@ -5132,6 +4412,13 @@ class StreamsAudio:
         # the resolver below zeroes out seek_position where the seek is delegated to the
         # source itself, so keep the requested position for the duration writeback
         requested_seek_position = seek_position
+        # only a track gets a length declared, from the buffer its stream fills; it is looked
+        # up while the source is opened, so the start of a stream never waits for the cache
+        length_lookup = (
+            mass.create_task(get_measured_duration(mass, streamdetails.uri))
+            if audio_buffer is not None and streamdetails.media_type == MediaType.TRACK
+            else None
+        )
 
         # work out audio source for these streamdetails
         audio_source, seek_position, extra_input_args = await self._resolve_media_stream_source(
@@ -5151,19 +4438,30 @@ class StreamsAudio:
             extra_input_args += ["-readrate", "1", "-readrate_initial_burst", "0.5"]
 
         # skip a remote MP3's ID3 tag on every launch and handle seek support
+        ffmpeg_seek_position = 0
+        approximate_seek = False
+        ffmpeg_input_format = arriving_audio_format(streamdetails)
         if streamdetails.duration and streamdetails.allow_seek:
             await self._add_remote_mp3_input_args(
                 streamdetails, audio_source, extra_input_args, seeking=bool(seek_position)
             )
             if seek_position:
                 extra_input_args += ["-ss", str(int(seek_position))]
+                # a seek by byte offset lands near the position, so where the stream
+                # started is not known and nothing measured from it can be trusted
+                approximate_seek = seeks_by_byte_offset(
+                    audio_source if isinstance(audio_source, str) else "-",
+                    ffmpeg_input_format,
+                    extra_input_args,
+                )
+                ffmpeg_seek_position = 0 if approximate_seek else int(seek_position)
 
         bytes_sent = 0
         finished = False
         cancelled = False
         first_chunk_received = False
+        duration_estimated = False
         ffmpeg_loglevel = "debug" if self.logger.isEnabledFor(VERBOSE_LOG_LEVEL) else "info"
-        ffmpeg_input_format = arriving_audio_format(streamdetails)
         pass_fds: tuple[int, ...] = ()
         if isinstance(audio_source, str):
             inputs, pass_fds = await self.open_local_files(streamdetails, [audio_source])
@@ -5230,8 +4528,24 @@ class StreamsAudio:
                     # Some providers omit (or report 0 for) the item duration; ffmpeg can
                     # usually probe it from the source. Only apply when missing so we
                     # don't clobber an accurate provider value with a rounded one.
-                    if ffmpeg_proc.parsed_duration is not None and not streamdetails.duration:
-                        streamdetails.duration = ffmpeg_proc.parsed_duration
+                    duration_estimated = take_source_length(
+                        streamdetails, ffmpeg_proc, approximate_seek=approximate_seek
+                    )
+                    if audio_buffer is not None and ffmpeg_proc.parsed_duration:
+                        audio_buffer.source_length_read = True
+                    if (
+                        audio_buffer is not None
+                        # the length a provider reported for its own audio stands
+                        and audio_buffer.source_duration is None
+                        # the length of the whole item only tells what follows where the
+                        # stream is known to start: a seek by byte offset lands near its
+                        # position, and a source that took the seek itself may report only
+                        # what it delivers
+                        and (ffmpeg_seek_position or not requested_seek_position)
+                    ):
+                        audio_buffer.source_duration = measured_or_reported_length(
+                            lookup_result(length_lookup), reported_source_length(ffmpeg_proc)
+                        )
                     logger.debug(
                         "First chunk received after %.2f seconds (codec detected: %s)",
                         mass.loop.time() - stream_start,
@@ -5255,7 +4569,7 @@ class StreamsAudio:
             if feeder_exception := ffmpeg_proc.stdin_feeder_exception:
                 raise feeder_exception  # noqa: TRY301 - handled by except below
             if ffmpeg_proc.returncode not in (0, None):
-                log_trail = "\n".join(list(ffmpeg_proc.log_history)[-5:])
+                log_trail = mask_ffmpeg_log("\n".join(list(ffmpeg_proc.log_history)[-5:]))
                 raise AudioError(f"FFMpeg exited with code {ffmpeg_proc.returncode}: {log_trail}")  # noqa: TRY301 - handled by except below
             if bytes_sent == 0:
                 # edge case: no audio data was received at all
@@ -5267,13 +4581,13 @@ class StreamsAudio:
                 cancelled = True
                 raise
             if feeder_exception := ffmpeg_proc.stdin_feeder_exception:
-                if isinstance(feeder_exception, ProviderStreamLimitError):
+                if isinstance(feeder_exception, ProviderStreamLimitError | RadioStreamRefusedError):
                     raise ffmpeg_proc.stdin_feeder_exception
                 err = feeder_exception
-            if isinstance(err, ProviderStreamLimitError):
+            if isinstance(err, ProviderStreamLimitError | RadioStreamRefusedError):
                 raise
             # dump the last 10 lines of the log in case of an unclean exit
-            logger.warning("\n".join(list(ffmpeg_proc.log_history)[-10:]))
+            logger.warning(mask_ffmpeg_log("\n".join(list(ffmpeg_proc.log_history)[-10:])))
             raise AudioError(f"Error while streaming: {err}") from err
         finally:
             for fd in pass_fds:
@@ -5289,10 +4603,37 @@ class StreamsAudio:
             # determine how many seconds we've received
             # for pcm output we can calculate this easily
             seconds_received = bytes_sent / pcm_format.pcm_sample_size if bytes_sent else 0
-            # store accurate duration, but only for a playthrough from the very start:
-            # a seeked stream yields the remaining audio, not the item's full length
-            if finished and not requested_seek_position and seconds_received:
-                streamdetails.duration = int(seconds_received)
+            # seconds_received is media-time: the buffer applies playback speed when reading
+            # store accurate duration, but only where it is known how far into the item the
+            # stream started: a seek the source took itself yields just the remaining audio
+            if (
+                finished
+                and seconds_received
+                and (ffmpeg_seek_position or not requested_seek_position)
+            ):
+                delivered_seconds = ffmpeg_seek_position + seconds_received
+                logger.debug(
+                    "Decoded %s to its end: %.3f seconds, listed with %s, its source reports %s",
+                    streamdetails.uri,
+                    delivered_seconds,
+                    streamdetails.duration,
+                    ffmpeg_proc.parsed_duration,
+                )
+                measured_length = apply_measured_duration(
+                    streamdetails,
+                    delivered_seconds,
+                    source_duration=confirmed_source_length(ffmpeg_proc, delivered_seconds),
+                    duration_estimated=duration_estimated,
+                )
+                if (
+                    measured_length
+                    and length_lookup is not None
+                    # a decode from a position is only as exact as the seek to it
+                    and not requested_seek_position
+                ):
+                    mass.create_task(
+                        store_measured_duration(mass, streamdetails.uri, measured_length)
+                    )
 
             logger.log(
                 VERBOSE_LOG_LEVEL,
@@ -5349,39 +4690,17 @@ class StreamsAudio:
 
     async def _refresh_radio_stream_details(self, streamdetails: StreamDetails) -> None:
         """Point radio stream details at a fresh stream from the provider that issued them."""
-        # pin the exact instance, see _resolve_media_stream_source
-        provider = self.mass.get_provider(streamdetails.provider, return_unavailable=True)
-        if provider is None or not provider.available:
-            raise ProviderUnavailableError(
-                f"Provider {streamdetails.provider} for stream is no longer available"
-            )
-        stream_prov = cast("AudioStreamMixin", provider)
+        stream_prov = self._issuing_stream_provider(streamdetails)
         with request_priority(RequestPriority.HIGH):
             fresh = await stream_prov.get_stream_details(
                 streamdetails.item_id, streamdetails.media_type
             )
-        await self._resolve_radio_stream_details(fresh)
+        await self._radio.resolve_radio_stream_details(fresh)
         # updated in place: the queue item holds these details, metadata callback included
         streamdetails.path = fresh.path
         streamdetails.stream_type = fresh.stream_type
         streamdetails.audio_format = fresh.audio_format
         streamdetails.data = fresh.data
-
-    async def _resolve_radio_stream_details(self, streamdetails: StreamDetails) -> None:
-        """Resolve the playable url and stream type of radio stream details in place."""
-        if not (
-            streamdetails.stream_type in (StreamType.ICY, StreamType.HLS, StreamType.HTTP)
-            and streamdetails.media_type == MediaType.RADIO
-            and isinstance(streamdetails.path, str)
-        ):
-            return
-        resolved_url, stream_type = await self.resolve_radio_stream(streamdetails.path)
-        streamdetails.path = resolved_url
-        streamdetails.stream_type = stream_type
-        # Set up metadata monitoring callback for HLS radio streams, if not already set
-        if stream_type == StreamType.HLS and not streamdetails.stream_metadata_update_callback:
-            streamdetails.stream_metadata_update_callback = partial(self._update_hls_radio_metadata)
-            streamdetails.stream_metadata_update_interval = 5
 
     def _report_crossfade_mode(
         self,
@@ -5596,6 +4915,23 @@ class StreamsAudio:
             )
         )
 
+    def _player_has_next_item(
+        self, protocol_id: str | None, flow_mode: bool, next_item: QueueItem
+    ) -> bool:
+        """
+        Return whether the player of the item streams holds the item after the boundary.
+
+        :param protocol_id: The protocol that plays the item streams; not needed for a flow
+            stream.
+        :param flow_mode: Whether the items play on one flow stream.
+        :param next_item: The queue item that plays after the boundary.
+        """
+        # a flow stream carries the next item itself
+        if flow_mode or protocol_id is None:
+            return True
+        protocol = self.mass.players.get_protocol(protocol_id)
+        return protocol is None or protocol.has_received_next_item(next_item)
+
     @staticmethod
     def _same_album(queue_item: QueueItem, next_item: QueueItem) -> bool:
         """
@@ -5725,14 +5061,7 @@ class StreamsAudio:
                     seek_position=seek_position if streamdetails.can_seek else 0,
                 )
             else:
-                # Pin the exact instance: a domain fallback would stream from a sibling
-                # account while the source-stream slot is charged to the issuing instance.
-                provider = self.mass.get_provider(streamdetails.provider, return_unavailable=True)
-                if provider is None or not provider.available:
-                    raise ProviderUnavailableError(
-                        f"Provider {streamdetails.provider} for stream is no longer available"
-                    )
-                stream_prov = cast("AudioStreamMixin", provider)
+                stream_prov = self._issuing_stream_provider(streamdetails)
                 audio_source = stream_prov.get_audio_stream(
                     streamdetails, seek_position=seek_position if streamdetails.can_seek else 0
                 )
@@ -5740,11 +5069,17 @@ class StreamsAudio:
         if stream_type == StreamType.ICY:
             assert streamdetails.path is not None
             assert isinstance(streamdetails.path, (str, list))
-            audio_source = self.get_reconnecting_icy_radio_stream(streamdetails.path, streamdetails)
+            audio_source = self._radio.get_reconnecting_icy_radio_stream(
+                streamdetails.path, streamdetails
+            )
             return audio_source, 0, extra_input_args
         if stream_type == StreamType.SHOUTCAST:
             assert isinstance(streamdetails.path, str)
-            return self.get_shoutcast_stream(streamdetails.path, streamdetails), 0, extra_input_args
+            return (
+                self._radio.get_shoutcast_stream(streamdetails.path, streamdetails),
+                0,
+                extra_input_args,
+            )
         if stream_type == StreamType.IN_BAND:
             assert isinstance(streamdetails.path, str)  # for type checking
 
@@ -5754,18 +5089,20 @@ class StreamsAudio:
             audio_source = get_chained_ogg_stream(
                 self.mass,
                 streamdetails.path,
-                metadata_callback=partial(self._handle_inband_metadata, streamdetails),
+                metadata_callback=partial(self._radio.handle_inband_metadata, streamdetails),
             )
             # seeking not possible on radio streams
             return audio_source, 0, extra_input_args
         if stream_type == StreamType.HLS:
             assert isinstance(streamdetails.path, str)  # for type checking
-            substream = await self.get_hls_substream(streamdetails.path)
+            substream = await self._radio.get_hls_substream(streamdetails.path)
             if streamdetails.media_type == MediaType.RADIO:
                 # HLS streams (especially the BBC) struggle when they're played directly
                 # with ffmpeg, where they just stop after some minutes,
                 # so we tell ffmpeg to loop around in this case.
-                start_segments, start_seconds = await self._get_hls_radio_start(substream.path)
+                start_segments, start_seconds = await self._radio.get_hls_radio_start(
+                    substream.path
+                )
                 if streamdetails.data is None:
                     streamdetails.data = {}
                 if isinstance(streamdetails.data, dict):
@@ -5805,18 +5142,21 @@ class StreamsAudio:
         # PCM it delivers here, and providers that advertise a codec instead rely
         # on the ffmpeg path below to notice their source ending
         if streamdetails.audio_format == pcm_format:
-            source_gen = self._open_audio_source_generator(streamdetails)
-            async for chunk in realtime_pcm_pacer(source_gen, pcm_format):
-                yield chunk
+            async with aclosing(self._open_audio_source_generator(streamdetails)) as paced:
+                async for chunk in paced:
+                    yield chunk
             return
         # format mismatch → fall back to ffmpeg for resampling (still small chunks)
-        async for chunk in self.get_media_stream(
-            streamdetails=streamdetails,
-            pcm_format=pcm_format,
-            filter_params=None,
-            chunk_seconds=AUDIO_SOURCE_CHUNK_SECONDS,
-        ):
-            yield chunk
+        async with aclosing(
+            self.get_media_stream(
+                streamdetails=streamdetails,
+                pcm_format=pcm_format,
+                filter_params=None,
+                chunk_seconds=AUDIO_SOURCE_CHUNK_SECONDS,
+            )
+        ) as media_stream:
+            async for chunk in media_stream:
+                yield chunk
 
     def _open_audio_source_generator(
         self,
@@ -5824,239 +5164,45 @@ class StreamsAudio:
         seek_position: int = 0,
     ) -> AsyncGenerator[bytes]:
         """
-        Open the raw PCM generator for an AudioSource.
+        Open the raw PCM generator for an AudioSource, paced at its own sample rate.
 
         :param streamdetails: Details of the AudioSource to stream.
         :param seek_position: Requested seek offset in seconds.
         """
+        arriving_format = arriving_audio_format(streamdetails)
         if streamdetails.stream_type == StreamType.CUSTOM:
-            # pin the exact instance, see _resolve_media_stream_source
-            provider = self.mass.get_provider(streamdetails.provider, return_unavailable=True)
-            if provider is None or not provider.available:
-                raise ProviderUnavailableError(
-                    f"Provider {streamdetails.provider} for stream is no longer available"
-                )
-            stream_prov = cast("AudioStreamMixin", provider)
-            audio_source = stream_prov.get_audio_stream(
-                streamdetails, seek_position=seek_position if streamdetails.can_seek else 0
+            stream_prov = self._issuing_stream_provider(streamdetails)
+            audio_source = audio_source_silence_keepalive(
+                stream_prov.get_audio_stream(
+                    streamdetails, seek_position=seek_position if streamdetails.can_seek else 0
+                ),
+                arriving_format,
             )
-            return audio_source_silence_keepalive(
-                audio_source, arriving_audio_format(streamdetails)
-            )
-        if streamdetails.stream_type == StreamType.NAMED_PIPE:
+        elif streamdetails.stream_type == StreamType.NAMED_PIPE:
             assert isinstance(streamdetails.path, str)  # for type checking
-            return read_named_pipe(streamdetails.path)
-        raise AudioError(f"Unsupported stream_type {streamdetails.stream_type} for AudioSource")
-
-    def _handle_inband_metadata(
-        self, streamdetails: StreamDetails, metadata: dict[str, str]
-    ) -> None:
-        """Handle metadata extracted from a chained Ogg stream."""
-        title = metadata.get("title", "")
-        artist = metadata.get("artist", "")
-        album = metadata.get("album", "")
-        if not artist and " - " in title:
-            artist, title = title.split(" - ", 1)
-        if not (title or artist):
-            return
-
-        stream_title = f"{artist} - {title}" if artist and title else title or artist
-        cleaned_title = clean_stream_title(stream_title)
-        if not cleaned_title:
-            return
-        if self._record_inband_stream_title(streamdetails, cleaned_title):
-            return
-        if cleaned_title != streamdetails.stream_title:
-            self.logger.log(VERBOSE_LOG_LEVEL, "In-band metadata: %s", cleaned_title)
-            streamdetails.stream_title = cleaned_title
-            self._update_radio_stream_metadata(
-                streamdetails,
-                artist=artist or None,
-                title=title or cleaned_title,
-                album=album or None,
-            )
-
-    def _record_inband_stream_title(self, streamdetails: StreamDetails, cleaned_title: str) -> bool:
-        """
-        Record an in-band stream title for provider-owned metadata, if applicable.
-
-        When a provider opts into owning stream_metadata (and stream_title is only
-        a derived view of it), writing either from the stream reader would fight the
-        provider. The cleaned in-band title is recorded on StreamDetails.data instead,
-        as the identity signal for the provider callback.
-
-        :param streamdetails: StreamDetails carrying the stream.
-        :param cleaned_title: Cleaned in-band stream title.
-        :returns: True when recorded (the caller must not write stream metadata);
-            False when no provider callback exists and normal handling applies.
-        """
-        if (
-            streamdetails.stream_metadata_update_callback is None
-            or streamdetails.data is None
-            or not streamdetails.data.get(STREAMDETAILS_INBAND_TITLE_HANDOFF_KEY)
-        ):
-            return False
-        if streamdetails.data.get(STREAMDETAILS_INBAND_TITLE_KEY) != cleaned_title:
-            # occupancy approximates how far this detection leads audible playback
-            buffer = streamdetails.buffer
-            self.logger.debug(
-                "In-band stream title: %s (buffer occupancy: %ss)",
-                cleaned_title,
-                buffer.size_seconds if buffer is not None else "unknown",
-            )
-            streamdetails.data[STREAMDETAILS_INBAND_TITLE_KEY] = cleaned_title
-        return True
-
-    def _parse_icy_metadata(self, meta_data: bytes, streamdetails: StreamDetails) -> None:
-        """
-        Parse ICY metadata and update streamdetails.
-
-        Sets the cleaned stream title and, when the title parses as "Artist - Track",
-        triggers a radio-artwork metadata update.
-
-        :param meta_data: Raw metadata bytes from an ICY stream chunk.
-        :param streamdetails: StreamDetails to update with parsed title and metadata.
-        """
-        if not meta_data:
-            return
-
-        meta_data = meta_data.rstrip(b"\0")
-        # Match StreamTitle, handling apostrophes in titles
-        stream_title_re = re.search(rb"StreamTitle='(.*?)';", meta_data)
-
-        if not stream_title_re:
-            self.logger.log(
-                VERBOSE_LOG_LEVEL,
-                "ICY metadata does not contain StreamTitle field. Raw: %s",
-                meta_data.decode("utf-8", errors="replace")[:200],
-            )
-            return
-
-        try:
-            # in 99% of the cases the stream title is utf-8 encoded
-            stream_title = stream_title_re.group(1).decode("utf-8")
-        except UnicodeDecodeError:
-            # fallback to iso-8859-1
-            stream_title = stream_title_re.group(1).decode("iso-8859-1", errors="replace")
-
-        cleaned_stream_title = clean_stream_title(stream_title)
-
-        if not cleaned_stream_title:
-            return
-
-        if self._record_inband_stream_title(streamdetails, cleaned_stream_title):
-            return
-
-        if cleaned_stream_title == streamdetails.stream_title:
-            return
-
-        self.logger.log(VERBOSE_LOG_LEVEL, "ICY Radio streamtitle original: %s", stream_title)
-        self.logger.log(
-            VERBOSE_LOG_LEVEL, "ICY Radio streamtitle cleaned: %s", cleaned_stream_title
-        )
-        streamdetails.stream_title = cleaned_stream_title
-
-        # Prefer station-provided cover art from the ICY 'StreamUrl' field (when it is
-        # an image) over the MusicBrainz artwork lookup in _update_radio_stream_metadata.
-        image_url = self._parse_icy_image_url(meta_data)
-
-        # Parse the original title for structured fields first so stations that announce
-        # an album can refine the artwork lookup; fall back to the "Artist - Track" split.
-        album: str | None = None
-        if parsed := parse_station_stream_title(stream_title):
-            track_name, artist_name_raw, album = parsed
-        elif " - " in cleaned_stream_title:
-            artist_name_raw, track_name = (
-                part.strip() for part in cleaned_stream_title.split(" - ", 1)
-            )
+            audio_source = read_named_pipe(streamdetails.path)
         else:
-            return
+            raise AudioError(f"Unsupported stream_type {streamdetails.stream_type} for AudioSource")
+        # -readrate limits how fast ffmpeg reads, not how fast the pipe in front of it
+        # fills: unpaced, a producer that writes faster than realtime (librespot's pipe
+        # backend) fills every buffer behind it with audio that a skip has to play out.
+        return realtime_pcm_pacer(audio_source, arriving_format)
 
-        if artist_name_raw and track_name:
-            self.logger.debug(
-                "ICY metadata: artist='%s', track='%s', album='%s'",
-                artist_name_raw,
-                track_name,
-                album,
+    def _issuing_stream_provider(self, streamdetails: StreamDetails) -> AudioStreamMixin:
+        """
+        Return the provider instance that issued the stream details, to stream them from.
+
+        :param streamdetails: The stream details to stream.
+        :raises ProviderUnavailableError: When that instance is no longer available.
+        """
+        # Pin the exact instance: a domain fallback would stream from a sibling
+        # account while the source-stream slot is charged to the issuing instance.
+        provider = self.mass.get_provider(streamdetails.provider, return_unavailable=True)
+        if provider is None or not provider.available:
+            raise ProviderUnavailableError(
+                f"Provider {streamdetails.provider} for stream is no longer available"
             )
-            self._update_radio_stream_metadata(
-                streamdetails,
-                artist=artist_name_raw,
-                title=track_name,
-                album=album,
-                image_url=image_url,
-            )
-
-    def _parse_icy_image_url(self, meta_data: bytes) -> str | None:
-        """
-        Return a PNG or JPEG cover-art URL from the ICY 'StreamUrl' field, if present.
-
-        :param meta_data: Raw metadata bytes from an ICY stream chunk.
-        """
-        # The trailing semicolon is optional to match sources that omit it.
-        stream_url_re = re.search(rb"StreamUrl='([^']*)'", meta_data)
-        if not stream_url_re:
-            return None
-        try:
-            image_url = stream_url_re.group(1).decode("utf-8").strip()
-        except UnicodeDecodeError:
-            return None
-        if not image_url:
-            return None
-        # StreamUrl is not a standardized artwork field (reference clients such as VLC
-        # ignore it and it conventionally holds a station website link), so only accept
-        # values that point at a PNG or JPEG image.
-        parsed = urlparse(image_url)
-        if parsed.scheme not in ("http", "https"):
-            return None
-        if not parsed.path.lower().endswith((".png", ".jpg", ".jpeg")):
-            return None
-        if image_url in ICY_PLACEHOLDER_IMAGE_URLS:
-            return None
-        self.logger.debug("ICY metadata: StreamUrl image='%s'", image_url)
-        return image_url
-
-    async def _validate_shoutcast_stream(self, url: str) -> bool:
-        """
-        Return True if the URL responds with a legacy Shoutcast "ICY 200 OK" line.
-
-        :param url: The URL to validate.
-        """
-        try:
-            parsed = urlparse(url)
-            host = parsed.hostname
-            port = parsed.port or 80
-            path = parsed.path or "/"
-            if parsed.query:
-                path = f"{path}?{parsed.query}"
-
-            # Open raw socket connection with timeout
-            reader, writer = await asyncio.wait_for(asyncio.open_connection(host, port), timeout=10)
-            try:
-                # Send minimal HTTP request with ICY metadata header
-                request = f"GET {path} HTTP/1.1\r\nHost: {host}\r\nIcy-MetaData: 1\r\n\r\n"
-                writer.write(request.encode())
-                await writer.drain()
-
-                # Read just the response line
-                response_line = await asyncio.wait_for(reader.readline(), timeout=5)
-            finally:
-                writer.close()
-                await writer.wait_closed()
-
-            # Check if response starts with "ICY"
-            decoded_line = response_line.decode("latin-1", errors="ignore").strip()
-            return decoded_line.startswith("ICY")
-
-        except TimeoutError:
-            self.logger.debug("Timeout during Shoutcast validation for %s", url)
-            return False
-        except OSError, ConnectionError:
-            self.logger.debug("Connection failed during Shoutcast validation for %s", url)
-            return False
-        except UnicodeDecodeError:
-            self.logger.debug("Invalid response encoding during Shoutcast validation for %s", url)
-            return False
+        return cast("AudioStreamMixin", provider)
 
     def _resolve_player_dsp_config(self, player: PlayerProtocol) -> DSPConfig:
         """
@@ -6125,31 +5271,109 @@ class StreamsAudio:
             for output_player in output_players
         )
 
-    def _get_output_channels(self, player: PlayerProtocol | None, protocol_id: str) -> str:
+    def _output_format(
+        self,
+        output_format_str: str,
+        player: PlayerProtocol,
+        content_sample_rate: int,
+        content_bit_depth: int,
+        media_type: MediaType,
+        source_bit_depth: int,
+    ) -> AudioFormat:
         """
-        Return the configured output channels for the rendering protocol.
+        Return the format audio is encoded in for a player, see `get_output_format`.
 
-        The value stored on the rendering protocol itself (the protocol section of
-        the config UI) wins, else the one stored on the protocol it rides on (such
-        as the AirPlay output under a Sendspin bridge), else the one stored on the
-        own protocol of its player (the native section), else stereo.
-
-        :param player: The protocol that renders the audio, if it is attached.
-        :param protocol_id: The id of the protocol that renders the audio.
+        :param output_format_str: The codec the player asked for.
+        :param player: The player the audio is encoded for.
+        :param content_sample_rate: Sample rate of the internal PCM being encoded.
+        :param content_bit_depth: Bit depth of the internal PCM being encoded.
+        :param media_type: Media type being streamed.
+        :param source_bit_depth: Bit depth of the source.
         """
-        own = player.player.own_protocol if player and player.player else None
-        fallback = (
-            self.mass.config.get_protocol_value(own.protocol_id, CONF_OUTPUT_CHANNELS, "stereo")
-            if own
-            else "stereo"
-        )
-        if player and (underlying_id := player.underlying_protocol_id):
-            fallback = self.mass.config.get_protocol_value(
-                underlying_id, CONF_OUTPUT_CHANNELS, fallback
+        content_type: ContentType = ContentType.try_parse(output_format_str)
+        player_supported_rates = player.get_supported_sample_rates(content_type)
+        supported_sample_rates = [sr for sr, _ in player_supported_rates]
+        if content_sample_rate in supported_sample_rates:
+            output_sample_rate = content_sample_rate
+        else:
+            output_sample_rate = max(supported_sample_rates)
+        # only consider bit depths that are actually paired with the chosen sample rate
+        bit_depths_for_rate = [
+            bd for (sr, bd) in player_supported_rates if sr == output_sample_rate
+        ]
+        output_bit_depth = min(content_bit_depth, max(bit_depths_for_rate, default=16))
+
+        if not content_type.is_lossless():
+            # no point in having a higher bit depth for lossy formats
+            output_bit_depth = 16
+            output_sample_rate = min(48000, output_sample_rate)
+        if media_type not in (MediaType.AUDIO_SOURCE, MediaType.FLOW_STREAM):
+            # content_bit_depth is the internal PCM depth (32 bit float once crossfade,
+            # normalization or DSP runs), so cap on the source instead: a 16 bit or lossy
+            # source stays 16 bit while a hi-res one keeps its own depth. Round up to a
+            # container width, which is what the encoders and content length headers assume.
+            source_container_bit_depth = (
+                16 if source_bit_depth <= 16 else 24 if source_bit_depth <= 24 else 32
             )
-        return self.mass.config.get_protocol_value(
-            player.protocol_id if player else protocol_id, CONF_OUTPUT_CHANNELS, fallback
+            output_bit_depth = min(output_bit_depth, source_container_bit_depth)
+        if output_format_str == "pcm":
+            content_type = ContentType.from_bit_depth(output_bit_depth)
+
+        output_channels_str = self.get_output_channels(player, player.protocol_id)
+        fmt = AudioFormat(
+            content_type=content_type,
+            sample_rate=output_sample_rate,
+            bit_depth=output_bit_depth,
+            channels=1 if output_channels_str != "stereo" else 2,
         )
+        fmt.bit_rate = get_bit_rate(fmt)
+        return fmt
+
+    def _get_crossover_params(
+        self, protocol_id: str, audio_format: AudioFormat, *, subwoofer: bool
+    ) -> list[str | ComplexFilter]:
+        """
+        Return the filters that split the bass between a subwoofer and the main speakers.
+
+        :param protocol_id: The id of the protocol of the multi-channel player.
+        :param audio_format: The PCM format the filters run at.
+        :param subwoofer: True for the subwoofer, False for a main speaker that plays with it.
+        """
+        config = self.mass.config
+        frequency = config.get_protocol_value(
+            protocol_id, CONF_CROSSOVER_FREQUENCY, DEFAULT_CROSSOVER_FREQUENCY
+        )
+        high_pass_mains = config.get_protocol_value(
+            protocol_id, CONF_HIGH_PASS_MAIN_SPEAKERS, DEFAULT_HIGH_PASS_MAIN_SPEAKERS
+        )
+        # two 12 dB/oct sections make the Linkwitz-Riley low-pass and high-pass that sum
+        # flat; next to main speakers that play the full range, one section adds the least
+        # bass around the crossover
+        if subwoofer:
+            mode = HighLowPassMode.LOW_PASS
+            own_crossover = config.get_protocol_value(
+                protocol_id, CONF_SUBWOOFER_OWN_CROSSOVER, DEFAULT_SUBWOOFER_OWN_CROSSOVER
+            )
+            sections = 0 if own_crossover else 2 if high_pass_mains else 1
+        else:
+            mode = HighLowPassMode.HIGH_PASS
+            sections = 2 if high_pass_mains else 0
+        section = HighLowPassFilter(
+            enabled=True, mode=mode, frequency=frequency, slope=HighLowPassSlope.DB12
+        )
+        # a high-pass or low-pass reads no impulse response
+        params = filter_to_ffmpeg_params(section, audio_format, ir_dir="") * sections
+        if subwoofer and (
+            # a gain above 0 dB clips loud bass
+            level := min(
+                config.get_protocol_value(
+                    protocol_id, CONF_SUBWOOFER_LEVEL, DEFAULT_SUBWOOFER_LEVEL
+                ),
+                0,
+            )
+        ):
+            params.append(f"volume={level}dB")
+        return params
 
     def _pick_pcm_bit_depth(
         self,
@@ -6232,63 +5456,11 @@ class StreamsAudio:
             channels=min(source_format.channels, 2),
         )
 
-    def _flow_restart_context(
-        self, queue_id: str, protocol_player: PlayerProtocol | None
-    ) -> tuple[str, list[int]]:
-        """
-        Resolve the flow mode config and supported sample rates for restart decisions.
-
-        Prefers the protocol actually consuming the flow stream over the one that
-        renders for the queue's player now.
-        """
-        if protocol_player is None and (player := self.mass.players.get_player(queue_id)):
-            protocol_player = player.resolve_output_protocol()
-        if protocol_player is None:
-            return FLOW_MODE_SAMPLE_RATE_SMART, []
-        flow_mode_sample_rate_conf = cast(
-            "str",
-            protocol_player.config.get_value(
-                CONF_FLOW_MODE_SAMPLE_RATE, FLOW_MODE_SAMPLE_RATE_SMART
-            ),
-        )
-        supported_sample_rates = sorted(
-            {sr for sr, _ in protocol_player.get_supported_sample_rates()}
-        )
-        return flow_mode_sample_rate_conf, supported_sample_rates
-
-    def _flow_stream_needs_restart(
-        self,
-        queue_track: QueueItem,
-        pcm_format: AudioFormat,
-        supported_sample_rates: list[int],
-        flow_mode_sample_rate_conf: str,
-        is_first_track: bool,
-        consumer_restarts: bool | None = None,
-    ) -> bool:
+    def _flow_stream_needs_restart(self, queue_track: QueueItem) -> bool:
         """
         Return True if the upcoming queue track requires exiting the flow stream.
 
-        Covers every case where the flow loop should break and hand control back to
-        the queue controller for restart:
-
-        - Live media (radio, audio sources): cannot be played inside a flow,
-          the controller will fall back to a single-item stream.
-        - Sample rate mismatch ('smart' / 'bit_perfect' modes only): the next
-          track's sample rate (snapped up to the closest supported player rate,
-          mirroring select_flow_pcm_format's anchoring logic) is incompatible with
-          the current flow rate, so a new flow must be opened. A consumer that decides
-          about restarts itself takes the place of this check.
-
-        The first (anchor) track is always allowed to continue for the sample
-        rate check; select_flow_pcm_format has already snapped the flow rate to it.
-
         :param queue_track: The upcoming queue item.
-        :param pcm_format: The current flow stream's PCM format.
-        :param supported_sample_rates: Sorted list of the player's supported rates.
-        :param flow_mode_sample_rate_conf: The flow mode sample rate config value.
-        :param is_first_track: Whether this is the first track of the flow stream.
-        :param consumer_restarts: Whether the consumer of the flow restarts it for the
-            upcoming track, if it decides that itself.
         """
         # live audio (radio, plugin or audio source) cannot be flowed; let the
         # queue controller fall back to single-item streaming for this item
@@ -6301,211 +5473,7 @@ class StreamsAudio:
                 queue_track.media_type,
             )
             return True
-
-        if is_first_track or queue_track.streamdetails is None:
-            return False
-        if consumer_restarts is not None:
-            if consumer_restarts:
-                self.logger.info(
-                    "Track %s (%s) needs a new flow stream for the consumer of the flow "
-                    "- breaking out to restart flow stream",
-                    queue_track.queue_item_id,
-                    queue_track.name,
-                )
-            return consumer_restarts
-        raw_next_rate = queue_track.streamdetails.audio_format.sample_rate
-        if not raw_next_rate or not supported_sample_rates:
-            return False
-        effective_next_rate = _snap_supported_rate_up(raw_next_rate, supported_sample_rates)
-
-        # branch order mirrors select_flow_pcm_format: fixed-rate modes resample
-        # everything to the chosen rate (no restart); bit_perfect restarts on any
-        # mismatch; anything else falls through to smart-anchor behavior so
-        # unknown/legacy config values don't silently pin the flow forever.
-        if flow_mode_sample_rate_conf in (
-            FLOW_MODE_SAMPLE_RATE_48000,
-            FLOW_MODE_SAMPLE_RATE_96000,
-            FLOW_MODE_SAMPLE_RATE_HIGHEST,
-        ):
-            needs_restart = False
-        elif flow_mode_sample_rate_conf == FLOW_MODE_SAMPLE_RATE_BIT_PERFECT:
-            needs_restart = effective_next_rate != pcm_format.sample_rate
-        else:
-            needs_restart = effective_next_rate > pcm_format.sample_rate
-
-        if needs_restart:
-            self.logger.info(
-                "Track %s (%s) sample rate %s (snapped to %s) incompatible with flow rate %s "
-                "(mode: %s) - breaking out to restart flow stream",
-                queue_track.queue_item_id,
-                queue_track.name,
-                raw_next_rate,
-                effective_next_rate,
-                pcm_format.sample_rate,
-                flow_mode_sample_rate_conf,
-            )
-        return needs_restart
-
-    @asynccontextmanager
-    async def _connect_radio_stream(self, url: str, **kwargs: Any) -> AsyncGenerator[Any]:
-        """
-        Connect to a radio stream URL with fallback for legacy SSL/TLS configurations.
-
-        Some radio servers use outdated TLS configurations that reject modern
-        cipher suites. Since radio streams are public broadcast content,
-        relaxing cipher requirements is acceptable.
-
-        :param url: The radio stream URL to connect to.
-        :param kwargs: Additional keyword arguments passed to aiohttp get().
-        """
-        request_url = encoded_request_url(url)
-        try:
-            async with self.mass.http_session_no_ssl.get(request_url, **kwargs) as resp:
-                yield resp
-        except ClientConnectorSSLError:
-            self.logger.info(
-                "SSL handshake failed for %s, retrying with permissive cipher configuration", url
-            )
-            insecure_ssl_context = ssl_util.client_context_no_verify(
-                ssl_util.SSLCipherList.INSECURE
-            )
-            async with self.mass.http_session_no_ssl.get(
-                request_url, ssl=insecure_ssl_context, **kwargs
-            ) as resp:
-                yield resp
-
-    async def _get_hls_radio_start(self, media_playlist_url: str) -> tuple[int, float | None]:
-        """
-        Return the segments behind the live edge an HLS radio stream starts and their seconds.
-
-        The seconds are None when the playlist gave no usable segment durations.
-
-        :param media_playlist_url: The url of the media playlist of the stream.
-        """
-        try:
-            async with self.mass.http_session_no_ssl.get(
-                encoded_request_url(media_playlist_url),
-                headers=HTTP_HEADERS,
-                timeout=ClientTimeout(total=HLS_RADIO_PLAYLIST_TIMEOUT),
-            ) as resp:
-                resp.raise_for_status()
-                playlist = (await resp.read()).decode("utf-8", errors="replace")
-        except (aiohttp.ClientError, TimeoutError) as err:
-            self.logger.debug("Could not read the HLS radio playlist: %s", err)
-            return HLS_RADIO_MIN_START_SEGMENTS, None
-        durations = [float(value) for value in _EXTINF_DURATION.findall(playlist)]
-        if not any(durations):
-            return HLS_RADIO_MIN_START_SEGMENTS, None
-        needed = _segments_for_seconds(durations, HLS_RADIO_LIVE_START_SECONDS)
-        # ffmpeg starts at the first segment of a playlist that is shorter than this
-        segments = min(max(needed, HLS_RADIO_MIN_START_SEGMENTS), len(durations))
-        return segments, sum(durations[-segments:])
-
-    async def _update_hls_radio_metadata(
-        self,
-        streamdetails: StreamDetails,
-        elapsed_time: int,
-    ) -> None:
-        """
-        Update HLS radio stream metadata by fetching the playlist.
-
-        Fetches the HLS playlist and extracts metadata from EXTINF lines.
-
-        :param streamdetails: StreamDetails object to update with metadata
-        :param elapsed_time: Current playback position in seconds (unused for live radio)
-        """
-        mass = self.mass
-        try:
-            # Get the actual media playlist URL from cache or resolve it
-            # We cache the media_playlist_url in streamdetails.data to avoid re-resolving
-            if streamdetails.data is None:
-                streamdetails.data = {}
-            media_playlist_url = streamdetails.data.get("hls_media_playlist_url")
-            if not media_playlist_url:
-                try:
-                    assert isinstance(streamdetails.path, str)  # for type checking
-                    substream = await self.get_hls_substream(streamdetails.path)
-                    media_playlist_url = substream.path
-                    streamdetails.data["hls_media_playlist_url"] = media_playlist_url
-                except Exception as err:
-                    self.logger.warning(
-                        "Failed to resolve HLS substream for metadata monitoring: %s", err
-                    )
-                    return
-
-            # Fetch the media playlist
-            timeout = ClientTimeout(total=0, connect=10, sock_read=30)
-            try:
-                async with mass.http_session_no_ssl.get(
-                    encoded_request_url(media_playlist_url), timeout=timeout
-                ) as resp:
-                    resp.raise_for_status()
-                    playlist_content = await resp.text()
-            except ClientResponseError as err:
-                # Session token likely expired (410/403) — drop cache so next poll re-resolves
-                if err.status in (403, 410):
-                    streamdetails.data.pop("hls_media_playlist_url", None)
-                raise
-
-            # The audio stays as far behind the live edge as the stream started, so the
-            # metadata of what plays now is that far back in the playlist
-            lines = playlist_content.strip().split("\n")
-            entries = [line for line in lines if line.startswith("#EXTINF:")]
-            if not entries:
-                return
-            line = entries[-1]
-            start_seconds = streamdetails.data.get(STREAMDETAILS_HLS_START_SECONDS_KEY)
-            if start_seconds:
-                durations = [float(value) for value in _EXTINF_DURATION.findall("\n".join(entries))]
-                if len(durations) == len(entries):
-                    line = entries[-_segments_for_seconds(durations, start_seconds)]
-
-            # Extract metadata from EXTINF line
-            metadata = parse_extinf_metadata(line)
-
-            # Build stream title from title and artist
-            title = metadata.get("title", "")
-            artist = metadata.get("artist", "")
-            image_url = metadata.get("image") or metadata.get("artwork") or metadata.get("cover")
-            if not artist and " - " in title:
-                artist, title = title.split(" - ", 1)
-            if title or artist:
-                # Format as "Artist - Title"
-                if artist and title:
-                    stream_title = f"{artist} - {title}"
-                elif title:
-                    stream_title = title
-                else:
-                    stream_title = artist
-
-                # Clean the stream title
-                cleaned_title = clean_stream_title(stream_title)
-
-                # Only update if changed
-                if cleaned_title != streamdetails.stream_title and cleaned_title:
-                    self.logger.log(
-                        VERBOSE_LOG_LEVEL, "HLS Radio metadata updated: %s", cleaned_title
-                    )
-                    streamdetails.stream_title = cleaned_title
-                    self._update_radio_stream_metadata(
-                        streamdetails,
-                        artist=artist or None,
-                        title=title or cleaned_title,
-                        image_url=image_url,
-                    )
-
-        except Exception as err:
-            self.logger.debug("Error fetching HLS metadata: %s", err)
-
-    @staticmethod
-    def _normalize_reconnecting_urls(url: str | list[MultiPartPath]) -> list[str]:
-        """Normalize a single URL or a sequence into a non-empty list."""
-        if isinstance(url, str):
-            return [url]
-        if not url:
-            msg = "Radio stream requires at least one URL"
-            raise InvalidDataError(msg)
-        return [part.path for part in url]
+        return False
 
     async def _resolve_overlay_input(
         self, queue: PlayerQueue
@@ -6529,7 +5497,7 @@ class StreamsAudio:
                 streamdetails = await stream_prov.get_stream_details(
                     mapping.item_id, MediaType.SOUND_EFFECT
                 )
-        except Exception as err:
+        except Exception as err:  # noqa: BLE001 - provider code, playback goes on without the overlay
             self.logger.warning(
                 "Audio overlay source %s is unavailable (%s) - continuing without overlay",
                 mapping.uri,

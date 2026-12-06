@@ -31,6 +31,7 @@ from music_assistant.helpers.config_entries import (
     create_connected_players_entry,
     create_player_selector,
 )
+from tests.scenarios.players import DEN, PRE_SPLIT_DEN_TV, PRE_SPLIT_WEB_PLAYER, WEB_PLAYER
 
 from .harness import DEFAULT_FEATURES, TEST_TRACK_URI, Event, Role, Scenario, VisiblePlayer
 
@@ -44,9 +45,6 @@ LIVING = {
     IdentifierType.IP_ADDRESS: "192.168.1.21",
 }
 TV = {IdentifierType.MAC_ADDRESS: "F4:F5:D8:00:00:02", IdentifierType.IP_ADDRESS: "192.168.1.22"}
-DEN = {IdentifierType.MAC_ADDRESS: "00:11:22:33:44:55", IdentifierType.IP_ADDRESS: "192.168.1.30"}
-# what Sendspin reports for a browser or app session today
-WEB_PLAYER: dict[str, Any] = {"hidden_by_default": True, "private": True}
 
 MEDIA = PlayerMedia(uri="http://ma.local/stream/track.flac")
 
@@ -807,17 +805,6 @@ async def test_a_disabled_player_that_goes_in_a_merge_is_announced_as_removed(
     assert await scenario.saved_queue(absorb_id) is None
 
 
-# the stored config of a web player as written before the split, where every player was stored
-PRE_SPLIT_WEB_PLAYER: dict[str, Any] = {
-    "player_id": "sendspin_web_3f2a",
-    "provider": "sendspin",
-    "player_type": "player",
-    "enabled": True,
-    "default_name": "Web Browser",
-    "values": {"sendspin_static_delay": 120},
-}
-
-
 @pytest.mark.parametrize(
     ("name", "stored_name"),
     [(None, None), ("Study browser", "Study browser")],
@@ -995,43 +982,6 @@ async def test_pre_split_session_only_player_the_user_disabled_stays_disabled(
     ]
 
 
-# the stored config of a protocol-only player as written before the split: a universal player
-# config and the configs of its protocols pointing at it
-PRE_SPLIT_DEN_TV: dict[str, dict[str, Any]] = {
-    "upf3eba71c": {
-        "player_id": "upf3eba71c",
-        "provider": "universal_player",
-        "player_type": "player",
-        "enabled": True,
-        "name": "Den TV",
-        "default_name": "Den",
-        "values": {
-            "linked_protocol_ids": ["airplay_den", "cast_den"],
-            "created_at": 1794243987775090000,
-            "device_identifiers": {
-                "mac_address": "00:11:22:33:44:55",
-                "ip_address": "192.168.1.30",
-            },
-            "device_info": {"model": "Fake airplay", "manufacturer": "Fake"},
-        },
-    },
-    "airplay_den": {
-        "player_id": "airplay_den",
-        "provider": "airplay",
-        "player_type": "protocol",
-        "enabled": True,
-        "default_name": "Den",
-        "values": {"protocol_parent_id": "upf3eba71c"},
-    },
-    "cast_den": {
-        "player_id": "cast_den",
-        "provider": "chromecast",
-        "player_type": "protocol",
-        "enabled": True,
-        "default_name": "Den",
-        "values": {"protocol_parent_id": "upf3eba71c"},
-    },
-}
 # the same config as an interrupted shutdown leaves it: the parent's protocol list never written
 HALF_WRITTEN_DEN_TV = deepcopy(PRE_SPLIT_DEN_TV)
 del HALF_WRITTEN_DEN_TV["upf3eba71c"]["values"]["linked_protocol_ids"]

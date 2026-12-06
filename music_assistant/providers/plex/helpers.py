@@ -48,6 +48,8 @@ SUPPORTED_FEATURES: set[ProviderFeature] = {
     ProviderFeature.LIBRARY_ALBUMS,
     ProviderFeature.LIBRARY_TRACKS,
     ProviderFeature.LIBRARY_PLAYLISTS,
+    ProviderFeature.PLAYLIST_TRACKS_EDIT,
+    ProviderFeature.PLAYLIST_TRACKS_MOVE,
     ProviderFeature.FAVORITE_ALBUMS_EDIT,
     ProviderFeature.FAVORITE_TRACKS_EDIT,
     ProviderFeature.BROWSE,
@@ -123,7 +125,7 @@ def _library_tracks_progress(section: PlexLibrarySection) -> bool:
             "Library '%s' not flagged as resumable (enableTrackOffsets absent or disabled)",
             section_title,
         )
-    except Exception as err:
+    except (PlexApiException, requests.exceptions.RequestException) as err:
         LOGGER.warning(
             "Failed to read library settings for '%s': %s",
             getattr(section, "title", "<unknown>"),

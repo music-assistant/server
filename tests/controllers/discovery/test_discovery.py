@@ -425,15 +425,18 @@ async def test_async_find_mdns_service_matches_exact_device_name(mass: MusicAssi
     )
 
 
-async def test_async_find_mdns_service_no_substring_match(mass: MusicAssistant) -> None:
+async def test_async_find_mdns_service_no_substring_match(mass_minimal: MusicAssistant) -> None:
     """Looking up a name that is only a substring of a discovered name should not match."""
-    mass.discovery.aiozc.zeroconf.cache.cache = {
+    # a started server advertises itself in background tasks that also build an
+    # AsyncServiceInfo, which would land in the patch below while the lookup waits
+    mass_minimal.discovery._aiozc = MagicMock()
+    mass_minimal.discovery.aiozc.zeroconf.cache.cache = {
         "atv kelder._raop._tcp.local.": {},
     }
     with patch(
         "music_assistant.controllers.discovery.controller.AsyncServiceInfo",
     ) as mock_service_info:
-        result = await mass.discovery.async_find_mdns_service(
+        result = await mass_minimal.discovery.async_find_mdns_service(
             "_raop._tcp.local.", "Kelder", timeout=0.1
         )
 
@@ -659,6 +662,22 @@ async def test_replay_hands_on_a_cached_service_that_answers(mass: MusicAssistan
     name, state_change, info = provider.on_mdns_service_state_change.await_args.args
     assert (name, state_change) == (AIRPLAY_NAME, ServiceStateChange.Added)
     assert info.parsed_addresses() == ["10.0.0.5"]
+
+
+@pytest.mark.usefixtures("fast_mdns_confirm")
+async def test_replay_finds_a_service_known_only_by_its_pointer(mass: MusicAssistant) -> None:
+    """A service whose own records expired while the browser kept its pointer is still replayed."""
+    zeroconf = StubZeroconf(live_names={AIRPLAY_NAME})
+    pointer = DNSPointer(AIRPLAY_TYPE, _TYPE_PTR, _CLASS_IN, 4500, "Kitchen._airplay._tcp.local.")
+    zeroconf.cache.async_add_records([pointer])
+    mass.discovery._aiozc = MagicMock(zeroconf=zeroconf)
+    provider = _mdns_provider()
+
+    await mass.discovery._replay_mdns_discovery(provider)
+
+    provider.on_mdns_service_state_change.assert_awaited_once()
+    name, state_change, _ = provider.on_mdns_service_state_change.await_args.args
+    assert (name, state_change) == (AIRPLAY_NAME, ServiceStateChange.Added)
 
 
 async def test_replay_trusts_a_service_heard_recently(mass: MusicAssistant) -> None:

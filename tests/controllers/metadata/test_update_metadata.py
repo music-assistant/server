@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
@@ -92,6 +93,7 @@ async def test_link_of_an_item_removed_from_the_library_is_skipped(
     """An item removed from the library while it is linked through MusicBrainz is skipped."""
     artist = await _add_artist(mass)
     musicbrainz = Mock()
+    musicbrainz.aggregate_answer = Mock(return_value=nullcontext())
     musicbrainz.get_artist_details = AsyncMock(
         return_value=MusicBrainzArtist(id=ARTIST_MBID, name=artist.name, sort_name=artist.name)
     )

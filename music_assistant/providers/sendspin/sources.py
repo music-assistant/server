@@ -42,12 +42,17 @@ from music_assistant_models.errors import (
 )
 from music_assistant_models.helpers import create_uri
 from music_assistant_models.media_items import AudioFormat, AudioSource, ProviderMapping
-from music_assistant_models.streamdetails import StreamDetails, StreamMetadata
+from music_assistant_models.streamdetails import StreamDetails
 
 from music_assistant.constants import CONF_ALLOW_AUDIO_ANALYSIS
 from music_assistant.helpers.player import get_available_player
 
-from .constants import CONF_SOURCE_AUTOSTART_TARGET, SOURCE_AUTOSTART_OFF
+from .constants import (
+    CONF_SOURCE_AUTOSTART_TARGET,
+    CONF_SOURCE_NAME,
+    DEFAULT_SOURCE_NAME,
+    SOURCE_AUTOSTART_OFF,
+)
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Callable
@@ -76,6 +81,10 @@ OUTPUT_FORMAT = AudioFormat(
     bit_depth=24,
     channels=2,
 )
+
+# FFmpeg layout names for the FLAC channel order Sendspin audio wider than stereo uses.
+# Left unnamed, FFmpeg reads 3 and 4 channels in another order.
+FLAC_ORDER_CHANNEL_LAYOUTS = {3: "3.0", 4: "quad", 5: "5.0", 6: "5.1", 7: "6.1", 8: "7.1"}
 
 # Source audio the clock bridge buffers before playback starts, to absorb network jitter.
 TARGET_LATENCY_MS = 500
@@ -185,9 +194,15 @@ class SendspinSources:
             self._refresh_player_listing(client_id)
 
     async def get_audio_sources(self) -> list[AudioSource]:
-        """Return one AudioSource per connected source client or approved held input."""
+        """
+        Return one AudioSource per connected source client or approved held input.
+
+        None for a client whose player the user disabled, or whose Sendspin output is off.
+        """
         sources: list[AudioSource] = []
         for client in self.provider.server_api.clients:
+            if not self.mass.players.wants_protocol(client.client_id):
+                continue
             if client.is_connected:
                 if self._get_source_role(client) is None:
                     continue
@@ -208,6 +223,7 @@ class SendspinSources:
             or client.connection is None
             or self._get_source_role(client) is None
             or "player" not in {role_family(role_id) for role_id in client.negotiated_role_ids}
+            or not self.mass.players.wants_protocol(player_id)
         ):
             return []
         return [self._audio_source(client)]
@@ -231,13 +247,14 @@ class SendspinSources:
                 async with asyncio.timeout(COLD_START_TIMEOUT_S):
                     await session.pcm_received.wait()
             audio_format = session.output_format or OUTPUT_FORMAT
+        layout = FLAC_ORDER_CHANNEL_LAYOUTS.get(audio_format.channels)
         return StreamDetails(
             provider=self.provider.instance_id,
             item_id=item_id,
             audio_format=audio_format,
             media_type=media_type,
             stream_type=StreamType.CUSTOM,
-            stream_metadata=StreamMetadata(title=self._source_name(item_id)),
+            extra_input_args=["-channel_layout", layout] if layout else [],
         )
 
     async def on_source_selected(
@@ -403,6 +420,23 @@ class SendspinSources:
                 # point would fabricate silence into the timeline, so re-anchor instead.
                 next_deadline = loop.time()
 
+    def on_player_config_updated(self, player_id: str) -> None:
+        """
+        Let the input of a player that is playing follow the saved config of that player.
+
+        A device that only captures names its input after its player, which has published
+        its new name by the time the saved config is announced.
+
+        :param player_id: ID of the player whose config was saved.
+        """
+        for client_id, state in self._clients.items():
+            if (
+                state.session is not None
+                and (player := self._client_player(client_id)) is not None
+                and player.player_id == player_id
+            ):
+                self.on_client_config_updated(client_id)
+
     def on_client_config_updated(self, client_id: str) -> None:
         """
         Let the input of a client that is playing follow its changed settings.
@@ -425,6 +459,7 @@ class SendspinSources:
         return cast("SourceV1Role", roles[0]) if roles else None
 
     def _audio_source(self, client: SendspinClient) -> AudioSource:
+        player = self._client_player(client.client_id)
         return AudioSource(
             item_id=client.client_id,
             provider=self.provider.instance_id,
@@ -447,6 +482,9 @@ class SendspinSources:
             allow_audio_analysis=self._protocol_config_value(
                 client.client_id, CONF_ALLOW_AUDIO_ANALYSIS, True
             ),
+            # the player the client's protocol is attached to, as after an unlink the protocol
+            # keeps the id of its former player; the protocol itself while it is on no player
+            owner_player_id=player.player_id if player is not None else client.client_id,
         )
 
     def _protocol_config_value[T: ConfigValueType](self, client_id: str, key: str, default: T) -> T:
@@ -473,7 +511,7 @@ class SendspinSources:
         store = self.provider.server_api.pairing_store
         if await store.record_by_client_id(client.client_id) is not None:
             return True
-        trusted = await store.trusted_unpaired(client.client_id)
+        trusted = await store.unpaired_approval(client.client_id)
         return trusted is not None and "source" in trusted.approved_roles
 
     def _request_reclaim(self, client_id: str, playback_session_id: str | None) -> bool:
@@ -691,6 +729,9 @@ class SendspinSources:
 
     async def _resolve_autostart_target(self, client_id: str) -> tuple[str, str] | None:
         """Return the queue id and source uri to autostart, if the source is configured."""
+        # the client of a disabled player offers no source to start
+        if not self.mass.players.wants_protocol(client_id):
+            return None
         target_player_id = self._protocol_config_value(
             client_id, CONF_SOURCE_AUTOSTART_TARGET, SOURCE_AUTOSTART_OFF
         )
@@ -817,7 +858,17 @@ class SendspinSources:
             self.mass.cancel_task(task_id)
 
     def _source_name(self, client_id: str) -> str:
-        return f"{self.provider.name} ({self._device_name(client_id)})"
+        """Return the name of the input, or that of its player for a device that only captures."""
+        return self._input_name(client_id) or self._device_name(client_id)
+
+    def _input_name(self, client_id: str) -> str | None:
+        """Return the name the user gave the input, or None for a device that only captures."""
+        client = self._get_client(client_id)
+        if client is None or "player" not in {
+            role_family(role_id) for role_id in client.negotiated_role_ids
+        }:
+            return None
+        return self._protocol_config_value(client_id, CONF_SOURCE_NAME, DEFAULT_SOURCE_NAME)
 
     def _device_name(self, client_id: str) -> str:
         """Return the name of the player the user sees for this client."""

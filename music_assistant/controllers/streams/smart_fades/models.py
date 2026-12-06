@@ -83,6 +83,8 @@ class QuickFadeTrigger(StrEnum):
     TEMPO = "tempo"
     # the anchored outgoing tail has too few or too irregular downbeats
     BEAT_GRID = "beat_grid"
+    # the tempo gap needs an audible ramp, but the incoming track opens without a beat to match
+    INTRO = "intro"
 
 
 @dataclass(slots=True)

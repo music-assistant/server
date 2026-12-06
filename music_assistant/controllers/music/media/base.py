@@ -99,7 +99,11 @@ from music_assistant.controllers.music.listing import (
     legacy_sort,
     resolve_listing_sort,
 )
-from music_assistant.controllers.music.listing_cache import Listing, cached_listing
+from music_assistant.controllers.music.listing_cache import (
+    Listing,
+    cached_listing,
+    extend_listing,
+)
 from music_assistant.controllers.music.sorting import (
     MEDIA_TYPE_SORT_FIELDS,
     SORT_FIELD_DEFINITIONS,
@@ -122,6 +126,7 @@ from music_assistant.helpers.external_ids import (
     normalize_external_ids,
     parse_external_item_id,
 )
+from music_assistant.helpers.images import replace_provider_images
 from music_assistant.helpers.json import json_loads, serialize_to_json
 from music_assistant.helpers.provider_access import (
     exact_provider,
@@ -139,6 +144,7 @@ if TYPE_CHECKING:
         AsyncGenerator,
         Awaitable,
         Callable,
+        Collection,
         Coroutine,
         Iterator,
         Mapping,
@@ -149,6 +155,7 @@ if TYPE_CHECKING:
     from music_assistant.models.music_provider import MusicProvider
     from music_assistant.providers.musicbrainz.models import (
         MusicBrainzArtist,
+        MusicBrainzBarcodeRelease,
         MusicBrainzRelation,
         MusicBrainzRelease,
     )
@@ -178,7 +185,13 @@ JSON_KEYS = (
 # must not be copied along.
 RELATION_TABLE_COLUMNS = {
     DB_TABLE_ALBUM_ARTISTS: ("album_id", "artist_id"),
-    DB_TABLE_ALBUM_TRACKS: ("track_id", "album_id", "disc_number", "track_number"),
+    DB_TABLE_ALBUM_TRACKS: (
+        "track_id",
+        "album_id",
+        "disc_number",
+        "track_number",
+        "disc_subtitle",
+    ),
     DB_TABLE_AUDIOBOOK_ARTISTS: ("audiobook_id", "artist_id"),
     DB_TABLE_TRACK_ARTISTS: ("track_id", "artist_id"),
 }
@@ -237,6 +250,7 @@ class LibraryItemSyncDetails:
     item_id: int
     date_added: datetime
     provider_mappings: set[ProviderMapping]
+    images: list[MediaItemImage]
 
 
 @dataclass(slots=True)
@@ -324,6 +338,7 @@ class PodcastSyncDetails(LibraryItemSyncDetails):
     """Lightweight sync snapshot of a library podcast."""
 
     genres: set[str]
+    total_episodes: int
 
 
 _RANDOM_ORDER_PRIME: Final[int] = (1 << 31) - 1
@@ -386,6 +401,9 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
             required_scope=Scope.LIBRARY_MANAGE,
         )
         self._db_add_lock = asyncio.Lock()
+        # the column list of a collection query, per summary flag; it follows the database
+        # schema, so it is kept for the life of the process rather than in the cache
+        self._collection_json_objects: dict[bool, str] = {}
 
     @property
     def translation_owner(self) -> str:
@@ -1093,7 +1111,8 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
                         'in_library', pm.in_library,
                         'is_unique', pm.is_unique
                     )) FROM provider_mappings pm WHERE pm.item_id = {self.db_table}.item_id
-                        AND pm.media_type = '{self.media_type.value}') AS provider_mappings
+                        AND pm.media_type = '{self.media_type.value}') AS provider_mappings,
+                json_extract({self.db_table}.metadata, '$.images') AS images
                 {extra_columns}
             FROM {self.db_table}
             {extra_joins}
@@ -1627,14 +1646,43 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
         )
 
     @final
+    async def store_found_copies(
+        self, item: ItemCls, copies: Iterable[ProviderMapping]
+    ) -> list[ProviderMapping]:
+        """
+        Store the copies of an item found on other music sources on its database row.
+
+        An item without a row is given one, which stays out of the user's library. A copy
+        another library item holds is left out, so the two items are never merged.
+
+        :param item: The item, as its own source lists it or as the library holds it.
+        :param copies: The copies found on other music sources.
+        :return: The copies the item's row holds.
+        """
+        copies = list(copies)
+        if item.provider == "library":
+            row = item
+        else:
+            # the row is no library change the user made, so creating it signals no event
+            token = SUPPRESS_MEDIA_ITEM_UPDATES.set(True)
+            try:
+                row = await self.add_item_to_library(item)
+            finally:
+                SUPPRESS_MEDIA_ITEM_UPDATES.reset(token)
+        added = await self.add_unclaimed_provider_mappings(row.item_id, copies)
+        # the row of an item the library already has may hold a copy already
+        return [copy for copy in copies if copy in added or copy in row.provider_mappings]
+
+    @final
     async def link_musicbrainz_mappings(
         self, db_item: ItemCls, urls: Iterable[str]
     ) -> list[ProviderMapping]:
         """
         Link a library item to the music providers MusicBrainz knows it on.
 
-        Only providers the item has no mapping for yet are linked, and a linked item that
-        another library item already holds is left alone rather than merged.
+        Only providers the item has no mapping for yet are linked. A linked item that another
+        library item already holds is left alone, unless MusicBrainz says that library item is
+        the same one, which is then merged into this one.
 
         :param db_item: The library item to link.
         :param urls: The item's URLs on MusicBrainz (its URL relations).
@@ -1649,7 +1697,12 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
             for candidate in candidates
             if await self._verify_musicbrainz_mapping(db_item, candidate)
         ]
-        added = await self.add_unclaimed_provider_mappings(db_item.item_id, verified)
+        merged = [
+            candidate
+            for candidate in verified
+            if await self._merge_musicbrainz_duplicate(db_item, candidate)
+        ]
+        added = merged + await self.add_unclaimed_provider_mappings(db_item.item_id, verified)
         db_item.provider_mappings.update(added)
         self.logger.debug(
             "Linked %s %s via MusicBrainz to: %s (already mapped: %s, unavailable: %s)",
@@ -1987,6 +2040,39 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
             self.db_table,
             {"item_id": db_id},
             {"metadata": serialize_to_json(updated)},
+        )
+        if not SUPPRESS_MEDIA_ITEM_UPDATES.get():
+            item = await self.get_library_item(db_id)
+            self.mass.signal_event(EventType.MEDIA_ITEM_UPDATED, item.uri, item)
+
+    @final
+    async def replace_provider_images(
+        self,
+        item_id: str | int,
+        provider_ids: Collection[str],
+        images: Iterable[MediaItemImage],
+    ) -> None:
+        """
+        Swap a provider's images stored for a library item for the ones it supplies now.
+
+        Only the image types in the given images are swapped, in the place of the stored ones,
+        so the item keeps showing the provider's image where it did. Images of other
+        providers and of other types stay.
+
+        :param item_id: The library item ID.
+        :param provider_ids: The ids the provider's images are tagged with.
+        :param images: The images the provider supplies now.
+        """
+        db_id = int(item_id)  # ensure integer
+        metadata = await self._get_stored_metadata(db_id)
+        new_images = replace_provider_images(metadata.images or [], provider_ids, images)
+        if new_images is None:
+            return
+        metadata.images = new_images or None
+        await self.mass.music.database.update(
+            self.db_table,
+            {"item_id": db_id},
+            {"metadata": serialize_to_json(metadata)},
         )
         if not SUPPRESS_MEDIA_ITEM_UPDATES.get():
             item = await self.get_library_item(db_id)
@@ -2471,6 +2557,41 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
         """
         return True
 
+    def _is_musicbrainz_duplicate(self, db_item: ItemCls, holder: ItemCls) -> bool:
+        """
+        Return True if another library item holding a linked provider item is the same item.
+
+        Override in a subclass whose MusicBrainz identity tells two library items apart.
+
+        :param db_item: The library item being linked.
+        :param holder: The other library item that holds the linked provider item.
+        """
+        return False
+
+    async def _merge_musicbrainz_duplicate(
+        self, db_item: ItemCls, mapping: ProviderMapping
+    ) -> bool:
+        """Merge the library item holding a linked mapping into the item if it is the same."""
+        holder = await self.get_library_item_by_prov_id(mapping.item_id, mapping.provider_instance)
+        if (
+            holder is None
+            or int(holder.item_id) == int(db_item.item_id)
+            or not self._is_musicbrainz_duplicate(db_item, holder)
+        ):
+            return False
+        self.logger.debug(
+            "Merging %s item id %s into item id %s: MusicBrainz links both to %s/%s",
+            self.media_type.value,
+            holder.item_id,
+            db_item.item_id,
+            mapping.provider_domain,
+            mapping.item_id,
+        )
+        merged_item = await self.merge_library_items(db_item.item_id, holder.item_id)
+        db_item.provider_mappings.update(merged_item.provider_mappings)
+        db_item.date_added = merged_item.date_added
+        return True
+
     def _musicbrainz_link_provider(self) -> MusicbrainzProvider | None:
         """Return the MusicBrainz provider when it is loaded and linking through it is enabled."""
         if not self.mass.metadata.link_providers_via_musicbrainz:
@@ -2481,7 +2602,12 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
     async def _link_musicbrainz_entity(
         self,
         db_item: ItemCls,
-        resolve: Callable[[], Coroutine[Any, Any, MusicBrainzArtist | MusicBrainzRelease | None]],
+        resolve: Callable[
+            [],
+            Coroutine[
+                Any, Any, MusicBrainzArtist | MusicBrainzRelease | MusicBrainzBarcodeRelease | None
+            ],
+        ],
     ) -> set[str]:
         """
         Link a library item to the providers MusicBrainz knows it on, before any is searched.
@@ -2571,6 +2697,8 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
         if (feature := PROVIDER_FEATURE_BY_MEDIA_TYPE.get(self.media_type)) is None:
             return None
         could_not_answer: MusicAssistantError | None = None
+        # each provider keeps its answer, a "not found" included, so an id no provider has costs
+        # no request the next time; a provider that could not answer raises and is asked again
         for prov in self.mass.music.providers:
             if feature not in prov.supported_features:
                 continue
@@ -2792,11 +2920,14 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
         """
         media_type = media_type or self.media_type
         table_alias = table_alias or self.db_table
+        # without table statistics sqlite picks the unique index, which scans every id of the
+        # media type per item, so the index on the item id is forced
         return (
             f"(SELECT JSON_GROUP_ARRAY(json_array("
             f"{DB_TABLE_EXTERNAL_ID_LOOKUP}.external_id_type, "
             f"{DB_TABLE_EXTERNAL_ID_LOOKUP}.external_id)) "
             f"FROM {DB_TABLE_EXTERNAL_ID_LOOKUP} "
+            f"INDEXED BY {DB_TABLE_EXTERNAL_ID_LOOKUP}_item_id_idx "
             f"WHERE {DB_TABLE_EXTERNAL_ID_LOOKUP}.media_type = '{media_type.value}' "
             f"AND {DB_TABLE_EXTERNAL_ID_LOOKUP}.item_id = {table_alias}.item_id)"
         )
@@ -3358,6 +3489,7 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
         if track_album := db_row_dict.get("track_album"):
             db_row_dict["album"] = track_album
             db_row_dict["disc_number"] = track_album["disc_number"]
+            db_row_dict["disc_subtitle"] = track_album.get("disc_subtitle")
             db_row_dict["track_number"] = track_album["track_number"]
             # Track.image prefers this album thumb; it stays out of the track's own images,
             # which get stored with the track
@@ -3524,6 +3656,48 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
             lambda: _assemble(instance_id),
             item_type=item_type,
             narrowed_to=narrowed_to,
+        )
+
+    @final
+    async def _extend_item_listing[T: MediaItem](
+        self,
+        listing: ListingType,
+        item_id: str,
+        provider_instance_id_or_domain: str,
+        fetch_next: Callable[[str, str], Awaitable[Listing[T]]],
+        *,
+        item_type: Any,
+        loaded: int,
+    ) -> list[T] | None:
+        """
+        Extend a cached provider listing of one of this type's items with the provider's next page.
+
+        :param listing: The listing being served.
+        :param item_id: The item id on the provider.
+        :param provider_instance_id_or_domain: The provider the id belongs to.
+        :param fetch_next: Fetches the next page from the given provider instance, at the
+            given page token.
+        :param item_type: The type of the items, to rebuild them from the cache.
+        :param loaded: The number of items in the caller's copy of the listing.
+        :return: The extended listing; None when the provider holds no more.
+        """
+
+        async def _fetch_next(instance_id: str, page_token: str) -> Listing[T]:
+            # like a fill, never kept from another account of a dropped one
+            self.mass.music.resolve_visible_provider(instance_id, strict=True)
+            return await fetch_next(instance_id, page_token)
+
+        instance_id = self.mass.music.resolve_visible_provider(
+            provider_instance_id_or_domain
+        ).instance_id
+        return await extend_listing(
+            self.mass,
+            listing,
+            create_uri(self.media_type, instance_id, item_id),
+            lambda page_token: _fetch_next(instance_id, page_token),
+            item_type=item_type,
+            loaded=loaded,
+            narrowed_to=self._ensure_provider_filter(None),
         )
 
     @final
@@ -3767,7 +3941,13 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
             item_id=db_row["item_id"],
             date_added=datetime.fromtimestamp(db_row["timestamp_added"], tz=UTC),
             provider_mappings=self._parse_sync_details_mappings(db_row),
+            images=self._parse_sync_details_images(db_row),
         )
+
+    @final
+    def _parse_sync_details_images(self, db_row: Mapping[str, Any]) -> list[MediaItemImage]:
+        """Parse the stored images of a sync-details db row."""
+        return [MediaItemImage.from_dict(x) for x in json_loads(db_row["images"] or "[]")]
 
     @final
     def _parse_sync_details_mappings(self, db_row: Mapping[str, Any]) -> set[ProviderMapping]:
@@ -3913,9 +4093,7 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
             collection is computed over. None when sql_query applies no view filters
             (favorite, genre, played).
         """
-        cache_key_json_object = f"collection_{self.api_base}"
-        json_object = await self.mass.cache.get(key=cache_key_json_object, category=int(summary))
-        if json_object is None:
+        if (json_object := self._collection_json_objects.get(summary)) is None:
             # get column names of base query
             db_rows = await self.mass.music.database.get_rows_from_query(
                 sql_query, query_params, limit=1, offset=0
@@ -3925,9 +4103,7 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
                 json_object = (
                     "json_object(" + ",".join([f"'{x}',{x}" for x in db_rows[0].keys()]) + ")"  # noqa: SIM118
                 )
-                await self.mass.cache.set(
-                    key=cache_key_json_object, category=int(summary), data=json_object
-                )
+                self._collection_json_objects[summary] = json_object
             else:
                 json_object = "json_object()"
 
@@ -4174,8 +4350,8 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
             # the transfer commits in steps (see `deferred_commit`), so it is ordered to
             # leave the source repairable wherever it is cut short: relations are copied
             # rather than moved, and only dropped once the target holds them and the
-            # provider mappings. A source that kept its relations stays a duplicate the
-            # reconciliation pass can finish; one that lost its mappings is cleaned up.
+            # provider mappings. A source that kept its relations stays a duplicate a
+            # later merge can finish; one that lost its mappings is cleaned up.
             await self._copy_library_item_relations(target_id, source_id)
             await self.mass.music.database.execute_write(
                 f"UPDATE {DB_TABLE_PROVIDER_MAPPINGS} SET item_id = :target_id "
@@ -4323,6 +4499,48 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
         async with self.mass.music.database.deferred_commit():
             await self._update_library_item_from_provider(db_id, update)
         return True
+
+    async def _set_main_artists(
+        self,
+        table: str,
+        item_column: str,
+        db_id: int,
+        artists: Iterable[Artist | ItemMapping],
+        overwrite: bool = False,
+    ) -> None:
+        """
+        Store the main artists of an album or track.
+
+        An empty set of artists never clears the stored rows.
+
+        :param table: The table holding the main artists of the item's media type.
+        :param item_column: The column of that table holding the item's library id.
+        :param db_id: Library id of the item.
+        :param artists: The main artists.
+        :param overwrite: Replace the stored main artists rather than adding to them.
+        """
+        all_artists = list(artists)
+        if not all_artists:
+            if overwrite:
+                # a caller asking to replace all artists with none is a bug,
+                # so keep the stored rows and make the attempt visible
+                self.logger.warning(
+                    "Ignoring request to clear all artists of %s id %s",
+                    self.media_type.value,
+                    db_id,
+                )
+            return
+        # look up all artists first so a failing lookup leaves the stored rows untouched
+        artist_ids = [
+            await self.mass.music.artists.get_or_add_library_artist_id(artist)
+            for artist in all_artists
+        ]
+        if overwrite:
+            await self.mass.music.database.delete(table, {item_column: db_id})
+        for artist_id in artist_ids:
+            await self.mass.music.database.insert_or_replace(
+                table, {item_column: db_id, "artist_id": artist_id}
+            )
 
     async def _copy_library_item_relations(self, target_id: int, source_id: int) -> None:
         """Copy the relations that reference the merged media item onto the target."""

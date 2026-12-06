@@ -27,7 +27,7 @@ from music_assistant.providers.jellyfin.const import (
 async def jellyfin_provider(mass: MusicAssistant) -> JellyfinProvider:
     """Load a Jellyfin provider with a mocked aiojellyfin client."""
     client = mock.Mock()
-    client._session.get_json = mock.AsyncMock()
+    client._session.get_json = mock.AsyncMock(return_value={"Version": "10.11.11"})
     client.audio_url = mock.Mock()
     client._access_token = "CURRENT_TOKEN"
     client.base_url = "https://jellyfin.example.com"
@@ -83,20 +83,20 @@ async def test_get_stream_details_normalizes_legacy_audio_url(
     ("raw_url", "expected_url"),
     [
         (
-            "https://jellyfin.example.com/Items/track-1/art.jpg?api_key=a%2Fb%3D&x=1",
-            "https://jellyfin.example.com/Items/track-1/art.jpg?x=1&apiKey=CURRENT_TOKEN",
+            "https://jellyfin.example.com/Items/track-1/Images/Primary?api_key=a%2Fb%3D&x=1",
+            "https://jellyfin.example.com/Items/track-1/Images/Primary?x=1&apiKey=CURRENT_TOKEN",
         ),
         (
-            "https://jellyfin.example.com/Items/track-1/art.jpg?foo&api_key=a%2Fb%3D&foo=bar&foo=",
-            "https://jellyfin.example.com/Items/track-1/art.jpg?foo=&foo=bar&foo=&apiKey=CURRENT_TOKEN",
+            "https://jellyfin.example.com/Items/track-1/Images/Primary?foo&api_key=a%2Fb%3D&foo=bar&foo=",
+            "https://jellyfin.example.com/Items/track-1/Images/Primary?foo=&foo=bar&foo=&apiKey=CURRENT_TOKEN",
         ),
         (
-            "https://jellyfin.example.com/Items/track-1/art.jpg?apiKey=a%2Fb%3D&x=1",
-            "https://jellyfin.example.com/Items/track-1/art.jpg?x=1&apiKey=CURRENT_TOKEN",
+            "https://jellyfin.example.com/Items/track-1/Images/Primary?apiKey=a%2Fb%3D&x=1",
+            "https://jellyfin.example.com/Items/track-1/Images/Primary?x=1&apiKey=CURRENT_TOKEN",
         ),
         (
-            "https://jellyfin.example.com/Items/track-1/art.jpg?x=1",
-            "https://jellyfin.example.com/Items/track-1/art.jpg?x=1&apiKey=CURRENT_TOKEN",
+            "https://jellyfin.example.com/Items/track-1/Images/Primary?x=1",
+            "https://jellyfin.example.com/Items/track-1/Images/Primary?x=1&apiKey=CURRENT_TOKEN",
         ),
         (
             "https://jellyfin.example.com.evil.test/cover.png?api_key=a%2Fb%3D",
@@ -109,6 +109,37 @@ async def test_resolve_image_normalizes_legacy_urls(
 ) -> None:
     """Return artwork URLs authenticated with the provider's current access token."""
     assert await jellyfin_provider.resolve_image(raw_url) == expected_url
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/Items/70b7288088b42d318f75dbcc41fd0091/Images/Primary",
+        "/Items/dd954bbf54398e247d803186d3585b79/Images/Backdrop/0",
+    ],
+)
+async def test_resolve_image_signs_item_artwork(
+    jellyfin_provider: JellyfinProvider, path: str
+) -> None:
+    """Artwork paths the provider stores are signed with the access token."""
+    url = f"https://jellyfin.example.com{path}"
+    assert await jellyfin_provider.resolve_image(url) == f"{url}?apiKey=CURRENT_TOKEN"
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/Users",
+        "/Items/track-1/Download",
+        "/Items/track-1/Images/Primary/../../../../Users",
+        "/Items/../Users/Images/Primary",
+    ],
+)
+async def test_resolve_image_refuses_other_server_paths(
+    jellyfin_provider: JellyfinProvider, path: str
+) -> None:
+    """Any other path on the server resolves to no image."""
+    assert await jellyfin_provider.resolve_image(f"https://jellyfin.example.com{path}") is None
 
 
 @pytest.mark.parametrize("favorite", [True, False, None])

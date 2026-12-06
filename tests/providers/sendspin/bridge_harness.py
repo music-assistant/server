@@ -575,9 +575,7 @@ class BridgedDevice:
         """Create a protocol of the device, with the provider and real bridge manager of it."""
         provider = MagicMock(mass=self.mass, domain=domain, instance_id=domain)
         provider.logger = logging.getLogger(f"test.{domain}")
-        protocol = MagicMock(
-            protocol_id=protocol_id, provider=provider, player=None, carries_set=False
-        )
+        protocol = MagicMock(protocol_id=protocol_id, provider=provider, player=None)
         protocol.display_name = f"Den ({domain})"
         protocol._on_detach_callbacks = []
         provider.protocols = [protocol]
@@ -698,7 +696,10 @@ class BridgedDevice:
         protocol._stop_taking_volume_reports = None
         protocol.playback_session = MagicMock(close=AsyncMock())
         protocol.mass = self.mass
-        with patch.object(protocol, "_unsubscribe_client_callbacks"):
+        with (
+            patch.object(protocol, "_unsubscribe_client_callbacks"),
+            patch.object(protocol, "refresh_group_name"),
+        ):
             await protocol.on_detach()
         if (player := self._player_of(rides_on)) is not None:
             # its output is unavailable already while the protocol it rides on is away

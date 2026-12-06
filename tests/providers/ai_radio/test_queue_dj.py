@@ -3,22 +3,26 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 from collections.abc import Callable, Coroutine
 from itertools import pairwise
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import pytest
 from music_assistant_models.enums import EventType, MediaType
 from music_assistant_models.errors import (
     InsufficientPermissions,
+    InvalidCommand,
     InvalidDataError,
     MusicAssistantError,
 )
 from music_assistant_models.event import MassEvent
 
+from music_assistant.constants import PlaybackMethod
+from music_assistant.controllers.player_queues.helpers import committed_index
 from music_assistant.providers.ai_radio.constants import (
     ATTR_GAP_NEXT_ID,
     ATTR_HOST_ID,
@@ -34,6 +38,14 @@ from music_assistant.providers.ai_radio.runtime import AIRadioRuntimeMixin
 from music_assistant.providers.ai_radio.storage import AIRadioStorageMixin
 
 from .events import ProviderEventRecorder
+from .playback import playback_protocol, queue_controller, sync_group
+
+if TYPE_CHECKING:
+    from music_assistant_models.player_queue import PlayerQueue
+
+    from music_assistant.models.player_protocol import PlayerProtocol
+
+STRINGS_FILE = Path(__file__).parents[3] / "music_assistant/providers/ai_radio/strings.json"
 
 
 class FakeQueue:
@@ -88,6 +100,12 @@ class FakePlayerQueues:
         self.update_calls = 0
         # stands in for the QUEUE_ITEMS_UPDATED event a real update_items emits
         self.on_items_updated: Callable[[], None] | None = None
+        # the playback method check, which refuses nothing unless a test judges by a protocol
+        self.check_playback_method: Callable[..., None] = lambda *_args: None
+
+    def committed_index(self, queue_id: str) -> int | None:
+        """Return the highest queue index the player holds."""
+        return committed_index(cast("PlayerQueue", self._queue), next_item_replaceable=False)
 
     def get(self, queue_id: str) -> FakeQueue | None:
         """Return the queue when the id matches."""
@@ -493,6 +511,168 @@ async def test_disabling_the_show_dj_releases_the_requirement(tmp_path: Path) ->
     assert dj.mass.boundary_mix_calls == [("q1", True), ("q1", False)]
 
 
+def _let_rick_post(dj: DummyQueueDJ) -> None:
+    """Give host rick one section whose break carries over the next track."""
+    dj._sections["talk_over"] = {"id": "talk_over", "allow_post": True}
+    dj._hosts["rick"]["section_ids"] = ["talk_over"]
+
+
+def _judge_by(
+    dj: DummyQueueDJ,
+    protocol: PlayerProtocol | None,
+    queue_id: str = "queue-1",
+    name: str = "Player A",
+) -> None:
+    """Have the queue controller judge the playback method of a queue by the given protocol."""
+    controller = queue_controller(protocol, queue_id=queue_id, name=name)
+    dj.mass.player_queues.check_playback_method = controller.check_playback_method
+
+
+def _not_mixing(player_id: str = "queue-1") -> PlayerProtocol:
+    """Return the protocol of a player queue that does not play gapless, as on a Cast player."""
+    return playback_protocol(PlaybackMethod.PLAYER_QUEUE, gapless=False, player_id=player_id)
+
+
+def _leader(*, gapless: bool) -> PlayerProtocol:
+    """Return the protocol of a player queue that leads a group."""
+    return playback_protocol(
+        PlaybackMethod.PLAYER_QUEUE, gapless=gapless, player_id="player_b", name="Player B"
+    )
+
+
+@pytest.mark.parametrize(
+    "protocol",
+    [
+        _not_mixing(),
+        playback_protocol(PlaybackMethod.TRACK_BY_TRACK, gapless=False, player_id="queue-1"),
+    ],
+    ids=["queued on a player without gapless", "track by track"],
+)
+async def test_a_talking_dj_is_refused_where_the_player_does_not_mix_tracks(
+    tmp_path: Path, protocol: PlayerProtocol
+) -> None:
+    """Switching it on by hand names the playback method to pick, and arms nothing."""
+    dummy = DummyQueueDJ(tmp_path)
+    _let_rick_post(dummy)
+    _judge_by(dummy, protocol)
+
+    with pytest.raises(InvalidCommand) as err:
+        await dummy.set_queue_dj("queue-1", "rick")
+
+    assert err.value.translation_key == "ai_radio_dj_needs_playback_method"
+    assert err.value.translation_owner == "provider.ai_radio"
+    assert err.value.translation_args == ["Player A"]
+    assert dummy._dj_queues == {}
+    assert dummy.mass.boundary_mix_calls == []
+    assert not dummy._dj_file.exists()
+
+
+async def test_a_talking_dj_on_a_group_is_refused_with_the_name_of_its_leader(
+    tmp_path: Path,
+) -> None:
+    """A group whose leader does not mix tracks names the leader whose method has to change."""
+    dummy = DummyQueueDJ(tmp_path)
+    _let_rick_post(dummy)
+    _judge_by(dummy, sync_group(_leader(gapless=False), player_id="queue-1"), name="Group A")
+
+    with pytest.raises(InvalidCommand) as err:
+        await dummy.set_queue_dj("queue-1", "rick")
+
+    assert err.value.translation_key == "ai_radio_dj_needs_leader_playback_method"
+    assert err.value.translation_args == ["Group A", "Player B"]
+    assert dummy._dj_queues == {}
+
+
+@pytest.mark.parametrize(
+    "protocol",
+    [
+        playback_protocol(PlaybackMethod.PLAYER_QUEUE, gapless=True),
+        playback_protocol(PlaybackMethod.CONTINUOUS, gapless=False),
+        sync_group(_leader(gapless=True), player_id="queue-1"),
+        sync_group(None, player_id="queue-1"),
+        None,
+    ],
+    ids=[
+        "queued on a gapless player",
+        "continuous stream",
+        "group led by a gapless player queue",
+        "group without a leader yet",
+        "unknown protocol",
+    ],
+)
+async def test_a_talking_dj_is_switched_on_where_the_player_mixes_tracks_or_is_unknown(
+    tmp_path: Path, protocol: PlayerProtocol | None
+) -> None:
+    """A player that mixes one track into the next, or whose protocol is not known yet, gets it."""
+    dummy = DummyQueueDJ(tmp_path)
+    _let_rick_post(dummy)
+    _judge_by(dummy, protocol)
+
+    await dummy.set_queue_dj("queue-1", "rick")
+
+    assert dummy._dj_queues["queue-1"].host_id == "rick"
+
+
+async def test_a_dj_that_never_talks_over_a_track_is_switched_on_on_any_player(
+    tmp_path: Path,
+) -> None:
+    """A host without talk-over needs nothing mixed, so no playback method stands in its way."""
+    dummy = DummyQueueDJ(tmp_path)
+    _judge_by(dummy, _not_mixing())
+
+    await dummy.set_queue_dj("queue-1", "rick")
+
+    assert dummy._dj_queues["queue-1"].host_id == "rick"
+
+
+async def test_a_talking_dj_can_always_be_switched_off(tmp_path: Path) -> None:
+    """Switching the DJ off works whatever the playback method."""
+    dummy = DummyQueueDJ(tmp_path)
+    _let_rick_post(dummy)
+    await dummy.set_queue_dj("queue-1", "rick")
+    _judge_by(dummy, _not_mixing())
+
+    await dummy.set_queue_dj("queue-1", None)
+
+    assert dummy._dj_queues == {}
+
+
+async def test_a_show_with_talk_over_starts_by_itself_where_the_player_does_not_mix_tracks(
+    tmp_path: Path,
+) -> None:
+    """A queue event arms the show's host without an error; its breaks then play without posts."""
+    dj = _dj_harness(tmp_path)
+    _let_amy_post(dj)
+    _fake_queue_with_sources(dj, "q1", [f"{dj.instance_id}://radio/morning_show"])
+    _judge_by(dj, _not_mixing("q1"), queue_id="q1")
+
+    await dj._on_dj_queue_event(
+        cast("Any", SimpleNamespace(event=EventType.QUEUE_ADDED, object_id="q1"))
+    )
+
+    state = dj._dj_queues["q1"]
+    assert state.host_id == "amy"
+    assert state.station_id == "morning_show"
+    assert dj.mass.boundary_mix_calls == [("q1", True)]
+
+
+@pytest.mark.parametrize(
+    ("key", "settings_of"),
+    [
+        ("ai_radio_dj_needs_playback_method", "{0}"),
+        ("ai_radio_dj_needs_leader_playback_method", "{1}"),
+    ],
+)
+def test_the_refusal_texts_name_the_method_and_the_player_to_change(
+    key: str, settings_of: str
+) -> None:
+    """Each error tells which playback method to pick, in the settings of which player."""
+    text = json.loads(STRINGS_FILE.read_text())["errors"][key]
+
+    assert '"Continuous stream"' in text
+    assert f"in the settings of {settings_of}." in text
+
+
 async def test_ensure_show_dj_skips_when_already_armed_this_play(tmp_path: Path) -> None:
     """A show already recorded as armed this play (e.g. a manual disable) is not re-armed."""
     dj = _dj_harness(tmp_path)
@@ -651,7 +831,7 @@ async def test_on_dj_queue_event_auto_arms_a_show_queue(tmp_path: Path) -> None:
     state = dj._dj_queues["q1"]
     assert state.host_id == "amy"
     assert state.station_id == "morning_show"
-    # armed twice: once by set_queue_dj's own arm, once by the event's usual replan request
+    # armed twice: once by _set_queue_dj's own arm, once by the event's usual replan request
     assert dj.replanned == ["q1", "q1"]
     assert dj.rendered_ahead == ["q1"]
 

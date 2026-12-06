@@ -8,6 +8,7 @@ from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from music_assistant_models.auth import UserRole
 from music_assistant_models.enums import PlayerFeature
 from music_assistant_models.errors import InsufficientPermissions
 
@@ -78,6 +79,21 @@ async def test_listen_in_with_another_player_is_refused(plugin: MusicQuizPlugin)
     assert not plugin._playback_session._guest_listeners
 
 
+async def test_guest_without_player_filter_can_not_listen_in_with_another_player(
+    plugin: MusicQuizPlugin,
+) -> None:
+    """A guest with access to every player can still only join their own device to the game audio."""
+    with (
+        as_user([], role=UserRole.GUEST, client_player_id="w"),
+        pytest.raises(InsufficientPermissions),
+    ):
+        await _api(plugin, "music_quiz/listen_in")("b")
+
+    _set_members(plugin).assert_not_awaited()
+    assert plugin._playback_session is not None
+    assert not plugin._playback_session._guest_listeners
+
+
 async def test_listen_in_with_own_client_player_is_permitted(plugin: MusicQuizPlugin) -> None:
     """A guest may join the client player they are connected on to the game audio."""
     with as_user(["a"], client_player_id="w"):
@@ -91,6 +107,19 @@ async def test_stop_listen_in_with_another_player_is_refused(plugin: MusicQuizPl
     """A guest can not take a player outside their players out of the game audio."""
     with as_user(["a"], client_player_id="w"), pytest.raises(InsufficientPermissions):
         await _api(plugin, "music_quiz/stop_listen_in")("b")
+
+    _set_members(plugin).assert_not_awaited()
+
+
+async def test_guest_without_player_filter_can_not_stop_listen_in_with_another_player(
+    plugin: MusicQuizPlugin,
+) -> None:
+    """A guest with access to every player can still only take their own device out of the game audio."""
+    with (
+        as_user([], role=UserRole.GUEST, client_player_id="w"),
+        pytest.raises(InsufficientPermissions),
+    ):
+        await _api(plugin, "music_quiz/stop_listen_in")("a")
 
     _set_members(plugin).assert_not_awaited()
 

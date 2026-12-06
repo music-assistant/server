@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncGenerator, Awaitable, Callable, Coroutine, Iterator
 from contextlib import contextmanager
 from copy import deepcopy
+from itertools import pairwise
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -140,6 +142,33 @@ def _held_play_reports(mass: MusicAssistant) -> Iterator[Callable[[], Awaitable[
         mass, "create_task", side_effect=lambda coro, *_a, **_k: reports.append(coro)
     ):
         yield _deliver
+
+
+@contextmanager
+def _turns_of_a_busy_task(provider: _StubPodcastProvider) -> Iterator[list[int]]:
+    """Run a task that takes every turn it gets; yield its turn count at each listed episode."""
+    turns = 0
+    turns_per_episode: list[int] = []
+
+    async def _busy_task() -> None:
+        nonlocal turns
+        while True:
+            turns += 1
+            await asyncio.sleep(0)
+
+    list_episodes = provider.get_podcast_episodes
+
+    async def _recording(prov_podcast_id: str) -> AsyncGenerator[PodcastEpisode]:
+        async for episode in list_episodes(prov_podcast_id):
+            turns_per_episode.append(turns)
+            yield episode
+
+    busy_task = asyncio.create_task(_busy_task())
+    try:
+        with patch.object(provider, "get_podcast_episodes", _recording):
+            yield turns_per_episode
+    finally:
+        busy_task.cancel()
 
 
 def _as_user(user: User | None) -> Any:
@@ -382,3 +411,22 @@ async def test_iter_episodes_walks_the_provider_with_the_users_progress(
     assert _ids(walked) == ["ep3", "ep2", "ep1"]
     assert walked[1].resume_position_ms == 30000
     assert provider.listings == 2
+
+
+async def test_podcast_episodes_let_other_tasks_run_while_listing(mass: MusicAssistant) -> None:
+    """Other tasks run between the episodes of a provider that never suspends on its own."""
+    provider = _StubPodcastProvider(_episodes(10))
+    with _with_provider(mass, provider), _turns_of_a_busy_task(provider) as turns:
+        await mass.music.podcasts.episodes(PODCAST_ID, INSTANCE)
+    assert len(turns) == 10
+    assert all(later > earlier for earlier, later in pairwise(turns)), turns
+
+
+async def test_iter_episodes_lets_other_tasks_run_while_walking(mass: MusicAssistant) -> None:
+    """Other tasks run between the episodes of a provider that never suspends on its own."""
+    provider = _StubPodcastProvider(_episodes(10))
+    with _with_provider(mass, provider), _turns_of_a_busy_task(provider) as turns:
+        async for _ in mass.music.podcasts.iter_episodes(PODCAST_ID, INSTANCE):
+            pass
+    assert len(turns) == 10
+    assert all(later > earlier for earlier, later in pairwise(turns)), turns

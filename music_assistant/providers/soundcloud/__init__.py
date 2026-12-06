@@ -11,7 +11,7 @@ import time
 from typing import TYPE_CHECKING, Any, cast
 from urllib.parse import parse_qs, quote, urlparse
 
-from aiohttp import ClientError
+from aiohttp import ClientError, ClientResponseError
 from music_assistant_models.enums import (
     ContentType,
     ImageType,
@@ -48,7 +48,7 @@ from music_assistant.helpers.throttle_retry import (
     parse_retry_after,
     throttle_with_retries,
 )
-from music_assistant.helpers.util import parse_title_and_version
+from music_assistant.helpers.util import collect_cooperatively, parse_title_and_version
 from music_assistant.models.music_provider import MusicProvider, describe_sync_error
 from music_assistant.models.recommendation_payload import RecommendationPayloadMixin
 
@@ -62,6 +62,7 @@ TOKEN_URL = "https://secure.soundcloud.com/oauth/token"  # noqa: S105 - endpoint
 # renew the access token this many seconds before it expires
 TOKEN_REFRESH_BUFFER = 300
 TOKEN_REFRESH_RETRY_DELAY = 60
+TOKEN_REFRESH_MAX_RETRY_DELAY = 900
 
 # Soundcloud documents no rate limit for its web api, so stay at a conservative pace
 API_RATE_LIMIT = 4
@@ -194,6 +195,8 @@ class SoundcloudMusicProvider(RecommendationPayloadMixin, MusicProvider):
     _me: dict[str, Any]
     _token_expires_at: int | None = None
     _token_lock: asyncio.Lock
+    _token_refresh_failures: int = 0
+    _token_retry_at: float = 0
 
     @property
     def account_id(self) -> str | None:
@@ -421,92 +424,6 @@ class SoundcloudMusicProvider(RecommendationPayloadMixin, MusicProvider):
         msg = f"Invalid browse path: {path}"
         raise InvalidDataError(msg)
 
-    async def _browse_library_folder(
-        self, folder: str
-    ) -> Sequence[MediaItemType | ItemMapping | BrowseFolder]:
-        """
-        Return every library item of a standard library folder.
-
-        :param folder: The folder: artists, tracks or playlists.
-        """
-        # overriding browse turns off the server's paged reading of these folders, and the
-        # default browse stops at 500 items, so the whole folder is read for the server to page
-        if folder == "artists":
-            if artists := await self.mass.music.artists.library_items(
-                provider=self.instance_id, summary=False, limit=0
-            ):
-                return artists
-            return [x async for x in self.get_library_artists()]
-        if folder == "tracks":
-            if tracks := await self.mass.music.tracks.library_items(
-                provider=self.instance_id, summary=False, limit=0
-            ):
-                return tracks
-            return [x async for x in self.get_library_tracks()]
-        if playlists := await self.mass.music.playlists.library_items(
-            provider=self.instance_id, summary=False, limit=0
-        ):
-            return playlists
-        return [x async for x in self.get_library_playlists()]
-
-    async def _fetch_recommendation_payload(self) -> list[RecommendationFolder]:
-        """Fetch and parse the mixed-selection collections as folders with items."""
-        folders: list[RecommendationFolder] = []
-        recommendations = await self._soundcloud.get_mixed_selection(40)
-        for collection in recommendations.get("collection", []):
-            folder = RecommendationFolder(
-                name=collection["title"],
-                item_id=f"{self.instance_id}_{collection['id']}",
-                provider=self.instance_id,
-                icon="mdi-playlist-music",
-            )
-            for playlist in (collection.get("items") or {}).get("collection", []):
-                # Each items can be a track, playlist, album or artist but seems playlists only
-                if playlist.get("kind") == "system-playlist":
-                    folder.items.append(await self._parse_playlist(playlist))
-                else:
-                    self.logger.debug(
-                        "Unknown item type in collection for SoundCloud: %s", playlist.get("kind")
-                    )
-                    continue
-            folders.append(folder)
-        return folders
-
-    @use_cache(3600 * 3)  # Cache for 3 hours
-    async def _get_subscribed_feed_tracks(self) -> list[Track]:
-        """Fetch and parse the tracks of the subscribed feed."""
-        tracks: list[Track] = []
-        feed = await self._soundcloud.get_subscribe_feed(40)
-        if not feed or "collection" not in feed:
-            return tracks
-        drm_protected = 0
-        for item in feed["collection"]:
-            if item.get("type") == "track" or item.get("type") == "track-repost":
-                try:
-                    tracks.append(await self._parse_track(item.get("track")))
-                except DrmProtectedTrackError:
-                    drm_protected += 1
-                    continue
-                except (KeyError, TypeError, InvalidDataError, IndexError) as error:
-                    # a single unusable track must not empty the feed
-                    self.logger.debug(
-                        "Skipping feed track %s: %s",
-                        _item_id(item.get("track")),
-                        describe_sync_error(error),
-                    )
-                    continue
-            else:
-                self.logger.debug(
-                    "Unknown type in subscribed feed for SoundCloud: %s", item.get("type")
-                )
-                continue
-        if drm_protected:
-            self.logger.debug(
-                "Skipped %s DRM protected track(s) in the Soundcloud subscribed feed",
-                drm_protected,
-            )
-        return tracks
-
     @use_cache(3600 * 24 * 14)  # Cache for 14 days
     async def get_artist(self, prov_artist_id: str) -> Artist:
         """Get full artist details by id."""
@@ -543,18 +460,6 @@ class SoundcloudMusicProvider(RecommendationPayloadMixin, MusicProvider):
             )
             msg = f"Soundcloud playlist {prov_playlist_id} is not available"
             raise MediaNotFoundError(msg) from error
-
-    async def _get_playlist_object(self, prov_playlist_id: str) -> dict[str, Any]:
-        """Get playlist object from Soundcloud API based on playlist ID type."""
-        # Handle playlist id's which are actually numbers
-        prov_playlist_id = str(prov_playlist_id)
-        if prov_playlist_id.startswith("soundcloud:system-playlists"):
-            # Handle system playlists
-            result = await self._soundcloud.get_system_playlist_details(prov_playlist_id)
-            return cast("dict[str, Any]", result)
-        # Handle regular playlists
-        result = await self._soundcloud.get_playlist_details(prov_playlist_id)
-        return cast("dict[str, Any]", result)
 
     @use_cache(3600 * 3, allow_expired_cache=True)  # Cache for 3 hours
     async def get_playlist_tracks(self, prov_playlist_id: str, page: int = 0) -> list[Track]:
@@ -639,14 +544,6 @@ class SoundcloudMusicProvider(RecommendationPayloadMixin, MusicProvider):
             )
         return tracks
 
-    def _extract_collection(
-        self, api_response: dict[str, Any] | None
-    ) -> list[dict[str, Any]] | None:
-        """Extract collection or items from SoundCloud API response."""
-        if not api_response:
-            return None
-        return api_response.get("collection") or api_response.get("items")
-
     @use_cache(3600 * 24 * 14, allow_expired_cache=True)  # Cache for 14 days
     async def get_similar_tracks(self, prov_track_id: str, limit: int = 25) -> list[Track]:
         """Retrieve a dynamic list of tracks based on the provided item."""
@@ -681,45 +578,6 @@ class SoundcloudMusicProvider(RecommendationPayloadMixin, MusicProvider):
                 prov_track_id,
             )
         return tracks
-
-    async def _get_stream_url(self, track_info: dict[str, Any]) -> str | None:
-        """
-        Get stream URL, preferring progressive (HTTP) over HLS.
-
-        SoundCloud HLS playlists can have limited content windows (~10 min) which
-        cause seeking failures mid-track. Progressive HTTP URLs support full
-        range-based seeking across the entire track duration.
-
-        :param track_info: Raw track object as returned by the Soundcloud API.
-        """
-        track_auth = track_info.get("track_authorization")
-        if not track_auth:
-            return None
-        transcodings = track_info.get("media", {}).get("transcodings", [])
-        # a 30 second preview is only used when the track has no full stream at all
-        preview_url: str | None = None
-        # prefer progressive mp3, then any other mp3 or aac (which may be HLS)
-        for transcoding in sorted(
-            transcodings,
-            key=lambda item: item.get("format", {}).get("protocol") != "progressive",
-        ):
-            if not transcoding.get("preset", "").startswith(("mp3", "aac")):
-                continue
-            if preview_url and transcoding.get("snipped"):
-                continue
-            stream_url = (
-                f"{transcoding['url']}?client_id={self._soundcloud.client_id}"
-                f"&track_authorization={track_auth}"
-            )
-            req = await self._soundcloud.get(stream_url, headers=self._soundcloud.headers)
-            if not isinstance(req, dict) or "url" not in req:
-                continue
-            url = str(req["url"])
-            if transcoding.get("snipped") or urlparse(url).hostname == PREVIEW_CDN_HOST:
-                preview_url = preview_url or url
-                continue
-            return url
-        return preview_url
 
     async def get_stream_details(self, item_id: str, media_type: MediaType) -> StreamDetails:
         """Return the content details for the given track when it will be streamed."""
@@ -760,6 +618,151 @@ class SoundcloudMusicProvider(RecommendationPayloadMixin, MusicProvider):
             allow_seek=True,
             expiration=expiration,
         )
+
+    async def _browse_library_folder(
+        self, folder: str
+    ) -> Sequence[MediaItemType | ItemMapping | BrowseFolder]:
+        """
+        Return every library item of a standard library folder.
+
+        :param folder: The folder: artists, tracks or playlists.
+        """
+        # overriding browse turns off the server's paged reading of these folders, and the
+        # default browse stops at 500 items, so the whole folder is read for the server to page
+        if folder == "artists":
+            if artists := await self.mass.music.artists.library_items(
+                provider=self.instance_id, summary=False, limit=0
+            ):
+                return artists
+            return await collect_cooperatively(self.get_library_artists())
+        if folder == "tracks":
+            if tracks := await self.mass.music.tracks.library_items(
+                provider=self.instance_id, summary=False, limit=0
+            ):
+                return tracks
+            return await collect_cooperatively(self.get_library_tracks())
+        if playlists := await self.mass.music.playlists.library_items(
+            provider=self.instance_id, summary=False, limit=0
+        ):
+            return playlists
+        return await collect_cooperatively(self.get_library_playlists())
+
+    async def _fetch_recommendation_payload(self) -> list[RecommendationFolder]:
+        """Fetch and parse the mixed-selection collections as folders with items."""
+        folders: list[RecommendationFolder] = []
+        recommendations = await self._soundcloud.get_mixed_selection(40)
+        for collection in recommendations.get("collection", []):
+            folder = RecommendationFolder(
+                name=collection["title"],
+                item_id=f"{self.instance_id}_{collection['id']}",
+                provider=self.instance_id,
+                icon="mdi-playlist-music",
+            )
+            for playlist in (collection.get("items") or {}).get("collection", []):
+                # Each items can be a track, playlist, album or artist but seems playlists only
+                if playlist.get("kind") == "system-playlist":
+                    folder.items.append(await self._parse_playlist(playlist))
+                else:
+                    self.logger.debug(
+                        "Unknown item type in collection for SoundCloud: %s", playlist.get("kind")
+                    )
+                    continue
+            folders.append(folder)
+        return folders
+
+    @use_cache(3600 * 3)  # Cache for 3 hours
+    async def _get_subscribed_feed_tracks(self) -> list[Track]:
+        """Fetch and parse the tracks of the subscribed feed."""
+        tracks: list[Track] = []
+        feed = await self._soundcloud.get_subscribe_feed(40)
+        if not feed or "collection" not in feed:
+            return tracks
+        drm_protected = 0
+        for item in feed["collection"]:
+            if item.get("type") == "track" or item.get("type") == "track-repost":
+                try:
+                    tracks.append(await self._parse_track(item.get("track")))
+                except DrmProtectedTrackError:
+                    drm_protected += 1
+                    continue
+                except (KeyError, TypeError, InvalidDataError, IndexError) as error:
+                    # a single unusable track must not empty the feed
+                    self.logger.debug(
+                        "Skipping feed track %s: %s",
+                        _item_id(item.get("track")),
+                        describe_sync_error(error),
+                    )
+                    continue
+            else:
+                self.logger.debug(
+                    "Unknown type in subscribed feed for SoundCloud: %s", item.get("type")
+                )
+                continue
+        if drm_protected:
+            self.logger.debug(
+                "Skipped %s DRM protected track(s) in the Soundcloud subscribed feed",
+                drm_protected,
+            )
+        return tracks
+
+    async def _get_playlist_object(self, prov_playlist_id: str) -> dict[str, Any]:
+        """Get playlist object from Soundcloud API based on playlist ID type."""
+        # Handle playlist id's which are actually numbers
+        prov_playlist_id = str(prov_playlist_id)
+        if prov_playlist_id.startswith("soundcloud:system-playlists"):
+            # Handle system playlists
+            result = await self._soundcloud.get_system_playlist_details(prov_playlist_id)
+            return cast("dict[str, Any]", result)
+        # Handle regular playlists
+        result = await self._soundcloud.get_playlist_details(prov_playlist_id)
+        return cast("dict[str, Any]", result)
+
+    def _extract_collection(
+        self, api_response: dict[str, Any] | None
+    ) -> list[dict[str, Any]] | None:
+        """Extract collection or items from SoundCloud API response."""
+        if not api_response:
+            return None
+        return api_response.get("collection") or api_response.get("items")
+
+    async def _get_stream_url(self, track_info: dict[str, Any]) -> str | None:
+        """
+        Get stream URL, preferring progressive (HTTP) over HLS.
+
+        SoundCloud HLS playlists can have limited content windows (~10 min) which
+        cause seeking failures mid-track. Progressive HTTP URLs support full
+        range-based seeking across the entire track duration.
+
+        :param track_info: Raw track object as returned by the Soundcloud API.
+        """
+        track_auth = track_info.get("track_authorization")
+        if not track_auth:
+            return None
+        transcodings = track_info.get("media", {}).get("transcodings", [])
+        # a 30 second preview is only used when the track has no full stream at all
+        preview_url: str | None = None
+        # prefer progressive mp3, then any other mp3 or aac (which may be HLS)
+        for transcoding in sorted(
+            transcodings,
+            key=lambda item: item.get("format", {}).get("protocol") != "progressive",
+        ):
+            if not transcoding.get("preset", "").startswith(("mp3", "aac")):
+                continue
+            if preview_url and transcoding.get("snipped"):
+                continue
+            stream_url = (
+                f"{transcoding['url']}?client_id={self._soundcloud.client_id}"
+                f"&track_authorization={track_auth}"
+            )
+            req = await self._soundcloud.get(stream_url, headers=self._soundcloud.headers)
+            if not isinstance(req, dict) or "url" not in req:
+                continue
+            url = str(req["url"])
+            if transcoding.get("snipped") or urlparse(url).hostname == PREVIEW_CDN_HOST:
+                preview_url = preview_url or url
+                continue
+            return url
+        return preview_url
 
     async def _parse_artist(self, artist_obj: dict[str, Any]) -> Artist:
         """Parse a Soundcloud user response to Artist model object."""
@@ -1041,27 +1044,34 @@ class SoundcloudMusicProvider(RecommendationPayloadMixin, MusicProvider):
         """Renew the access token from the timer."""
         try:
             async with self._token_lock:
-                await self._refresh_access_token()
+                # a request may have failed to renew it while this waited for the lock
+                if time.time() >= self._token_retry_at:
+                    await self._refresh_access_token()
+                    return
         except LoginFailed as err:
             self.unload_with_error(err)
             return
         except (ClientError, TimeoutError) as err:
             self.logger.warning("Refreshing the Soundcloud access token failed, retrying: %s", err)
-            self.mass.call_later(
-                TOKEN_REFRESH_RETRY_DELAY,
-                self._scheduled_token_refresh,
-                task_id=self._token_refresh_task_id,
-            )
+        self.mass.call_later(
+            max(self._token_retry_at - time.time(), 0),
+            self._scheduled_token_refresh,
+            task_id=self._token_refresh_task_id,
+        )
 
     async def _ensure_valid_token(self) -> None:
         """Renew the access token first when it is about to expire."""
         # the timer alone is not enough: it does not run while the host is asleep
-        if not self._token_expiring():
+        if not self._token_expiring() or time.time() < self._token_retry_at:
             return
         async with self._token_lock:
             # a concurrent request may have renewed it while this one waited for the lock
-            if self._token_expiring():
+            if not self._token_expiring() or time.time() < self._token_retry_at:
+                return
+            try:
                 await self._refresh_access_token()
+            except (ClientError, TimeoutError) as err:
+                self.logger.warning("Refreshing the Soundcloud access token failed: %s", err)
 
     def _token_expiring(self) -> bool:
         """Return True when the access token expires within the refresh buffer."""
@@ -1079,19 +1089,25 @@ class SoundcloudMusicProvider(RecommendationPayloadMixin, MusicProvider):
             raise LoginFailed(msg)
         # the web player refreshes with the client the token was issued to
         client_id = _token_claims(self._soundcloud.o_auth).get("client_id")
-        async with self.mass.http_session.post(
-            TOKEN_URL,
-            data={
-                "client_id": client_id or self._soundcloud.client_id,
-                "grant_type": "refresh_token",
-                "refresh_token": refresh_token,
-            },
-        ) as response:
-            if response.status in (400, 401, 403):
-                msg = f"Soundcloud did not accept the refresh token (status {response.status})"
-                raise LoginFailed(msg)
-            response.raise_for_status()
-            token_data = await response.json()
+        try:
+            async with self.mass.http_session.post(
+                TOKEN_URL,
+                data={
+                    "client_id": client_id or self._soundcloud.client_id,
+                    "grant_type": "refresh_token",
+                    "refresh_token": refresh_token,
+                },
+            ) as response:
+                if response.status in (400, 401, 403):
+                    msg = f"Soundcloud did not accept the refresh token (status {response.status})"
+                    raise LoginFailed(msg)
+                response.raise_for_status()
+                token_data = await response.json()
+        except (ClientError, TimeoutError) as err:
+            self._record_token_refresh_failure(err)
+            raise
+        self._token_refresh_failures = 0
+        self._token_retry_at = 0
         # the refresh token is single use, so store the rotated one before anything else
         if new_refresh_token := token_data.get("refresh_token"):
             self._update_setup_data(CONF_REFRESH_TOKEN, new_refresh_token)
@@ -1102,6 +1118,17 @@ class SoundcloudMusicProvider(RecommendationPayloadMixin, MusicProvider):
         self._token_expires_at = _token_claims(auth_token).get("exp")
         self.logger.debug("Refreshed the Soundcloud access token")
         self._schedule_token_refresh()
+
+    def _record_token_refresh_failure(self, err: ClientError | TimeoutError) -> None:
+        """Back off exponentially before the next refresh, at least as long as Retry-After asks."""
+        delay = min(
+            TOKEN_REFRESH_RETRY_DELAY * 2**self._token_refresh_failures,
+            TOKEN_REFRESH_MAX_RETRY_DELAY,
+        )
+        self._token_refresh_failures += 1
+        if isinstance(err, ClientResponseError) and err.headers:
+            delay = max(delay, parse_retry_after(err.headers.get("Retry-After")))
+        self._token_retry_at = time.time() + delay
 
 
 def _item_id(item_obj: Any) -> Any:

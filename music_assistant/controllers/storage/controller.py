@@ -242,7 +242,8 @@ class StorageController(CoreController):
         """
         Return the folder a Local files music source reads from, and its storage location.
 
-        The location is given as last seen, without looking at it again.
+        The location is not probed, so this answers right away: it is not available once its
+        drive or share is no longer mounted, or once the last probe found it not answering.
 
         :param instance_id: The instance id of a Local files music source the caller may use.
         :raises InsufficientPermissions: The caller may not use this music source.
@@ -263,6 +264,8 @@ class StorageController(CoreController):
             msg = f"{instance_id} is not a Local files music source"
             raise self._error(InvalidDataError, msg, "not_a_folder_source")
         path = os.path.normpath(folder)
+        # a drive or share unmounted since the last refresh shows as not available right away
+        await self.refresh()
         location = self.get_location_for_path(path)
         if location is not None and not manages_all_sources:
             visible = self._is_visible(location, manages_all_sources)

@@ -222,85 +222,6 @@ class AudibleHelper:
         self._acr_cache: dict[tuple[str, MediaType], str] = {}
         self.throttler = ThrottlerManager(rate_limit=API_RATE_LIMIT, period=API_RATE_PERIOD)
 
-    async def _fetch_library_items(
-        self,
-        response_groups: str,
-        content_types: tuple[str, ...],
-    ) -> AsyncGenerator[dict[str, Any]]:
-        """Fetch items from the library with pagination."""
-        page = 1
-        page_size = 50
-        total_processed = 0
-        max_iterations = 100
-        iteration = 0
-
-        while iteration < max_iterations:
-            iteration += 1
-            self.logger.debug(
-                "Audible: Fetching library page %s (processed so far: %s)",
-                page,
-                total_processed,
-            )
-
-            library = await self._call_api(
-                "library",
-                use_cache=False,
-                response_groups=response_groups,
-                page=page,
-                num_results=page_size,
-            )
-
-            items = library.get("items", [])
-
-            if not items:
-                break
-
-            items_processed_this_page = 0
-            for item in items:
-                # Filter by content type if specified
-                if content_types and item.get("content_delivery_type") not in content_types:
-                    continue
-
-                yield item
-                items_processed_this_page += 1
-                total_processed += 1
-
-            self.logger.debug(
-                "Audible: Processed %s items on page %s", items_processed_this_page, page
-            )
-
-            page += 1
-            if len(items) < page_size:
-                break
-
-        if iteration >= max_iterations:
-            self.logger.warning(
-                "Audible: Reached maximum iteration limit (%s) with %s items processed",
-                max_iterations,
-                total_processed,
-            )
-
-    async def _process_audiobook_item(self, audiobook_data: dict[str, Any]) -> Audiobook | None:
-        """Process a single audiobook item from the library."""
-        # Ensure asin is a valid string
-        asin = str(audiobook_data.get("asin", ""))
-        cached_book = None
-        if asin:
-            cached_book = await self.mass.cache.get(
-                key=asin,
-                provider=self.provider_instance,
-                category=CACHE_CATEGORY_AUDIOBOOK,
-                default=None,
-            )
-
-        try:
-            if cached_book is not None:
-                return self._parse_audiobook(cached_book)
-            return self._parse_audiobook(audiobook_data)
-        except (MediaNotFoundError, AttributeError, KeyError, TypeError, ValueError) as exc:
-            self.provider.report_skipped_sync_item(MediaType.AUDIOBOOK, asin or None, exc)
-            return None
-
     async def get_library(self) -> AsyncGenerator[Audiobook]:
         """Fetch the user's library with pagination."""
         response_groups = [
@@ -362,33 +283,6 @@ class AudibleHelper:
         # Enrich with chapters and resume position
         await self._enrich_audiobook(book, asin)
         return book
-
-    async def _enrich_audiobook(self, book: Audiobook, asin: str) -> None:
-        """
-        Enrich audiobook with chapters and resume position.
-
-        This makes additional API calls and should only be used for full audiobook details,
-        not during library sync.
-        """
-        # Fetch chapters
-        chapters_data = await self._fetch_chapters(asin=asin)
-        if chapters_data:
-            chapters: list[MediaItemChapter] = [
-                self._parse_chapter_data(chapter, idx) for idx, chapter in enumerate(chapters_data)
-            ]
-            book.metadata.chapters = chapters
-            # Update duration from chapters if available (more accurate)
-            try:
-                duration = int(sum(chapter.get("length_ms", 0) for chapter in chapters_data) / 1000)
-                if duration > 0:
-                    book.duration = duration
-            except (AttributeError, TypeError) as exc:
-                self.logger.warning(
-                    "Error calculating duration from chapters for %s: %s", asin, exc
-                )
-
-        # Fetch resume position
-        book.resume_position_ms = await self.get_last_position(asin=asin)
 
     async def get_stream(
         self, asin: str, media_type: MediaType = MediaType.AUDIOBOOK
@@ -482,105 +376,6 @@ class AudibleHelper:
             data={"acr": acr},
         )
 
-    async def _fetch_chapters(self, asin: str) -> list[dict[str, Any]]:
-        """Fetch chapter data for an audiobook."""
-        if not asin or asin == "error":
-            self.logger.warning(
-                "Invalid ASIN provided to _fetch_chapters, returning empty chapter list"
-            )
-            return []
-
-        chapters_data: list[Any] = await self.mass.cache.get(
-            key=asin, provider=self.provider_instance, category=CACHE_CATEGORY_CHAPTERS, default=[]
-        )
-
-        if not chapters_data:
-            try:
-                response = await self._call_api(
-                    f"content/{asin}/metadata",
-                    response_groups="chapter_info, always-returned, content_reference, content_url",
-                    chapter_titles_type="Flat",
-                )
-
-                if not response:
-                    self.logger.warning("Failed to get metadata for ASIN %s", asin)
-                    return []
-
-                content_metadata = response.get("content_metadata")
-                if not content_metadata:
-                    self.logger.warning("No content_metadata for ASIN %s", asin)
-                    return []
-
-                chapter_info = content_metadata.get("chapter_info")
-                if not chapter_info:
-                    self.logger.warning("No chapter_info for ASIN %s", asin)
-                    return []
-
-                chapters_data = chapter_info.get("chapters") or []
-
-                await self.mass.cache.set(
-                    key=asin,
-                    data=chapters_data,
-                    provider=self.provider_instance,
-                    category=CACHE_CATEGORY_CHAPTERS,
-                )
-            except (ProviderUnavailableError, RateLimited, AttributeError) as exc:
-                self.logger.error("Error fetching chapters for ASIN %s: %s", asin, exc)
-                chapters_data = []
-
-        return chapters_data
-
-    @staticmethod
-    def _parse_audible_timestamp(raw_ts: Any) -> datetime | None:
-        """
-        Parse an Audible timestamp value into a timezone-aware datetime.
-
-        :param raw_ts: The raw timestamp value from the Audible annotation payload.
-        """
-        if not raw_ts:
-            return None
-        try:
-            parsed = datetime.fromisoformat(str(raw_ts))
-        except ValueError, TypeError:
-            return None
-        if parsed.tzinfo is None:
-            parsed = parsed.replace(tzinfo=UTC)
-        return parsed
-
-    async def _fetch_last_position(self, asin: str) -> tuple[int, datetime | None] | None:
-        """
-        Fetch the last-heard position for a single ASIN from Audible.
-
-        :param asin: The audiobook ASIN to query.
-        """
-        response = await self._call_api("annotations/lastpositions", asins=asin)
-        if not response:
-            return None
-
-        annotations = response.get("asin_last_position_heard_annots")
-        if not annotations or not isinstance(annotations, list):
-            return None
-
-        annotation = annotations[0]
-        if not isinstance(annotation, dict):
-            return None
-
-        last_position = annotation.get("last_position_heard")
-        if not isinstance(last_position, dict):
-            return None
-
-        position_ms = int(last_position.get("position_ms", 0))
-
-        timestamp: datetime | None = None
-        for field in ("last_updated", "reported_time", "last_updated_time", "timestamp"):
-            timestamp = self._parse_audible_timestamp(
-                last_position.get(field) or annotation.get(field)
-            )
-            if timestamp is not None:
-                break
-
-        return position_ms, timestamp
-
     async def get_last_position(self, asin: str) -> int:
         """
         Fetch the last-heard position in milliseconds for the given ASIN.
@@ -660,178 +455,6 @@ class AudibleHelper:
             raise NotImplementedError
         position_ms, timestamp = result
         return False, position_ms, timestamp
-
-    async def _call_api(self, path: str, **kwargs: Any) -> Any:
-        response = None
-        use_cache = kwargs.pop("use_cache", False)
-        params_str = json.dumps(kwargs, sort_keys=True)
-        params_hash = hashlib.md5(params_str.encode()).hexdigest()
-        cache_key_with_params = f"{path}:{params_hash}"
-        if use_cache:
-            response = await self.mass.cache.get(
-                key=cache_key_with_params,
-                provider=self.provider_instance,
-                category=CACHE_CATEGORY_API,
-            )
-        if not response:
-            try:
-                response = await self._request("get", path, **kwargs)
-            except (audible.exceptions.RequestError, RetriesExhausted) as exc:
-                raise ProviderUnavailableError(
-                    f"Audible API request failed for '{path}': {exc}"
-                ) from exc
-            await self.mass.cache.set(
-                key=cache_key_with_params, provider=self.provider_instance, data=response
-            )
-        return response
-
-    def _parse_contributors(
-        self, contributors_list: list[dict[str, Any]] | None, default_name: str
-    ) -> list[str]:
-        """Parse contributors (authors, narrators) from API response."""
-        result: list[str] = []
-        contributors: list[dict[str, Any]] = contributors_list or []
-        if isinstance(contributors, list):
-            for contributor in contributors:
-                if contributor and isinstance(contributor, dict):
-                    result.append(contributor.get("name", default_name))
-        return result
-
-    def _create_images(self, image_path: str | None) -> list[MediaItemImage]:
-        """Create image objects if image path exists."""
-        images: list[MediaItemImage] = []
-        if image_path:
-            images.append(
-                MediaItemImage(
-                    type=ImageType.THUMB,
-                    path=image_path,
-                    provider=self.provider_instance,
-                    remotely_accessible=True,
-                )
-            )
-            images.append(
-                MediaItemImage(
-                    type=ImageType.CLEARART,
-                    path=image_path,
-                    provider=self.provider_instance,
-                    remotely_accessible=True,
-                )
-            )
-        return images
-
-    def _parse_chapter_data(self, chapter_data: dict[str, Any], index: int) -> MediaItemChapter:
-        """Parse chapter data into MediaItemChapter object."""
-        try:
-            start = int(chapter_data.get("start_offset_sec", 0))
-        except TypeError, ValueError:
-            start = 0
-
-        try:
-            length = int(chapter_data.get("length_ms", 0)) / 1000
-        except TypeError, ValueError:
-            length = 0
-
-        raw_title = chapter_data.get("title")
-        chapter_title: str
-        if raw_title is None:
-            chapter_title = f"Chapter {index + 1}"
-        elif isinstance(raw_title, str):
-            chapter_title = raw_title
-        else:
-            chapter_title = str(raw_title)
-
-        return MediaItemChapter(position=index, name=chapter_title, start=start, end=start + length)
-
-    def _parse_audiobook(self, audiobook_data: dict[str, Any] | None) -> Audiobook:
-        """
-        Parse audiobook data from API response.
-
-        NOTE: This is a pure parser - no API calls allowed here.
-        Chapters and resume position are fetched lazily when needed.
-        """
-        if audiobook_data is None:
-            self.logger.error("Received None audiobook_data in _parse_audiobook")
-            raise MediaNotFoundError("Audiobook data not found")
-
-        asin = audiobook_data.get("asin", "")
-        title = audiobook_data.get("title", "")
-
-        # Parse authors and narrators
-        narrators = self._parse_contributors(audiobook_data.get("narrators"), "Unknown Narrator")
-        authors = self._parse_contributors(audiobook_data.get("authors"), "Unknown Author")
-
-        # Get duration from runtime_length_min (provided by 'media' response group)
-        # Chapters are fetched lazily when streaming, not during library sync
-        runtime_minutes = audiobook_data.get("runtime_length_min", 0)
-        duration = runtime_minutes * 60 if runtime_minutes else 0
-
-        # Create audiobook object
-        book = Audiobook(
-            item_id=asin,
-            provider=self.provider_instance,
-            name=title,
-            duration=duration,
-            provider_mappings={
-                ProviderMapping(
-                    item_id=asin,
-                    provider_domain=self.provider_domain,
-                    provider_instance=self.provider_instance,
-                )
-            },
-            publisher=audiobook_data.get("publisher_name"),
-            authors=UniqueList(authors),
-            narrators=UniqueList(narrators),
-        )
-
-        # Set metadata
-        book.metadata.copyright = audiobook_data.get("copyright")
-        book.metadata.description = _html_to_txt(
-            str(audiobook_data.get("extended_product_description", ""))
-        )
-        book.metadata.languages = UniqueList([audiobook_data.get("language") or ""])
-        if release_date := audiobook_data.get("release_date"):
-            with suppress(ValueError):
-                parsed_date = datetime.strptime(release_date, "%Y-%m-%d").astimezone(UTC)
-                book.metadata.release_date = parsed_date
-
-        # Set review if available
-        reviews = audiobook_data.get("editorial_reviews", [])
-        if reviews and reviews[0]:
-            book.metadata.review = _html_to_txt(str(reviews[0]))
-
-        # Set genres
-        book.metadata.genres = {
-            genre.replace("_", " ") for genre in (audiobook_data.get("platinum_keywords") or [])
-        }
-
-        # Add images
-        image_path = audiobook_data.get("product_images", {}).get("500")
-        book.metadata.images = UniqueList(self._create_images(image_path))
-
-        # Chapters are not fetched during parsing - they are fetched lazily when streaming
-        # This avoids N+1 API calls during library sync
-
-        return book
-
-    async def _process_podcast_item(self, podcast_data: dict[str, Any]) -> Podcast | None:
-        """Process a single podcast item from the library."""
-        asin = str(podcast_data.get("asin", ""))
-        cached_podcast = None
-        if asin:
-            cached_podcast = await self.mass.cache.get(
-                key=asin,
-                provider=self.provider_instance,
-                category=CACHE_CATEGORY_PODCAST,
-                default=None,
-            )
-
-        try:
-            if cached_podcast is not None:
-                return self._parse_podcast(cached_podcast)
-            return self._parse_podcast(podcast_data)
-        except (MediaNotFoundError, AttributeError, KeyError, TypeError, ValueError) as exc:
-            self.provider.report_skipped_sync_item(MediaType.PODCAST, asin or None, exc)
-            return None
 
     async def get_library_podcasts(self) -> AsyncGenerator[Podcast]:
         """Fetch podcasts from the user's library with pagination."""
@@ -983,140 +606,6 @@ class AudibleHelper:
 
         return self._parse_podcast_episode(item_data, podcast, 0)
 
-    def _parse_podcast(self, podcast_data: dict[str, Any] | None) -> Podcast:
-        """
-        Parse podcast data from API response.
-
-        :param podcast_data: Raw podcast data from the Audible API.
-        """
-        if podcast_data is None:
-            self.logger.error("Received None podcast_data in _parse_podcast")
-            raise MediaNotFoundError("Podcast data not found")
-
-        asin = podcast_data.get("asin", "")
-        title = podcast_data.get("title", "")
-        publisher = podcast_data.get("publisher_name", "")
-
-        # Create podcast object
-        podcast = Podcast(
-            item_id=asin,
-            provider=self.provider_instance,
-            name=title,
-            publisher=publisher,
-            provider_mappings={
-                ProviderMapping(
-                    item_id=asin,
-                    provider_domain=self.provider_domain,
-                    provider_instance=self.provider_instance,
-                )
-            },
-        )
-
-        # Set metadata
-        podcast.metadata.description = _html_to_txt(
-            str(
-                podcast_data.get("publisher_summary", "")
-                or podcast_data.get("extended_product_description", "")
-            )
-        )
-        podcast.metadata.languages = UniqueList([podcast_data.get("language") or ""])
-
-        # Set genres
-        podcast.metadata.genres = {
-            genre.replace("_", " ") for genre in (podcast_data.get("platinum_keywords") or [])
-        } or {DEFAULT_AUDIOBOOK_PODCAST_GENRE}
-
-        # Add images
-        image_path = podcast_data.get("product_images", {}).get("500")
-        podcast.metadata.images = UniqueList(self._create_images(image_path))
-
-        return podcast
-
-    def _parse_podcast_episode(
-        self,
-        episode_data: dict[str, Any] | None,
-        podcast: Podcast | None,
-        position: int,
-    ) -> PodcastEpisode:
-        """
-        Parse podcast episode data from API response.
-
-        :param episode_data: Raw episode data from the Audible API.
-        :param podcast: Parent podcast object (optional).
-        :param position: Position/index of the episode in the podcast.
-        """
-        if episode_data is None:
-            self.logger.error("Received None episode_data in _parse_podcast_episode")
-            raise MediaNotFoundError("Podcast episode data not found")
-
-        asin = episode_data.get("asin", "")
-        title = episode_data.get("title", "")
-
-        # Get duration from runtime_length_min
-        runtime_minutes = episode_data.get("runtime_length_min", 0)
-        duration = runtime_minutes * 60 if runtime_minutes else 0
-
-        # Create podcast reference - use Podcast object or create ItemMapping
-        podcast_ref: Podcast | ItemMapping
-        if podcast is not None:
-            podcast_ref = podcast
-        else:
-            # Try to get parent_asin from relationships for ItemMapping
-            parent_asin = ""
-            relationships = episode_data.get("relationships", [])
-            for rel in relationships:
-                if rel.get("relationship_type") == "parent":
-                    parent_asin = rel.get("asin", "")
-                    break
-
-            if not parent_asin:
-                self.logger.warning(
-                    "No parent_asin found for podcast episode %s; parent podcast is unknown",
-                    asin,
-                )
-
-            podcast_ref = ItemMapping(
-                item_id=parent_asin or "",
-                provider=self.provider_instance,
-                name="Unknown Podcast",
-                media_type=MediaType.PODCAST,
-            )
-
-        # Create episode object
-        episode = PodcastEpisode(
-            item_id=asin,
-            provider=self.provider_instance,
-            name=title,
-            duration=duration,
-            position=position,
-            podcast=podcast_ref,
-            provider_mappings={
-                ProviderMapping(
-                    item_id=asin,
-                    provider_domain=self.provider_domain,
-                    provider_instance=self.provider_instance,
-                )
-            },
-        )
-
-        # Set metadata
-        episode.metadata.description = _html_to_txt(
-            str(
-                episode_data.get("publisher_summary", "")
-                or episode_data.get("extended_product_description", "")
-            )
-        )
-
-        if publication_datetime := episode_data.get("publication_datetime"):
-            with suppress(TypeError, ValueError):
-                episode.metadata.release_date = from_iso_string(publication_datetime)
-
-        # Add images
-        image_path = episode_data.get("product_images", {}).get("500")
-        episode.metadata.images = UniqueList(self._create_images(image_path))
-
-        return episode
-
     async def get_authors(self) -> dict[str, str]:
         """
         Get all unique authors from the library.
@@ -1261,6 +750,517 @@ class AudibleHelper:
     async def deregister(self) -> None:
         """Deregister this provider from Audible."""
         await asyncio.to_thread(self.client.auth.deregister_device)
+
+    async def _fetch_library_items(
+        self,
+        response_groups: str,
+        content_types: tuple[str, ...],
+    ) -> AsyncGenerator[dict[str, Any]]:
+        """Fetch items from the library with pagination."""
+        page = 1
+        page_size = 50
+        total_processed = 0
+        max_iterations = 100
+        iteration = 0
+
+        while iteration < max_iterations:
+            iteration += 1
+            self.logger.debug(
+                "Audible: Fetching library page %s (processed so far: %s)",
+                page,
+                total_processed,
+            )
+
+            library = await self._call_api(
+                "library",
+                use_cache=False,
+                response_groups=response_groups,
+                page=page,
+                num_results=page_size,
+            )
+
+            items = library.get("items", [])
+
+            if not items:
+                break
+
+            items_processed_this_page = 0
+            for item in items:
+                # Filter by content type if specified
+                if content_types and item.get("content_delivery_type") not in content_types:
+                    continue
+
+                yield item
+                items_processed_this_page += 1
+                total_processed += 1
+
+            self.logger.debug(
+                "Audible: Processed %s items on page %s", items_processed_this_page, page
+            )
+
+            page += 1
+            if len(items) < page_size:
+                break
+
+        if iteration >= max_iterations:
+            self.logger.warning(
+                "Audible: Reached maximum iteration limit (%s) with %s items processed",
+                max_iterations,
+                total_processed,
+            )
+
+    async def _process_audiobook_item(self, audiobook_data: dict[str, Any]) -> Audiobook | None:
+        """Process a single audiobook item from the library."""
+        # Ensure asin is a valid string
+        asin = str(audiobook_data.get("asin", ""))
+        cached_book = None
+        if asin:
+            cached_book = await self.mass.cache.get(
+                key=asin,
+                provider=self.provider_instance,
+                category=CACHE_CATEGORY_AUDIOBOOK,
+                default=None,
+            )
+
+        try:
+            if cached_book is not None:
+                return self._parse_audiobook(cached_book)
+            return self._parse_audiobook(audiobook_data)
+        except (MediaNotFoundError, AttributeError, KeyError, TypeError, ValueError) as exc:
+            self.provider.report_skipped_sync_item(MediaType.AUDIOBOOK, asin or None, exc)
+            return None
+
+    async def _enrich_audiobook(self, book: Audiobook, asin: str) -> None:
+        """
+        Enrich audiobook with chapters and resume position.
+
+        This makes additional API calls and should only be used for full audiobook details,
+        not during library sync.
+        """
+        # Fetch chapters
+        chapters_data = await self._fetch_chapters(asin=asin)
+        if chapters_data:
+            chapters: list[MediaItemChapter] = [
+                self._parse_chapter_data(chapter, idx) for idx, chapter in enumerate(chapters_data)
+            ]
+            book.metadata.chapters = chapters
+            # Update duration from chapters if available (more accurate)
+            try:
+                duration = int(sum(chapter.get("length_ms", 0) for chapter in chapters_data) / 1000)
+                if duration > 0:
+                    book.duration = duration
+            except (AttributeError, TypeError) as exc:
+                self.logger.warning(
+                    "Error calculating duration from chapters for %s: %s", asin, exc
+                )
+
+        # Fetch resume position
+        book.resume_position_ms = await self.get_last_position(asin=asin)
+
+    async def _fetch_chapters(self, asin: str) -> list[dict[str, Any]]:
+        """Fetch chapter data for an audiobook."""
+        if not asin or asin == "error":
+            self.logger.warning(
+                "Invalid ASIN provided to _fetch_chapters, returning empty chapter list"
+            )
+            return []
+
+        chapters_data: list[Any] = await self.mass.cache.get(
+            key=asin, provider=self.provider_instance, category=CACHE_CATEGORY_CHAPTERS, default=[]
+        )
+
+        if not chapters_data:
+            try:
+                response = await self._call_api(
+                    f"content/{asin}/metadata",
+                    response_groups="chapter_info, always-returned, content_reference, content_url",
+                    chapter_titles_type="Flat",
+                )
+
+                if not response:
+                    self.logger.warning("Failed to get metadata for ASIN %s", asin)
+                    return []
+
+                content_metadata = response.get("content_metadata")
+                if not content_metadata:
+                    self.logger.warning("No content_metadata for ASIN %s", asin)
+                    return []
+
+                chapter_info = content_metadata.get("chapter_info")
+                if not chapter_info:
+                    self.logger.warning("No chapter_info for ASIN %s", asin)
+                    return []
+
+                chapters_data = chapter_info.get("chapters") or []
+
+                await self.mass.cache.set(
+                    key=asin,
+                    data=chapters_data,
+                    provider=self.provider_instance,
+                    category=CACHE_CATEGORY_CHAPTERS,
+                )
+            except (ProviderUnavailableError, RateLimited, AttributeError) as exc:
+                self.logger.error("Error fetching chapters for ASIN %s: %s", asin, exc)
+                chapters_data = []
+
+        return chapters_data
+
+    @staticmethod
+    def _parse_audible_timestamp(raw_ts: Any) -> datetime | None:
+        """
+        Parse an Audible timestamp value into a timezone-aware datetime.
+
+        :param raw_ts: The raw timestamp value from the Audible annotation payload.
+        """
+        if not raw_ts:
+            return None
+        try:
+            parsed = datetime.fromisoformat(str(raw_ts))
+        except ValueError, TypeError:
+            return None
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=UTC)
+        return parsed
+
+    async def _fetch_last_position(self, asin: str) -> tuple[int, datetime | None] | None:
+        """
+        Fetch the last-heard position for a single ASIN from Audible.
+
+        :param asin: The audiobook ASIN to query.
+        """
+        response = await self._call_api("annotations/lastpositions", asins=asin)
+        if not response:
+            return None
+
+        annotations = response.get("asin_last_position_heard_annots")
+        if not annotations or not isinstance(annotations, list):
+            return None
+
+        annotation = annotations[0]
+        if not isinstance(annotation, dict):
+            return None
+
+        last_position = annotation.get("last_position_heard")
+        if not isinstance(last_position, dict):
+            return None
+
+        position_ms = int(last_position.get("position_ms", 0))
+
+        timestamp: datetime | None = None
+        for field in ("last_updated", "reported_time", "last_updated_time", "timestamp"):
+            timestamp = self._parse_audible_timestamp(
+                last_position.get(field) or annotation.get(field)
+            )
+            if timestamp is not None:
+                break
+
+        return position_ms, timestamp
+
+    async def _call_api(self, path: str, **kwargs: Any) -> Any:
+        response = None
+        use_cache = kwargs.pop("use_cache", False)
+        params_str = json.dumps(kwargs, sort_keys=True)
+        params_hash = hashlib.md5(params_str.encode()).hexdigest()
+        cache_key_with_params = f"{path}:{params_hash}"
+        if use_cache:
+            response = await self.mass.cache.get(
+                key=cache_key_with_params,
+                provider=self.provider_instance,
+                category=CACHE_CATEGORY_API,
+            )
+        if not response:
+            try:
+                response = await self._request("get", path, **kwargs)
+            except (audible.exceptions.RequestError, RetriesExhausted) as exc:
+                raise ProviderUnavailableError(
+                    f"Audible API request failed for '{path}': {exc}"
+                ) from exc
+            await self.mass.cache.set(
+                key=cache_key_with_params, provider=self.provider_instance, data=response
+            )
+        return response
+
+    def _parse_contributors(
+        self, contributors_list: list[dict[str, Any]] | None, default_name: str
+    ) -> list[str]:
+        """Parse contributors (authors, narrators) from API response."""
+        result: list[str] = []
+        contributors: list[dict[str, Any]] = contributors_list or []
+        if isinstance(contributors, list):
+            for contributor in contributors:
+                if contributor and isinstance(contributor, dict):
+                    result.append(contributor.get("name", default_name))
+        return result
+
+    def _create_images(self, image_path: str | None) -> list[MediaItemImage]:
+        """Create image objects if image path exists."""
+        images: list[MediaItemImage] = []
+        if image_path:
+            images.append(
+                MediaItemImage(
+                    type=ImageType.THUMB,
+                    path=image_path,
+                    provider=self.provider_instance,
+                    remotely_accessible=True,
+                )
+            )
+            images.append(
+                MediaItemImage(
+                    type=ImageType.CLEARART,
+                    path=image_path,
+                    provider=self.provider_instance,
+                    remotely_accessible=True,
+                )
+            )
+        return images
+
+    def _parse_chapter_data(self, chapter_data: dict[str, Any], index: int) -> MediaItemChapter:
+        """Parse chapter data into MediaItemChapter object."""
+        try:
+            start = int(chapter_data.get("start_offset_sec", 0))
+        except TypeError, ValueError:
+            start = 0
+
+        try:
+            length = int(chapter_data.get("length_ms", 0)) / 1000
+        except TypeError, ValueError:
+            length = 0
+
+        raw_title = chapter_data.get("title")
+        chapter_title: str
+        if raw_title is None:
+            chapter_title = f"Chapter {index + 1}"
+        elif isinstance(raw_title, str):
+            chapter_title = raw_title
+        else:
+            chapter_title = str(raw_title)
+
+        return MediaItemChapter(position=index, name=chapter_title, start=start, end=start + length)
+
+    def _parse_audiobook(self, audiobook_data: dict[str, Any] | None) -> Audiobook:
+        """
+        Parse audiobook data from API response.
+
+        NOTE: This is a pure parser - no API calls allowed here.
+        Chapters and resume position are fetched lazily when needed.
+        """
+        if audiobook_data is None:
+            self.logger.error("Received None audiobook_data in _parse_audiobook")
+            raise MediaNotFoundError("Audiobook data not found")
+
+        asin = audiobook_data.get("asin", "")
+        title = audiobook_data.get("title", "")
+
+        # Parse authors and narrators
+        narrators = self._parse_contributors(audiobook_data.get("narrators"), "Unknown Narrator")
+        authors = self._parse_contributors(audiobook_data.get("authors"), "Unknown Author")
+
+        # Get duration from runtime_length_min (provided by 'media' response group)
+        # Chapters are fetched lazily when streaming, not during library sync
+        runtime_minutes = audiobook_data.get("runtime_length_min", 0)
+        duration = runtime_minutes * 60 if runtime_minutes else 0
+
+        # Create audiobook object
+        book = Audiobook(
+            item_id=asin,
+            provider=self.provider_instance,
+            name=title,
+            duration=duration,
+            provider_mappings={
+                ProviderMapping(
+                    item_id=asin,
+                    provider_domain=self.provider_domain,
+                    provider_instance=self.provider_instance,
+                )
+            },
+            publisher=audiobook_data.get("publisher_name"),
+            authors=UniqueList(authors),
+            narrators=UniqueList(narrators),
+        )
+
+        # Set metadata
+        book.metadata.copyright = audiobook_data.get("copyright")
+        book.metadata.description = _html_to_txt(
+            str(audiobook_data.get("extended_product_description", ""))
+        )
+        book.metadata.languages = UniqueList([audiobook_data.get("language") or ""])
+        if release_date := audiobook_data.get("release_date"):
+            with suppress(ValueError):
+                parsed_date = datetime.strptime(release_date, "%Y-%m-%d").astimezone(UTC)
+                book.metadata.release_date = parsed_date
+
+        # Set review if available
+        reviews = audiobook_data.get("editorial_reviews", [])
+        if reviews and reviews[0]:
+            book.metadata.review = _html_to_txt(str(reviews[0]))
+
+        # Set genres
+        book.metadata.genres = {
+            genre.replace("_", " ") for genre in (audiobook_data.get("platinum_keywords") or [])
+        }
+
+        # Add images
+        image_path = (audiobook_data.get("product_images") or {}).get("500")
+        book.metadata.images = UniqueList(self._create_images(image_path))
+
+        # Chapters are not fetched during parsing - they are fetched lazily when streaming
+        # This avoids N+1 API calls during library sync
+
+        return book
+
+    async def _process_podcast_item(self, podcast_data: dict[str, Any]) -> Podcast | None:
+        """Process a single podcast item from the library."""
+        asin = str(podcast_data.get("asin", ""))
+        cached_podcast = None
+        if asin:
+            cached_podcast = await self.mass.cache.get(
+                key=asin,
+                provider=self.provider_instance,
+                category=CACHE_CATEGORY_PODCAST,
+                default=None,
+            )
+
+        try:
+            if cached_podcast is not None:
+                return self._parse_podcast(cached_podcast)
+            return self._parse_podcast(podcast_data)
+        except (MediaNotFoundError, AttributeError, KeyError, TypeError, ValueError) as exc:
+            self.provider.report_skipped_sync_item(MediaType.PODCAST, asin or None, exc)
+            return None
+
+    def _parse_podcast(self, podcast_data: dict[str, Any] | None) -> Podcast:
+        """
+        Parse podcast data from API response.
+
+        :param podcast_data: Raw podcast data from the Audible API.
+        """
+        if podcast_data is None:
+            self.logger.error("Received None podcast_data in _parse_podcast")
+            raise MediaNotFoundError("Podcast data not found")
+
+        asin = podcast_data.get("asin", "")
+        title = podcast_data.get("title", "")
+        publisher = podcast_data.get("publisher_name", "")
+
+        # Create podcast object
+        podcast = Podcast(
+            item_id=asin,
+            provider=self.provider_instance,
+            name=title,
+            publisher=publisher,
+            provider_mappings={
+                ProviderMapping(
+                    item_id=asin,
+                    provider_domain=self.provider_domain,
+                    provider_instance=self.provider_instance,
+                )
+            },
+        )
+
+        # Set metadata
+        podcast.metadata.description = _html_to_txt(
+            str(
+                podcast_data.get("publisher_summary", "")
+                or podcast_data.get("extended_product_description", "")
+            )
+        )
+        podcast.metadata.languages = UniqueList([podcast_data.get("language") or ""])
+
+        # Set genres
+        podcast.metadata.genres = {
+            genre.replace("_", " ") for genre in (podcast_data.get("platinum_keywords") or [])
+        } or {DEFAULT_AUDIOBOOK_PODCAST_GENRE}
+
+        # Add images
+        image_path = (podcast_data.get("product_images") or {}).get("500")
+        podcast.metadata.images = UniqueList(self._create_images(image_path))
+
+        return podcast
+
+    def _parse_podcast_episode(
+        self,
+        episode_data: dict[str, Any] | None,
+        podcast: Podcast | None,
+        position: int,
+    ) -> PodcastEpisode:
+        """
+        Parse podcast episode data from API response.
+
+        :param episode_data: Raw episode data from the Audible API.
+        :param podcast: Parent podcast object (optional).
+        :param position: Position/index of the episode in the podcast.
+        """
+        if episode_data is None:
+            self.logger.error("Received None episode_data in _parse_podcast_episode")
+            raise MediaNotFoundError("Podcast episode data not found")
+
+        asin = episode_data.get("asin", "")
+        title = episode_data.get("title", "")
+
+        # Get duration from runtime_length_min
+        runtime_minutes = episode_data.get("runtime_length_min", 0)
+        duration = runtime_minutes * 60 if runtime_minutes else 0
+
+        # Create podcast reference - use Podcast object or create ItemMapping
+        podcast_ref: Podcast | ItemMapping
+        if podcast is not None:
+            podcast_ref = podcast
+        else:
+            # Try to get parent_asin from relationships for ItemMapping
+            parent_asin = ""
+            relationships = episode_data.get("relationships", [])
+            for rel in relationships:
+                if rel.get("relationship_type") == "parent":
+                    parent_asin = rel.get("asin", "")
+                    break
+
+            if not parent_asin:
+                self.logger.warning(
+                    "No parent_asin found for podcast episode %s; parent podcast is unknown",
+                    asin,
+                )
+
+            podcast_ref = ItemMapping(
+                item_id=parent_asin or "",
+                provider=self.provider_instance,
+                name="Unknown Podcast",
+                media_type=MediaType.PODCAST,
+            )
+
+        # Create episode object
+        episode = PodcastEpisode(
+            item_id=asin,
+            provider=self.provider_instance,
+            name=title,
+            duration=duration,
+            position=position,
+            podcast=podcast_ref,
+            provider_mappings={
+                ProviderMapping(
+                    item_id=asin,
+                    provider_domain=self.provider_domain,
+                    provider_instance=self.provider_instance,
+                )
+            },
+        )
+
+        # Set metadata
+        episode.metadata.description = _html_to_txt(
+            str(
+                episode_data.get("publisher_summary", "")
+                or episode_data.get("extended_product_description", "")
+            )
+        )
+
+        if publication_datetime := episode_data.get("publication_datetime"):
+            with suppress(TypeError, ValueError):
+                episode.metadata.release_date = from_iso_string(publication_datetime)
+
+        # Add images
+        image_path = (episode_data.get("product_images") or {}).get("500")
+        episode.metadata.images = UniqueList(self._create_images(image_path))
+
+        return episode
 
     @throttle_with_retries
     async def _request(self, /, method: str, path: str, **kwargs: Any) -> Any:

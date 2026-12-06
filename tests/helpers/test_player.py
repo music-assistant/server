@@ -7,13 +7,16 @@ from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
-from music_assistant_models.enums import EventType
+from music_assistant_models.enums import EventType, PlayerType
 from music_assistant_models.event import MassEvent
-from music_assistant_models.player import PlayerMedia
+from music_assistant_models.player import PlayerMedia, PlayerSource
 
 from music_assistant.helpers.player import (
     PlayerAvailabilityTracker,
+    can_start_playback,
+    get_active_queue_or_source,
     get_available_player,
+    get_playback_owner,
     served_duration,
 )
 
@@ -44,6 +47,36 @@ def _event(event: EventType, player_id: str | None = "p1") -> MassEvent:
     return MassEvent(event=event, object_id=player_id)
 
 
+def _registered(
+    player_id: str,
+    available: bool = True,
+    player_type: PlayerType = PlayerType.PLAYER,
+    group_members: list[str] | None = None,
+    static_group_members: list[str] | None = None,
+    offline_by_power_control: bool = False,
+) -> SimpleNamespace:
+    """Build the published state of a registered player."""
+    return SimpleNamespace(
+        player_id=player_id,
+        available=available,
+        type=player_type,
+        group_members=group_members or [],
+        static_group_members=static_group_members or [],
+        offline_by_power_control=offline_by_power_control,
+    )
+
+
+def _make_registry(*players: SimpleNamespace) -> Any:
+    """
+    Create a mass mock whose registry holds the given player states.
+
+    :param players: The registered players; the caller may change them afterwards.
+    """
+    mass = MagicMock()
+    mass.players.get_player.side_effect = {player.player_id: player for player in players}.get
+    return mass
+
+
 def test_get_available_player_returns_an_available_player() -> None:
     """An available player is returned, an unavailable or unknown one is not."""
     mass = _make_mass({"p1": True, "p2": False})
@@ -53,6 +86,76 @@ def test_get_available_player_returns_an_available_player() -> None:
     assert available.player_id == "p1"
     assert get_available_player(mass, "p2") is None
     assert get_available_player(mass, "unknown") is None
+
+
+def test_an_available_player_can_start_playback() -> None:
+    """A player that is available can start playback, an unavailable or unknown one cannot."""
+    mass = _make_registry(_registered("p1"), _registered("p2", available=False))
+
+    assert can_start_playback(mass, "p1")
+    assert not can_start_playback(mass, "p2")
+    assert not can_start_playback(mass, "unknown")
+
+
+def test_a_player_switched_off_at_its_power_control_can_start_playback() -> None:
+    """A start powers a player on that is switched off at its power control."""
+    mass = _make_registry(_registered("p1", offline_by_power_control=True))
+
+    assert can_start_playback(mass, "p1")
+
+
+def test_a_group_starts_playback_on_one_of_its_speakers() -> None:
+    """A group can start playback while one of its speakers is available, else not."""
+    speaker = _registered("m2")
+    mass = _make_registry(
+        _registered("g1", player_type=PlayerType.GROUP, group_members=["m1", "m2"]),
+        _registered("m1", available=False),
+        speaker,
+    )
+
+    assert can_start_playback(mass, "g1")
+    speaker.available = False
+    assert not can_start_playback(mass, "g1")
+
+
+def test_a_group_starts_playback_on_a_speaker_switched_off_at_its_power_control() -> None:
+    """A start of a group powers its speakers on that are switched off at their power control."""
+    mass = _make_registry(
+        _registered("g1", player_type=PlayerType.GROUP, group_members=["m1"]),
+        _registered("m1", offline_by_power_control=True),
+    )
+
+    assert can_start_playback(mass, "g1")
+
+
+def test_a_group_starts_playback_on_a_static_member_left_out_of_its_current_members() -> None:
+    """A static member that was off when the group started counts once it is back."""
+    mass = _make_registry(
+        _registered("g1", player_type=PlayerType.GROUP, static_group_members=["m1"]),
+        _registered("m1"),
+    )
+
+    assert can_start_playback(mass, "g1")
+
+
+@pytest.mark.parametrize(
+    ("member_type", "can_start"),
+    [
+        (PlayerType.MULTI_CHANNEL, True),
+        (PlayerType.DISPLAY, False),
+        (PlayerType.LIGHT, False),
+    ],
+)
+def test_a_group_starts_playback_only_on_a_member_that_renders_audio(
+    member_type: PlayerType, can_start: bool
+) -> None:
+    """A display or lighting member follows the group's playback but cannot play it."""
+    mass = _make_registry(
+        _registered("g1", player_type=PlayerType.GROUP, group_members=["m1"]),
+        _registered("m1", player_type=member_type),
+    )
+
+    assert can_start_playback(mass, "g1") is can_start
 
 
 def test_tracker_ignores_players_available_at_creation() -> None:
@@ -142,3 +245,94 @@ def test_a_track_played_from_its_start_gets_its_duration(url: str) -> None:
 def test_media_without_a_duration_has_none() -> None:
     """A radio station or other endless stream has no duration to tell."""
     assert served_duration(PlayerMedia(uri="library://radio/1"), _FLOW_URL) is None
+
+
+@pytest.mark.parametrize(
+    ("duration", "served"), [(198, 198), (198.0, 198), (198.4, 198), (198.6, 199)]
+)
+def test_a_player_is_told_whole_seconds(duration: float, served: int) -> None:
+    """A whole duration is told as it is, one with a fraction as the nearest second."""
+    media = PlayerMedia(uri="library://track/1", duration=duration)
+
+    assert served_duration(media, _SINGLE_URL) == served
+    assert type(served_duration(media, _SINGLE_URL)) is int
+
+
+@pytest.mark.parametrize(
+    ("url", "served"), [(_FLOW_URL, 199), (_SINGLE_URL, 4)], ids=["flow", "single_item"]
+)
+def test_the_seconds_left_after_a_seek_are_told_whole(url: str, served: int) -> None:
+    """The fraction of what is left of a track is rounded like that of the track itself."""
+    media = PlayerMedia(uri="library://track/1", duration=198.6, stream_duration=4.4)
+
+    assert served_duration(media, url) == served
+    assert type(served_duration(media, url)) is int
+
+
+def _make_players(*players: SimpleNamespace, queues: dict[str, Any] | None = None) -> Any:
+    """
+    Create a mass mock that knows the given players, and the queues they play.
+
+    :param players: The players, by their player_id.
+    :param queues: The active queue of a player, by its player_id.
+    """
+    by_id = {player.player_id: player for player in players}
+    queues = queues or {}
+    mass = MagicMock()
+    mass.players.get_player.side_effect = by_id.get
+    mass.players.get_active_queue.side_effect = lambda owner: queues.get(owner.player_id)
+    return mass
+
+
+def _player(player_id: str, **attributes: Any) -> Any:
+    """Return a player that plays on its own, with the given attributes set."""
+    values: dict[str, Any] = {
+        "synced_to": None,
+        "active_group": None,
+        "active_source": None,
+        "source_list": [],
+    }
+    return SimpleNamespace(player_id=player_id, **{**values, **attributes})
+
+
+def test_a_synced_player_hears_the_group_that_holds_its_leader() -> None:
+    """The playback owner of a sync child is its leader, or the group that holds that leader."""
+    group = _player("group")
+    leader = _player("leader", active_group="group")
+    child = _player("child", synced_to="leader")
+    mass = _make_players(group, leader, child)
+
+    assert get_playback_owner(mass, child) is group
+    assert get_playback_owner(mass, leader) is group
+    assert get_playback_owner(mass, group) is group
+
+
+def test_a_group_member_plays_the_source_of_its_group() -> None:
+    """The source a group plays is looked up on the group, not on its member."""
+    source = PlayerSource(id="source://input", name="Input")
+    group = _player("group", active_source=source.id, source_list=[source])
+    member = _player("member", active_group="group", active_source=source.id)
+    mass = _make_players(group, member)
+
+    assert get_active_queue_or_source(mass, member) is source
+
+
+def test_a_sync_child_plays_the_queue_of_its_leader() -> None:
+    """The queue a sync child plays is the active queue of its leader."""
+    queue: Any = SimpleNamespace(queue_id="leader")
+    member = _player("member", synced_to="leader")
+    leader = _player("leader", active_source="leader")
+    mass = _make_players(member, leader, queues={"leader": queue})
+
+    assert get_active_queue_or_source(mass, member) is queue
+
+
+def test_the_own_queue_of_a_registering_player_is_not_known() -> None:
+    """A player that names its own queue before that queue exists plays nothing known."""
+    player = _player(
+        "player",
+        active_source="player",
+        source_list=[PlayerSource(id="player", name="Music Assistant Queue")],
+    )
+
+    assert get_active_queue_or_source(_make_players(player), player) is None

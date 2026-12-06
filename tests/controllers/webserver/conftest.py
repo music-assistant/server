@@ -35,7 +35,7 @@ async def webserver(mass_minimal: MusicAssistant) -> AsyncIterator[WebserverCont
     # stub the controllers referenced by the serialization resolvers
     # (mass_minimal does not set up metadata/translations/tasks)
     mass_minimal.metadata = SimpleNamespace(  # type: ignore[assignment]
-        compute_image_id=lambda provider, path: f"{provider}--{path}"
+        get_image_proxy_id=lambda provider, path: f"{provider}--{path}"
     )
     mass_minimal.translations = SimpleNamespace(  # type: ignore[assignment]
         get_translation=lambda _key, **_kwargs: None

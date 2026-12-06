@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import time
+from dataclasses import replace
 from typing import TYPE_CHECKING, cast
 
 from music_assistant_models.config_entries import ConfigEntry
-from music_assistant_models.enums import IdentifierType, PlaybackState
+from music_assistant_models.enums import ContentType, IdentifierType, PlaybackState
 from music_assistant_models.errors import PlayerCommandFailed
 from pyblu import Player as BluosPlayer
 from pyblu import Status, SyncStatus
@@ -16,15 +17,18 @@ from pyblu.errors import PlayerUnexpectedResponseError, PlayerUnreachableError
 
 from music_assistant.constants import (
     CONF_ENTRY_ICY_METADATA_DEFAULT_FULL,
-    CONF_ENTRY_REQUIRES_FIXED_CONTENT_LENGTH_ENFORCED,
     MAIN_ZONE,
+    PlaybackMethod,
     create_sample_rates_config_entry,
 )
-from music_assistant.helpers.util import is_valid_mac_address
+from music_assistant.helpers.player import served_duration
+from music_assistant.helpers.util import format_ip_for_url, is_valid_mac_address
 from music_assistant.models.player import DeviceInfo, PlayerMedia, PlayerSource
-from music_assistant.models.player_protocol import PlayerProtocol
+from music_assistant.models.player_protocol import Delivery, PlayableFormat, PlayerProtocol
 from music_assistant.providers.bluesound.const import (
+    END_OF_TRACK_POLL_INTERVAL,
     IDLE_POLL_INTERVAL,
+    INPUT_URL_PREFIXES,
     MAX_CONNECTING_POLLS,
     PLAYBACK_POLL_INTERVAL,
     PLAYBACK_STATE_MAP,
@@ -60,13 +64,22 @@ class BluesoundPlayer(PlayerProtocol):
         self.discovery_info = discovery_info
         self.ip_address = ip_address
         self.connected: bool = True
-        self.client = BluosPlayer(self.ip_address, self.port, self.mass.http_session)
-        self.sync_status: SyncStatus
+        self.client = BluosPlayer(
+            format_ip_for_url(self.ip_address), self.port, self.mass.http_session
+        )
+        # None until the player first answers a status call
+        self.sync_status: SyncStatus | None = None
         self.status: Status
         self.poll_state = POLL_STATE_STATIC
         self.dynamic_poll_count: int = 0
         self._connecting_polls: int = 0
+        self._connecting_since: float | None = None
+        # the seconds the track of its own the player was handed last plays in, None for a
+        # stream without an end (the continuous stream, radio)
+        self._track_length: float | None = None
         self._listen_task: asyncio.Task[None] | None = None
+        # the entries of the inputs of the player, by their BluOS id and by their url
+        self._input_source_ids: dict[str, str] = {}
         # Set base player attributes
         self._attr_supported_features = PLAYER_FEATURES_BASE.copy()
         self._attr_name = name
@@ -93,9 +106,58 @@ class BluesoundPlayer(PlayerProtocol):
         self._attr_can_group_with = {provider.instance_id}
 
     @property
-    def requires_flow_mode(self) -> bool:
-        """Return if the player requires flow mode."""
+    def requires_content_length(self) -> bool:
+        """Return if the player needs a Content-Length on a stream that has no length."""
+        # BluOS keeps looping the audio without one
         return True
+
+    @property
+    def fetches_files(self) -> bool:
+        """Return True: a track played on its own gets its exact length as a file."""
+        return True
+
+    @property
+    def can_seek_in_file(self) -> bool:
+        """Return whether the player reports it can seek in the track it plays now."""
+        return self.status.can_seek
+
+    @property
+    def requires_complete_files(self) -> bool:
+        """Return True: BluOS drops the audio it holds when a body ends short of its length."""
+        return True
+
+    @property
+    def default_playback_method(self) -> PlaybackMethod:
+        """Return track by track, which hands the player each track with its exact length."""
+        return PlaybackMethod.TRACK_BY_TRACK
+
+    @property
+    def playable_formats(self) -> list[PlayableFormat]:
+        """Return the codecs the player plays, with FLAC as an HLS or a plain stream."""
+        # FLAC has no exact length up front, which BluOS needs: as HLS a track declares it.
+        # BluOS hands a live HLS playlist to an ffmpeg that can not play it, so a stream
+        # without a length goes out as a plain stream
+        return [
+            replace(fmt, deliveries=(Delivery.HLS, Delivery.STREAM))
+            if fmt.codec == ContentType.FLAC
+            else fmt
+            for fmt in super().playable_formats
+        ]
+
+    @property
+    def synced_to(self) -> str | None:
+        """
+        Return the id of the player this player is synced to (sync leader).
+
+        If this player is not synced to another player (or is the sync leader itself),
+        this should return None.
+        If it is part of a (permanent) group, this should also return None.
+        """
+        if self.sync_status and (leader := self.sync_status.leader):
+            return cast("BluesoundPlayerProvider", self.provider).player_map.get(
+                (leader.ip, leader.port), None
+            )
+        return None
 
     async def setup(self) -> None:
         """Set up the player."""
@@ -105,9 +167,6 @@ class BluesoundPlayer(PlayerProtocol):
     async def get_config_entries(self) -> list[ConfigEntry]:
         """Return all (provider/player specific) Config Entries for the player."""
         return [
-            # BluOS keeps looping the audio without a fixed content length,
-            # so this is not a choice we can leave to the user.
-            CONF_ENTRY_REQUIRES_FIXED_CONTENT_LENGTH_ENFORCED,
             create_sample_rates_config_entry(
                 max_sample_rate=192000,
                 safe_max_sample_rate=192000,
@@ -196,6 +255,7 @@ class BluesoundPlayer(PlayerProtocol):
         self.logger.debug("Play_media called")
         self.logger.debug(media)
         url = await self.provider.mass.streams.resolve_stream_url(self.protocol_id, media)
+        self._track_length = None if "/flow/" in url else self._stream_length(media, url)
         play_state = await self.client.play_url(url, timeout=1)
 
         # Enable dynamic polling
@@ -266,7 +326,7 @@ class BluesoundPlayer(PlayerProtocol):
 
     async def ungroup(self) -> None:
         """Handle UNGROUP command for BluOS player."""
-        if not (leader := self.sync_status.leader):
+        if not self.sync_status or not (leader := self.sync_status.leader):
             return
         provider = cast("BluesoundPlayerProvider", self.provider)
         if (leader_player_id := provider.player_map.get((leader.ip, leader.port))) and (
@@ -278,85 +338,9 @@ class BluesoundPlayer(PlayerProtocol):
         """Poll player for state updates."""
         await self.update_attributes()
 
-    def _resolve_source(self) -> None:
-        """Check  PLAYER_SOURCE_MAP for known sources, otherwise create a new source."""
-
-        def resolve_analog_digital_source(source_name: str) -> PlayerSource:
-            """Resolve Analog/Digital Source here, avoid duplicate entries in PLAYER_SOURCE_MAP."""
-            return PlayerSource(
-                id=source_name,
-                name=source_name,
-                passive=True,
-                can_play_pause=False,
-                can_next_previous=False,
-                can_seek=False,
-            )
-
-        self.logger.debug(self.status)
-        mass_url = self.mass.streams.base_url
-        if self.status.stream_url and mass_url in self.status.stream_url:
-            self._attr_active_source = None
-        elif player_source := PLAYER_SOURCE_MAP.get(cast("str", self.status.input_id)):
-            self._attr_active_source = self.status.input_id
-            self._attr_source_list.append(player_source)
-        elif player_source := PLAYER_SOURCE_MAP.get(cast("str", self.status.service)):
-            self._attr_active_source = self.status.service
-            self._attr_source_list.append(player_source)
-        elif player_source := PLAYER_SOURCE_MAP.get(cast("str", self.status.name)):
-            self._attr_active_source = self.status.name
-            self._attr_source_list.append(player_source)
-        elif (name := self.status.name) and ("Analog Input" in name or "Digital Input" in name):
-            player_source = resolve_analog_digital_source(name)
-            self._attr_active_source = name
-            self._attr_source_list.append(player_source)
-        else:
-            # Library and service playback may omit input_id in a valid BluOS status.
-            source_id = self.status.input_id or self.status.service or "bluos_external"
-            self._attr_active_source = source_id
-            self.logger.debug("Appending new PlayerSource")
-            self._attr_source_list.append(
-                PlayerSource(
-                    id=source_id,
-                    name=source_id,
-                    passive=True,
-                    can_play_pause=True,
-                    can_seek=self.status.can_seek,
-                    can_next_previous=True,
-                )
-            )
-
-    def _resolve_media(self) -> None:
-        """Resolve currently playing media dependent on available status attributes."""
-        image = self.status.image
-        if image:
-            image_url = image if image.startswith("http") else self.client.base_url + image
-        else:
-            image_url = None
-
-        self._attr_current_media = PlayerMedia(
-            uri=cast("str", self.status.stream_url or self.status.name),
-            title=self.status.name,
-            artist=self.status.artist,
-            album=self.status.album,
-            image_url=image_url,
-            # keep float as-is; int() here would change the stored precision
-            duration=cast("int | None", self.status.total_seconds or None),
-        )
-
-    def _resolve_playback_state(self) -> PlaybackState:
-        """Resolve the playback state from the reported BluOS transport state."""
-        # BluOS reports 'connecting' whenever it is (re)filling its buffer, including
-        # while it plays out the tail of a stream that stopped sending. Taking that as
-        # idle would end the queue while the player is still making sound, so we hold on
-        # to the playing state for a few polls. Beyond that the player is not buffering
-        # but stuck, and reporting it idle is what lets playback recover.
-        if self.status.state == "connecting" and self._attr_playback_state == PlaybackState.PLAYING:
-            self._connecting_polls += 1
-            if self._connecting_polls <= MAX_CONNECTING_POLLS:
-                return PlaybackState.PLAYING
-        else:
-            self._connecting_polls = 0
-        return PLAYBACK_STATE_MAP[self.status.state]
+    def on_file_requested_again(self) -> None:
+        """Poll the player at a short interval after it resumed or seeked by itself."""
+        self._set_polling_dynamic()
 
     async def update_attributes(self) -> None:
         """Update the BluOS player attributes."""
@@ -384,7 +368,11 @@ class BluesoundPlayer(PlayerProtocol):
         if self.poll_state != POLL_STATE_DYNAMIC:
             if self._attr_playback_state == PlaybackState.PLAYING:
                 self.logger.debug("Setting playback poll interval")
-                self._attr_poll_interval = PLAYBACK_POLL_INTERVAL
+                self._attr_poll_interval = (
+                    END_OF_TRACK_POLL_INTERVAL
+                    if self._nears_track_end()
+                    else PLAYBACK_POLL_INTERVAL
+                )
             else:
                 self.logger.debug("Setting idle poll interval")
                 self._attr_poll_interval = IDLE_POLL_INTERVAL
@@ -458,6 +446,105 @@ class BluesoundPlayer(PlayerProtocol):
         self._set_polling_dynamic()
         self.update_state()
 
+    def _resolve_source(self) -> None:
+        """Check  PLAYER_SOURCE_MAP for known sources, otherwise create a new source."""
+
+        def resolve_analog_digital_source(source_name: str) -> PlayerSource:
+            """Resolve Analog/Digital Source here, avoid duplicate entries in PLAYER_SOURCE_MAP."""
+            return PlayerSource(
+                id=source_name,
+                name=source_name,
+                passive=True,
+                is_input=True,
+                can_play_pause=False,
+                can_next_previous=False,
+                can_seek=False,
+            )
+
+        self.logger.debug(self.status)
+        mass_url = self.mass.streams.base_url
+        if self.status.stream_url and mass_url in self.status.stream_url:
+            self._attr_active_source = None
+        elif source_id := (
+            self._input_source_ids.get(self.status.input_id or "")
+            or self._input_source_ids.get(self.status.stream_url or "")
+        ):
+            # an input of the player, already listed with its own entry
+            self._attr_active_source = source_id
+        elif player_source := PLAYER_SOURCE_MAP.get(cast("str", self.status.input_id)):
+            self._attr_active_source = self.status.input_id
+            self._attr_source_list.append(player_source)
+        elif player_source := PLAYER_SOURCE_MAP.get(cast("str", self.status.service)):
+            self._attr_active_source = self.status.service
+            self._attr_source_list.append(player_source)
+        elif player_source := PLAYER_SOURCE_MAP.get(cast("str", self.status.name)):
+            self._attr_active_source = self.status.name
+            self._attr_source_list.append(player_source)
+        elif (name := self.status.name) and ("Analog Input" in name or "Digital Input" in name):
+            player_source = resolve_analog_digital_source(name)
+            self._attr_active_source = name
+            self._attr_source_list.append(player_source)
+        else:
+            # Library and service playback may omit input_id in a valid BluOS status.
+            source_id = self.status.input_id or self.status.service or "bluos_external"
+            self._attr_active_source = source_id
+            self.logger.debug("Appending new PlayerSource")
+            self._attr_source_list.append(
+                PlayerSource(
+                    id=source_id,
+                    name=source_id,
+                    passive=True,
+                    can_play_pause=True,
+                    can_seek=self.status.can_seek,
+                    can_next_previous=True,
+                )
+            )
+
+    def _resolve_media(self) -> None:
+        """Resolve currently playing media dependent on available status attributes."""
+        image = self.status.image
+        if image:
+            image_url = image if image.startswith("http") else self.client.base_url + image
+        else:
+            image_url = None
+
+        self._attr_current_media = PlayerMedia(
+            uri=cast("str", self.status.stream_url or self.status.name),
+            title=self.status.name,
+            artist=self.status.artist,
+            album=self.status.album,
+            image_url=image_url,
+            # keep float as-is; int() here would change the stored precision
+            duration=cast("int | None", self.status.total_seconds or None),
+        )
+
+    def _resolve_playback_state(self) -> PlaybackState:
+        """Resolve the playback state from the reported BluOS transport state."""
+        # BluOS reports 'connecting' whenever it is (re)filling its buffer, including
+        # while it plays out the tail of a stream that stopped sending. Taking that as
+        # idle would end the queue while the player is still making sound, so we hold on
+        # to the playing state for a few polls. Beyond that the player is not buffering
+        # but stuck, and reporting it idle is what lets playback recover.
+        if self.status.state == "connecting" and self._attr_playback_state == PlaybackState.PLAYING:
+            self._connecting_polls += 1
+            now = time.time()
+            if self._connecting_since is None:
+                self._connecting_since = now
+            if self._plays_own_track():
+                # polled faster near its end: hold for the time the polls take at the playback
+                # interval, and no longer than the track lasts
+                if (
+                    now - self._connecting_since < MAX_CONNECTING_POLLS * PLAYBACK_POLL_INTERVAL
+                    and (self.status.seconds or 0) < cast("float", self._track_length)
+                ):
+                    return PlaybackState.PLAYING
+            elif self._connecting_polls <= MAX_CONNECTING_POLLS:
+                return PlaybackState.PLAYING
+        else:
+            self._connecting_polls = 0
+            self._connecting_since = None
+        return PLAYBACK_STATE_MAP[self.status.state]
+
     async def _get_bluesound_sources(self, timeout: float | None = None) -> list[PlayerSource]:
         """
         Resolve Bluesound presets and inputs to MA PlayerSource.
@@ -480,34 +567,66 @@ class BluesoundPlayer(PlayerProtocol):
                 id=f"input-{bluos_input.url}",
                 name=f"Input: {bluos_input.text}",
                 passive=False,
+                # the list also holds Bluetooth and services such as Spotify
+                is_input=bluos_input.url.startswith(INPUT_URL_PREFIXES),
                 can_play_pause=False,
                 can_seek=False,
                 can_next_previous=False,
             )
 
-        presets = await self.client.presets(timeout=timeout)
+        try:
+            presets = await self.client.presets(timeout=timeout)
+        except PlayerUnexpectedResponseError as err:
+            # the secondary of a stereo pair answers with an empty body
+            self.logger.debug("Could not read the presets of %s: %s", self.name, err)
+            presets = []
         inputs = await self.client.inputs(timeout=timeout)
         inputs_as_sources = [_input_to_ma_source(bluos_input) for bluos_input in inputs]
+        self._input_source_ids = {
+            key: source.id
+            for bluos_input, source in zip(inputs, inputs_as_sources, strict=True)
+            if source.is_input
+            for key in (bluos_input.id, bluos_input.url)
+            if key
+        }
         return [_preset_to_ma_source(preset) for preset in presets] + inputs_as_sources
+
+    def _stream_length(self, media: PlayerMedia, url: str) -> float | None:
+        """
+        Return the seconds the player takes to play the stream of a single item, if known.
+
+        :param media: The media the stream plays.
+        :param url: The URL the player gets the stream from.
+        """
+        if (length := served_duration(media, url)) is None:
+            return None
+        item = (
+            self.mass.player_queues.get_item(media.source_id, media.queue_item_id)
+            if media.source_id and media.queue_item_id
+            else None
+        )
+        # the player reports its position in stream time, which runs at the item's speed
+        speed = float(item.extra_attributes.get("playback_speed") or 1.0) if item else 1.0
+        return length / speed
+
+    def _plays_own_track(self) -> bool:
+        """Return whether the player plays the track of its own it was handed last."""
+        return (
+            self._track_length is not None
+            and bool(self.status.stream_url)
+            and self.mass.streams.base_url in cast("str", self.status.stream_url)
+        )
+
+    def _nears_track_end(self) -> bool:
+        """Return whether the track of its own the player plays ends within a playback poll."""
+        return (
+            self._plays_own_track()
+            and cast("float", self._track_length) - (self.status.seconds or 0)
+            <= PLAYBACK_POLL_INTERVAL
+        )
 
     def _set_polling_dynamic(self, poll_count: int = 6, poll_interval: float = 0.5) -> None:
         self.poll_state = POLL_STATE_DYNAMIC
         self.dynamic_poll_count = poll_count
         # sub-second interval for dynamic polling; base attr is typed int
         self._attr_poll_interval = poll_interval  # type: ignore[assignment]
-
-    @property
-    def synced_to(self) -> str | None:
-        """
-        Return the id of the player this player is synced to (sync leader).
-
-        If this player is not synced to another player (or is the sync leader itself),
-        this should return None.
-        If it is part of a (permanent) group, this should also return None.
-        """
-        if self.sync_status.leader:
-            leader = self.sync_status.leader
-            return cast("BluesoundPlayerProvider", self.provider).player_map.get(
-                (leader.ip, leader.port), None
-            )
-        return None

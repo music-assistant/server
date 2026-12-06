@@ -17,10 +17,12 @@ from music_assistant.providers.sendspin.constants import (
     CONF_ACTION_SOURCE_INPUT_DISABLE,
     CONF_ACTION_SOURCE_INPUT_ENABLE,
     CONF_CONNECT_METHOD,
+    CONF_SOURCE_AUTOSTART_TARGET,
     CONF_SOURCE_INPUT_ACTION,
     CONF_SOURCE_INPUT_DECLINED,
     CONNECT_METHOD_UNPAIRED_WITH_INPUT,
     CONNECT_METHOD_UNPAIRED_WITHOUT_INPUT,
+    SOURCE_AUTOSTART_OFF,
     SOURCE_INPUT_DISMISS,
 )
 from music_assistant.providers.sendspin.player import SendspinBasePlayer, SendspinVisualizerPlayer
@@ -65,10 +67,9 @@ def _sendspin(scenario: Scenario, approvals: Approvals) -> Any:
     )
     provider.is_virtual_player = lambda _client_id: False
     provider.is_held_unapproved = lambda _client_id: False
-    provider.pairing_config_snapshot = lambda _client_id: None
     provider.sources = SendspinSources(provider)
 
-    async def _set_trusted_unpaired(
+    async def _set_unpaired_approval(
         client_id: str, enabled: bool, *, allow_input: bool = False
     ) -> None:
         assert enabled
@@ -76,7 +77,7 @@ def _sendspin(scenario: Scenario, approvals: Approvals) -> Any:
         if (protocol := provider.get_protocol(client_id)) is not None:
             protocol.update_state()
 
-    provider.set_trusted_unpaired = _set_trusted_unpaired
+    provider.set_unpaired_approval = _set_unpaired_approval
     return provider
 
 
@@ -239,7 +240,12 @@ async def test_approving_the_input_of_a_new_client_stores_nothing(scenario: Scen
     await _register(scenario, display)
 
     await display.run_setup_flow(
-        _session({CONF_CONNECT_METHOD: CONNECT_METHOD_UNPAIRED_WITH_INPUT})
+        _session(
+            {
+                CONF_CONNECT_METHOD: CONNECT_METHOD_UNPAIRED_WITH_INPUT,
+                CONF_SOURCE_AUTOSTART_TARGET: SOURCE_AUTOSTART_OFF,
+            }
+        )
     )
     await scenario.settle()
 

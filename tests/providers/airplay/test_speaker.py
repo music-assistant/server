@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import socket
 from typing import NamedTuple, cast
 from unittest.mock import AsyncMock, MagicMock, call, patch
@@ -13,6 +14,7 @@ from music_assistant_models.media_items import AudioFormat
 from zeroconf.asyncio import AsyncServiceInfo
 
 from music_assistant.constants import CONF_PASSWORD, CONF_SYNC_ADJUST
+from music_assistant.models.player_protocol import AnnouncementFeature
 from music_assistant.providers.airplay.constants import (
     AIRPLAY_DISCOVERY_TYPE,
     AIRPLAY_PCM_FORMAT,
@@ -155,6 +157,14 @@ def test_a_set_plays_in_the_session_of_its_speakers() -> None:
     assert (apple_tv.renders_audio, speaker.renders_audio) == (False, True)
     session.sync_clients = [speaker, apple_tv]
     assert apple_tv.live_session_members == [apple_tv.protocol_id]
+
+
+def test_a_set_lines_up_its_announcement_start_in_the_session_of_its_speakers() -> None:
+    """A set announces in step with the other members, through the session of its speakers."""
+    apple_tv, speaker, _ = _home_theater()
+    speaker.stream = _playing_stream()
+
+    assert AnnouncementFeature.COORDINATES_START in apple_tv.announcement_features
 
 
 def test_a_set_that_plays_on_its_homepods_only_leaves_its_apple_tv_out() -> None:
@@ -396,9 +406,9 @@ def test_a_speaker_sends_no_volume_report_of_its_own() -> None:
     apple_tv, speaker, _ = _home_theater()
 
     with patch.object(apple_tv, "update_volume_from_device") as update:
-        speaker.update_volume_from_device(40)
+        speaker.update_volume_from_device(40, -18.0)
 
-    update.assert_called_once_with(40)
+    update.assert_called_once_with(40, -18.0)
     assert cast("MagicMock", speaker.provider).mass.config.set_protocol_value.call_count == 0
 
 
@@ -456,13 +466,13 @@ def test_a_set_plays_24_bit_only_when_its_speakers_do() -> None:
     )
 
     assert apple_tv.hires_playback_enabled is False
-    assert apple_tv.supported_sample_rates == [(44100, 16)]
+    assert apple_tv.get_supported_sample_rates() == [(44100, 16)]
 
     # a speaker that plays 24-bit makes the set a 24-bit player
     speaker.advertised_audio_formats = 1 << 21
     with patch("music_assistant.providers.airplay.player.default_hires_enabled", return_value=True):
         assert (speaker.hires_playback_enabled, apple_tv.hires_playback_enabled) == (True, True)
-        assert (48000, 24) in apple_tv.supported_sample_rates
+        assert (48000, 24) in apple_tv.get_supported_sample_rates()
         assert speaker.get_stream_pcm_format(session_format).bit_depth == 24
         assert apple_tv.get_stream_pcm_format(session_format) == AIRPLAY_PCM_FORMAT
 
@@ -614,6 +624,20 @@ async def test_a_set_heals_the_group_session_it_fell_out_of_with_its_speakers() 
     session.add_client.assert_awaited_once_with(speaker)
 
 
+async def test_a_set_that_waits_for_its_speaker_tries_once_that_announces_itself() -> None:
+    """A set tries to join its group again when one of its speakers shows up on the network."""
+    apple_tv, speaker, _provider = _home_theater()
+
+    with patch("music_assistant.providers.airplay.player.AIRPLAY_REJOIN_ATTEMPT_DELAYS", (0,)):
+        attempt = asyncio.create_task(apple_tv._wait_rejoin_attempt(1, "group"))
+        await asyncio.sleep(0.01)
+        assert not attempt.done()
+        assert speaker.airplay_discovery_info is not None
+        speaker.set_discovery_info(speaker.airplay_discovery_info, "HomePod Study")
+
+        assert await asyncio.wait_for(attempt, 1)
+
+
 async def test_a_stereo_pair_plays_on_both_of_its_speakers() -> None:
     """A set with a pair of HomePods starts a session of both, the first one first."""
     apple_tv, speaker, provider = _home_theater()
@@ -642,3 +666,120 @@ async def test_a_stereo_pair_plays_on_both_of_its_speakers() -> None:
 
     assert session_factory.call_args.args[1] == [speaker, other]
     assert apple_tv.session_endpoints == [speaker, other, apple_tv]
+
+
+_PAIR_ID = "7C1E5A20-3B4D-4F6A-9E8C-1D2F3A4B5C6D"
+
+
+def _pair_record(device_id: str, role: int) -> AsyncServiceInfo:
+    """
+    Return the _airplay._tcp record of a HomePod of a stereo pair, while nobody plays to it.
+
+    :param device_id: The device id the HomePod advertises.
+    :param role: Its role in the pair.
+    """
+    return AsyncServiceInfo(
+        AIRPLAY_DISCOVERY_TYPE,
+        f"{device_id}.{AIRPLAY_DISCOVERY_TYPE}",
+        addresses=[socket.inet_aton("192.168.1.71")],
+        port=7000,
+        properties={
+            "deviceid": device_id,
+            "features": AP2_FEATURES,
+            "flags": "0xa0c04",
+            "tsid": _PAIR_ID,
+            "gpn": "Loft",
+            "gid": f"{_PAIR_ID}+{role}+5A1B2C3D-0000-4000-8000-00000000000{role}",
+        },
+    )
+
+
+def _stereo_pair() -> tuple[AirPlayPlayer, AirPlaySpeaker, MagicMock]:
+    """Build the two HomePods of a stereo pair on one mock provider: the pair and its speaker."""
+    provider = MagicMock()
+    stored: dict[tuple[str, str], object] = {}
+    provider.mass.config.get_protocol_value.side_effect = lambda protocol_id, key, default=None: (
+        stored.get((protocol_id, key), default)
+    )
+    provider.mass.config.get_base_protocol_config.side_effect = lambda *_args: _config({})
+    devices = [
+        cls(
+            provider=provider,
+            protocol_id=f"apaabbcc00330{role + 1}",
+            raop_discovery_info=None,
+            airplay_discovery_info=_pair_record(f"AA:BB:CC:00:33:0{role + 1}", role),
+            address=f"192.168.1.7{role + 1}",
+            display_name=f"HomePod Loft {role + 1}",
+            manufacturer="Apple",
+            model="HomePod",
+        )
+        for cls, role in ((AirPlayPlayer, 0), (AirPlaySpeaker, 1))
+    ]
+    pair, speaker = devices
+    assert isinstance(speaker, AirPlaySpeaker)
+    provider.get_set_carrier.return_value = pair
+    provider.get_set_speakers.return_value = [speaker]
+    provider.get_pair_position.side_effect = lambda protocol_id, _pair_id: (
+        0 if protocol_id == pair.protocol_id else 1
+    )
+    return pair, speaker, provider
+
+
+async def test_a_stereo_pair_plays_on_both_homepods_at_one_volume() -> None:
+    """Both HomePods of a pair are heard and take its one volume; there is nothing silent."""
+    pair, speaker, _ = _stereo_pair()
+    session = MagicMock()
+    pair.stream = _playing_stream(session)
+    speaker.stream = _playing_stream(session)
+
+    assert pair.carries_set is True
+    assert pair.carries_home_theater is False
+    assert pair.endpoints == [pair, speaker]
+    assert (pair.renders_audio, pair.silent_member, pair.homepods_only) == (True, None, False)
+    assert PlayerFeature.OPTIONS not in pair.supported_features
+    assert pair.name == "Loft"
+
+    await pair.volume_set(15)
+
+    pair.stream.send_cli_command.assert_awaited_once_with("VOLUME=15")
+    speaker.stream.send_cli_command.assert_awaited_once_with("VOLUME=15")
+
+
+def test_a_stereo_pair_is_idle_only_once_both_homepods_are() -> None:
+    """The second HomePod stopping leaves the pair playing while the first plays on."""
+    pair, speaker, _ = _stereo_pair()
+    pair.stream = MagicMock(running=True)
+    speaker.stream = MagicMock(running=False)
+    pair._attr_playback_state = PlaybackState.PLAYING
+
+    speaker.set_state_from_stream(PlaybackState.IDLE, 0, stream=speaker.stream)
+
+    assert pair.playback_state == PlaybackState.PLAYING
+
+
+def test_a_stereo_pair_plays_24_bit_only_when_both_homepods_do() -> None:
+    """The formats of a pair are those of both of its HomePods."""
+    pair, speaker, _ = _stereo_pair()
+    with patch("music_assistant.providers.airplay.player.default_hires_enabled", return_value=True):
+        speaker.advertised_audio_formats = 1 << 21
+        assert pair.hires_playback_enabled is False
+        pair.advertised_audio_formats = 1 << 21
+        speaker.advertised_audio_formats = 0
+        assert pair.hires_playback_enabled is False
+        speaker.advertised_audio_formats = 1 << 21
+        assert pair.hires_playback_enabled is True
+
+
+def test_a_homepod_of_a_pair_keeps_its_place_whatever_role_its_record_tells() -> None:
+    """The place of a HomePod in its pair is the one decided, not the role its record reads."""
+    pair, speaker, _ = _stereo_pair()
+    # the roles the records read now are swapped
+    for device, role in ((pair, 1), (speaker, 0)):
+        info = device.airplay_discovery_info
+        assert info is not None
+        device.airplay_discovery_info = _pair_record(str(info.decoded_properties["deviceid"]), role)
+
+    assert pair.carries_set is True
+    membership = speaker.set_membership
+    assert membership is not None
+    assert membership.position == 1

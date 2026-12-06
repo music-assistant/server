@@ -6,7 +6,7 @@
   "type": "music",
   "requirements": [],
   "codeowners": ["@chrisuthe"],
-  "provides": ["radio"],
+  "provides": ["album", "track", "radio"],
   "multi_instance": true,
   "stage": "beta"
 }

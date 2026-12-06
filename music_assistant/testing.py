@@ -10,15 +10,18 @@ import asyncio
 import contextlib
 import logging
 import pathlib
-from collections.abc import AsyncGenerator, Iterator
+from collections.abc import AsyncGenerator, Iterator, Sequence
+from typing import TYPE_CHECKING, cast
 from unittest.mock import AsyncMock, MagicMock, NonCallableMagicMock, patch
 
 import pytest
 from zeroconf.asyncio import AsyncServiceBrowser, AsyncZeroconf
 
 from music_assistant.controllers.tasks.constants import TASK_UPDATE_TIMER_ID
-from music_assistant.controllers.webserver import controller as webserver_controller
 from music_assistant.mass import MusicAssistant
+
+if TYPE_CHECKING:
+    from music_assistant.providers.sendspin.provider import SendspinProvider
 
 # the address a fixture's web and stream servers bind to, so a test run never listens
 # on the host's real interfaces
@@ -35,7 +38,7 @@ async def mass(
     :param tmp_path: Temporary directory for test data.
     :param pytestconfig: The configuration of the test run.
     """
-    async with full_mass_context(tmp_path, dev_providers_path=pytestconfig.rootpath) as server:
+    async with full_mass_context(tmp_path, dev_providers_paths=(pytestconfig.rootpath,)) as server:
         yield server
 
 
@@ -45,6 +48,7 @@ async def full_mass_context(
     *,
     safe_mode: bool = False,
     dev_providers_path: pathlib.Path | None = None,
+    dev_providers_paths: Sequence[pathlib.Path] | None = None,
 ) -> AsyncGenerator[MusicAssistant]:
     """
     Boot a full server on the given temporary directory.
@@ -54,9 +58,18 @@ async def full_mass_context(
 
     :param tmp_path: Temporary directory for test data.
     :param safe_mode: Boot the server in safe mode.
-    :param dev_providers_path: Folder of providers to load as community providers. The server
-        then runs in dev mode and is handed over once these are loaded.
+    :param dev_providers_path: Folder of providers to load as community providers; kept for
+        callers that predate ``dev_providers_paths``. Combined with ``dev_providers_paths``
+        when both are given, with ``dev_providers_path`` first.
+    :param dev_providers_paths: Folders of providers to load as community providers. The
+        server then runs in dev mode and is handed over once these are loaded.
     """
+    paths: list[pathlib.Path] = []
+    if dev_providers_path is not None:
+        paths.append(dev_providers_path)
+    if dev_providers_paths is not None:
+        paths.extend(dev_providers_paths)
+
     storage_path = tmp_path / "data"
     cache_path = tmp_path / "cache"
     storage_path.mkdir(parents=True, exist_ok=True)
@@ -68,9 +81,9 @@ async def full_mass_context(
         str(storage_path),
         str(cache_path),
         safe_mode,
-        str(dev_providers_path) if dev_providers_path else None,
+        tuple(str(p) for p in paths) if paths else None,
     )
-    if dev_providers_path:
+    if paths:
         # the server only loads a local provider folder in dev mode
         mass_instance.dev_mode = True
 
@@ -109,8 +122,8 @@ async def full_mass_context(
     ):
         try:
             await mass_instance.start()
-            if dev_providers_path:
-                # the server loads the providers of the local folder in a task of its own
+            if paths:
+                # the server loads the providers of the local folders in a task of its own
                 for task in list(mass_instance._tracked_tasks.values()):
                     if task.get_name() == "community_catalog_start":
                         await task
@@ -143,9 +156,8 @@ def use_ephemeral_server_ports() -> Iterator[None]:
         patch("music_assistant.controllers.webserver.controller.DEFAULT_SERVER_PORT", 0),
         patch("music_assistant.controllers.streams.controller.DEFAULT_PORT", 0),
         # the Sendspin provider binds its own listener; on a fixed port, parallel test
-        # workers collide and the provider unloads itself mid-test
-        patch("music_assistant.providers.sendspin.provider.SENDSPIN_SERVER_PORT", 0),
-        patch("music_assistant.controllers.webserver.controller.SENDSPIN_SERVER_PORT", 0),
+        # workers collide and the provider can unload itself mid-test
+        patch("music_assistant.providers.sendspin.provider.DEFAULT_SERVER_PORT", 0),
         patch("music_assistant.controllers.webserver.controller.DEFAULT_HOST", LOOPBACK_IP),
         patch("music_assistant.controllers.streams.controller.DEFAULT_HOST", LOOPBACK_IP),
         # keep address detection off the host's real interfaces
@@ -188,13 +200,13 @@ def adopt_bound_sendspin_port(mass: MusicAssistant) -> None:
     """
     Point the server's own Sendspin clients at the port its listener actually bound.
 
-    Only meaningful inside ``use_ephemeral_server_ports``, whose patch of the URL
-    builder's port this replaces for the rest of the fixture's lifetime.
+    Only meaningful inside ``use_ephemeral_server_ports``, whose patched port 0
+    this replaces for the rest of the fixture's lifetime.
 
     :param mass: The booted server whose Sendspin listener is up.
     """
     if (port := bound_sendspin_port(mass)) is not None:
-        setattr(webserver_controller, "SENDSPIN_SERVER_PORT", port)  # noqa: B010
+        cast("SendspinProvider", mass.get_provider("sendspin")).server_port = port
 
 
 @contextlib.contextmanager
@@ -259,6 +271,13 @@ def _create_mock_zeroconf() -> MagicMock:
     # Set up async methods
     mock_zc.async_register_service = AsyncMock()
     mock_zc.async_update_service = AsyncMock()
-    mock_zc.async_unregister_service = AsyncMock()
+    mock_zc.async_unregister_service = AsyncMock(side_effect=_goodbyes_sent)
     mock_zc.async_close = AsyncMock()
     return mock_zc
+
+
+def _goodbyes_sent(_info: object) -> asyncio.Future[None]:
+    """Return a done future, like the awaitable the real unregister returns for its goodbyes."""
+    future: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+    future.set_result(None)
+    return future

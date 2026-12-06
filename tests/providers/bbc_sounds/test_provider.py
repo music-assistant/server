@@ -6,22 +6,30 @@ from typing import TYPE_CHECKING, Any
 from unittest.mock import ANY, AsyncMock, Mock
 
 import pytest
+from auntie_sounds import exceptions
 from auntie_sounds.models import (
     Container,
+    Duration,
     Menu,
     MenuItem,
     Network,
     Playlist,
     Podcast,
+    Progress,
     RadioClip,
+    RadioSeries,
+    RadioShow,
+    Schedule,
     ScheduleItem,
+    Season,
     Synopses,
     Titles,
 )
+from auntie_sounds.models import PodcastEpisode as SoundsPodcastEpisode
 from auntie_sounds.playback import PlayStatus
 from auntie_sounds.schedule import catch_up_dates, schedule_dates
 from music_assistant_models.enums import MediaType, QueueOption
-from music_assistant_models.errors import MediaNotFoundError
+from music_assistant_models.errors import MediaNotFoundError, MusicAssistantError
 from music_assistant_models.media_items import (
     BrowseFolder,
     PodcastEpisode,
@@ -166,7 +174,7 @@ class TestOnDemandEpisodes:
 
     @pytest.mark.usefixtures("cache_tasks")
     async def test_radio_clip_is_returned_as_an_episode(self, provider: BBCSoundsProvider) -> None:
-        """Test a clip listed as a podcast episode can be looked up, keeping its own name."""
+        """Test a clip listed as a podcast episode can be looked up, named with its programme."""
         _mock(provider.client.content).get_by_pid.return_value = RadioClip(
             id="vpid",
             pid="clip_pid",
@@ -189,12 +197,238 @@ class TestOnDemandEpisodes:
         assert episode.name == "Clip title"
 
     @pytest.mark.usefixtures("cache_tasks")
+    async def test_radio_show_keeps_the_date_it_was_broadcast(
+        self, provider: BBCSoundsProvider
+    ) -> None:
+        """Test a show played from a schedule is dated with its broadcast time."""
+
+        def show(start: datetime | None = None, end: datetime | None = None) -> RadioShow:
+            return RadioShow(
+                id="vpid",
+                pid="show_pid",
+                titles=Titles(primary="Today", secondary="Business news"),
+                duration=Duration(label="", value=3600),
+                container=Podcast(id="brand_pid", title="Today", titles=Titles(primary="Today")),
+                start=start,
+                end=end,
+            )
+
+        # 05:30 UTC is 06:30 in the UK in October
+        start = datetime(2026, 10, 12, 5, 30, tzinfo=UTC)
+        end = datetime(2026, 10, 12, 6, 30, tzinfo=UTC)
+        _mock(provider.client.schedules).get_schedule.return_value = Schedule(
+            id="schedule", sub_items=[show(start, end)]
+        )
+        await provider.browse_manager.browse(
+            f"{provider.instance_id}://schedules/{RADIO_FOUR_SERVICE_ID}/2026-10-12"
+        )
+        aired_show = show()
+        _mock(provider.client.content).get_by_pid.return_value = aired_show
+
+        episode = await provider.get_podcast_episode("show_pid")
+
+        assert episode.metadata.release_date == start
+        assert (aired_show.start, aired_show.end) == (start, end)
+
+    @pytest.mark.usefixtures("cache_tasks")
     async def test_other_types_are_rejected(self, provider: BBCSoundsProvider) -> None:
         """Test a pid that isn't an episode is reported by its type."""
         _mock(provider.client.content).get_by_pid.return_value = Container(id="pid", title="Brand")
 
         with pytest.raises(Exception, match="Unexpected type Container for episode pid"):
             await provider.get_podcast_episode("pid")
+
+
+class TestPodcastSeasons:
+    """Tests for the season numbers of a podcast's episodes."""
+
+    @staticmethod
+    def _season(name: str, episode_pid: str, episode_title: str, released: str) -> Season:
+        """Return a season holding one numbered episode."""
+        episode = SoundsPodcastEpisode(
+            id=episode_pid,
+            pid=episode_pid,
+            titles=Titles(
+                primary="Curious Cases",
+                secondary=name,
+                tertiary=episode_title,
+                entity_title=episode_title,
+            ),
+            episode_number=1,
+            release={"date": released},
+            container=Podcast(id="brand_pid", titles=Titles(primary="Curious Cases")),
+        )
+        return Season(id=f"{name} pid", titles=Titles(secondary=name), sub_items=[episode])
+
+    async def test_seasons_are_numbered_from_their_names(self, provider: BBCSoundsProvider) -> None:
+        """Test "Series 25" is season 25 even when listed after a season with another name."""
+        _mock(provider.client.content).get_podcast.return_value = Podcast(
+            id="brand_pid",
+            titles=Titles(primary="Curious Cases"),
+            seasons=[
+                self._season(
+                    "Christmas Special", "special_pid", "Snowflakes", "2025-12-25T06:00:00Z"
+                ),
+                self._season("Series 25", "waves_pid", "Making Waves", "2026-10-10T06:00:00Z"),
+            ],
+        )
+
+        episodes = {
+            episode.item_id: episode async for episode in provider.get_podcast_episodes("brand_pid")
+        }
+
+        assert episodes["waves_pid"].season == 25
+        assert episodes["waves_pid"].name.startswith("Making Waves")
+        assert episodes["special_pid"].season is None
+        assert episodes["special_pid"].name.startswith("Christmas Special • Snowflakes")
+
+
+class TestResumePosition:
+    """Tests for reading the signed-in listener's progress through an episode."""
+
+    @pytest.mark.parametrize(
+        ("progress", "position_ms"),
+        [(Progress(label="11 mins left", value=1011), 1_011_000), (None, 0)],
+        ids=["part_played", "not_played"],
+    )
+    async def test_progress_is_returned_in_milliseconds(
+        self, provider: BBCSoundsProvider, progress: Progress | None, position_ms: int
+    ) -> None:
+        """Test the seconds played from the API are returned as a resume position."""
+        _mock(provider.client.content).get_by_pid.return_value = RadioClip(
+            id="vpid", pid="clip_pid", titles=Titles(), progress=progress
+        )
+
+        result = await provider.get_resume_position("clip_pid", MediaType.PODCAST_EPISODE)
+
+        assert result == (False, position_ms, None)
+
+    @pytest.mark.parametrize(
+        ("signed_in", "item_id", "lookup_error"),
+        [
+            (False, "clip_pid", None),
+            (True, LiveProgrammeId(RADIO_FOUR_SERVICE_ID, "m0031hzl", 0, 3600).item_id, None),
+            (True, "clip_pid", exceptions.NotFoundError("Not found")),
+        ],
+        ids=["signed_out", "live_programme", "not_found"],
+    )
+    async def test_unknown_progress_is_not_implemented(
+        self,
+        provider: BBCSoundsProvider,
+        monkeypatch: pytest.MonkeyPatch,
+        signed_in: bool,
+        item_id: str,
+        lookup_error: exceptions.SoundsException | None,
+    ) -> None:
+        """Test a position the API can't give raises NotImplementedError, so MA uses its own."""
+        monkeypatch.setattr(provider.client, "is_signed_in", signed_in)
+        _mock(provider.client.content).get_by_pid.side_effect = lookup_error
+
+        with pytest.raises(NotImplementedError):
+            await provider.get_resume_position(item_id, MediaType.PODCAST_EPISODE)
+
+
+class TestLibraryPodcasts:
+    """Tests for the signed-in listener's subscriptions appearing in the library."""
+
+    async def test_signed_out_has_no_subscriptions(self, provider: BBCSoundsProvider) -> None:
+        """Test subscriptions aren't requested without login details."""
+        provider.password = ""
+
+        podcasts = [podcast async for podcast in provider.get_library_podcasts()]
+
+        assert podcasts == []
+        _mock(provider.client.personal).get_subscriptions.assert_not_called()
+
+    async def test_subscriptions_are_returned_as_podcasts(
+        self, provider: BBCSoundsProvider
+    ) -> None:
+        """Test subscribed podcasts and radio series are both returned as podcasts."""
+        provider.password = "password"
+        _mock(provider.client.personal).get_subscriptions.return_value = [
+            Podcast(id="p02pc9pj", titles=Titles(primary="Curious Cases")),
+            RadioSeries(id="b006qykl", titles=Titles(primary="In Our Time")),
+        ]
+
+        podcasts = [podcast async for podcast in provider.get_library_podcasts()]
+
+        assert [(podcast.item_id, podcast.name) for podcast in podcasts] == [
+            ("p02pc9pj", "Curious Cases"),
+            ("b006qykl", "In Our Time"),
+        ]
+
+
+class TestPodcastEpisodePositions:
+    """Tests for the position of each episode within its podcast."""
+
+    async def test_positions_run_oldest_to_newest(self, provider: BBCSoundsProvider) -> None:
+        """Test episodes listed out of date order are positioned by their release dates."""
+        _mock(provider.client.content).get_podcast.return_value = Podcast(
+            id="brand_pid",
+            titles=Titles(primary="Curious Cases"),
+            sub_items=[
+                SoundsPodcastEpisode(
+                    id=pid,
+                    pid=pid,
+                    titles=Titles(primary="Curious Cases", tertiary=pid),
+                    release={"date": released},
+                    container=Podcast(id="brand_pid", titles=Titles(primary="Curious Cases")),
+                )
+                for pid, released in [
+                    ("middle_pid", "2026-10-10T06:00:00Z"),
+                    ("newest_pid", "2026-10-17T06:00:00Z"),
+                    ("oldest_pid", "2026-10-03T06:00:00Z"),
+                ]
+            ],
+        )
+
+        episodes = [episode async for episode in provider.get_podcast_episodes("brand_pid")]
+
+        assert [(episode.item_id, episode.position) for episode in episodes] == [
+            ("middle_pid", 2),
+            ("newest_pid", 3),
+            ("oldest_pid", 1),
+        ]
+
+
+@pytest.mark.usefixtures("cache_tasks")
+class TestLookupErrors:
+    """Tests for the API's errors being raised as Music Assistant's own when looking up an item."""
+
+    @pytest.mark.parametrize(
+        ("lookup", "service", "api_call"),
+        [
+            ("get_podcast", "content", "get_podcast"),
+            ("get_radio", "stations", "get_station"),
+            ("get_podcast_episode", "content", "get_by_pid"),
+        ],
+        ids=["podcast", "radio", "episode"],
+    )
+    @pytest.mark.parametrize(
+        ("api_error", "expected_error"),
+        [
+            (exceptions.NotFoundError("Not found"), MediaNotFoundError),
+            (exceptions.SoundsException("Server error"), MusicAssistantError),
+        ],
+        ids=["not_found", "other_error"],
+    )
+    async def test_api_errors_are_mapped(
+        self,
+        provider: BBCSoundsProvider,
+        lookup: str,
+        service: str,
+        api_call: str,
+        api_error: exceptions.SoundsException,
+        expected_error: type[MusicAssistantError],
+    ) -> None:
+        """Test a missing item is MediaNotFoundError, and any other API error MusicAssistantError."""
+        getattr(_mock(getattr(provider.client, service)), api_call).side_effect = api_error
+
+        with pytest.raises(MusicAssistantError) as raised:
+            await getattr(provider, lookup)("pid")
+
+        # MediaNotFoundError is a MusicAssistantError, so check the exact type
+        assert raised.type is expected_error
 
 
 class TestMenuActionsListenFromStart:

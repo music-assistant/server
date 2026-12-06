@@ -14,6 +14,7 @@ from music_assistant.providers.filesystem_local.constants import (
     CONF_ENTRY_CONTENT_TYPE,
     CONF_ENTRY_LIBRARY_SYNC_PLAYLISTS,
     CONF_ENTRY_LIBRARY_SYNC_TRACKS,
+    CONF_REREAD_ALL_FILES_DUE,
 )
 from music_assistant.providers.filesystem_local.cue import make_cue_track_id
 from music_assistant.providers.filesystem_local.helpers import ScanErrors
@@ -24,8 +25,12 @@ FOUND_FILE = "Artist/Album/track1.mp3"
 MISSING_FILE = "Artist/Album/track2.mp3"
 
 
-def _create_provider() -> LocalFileSystemProvider:
-    """Create a music LocalFileSystemProvider with mocked dependencies."""
+def _create_provider(reread_all_files_due: bool = False) -> LocalFileSystemProvider:
+    """
+    Create a music LocalFileSystemProvider with mocked dependencies.
+
+    :param reread_all_files_due: Whether the next sync has to read all files again.
+    """
     config_values = {
         CONF_ENTRY_CONTENT_TYPE.key: "music",
         CONF_ENTRY_LIBRARY_SYNC_TRACKS.key: True,
@@ -44,6 +49,12 @@ def _create_provider() -> LocalFileSystemProvider:
     provider.available = True
     provider.base_path = "/media"
     provider.mass = MagicMock()
+    # the one-time sync steps are done, reading all files again only when asked for
+    provider.mass.config.get_raw_provider_config_value = MagicMock(
+        side_effect=lambda _instance_id, key, _default=None: (
+            reread_all_files_due if key == CONF_REREAD_ALL_FILES_DUE else True
+        )
+    )
     provider.mass.storage.get_unavailable_locations = AsyncMock(return_value=[])
     provider.mass.music.database.get_rows_from_query = AsyncMock(
         return_value=[
@@ -317,6 +328,43 @@ async def test_sync_aborts_on_fatal_scan_error() -> None:
     provider._process_deletions.assert_not_called()  # type: ignore[attr-defined]
     provider._process_orphaned_albums_and_artists.assert_not_called()  # type: ignore[attr-defined]
     provider._set_available.assert_called_once_with(False)  # type: ignore[attr-defined]
+
+
+@pytest.mark.parametrize("failed_dirs", [0, 3])
+async def test_reading_all_files_again_is_done_after_the_sync(failed_dirs: int) -> None:
+    """A sync that read all files again clears the request, also when it skipped some folders."""
+    provider = _create_provider(reread_all_files_due=True)
+    provider._drop_stale_album_artist_caches = AsyncMock()  # type: ignore[method-assign]
+    provider._enumerate_files_for_sync = _enumerate_result(  # type: ignore[method-assign]
+        failed_dirs=failed_dirs, found_files={FOUND_FILE}
+    )
+
+    await provider.sync_library(MediaType.TRACK)
+
+    provider._drop_stale_album_artist_caches.assert_awaited_once()
+    cast("MagicMock", provider.mass.config).set_raw_provider_config_value.assert_called_once_with(
+        provider.instance_id, CONF_REREAD_ALL_FILES_DUE, False, encrypted=False, immediate=True
+    )
+
+
+@pytest.mark.parametrize(
+    "scan",
+    [
+        pytest.param({"failed_dirs": 20, "fatal": True}, id="storage_gone"),
+        pytest.param({}, id="no_files_found"),
+    ],
+)
+async def test_reading_all_files_again_stays_due_after_an_aborted_sync(
+    scan: dict[str, Any],
+) -> None:
+    """A sync that aborted keeps the request to read all files again for the next sync."""
+    provider = _create_provider(reread_all_files_due=True)
+    provider._drop_stale_album_artist_caches = AsyncMock()  # type: ignore[method-assign]
+    provider._enumerate_files_for_sync = _enumerate_result(**scan)  # type: ignore[method-assign]
+
+    await provider.sync_library(MediaType.TRACK)
+
+    cast("MagicMock", provider.mass.config).set_raw_provider_config_value.assert_not_called()
 
 
 async def test_aborted_sync_starts_checking_for_the_storage() -> None:

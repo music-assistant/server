@@ -148,7 +148,7 @@ class TestHlsRadioStart:
     @staticmethod
     async def _start(playlist: str) -> tuple[int, float | None]:
         controller = _streams_audio(playlist.encode(), None, "https://radio.example.com/a.m3u8")
-        return await controller._get_hls_radio_start("https://radio.example.com/a")
+        return await controller._radio.get_hls_radio_start("https://radio.example.com/a")
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
@@ -202,7 +202,10 @@ class TestHlsRadioStart:
         http_session: Any = controller.mass.http_session_no_ssl
         http_session.get = MagicMock(side_effect=error)
 
-        assert await controller._get_hls_radio_start("https://radio.example.com/a") == (3, None)
+        assert await controller._radio.get_hls_radio_start("https://radio.example.com/a") == (
+            3,
+            None,
+        )
 
 
 class _FakeTextResponse(_FakeResponse):
@@ -221,11 +224,11 @@ class TestHlsRadioTitle:
         response = _FakeTextResponse(playlist.encode(), None, "https://a.example")
         http_session: Any = controller.mass.http_session_no_ssl
         http_session.get = MagicMock(return_value=response)
-        controller._update_radio_stream_metadata = MagicMock()  # type: ignore[method-assign]
+        controller._radio._update_radio_stream_metadata = MagicMock()  # type: ignore[method-assign]
         details = MagicMock(
             data={"hls_media_playlist_url": "https://a.example", **data}, stream_title=None
         )
-        await controller._update_hls_radio_metadata(details, 0)
+        await controller._radio._update_hls_radio_metadata(details, 0)
         return cast("str | None", details.stream_title)
 
     @pytest.mark.asyncio
@@ -261,3 +264,21 @@ class TestHlsRadioTitle:
     async def test_title_without_a_known_start_is_the_newest(self, data: dict[str, Any]) -> None:
         """Without a known start the newest title is the only one to go by."""
         assert await self._title(_playlist([4.0, 4.0], ["A", "B"]), data) == "B"
+
+    @pytest.mark.asyncio
+    async def test_title_and_artist_are_decoded(self) -> None:
+        """Entity-encoded EXTINF fields reach the player metadata decoded."""
+        controller = StreamsAudio(MagicMock())
+        playlist = '#EXTM3U\n#EXTINF:4,title="I&apos;m Losing You",artist="John Lennon"\nseg.aac\n'
+        response = _FakeTextResponse(playlist.encode(), None, "https://a.example")
+        http_session: Any = controller.mass.http_session_no_ssl
+        http_session.get = MagicMock(return_value=response)
+        update = MagicMock()
+        controller._radio._update_radio_stream_metadata = update  # type: ignore[method-assign]
+        details = MagicMock(data={"hls_media_playlist_url": "https://a.example"}, stream_title=None)
+
+        await controller._radio._update_hls_radio_metadata(details, 0)
+
+        assert details.stream_title == "John Lennon - I'm Losing You"
+        assert update.call_args.kwargs["title"] == "I'm Losing You"
+        assert update.call_args.kwargs["artist"] == "John Lennon"

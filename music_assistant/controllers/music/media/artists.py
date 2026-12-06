@@ -56,7 +56,12 @@ from music_assistant.constants import (
     VARIOUS_ARTISTS_MBID,
     VARIOUS_ARTISTS_NAME,
 )
-from music_assistant.controllers.music.constants import SIMILAR_ITEMS_LIMIT
+from music_assistant.controllers.music.constants import (
+    MATCH_REFERENCE_LIMIT,
+    MATCH_SEARCH_LIMIT,
+    MAX_LISTING_EXTENSIONS,
+    SIMILAR_ITEMS_LIMIT,
+)
 from music_assistant.controllers.music.helpers import (
     metadata_for_update,
     provider_mappings_for_update,
@@ -465,7 +470,9 @@ class ArtistsController(MediaControllerBase[Artist]):
         For a library item, the in-library albums are returned, optionally limited to a single
         provider instance with the provider_filter. For a provider item, that provider's
         albums listing is returned (which may be empty if it is not supported), assembled once
-        and served from the cache for a while.
+        and served from the cache for a while. A music service lists the newest releases;
+        a request for a later page (offset above 0), sorted by release date newest first,
+        that runs past them gets the next releases from a service that pages them.
 
         :param item_id: The item ID of the artist.
         :param provider_instance_id_or_domain: The provider instance ID or domain of the artist.
@@ -494,20 +501,55 @@ class ArtistsController(MediaControllerBase[Artist]):
                 lambda instance_id: self.get_provider_artist_albums(item_id, instance_id),
                 item_type=Album,
             )
-        if album_types:
-            albums = [album for album in albums if album.album_type in album_types]
-        if favorite is not None:
-            albums = [album for album in albums if album.favorite is favorite]
-        return apply_listing(
-            albums,
-            ListingType.ARTIST_ALBUMS,
-            search=search,
-            sort_field=sort_field,
-            sort_direction=sort_direction,
-            limit=limit,
-            offset=offset,
-            random_seed=random_seed,
+        # a service that pages the releases lists them newest first itself: its order is kept,
+        # so the releases a later page adds come after the ones served, ties and undated alike
+        paged = (
+            sort_field == SortField.RELEASE_DATE
+            and sort_direction == SortDirection.DESC
+            and provider_instance_id_or_domain != "library"
+            and self._pages_artist_albums(provider_instance_id_or_domain)
         )
+
+        def _page(albums: list[Album]) -> list[Album]:
+            if album_types:
+                albums = [album for album in albums if album.album_type in album_types]
+            if favorite is not None:
+                albums = [album for album in albums if album.favorite is favorite]
+            return apply_listing(
+                albums,
+                ListingType.ARTIST_ALBUMS,
+                search=search,
+                sort_field=sort_field,
+                sort_direction=sort_direction,
+                limit=limit,
+                offset=offset,
+                random_seed=random_seed,
+                presorted=paged,
+            )
+
+        page = _page(albums)
+        # only someone scrolling on loads more: the first page, which every server-side caller
+        # asks for, stays at the releases the service listed first
+        if not paged or not offset or not limit:
+            return page
+        for _ in range(MAX_LISTING_EXTENSIONS):
+            if len(page) >= limit:
+                break
+            extended = await self._extend_item_listing(
+                ListingType.ARTIST_ALBUMS,
+                item_id,
+                provider_instance_id_or_domain,
+                lambda instance_id, page_token: self.get_provider_artist_albums(
+                    item_id, instance_id, page_token
+                ),
+                item_type=Album,
+                loaded=len(albums),
+            )
+            if extended is None:
+                break
+            albums = extended
+            page = _page(albums)
+        return page
 
     async def albums_count(
         self,
@@ -1434,18 +1476,26 @@ class ArtistsController(MediaControllerBase[Artist]):
         self,
         item_id: str,
         provider_instance_id_or_domain: str,
-    ) -> list[Album]:
-        """Return albums for an artist on given provider."""
+        page_token: str | None = None,
+    ) -> Listing[Album]:
+        """
+        Return a page of the albums of an artist on the given provider.
+
+        :param item_id: The artist's id on the provider.
+        :param provider_instance_id_or_domain: The provider instance ID or domain.
+        :param page_token: The ``next_page`` of the previous page; None for the first page.
+        """
         provider = self.mass.music.get_visible_provider(provider_instance_id_or_domain)
         if not isinstance(provider, MusicProvider) or not provider.available:
-            return []  # guard against an unavailable or hidden provider
+            return Listing([])  # guard against an unavailable or hidden provider
         if not provider.supports_feature(ProviderFeature.ARTIST_ALBUMS):
             self.logger.warning(
                 "Provider %s does not support fetching all artist albums.",
                 provider.name,
             )
-            return []  # guard against unsupported feature
-        return await provider.get_artist_albums(item_id)
+            return Listing([])  # guard against unsupported feature
+        albums, next_page = await provider.get_artist_albums_page(item_id, page_token)
+        return Listing(albums, next_page=next_page)
 
     async def get_library_artist_albums(
         self,
@@ -1611,7 +1661,7 @@ class ArtistsController(MediaControllerBase[Artist]):
         self.logger.debug("Trying to match artist %s on provider %s", db_artist.name, provider.name)
         # try to get a match with some reference tracks of this artist
         ref_tracks = await self.mass.music.artists.tracks(db_artist.item_id, db_artist.provider)
-        if len(ref_tracks) < 10:
+        if len(ref_tracks) < MATCH_REFERENCE_LIMIT:
             # fetch reference tracks from provider(s) attached to the artist
             for provider_mapping in db_artist.provider_mappings:
                 mapped_provider = self.mass.music.get_visible_provider(
@@ -1625,9 +1675,11 @@ class ArtistsController(MediaControllerBase[Artist]):
                     ref_tracks += await self.mass.music.artists.top_tracks(
                         provider_mapping.item_id, provider_mapping.provider_instance
                     )
-        for ref_track in ref_tracks:
+        for ref_track in ref_tracks[:MATCH_REFERENCE_LIMIT]:
             search_str = f"{db_artist.name} - {ref_track.name}"
-            search_results = await self.mass.music.tracks.search(search_str, provider.domain)
+            search_results = await self.mass.music.tracks.search(
+                search_str, provider.domain, limit=MATCH_SEARCH_LIMIT
+            )
             for search_result_item in search_results:
                 # the reference track must corroborate the candidate, not merely share its title
                 if not compare_track(ref_track, search_result_item, strict=False):
@@ -1640,7 +1692,7 @@ class ArtistsController(MediaControllerBase[Artist]):
                         return matches
         # try to get a match with some reference albums of this artist
         ref_albums = await self.mass.music.artists.albums(db_artist.item_id, db_artist.provider)
-        if len(ref_albums) < 10:
+        if len(ref_albums) < MATCH_REFERENCE_LIMIT:
             # fetch reference albums from provider(s) attached to the artist
             for provider_mapping in db_artist.provider_mappings:
                 if not self.mass.music.get_visible_provider(provider_mapping.provider_instance):
@@ -1649,13 +1701,16 @@ class ArtistsController(MediaControllerBase[Artist]):
                     ref_albums += await self.mass.music.artists.albums(
                         provider_mapping.item_id, provider_mapping.provider_instance
                     )
-        for ref_album in ref_albums:
-            if ref_album.album_type == AlbumType.COMPILATION:
-                continue
-            if not ref_album.artists:
-                continue
+        ref_albums = [
+            album
+            for album in ref_albums
+            if album.album_type != AlbumType.COMPILATION and album.artists
+        ]
+        for ref_album in ref_albums[:MATCH_REFERENCE_LIMIT]:
             search_str = f"{db_artist.name} - {ref_album.name}"
-            search_result_albums = await self.mass.music.albums.search(search_str, provider.domain)
+            search_result_albums = await self.mass.music.albums.search(
+                search_str, provider.domain, limit=MATCH_SEARCH_LIMIT
+            )
             for search_result_album in search_result_albums:
                 # only the album's identity matters here: a different edition is still the
                 # same record by the same artist, so the credits below decide the match
@@ -2394,6 +2449,14 @@ class ArtistsController(MediaControllerBase[Artist]):
             f"EXISTS(SELECT 1 FROM {DB_TABLE_ALBUM_ARTISTS} "
             f"JOIN {DB_TABLE_PROVIDER_MAPPINGS} ON {' AND '.join(mapping_conditions)} "
             f"WHERE {DB_TABLE_ALBUM_ARTISTS}.artist_id = {DB_TABLE_ARTISTS}.item_id)"
+        )
+
+    def _pages_artist_albums(self, provider_instance_id_or_domain: str) -> bool:
+        """Return whether the provider hands out an artist's albums a page at a time."""
+        provider = self.mass.music.get_visible_provider(provider_instance_id_or_domain)
+        return (
+            isinstance(provider, MusicProvider)
+            and type(provider).get_artist_albums_page is not MusicProvider.get_artist_albums_page
         )
 
     async def _add_new_artist_ids(self, db_artist: Artist, artist: Artist | ItemMapping) -> None:

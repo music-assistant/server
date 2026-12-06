@@ -32,7 +32,7 @@ from music_assistant_models.errors import (
 )
 
 from music_assistant.constants import CONF_ENABLED
-from music_assistant.controllers.player_queues.helpers import build_queue_item, committed_index
+from music_assistant.controllers.player_queues.helpers import build_queue_item
 from music_assistant.controllers.webserver.helpers.auth_middleware import (
     get_current_token,
     get_current_user,
@@ -40,7 +40,11 @@ from music_assistant.controllers.webserver.helpers.auth_middleware import (
 )
 from music_assistant.helpers import guest_access
 from music_assistant.helpers.config_entries import PLAYBACK_TARGET_TYPES
-from music_assistant.helpers.shared_playback import SharedPlaybackMode, SharedPlaybackSession
+from music_assistant.helpers.shared_playback import (
+    SharedPlaybackMode,
+    SharedPlaybackSession,
+    check_listen_in_access,
+)
 from music_assistant.models.plugin import PluginProvider
 
 if TYPE_CHECKING:
@@ -437,37 +441,38 @@ class PartyPlugin(PluginProvider):
                 "party/config", self.get_party_config, required_scope=Scope.PROVIDERS_READ
             )
         )
-        # Guest action commands - these are called by the guest frontend
+        # Guest action commands - these are called by the guest frontend. Guests hold no
+        # control scope, the handlers check guest access and the feature toggles.
         self._unregister_handles.append(
             self.mass.register_api_command(
-                "party/add_to_queue", self.add_to_queue, required_scope=Scope.QUEUES_CONTROL
+                "party/add_to_queue", self.add_to_queue, required_scope=Scope.QUEUES_READ
             )
         )
         self._unregister_handles.append(
             self.mass.register_api_command(
-                "party/boost_queue_item", self.boost_queue_item, required_scope=Scope.QUEUES_CONTROL
+                "party/boost_queue_item", self.boost_queue_item, required_scope=Scope.QUEUES_READ
             )
         )
         self._unregister_handles.append(
             self.mass.register_api_command(
-                "party/skip", self.skip_current, required_scope=Scope.QUEUES_CONTROL
+                "party/skip", self.skip_current, required_scope=Scope.QUEUES_READ
             )
         )
         self._unregister_handles.append(
             self.mass.register_api_command(
-                "party/listen_in", self.listen_in, required_scope=Scope.PLAYERS_CONTROL
+                "party/listen_in", self.listen_in, required_scope=Scope.PLAYERS_READ
             )
         )
         self._unregister_handles.append(
             self.mass.register_api_command(
                 "party/stop_listen_in",
                 self.stop_listen_in,
-                required_scope=Scope.PLAYERS_CONTROL,
+                required_scope=Scope.PLAYERS_READ,
             )
         )
         self._unregister_handles.append(
             self.mass.register_api_command(
-                "party/can_listen_in", self.can_listen_in, required_scope=Scope.PLAYERS_CONTROL
+                "party/can_listen_in", self.can_listen_in, required_scope=Scope.PLAYERS_READ
             )
         )
 
@@ -674,7 +679,11 @@ class PartyPlugin(PluginProvider):
                     MediaType.RADIO,
                 ):
                     raise InvalidDataError(f"Cannot add {uri} to queue - not a playable item")
-                queue_item = build_queue_item(queue_id, media_item)  # type: ignore[arg-type]
+                queue_item = build_queue_item(
+                    queue_id,
+                    media_item,  # type: ignore[arg-type]
+                    userid=self.mass.player_queues.queue_data(queue_id).userid,
+                )
                 queue_item.extra_attributes[ATTR_PARTY_GUEST] = True
                 if boost:
                     queue_item.extra_attributes[ATTR_PARTY_BOOSTED] = True
@@ -748,7 +757,7 @@ class PartyPlugin(PluginProvider):
 
             if queue.state == PlaybackState.PLAYING:
                 # Use the boundary to avoid moving already-buffered items
-                boundary_index = committed_index(queue)
+                boundary_index = self.mass.player_queues.committed_index(queue_id)
                 current_index = boundary_index if boundary_index is not None else 0
 
                 if item_index <= current_index:
@@ -802,102 +811,6 @@ class PartyPlugin(PluginProvider):
             "queue_id": queue_id,
             "started_playback": started_playback,
         }
-
-    async def _add_to_priority_section(
-        self, queue_id: str, uri: str, extra_attributes: dict[str, Any]
-    ) -> None:
-        """
-        Add a media item to the end of a priority section in the queue.
-
-        Resolves the media item, creates a QueueItem with the given extra attributes,
-        finds the correct insert position, and loads it into the queue.
-
-        :param queue_id: The queue ID to add to.
-        :param uri: The URI of the media item to add.
-        :param extra_attributes: Attributes to set on the queue item (e.g., guest/boosted flags).
-        """
-        # Resolve the media item from URI
-        media_item = await self.mass.music.get_item_by_uri(uri)
-        if not media_item or media_item.media_type not in (
-            MediaType.TRACK,
-            MediaType.RADIO,
-        ):
-            raise InvalidDataError(f"Cannot add {uri} to queue - not a playable item")
-
-        # Create a QueueItem from the media item
-        queue_item = build_queue_item(queue_id, media_item)  # type: ignore[arg-type]
-        queue_item.extra_attributes.update(extra_attributes)
-
-        # Determine the attribute to scan for when finding the section boundary.
-        # Use the most specific attribute (e.g., ATTR_PARTY_BOOSTED takes
-        # priority over ATTR_PARTY_GUEST) so boosted items form their own
-        # sub-section at the front of the guest section.
-        if ATTR_PARTY_BOOSTED in extra_attributes:
-            section_attribute = ATTR_PARTY_BOOSTED
-        else:
-            section_attribute = ATTR_PARTY_GUEST
-
-        # Hold the lock while reading queue state, calculating the insert index,
-        # and loading the item so concurrent guest requests don't interleave.
-        async with self._queue_lock:
-            queue = self.mass.player_queues.get(queue_id)
-            queue_items = self.mass.player_queues.items(queue_id)
-            if self.config.get_value(CONF_PREVENT_DUPLICATE_TRACKS) and self._queue_contains_uri(
-                queue_items, uri
-            ):
-                raise InvalidDataError("This track is already in the queue")
-
-            # Use index_in_buffer when playing to avoid inserting before an already-buffered
-            # track, which would cause the newly added song to be skipped
-            if queue and queue.state in (PlaybackState.PLAYING, PlaybackState.PAUSED):
-                boundary_index = committed_index(queue)
-                current_index = boundary_index if boundary_index is not None else 0
-            else:
-                current_index = queue.current_index or 0 if queue else 0
-
-            insert_index = self._find_section_end(queue_items, current_index, section_attribute)
-
-            await self.mass.player_queues.load(
-                queue_id=queue_id,
-                queue_items=[queue_item],
-                insert_at_index=insert_index,
-                keep_remaining=True,
-                keep_played=True,
-                shuffle=False,
-            )
-
-    @staticmethod
-    def _queue_contains_uri(queue_items: list[QueueItem], uri: str) -> bool:
-        """Return whether the queue already contains the given item URI."""
-        return any(queue_item.uri == uri for queue_item in queue_items)
-
-    @staticmethod
-    def _find_section_end(queue_items: list[QueueItem], current_index: int, attribute: str) -> int:
-        """
-        Find the index where a priority section ends.
-
-        Scans from current_index + 1 forward to find where consecutive items
-        with the given attribute end. Returns the position where a new item
-        should be inserted.
-
-        :param queue_items: List of queue items.
-        :param current_index: The currently playing index.
-        :param attribute: The extra_attributes key that defines the section.
-        :returns: The index where new items should be inserted.
-        """
-        search_start = current_index + 1
-
-        if not queue_items or search_start >= len(queue_items):
-            return len(queue_items)
-
-        section_end = search_start
-        for i in range(search_start, len(queue_items)):
-            if queue_items[i].extra_attributes.get(attribute):
-                section_end = i + 1
-            else:
-                break
-
-        return section_end
 
     async def skip_current(self, queue_item_id: str | None = None) -> dict[str, Any]:
         """
@@ -1000,7 +913,7 @@ class PartyPlugin(PluginProvider):
         """
         if not self.config.get_value(CONF_ENABLE_GUEST_ACCESS):
             raise InvalidDataError("Party guest access is disabled")
-        self.mass.players.check_player_access(web_player_id)
+        check_listen_in_access(self.mass, web_player_id)
 
         # hold the session lock across resolving and joining the session so a
         # guest can never be attached to a session that is being torn down
@@ -1025,7 +938,7 @@ class PartyPlugin(PluginProvider):
         :returns: Result dict with success status.
         :raises InsufficientPermissions: if the current user may not use the web player.
         """
-        self.mass.players.check_player_access(web_player_id)
+        check_listen_in_access(self.mass, web_player_id)
         async with self._session_lock:
             if self._session is not None:
                 await self._session.remove_guest_listener(web_player_id)
@@ -1047,6 +960,106 @@ class PartyPlugin(PluginProvider):
             return session is not None and session.can_listen_in(web_player_id)
 
     # ==================== Helper Methods ====================
+
+    async def _add_to_priority_section(
+        self, queue_id: str, uri: str, extra_attributes: dict[str, Any]
+    ) -> None:
+        """
+        Add a media item to the end of a priority section in the queue.
+
+        Resolves the media item, creates a QueueItem with the given extra attributes,
+        finds the correct insert position, and loads it into the queue.
+
+        :param queue_id: The queue ID to add to.
+        :param uri: The URI of the media item to add.
+        :param extra_attributes: Attributes to set on the queue item (e.g., guest/boosted flags).
+        """
+        # Resolve the media item from URI
+        media_item = await self.mass.music.get_item_by_uri(uri)
+        if not media_item or media_item.media_type not in (
+            MediaType.TRACK,
+            MediaType.RADIO,
+        ):
+            raise InvalidDataError(f"Cannot add {uri} to queue - not a playable item")
+
+        # Create a QueueItem from the media item
+        queue_item = build_queue_item(
+            queue_id,
+            media_item,  # type: ignore[arg-type]
+            userid=self.mass.player_queues.queue_data(queue_id).userid,
+        )
+        queue_item.extra_attributes.update(extra_attributes)
+
+        # Determine the attribute to scan for when finding the section boundary.
+        # Use the most specific attribute (e.g., ATTR_PARTY_BOOSTED takes
+        # priority over ATTR_PARTY_GUEST) so boosted items form their own
+        # sub-section at the front of the guest section.
+        if ATTR_PARTY_BOOSTED in extra_attributes:
+            section_attribute = ATTR_PARTY_BOOSTED
+        else:
+            section_attribute = ATTR_PARTY_GUEST
+
+        # Hold the lock while reading queue state, calculating the insert index,
+        # and loading the item so concurrent guest requests don't interleave.
+        async with self._queue_lock:
+            queue = self.mass.player_queues.get(queue_id)
+            queue_items = self.mass.player_queues.items(queue_id)
+            if self.config.get_value(CONF_PREVENT_DUPLICATE_TRACKS) and self._queue_contains_uri(
+                queue_items, uri
+            ):
+                raise InvalidDataError("This track is already in the queue")
+
+            # Use index_in_buffer when playing to avoid inserting before an already-buffered
+            # track, which would cause the newly added song to be skipped
+            if queue and queue.state in (PlaybackState.PLAYING, PlaybackState.PAUSED):
+                boundary_index = self.mass.player_queues.committed_index(queue_id)
+                current_index = boundary_index if boundary_index is not None else 0
+            else:
+                current_index = queue.current_index or 0 if queue else 0
+
+            insert_index = self._find_section_end(queue_items, current_index, section_attribute)
+
+            await self.mass.player_queues.load(
+                queue_id=queue_id,
+                queue_items=[queue_item],
+                insert_at_index=insert_index,
+                keep_remaining=True,
+                keep_played=True,
+                shuffle=False,
+            )
+
+    @staticmethod
+    def _queue_contains_uri(queue_items: list[QueueItem], uri: str) -> bool:
+        """Return whether the queue already contains the given item URI."""
+        return any(queue_item.uri == uri for queue_item in queue_items)
+
+    @staticmethod
+    def _find_section_end(queue_items: list[QueueItem], current_index: int, attribute: str) -> int:
+        """
+        Find the index where a priority section ends.
+
+        Scans from current_index + 1 forward to find where consecutive items
+        with the given attribute end. Returns the position where a new item
+        should be inserted.
+
+        :param queue_items: List of queue items.
+        :param current_index: The currently playing index.
+        :param attribute: The extra_attributes key that defines the section.
+        :returns: The index where new items should be inserted.
+        """
+        search_start = current_index + 1
+
+        if not queue_items or search_start >= len(queue_items):
+            return len(queue_items)
+
+        section_end = search_start
+        for i in range(search_start, len(queue_items)):
+            if queue_items[i].extra_attributes.get(attribute):
+                section_end = i + 1
+            else:
+                break
+
+        return section_end
 
     async def _get_session(self) -> SharedPlaybackSession | None:
         """

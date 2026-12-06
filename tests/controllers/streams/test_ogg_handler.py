@@ -192,7 +192,7 @@ def test_ogg_metadata_handoff_requires_explicit_opt_in() -> None:
     metadata = {"title": "Some Song", "artist": "Some Artist"}
 
     opted_in = _stream_details(opt_in=True)
-    audio._handle_inband_metadata(opted_in, metadata)
+    audio._radio.handle_inband_metadata(opted_in, metadata)
     assert opted_in.data is not None
     assert opted_in.data[STREAMDETAILS_INBAND_TITLE_KEY] == "Some Artist - Some Song"
     assert opted_in.stream_metadata is None
@@ -201,10 +201,29 @@ def test_ogg_metadata_handoff_requires_explicit_opt_in() -> None:
     legacy_mass = cast("Any", audio.mass)
     legacy_mass.metadata.normalize_radio_artist_name.side_effect = lambda artist: artist
     legacy_mass.metadata.get_radio_stream_station_image.return_value = None
-    audio._handle_inband_metadata(legacy, metadata)
+    audio._radio.handle_inband_metadata(legacy, metadata)
     assert legacy.stream_metadata is not None
     assert legacy.stream_metadata.title == "Some Song"
     assert legacy.stream_metadata.artist == "Some Artist"
+
+
+def test_ogg_metadata_decodes_html_entities() -> None:
+    """Entity-encoded Ogg fields reach the player metadata decoded."""
+    audio = StreamsAudio(MagicMock())
+    audio_mass = cast("Any", audio.mass)
+    audio_mass.metadata.normalize_radio_artist_name.side_effect = lambda artist: artist
+    audio_mass.metadata.get_radio_stream_station_image.return_value = None
+    details = _stream_details(opt_in=False)
+
+    audio._radio.handle_inband_metadata(
+        details,
+        {"title": "I&apos;m Losing You", "artist": "John Lennon", "album": "Milk &amp; Honey"},
+    )
+
+    assert details.stream_title == "John Lennon - I'm Losing You"
+    assert details.stream_metadata is not None
+    assert details.stream_metadata.title == "I'm Losing You"
+    assert details.stream_metadata.album == "Milk & Honey"
 
 
 async def test_vorbis_comment_page_emits_metadata() -> None:

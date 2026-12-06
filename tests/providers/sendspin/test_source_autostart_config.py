@@ -17,6 +17,8 @@ from music_assistant.constants import CONF_ALLOW_AUDIO_ANALYSIS, CONF_PROTOCOL_K
 from music_assistant.models.player_protocol import PlayerProtocol
 from music_assistant.providers.sendspin.constants import (
     CONF_SOURCE_AUTOSTART_TARGET,
+    CONF_SOURCE_NAME,
+    DEFAULT_SOURCE_NAME,
     SOURCE_AUTOSTART_OFF,
 )
 from music_assistant.providers.sendspin.player import (
@@ -40,7 +42,7 @@ if TYPE_CHECKING:
 def _player(
     *,
     negotiated_role_ids: list[str],
-    line_sense: bool,
+    line_sense: bool | None,
     known_players: list[str],
     unavailable_players: list[str] | None = None,
     non_audio_players: dict[str, PlayerType] | None = None,
@@ -55,7 +57,9 @@ def _player(
         SimpleNamespace(
             negotiated_role_ids=negotiated_role_ids,
             info_or_none=SimpleNamespace(
-                source_support=SimpleNamespace(features=SimpleNamespace(line_sense=line_sense))
+                source_support=None
+                if line_sense is None
+                else SimpleNamespace(features=SimpleNamespace(line_sense=line_sense))
             ),
         ),
     )
@@ -95,6 +99,12 @@ def test_a_source_without_line_sense_gets_a_note_instead_of_the_setting() -> Non
     ]
 
 
+def test_a_source_without_source_support_offers_the_setting() -> None:
+    """A source on the current spec sends no source@v1_support and always reports its signal."""
+    player = _player(negotiated_role_ids=["source@v1"], line_sense=None, known_players=["speaker"])
+    assert _target_entry(player) is not None
+
+
 def test_no_autostart_entries_for_a_client_without_a_source_role() -> None:
     """A plain speaker never shows line-in settings."""
     player = _player(negotiated_role_ids=["player@v1"], line_sense=True, known_players=["speaker"])
@@ -126,6 +136,24 @@ async def test_no_analysis_switch_for_a_client_without_a_source_role() -> None:
     """A plain speaker has no input to analyse."""
     player = _player(negotiated_role_ids=["player@v1"], line_sense=False, known_players=[])
     assert CONF_ALLOW_AUDIO_ANALYSIS not in {e.key for e in await _all_entries(player)}
+
+
+async def test_a_speaker_with_an_input_offers_a_name_for_it() -> None:
+    """The input of a device that also plays gets its own name, Line-in until the user sets one."""
+    player = _player(
+        negotiated_role_ids=["player@v1", "source@v1"], line_sense=False, known_players=[]
+    )
+    entry = next((e for e in await _all_entries(player) if e.key == CONF_SOURCE_NAME), None)
+    assert entry is not None
+    assert entry.type == ConfigEntryType.STRING
+    assert entry.default_value == DEFAULT_SOURCE_NAME == "Line-in"
+
+
+@pytest.mark.parametrize("roles", [["source@v1"], ["player@v1"]], ids=["capture_only", "speaker"])
+async def test_no_input_name_without_both_an_input_and_an_output(roles: list[str]) -> None:
+    """A capture-only device is named by its player, and a plain speaker has no input."""
+    player = _player(negotiated_role_ids=roles, line_sense=False, known_players=[])
+    assert CONF_SOURCE_NAME not in {e.key for e in await _all_entries(player)}
 
 
 def test_capture_only_source_defaults_to_off() -> None:
@@ -390,7 +418,9 @@ async def test_a_change_of_the_analysis_switch_reaches_the_playing_input(
         )
     sendspin = await scenario.add_provider("sendspin")
     cast("Any", sendspin).clients = {}
-    cast("Any", sendspin).server_api = SimpleNamespace(get_client=cast("Any", sendspin).clients.get)
+    cast("Any", sendspin).server_api = SimpleNamespace(
+        get_client=cast("Any", sendspin).clients.get, allow_noncompliant_clients=True
+    )
     cast("Any", sendspin).is_virtual_player = lambda _client_id: False
     sources = cast("Any", sendspin).sources = MagicMock()
     protocol: SendspinBasePlayer

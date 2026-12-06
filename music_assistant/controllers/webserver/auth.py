@@ -87,7 +87,7 @@ LOGGER = logging.getLogger(f"{MASS_LOGGER_NAME}.auth")
 PREF_SIDEBAR_SHORTCUTS = "sidebar.shortcuts"
 
 # Database schema version
-DB_SCHEMA_VERSION = 5
+DB_SCHEMA_VERSION = 6
 
 # Token expiration constants (in days)
 TOKEN_SHORT_LIVED_EXPIRATION = 30  # Short-lived tokens (auto-renewing on use)
@@ -624,6 +624,7 @@ class AuthenticationManager:
         # Return updated user
         updated_user = await self.get_user(user.user_id)
         assert updated_user is not None  # User exists, so get_user must return it
+        self.webserver.update_active_user(updated_user)
         return updated_user
 
     async def update_user_preferences(
@@ -652,6 +653,7 @@ class AuthenticationManager:
         # Return updated user
         updated_user = await self.get_user(user.user_id)
         assert updated_user is not None  # User exists, so get_user must return it
+        self.webserver.update_active_user(updated_user)
         return updated_user
 
     async def update_provider_link(
@@ -1493,8 +1495,9 @@ class AuthenticationManager:
         """
         Create a custom user role (requires the users.manage scope).
 
-        A custom role holds the scopes of a guest and those a granted scope is of no use
-        without as well, and is never granted the scopes that stay with the admin role.
+        A custom role always browses, plays and controls players and queues, holds the scopes
+        a granted scope is of no use without as well, and is never granted the scopes that
+        stay with the admin role.
 
         :param name: The name of the role, unique among all roles.
         :param scopes: The scopes the role grants.
@@ -1592,13 +1595,11 @@ class AuthenticationManager:
                 {"user_id": target_user.user_id},
                 {"player_filter": json_dumps(player_filter)},
             )
-            self.webserver.update_active_user_filters(
-                target_user.user_id, player_filter=player_filter
-            )
-        # Refresh target user to get updated filters
-        refreshed_user = await self.get_user(target_user.user_id)
-        if not refreshed_user:
-            raise InvalidDataError("Failed to refresh user after filter update")
+            # Refresh target user to get updated filters
+            refreshed_user = await self.get_user(target_user.user_id)
+            if not refreshed_user:
+                raise InvalidDataError("Failed to refresh user after filter update")
+            self.webserver.update_active_user(refreshed_user)
         return refreshed_user
 
     async def remove_from_user_filters(self, player_ids: Collection[str] = ()) -> None:
@@ -1704,6 +1705,7 @@ class AuthenticationManager:
 
         Users can update their own profile. Admins can update any user including role and password.
         The username, role and password of the Home Assistant system user can not be changed.
+        A guest can not change its own username or password.
 
         :param user_id: User ID to update (optional, defaults to current user).
         :param username: New username (optional, minimum 2 characters, must not be in use).
@@ -1736,6 +1738,15 @@ class AuthenticationManager:
 
         if username is not None or password or role:
             _refuse_system_user(target_user.username)
+        # Guest access is temporary by design, deny a guest credentials that would outlive it
+        if (
+            (username is not None or password)
+            and target_user.role == UserRole.GUEST
+            and not may_manage_users
+        ):
+            raise InsufficientPermissions(
+                "A guest account can not change its own username or password"
+            )
         if username is not None:
             await self._ensure_valid_username(username, target_user.user_id)
 
@@ -2247,6 +2258,18 @@ class AuthenticationManager:
             )
             await self.database.commit()
 
+        # Migration to version 6: the shared guest accounts of party, music quiz and the
+        # dashboard viewer only sign in with a join code. Their builtin login link holds the
+        # password hash (provider_user_id), so deleting the link removes the password.
+        if from_version < 6:
+            await self.database.execute(
+                "DELETE FROM user_auth_providers WHERE provider_type = :provider_type "
+                "AND user_id IN (SELECT user_id FROM users WHERE role = :role AND username IN "
+                "('party_guest', 'music_quiz_guest', 'dashboard_viewer'))",
+                {"provider_type": AuthProviderType.BUILTIN.value, "role": UserRole.GUEST.value},
+            )
+            await self.database.commit()
+
     async def _get_or_create_jwt_secret(self) -> str:
         """
         Get or create JWT secret key from database.
@@ -2536,7 +2559,8 @@ class AuthenticationManager:
                 )
                 # a session holds its own copy of the User object, so the live ones have to
                 # follow or they keep applying the filter that was just rewritten
-                self.webserver.update_active_user_filters(row["user_id"], player_filter=remaining)
+                if user := await self.get_user(row["user_id"]):
+                    self.webserver.update_active_user(user)
 
     async def _migrate_playlog_to_first_user(self, user_id: str) -> None:
         """

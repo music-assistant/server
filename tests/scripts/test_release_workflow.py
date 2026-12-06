@@ -946,13 +946,19 @@ def test_release_workflow_uses_minimum_preflight_permissions_and_expected_app() 
         "pull-requests": "read",
     }
     assert jobs["build_artifacts"]["permissions"] == {"contents": "write"}
-    assert workflow.count("actions/create-github-app-token@") == 6
-    assert workflow.count("outputs.installation-id") == 6
+    assert workflow.count("actions/create-github-app-token@") == 7
+    assert workflow.count("outputs.installation-id") == 7
     assert 'EXPECTED_APP_INSTALLATION_ID: "146062122"' in workflow
     assert set(re.findall(r"secrets\.([A-Z0-9_]+)", workflow)) == {
-        "MUSIC_ASSISTANT_BOT_PRIVATE_KEY"
+        "ANTHROPIC_API_KEY",
+        "DISCORD_ANNOUNCEMENTS_WEBHOOK_URL",
+        "DISCORD_BETA_WEBHOOK_URL",
+        "MUSIC_ASSISTANT_BOT_PRIVATE_KEY",
     }
-    assert set(re.findall(r"vars\.([A-Z0-9_]+)", workflow)) == {"MUSIC_ASSISTANT_BOT_CLIENT_ID"}
+    assert set(re.findall(r"vars\.([A-Z0-9_]+)", workflow)) == {
+        "DISCORD_BETA_TESTERS_ROLE_ID",
+        "MUSIC_ASSISTANT_BOT_CLIENT_ID",
+    }
     assert "ref: main" not in workflow
     assert "HEAD:main" not in workflow
     assert "compare-release-versions" in workflow
@@ -1169,6 +1175,73 @@ def test_release_workflow_docs_dispatch_never_fails_the_release() -> None:
     assert "repos/music-assistant/music-assistant.io/dispatches" in guarded_steps[-1]["run"]
     assert warning["if"] == "steps.dispatch.outcome != 'success'"
     assert "::warning" in warning["run"]
+
+
+def test_release_workflow_provider_repositories_dispatch_never_fails_the_release() -> None:
+    """
+    The provider template and the unmaintained providers hear about each nightly and beta.
+
+    Neither dispatch can fail the release.
+    """
+    workflow = (ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+    jobs = yaml.safe_load(workflow)["jobs"]
+    job = jobs["notify_provider_repositories"]
+
+    assert job["needs"] == ["resolve", "publish_release"]
+    assert job["if"] == (
+        "needs.resolve.outputs.is_current == 'true' && "
+        "(inputs.channel == 'nightly' || inputs.channel == 'beta')"
+    )
+    assert job["permissions"] == {}
+    assert not any(
+        "notify_provider_repositories" in str(other.get("needs", "")) for other in jobs.values()
+    )
+    *guarded_steps, warning = job["steps"]
+    assert all(step["continue-on-error"] is True for step in guarded_steps)
+    repositories = ["community-provider-template", "unmaintained-providers"]
+    assert guarded_steps[0]["with"]["repositories"].split() == repositories
+    dispatch = guarded_steps[-1]["run"]
+    assert "server-release" in dispatch
+    assert f"for repo in {' '.join(repositories)}; do" in dispatch
+    assert '"repos/music-assistant/$repo/dispatches"' in dispatch
+    assert warning["if"] == "steps.dispatch.outcome != 'success'"
+    assert "::warning" in warning["run"]
+
+
+def test_release_workflow_discord_announcement_never_fails_the_release() -> None:
+    """
+    Discord hears about a release after its add-on update, from the run that published it.
+
+    The announcement cannot fail the release.
+    """
+    workflow = (ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+    jobs = yaml.safe_load(workflow)["jobs"]
+    job = jobs["announce_release"]
+
+    assert job["needs"] == ["resolve", "update_addon"]
+    assert job["if"] == (
+        "inputs.channel != 'nightly' && needs.resolve.outputs.release_state != 'published'"
+    )
+    assert job["permissions"] == {"contents": "read"}
+    assert not any("announce_release" in str(other.get("needs", "")) for other in jobs.values())
+    *guarded_steps, warning = job["steps"]
+    assert all(step["continue-on-error"] is True for step in guarded_steps)
+    assert "python3 -m scripts.release_announcement" in guarded_steps[-1]["run"]
+    install = next(step for step in guarded_steps if "anthropic" in step.get("run", ""))
+    assert re.search(r"pip install anthropic==\d+\.\d+\.\d+$", install["run"].strip())
+    assert warning["if"] == "steps.announce.outcome != 'success'"
+    assert "::warning" in warning["run"]
+    workflow_call = _workflow_triggers(yaml.safe_load(workflow))["workflow_call"]
+    auto_release = yaml.safe_load(
+        (ROOT / ".github" / "workflows" / "auto-release.yml").read_text(encoding="utf-8")
+    )
+    for secret in (
+        "ANTHROPIC_API_KEY",
+        "DISCORD_ANNOUNCEMENTS_WEBHOOK_URL",
+        "DISCORD_BETA_WEBHOOK_URL",
+    ):
+        assert workflow_call["secrets"][secret] == {"required": False}
+        assert secret in auto_release["jobs"]["trigger-release"]["secrets"]
 
 
 def _api_asset(path: Path) -> dict[str, str | int]:
