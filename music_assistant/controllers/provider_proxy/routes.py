@@ -35,7 +35,8 @@ class Route:
     # the app's own key, which the proxy replaces by its own
     app_key_headers: frozenset[str] = frozenset()
     app_key_params: frozenset[str] = frozenset()
-    # a user's own credential: a request that carries one stays direct
+    # a user's own credential, or a parameter that makes the answer the user's own: a request
+    # that carries one stays direct
     user_credential_headers: frozenset[str] = frozenset()
     user_credential_params: frozenset[str] = frozenset()
     # a user's login to the shared app: the proxy answers a request made on that app
@@ -53,6 +54,14 @@ ROUTES: Final[tuple[Route, ...]] = (
         hosts=frozenset({"lrclib.net"}),
         path_prefixes=("/api/get",),
         direct_spends_shared_key=False,
+    ),
+    Route(
+        key="lastfm",
+        hosts=frozenset({"ws.audioscrobbler.com"}),
+        path_prefixes=("/2.0/",),
+        app_key_params=frozenset({"api_key"}),
+        # a lookup of a user's own listening data, which no other install shares
+        user_credential_params=frozenset({"user"}),
     ),
     Route(
         key="fanarttv",

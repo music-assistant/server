@@ -45,14 +45,15 @@ The routing table `ROUTES` in `routes.py` names these:
 | Route | Requests | Stays direct |
 | --- | --- | --- |
 | `lrclib` | Lyrics lookups at `lrclib.net/api/get` | A lookup at a custom LRCLIB address, which is another host |
+| `lastfm` | Last.fm recommendation lookups at `ws.audioscrobbler.com/2.0/` (charts, tag and country lists, similar artists and tracks, an artist's top tracks and tags), without the app's `api_key`, which the proxy replaces by its own | A lookup of a user's own listening data (with a `user` parameter), and the scrobbler, which signs its requests and sends them as `POST` |
 | `fanarttv` | Artist and album artwork at `webservice.fanart.tv/v3/music/`, without the app's `api-key`, which the proxy replaces by its own | A lookup with the user's own fanart.tv key (`client_key`) |
 | `theaudiodb` | Artist, album and track lookups and name searches at `www.theaudiodb.com/api/v2/json/`, without the app's `X-API-KEY`, which the proxy replaces by its own | A name search for a name with a `%`, `/` or `\` in it |
 | `applemusic` | Apple Music catalog requests at `api.music.apple.com/v1/catalog/`, without the app's developer token in `Authorization`, which the proxy replaces by its own | A request with the user's `Music-User-Token`, and everything outside the catalog: the account's library and stations under `/v1/me/`, stream assets, playback, licenses and the check of the developer token |
 | `spotify` | Catalog requests of the shared client, Music Assistant's own Spotify app, at `api.spotify.com`: search, artists with their albums and top tracks, albums with their tracks, and tracks, without the user's login | Requests of a custom Client ID; the account's own data (`/v1/me`), playlists (the proxy's copy would hide a change to the user's own playlist), shows, episodes, audiobooks, browse and recommendations |
 
-LRCLIB takes no key, so while the budget is used up a user's lyrics lookup goes directly. A fanart.tv, TheAudioDB or Apple Music lookup waits, as its direct call spends the app's key, and so does a Spotify request: its direct call carries the user's login, but spends the quota of Music Assistant's own app.
+LRCLIB takes no key, so while the budget is used up a user's lyrics lookup goes directly. A fanart.tv, TheAudioDB, Last.fm or Apple Music lookup waits, as its direct call spends the app's key, and so does a Spotify request: its direct call carries the user's login, but spends the quota of Music Assistant's own app.
 
-Apple Music sends a user's own developer token, entered during setup when the app's token is rejected, in the same header as the app's. The route cannot tell them apart, so the proxy replaces that token too, and while the budget is used up such a request waits as well.
+Apple Music sends a user's own developer token, entered during setup when the app's token is rejected, in the same header as the app's, and Last.fm a user's own API key in the app's `api_key`. The route cannot tell them apart, so the proxy replaces that key too, the user's key serves only the direct call, and while the budget is used up such a request waits as well.
 
 ## Answers of the proxy
 
