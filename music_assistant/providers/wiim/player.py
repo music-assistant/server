@@ -32,8 +32,10 @@ from music_assistant.models.player_protocol import PlayerProtocol
 
 from .constants import (
     BACKEND_OFFICIAL,
+    EXTERNAL_SOURCES,
     INPUT_MODE_SOURCES,
     PASSIVE_SOURCES,
+    REPORTED_SOURCES,
     SOURCE_AIRPLAY,
     SOURCE_ID_TO_INPUT_MODE,
     SOURCE_NETWORK,
@@ -41,10 +43,12 @@ from .constants import (
     SOURCE_UNKNOWN,
 )
 from .grouping import NativeGroupRole
+from .sources import is_own_stream, resolve_active_source
 
 if TYPE_CHECKING:
     from async_upnp_client.client import UpnpDevice, UpnpService, UpnpStateVariable
     from music_assistant_models.config_entries import ConfigEntry
+    from wiim.models import WiimMediaMetadata
 
     from .grouping import NativeGroupCoordinator
     from .provider import WiimProvider
@@ -153,6 +157,9 @@ class WiimPlayer(PlayerProtocol):
         self._ma_stream_uri: str | None = None
         # the stream URL MA last handed the device and the monotonic time it did so
         self._ma_stream_sent: tuple[str, float] | None = None
+        # the vendor the device names while it plays a stream of ours, None while it plays none
+        self._ma_session_vendor: str | None = None
+        self._logged_missing_player_status = False
         # the metadata of the file MA last handed the device, while its start is to be checked
         self._unchecked_file_metadata: str | None = None
         self._join_restart_watch: _JoinRestartWatch | None = None
@@ -367,7 +374,7 @@ class WiimPlayer(PlayerProtocol):
             self._ma_stream_sent = None
             self._handle_command_error("play_media", err)
             return
-        self._update_ma_state_from_sdk_cache()
+        self._update_ma_state_from_sdk_cache(preferred_source=self._queue_id)
 
     async def enqueue_next_media(self, media: PlayerMedia) -> None:
         """Handle enqueuing of the next queue item on the player."""
@@ -482,7 +489,7 @@ class WiimPlayer(PlayerProtocol):
         except WiimException as err:
             self._handle_command_error("select_source", err)
             return
-        self._update_ma_state_from_sdk_cache()
+        self._update_ma_state_from_sdk_cache(preferred_source=source)
 
     async def set_members(
         self,
@@ -610,6 +617,7 @@ class WiimPlayer(PlayerProtocol):
         ]
         self._attr_source_list.append(PASSIVE_SOURCES[SOURCE_AIRPLAY])
         self._attr_source_list.append(PASSIVE_SOURCES[SOURCE_SPOTIFY])
+        self._attr_source_list.extend(EXTERNAL_SOURCES.values())
         self._attr_source_list.append(PASSIVE_SOURCES[SOURCE_UNKNOWN])
         # read the live topology before the availability goes out, then reconcile so any
         # leader that already lists this device, or that it leads, self-heals regardless
@@ -655,11 +663,15 @@ class WiimPlayer(PlayerProtocol):
         if not create.cancelled() and create.exception() is None:
             self.mass.create_task(create.result().disconnect())
 
-    def _update_ma_state_from_sdk_cache(self, force_update: bool = False) -> None:
+    def _update_ma_state_from_sdk_cache(
+        self, force_update: bool = False, preferred_source: str | None = None
+    ) -> None:
         """
         Update MA state from SDK's cache/HTTP poll attributes.
 
         :param force_update: Recalculate the player state even when nothing reported changed.
+        :param preferred_source: The source a command just selected, for when the device state
+            still reports what it played before (our stream started, or an input was picked).
         """
         was_available = self._attr_available
         self._attr_available = self.native_available
@@ -686,36 +698,41 @@ class WiimPlayer(PlayerProtocol):
         media = self.device.current_media
         device_uri = media.uri if media and media.uri else ""
         play_mode = self.device.play_mode
+        polled_status = self._polled_player_status()
+        session_vendor = self._external_session_vendor(device_uri, polled_status.get("vendor"))
 
         # Playback state
-        if (new_state := self._resolve_playback_state(device_uri, play_mode)) is not None:
+        new_state = self._resolve_playback_state(device_uri, play_mode, session_vendor)
+        if new_state is not None:
             self._attr_playback_state = new_state
 
         # Group members
         self._attr_group_members = self._native_groups.members_of(self.protocol_id)
 
-        if play_mode and play_mode != SOURCE_NETWORK and play_mode in INPUT_MODE_SOURCES:
-            self._attr_active_source = INPUT_MODE_SOURCES[play_mode].id
-        elif play_mode == SOURCE_NETWORK:
-            # the queue is registered just after the player, so an early poll can precede it
-            queue_id = self._queue_id
-            ma_queue = self.mass.player_queues.get(queue_id) if queue_id else None
-            if device_uri == "wiimu_airplay":
-                self._attr_active_source = SOURCE_AIRPLAY
-            elif device_uri.startswith("spotify:"):
-                self._attr_active_source = SOURCE_SPOTIFY
-            elif ma_queue and ma_queue.current_item:
-                self._attr_active_source = queue_id
-            else:
-                self._attr_active_source = SOURCE_UNKNOWN
+        # The queue is registered just after the player, so an early poll can precede it.
+        queue_id = self._queue_id
+        ma_queue = self.mass.player_queues.get(queue_id) if queue_id else None
+        if preferred_source is not None:
+            # A command just told us what the device plays; the cached state lags behind it.
+            self._attr_active_source = preferred_source
         else:
-            self._attr_active_source = None
+            self._attr_active_source = resolve_active_source(
+                play_mode=play_mode,
+                vendor=session_vendor,
+                uri=device_uri,
+                own_hosts=self._own_stream_hosts,
+                own_stream_uri=bool(device_uri and device_uri == self._ma_stream_uri),
+                queue_id=queue_id,
+                queue_has_item=bool(ma_queue and ma_queue.current_item),
+            )
 
         source_display_name: str | None = None
         if play_mode and play_mode in INPUT_MODE_SOURCES:
             source_display_name = INPUT_MODE_SOURCES[play_mode].name
-        elif self._attr_active_source in PASSIVE_SOURCES:
-            source_display_name = PASSIVE_SOURCES[self._attr_active_source].name
+        elif input_mode := SOURCE_ID_TO_INPUT_MODE.get(self._attr_active_source or ""):
+            source_display_name = INPUT_MODE_SOURCES[input_mode].name
+        elif passive_source := REPORTED_SOURCES.get(self._attr_active_source or ""):
+            source_display_name = passive_source.name
 
         is_ma_source = self._queue_id is not None and self._attr_active_source == self._queue_id
         sdk_has_metadata = bool(media and (media.title or media.artist or media.album))
@@ -726,21 +743,49 @@ class WiimPlayer(PlayerProtocol):
             # Keep the metadata play_media set until the SDK catches up.
             pass
         else:
-            self._attr_current_media = PlayerMedia(
-                uri=(media.uri if media else None) or "",
-                title=(media.title if media else None) or source_display_name,
-                artist=media.artist if media else None,
-                album=media.album if media else None,
-                image_url=media.image_url if media else None,
-                duration=media.duration if media else None,
-                source_id=self._attr_active_source,
+            self._attr_current_media = self._current_media_for(
+                media, is_ma_source, source_display_name, polled_status
             )
 
         self._log_sdk_state_change()
         self.update_state(force_update=force_update)
 
+    def _current_media_for(
+        self,
+        media: WiimMediaMetadata | None,
+        is_ma_source: bool,
+        source_display_name: str | None,
+        polled_status: dict[str, str],
+    ) -> PlayerMedia:
+        """
+        Return the media the player reports as current.
+
+        :param media: The media the SDK reports, if any.
+        :param is_ma_source: Whether the active source is the queue of this player.
+        :param source_display_name: The display name of the active source, as a title fallback.
+        :param polled_status: The player status the SDK keeps from its last poll.
+        """
+        media_title = media.title if media else None
+        media_artist = media.artist if media else None
+        media_album = media.album if media else None
+        if not is_ma_source and not (media_title or media_artist):
+            # An external session (Tidal Connect and friends) reports its track through the player
+            # status the SDK polls, so mirror that instead of showing nothing.
+            media_title = self._decode_polled_text(polled_status.get("Title"))
+            media_artist = self._decode_polled_text(polled_status.get("Artist"))
+            media_album = self._decode_polled_text(polled_status.get("Album"))
+        return PlayerMedia(
+            uri=(media.uri if media else None) or "",
+            title=media_title or source_display_name,
+            artist=media_artist,
+            album=media_album,
+            image_url=media.image_url if media else None,
+            duration=media.duration if media else None,
+            source_id=self._attr_active_source,
+        )
+
     def _resolve_playback_state(
-        self, device_uri: str, play_mode: str | None
+        self, device_uri: str, play_mode: str | None, session_vendor: str | None
     ) -> PlaybackState | None:
         """
         Map the SDK playing status to a MA playback state.
@@ -750,6 +795,7 @@ class WiimPlayer(PlayerProtocol):
 
         :param device_uri: The media URI currently loaded on the device ("" if none).
         :param play_mode: The device's current play mode (input source).
+        :param session_vendor: The vendor of a session another app runs on the device, if any.
         """
         # widened annotation: the SDK types playing_status as non-optional, but
         # we stay tolerant of a None from mocks/edge paths (as the code always has)
@@ -759,12 +805,20 @@ class WiimPlayer(PlayerProtocol):
         new_state = SDK_TO_MA_STATE.get(sdk_status, PlaybackState.IDLE)
         # The device acks transport commands with a transient (false) PLAYING
         # report while no media is loaded yet (observed during group session
-        # setup). Nothing can actually play in network mode without a URI, so
-        # keep the previous state instead of propagating the false start and
-        # the PLAYING->IDLE->PLAYING flicker it causes downstream. External
-        # inputs (line-in, Bluetooth, ...) legitimately play without a URI and
-        # are not affected.
-        if new_state == PlaybackState.PLAYING and play_mode == SOURCE_NETWORK and not device_uri:
+        # setup). Nothing Music Assistant feeds it can play in network mode
+        # without a URI, so keep the previous state instead of propagating the
+        # false start and the PLAYING->IDLE->PLAYING flicker it causes
+        # downstream. External inputs (line-in, Bluetooth, ...) legitimately
+        # play without a URI and are not affected, and neither is a session the
+        # device runs itself (Tidal Connect reports no URI but names its vendor):
+        # suppressing that one leaves the player idle, where core ignores the
+        # source it reports.
+        if (
+            new_state == PlaybackState.PLAYING
+            and play_mode == SOURCE_NETWORK
+            and not device_uri
+            and not session_vendor
+        ):
             return None
         return new_state
 
@@ -1034,3 +1088,59 @@ class WiimPlayer(PlayerProtocol):
             self.device.volume if self._volume_while_muted is None else self._volume_while_muted
         )
         self._attr_volume_muted = self.device.is_muted
+
+    @property
+    def _own_stream_hosts(self) -> set[str]:
+        """Return the hosts that serve Music Assistant's own streams."""
+        hosts = {"127.0.0.1", "localhost"}
+        if publish_ip := getattr(self.mass.streams, "publish_ip", None):
+            hosts.add(str(publish_ip))
+        return hosts
+
+    def _polled_player_status(self) -> dict[str, str]:
+        """Return the player status the SDK keeps from its last poll (vendor and track fields)."""
+        # The SDK only exposes the fields of that status it maps itself, so its cached payload is
+        # read here: the vendor is the only field that names the app behind a session the device
+        # runs itself (Tidal Connect, a DLNA push), and Title/Artist/Album its only track fields.
+        status = getattr(self.device, "_player_properties", None)
+        if not isinstance(status, dict):
+            if not self._logged_missing_player_status:
+                # A library bump that renames this dict would quietly make an external session
+                # look like our queue again, so leave a trace once per player.
+                self._logged_missing_player_status = True
+                self.logger.info(
+                    "The wiim library no longer exposes the player status this provider reads, so "
+                    "%s cannot name an external session (Tidal Connect and friends) as its source",
+                    self._attr_name,
+                )
+            return {}
+        return {str(key): value for key, value in status.items() if isinstance(value, str)}
+
+    def _external_session_vendor(self, device_uri: str, vendor: str | None) -> str | None:
+        """Return the polled vendor if it names another app's session, and track our own session."""
+        vendor = (vendor or "").strip()
+        if self.device.playing_status == PlayingStatus.STOPPED:
+            self._ma_session_vendor = None
+        elif device_uri:
+            plays_ours = device_uri == self._ma_stream_uri or is_own_stream(
+                device_uri, self._own_stream_hosts
+            )
+            self._ma_session_vendor = vendor if plays_ours else None
+        # The polled status lags the device by a poll interval, so while a stream we handed over
+        # still loads, its vendor names the session before it. Our session ends when the device
+        # stops or plays another stream; until then the vendor it named for our stream is ours
+        # (Music Assistant playing Tidal reports vendor Tidal), and only a new vendor is another app.
+        if not vendor or self._ma_stream_uri is not None or vendor == self._ma_session_vendor:
+            return None
+        return vendor
+
+    @staticmethod
+    def _decode_polled_text(value: str | None) -> str | None:
+        """Return a text field of the polled player status decoded (the device reports it hex)."""
+        if not value:
+            return None
+        with contextlib.suppress(ValueError):
+            decoded = bytes.fromhex(value).decode("utf-8").strip()
+            if decoded and decoded.lower() != "unknown":
+                return decoded
+        return None

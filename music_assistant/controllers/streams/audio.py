@@ -5183,9 +5183,8 @@ class StreamsAudio:
 
         Single source of truth shared by every code path that needs to know
         whether DSP will run for this player. A protocol uses the config of the
-        player it is attached to; single-leg ``player_group`` instances that don't expose
-        ``MULTI_DEVICE_DSP`` defer to their first member; players whose grouping
-        context prevents DSP get a disabled config back regardless.
+        player it is attached to; players whose grouping context prevents DSP get a
+        disabled config back regardless.
 
         :param player: The protocol that renders the audio to resolve DSP config for.
         """
@@ -5193,11 +5192,6 @@ class StreamsAudio:
         dsp = self.mass.config.get_player_dsp_config(dsp_player_id)
         if is_grouping_preventing_dsp(player):
             dsp.enabled = False
-        elif player.provider.domain == "player_group" and (
-            PlayerFeature.MULTI_DEVICE_DSP not in player.supported_features
-        ):
-            if not player.group_members:
-                dsp.enabled = False
         return dsp
 
     def _resolve_player_dsp_config_id(self, player: PlayerProtocol) -> str:
@@ -5206,17 +5200,7 @@ class StreamsAudio:
 
         :param player: The protocol whose DSP config source should be resolved.
         """
-        dsp_player_id = player.player.player_id if player.player else player.protocol_id
-        if (
-            not is_grouping_preventing_dsp(player)
-            and player.provider.domain == "player_group"
-            and PlayerFeature.MULTI_DEVICE_DSP not in player.supported_features
-            and player.group_members
-        ):
-            child_player = self.mass.players.get_player_by_protocol(player.group_members[0])
-            assert child_player is not None
-            dsp_player_id = child_player.player_id
-        return dsp_player_id
+        return player.player.player_id if player.player else player.protocol_id
 
     def _is_dsp_active_for_queue(self, queue_id: str | None) -> bool:
         """

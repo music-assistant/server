@@ -73,7 +73,7 @@ def _controller(
     ctrl.mass = MagicMock()
     ctrl.mass.players.get_player.return_value.offline_by_power_control = False
     # the queue's player is not in a group
-    ctrl.mass.players._resolve_playback_owner = Mock(side_effect=lambda player: player)
+    ctrl.mass.players.get_playback_owner = Mock(side_effect=lambda player: player)
     ctrl.logger = MagicMock()
     return ctrl, load_mock, stop_mock
 
@@ -100,7 +100,7 @@ async def test_a_refused_start_lets_go_of_its_player_and_the_group_holding_it(
     ctrl, load_mock, stop_mock = _controller(error)
     players = _with_player_locks(ctrl, {QUEUE_ID: "group"})
     # the queue's player plays along with its group
-    ctrl.mass.players._resolve_playback_owner = Mock(  # type: ignore[method-assign]
+    ctrl.mass.players.get_playback_owner = Mock(  # type: ignore[method-assign]
         return_value=Mock()
     )
     end_session = ctrl._end_session = Mock()  # type: ignore[method-assign]

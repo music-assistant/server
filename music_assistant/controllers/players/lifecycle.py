@@ -1066,7 +1066,7 @@ class PlayerLifecycleMixin(_PlayerControllerBase):
         :param player: The player that is removed.
         """
         try:
-            if self._resolve_playback_owner(player) is player:
+            if self.get_playback_owner(player) is player:
                 if player.available_for_playback and player.playback_state != PlaybackState.IDLE:
                     await self._handle_cmd_stop(player.player_id)
                 return

@@ -81,7 +81,7 @@ class PlaybackMixin(_PlayerControllerBase):
         async with self._playback_owner_locks(player_id, hold_player=False):
             player = self._get_player_with_redirect(player_id)
             # the player can have joined a group while waiting for the lock
-            self.check_player_access(self._resolve_playback_owner(player).player_id)
+            self.check_player_access(self.get_playback_owner(player).player_id)
             # Redirect to queue controller if it is active (skip if already in queue command context)
             if active_queue := self.get_active_queue(player):
                 await self.mass.player_queues.stop(active_queue.queue_id)
@@ -110,7 +110,7 @@ class PlaybackMixin(_PlayerControllerBase):
         async with self._playback_owner_locks(player_id, hold_player=False):
             player = self._get_player_with_redirect(player_id)
             # the player can have joined a group while waiting for the lock
-            self.check_player_access(self._resolve_playback_owner(player).player_id)
+            self.check_player_access(self.get_playback_owner(player).player_id)
             if player.playback_state == PlaybackState.PLAYING:
                 self.logger.info(
                     "Ignore PLAY request to player %s: player is already playing",
@@ -188,7 +188,7 @@ class PlaybackMixin(_PlayerControllerBase):
         async with self._playback_owner_locks(player_id, hold_player=False):
             player = self._get_player_with_redirect(player_id)
             # the player can have joined a group while waiting for the lock
-            self.check_player_access(self._resolve_playback_owner(player).player_id)
+            self.check_player_access(self.get_playback_owner(player).player_id)
             await self._handle_cmd_resume(player.player_id, source, media)
 
     @api_command("players/cmd/seek", required_scope=Scope.PLAYERS_CONTROL)
@@ -454,7 +454,7 @@ class PlaybackMixin(_PlayerControllerBase):
             return
         player = self.get_player(player_id, True)
         assert player is not None  # for type checking
-        owner = self._resolve_playback_owner(player)
+        owner = self.get_playback_owner(player)
         if (
             owner is not player
             and owner.type == PlayerType.GROUP
@@ -656,7 +656,7 @@ class PlaybackMixin(_PlayerControllerBase):
         """
         if self._play_media_overrides_group(player.player_id):
             return player
-        return self._resolve_playback_owner(player)
+        return self.get_playback_owner(player)
 
     async def _release_player_for_play_media(self, player: Player) -> None:
         """
@@ -1172,7 +1172,7 @@ class PlaybackMixin(_PlayerControllerBase):
                 player.playback_state == PlaybackState.PAUSED
                 and not player.fake_pause_ending
                 # a player that joined a group since plays what that plays
-                and self._resolve_playback_owner(player) is player
+                and self.get_playback_owner(player) is player
             )
             player.set_fake_paused(False)
             if still_paused:

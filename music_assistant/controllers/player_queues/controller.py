@@ -3026,7 +3026,7 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
         """
         if (player := self.mass.players.get_player(queue_id)) is None:
             return queue_id, option
-        owner = self.mass.players._resolve_playback_owner(player)
+        owner = self.mass.players.get_playback_owner(player)
         if owner is player or self.get(owner.player_id) is None:
             return queue_id, option
         if option is None and radio_mode:
@@ -3177,7 +3177,7 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
         """
         queue_id = queue_data.queue.queue_id
         player = self.mass.players.get_player(queue_id)
-        if player is None or self.mass.players._resolve_playback_owner(player) is player:
+        if player is None or self.mass.players.get_playback_owner(player) is player:
             await self.stop(queue_id)
             return
         # the player still plays the stream of its group or sync leader, which a stop

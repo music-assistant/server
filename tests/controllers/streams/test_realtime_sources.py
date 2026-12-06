@@ -252,7 +252,7 @@ async def test_ready_threshold_ladder(
 
     buffer = await AudioBuffer.get_buffer(mass, streamdetails, reason="test")
 
-    assert buffer._ready_threshold == expected_threshold
+    assert buffer._ready_at_chunk == expected_threshold
     await asyncio.gather(*scheduled_tasks)
     await buffer.clear()
 
