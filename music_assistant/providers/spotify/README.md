@@ -8,6 +8,8 @@ flow, stored per instance):
   `librespot --single-track` process per item, yielding the original Ogg Vorbis stream
   (passthrough). Simple, but relies on reverse-engineered internals that Spotify is
   phasing out: only accounts that used such an engine in the past year can still play on it.
+  When Spotify refuses the audio key of three different items in a row, with none playing in
+  between, the provider unloads with an error asking the user to reconfigure and choose Soloist.
 - **`backends/soloist.py`** — Spotify Soloist, Spotify's official headless client. One
   `soloist --single-track` run per item, rendering into a private PulseAudio capture
   sink (`music_assistant/helpers/pulse_capture.py`) whose FIFO is read back slightly

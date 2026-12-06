@@ -172,6 +172,7 @@
     "playback_auth_failed": "Approving playback didn't work. Please try again.",
     "playback_account_mismatch": "Playback was approved with a different Spotify account than the one you signed in with. Use the same account for both, so your music library and the audio come from the same place.",
     "librespot_unavailable": "Music Assistant has no Spotify playback support for this system, so Spotify audio cannot be played here.",
+    "librespot_account_refused": "Spotify no longer lets this account play through librespot. Reconfigure Spotify and choose Spotify Soloist as the playback engine.",
     "soloist_consent_required": "Spotify Soloist can only be used after you allow the download. Select Spotify Soloist again to review that step, or choose librespot (deprecated) instead.",
     "soloist_unsupported_platform": "Spotify Soloist is not available for this system. Choose librespot (deprecated) instead.",
     "soloist_api_key_invalid": "This does not look like a complete API key. Copy the entire key from the Spotify page and paste it again.",
