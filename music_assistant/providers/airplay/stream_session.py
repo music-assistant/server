@@ -1347,7 +1347,12 @@ class AirPlayStreamSession:
                         continue
                     player = tasks[task]
                     failed.append(player)
-                    follows_a_leader = player.owner is player and player.synced_to is not None
+                    # the HomePod that carries a stereo pair is a speaker of its set too
+                    follows_a_leader = (
+                        player.owner is player
+                        and not player.speakers
+                        and player.synced_to is not None
+                    )
                     everyone_failed = len(failed) == len(members)
                     if not follows_a_leader or everyone_failed:
                         raise err

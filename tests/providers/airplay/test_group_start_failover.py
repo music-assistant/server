@@ -20,6 +20,7 @@ def _speaker(protocol_id: str, leader_of: list[str] | None = None) -> MagicMock:
     player.protocol_id = protocol_id
     player.display_name = protocol_id
     player.owner = player
+    player.speakers = []
     player.group_members = leader_of or []
     player.synced_to = None if leader_of else "leader"
     return player
@@ -131,6 +132,18 @@ async def test_a_failing_speaker_of_a_set_fails_the_start() -> None:
     session = _session([left, right])
     with pytest.raises(TimeoutError, match="right did not connect"):
         await session._run_start_step("connect to its device", _failing_for({"right"}))
+
+
+async def test_a_failing_stereo_pair_synced_to_a_leader_fails_the_start() -> None:
+    """The HomePod that carries a pair is never left out: its pair would play on one speaker."""
+    leader = _speaker("leader", leader_of=["leader", "pair"])
+    pair = _speaker("pair")
+    second_homepod = _set_speaker("second_homepod")
+    second_homepod.owner = pair
+    pair.speakers = [second_homepod]
+    session = _session([leader, pair, second_homepod])
+    with pytest.raises(TimeoutError, match="pair did not connect"):
+        await session._run_start_step("connect to its device", _failing_for({"pair"}))
 
 
 async def test_every_member_failing_fails_the_start() -> None:

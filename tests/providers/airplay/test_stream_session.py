@@ -635,6 +635,7 @@ async def test_a_member_that_fails_to_connect_is_left_out_and_the_rest_start() -
     leader.sync_offset_ms = 0
     second_player = MagicMock(protocol_id="second", protocol=StreamingProtocol.RAOP)
     second_player.owner = second_player
+    second_player.speakers = []
     second_player.synced_to = "leader"
     second_player.group_members = []
     second_player.sync_offset_ms = 0
