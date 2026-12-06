@@ -3,18 +3,27 @@
 from __future__ import annotations
 
 import asyncio
+from collections import Counter
 from collections.abc import AsyncGenerator, Coroutine
+from types import SimpleNamespace
 from typing import Any, cast
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, call
 
 import pytest
 from music_assistant_models.enums import ContentType, MediaType, ProviderType
+from music_assistant_models.errors import QueueEmpty
 from music_assistant_models.media_items import AudioFormat
 from music_assistant_models.streamdetails import StreamDetails
 
 import music_assistant.controllers.streams.audio as audio_mod
 from music_assistant.controllers.streams.audio import StreamsAudio
 from music_assistant.models.music_provider import MusicProvider
+from tests.controllers.streams.transition_rig import (
+    STANDARD_CROSSFADE_DURATION,
+    TEST_PCM_FORMAT,
+    flow_queue_item,
+    two_track_flow_audio,
+)
 
 PCM_FORMAT = AudioFormat(
     content_type=ContentType.PCM_S16LE,
@@ -25,6 +34,10 @@ PCM_FORMAT = AudioFormat(
 )
 # one second of audio per chunk
 CHUNK = b"\x00" * PCM_FORMAT.pcm_sample_size
+# the tracks of the flow stream tests, and the byte all audio of each track consists of
+FLOW_TRACK_SECONDS = 40
+FIRST_TRACK_BYTE = 0x11
+SECOND_TRACK_BYTE = 0x22
 
 
 @pytest.fixture
@@ -47,12 +60,45 @@ def audio(monkeypatch: pytest.MonkeyPatch) -> tuple[StreamsAudio, MagicMock]:
 
     controller = StreamsAudio(MagicMock())
     mass = cast("MagicMock", controller.mass)
-    mass.create_task.side_effect = lambda coro, *_a, **_kw: asyncio.ensure_future(
-        cast("Coroutine[Any, Any, Any]", coro)
-    )
     mass.streams.audio_analysis.get_audio_analysis = AsyncMock(return_value=None)
     mass.config.get_player_config = AsyncMock(return_value=MagicMock())
     mass.player_queues.queue_data_or_none.return_value = None
+    return controller, _reporting_provider(mass)
+
+
+@pytest.fixture
+def crossfading_flow(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
+    """Build a queue of two tracks that its flow stream plays with a standard crossfade."""
+    delivered: Counter[str] = Counter()
+    first = _flow_track("item-1", FIRST_TRACK_BYTE, delivered)
+    second = _flow_track("item-2", SECOND_TRACK_BYTE, delivered)
+    audio, queue, mass = two_track_flow_audio(
+        monkeypatch, next_item=second, load_next=[second, QueueEmpty]
+    )
+    mass.streams.audio_analysis.get_audio_analysis = AsyncMock(return_value=None)
+    mass.player_queues.queue_data_or_none.return_value = None
+
+    async def _prepared_buffer(queue_item: SimpleNamespace, **_kwargs: Any) -> Any:
+        return queue_item.streamdetails.buffer
+
+    # both tracks had their audio prepared before the flow stream asks for it
+    monkeypatch.setattr(audio, "get_audio_buffer", _prepared_buffer)
+    return SimpleNamespace(
+        audio=audio,
+        queue=queue,
+        mass=mass,
+        first=first,
+        second=second,
+        delivered=delivered,
+        provider=_reporting_provider(mass),
+    )
+
+
+def _reporting_provider(mass: MagicMock) -> MagicMock:
+    """Give the server the music provider of the test items, which receives their reports."""
+    mass.create_task.side_effect = lambda coro, *_a, **_kw: asyncio.ensure_future(
+        cast("Coroutine[Any, Any, Any]", coro)
+    )
     provider = MagicMock()
     provider.type = ProviderType.MUSIC
     provider.instance_id = "test_provider"
@@ -61,7 +107,7 @@ def audio(monkeypatch: pytest.MonkeyPatch) -> tuple[StreamsAudio, MagicMock]:
     type(provider).on_stream_started = AsyncMock()
     provider.on_streamed = AsyncMock()
     mass.get_provider.return_value = provider
-    return controller, provider
+    return provider
 
 
 def _make_queue_item() -> MagicMock:
@@ -89,6 +135,58 @@ async def _stream(controller: StreamsAudio, queue_item: MagicMock, take: int | N
             await stream.aclose()
             break
     # the reports are scheduled as tasks
+    await asyncio.sleep(0)
+
+
+def _flow_track(item_id: str, marker: int, delivered: Counter[str]) -> SimpleNamespace:
+    """
+    Build a track of a flow stream, served from the buffer prepared for it.
+
+    :param item_id: Id of the queue item, also used for its track.
+    :param marker: The byte all audio of the track consists of.
+    :param delivered: Counts the seconds of audio the buffer of each item delivered.
+    """
+    queue_item = flow_queue_item(item_id, item_id, duration=FLOW_TRACK_SECONDS)
+    audio_buffer = queue_item.streamdetails.buffer
+    one_second = bytes([marker]) * TEST_PCM_FORMAT.pcm_sample_size
+
+    async def _get_stream(*, seek_position_ms: int = 0, **_kwargs: Any) -> AsyncGenerator[bytes]:
+        for _ in range(FLOW_TRACK_SECONDS - seek_position_ms // 1000):
+            delivered[item_id] += 1
+            yield one_second
+            await asyncio.sleep(0)
+
+    audio_buffer.get_stream = _get_stream
+    queue_item.streamdetails = StreamDetails(
+        provider="test_provider",
+        item_id=item_id,
+        audio_format=TEST_PCM_FORMAT,
+        media_type=MediaType.TRACK,
+        duration=FLOW_TRACK_SECONDS,
+    )
+    queue_item.streamdetails.buffer = audio_buffer
+    return queue_item
+
+
+def _flow_stream(flow: SimpleNamespace, start_item: SimpleNamespace) -> AsyncGenerator[bytes]:
+    """Open the flow stream of the queue, starting at the given track."""
+    return cast(
+        "AsyncGenerator[bytes]",
+        flow.audio.get_queue_flow_stream(
+            flow.queue, start_item, TEST_PCM_FORMAT, session_id="session-1"
+        ),
+    )
+
+
+async def _play(stream: AsyncGenerator[bytes], seconds: int | None = None) -> None:
+    """Play a flow stream as a player does: to its end, or for the given seconds."""
+    played = 0
+    async for chunk in stream:
+        played += len(chunk)
+        await asyncio.sleep(0)
+        if seconds is not None and played >= seconds * TEST_PCM_FORMAT.pcm_sample_size:
+            return
+    # the end reports are scheduled as tasks
     await asyncio.sleep(0)
 
 
@@ -201,3 +299,69 @@ async def test_plugin_provider_items_are_not_reported(
 
     provider.on_stream_started.assert_not_awaited()
     provider.on_streamed.assert_not_awaited()
+
+
+@pytest.mark.parametrize("plays_to_its_end", [True, False], ids=["played", "stopped"])
+async def test_a_track_read_ahead_for_a_crossfade_reports_its_start_as_it_plays(
+    crossfading_flow: SimpleNamespace, plays_to_its_end: bool
+) -> None:
+    """The track a flow stream fades into starts by its first audio, not when it is read ahead."""
+    flow = crossfading_flow
+    started, streamed = flow.provider.on_stream_started, flow.provider.on_streamed
+    stream = _flow_stream(flow, flow.first)
+
+    # the fade-in of the second track is read while the first track plays
+    await _play(stream, seconds=24)
+    assert flow.delivered["item-2"] >= STANDARD_CROSSFADE_DURATION
+    assert started.call_args_list == [call(flow.first.streamdetails)]
+
+    # the start of the second track goes out by the time its first audio does
+    async for chunk in stream:
+        if chunk[0] == SECOND_TRACK_BYTE:
+            break
+    assert started.call_args_list == [
+        call(flow.first.streamdetails),
+        call(flow.second.streamdetails),
+    ]
+
+    if plays_to_its_end:
+        await _play(stream)
+    else:
+        # a playback that started is owed its end, however short it was
+        await stream.aclose()
+        await asyncio.sleep(0)
+    assert started.call_count == 2
+    assert streamed.call_args_list == [
+        call(flow.first.streamdetails),
+        call(flow.second.streamdetails),
+    ]
+
+
+async def test_a_track_read_ahead_for_a_crossfade_is_not_reported_when_the_flow_stops_first(
+    crossfading_flow: SimpleNamespace,
+) -> None:
+    """A flow stream that stops before the fade reports nothing of the track it read ahead."""
+    flow = crossfading_flow
+    started, streamed = flow.provider.on_stream_started, flow.provider.on_streamed
+    stream = _flow_stream(flow, flow.first)
+    await _play(stream, seconds=24)
+    assert flow.delivered["item-2"] >= STANDARD_CROSSFADE_DURATION
+
+    await stream.aclose()
+    await asyncio.sleep(0)
+
+    assert started.call_args_list == [call(flow.first.streamdetails)]
+    assert streamed.call_args_list == [call(flow.first.streamdetails)]
+
+    # a skip to the second track plays it after all: one playback that starts and ends once
+    flow.mass.player_queues.load_next_queue_item.side_effect = QueueEmpty
+    await _play(_flow_stream(flow, flow.second))
+
+    assert started.call_args_list == [
+        call(flow.first.streamdetails),
+        call(flow.second.streamdetails),
+    ]
+    assert streamed.call_args_list == [
+        call(flow.first.streamdetails),
+        call(flow.second.streamdetails),
+    ]
