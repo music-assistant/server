@@ -7,7 +7,11 @@ from dataclasses import dataclass
 from typing import TypedDict
 
 from music_assistant.providers.music_quiz.answer_types.base import QuizAnswerOutcome
-from music_assistant.providers.music_quiz.models import MusicQuizPlayer
+from music_assistant.providers.music_quiz.models import (
+    MusicQuizFastestAnswer,
+    MusicQuizPlayer,
+    MusicQuizRoundResult,
+)
 
 MIN_STREAK_AWARD = 2
 
@@ -19,13 +23,6 @@ class MusicQuizPlayerStats(TypedDict):
     rounds_correct: int
     fastest_seconds: float | None
     longest_streak: int
-
-
-class MusicQuizFastestAnswer(TypedDict):
-    """The quickest correct answer of a round."""
-
-    name: str
-    seconds: float
 
 
 class MusicQuizAward(TypedDict):
@@ -110,6 +107,22 @@ def round_fastest(
         return None
     player, outcome = min(correct, key=lambda item: item[1].seconds)
     return {"name": player.name, "seconds": outcome.seconds}
+
+
+def round_result(
+    players: Sequence[MusicQuizPlayer],
+    outcomes: Mapping[str, QuizAnswerOutcome],
+) -> MusicQuizRoundResult:
+    """
+    Return how many of a revealed round's players answered correctly.
+
+    :param players: Players taking part in the round.
+    :param outcomes: The round's main-answer outcomes keyed by player_id.
+    """
+    correct = sum(
+        1 for player in players if (outcome := outcomes.get(player.player_id)) and outcome.correct
+    )
+    return {"correct": correct, "total": len(players)}
 
 
 def _player_stats(
