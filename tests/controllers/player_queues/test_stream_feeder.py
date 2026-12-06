@@ -584,42 +584,16 @@ async def test_prepare_next_defers_while_the_streamed_item_holds_the_only_source
     mass.streams.audio.get_audio_buffer.assert_not_awaited()
 
 
-async def test_a_deferred_preload_hints_the_slot_holder_at_its_next_item() -> None:
-    """The source holding the only slot hears which item follows, to line it up itself."""
-    controller, next_item, mass = _controller_with_next_item()
-    next_item.streamdetails = SimpleNamespace(buffer=None, provider="limited--1")
-    playing = MagicMock()
-    playing.eof = False
-    streamed = _streamed_item(controller)
-    streamed.streamdetails = SimpleNamespace(
-        provider="limited--1", buffer=playing, is_realtime=True
-    )
-    cast("Any", controller.get("queue-1")).current_item = SimpleNamespace(streamdetails=None)
-    provider = MagicMock(spec=MusicProvider)
-    provider.max_concurrent_streams = 1
-    provider.has_available_stream_slot = False
-    mass.get_provider = MagicMock(return_value=provider)
-    mass.streams.audio.get_audio_buffer = AsyncMock()
-
-    controller.prepare_next_audio_buffer("queue-1", "current")
-    await mass.create_task.call_args.args[0]
-
-    provider.hint_next_item.assert_awaited_once_with(
-        streamed.streamdetails, next_item.streamdetails
-    )
-    mass.streams.audio.get_audio_buffer.assert_not_awaited()
-
-
 def _controller_with_a_capturing_item(
-    *, eof: bool = False, max_streams: int = 1, next_provider: str = "limited--1"
-) -> tuple[PlayerQueuesController, SimpleNamespace, MagicMock, MagicMock]:
+    *, eof: bool, max_streams: int, next_provider: str
+) -> tuple[PlayerQueuesController, MagicMock]:
     """
     Build a bare controller whose streamed item has a realtime source that holds a slot.
 
     :param eof: Whether that source has delivered all of its audio.
     :param max_streams: How many source streams its provider allows.
     :param next_provider: The provider instance the next item streams from.
-    :return: The controller, the next item, the mass stand-in and the provider.
+    :return: The controller and the mass stand-in.
     """
     controller, next_item, mass = _controller_with_next_item()
     next_item.streamdetails = SimpleNamespace(buffer=None, provider=next_provider)
@@ -633,27 +607,7 @@ def _controller_with_a_capturing_item(
     provider.has_available_stream_slot = max_streams > 1
     mass.get_provider = MagicMock(return_value=provider)
     mass.streams.audio.get_audio_buffer = AsyncMock()
-    return controller, next_item, mass, provider
-
-
-async def test_a_hint_lines_the_next_item_up_on_the_slot_holder_without_preparing_it() -> None:
-    """A source that nears its end hears which item follows, and nothing is prepared for it."""
-    controller, next_item, mass, provider = _controller_with_a_capturing_item()
-
-    assert controller.hint_next_item("queue-1", "current") is mass.create_task.return_value
-    await mass.create_task.call_args.args[0]
-
-    provider.hint_next_item.assert_awaited_once_with(
-        _streamed_item(controller).streamdetails, next_item.streamdetails
-    )
-    mass.streams.audio.get_audio_buffer.assert_not_awaited()
-    # a later hint replaces one still being handed over, and leaves the preparation alone
-    assert mass.create_task.call_args.kwargs == {
-        "task_id": "hint_next_item_queue-1",
-        "task_name": "hint_next_item_queue-1",
-        "abort_existing": True,
-    }
-    assert controller._queue_data["queue-1"].next_item_id_preparing is None
+    return controller, mass
 
 
 @pytest.mark.parametrize(
@@ -661,34 +615,18 @@ async def test_a_hint_lines_the_next_item_up_on_the_slot_holder_without_preparin
     [(True, 1, "limited--1"), (False, 3, "limited--1"), (False, 1, "other--1")],
     ids=["source_done", "more_slots", "other_provider"],
 )
-async def test_a_hint_neither_reaches_nor_prepares_a_source_that_can_not_take_it(
+async def test_prepare_next_only_defers_for_the_only_slot_of_its_provider(
     eof: bool, max_streams: int, next_provider: str
 ) -> None:
-    """Only a realtime source on its provider's only slot takes a hint, and a hint prepares nothing."""
-    controller, _next_item, mass, provider = _controller_with_a_capturing_item(
+    """A preload only waits for a realtime source that still holds the only slot it needs."""
+    controller, mass = _controller_with_a_capturing_item(
         eof=eof, max_streams=max_streams, next_provider=next_provider
     )
 
-    controller.hint_next_item("queue-1", "current")
+    controller.prepare_next_audio_buffer("queue-1", "current")
     await mass.create_task.call_args.args[0]
 
-    provider.hint_next_item.assert_not_awaited()
-    mass.streams.audio.get_audio_buffer.assert_not_awaited()
-
-
-async def test_a_hint_once_the_playback_ended_reaches_nobody() -> None:
-    """A queue that stopped while the next item loaded hints nothing."""
-    controller, next_item, mass, provider = _controller_with_a_capturing_item()
-
-    async def _stop_meanwhile(*_args: object) -> SimpleNamespace:
-        controller._queue_data["queue-1"].session_id = None
-        return next_item
-
-    controller.load_next_queue_item = _stop_meanwhile  # type: ignore[method-assign, assignment]
-    controller.hint_next_item("queue-1", "current")
-    await mass.create_task.call_args.args[0]
-
-    provider.hint_next_item.assert_not_awaited()
+    mass.streams.audio.get_audio_buffer.assert_awaited_once()
 
 
 async def test_prepare_next_only_defers_for_a_realtime_source() -> None:

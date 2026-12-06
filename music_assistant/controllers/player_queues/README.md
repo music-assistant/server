@@ -62,8 +62,7 @@ and the targets for playback, and coordinates with several sibling controllers:
   and pre-loading items, and provides the audio-buffer primitive. It also drives next-track buffer
   warming: near the end of the item being streamed, or once a realtime source has delivered all
   of its audio, it calls back into the queue controller to prepare the audio buffer of the item
-  that follows the streamed one. Once a realtime source nears the end of its item, it has the
-  queue controller hint the item that follows to that source, which can play it on gaplessly.
+  that follows the streamed one.
 - **Config Controller (`mass.config`)** — supplies this controller's own core config values
   (default enqueue options and selection modes), read back at enqueue time.
 - **Cache Controller (`mass.cache`)** — persists and restores each queue's `PlayerQueueData` (its

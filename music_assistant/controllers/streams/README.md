@@ -149,10 +149,7 @@ Supporting modules in `helpers/`:
 3. Analysis (loudness, smart fades) reads the same buffer in parallel, at lower priority
 4. Player requests stream -> get_queue_item_stream() calls buffer.get_stream()
 5. prepare_next_audio_buffer() pre-fills the item after the streamed one: 60s before the end of
-   its stream, or for a realtime source once its audio has fully arrived. A realtime source
-   that holds its provider's only slot is ahead of the player and can only line up the next
-   item while it still delivers this one, so hint_next_item() hints it that item once the
-   source itself is 60s from the end, and again when another item comes to follow
+   its stream, or for a realtime source once its audio has fully arrived
 6. The queue's release_unneeded_audio() gives up every buffer that left its scope and that
    nothing reads
 ```
