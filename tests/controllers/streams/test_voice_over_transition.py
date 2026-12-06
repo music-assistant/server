@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncGenerator
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import MagicMock
@@ -13,89 +12,26 @@ from music_assistant_models.errors import QueueEmpty
 from music_assistant_models.streamdetails import TailOverlap
 
 from music_assistant.controllers.streams import audio as audio_module
-from music_assistant.controllers.streams.audio import StreamsAudio
 from music_assistant.controllers.streams.constants import MIN_VOICE_OVER_DURATION, VOICE_OVER_RAMP
-from music_assistant.controllers.streams.smart_fades.fades import VoiceOverFade
-from tests.controllers.streams.test_crossfade_transition import (
-    STANDARD_CROSSFADE_DURATION,
+from tests.controllers.streams.transition_rig import (
+    CLIP_SECONDS,
+    OVERLAP,
+    SAMPLE_SIZE,
     TEST_PCM_FORMAT,
-    _flow_audio,
-    _queue_item,
+    TRACK_SECONDS,
+    _clip,
+    _drain,
     _reported,
+    _track,
+    _voice_over_audio,
 )
 
 if TYPE_CHECKING:
+    from collections.abc import AsyncGenerator
+
     import pytest
 
-SAMPLE_SIZE = TEST_PCM_FORMAT.pcm_sample_size
-OVERLAP = 3.0
-CLIP_SECONDS = 10
-TRACK_SECONDS = 40
-
-
-def _clip(next_queue_item_id: str = "item-2") -> SimpleNamespace:
-    """Build a DJ clip that declares a voice over into the given queue item."""
-    clip = _queue_item("item-1", "Clip", duration=CLIP_SECONDS)
-    clip.media_type = MediaType.SOUND_EFFECT
-    clip.streamdetails.tail_overlap = TailOverlap(
-        duration=OVERLAP, next_queue_item_id=next_queue_item_id
-    )
-    return clip
-
-
-def _track(item_id: str, name: str) -> SimpleNamespace:
-    """Build a track without a declared overlap."""
-    track = _queue_item(item_id, name)
-    track.streamdetails.tail_overlap = None
-    return track
-
-
-def _voice_over_audio(
-    monkeypatch: pytest.MonkeyPatch,
-    *,
-    next_item: SimpleNamespace,
-    load_next: Any,
-    crossfade_mode: CrossfadeMode = CrossfadeMode.STANDARD_CROSSFADE,
-) -> tuple[StreamsAudio, SimpleNamespace, MagicMock]:
-    """Build a flow StreamsAudio that renders a voice over with a real VoiceOverFade timing."""
-    audio, queue, mass = _flow_audio(
-        monkeypatch, next_item=next_item, load_next=load_next, crossfade_mode=crossfade_mode
-    )
-    # the real rule decides whether the declared overlap applies
-    del audio.crossfade_allowed
-
-    async def _build(**kwargs: Any) -> object:
-        if kwargs["mode"] == CrossfadeMode.VOICE_OVER:
-            fade = VoiceOverFade(logger=audio.logger)
-            fade.build(len(kwargs["fade_out_data"]), kwargs["fade_in_bytes_len"], TEST_PCM_FORMAT)
-            return fade
-        return SimpleNamespace(
-            timing_info=SimpleNamespace(
-                fadein_trimmed_duration=0.0,
-                crossfade_duration=float(STANDARD_CROSSFADE_DURATION),
-                pre_crossfade_duration=0.0,
-            )
-        )
-
-    build = cast("Any", audio.smart_fades_mixer.build)
-    build.side_effect = _build
-
-    async def _mix(
-        smart_fade: Any,
-        *,
-        fade_in_part: AsyncGenerator[bytes],
-        fade_out_part: bytes,
-        **_kwargs: object,
-    ) -> AsyncGenerator[bytes]:
-        # a stand-in that keeps the real output length: the overlapped part of the
-        # outgoing tail is summed into the incoming audio, everything else concatenates
-        overlap = int(smart_fade.timing_info.crossfade_duration * SAMPLE_SIZE)
-        yield fade_out_part[: len(fade_out_part) - overlap]
-        async for fade_in_chunk in fade_in_part:
-            yield fade_in_chunk
-
-    monkeypatch.setattr(audio.smart_fades_mixer, "mix", _mix)
-    return audio, queue, mass
+    from music_assistant.controllers.streams.audio import StreamsAudio
 
 
 def _install_item_streams(monkeypatch: pytest.MonkeyPatch, audio: StreamsAudio) -> None:
@@ -111,15 +47,6 @@ def _install_item_streams(monkeypatch: pytest.MonkeyPatch, audio: StreamsAudio) 
             await asyncio.sleep(0)
 
     monkeypatch.setattr(audio, "get_queue_item_stream", _item_stream)
-
-
-async def _drain(stream: AsyncGenerator[bytes]) -> bytes:
-    """Collect a flow stream, giving the loop a turn after every chunk."""
-    output = bytearray()
-    async for chunk in stream:
-        output.extend(chunk)
-        await asyncio.sleep(0)
-    return bytes(output)
 
 
 def _flow(audio: StreamsAudio, queue: SimpleNamespace, start: SimpleNamespace) -> Any:

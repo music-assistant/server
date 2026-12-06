@@ -17,97 +17,32 @@ from music_assistant.controllers.streams.audio import CrossfadeHandover, Streams
 from music_assistant.controllers.streams.constants import MIN_VOICE_OVER_DURATION, VOICE_OVER_RAMP
 from music_assistant.models.music_provider import ProviderStreamLimitError
 from tests.controllers.streams.route_rig import _FfmpegArgsCaptured, _single_item_handler
-from tests.controllers.streams.test_crossfade_transition import (
-    STANDARD_CROSSFADE_DURATION,
-    TEST_PCM_FORMAT,
-    _reported,
-)
-from tests.controllers.streams.test_voice_over_transition import (
+from tests.controllers.streams.transition_rig import (
+    CLIP_MARKER,
     CLIP_SECONDS,
+    FRAME_SIZE,
     OVERLAP,
     SAMPLE_SIZE,
+    TEST_PCM_FORMAT,
+    TRACK_MARKER,
     TRACK_SECONDS,
     _clip,
+    _declared_track,
     _drain,
+    _install_item_streams,
+    _item_audio,
+    _reported,
+    _request,
     _track,
-    _voice_over_audio,
 )
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
 
-CLIP_MARKER = 0x10
-TRACK_MARKER = 0x40
-FRAME_SIZE = TEST_PCM_FORMAT.bit_depth // 8 * TEST_PCM_FORMAT.channels
 NO_STREAM_SLOT = ProviderStreamLimitError(
     cast("Any", SimpleNamespace(name="Provider", instance_id="p--1", max_concurrent_streams=1)),
     5.0,
 )
-
-
-def _item_audio(
-    monkeypatch: pytest.MonkeyPatch, *, next_item: SimpleNamespace, load_next: Any
-) -> tuple[StreamsAudio, MagicMock]:
-    """Build a StreamsAudio that renders a voice over with a real VoiceOverFade timing."""
-    audio, _queue, mass = _voice_over_audio(monkeypatch, next_item=next_item, load_next=load_next)
-    # every item streams in the shared test format, whatever the player
-    audio.select_pcm_format = AsyncMock(return_value=TEST_PCM_FORMAT)  # type: ignore[method-assign]
-    mass.player_queues.index_by_id.return_value = 1
-    return audio, mass
-
-
-def _install_item_streams(
-    monkeypatch: pytest.MonkeyPatch, audio: StreamsAudio
-) -> list[tuple[str, float]]:
-    """
-    Serve each item from the requested position to the end of its duration.
-
-    Returns every stream opened, as the item and the position it was opened at.
-    """
-    opened: list[tuple[str, float]] = []
-
-    async def _item_stream(
-        queue_item: SimpleNamespace,
-        *_args: object,
-        seek_position: float = 0.0,
-        **_kwargs: object,
-    ) -> AsyncGenerator[bytes]:
-        opened.append((queue_item.queue_item_id, seek_position))
-        marker = CLIP_MARKER if queue_item.queue_item_id == "item-1" else TRACK_MARKER
-        remaining = int((queue_item.streamdetails.duration - seek_position) * SAMPLE_SIZE)
-        remaining = remaining // FRAME_SIZE * FRAME_SIZE
-        while remaining > 0:
-            size = min(SAMPLE_SIZE, remaining)
-            remaining -= size
-            yield bytes([marker]) * size
-            await asyncio.sleep(0)
-
-    monkeypatch.setattr(audio, "get_queue_item_stream", _item_stream)
-    return opened
-
-
-def _request(
-    audio: StreamsAudio,
-    queue_item: SimpleNamespace,
-    crossfade_mode: CrossfadeMode,
-    session_id: str = "session-1",
-) -> AsyncGenerator[bytes]:
-    """Open the item's own stream, as the player's request for its url does."""
-    return audio.get_queue_item_stream_with_smartfade(
-        cast("Any", SimpleNamespace(protocol_id="player-1", name="Player")),
-        cast("Any", queue_item),
-        TEST_PCM_FORMAT,
-        crossfade_mode=crossfade_mode,
-        standard_crossfade_duration=STANDARD_CROSSFADE_DURATION,
-        session_id=session_id,
-    )
-
-
-def _declared_track() -> SimpleNamespace:
-    """Build the track the clip's overlap was planned against."""
-    track = _track("item-2", "Track")
-    track.streamdetails.duration = TRACK_SECONDS
-    return track
 
 
 async def test_clip_plays_over_the_start_of_the_track_through_two_requests(

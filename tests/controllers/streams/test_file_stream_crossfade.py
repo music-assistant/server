@@ -55,13 +55,13 @@ from tests.controllers.streams.route_rig import (
     passthrough_encoding,
     pcm_samples,
 )
-from tests.controllers.streams.test_crossfade_transition import (
+from tests.controllers.streams.transition_rig import (
     STANDARD_CROSSFADE_DURATION,
     TEST_PCM_FORMAT,
-    _queue_item,
+    _flow_item,
+    _item_audio,
     _reported,
 )
-from tests.controllers.streams.test_item_voice_over import _item_audio
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Callable, Iterator
@@ -1827,7 +1827,7 @@ async def test_a_pass_from_a_position_takes_no_fade_and_stores_no_duration(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A stream that goes on mid-item leaves the fade into the item, and its length, alone."""
-    track = _queue_item("item-1", "Track", duration=40)
+    track = _flow_item("item-1", "Track", duration=40)
     audio, mass = _item_audio(monkeypatch, next_item=track, load_next=[QueueEmpty])
     opened: list[dict[str, Any]] = []
 
@@ -1884,8 +1884,8 @@ async def test_the_held_tail_is_cut_at_exactly_the_fade_window(
 ) -> None:
     """Where a fade starts does not depend on the pieces the audio of a track comes in."""
     second = TEST_PCM_FORMAT.pcm_sample_size
-    track = _queue_item("item-1", "Track", duration=20)
-    following = _queue_item("item-2", "Following")
+    track = _flow_item("item-1", "Track", duration=20)
+    following = _flow_item("item-2", "Following")
     audio, _mass = _item_audio(monkeypatch, next_item=following, load_next=[following])
     # a track of 20.4 seconds
     audio_bytes = bytes(range(256)) * (round(20.4 * second) // 256)

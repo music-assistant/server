@@ -18,34 +18,26 @@ from tests.controllers.streams.route_rig import (
     decoded_crossfade_pair_rig,
     passthrough_encoding,
 )
-from tests.controllers.streams.test_crossfade_same_album import (
+from tests.controllers.streams.transition_rig import (
+    CLIP_MARKER,
+    CLIP_SECONDS,
     OTHER_PROVIDER_ALBUM,
     PROVIDER_ALBUM,
-    _queue_item,
-)
-from tests.controllers.streams.test_crossfade_transition import (
+    SAMPLE_SIZE,
     STANDARD_CROSSFADE_DURATION,
     TEST_PCM_FORMAT,
-    _flow_audio,
-    _install_counting_mix,
-)
-from tests.controllers.streams.test_crossfade_transition import (
-    _install_item_streams as _install_flow_item_streams,
-)
-from tests.controllers.streams.test_crossfade_transition import _queue_item as _flow_item
-from tests.controllers.streams.test_item_voice_over import (
-    CLIP_MARKER,
-    _declared_track,
-    _install_item_streams,
-    _item_audio,
-    _request,
-)
-from tests.controllers.streams.test_voice_over_transition import (
-    CLIP_SECONDS,
-    SAMPLE_SIZE,
     TRACK_SECONDS,
     _clip,
+    _declared_track,
     _drain,
+    _flow_audio,
+    _flow_item,
+    _install_counting_mix,
+    _install_flow_item_streams,
+    _install_item_streams,
+    _item_audio,
+    _queue_item,
+    _request,
     _track,
 )
 
