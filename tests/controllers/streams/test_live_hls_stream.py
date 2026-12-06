@@ -18,11 +18,13 @@ from music_assistant.controllers.streams.live_hls_stream import (
     LIVE_SEGMENT_SECONDS,
     LiveHlsStream,
 )
-from music_assistant.helpers.ffmpeg import check_ffmpeg_version, get_ffmpeg_stream
+from music_assistant.helpers.ffmpeg import get_ffmpeg_stream
 from tests.controllers.streams.route_rig import FLAC_16, PCM_16, always_connected, make_simple_tone
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
+
+pytestmark = pytest.mark.usefixtures("ffmpeg_version_checked")
 
 LOGGER = logging.getLogger("test.live_hls")
 # the encodes made for these tests, by their length
@@ -126,12 +128,6 @@ def _reference_playlist(durations: list[float], window: bool, ended: bool) -> st
     if ended:
         lines.append("#EXT-X-ENDLIST")
     return "\n".join(lines) + "\n"
-
-
-@pytest.fixture(autouse=True)
-async def _ffmpeg() -> None:
-    """Check ffmpeg before an encode is started."""
-    await check_ffmpeg_version()
 
 
 async def test_the_first_playlist_lists_the_first_segment_once_it_is_cut() -> None:

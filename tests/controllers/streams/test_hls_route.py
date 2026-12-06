@@ -17,7 +17,6 @@ from music_assistant.controllers.streams import hls_stream
 from music_assistant.controllers.streams.controller import StreamsController
 from music_assistant.controllers.streams.hls_stream import HlsStream, encode_silence
 from music_assistant.controllers.streams.kept_streams import KeptStreamKey
-from music_assistant.helpers.ffmpeg import check_ffmpeg_version
 from music_assistant.models.player_protocol import Delivery, PlayableFormat
 from tests.controllers.streams.route_rig import (
     BASE_URL,
@@ -45,6 +44,8 @@ if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
 
     from music_assistant_models.queue_item import QueueItem
+
+pytestmark = pytest.mark.usefixtures("ffmpeg_version_checked")
 
 PLAYLIST_URL = f"{BASE_URL}/single/{SESSION_ID}/{QUEUE_ID}/{ITEM_ID}/{PLAYER_ID}.flac/index.m3u8"
 # seconds a Sonos speaker waits for a segment before it reports the stream as corrupt
@@ -189,12 +190,6 @@ def _hls_stream(rig: SingleItemRig) -> HlsStream:
     hls = rig.ctrl._hls_streams.get(PLAYER_ID, KeptStreamKey(SESSION_ID, QUEUE_ID, ITEM_ID, 0))
     assert isinstance(hls, HlsStream)
     return hls
-
-
-@pytest.fixture(autouse=True)
-async def _ffmpeg() -> None:
-    """Check ffmpeg before an encode is started."""
-    await check_ffmpeg_version()
 
 
 async def test_a_track_goes_out_as_hls_where_the_player_takes_its_codec_as_hls() -> None:

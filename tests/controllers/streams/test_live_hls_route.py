@@ -16,7 +16,6 @@ from music_assistant.controllers.streams.constants import PacingProfile
 from music_assistant.controllers.streams.controller import AudioSourceStream, StreamsController
 from music_assistant.controllers.streams.kept_streams import KeptStreamKey, KeptStreams
 from music_assistant.controllers.streams.live_hls_stream import LiveHlsStream
-from music_assistant.helpers.ffmpeg import check_ffmpeg_version
 from music_assistant.models.media_capabilities import AudioSourceMixin, AudioSourceRefusedError
 from music_assistant.models.player_protocol import Delivery, PlayableFormat
 from music_assistant.providers.bluesound.player import BluesoundPlayer
@@ -39,6 +38,8 @@ from tests.models.offered_formats_rig import EVERY_OPTION, protocol_with_config
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
+
+pytestmark = pytest.mark.usefixtures("ffmpeg_version_checked")
 
 SOURCE_SESSION_ID = "source-session"
 SOURCE_PLAYER_ID = "line_in_player"
@@ -208,12 +209,6 @@ async def _live_rig(seconds: float, duration: int) -> _LiveRig:
     rig = SingleItemRig(make_tone(seconds), duration=duration, output_format=FLAC_16)
     await rig.decode()
     return _LiveRig(rig)
-
-
-@pytest.fixture(autouse=True)
-async def _ffmpeg() -> None:
-    """Check ffmpeg before an encode is started."""
-    await check_ffmpeg_version()
 
 
 @pytest.fixture

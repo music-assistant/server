@@ -22,7 +22,7 @@ from music_assistant.controllers.streams.hls_stream import (
     fragment_samples,
     patch_fragment,
 )
-from music_assistant.helpers.ffmpeg import check_ffmpeg_version, get_ffmpeg_stream
+from music_assistant.helpers.ffmpeg import get_ffmpeg_stream
 from tests.common import virtual_loop_clock
 from tests.controllers.streams.route_rig import (
     BYTES_PER_SECOND,
@@ -36,6 +36,8 @@ from tests.controllers.streams.route_rig import (
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Callable
+
+pytestmark = pytest.mark.usefixtures("ffmpeg_version_checked")
 
 FLAC_24 = AudioFormat(content_type=ContentType.FLAC, sample_rate=48000, bit_depth=24)
 SEGMENT_FRAMES = 441000
@@ -325,12 +327,6 @@ def _hls(
     return HlsStream(
         PCM_16, FLAC_16, round(seconds * 44100), head_start, lambda: read_out, realtime=realtime
     )
-
-
-@pytest.fixture(autouse=True)
-async def _ffmpeg() -> None:
-    """Check ffmpeg before an encode is started."""
-    await check_ffmpeg_version()
 
 
 def test_the_playlist_lists_the_segments_of_the_declared_length() -> None:
