@@ -347,7 +347,7 @@ class AirPlayStreamSession:
             return False
         return True
 
-    async def resync_live(self, position_ms: int) -> bool | None:
+    async def resync_live(self, position_ms: int) -> None:
         """
         Drop the audio queued for the members and re-anchor them on a short lead.
 
@@ -356,25 +356,31 @@ class AirPlayStreamSession:
         dropping it brings what is heard back in line with the source. Unlike
         :meth:`replace`, the same audio source keeps feeding.
 
+        Does nothing for a session that plays no live source or has no live timeline (not
+        started, parked, paused or its source ended).
+
         :param position_ms: Source position mapped to the first sample after the re-anchor.
-        :return: True when the members re-anchored; False when the session cannot
-            re-anchor yet (not started, parked or paused); None when it does not play
-            a live source.
         :raises PlayerCommandFailed: When the re-anchor failed twice; the members are
             then silent.
         """
         if self.media.media_type != MediaType.AUDIO_SOURCE:
-            return None
+            return
         audible = self._audible_clients
-        if not audible or self.parked or not self.start_unix_ms:
-            return False
+        if (
+            not audible
+            or self.parked
+            or not self.start_unix_ms
+            or self._audio_source_task is None
+            or self._audio_source_task.done()
+        ):
+            return
         reference_stream = audible[0].stream
         if (
             reference_stream is None
             or not reference_stream.accepts_audio
             or audible[0].playback_state == PlaybackState.PAUSED
         ):
-            return False
+            return
         self.mass.cancel_timer(self._shift_check_task_id)
         # The source keeps feeding throughout, so a failed attempt is retried in
         # place: ending the session would release the live source itself.
@@ -397,7 +403,6 @@ class AirPlayStreamSession:
             if player.stream is not None:
                 player.stream.announce_position_at(self.start_unix_ms)
         self.prov.logger.debug("Re-synced the live stream at %.1f s", position_ms / 1000)
-        return True
 
     async def standby(self) -> bool:
         """
@@ -1663,6 +1668,7 @@ class AirPlayStreamSession:
                 await ffmpeg.kill()
         flushed = await asyncio.gather(*[self._flush_member(player) for player in members])
         if not all(ok for player, ok in zip(members, flushed, strict=True) if player.renders_audio):
+            # replace() falls back to a cold restart on this, the live re-sync retries once
             raise PlayerCommandFailed("warm flush was not acknowledged")
         unflushed = [player for player, ok in zip(members, flushed, strict=True) if not ok]
         for player in self.sync_clients:

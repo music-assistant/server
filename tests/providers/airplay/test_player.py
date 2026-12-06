@@ -3032,7 +3032,7 @@ async def test_live_source_resync_goes_to_the_stream_session(
     session = MagicMock(resync_live=AsyncMock(return_value=True))
     airplay_player.stream = MagicMock(running=True, session=session)
 
-    assert await airplay_player.resync_live_source(lambda: 62.15) is True
+    await airplay_player.resync_live_source(lambda: 62.15)
 
     session.resync_live.assert_awaited_once_with(62_150)
 
@@ -3048,7 +3048,7 @@ async def test_a_live_source_resync_that_cannot_recover_stops_the_player(
     airplay_player.stream = MagicMock(running=True, session=session)
 
     with patch.object(airplay_player, "_stop_locked", new_callable=AsyncMock) as stop:
-        assert await airplay_player.resync_live_source(lambda: 10.0) is True
+        await airplay_player.resync_live_source(lambda: 10.0)
 
     stop.assert_awaited_once()
 
@@ -3064,7 +3064,8 @@ async def test_a_live_source_resync_waits_for_the_player_lock(
         resync = asyncio.create_task(airplay_player.resync_live_source(lambda: 10.0))
         await asyncio.sleep(0)
         session.resync_live.assert_not_awaited()
-    assert await resync is True
+    await resync
+    session.resync_live.assert_awaited_once()
 
 
 async def test_a_live_source_that_stopped_playing_is_not_resynced(
@@ -3074,7 +3075,7 @@ async def test_a_live_source_that_stopped_playing_is_not_resynced(
     session = MagicMock(resync_live=AsyncMock(return_value=True))
     airplay_player.stream = MagicMock(running=True, session=session)
 
-    assert await airplay_player.resync_live_source(lambda: None) is False
+    await airplay_player.resync_live_source(lambda: None)
 
     session.resync_live.assert_not_awaited()
 
@@ -3093,7 +3094,7 @@ async def test_a_failed_resync_leaves_media_started_meanwhile_alone(
     airplay_player.stream = MagicMock(running=True, session=session)
 
     with patch.object(airplay_player, "_stop_locked", new_callable=AsyncMock) as stop:
-        assert await airplay_player.resync_live_source(lambda: 10.0) is True
+        await airplay_player.resync_live_source(lambda: 10.0)
 
     stop.assert_not_awaited()
 
@@ -3101,5 +3102,21 @@ async def test_a_failed_resync_leaves_media_started_meanwhile_alone(
 async def test_live_source_resync_without_a_session_cannot_run(
     airplay_player: AirPlayPlayer,
 ) -> None:
-    """Without a playing session there is nothing to re-sync yet."""
-    assert await airplay_player.resync_live_source(lambda: 10.0) is False
+    """Without a playing session there is nothing to re-sync."""
+    await airplay_player.resync_live_source(lambda: 10.0)
+
+
+async def test_a_live_source_resync_leaves_media_started_while_it_waited_alone(
+    airplay_player: AirPlayPlayer,
+) -> None:
+    """Another source started while the re-sync waited for the player lock is not re-synced."""
+    session = MagicMock(resync_live=AsyncMock())
+    airplay_player.stream = MagicMock(running=True, session=session)
+
+    async with airplay_player._lock:
+        resync = asyncio.create_task(airplay_player.resync_live_source(lambda: 10.0))
+        await asyncio.sleep(0)
+        session.media = MagicMock()
+    await resync
+
+    session.resync_live.assert_not_awaited()

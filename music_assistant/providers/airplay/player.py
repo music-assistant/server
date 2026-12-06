@@ -817,7 +817,7 @@ class AirPlayPlayer(PlayerProtocol):
             return
         await self.stop()
 
-    async def resync_live_source(self, get_position: Callable[[], float | None]) -> bool | None:
+    async def resync_live_source(self, get_position: Callable[[], float | None]) -> None:
         """
         Drop the audio queued for a live source and re-anchor on a short lead.
 
@@ -827,21 +827,21 @@ class AirPlayPlayer(PlayerProtocol):
         :param get_position: Returns the source's position now, in seconds, or None
             when the source does not play.
         """
+        # what plays now: media started while this waits for the lock (another source) is left alone
+        media = self.session.media if self.session else None
         # serialised with play_media, stop and group changes, which reshape the session
         async with self._lock:
-            if (session := self.session) is None:
-                return False
+            if (session := self.session) is None or session.media is not media:
+                return
             # read only now: waiting for the lock (a start in progress) moves it on
             if (position := get_position()) is None:
-                return False
-            media = session.media
+                return
             try:
-                return await session.resync_live(round(position * 1000))
+                await session.resync_live(round(position * 1000))
             except PlayerCommandFailed as err:
                 if self.session is session and session.media is media:
                     self.logger.error("%s; stopping the player", err)
                     await self._stop_locked()
-                return True
 
     async def play_media(self, media: PlayerMedia) -> None:
         """Handle PLAY MEDIA on given player."""

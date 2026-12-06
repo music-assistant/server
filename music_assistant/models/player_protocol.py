@@ -1206,7 +1206,9 @@ class PlayerProtocol(ABC):
         """
         raise NotImplementedError("seek needs to be implemented when PlayerFeature.SEEK is set")
 
-    async def resync_live_source(self, get_position: Callable[[], float | None]) -> bool | None:
+    async def resync_live_source(  # noqa: B027
+        self, get_position: Callable[[], float | None]
+    ) -> None:
         """
         Drop the audio queued for a live source and play on from what the source delivers now.
 
@@ -1217,10 +1219,7 @@ class PlayerProtocol(ABC):
 
         :param get_position: Returns the source's position now, in seconds, or None
             when the source does not play; read at the moment the re-sync starts.
-        :return: True when the player re-synced, False when it could not (yet), and
-            None when the player keeps no lead worth dropping (the default).
         """
-        return None
 
     async def set_shuffle(self, shuffle_enabled: bool) -> None:
         """
