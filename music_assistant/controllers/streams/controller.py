@@ -83,6 +83,7 @@ from music_assistant.controllers.streams.audio import (
     StreamsAudio,
     bit_depth_of_source,
     overlay_mixed_in,
+    tail_crossfade_mode,
 )
 from music_assistant.controllers.streams.audio_analysis import AudioAnalysisController
 from music_assistant.controllers.streams.audio_processing import (
@@ -3980,17 +3981,9 @@ class StreamsController(CoreController):
         :param queue_item: The item about to be streamed, with its stream details resolved.
         :param player: The player that plays the item.
         """
-        assert queue_item.streamdetails is not None
-        if queue_item.streamdetails.tail_overlap is not None:
-            # a declared overlap plays into the item it was planned against,
-            # whatever the queue's crossfade setting
-            crossfade_mode = CrossfadeMode.VOICE_OVER
-        elif queue_item.media_type != MediaType.TRACK:
-            crossfade_mode = CrossfadeMode.DISABLED
-        else:
-            # a realtime source gets a fade decided from what its boundary
-            # can actually deliver (see _select_buffered_crossfade)
-            crossfade_mode = self.get_crossfade_mode(queue)
+        # a realtime source gets a fade decided from what its boundary
+        # can actually deliver (see _select_buffered_crossfade)
+        crossfade_mode = tail_crossfade_mode(self.get_crossfade_mode(queue), queue_item)
         if (
             crossfade_mode != CrossfadeMode.DISABLED
             and (refusal := item_stream_mix_refusal(player)) is not None
