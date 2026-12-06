@@ -3958,6 +3958,8 @@ async def test_an_apple_tv_added_again_after_a_live_resync_starts_from_the_resyn
         patch.object(session, "_start_player_ffmpeg", new_callable=AsyncMock),
         patch.object(session, "stop_client", new_callable=AsyncMock),
         patch.object(session, "_rejoin_silent_member") as rejoin,
+        # the join is run by hand below, so none runs in a task of its own
+        patch.object(session, "_schedule_silent_member_join"),
         patch.object(session, "add_client", side_effect=_join),
     ):
         await session.resync_live(62_100)
