@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 from urllib.parse import quote
 
 import aiohttp
@@ -36,6 +36,10 @@ from music_assistant.providers.lrclib import DEFAULT_API_URL as LRCLIB_API_URL
 from music_assistant.providers.phishin.constants import API_BASE_URL as PHISHIN_API_URL
 from music_assistant.providers.spotify.session import API_URL as SPOTIFY_API_URL
 from music_assistant.providers.theaudiodb import API_BASE_URL as THEAUDIODB_API_URL
+from music_assistant.providers.tidal.api_client import TidalAPIClient
+from music_assistant.providers.tidal.constants import AUTH_URL as TIDAL_AUTH_URL
+from music_assistant.providers.tidal.constants import OPEN_API_URL as TIDAL_OPEN_API_URL
+from music_assistant.providers.tidal.constants import WEB_BASE_URL as TIDAL_WEB_URL
 from music_assistant.providers.tunein import API_URL as TUNEIN_API_URL
 
 if TYPE_CHECKING:
@@ -80,6 +84,8 @@ TUNEIN_BOT_COOKIE = (
     "__cf_bm=a1.b2-1765000000-1.0.1.1-c3; HttpOnly; SameSite=None; Partitioned; Secure; "
     "Path=/; Domain=radiotime.com; Max-Age=1800"
 )
+# a Tidal playlist, which MA reads from the unofficial API
+TIDAL_PLAYLIST = "abd35446-6a67-4f2b-9f92-0636742c63cb"
 
 
 class _Matched(Exception):
@@ -565,6 +571,94 @@ async def test_tunein_search_with_the_bot_cookie_of_an_earlier_answer_is_routed(
     assert matched.value.route.key == "tunein"
 
 
+@pytest.mark.parametrize(
+    ("endpoint", "params"),
+    [
+        ("searchResults", {"filter[query]": "daft punk"}),
+        ("albums/20115556", {"include": "artists,coverArt,genres"}),
+        ("albums", {"filter[barcodeId]": "886443927087"}),
+        ("albums/20115556/relationships/items", {"page[cursor]": "3nI1Esi"}),
+        ("artists/8847", {"include": "profileArt,biography"}),
+        ("artists/8847/relationships/albums", {"replaceMedia": "albums"}),
+        ("artists/8847/relationships/tracks", {"collapseBy": "FINGERPRINT"}),
+        ("artists/8847/relationships/similarArtists", {}),
+        ("tracks", {"filter[isrc]": "USQX91300108"}),
+        ("tracks/20115564", {"include": "genres,credits,lyrics"}),
+        ("tracks/20115564/relationships/similarTracks", {}),
+    ],
+)
+async def test_tidal_catalog_request_is_routed(endpoint: str, params: dict[str, str]) -> None:
+    """A catalog request of MA's own Tidal app that names the country goes through the proxy."""
+    route = await _tidal_route_of(lambda client: client.get_jsonapi(endpoint, params=params))
+    assert route is not None
+    assert route.key == "tidal"
+
+
+async def test_tidal_request_without_a_country_stays_direct() -> None:
+    """
+    A catalog request without the account's country stays direct.
+
+    The proxy's token would answer it for a default country instead. A request with the
+    user's login that is not marked as made on MA's own app stays direct too.
+    """
+    route = await _tidal_route_of(lambda client: client.get_jsonapi("albums/1"), country=None)
+    assert route is None
+    url = f"{TIDAL_OPEN_API_URL}/albums/1"
+    headers = {"Authorization": "Bearer user-token"}
+    assert await _route_of(url, params={"countryCode": "NL"}, headers=headers) is None
+
+
+@pytest.mark.parametrize(
+    "send",
+    [
+        lambda client: client.get_jsonapi("userCollectionTracks/me/relationships/items"),
+        lambda client: client.get_jsonapi("userCollectionAlbums/me/relationships/items"),
+        lambda client: client.get_jsonapi("userCollectionArtists/me/relationships/items"),
+        lambda client: client.get_jsonapi("userCollectionPlaylists/me/relationships/items"),
+        lambda client: client.write_jsonapi(
+            "POST", "userCollectionTracks/me/relationships/items", {"data": []}
+        ),
+        lambda client: client.write_jsonapi(
+            "DELETE", "userCollectionAlbums/me/relationships/items", {"data": []}
+        ),
+        lambda client: client.get("sessions"),
+        lambda client: client.get(f"playlists/{TIDAL_PLAYLIST}"),
+        lambda client: client.get(f"playlists/{TIDAL_PLAYLIST}/tracks", params={"limit": 200}),
+        lambda client: client.get("pages/mix", params={"mixId": "0123abc"}),
+        lambda client: client.get("pages/home", base_url=TIDAL_WEB_URL),
+        lambda client: client.get(
+            "tracks/20115564/playbackinfopostpaywall", params={"playbackmode": "STREAM"}
+        ),
+    ],
+    ids=[
+        "collection_tracks",
+        "collection_albums",
+        "collection_artists",
+        "collection_playlists",
+        "collection_add",
+        "collection_remove",
+        "session",
+        "playlist",
+        "playlist_tracks",
+        "mix",
+        "page",
+        "playback",
+    ],
+)
+async def test_tidal_request_beyond_the_catalog_stays_direct(
+    send: Callable[[TidalAPIClient], Awaitable[Any]],
+) -> None:
+    """The account's collection and its writes, and the unofficial API, stay direct."""
+    assert await _tidal_route_of(send) is None
+
+
+@pytest.mark.parametrize("endpoint", ["device_authorization", "token"])
+async def test_tidal_login_stays_direct(endpoint: str) -> None:
+    """The device login and the token refresh at Tidal's auth host stay direct."""
+    url = f"{TIDAL_AUTH_URL}/{endpoint}"
+    assert await _route_of(url, hdrs.METH_POST, data={"client_id": "app"}) is None
+
+
 def test_url_keeps_path_and_query_byte_for_byte() -> None:
     """Path and query reach the proxy exactly as encoded, without the app's key."""
     url = URL("https://api.example.org/v2/a%2Fb/c+d?q=x%2By+z&api_key=k&n=%C3%A9", encoded=True)
@@ -656,6 +750,31 @@ async def _radiobrowser_route_of(
         radios._host = RADIOBROWSER_MIRROR
         with pytest.raises(_Matched) as matched:
             await lookup(radios)
+    return matched.value.route
+
+
+async def _tidal_route_of(
+    send: Callable[[TidalAPIClient], Awaitable[Any]], country: str | None = "NL"
+) -> Route | None:
+    """
+    Return the route of a Tidal API request as the provider's client builds it.
+
+    :param send: Sends the request with the client.
+    :param country: The account's country, None while it is unknown.
+    """
+    provider = MagicMock()
+    provider.auth.ensure_valid_token = AsyncMock(return_value=True)
+    provider.auth.access_token = "user-token"
+    provider.auth.session_id = "session"
+    provider.auth.country_code = country
+    provider.mass.metadata.locale = "en_US"
+    async with aiohttp.ClientSession(middlewares=(_raise_matched,)) as session:
+        provider.mass.http_session = session
+        client = TidalAPIClient(provider)
+        # its own throttler, so a cooldown another test left on the shared one does not wait
+        client.throttler = ThrottlerManager(rate_limit=100, period=1)
+        with pytest.raises(_Matched) as matched:
+            await send(client)
     return matched.value.route
 
 
