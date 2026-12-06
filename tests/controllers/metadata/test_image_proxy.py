@@ -317,7 +317,7 @@ async def test_proxy_id_only_for_images_the_server_can_serve(
             remotely_accessible=True,
         ),
     }
-    token = IMAGE_PROXY_ID_RESOLVER.set(metadata_controller.get_image_proxy_id)  # type: ignore[arg-type]
+    token = IMAGE_PROXY_ID_RESOLVER.set(metadata_controller.get_image_proxy_id)
     try:
         proxy_ids = {key: image.to_dict()["proxy_id"] for key, image in images.items()}
     finally:
