@@ -447,6 +447,22 @@ shifted alike stay in sync and are left alone. A late joiner counts from the gro
 it was mapped onto. Restarts back off (`AIRPLAY_STALL_RESYNC_HOLDOFF`, doubling), so a
 source that keeps stalling cannot restart the group in a loop.
 
+### Live Source Re-sync
+
+A live source that counts audio as played when it is read (Spotify Connect) runs ahead of
+what is heard by the audio already queued for the receivers. After a seek, its plugin
+calls `resync_live_source()` on the player, and `AirPlayStreamSession.resync_live()`
+drops that queued audio: it flushes the members and restarts their ffmpeg as a warm
+`replace()` does (so the Apple TV of a set is waited for, started and added again the
+same way), but on the same source, which keeps feeding, and re-anchors them on a short
+lead at the source's position. The receivers are then sent their new position, and that
+position becomes the base a later joiner maps onto, as a `replace()` takes it from its
+new media. A start is not re-synced, since that would drop the first seconds of the
+track. A seek within the long lead of a cold start lands on that start, so it lags as
+much as the start did. A session without a live timeline (not started, parked, paused, or
+its source ended) is left alone, and so is media that started while the re-sync waited
+for the player: each of those plays a new stream from the source's position anyway.
+
 ### Lost Stream Recovery
 
 When the binary of a playing player exits unexpectedly, a group member leaves its group and
@@ -788,7 +804,10 @@ The troubleshooter of a player that plays through AirPlay offers `sync_adjust` f
    on Apple receivers), so keeping it is an accepted trade-off. It is most
    noticeable on pause, where playback is expected to stop at once. On a
    receiver that needs a deep queue to render at all, the delay cannot be tuned
-   away without silencing it
+   away without silencing it. For a live source a seek is re-synced instead (see
+   [Live Source Re-sync](#live-source-re-sync)): the audio MA queued ahead is
+   dropped, and only the receiver's own short queue plays out before the seek is
+   heard
 
 ## Development Notes
 

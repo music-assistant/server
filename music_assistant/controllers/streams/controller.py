@@ -144,7 +144,11 @@ from music_assistant.controllers.streams.live_announcements import (
     LIVE_ANNOUNCEMENT_STREAM_PATH,
     LiveAnnouncementManager,
 )
-from music_assistant.controllers.streams.live_hls_stream import LIVE_SEGMENT_SECONDS, LiveHlsStream
+from music_assistant.controllers.streams.live_hls_stream import (
+    LIVE_SEGMENT_SECONDS,
+    LIVE_SOURCE_IDLE_TIMEOUT,
+    LiveHlsStream,
+)
 from music_assistant.controllers.streams.mixed_track import SMART_FADE_STRETCH, MixedTrack
 from music_assistant.controllers.streams.smart_fades.helpers import SMART_CROSSFADE_DURATION
 from music_assistant.controllers.streams.source_length import (
@@ -3777,7 +3781,8 @@ class StreamsController(CoreController):
 
         The stream starts with a request for its playlist, which selects the source for as
         long as the stream runs. A request for the playlist after a player got its end, as when
-        the player loads the source again, gets a new stream.
+        the player loads the source again, or after the stream ended for want of requests, as
+        when the player resumes a pause from its own app, gets a new stream.
 
         :param request: The request of the player.
         :param session: The session whose source is streamed.
@@ -3787,7 +3792,7 @@ class StreamsController(CoreController):
         key = KeptStreamKey(session.playback_session_id, session.player_id, session.source_id, 0)
         live = self._live_source_streams.get(url_player_id, key)
         if (
-            (live is None or live.played_out)
+            (live is None or live.played_out or not live.wanted())
             and request.method == "GET"
             and request.match_info["hls_part"] == PLAYLIST_NAME
         ):
@@ -3824,6 +3829,7 @@ class StreamsController(CoreController):
                 ),
                 self.logger,
                 window=True,
+                idle_timeout=LIVE_SOURCE_IDLE_TIMEOUT,
             )
             self._live_source_streams.add(url_player_id, key, live)
             live.start(
@@ -4240,25 +4246,6 @@ class StreamsController(CoreController):
             chunk_size=chunk_size,
             extra_input_args=pacing_args,
             extra_output_args=encoder_args,
-        )
-
-    def _served_by(self, queue_item: QueueItem | None, provider_instance: str) -> bool:
-        """
-        Return whether a queue item is a track the given provider instance serves.
-
-        :param queue_item: Queue item to check, or None when there is none.
-        :param provider_instance: Instance id of the provider to match.
-        """
-        if queue_item is None or queue_item.media_type != MediaType.TRACK:
-            return False
-        if (streamdetails := queue_item.streamdetails) is not None:
-            # already resolved, so this is the provider that will really serve it
-            return streamdetails.provider == provider_instance
-        if (media_item := queue_item.media_item) is None:
-            return False
-        return media_item.provider == provider_instance or any(
-            mapping.provider_instance == provider_instance
-            for mapping in media_item.provider_mappings
         )
 
     def _select_item_crossfade_mode(

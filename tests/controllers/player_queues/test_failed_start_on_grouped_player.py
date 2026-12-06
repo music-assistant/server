@@ -184,7 +184,7 @@ class _Setup:
     def owner_of(self, player_id: str) -> str:
         """Return the id of the player that owns the given player's playback."""
         player = self.players._players[player_id]
-        return self.players._resolve_playback_owner(player).player_id
+        return self.players.get_playback_owner(player).player_id
 
     def refresh(self) -> None:
         """Derive every player's state again, the owner first."""

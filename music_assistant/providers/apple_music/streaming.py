@@ -11,7 +11,7 @@ import aiofiles
 from aiohttp import ClientTimeout
 from aiohttp.client_exceptions import ClientError
 from music_assistant_models.enums import ContentType, StreamType
-from music_assistant_models.errors import MediaNotFoundError
+from music_assistant_models.errors import AudioError, MediaNotFoundError
 from music_assistant_models.media_items import AudioFormat
 from music_assistant_models.streamdetails import StreamDetails
 from pywidevine import PSSH, Cdm, Device, DeviceTypes
@@ -33,6 +33,14 @@ if TYPE_CHECKING:
     from .provider import AppleMusicProvider
 
 LICENSE_TIMEOUT = ClientTimeout(total=20)
+
+# Apple refuses explicit songs with this failure type when the account only allows clean music
+EXPLICIT_CONTENT_RESTRICTED = "3082"
+EXPLICIT_CONTENT_RESTRICTED_HINT = (
+    "Explicit songs are blocked for this Apple account. To allow them, open Settings on "
+    "music.apple.com, turn Content Restrictions on and set Music to Explicit, "
+    "also when the switch already reads Off."
+)
 
 
 class LicenseRefusedError(MediaNotFoundError):
@@ -228,12 +236,7 @@ class AppleMusicStreamingManager:
                 ) as response:
                     response.raise_for_status()
                     content = await response.json(loads=json_loads)
-                    if failure_type := content.get("failureType"):
-                        message = content.get("customerMessage") or content.get("failureMessage")
-                        raise MediaNotFoundError(  # noqa: TRY301 - retried by except below
-                            f"Apple Music refused song {song_id} "
-                            f"(failure type {failure_type}): {message or 'no reason given'}"
-                        )
+                    _raise_on_refusal(song_id, content)
                     return cast("dict[str, Any]", content["songList"][0])
             except (MediaNotFoundError, ClientError) as exc:
                 if retry:
@@ -322,3 +325,18 @@ class AppleMusicStreamingManager:
         pssh_data.key_ids.append(key_id)
         init_data = base64.b64encode(pssh_data.SerializeToString()).decode("utf-8")
         return PSSH.new(system_id=PSSH.SystemId.Widevine, init_data=init_data)
+
+
+def _raise_on_refusal(song_id: str, answer: dict[str, Any]) -> None:
+    """Raise when Apple's webPlayback answer refuses the song."""
+    if not (failure_type := answer.get("failureType")):
+        return
+    message = answer.get("customerMessage") or answer.get("failureMessage")
+    refusal = (
+        f"Apple Music refused song {song_id} "
+        f"(failure type {failure_type}): {message or 'no reason given'}"
+    )
+    if str(failure_type) == EXPLICIT_CONTENT_RESTRICTED:
+        # the song exists, so it stays available and this message reaches the user
+        raise AudioError(f"{refusal} {EXPLICIT_CONTENT_RESTRICTED_HINT}")
+    raise MediaNotFoundError(refusal)

@@ -2290,8 +2290,9 @@ async def test_resolve_artist_spends_a_bounded_number_of_requests_per_leg() -> N
         f"isrc/{ISRC}",
         f"isrc/{ISRC}",
         f"isrc/{ISRC}",
-        # the name search tries a strict and a loose query per track
-        *["recording?query"] * 6,
+        "recording?query",
+        "recording?query",
+        "recording?query",
     ]
 
 

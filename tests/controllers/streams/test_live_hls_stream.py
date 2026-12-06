@@ -19,7 +19,13 @@ from music_assistant.controllers.streams.live_hls_stream import (
     LiveHlsStream,
 )
 from music_assistant.helpers.ffmpeg import get_ffmpeg_stream
-from tests.controllers.streams.route_rig import FLAC_16, PCM_16, always_connected, make_simple_tone
+from tests.controllers.streams.route_rig import (
+    FLAC_16,
+    PCM_16,
+    ManualMonotonicTime,
+    always_connected,
+    make_simple_tone,
+)
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
@@ -333,6 +339,27 @@ async def test_a_stream_nobody_asks_for_goes(monkeypatch: pytest.MonkeyPatch) ->
     assert encode.closed
     assert not live.in_use
     assert live._segments == {}
+
+
+@pytest.mark.parametrize(("idle_seconds", "ends"), [(29, False), (30, True)])
+async def test_a_stream_ends_once_nobody_asked_for_it_for_its_own_idle_timeout(
+    monkeypatch: pytest.MonkeyPatch, idle_seconds: int, ends: bool
+) -> None:
+    """The stream of a live source runs with its source, and ends at its next audio once idle."""
+    clock = ManualMonotonicTime()
+    monkeypatch.setattr(live_hls_stream, "time", clock)
+    encode = _Encode(await _encoded(35), hold_after=1)
+    live = LiveHlsStream(44100, 3, lambda: True, LOGGER, window=True, idle_timeout=30)
+    live.start(encode.run())
+    await _settle()
+
+    clock.now += idle_seconds
+    encode.go_on.set()
+    await _settle()
+
+    assert live.wanted() is not ends
+    assert bool(live._segments) is not ends
+    await _close(live)
 
 
 async def test_closing_the_stream_ends_its_encode() -> None:

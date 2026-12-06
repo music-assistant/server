@@ -31,7 +31,6 @@ from music_assistant.controllers.webserver.helpers.auth_middleware import (
     has_player_access,
 )
 from music_assistant.helpers.api import api_command
-from music_assistant.helpers.player import get_playback_owner
 from music_assistant.models.core_controller import CoreController
 from music_assistant.models.player import Player, PlayerState
 
@@ -517,6 +516,26 @@ class _PlayerControllerBase(CoreController):
             return active_queue
         return None
 
+    def get_playback_owner(self, player: Player) -> Player:
+        """
+        Return the player that owns the given player's playback.
+
+        That is its sync leader, or the group player that holds that leader or the player.
+        A player that is not synced or grouped owns its own playback.
+
+        :param player: The player to resolve the playback owner for.
+        """
+        owner = player
+        if owner.synced_to and (sync_leader := self.get_player(owner.synced_to)):
+            owner = sync_leader
+        # a captured sync leader hands its playback on to its group, whose lock has
+        # to be taken first (see get_group_and_player_lock). Around a leader switch the
+        # new leader reports that group a moment later than its members do
+        group_id = owner.active_group or player.active_group
+        if group_id and (group := self.get_player(group_id)):
+            owner = group
+        return owner
+
     def iter_group_members(
         self,
         group_player: Player,
@@ -592,7 +611,7 @@ class _PlayerControllerBase(CoreController):
         """Get player with check if playback related command should be redirected."""
         player = self.get_player(player_id, True)
         assert player is not None  # for type checking
-        target = self._resolve_playback_owner(player)
+        target = self.get_playback_owner(player)
         if target is not player:
             self.logger.info(
                 "Player %s is synced or grouped and can not accept playback related "
@@ -601,17 +620,6 @@ class _PlayerControllerBase(CoreController):
                 target.name,
             )
         return target
-
-    def _resolve_playback_owner(self, player: Player) -> Player:
-        """
-        Return the player that owns the given player's playback.
-
-        That is its sync leader, or the group player that holds that leader or the player.
-        A player that is not synced or grouped owns its own playback.
-
-        :param player: The player to resolve the playback owner for.
-        """
-        return get_playback_owner(self.mass, player)
 
     def _playback_owner_id(self, player_id: str) -> str:
         """
@@ -622,7 +630,7 @@ class _PlayerControllerBase(CoreController):
         """
         if (player := self.get_player(player_id)) is None:
             return player_id
-        return self._resolve_playback_owner(player).player_id
+        return self.get_playback_owner(player).player_id
 
     def _get_player_groups(self, player: Player) -> Iterator[Player]:
         """
