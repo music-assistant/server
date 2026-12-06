@@ -96,7 +96,10 @@ class PlaybackMixin(_PlayerControllerBase):
 
     @api_command("players/cmd/play", required_scope=Scope.PLAYERS_CONTROL)
     @handle_player_command(
-        switched_off=SwitchedOffAction.POWER_ON, to_playback_owner=True, ignored_while_playing=True
+        switched_off=SwitchedOffAction.POWER_ON,
+        to_playback_owner=True,
+        ignored_while_playing=True,
+        ignored_while_announcing=True,
     )
     async def cmd_play(self, player_id: str) -> None:
         """
@@ -131,7 +134,11 @@ class PlaybackMixin(_PlayerControllerBase):
                 self.mass.player_queues.on_player_unpaused(active_queue.queue_id)
 
     @api_command("players/cmd/pause", required_scope=Scope.PLAYERS_CONTROL)
-    @handle_player_command(switched_off=SwitchedOffAction.CANCEL_POWER_ON, to_playback_owner=True)
+    @handle_player_command(
+        switched_off=SwitchedOffAction.CANCEL_POWER_ON,
+        to_playback_owner=True,
+        ignored_while_announcing=True,
+    )
     async def cmd_pause(self, player_id: str) -> None:
         """
         Send PAUSE command to given player.
@@ -147,7 +154,11 @@ class PlaybackMixin(_PlayerControllerBase):
         await self._handle_cmd_pause(player.player_id)
 
     @api_command("players/cmd/play_pause", required_scope=Scope.PLAYERS_CONTROL)
-    @handle_player_command(switched_off=SwitchedOffAction.RUN, to_playback_owner=True)
+    @handle_player_command(
+        switched_off=SwitchedOffAction.RUN,
+        to_playback_owner=True,
+        ignored_while_announcing=True,
+    )
     async def cmd_play_pause(self, player_id: str) -> None:
         """
         Toggle play/pause on given player.
@@ -347,7 +358,7 @@ class PlaybackMixin(_PlayerControllerBase):
         )
 
     @api_command("players/cmd/next", required_scope=Scope.PLAYERS_CONTROL)
-    @handle_player_command(to_playback_owner=True)
+    @handle_player_command(to_playback_owner=True, ignored_while_announcing=True)
     async def cmd_next_track(self, player_id: str) -> None:
         """Handle NEXT TRACK command for given player."""
         player = self._get_player_with_redirect(player_id)
@@ -381,7 +392,7 @@ class PlaybackMixin(_PlayerControllerBase):
         )
 
     @api_command("players/cmd/previous", required_scope=Scope.PLAYERS_CONTROL)
-    @handle_player_command(to_playback_owner=True)
+    @handle_player_command(to_playback_owner=True, ignored_while_announcing=True)
     async def cmd_previous_track(self, player_id: str) -> None:
         """Handle PREVIOUS TRACK command for given player."""
         player = self._get_player_with_redirect(player_id)

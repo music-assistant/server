@@ -28,16 +28,13 @@ from tests.controllers.streams.route_rig import (
     WAV_16,
     SingleItemRig,
     make_tone,
+    passthrough_encoding,
     require_complete_files,
     set_repeat,
 )
-from tests.controllers.streams.test_file_stream_route import (
-    passthrough_encoder,  # noqa: F401 - the fixture of the rig
-    rig,  # noqa: F401 - the fixture the encoder builds on
-)
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable
+    from collections.abc import Awaitable, Callable, Iterator
 
     from aiohttp import web
 
@@ -48,6 +45,13 @@ EPISODE_AND_BOOK = pytest.mark.parametrize(
 )
 # the hours of an audiobook whose WAV file would pass 4 GiB at 44.1 kHz in 16 bit
 LONG_BOOK_SECONDS = 7 * 3600
+
+
+@pytest.fixture
+def passthrough_encoder() -> Iterator[list[list[str]]]:
+    """Hand the audio to the player as it comes, and return the pacing of every encode."""
+    with passthrough_encoding([]) as pacing:
+        yield pacing
 
 
 async def _item(media_type: MediaType, *, seek_position: int = 0) -> SingleItemRig:

@@ -19,10 +19,10 @@ from music_assistant_models.errors import PlayerUnavailableError
 from music_assistant.controllers.streams import controller as controller_mod
 from music_assistant.controllers.streams.constants import LOST_STREAM_GRACE
 from music_assistant.controllers.streams.controller import StreamsController
-from tests.controllers.streams.test_realtime_sources import (
-    _FakeStreamResponse,
-    _flow_handler,
-    _single_item_handler,
+from tests.controllers.streams.route_rig import (
+    FakeStreamResponse,
+    flow_handler_stopping_at_encode,
+    single_item_handler_stopping_early,
 )
 
 SESSION_ID = "session-1"
@@ -67,7 +67,7 @@ def _connection_reset_on_second_write(monkeypatch: pytest.MonkeyPatch, request: 
             request.transport = None
             raise ConnectionResetError
 
-    monkeypatch.setattr(_FakeStreamResponse, "write", _write)
+    monkeypatch.setattr(FakeStreamResponse, "write", _write)
 
 
 @pytest.mark.parametrize("quiet_end", [False, True], ids=["connection_reset", "quiet_end"])
@@ -75,7 +75,7 @@ async def test_a_closed_flow_stream_starts_the_wait(
     monkeypatch: pytest.MonkeyPatch, quiet_end: bool
 ) -> None:
     """A player that closed its flow stream gets the grace period to ask for it again."""
-    controller, request, _ = _flow_handler(monkeypatch, is_realtime=False)
+    controller, request, _ = flow_handler_stopping_at_encode(monkeypatch, is_realtime=False)
     _playing_player(controller)
     monkeypatch.setattr(
         controller_mod, "get_ffmpeg_stream", _encoded_audio(request, quiet_end=quiet_end)
@@ -103,7 +103,7 @@ async def test_a_flow_stream_that_was_not_lost_starts_no_wait(
     monkeypatch: pytest.MonkeyPatch, condition: str
 ) -> None:
     """A stream that ends while the player stays connected, moved on or stopped is no loss."""
-    controller, request, _ = _flow_handler(monkeypatch, is_realtime=False)
+    controller, request, _ = flow_handler_stopping_at_encode(monkeypatch, is_realtime=False)
     protocol = _playing_player(controller)
     queue_data = controller.mass.player_queues.queue_data.return_value
 
@@ -134,7 +134,9 @@ async def test_only_a_lost_item_that_never_ends_starts_the_wait(
     monkeypatch: pytest.MonkeyPatch, media_type: MediaType, watched: bool
 ) -> None:
     """A track ends by itself, so a player that closes its stream may just hold all of it."""
-    controller, request, _ = _single_item_handler(is_realtime=True, capture_ffmpeg=monkeypatch)
+    controller, request, _ = single_item_handler_stopping_early(
+        is_realtime=True, capture_ffmpeg=monkeypatch
+    )
     controller._active_output_streams = 0
     controller.mass.player_queues.get_item.return_value.media_type = media_type
     _playing_player(controller)
@@ -158,9 +160,11 @@ async def test_only_a_lost_item_that_never_ends_starts_the_wait(
 async def test_a_probe_starts_no_wait(monkeypatch: pytest.MonkeyPatch, route: str) -> None:
     """A HEAD request a renderer probes the stream with and closes is no loss."""
     if route == "flow":
-        controller, request, _ = _flow_handler(monkeypatch, is_realtime=False)
+        controller, request, _ = flow_handler_stopping_at_encode(monkeypatch, is_realtime=False)
     else:
-        controller, request, _ = _single_item_handler(is_realtime=True, capture_ffmpeg=monkeypatch)
+        controller, request, _ = single_item_handler_stopping_early(
+            is_realtime=True, capture_ffmpeg=monkeypatch
+        )
         controller.mass.player_queues.get_item.return_value.media_type = MediaType.RADIO
     _playing_player(controller)
     request.method = "HEAD"
@@ -178,7 +182,9 @@ async def test_a_lost_item_stream_that_ended_by_itself_starts_no_wait(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A radio stream the station ended is no loss of the player."""
-    controller, request, _ = _single_item_handler(is_realtime=True, capture_ffmpeg=monkeypatch)
+    controller, request, _ = single_item_handler_stopping_early(
+        is_realtime=True, capture_ffmpeg=monkeypatch
+    )
     controller._active_output_streams = 0
     controller.mass.player_queues.get_item.return_value.media_type = MediaType.RADIO
     _playing_player(controller)
