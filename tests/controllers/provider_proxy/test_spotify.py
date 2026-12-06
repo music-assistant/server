@@ -16,7 +16,6 @@ import pytest
 from music_assistant_models.errors import MediaNotFoundError, MusicAssistantError, RetriesExhausted
 
 from music_assistant.controllers.provider_proxy import (
-    ProxyBudgetUsedUpError,
     ProxyUnavailableError,
     controller,
     routes,
@@ -131,21 +130,23 @@ async def test_used_up_budget_holds_back_user_requests(spotify: Rig) -> None:
     """A user request waits out a used-up budget too: its direct call spends MA's app quota."""
     rig = spotify
     session = _make_session(rig, shared_app=True)
-    rig.proxy.answers.append(BUDGET_429)
-    with pytest.raises(ProxyBudgetUsedUpError) as err:
+    rig.proxy.default_answer = BUDGET_429
+    # it ends as a rate limit the retry helper gave up on, as callers outside the provider expect
+    with pytest.raises(RetriesExhausted) as err:
         await session.get("artists/abc")
     assert err.value.translation_key == "rate_limited_minutes"
     assert err.value.translation_args == [2]
     # a failing proxy sends nothing directly during the wait either
     rig.proxy.default_answer = Answer(504, {}, {"message": "Gateway Timeout"})
-    with pytest.raises(ProxyBudgetUsedUpError):
+    with pytest.raises(RetriesExhausted):
         await session.get("artists/abc/top-tracks")
     # nor does background work, which is refused without a request
     with request_priority(RequestPriority.LOW), pytest.raises(RetriesExhausted) as exhausted:
         await session.get("albums/abc")
     assert exhausted.value.translation_key == "rate_limited_minutes"
     assert rig.provider.requests == []
-    assert rig.counters() == {"budget_limited": 3}
+    # a user request's try and its turn each count their refusal
+    assert rig.counters() == {"budget_limited": 5}
     # the wait holds back neither the session's other requests nor its throttler
     assert session.throttler.cooldown_remaining == 0
     assert await session.get("me") == DIRECT_BODY

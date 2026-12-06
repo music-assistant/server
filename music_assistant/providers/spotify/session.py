@@ -17,11 +17,7 @@ from music_assistant_models.errors import (
 )
 from orjson import JSONDecodeError
 
-from music_assistant.controllers.provider_proxy import (
-    ProxyBudgetUsedUpError,
-    ProxyUnavailableError,
-    on_shared_app,
-)
+from music_assistant.controllers.provider_proxy import ProxyUnavailableError, on_shared_app
 from music_assistant.helpers.datetime import utc
 from music_assistant.helpers.json import json_loads
 from music_assistant.helpers.throttle_retry import (
@@ -121,8 +117,6 @@ class SpotifySession:
         :param params: Query parameters of the request.
         :return: The body of the answer, an empty dict when Spotify answers without content.
         :raises MediaNotFoundError: When Spotify does not have, or does not share, the item.
-        :raises ProxyBudgetUsedUpError: When the used-up provider proxy budget holds back a
-            catalog request of the shared app.
         """
         if (
             self._shared_app
@@ -139,10 +133,9 @@ class SpotifySession:
                     params,
                     middlewares=self.mass.provider_proxy.proxy_only_middlewares,
                 )
-            except ProxyBudgetUsedUpError:
-                raise
             except ProxyUnavailableError, ResourceTemporarilyUnavailable:
-                # no answer from the proxy now: the request takes its turn like any other
+                # no answer from the proxy now: the request takes its turn like any other, which
+                # waits out a used-up proxy budget or gives up on it like on any rate limit
                 pass
         return await self._get_paced(endpoint, auth_info=auth_info, **params)
 
