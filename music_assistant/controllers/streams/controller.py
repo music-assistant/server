@@ -1499,6 +1499,18 @@ class StreamsController(CoreController):
                             await resp.write(chunk)
                         except BrokenPipeError, ConnectionResetError, ConnectionError:
                             break
+            except AudioError as err:
+                # the response is already being written: raising answers one that is
+                # long gone, which aiohttp logs as an unhandled traceback
+                self.logger.error(
+                    "Error streaming %s to %s: %s",
+                    session.source.name,
+                    player.display_name,
+                    _root_cause(err),
+                )
+                # aiohttp relays the 'Connection: close' we advertise without applying it -
+                # so the player waits out a stream that already ended
+                resp.force_close()
             finally:
                 self._active_output_streams -= 1
             return resp
