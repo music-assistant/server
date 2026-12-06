@@ -16,6 +16,7 @@ import pytest
 from music_assistant_models.enums import ContentType, PlaybackState
 from music_assistant_models.errors import PlayerCommandFailed
 from music_assistant_models.media_items import AudioFormat
+from music_assistant_models.player import PlayerMedia
 
 from music_assistant.helpers.named_pipe import WRITE_POLL_INTERVAL_MS, AsyncNamedPipeWriter
 from music_assistant.helpers.process import AsyncProcess
@@ -4205,6 +4206,130 @@ async def test_unexpected_death_of_superseded_stream_leaves_the_group_alone() ->
     player.schedule_group_rejoin.assert_not_called()
     player.set_state_from_stream.assert_not_called()
     assert stream._stopped is True
+
+
+def _queue_stream(player: MagicMock, source_id: str = "plplayera0001") -> AirPlayStream:
+    """Build the published stream of a session that plays the queue of the given source."""
+    stream = AirPlayStream(player)
+    stream._leave_group = MagicMock()  # type: ignore[method-assign]
+    stream.session = MagicMock()
+    stream.session.media = PlayerMedia(uri="flow", source_id=source_id, queue_session_id="session1")
+    player.stream = stream
+    return stream
+
+
+async def _end_process(stream: AirPlayStream, last_line: str = "some final log line") -> None:
+    """Drive the stderr reader of the stream through the exit of its process."""
+    process = MagicMock()
+    stream._cli_proc = process
+
+    async def _stderr_lines() -> AsyncGenerator[str]:
+        yield last_line
+
+    with (
+        patch.object(process, "iter_stderr", return_value=_stderr_lines()),
+        patch.object(stream.commands_pipe, "remove", new_callable=AsyncMock),
+        patch.object(stream, "stop", MagicMock()),
+    ):
+        await stream._stderr_reader()
+
+
+@pytest.mark.asyncio
+async def test_unexpected_death_of_solo_player_restarts_its_queue() -> None:
+    """A solo player that loses the stream of its queue asks the queue to restart once."""
+    player = _make_player()
+    queues = player.provider.mass.player_queues
+    queues.restart_lost_flow_stream.return_value = True
+    manager = MagicMock()
+    manager.attach_mock(player.set_state_from_stream, "set_state_from_stream")
+    manager.attach_mock(queues.restart_lost_flow_stream, "restart_lost_flow_stream")
+    stream = _queue_stream(player)
+
+    await _end_process(stream)
+
+    player.schedule_group_rejoin.assert_not_called()
+    assert manager.mock_calls == [
+        call.set_state_from_stream(state=PlaybackState.IDLE, elapsed_time=0, stream=stream),
+        call.restart_lost_flow_stream("plplayera0001", "session1"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_takeover_of_solo_player_does_not_restart_its_queue() -> None:
+    """A receiver another sender took over is not taken back by a restart."""
+    player = _make_player()
+    stream = _queue_stream(player)
+
+    await _end_process(stream, "[STATUS] receiver_closed")
+
+    assert stream._receiver_closed is True
+    player.provider.mass.player_queues.restart_lost_flow_stream.assert_not_called()
+    player.set_state_from_stream.assert_called_once_with(
+        state=PlaybackState.IDLE, elapsed_time=0, stream=stream
+    )
+
+
+@pytest.mark.asyncio
+async def test_prevent_playback_on_solo_player_does_not_restart_its_queue() -> None:
+    """A device that switched to another source is not taken back by a restart."""
+    player = _make_player()
+    stream = _queue_stream(player)
+    stream.prevent_playback = True
+
+    await _end_process(stream)
+
+    player.provider.mass.player_queues.restart_lost_flow_stream.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_clean_end_of_solo_player_does_not_restart_its_queue() -> None:
+    """A stream that played to its end is no lost stream."""
+    player = _make_player()
+    stream = _queue_stream(player)
+
+    await _end_process(stream, "[STATUS] eof")
+
+    assert stream.ended_cleanly is True
+    player.provider.mass.player_queues.restart_lost_flow_stream.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_superseded_stream_of_solo_player_does_not_restart_its_queue() -> None:
+    """The death of a stream a newer one replaced says nothing about the queue."""
+    player = _make_player()
+    stream = _queue_stream(player)
+    player.stream = AirPlayStream(player)
+
+    await _end_process(stream)
+
+    player.provider.mass.player_queues.restart_lost_flow_stream.assert_not_called()
+    player.set_state_from_stream.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_unexpected_death_of_group_member_does_not_restart_a_queue() -> None:
+    """A group member that loses the stream of its group gets a re-join, not a restart."""
+    player = _make_player()
+    player.synced_to = "leader"
+    leader = MagicMock()
+    leader.group_members = ["leader", player.protocol_id]
+    player.provider.mass.players.get_protocol.side_effect = {"leader": leader}.get
+    stream = _queue_stream(player, source_id="plleader0001")
+
+    await _end_process(stream)
+
+    player.schedule_group_rejoin.assert_called_once_with(["leader"], None)
+    player.provider.mass.player_queues.restart_lost_flow_stream.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_unexpected_death_of_sendspin_bridge_stream_does_not_restart_a_queue() -> None:
+    """A Sendspin bridge stream has no session of its own, so no queue restarts."""
+    player = _make_player()
+
+    await _run_unexpected_process_death(player)
+
+    player.provider.mass.player_queues.restart_lost_flow_stream.assert_not_called()
 
 
 @pytest.mark.asyncio

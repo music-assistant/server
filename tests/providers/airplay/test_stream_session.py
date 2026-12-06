@@ -1431,6 +1431,28 @@ async def test_source_end_only_keeps_stdin_open_for_a_pending_replacement(
 
 
 @pytest.mark.asyncio
+async def test_a_session_without_members_does_not_wait_for_a_replacement() -> None:
+    """A session that lost its last member has no end of stream to hold back for a replacement."""
+    session = _make_session(0, 0)
+    session.sync_clients.clear()
+    session.media = MagicMock(source_id="queue-1", queue_session_id="session-1")
+    queues: Any = session.mass.player_queues
+    queues.queue_data_or_none = MagicMock(
+        return_value=MagicMock(session_id="session-2", transitioning=True)
+    )
+
+    async def source() -> AsyncGenerator[bytes]:
+        yield b"\x00" * 4
+
+    with patch.object(
+        session, "_end_stream_if_no_replacement_lands", new_callable=AsyncMock
+    ) as backstop:
+        await session._audio_streamer(source())
+
+    backstop.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_a_replacement_that_never_arrives_still_ends_the_stream() -> None:
     """
     A predicted replacement that never lands must not leave the session hanging.
