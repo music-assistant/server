@@ -1,9 +1,9 @@
 """
-Audio streaming helpers that interact with core controllers and providers.
+StreamsAudio: the audio sub-controller of the streams controller.
 
-This module contains all audio stream acquisition and processing functions
-that need access to the MusicAssistant instance. Generic audio utilities
-that do not need controller interaction live in helpers/audio.py.
+A queue item's stream details, buffer and decoded source, the queue streams with their
+crossfades, volume normalization, and the output format and DSP of a player. Audio helpers
+that need no MusicAssistant instance live in helpers/audio.py.
 """
 
 from __future__ import annotations
@@ -887,7 +887,16 @@ class _SourceAnalysisTap:
         streamdetails: StreamDetails,
         pcm_format: AudioFormat,
     ) -> None:
-        """Start the analysis of the source, if any provider follows it."""
+        """
+        Start the analysis of the source, if any provider follows it.
+
+        :param audio_analysis: The controller that runs the analysis.
+        :param logger: The logger a failure of the analysis is logged to.
+        :param source_session: The live source session the stream plays.
+        :param stream_session_id: Token of the stream request the stream was opened with.
+        :param streamdetails: The stream details of the source.
+        :param pcm_format: PCM format of the audio that will be fed.
+        """
         self._audio_analysis = audio_analysis
         self._logger = logger
         self._session_key: str | None = None
@@ -1498,8 +1507,8 @@ class StreamsAudio:
         Used by the per-item (non-flow) stream path. The sample rate is the highest
         rate the player supports that is <= the source rate, so the source is never
         upsampled. The bit depth follows the source unless audio processing
-        (crossfade, volume normalization, DSP) is active — those need F32 headroom
-        to avoid clipping/precision loss. Surround sources are folded down to stereo.
+        (crossfade, the audio overlay, volume normalization, DSP) is active — those need
+        F32 headroom to avoid clipping/precision loss. Surround sources are folded down to stereo.
         Realtime AudioSource items skip all processing and get a pure passthrough
         format (source rate/bit depth when the player supports them).
 
@@ -3527,7 +3536,8 @@ class StreamsAudio:
         """
         Report the start of an item's playback to the provider that owns it.
 
-        Returns whether the provider was told, so its end report is owed.
+        :param streamdetails: The stream details of the item.
+        :return: Whether the provider was told, so its end report is owed.
         """
         # the same streamdetails serve every stream of this playback (a seek, a reconnect, a
         # crossfade intro and its body); only the first one, the one that finds no streamed
@@ -3551,7 +3561,14 @@ class StreamsAudio:
         seconds_streamed: float,
         start_reported: bool,
     ) -> None:
-        """Report a (mostly) streamed item back to the provider that owns it."""
+        """
+        Report a (mostly) streamed item back to the provider that owns it.
+
+        :param streamdetails: The stream details of the item.
+        :param finished: Whether the item streamed to its end.
+        :param seconds_streamed: Seconds of the item that streamed.
+        :param start_reported: Whether the start of its playback was reported to the provider.
+        """
         # a stream that reported the start of playback always reports its end too
         if not finished and not start_reported and seconds_streamed < 90:
             return
@@ -4475,8 +4492,9 @@ class StreamsAudio:
             streamdetails, seek_position, extra_input_args
         )
 
-        # pace ffmpeg at native rate for live sources; the producer (e.g.
-        # librespot's pipe backend) may otherwise write faster than realtime.
+        # hold what ffmpeg reads of a live source to playback speed: alone it paces a named
+        # pipe that ffmpeg reads itself and a compressed custom stream, which the pacer of
+        # _open_audio_source_generator passes on unpaced; its PCM is paced there already.
         # The initial burst grants a small bounded read-ahead so downstream
         # jitter does not immediately underrun the player. Providers that need
         # different pacing can pass their own -re/-readrate args to override.
@@ -4701,7 +4719,15 @@ class StreamsAudio:
         filter_params: list[str] | None,
         chunk_seconds: float,
     ) -> AsyncGenerator[bytes]:
-        """Stream a radio station as raw PCM, restarting it on fresh stream details when it fails."""
+        """
+        Stream a radio station as raw PCM, restarting it on fresh stream details when it fails.
+
+        :param streamdetails: Details of the station, pointed at the fresh stream on a restart.
+        :param pcm_format: Target PCM format the consumer expects.
+        :param seek_position: Requested seek offset in seconds.
+        :param filter_params: Optional ffmpeg filter expressions.
+        :param chunk_seconds: Size of each yielded chunk in seconds of audio.
+        """
         played = False
         failed_restarts = 0
         while True:
@@ -5507,10 +5533,12 @@ class StreamsAudio:
         """
         Resolve the queue's overlay source to the input for ffmpeg.
 
-        Returns the input, the descriptors it needs and whether its certificate must be verified.
+        The caller closes the descriptors.
 
-        Returns None (with a warning logged) when the source can not be resolved,
-        so the caller can degrade to music-only playback. The caller closes the descriptors.
+        :param queue: The queue whose overlay source to resolve.
+        :return: The input, the descriptors it needs and whether its certificate must be
+            verified; None (with a warning logged) when the source can not be resolved, so the
+            caller can degrade to music-only playback.
         """
         if not (mapping := queue.overlay_source):
             return None
