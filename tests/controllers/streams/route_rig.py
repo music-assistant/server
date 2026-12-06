@@ -79,7 +79,6 @@ ROUTE_STUBS = {
     "get_crossfade_mode": "the rig sets the crossfade of the queue",
     "_requested_item_ids": "the rig lets no other request hold the item",
     "_mark_served_to_end": "a spy on purpose: tests check which items were served to their end",
-    "_icy_framing": "not exercised by these tests yet",
     "_get_flow_start_item": "the live HLS tests set the item a flow starts at",
     "flow_stream_blends_items": "the live HLS tests set whether a flow blends its items",
     "_resolve_audio_source_request": "the live HLS tests set the source a request names",
@@ -328,6 +327,7 @@ class SingleItemRig:
             wraps=ctrl._update_audio_processing_context
         )
         ctrl.audio_processing = MagicMock()
+        ctrl._audio_analysis = MagicMock()
         ctrl._active_output_streams = 0
         ctrl._requested_item_ids.return_value = set()
         ctrl._release_abandoned_item_sources = AsyncMock()

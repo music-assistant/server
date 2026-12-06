@@ -219,6 +219,21 @@ async def test_a_radio_station_the_player_hangs_up_on_is_watched(rig: SingleItem
     )
 
 
+async def test_a_radio_station_announces_its_titles_to_a_player_that_asks(
+    rig: SingleItemRig,
+) -> None:
+    """A player that shows stream titles and asks for them hears where they come in the audio."""
+    rig.player.shows_stream_titles = True
+    streamdetails = rig.queue_item.streamdetails
+    assert streamdetails is not None
+    streamdetails.media_type = MediaType.RADIO
+    request, _download = rig.request(headers={"Icy-MetaData": "1"})
+
+    resp = await StreamsController.serve_queue_item_stream(rig.ctrl, request)
+
+    assert resp.headers["icy-metaint"] == "16384"
+
+
 @pytest.mark.parametrize(
     ("case", "noted"),
     [("track", True), ("stopped", False), ("radio", False), ("before_any_audio", False)],
