@@ -1440,6 +1440,27 @@ class TestSupportedFeatures:
             PlayerFeature.SET_MEMBERS,
         }
 
+    def test_active_sendspin_output_reports_accurate_timing(self) -> None:
+        """A speaker bridged through Sendspin reports accurate timing for the audio it plays."""
+        sendspin = make_protocol_snapshot(
+            "sendspin_1",
+            supported_features={PlayerFeature.ACCURATE_TIME},
+        )
+        airplay = make_protocol_snapshot(
+            "airplay_1",
+            supported_features={PlayerFeature.PLAY_MEDIA},
+        )
+
+        playing = _derive(
+            linked=(airplay, sendspin),
+            active_protocol=sendspin,
+            active_output_protocol="sendspin_1",
+        )
+        idle = _derive(linked=(airplay, sendspin))
+
+        assert PlayerFeature.ACCURATE_TIME in playing.supported_features
+        assert PlayerFeature.ACCURATE_TIME not in idle.supported_features
+
     def test_idle_linked_protocol_only_adds_what_works_without_playing(self) -> None:
         """An audio protocol that renders nothing adds announcements and grouping."""
         protocol = make_protocol_snapshot(

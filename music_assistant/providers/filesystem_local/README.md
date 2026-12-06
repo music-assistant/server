@@ -54,7 +54,8 @@ Neither have the tracks of the cloud sources and WebDAV: ratings are read with m
 the file itself.
 
 A `.lrc` file with the same name as a music file gives the track its synced lyrics, ahead of
-synced lyrics in the tags. Adding, changing or removing one reads its track again.
+synced lyrics in the tags. When it carries enhanced LRC word timings (`<mm:ss.xx>` inline tags),
+those become word-by-word lyrics too. Adding, changing or removing one reads its track again.
 
 ## When tags are missing
 

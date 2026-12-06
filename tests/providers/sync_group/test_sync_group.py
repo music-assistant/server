@@ -4498,6 +4498,28 @@ class TestSupportedFeaturesFromActiveMembers:
         assert PlayerFeature.GAPLESS_PLAYBACK in features
         assert PlayerFeature.MULTI_DEVICE_DSP in features
 
+    def test_accurate_time_comes_from_the_active_leader_only(self) -> None:
+        """The group reports accurate timing only while its active leader does."""
+        mass = _make_mock_mass()
+        sgp = _make_sync_group(mass)
+        leader = _make_member(mass, "leader", "sendspin")
+        member = _make_member(mass, "member", "sendspin")
+        member.state.supported_features = {PlayerFeature.PLAY_MEDIA, PlayerFeature.ACCURATE_TIME}
+        sgp.sync_leader = leader
+        sgp._attr_group_members = ["leader", "member"]
+
+        assert PlayerFeature.ACCURATE_TIME not in sgp.supported_features
+
+        leader.state.supported_features = {PlayerFeature.PLAY_MEDIA, PlayerFeature.ACCURATE_TIME}
+        assert PlayerFeature.ACCURATE_TIME in sgp.supported_features
+
+        leader.state.supported_features = {PlayerFeature.PLAY_MEDIA}
+        assert PlayerFeature.ACCURATE_TIME not in sgp.supported_features
+
+        leader.state.supported_features = {PlayerFeature.PLAY_MEDIA, PlayerFeature.ACCURATE_TIME}
+        sgp.sync_leader = None
+        assert PlayerFeature.ACCURATE_TIME not in sgp.supported_features
+
     def test_volume_comes_from_the_live_session_members_only(self) -> None:
         """A configured member that did not join the session cannot add volume control."""
         mass = _make_mock_mass()

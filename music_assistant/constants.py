@@ -72,7 +72,7 @@ PLAYLIST_MEDIA_TYPES: Final[tuple[MediaType, ...]] = (
 # a new enum value or error code, a change in what an existing field holds, or a command that
 # only the bundled frontend uses: the frontend ships in lockstep with the server and never
 # gates on this.
-API_SCHEMA_VERSION: Final[int] = 149
+API_SCHEMA_VERSION: Final[int] = 150
 
 # MIN_SCHEMA_VERSION is the minimum API schema version that the current server
 # version can work with. Only bump when there are breaking changes to existing
@@ -1118,6 +1118,7 @@ PROTOCOL_FEATURES: Final[set[PlayerFeature]] = {
 ACTIVE_PROTOCOL_FEATURES: Final[set[PlayerFeature]] = {
     # Player features that may be copied from the active output protocol
     *PROTOCOL_FEATURES,
+    PlayerFeature.ACCURATE_TIME,
     PlayerFeature.ENQUEUE,
     PlayerFeature.GAPLESS_PLAYBACK,
     PlayerFeature.MULTI_DEVICE_DSP,
