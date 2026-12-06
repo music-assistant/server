@@ -3,8 +3,8 @@ Tests for the stream without a length that the flow stream of a queue goes out a
 
 While it is written the response counts among the open streams of its queue, so a session that
 moves on can abort it. A request whose session moved on while its stream was set up ends without
-audio. An encode that fails while the stream is written ends the response, and the queue restarts
-where it plays. The audio overlay of the queue rides on the flow stream.
+audio. An encode that fails while the stream is written ends the response and leaves what comes
+next to the player. The audio overlay of the queue rides on the flow stream.
 """
 
 from __future__ import annotations
@@ -81,14 +81,18 @@ async def test_a_flow_request_whose_session_moved_on_during_its_setup_streams_no
     controller._finish_flow_stream.assert_not_awaited()
 
 
-async def test_a_flow_stream_whose_encode_fails_ends_its_response_and_watches_the_queue(
+async def test_a_flow_stream_whose_encode_fails_ends_its_response(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The failure is logged once, the connection is closed and no lead-out is held."""
+    """
+    The failure is logged once and the connection closed, without a lead-out or a restart.
+
+    The player is still connected when the handler returns: aiohttp closes the connection after.
+    """
     controller, request, _ = flow_handler_stopping_at_encode(monkeypatch, is_realtime=False)
     controller.mass.players.get_output_protocol.return_value.requires_content_length = True
     controller._finish_flow_stream = AsyncMock()
-    controller._watch_lost_stream = MagicMock()
+    request.transport = MagicMock()
 
     async def _failing_encode(**_kwargs: Any) -> AsyncGenerator[bytes]:
         yield b"a" * 1000
@@ -101,8 +105,8 @@ async def test_a_flow_stream_whose_encode_fails_ends_its_response_and_watches_th
     assert resp.force_closed
     controller.logger.error.assert_called_once()
     assert str(controller.logger.error.call_args.args[-1]) == "mix failed"
-    controller._watch_lost_stream.assert_called_once()
     controller._finish_flow_stream.assert_not_awaited()
+    controller.mass.call_later.assert_not_called()
     assert controller._open_item_streams == {}
     assert controller._active_output_streams == 0
 
