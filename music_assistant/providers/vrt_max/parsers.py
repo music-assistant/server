@@ -142,11 +142,6 @@ def _audio_player_mode(player: Any) -> dict[str, Any]:
     return {}
 
 
-def _first_broadcast_start(player: Any) -> datetime | None:
-    """Return the AudioPlayerMode broadcastStartDate from a player payload."""
-    return _parse_iso(_audio_player_mode(player).get("broadcastStartDate"))
-
-
 def _playlist_component_id(menu: Any) -> str | None:
     """Return the 'Playlist' tab componentId from an episode page menu."""
     if not isinstance(menu, dict):
