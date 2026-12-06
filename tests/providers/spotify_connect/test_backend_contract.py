@@ -198,6 +198,7 @@ def _make_provider(
     # a player that keeps no lead to re-sync, unless a test says otherwise
     output = mass.players.get_player.return_value.resolve_output_protocol.return_value
     output.resync_live_source = AsyncMock(return_value=None)
+    output.resolve_output_protocol.return_value = output
     # no live source session yet: every stream request starts a fresh selection
     mass.players.get_audio_source_session.return_value = None
     provider = object.__new__(SpotifyConnectProvider)
@@ -1708,6 +1709,8 @@ def _resync_output(mass: MagicMock) -> AsyncMock:
     :return: A mock awaited with the position the output read, once per re-sync.
     """
     output = mass.players.get_player.return_value.resolve_output_protocol.return_value
+    # a single player's protocol renders its own stream
+    output.resolve_output_protocol.return_value = output
     resync = AsyncMock()
 
     async def _resync_live_source(get_position: Any) -> None:
@@ -1817,6 +1820,26 @@ async def test_a_position_jump_during_playback_resyncs_the_player(
     await _let_the_resync_run()
 
     resync.assert_awaited_once_with(80.0)
+
+
+async def test_a_seek_on_a_sync_group_resyncs_the_protocol_of_its_leader(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A group whose leader plays its stream is re-synced through that leader's protocol."""
+    monkeypatch.setattr(provider_mod, "SEEK_RESYNC_SETTLE_S", 0)
+    provider, _daemon, mass = _make_provider(
+        FakeBackend(), playing=True, active_player_id="syncgroup1"
+    )
+    group_protocol = mass.players.get_player.return_value.resolve_output_protocol.return_value
+    group_protocol.resync_live_source = AsyncMock()
+    leader_protocol = MagicMock(resync_live_source=AsyncMock())
+    group_protocol.resolve_output_protocol.return_value = leader_protocol
+
+    await provider.on_source_control(_PLAYER_ID, SourceControl.SEEK, 42)
+    await _let_the_resync_run()
+
+    leader_protocol.resync_live_source.assert_awaited_once()
+    group_protocol.resync_live_source.assert_not_awaited()
 
 
 @pytest.mark.parametrize(("jump", "resynced"), [(1.9, False), (2.1, True)])

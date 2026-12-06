@@ -1554,7 +1554,10 @@ class SpotifyConnectProvider(PluginProvider):
             and (player := self.mass.players.get_player(player_id))
             and (output := player.resolve_output_protocol())
         ):
-            await output.resync_live_source(partial(self._playing_position, daemon))
+            # a group whose leader plays its stream re-syncs that leader's protocol
+            await output.resolve_output_protocol().resync_live_source(
+                partial(self._playing_position, daemon)
+            )
 
     @property
     def _soloist_configured(self) -> bool:
