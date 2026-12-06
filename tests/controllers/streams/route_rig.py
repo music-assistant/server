@@ -79,7 +79,6 @@ ROUTE_STUBS = {
     "get_crossfade_mode": "the rig sets the crossfade of the queue",
     "_requested_item_ids": "the rig lets no other request hold the item",
     "_mark_served_to_end": "a spy on purpose: tests check which items were served to their end",
-    "_watch_lost_stream": "not exercised by these tests yet",
     "_icy_framing": "not exercised by these tests yet",
     "_get_flow_start_item": "the live HLS tests set the item a flow starts at",
     "flow_stream_blends_items": "the live HLS tests set whether a flow blends its items",

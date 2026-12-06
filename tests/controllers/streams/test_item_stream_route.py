@@ -19,12 +19,14 @@ from music_assistant_models.enums import MediaType
 from music_assistant_models.errors import AudioError
 
 from music_assistant.constants import VERBOSE_LOG_LEVEL
+from music_assistant.controllers.streams.constants import LOST_STREAM_GRACE
 from music_assistant.controllers.streams.controller import StreamsController
 from music_assistant.helpers.webserver import REDACTED_HEADER_VALUE
 from tests.controllers.streams.route_rig import (
     ITEM_ID,
     PCM_16,
     PLAYER_ADDRESS,
+    PLAYER_ID,
     QUEUE_ID,
     SESSION_ID,
     SingleItemRig,
@@ -193,6 +195,27 @@ async def test_the_log_of_a_request_leaves_out_its_credentials(rig: SingleItemRi
         request.path,
         PLAYER_ADDRESS,
         {"Authorization": REDACTED_HEADER_VALUE},
+    )
+
+
+async def test_a_radio_station_the_player_hangs_up_on_is_watched(rig: SingleItemRig) -> None:
+    """A station never ends by itself, so its queue restarts unless the player asks again."""
+    streamdetails = rig.queue_item.streamdetails
+    assert streamdetails is not None
+    streamdetails.media_type = MediaType.RADIO
+    streamdetails.duration = None
+    request, _download = rig.request(wanted=len(CHUNK))
+
+    await StreamsController.serve_queue_item_stream(rig.ctrl, request)
+
+    rig.ctrl.mass.call_later.assert_called_once_with(
+        LOST_STREAM_GRACE,
+        rig.ctrl._restart_lost_stream_unless_reopened,
+        QUEUE_ID,
+        SESSION_ID,
+        PLAYER_ID,
+        ITEM_ID,
+        task_id=f"lost_stream_{QUEUE_ID}_{PLAYER_ID}",
     )
 
 
