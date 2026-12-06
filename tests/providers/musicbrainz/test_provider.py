@@ -64,6 +64,7 @@ def _provider(
     """
     with patch.object(MusicbrainzProvider, "__init__", lambda *_a, **_kw: None):
         provider = MusicbrainzProvider.__new__(MusicbrainzProvider)
+    provider.mass = _mass_without_proxy()
 
     async def _answer(endpoint: str, **_kwargs: Any) -> Any:
         return release_group_response if endpoint == "release-group" else response
@@ -74,6 +75,13 @@ def _provider(
     api_client.get_url_data = AsyncMock(side_effect=partial(_url_lookup_via, get_data))
     provider._api_client = api_client
     return provider, get_data
+
+
+def _mass_without_proxy() -> MagicMock:
+    """Return a MusicAssistant mock whose provider proxy is switched off, as it is by default."""
+    mass = MagicMock()
+    mass.provider_proxy.active = False
+    return mass
 
 
 def _recordings(*first_release_dates: str | None) -> dict[str, Any]:
@@ -948,6 +956,7 @@ def _routed_provider(routes: dict[str, Any]) -> tuple[MusicbrainzProvider, Async
     """
     with patch.object(MusicbrainzProvider, "__init__", lambda *_a, **_kw: None):
         provider = MusicbrainzProvider.__new__(MusicbrainzProvider)
+    provider.mass = _mass_without_proxy()
     provider.logger = MagicMock()
 
     async def _answer(endpoint: str, **kwargs: Any) -> Any:
@@ -2281,8 +2290,9 @@ async def test_resolve_artist_spends_a_bounded_number_of_requests_per_leg() -> N
         f"isrc/{ISRC}",
         f"isrc/{ISRC}",
         f"isrc/{ISRC}",
-        # the name search tries a strict and a loose query per track
-        *["recording?query"] * 6,
+        "recording?query",
+        "recording?query",
+        "recording?query",
     ]
 
 
@@ -2475,6 +2485,7 @@ def _browsing_provider(pages: dict[str, Any]) -> tuple[MusicbrainzProvider, Magi
     """Return a MusicbrainzProvider and its mock API client, answering a browse per offset."""
     with patch.object(MusicbrainzProvider, "__init__", lambda *_a, **_kw: None):
         provider = MusicbrainzProvider.__new__(MusicbrainzProvider)
+    provider.mass = _mass_without_proxy()
     provider.logger = MagicMock()
 
     async def _answer(_endpoint: str, **kwargs: Any) -> Any:

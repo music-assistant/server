@@ -906,11 +906,11 @@ class TestGroupAndMemberLockOrder:
         assert "playback_member" not in lock_keys
 
     @pytest.mark.parametrize("command", ["play", "resume", "resume-with-media"])
-    async def test_a_command_that_waits_for_an_announcement_needs_access_to_the_group(
+    async def test_a_command_during_an_announcement_cannot_control_an_inaccessible_group(
         self, mock_mass: MagicMock, command: str
     ) -> None:
         """
-        A play or resume that waits for the member's announcement is refused on the group.
+        Play is discarded; a resume waiting for the announcement is refused on the group.
 
         The announcement takes the member out of its group and joins it back under the
         member's lock, so the command finds the group only once it holds that lock.
@@ -957,16 +957,21 @@ class TestGroupAndMemberLockOrder:
             # the member plays the clip on its own, so the command passes its first check
             assert member.active_group != "g1"
             task = asyncio.create_task(commands[command]())
-            for _ in range(20):
-                await asyncio.sleep(0)
-            assert not task.done()
+            if command == "play":
+                await asyncio.wait_for(task, timeout=1)
+            else:
+                for _ in range(20):
+                    await asyncio.sleep(0)
+                assert not task.done()
             finish.set()
             async with asyncio.timeout(5):
                 await announcement
-                with pytest.raises(
-                    InsufficientPermissions, match=r"limited does not have access to player Group$"
-                ):
-                    await task
+                if command != "play":
+                    with pytest.raises(
+                        InsufficientPermissions,
+                        match=r"limited does not have access to player Group$",
+                    ):
+                        await task
 
         assert member.active_group == "g1"
         device_calls["g1_group", "play_media"].assert_not_awaited()

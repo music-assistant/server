@@ -60,6 +60,7 @@ def _provider(
     provider._multi_channel_speakers = {}
     provider._sent_groups = {}
     provider._client_event_task_counts = {}
+    provider._clients_to_add_after_event = set()
     added: list[str] = []
     provider._handle_client_added = MagicMock(  # type: ignore[method-assign]
         side_effect=lambda client_id, _version: added.append(client_id)
@@ -142,12 +143,27 @@ async def test_a_client_registered_in_process_is_added_again() -> None:
     assert added == ["bridge_aabbccddeeff"]
 
 
-async def test_a_client_whose_event_is_being_handled_is_left_to_it() -> None:
-    """A client still being added, updated or removed is not added a second time."""
+async def test_a_client_whose_event_is_being_handled_is_added_once_that_is_done() -> None:
+    """A client still being added, updated or removed is added only once that is done."""
     provider, added = _provider([_client("busy")])
     provider._client_event_versions["busy"] = 1
 
     await provider.discover_players()
+
+    assert added == []
+    provider._finish_client_event("busy")
+    assert added == ["busy"]
+
+
+async def test_a_client_that_went_away_while_its_event_was_handled_is_not_added() -> None:
+    """A client that disconnected before its event was handled is not added afterwards."""
+    client = _client("busy")
+    provider, added = _provider([client])
+    provider._client_event_versions["busy"] = 1
+    await provider.discover_players()
+
+    client.is_connected = False
+    provider._finish_client_event("busy")
 
     assert added == []
 

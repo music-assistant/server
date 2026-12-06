@@ -437,8 +437,8 @@ output.
 ## Configuration Storage
 
 Every player has a record under `players/{player_id}` (base keys, its name, and the values of the
-entries every player gets: controls, volume limits, announcement settings, icon, visibility,
-preferred output, plus what the player stores itself: legacy ids, last seen, device info, the defaults of its own
+entries every player gets: icon, visibility, preferred output, and for a player that renders audio
+also controls, volume limits and announcement settings, plus what the player stores itself: legacy ids, last seen, device info, the defaults of its own
 protocol (`protocol_defaults`), `session_only`, `created_at`). Every protocol has a record under `player_protocols/{protocol_id}`:
 its provider, the id of its player (the edge), its role, whether it is used as an output of its
 player (`enabled`), the values of the entries it declares, the audio settings of its output, what
@@ -742,6 +742,10 @@ and still waits for another one, holds that off.
   alone, so announcements to several members of one group play at the same time. A player whose
   music stops for an announcement played as media stays published as playing, with its queue at the
   position the music stopped at, until the music plays again.
+  Play, pause, play/pause, next and previous commands received during an announcement on the
+  player or its playback owner are discarded rather than waiting to act on the music afterwards.
+  The task restoring playback after the announcement may still issue these commands. Volume
+  and stop keep their normal handling.
 - **Audio sources** ([audio_sources.py](audio_sources.py)): a live source of a provider (an
   `AudioSource`, such as Spotify Connect) plays on a player independently of its queue. Any
   provider type can deliver them by mixing in `AudioSourceMixin`
@@ -844,7 +848,8 @@ for as long as it plays. The warning logged at the timeout shows where the holde
 
 Attaching protocols is serialized by one lock of the controller, so an object that replaces
 another under the same protocol id waits for an attach of that id that is still running. A detach
-does not wait for it: it stops an attach of its protocol that is in progress.
+does not wait for it: it stops an attach of its protocol that is in progress, and calls off a
+registration of it that still waits for the lock.
 
 ### Lock Ordering
 

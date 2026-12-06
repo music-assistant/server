@@ -15,7 +15,7 @@ import os
 from contextlib import suppress
 from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Final
 
 from music_assistant_models.enums import ContentType, StreamType
 from music_assistant_models.media_items import AudioFormat
@@ -65,6 +65,23 @@ STREAM_READ_CHUNK = 16384
 # Port range the go-librespot API server binds to (loopback only, one per instance).
 API_PORT_RANGE_START = 38800
 API_PORT_RANGE_END = 38900
+
+# Daemon log markers of Spotify refusing go-librespot, with the warning to log (%s = device name).
+SPOTIFY_REFUSAL_WARNINGS: Final[dict[str, str]] = {
+    # login5 refused the zeroconf or the persisted credentials
+    "INVALID_CREDENTIALS": (
+        "Spotify refused the login on Spotify Connect device '%s'. Spotify is phasing out the "
+        "go-librespot playback engine: reconfigure the Spotify Connect plugin and switch its "
+        "playback engine to Spotify Soloist."
+    ),
+    # the audio key of a track was refused
+    "failed retrieving aes key": (
+        "Spotify refused to play a track on Spotify Connect device '%s'. Spotify is phasing out "
+        "the go-librespot playback engine and only lets accounts that used it in the past year "
+        "play on it: if no track plays, reconfigure the Spotify Connect plugin and switch its "
+        "playback engine to Spotify Soloist."
+    ),
+}
 
 
 class GoLibrespotBackend(SpotifyConnectBackend):
@@ -121,6 +138,7 @@ class GoLibrespotBackend(SpotifyConnectBackend):
         self._proc: AsyncProcess | None = None
         self._restart_error_count = 0
         self._session_active: bool = False
+        self._warned_refusals: set[str] = set()
         # _audio_format is the original Spotify source codec (Ogg Vorbis at the
         # configured tier's bitrate), advertised to clients for display.
         # _decoded_audio_format is the raw PCM go-librespot actually writes to its
@@ -345,6 +363,7 @@ class GoLibrespotBackend(SpotifyConnectBackend):
                 self.logger.info("Started Spotify Connect background daemon [%s]", self.name)
                 async for line in proc.iter_stderr():
                     self.logger.debug("[%s] %s", self.name, line)
+                    self._warn_on_spotify_refusal(line)
             except asyncio.CancelledError:
                 raise
             except Exception as err:  # noqa: BLE001 - any daemon failure leads to a restart
@@ -494,3 +513,10 @@ class GoLibrespotBackend(SpotifyConnectBackend):
                 error=data.get("message"),
             )
         return BackendEvent(BackendEventType.OTHER, context_uri=context_uri, track_uri=track_uri)
+
+    def _warn_on_spotify_refusal(self, line: str) -> None:
+        """Log a warning when a daemon log line shows Spotify refusing go-librespot, once per kind."""
+        for marker, warning in SPOTIFY_REFUSAL_WARNINGS.items():
+            if marker in line and marker not in self._warned_refusals:
+                self._warned_refusals.add(marker)
+                self.logger.warning(warning, self._publish_name)

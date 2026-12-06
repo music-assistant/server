@@ -1250,7 +1250,7 @@ class StreamsAudio:
         channel_value = (
             SPEAKER_CHANNEL_OUTPUT.get(channel, "stereo")
             if channel is not None
-            else self._get_output_channels(player, protocol_id)
+            else self.get_output_channels(player, protocol_id)
         )
         source_channel = None
         channel_mix = ""
@@ -1360,6 +1360,30 @@ class StreamsAudio:
             media_type,
             source_bit_depth,
         )
+
+    def get_output_channels(self, player: PlayerProtocol | None, protocol_id: str) -> str:
+        """
+        Return the configured output channels for the rendering protocol.
+
+        A protocol that rides on another one (such as a Sendspin bridge on an AirPlay
+        output) plays the value stored on the protocol it rides on; any other protocol
+        plays the value stored on itself (the protocol section of the config UI). Else
+        the value stored on the own protocol of its player (the native section) applies,
+        else stereo.
+
+        :param player: The protocol that renders the audio, if it is attached.
+        :param protocol_id: The id of the protocol that renders the audio.
+        """
+        own = player.player.own_protocol if player and player.player else None
+        fallback = (
+            self.mass.config.get_protocol_value(own.protocol_id, CONF_OUTPUT_CHANNELS, "stereo")
+            if own
+            else "stereo"
+        )
+        source_id = protocol_id
+        if player:
+            source_id = player.underlying_protocol_id or player.protocol_id
+        return self.mass.config.get_protocol_value(source_id, CONF_OUTPUT_CHANNELS, fallback)
 
     def item_output_format(
         self, output_codec: ContentType, player: PlayerProtocol, streamdetails: StreamDetails
@@ -1655,7 +1679,6 @@ class StreamsAudio:
                 async for chunk in source_pcm:
                     yield chunk
             return
-        filter_params: list[str] = []
 
         logger = self.logger.getChild("queue_item_stream")
 
@@ -1748,65 +1771,9 @@ class StreamsAudio:
                 return
             streamdetails = queue_item.streamdetails
             assert streamdetails  # for type checking
-            if (
-                streamdetails.queue_id
-                and streamdetails.volume_normalization_mode == VolumeNormalizationMode.DYNAMIC
-            ):
-                # a measurement may have finished ahead in the buffer while it got ready
-                streamdetails.volume_normalization_mode = self._resolve_normalization_mode(
-                    streamdetails, streamdetails.queue_id
-                )
-
-            # handle volume normalization
-            gain_correct: float | None = None
-            gain_stage: GainStage | None = None
-            if streamdetails.volume_normalization_mode == VolumeNormalizationMode.DYNAMIC:
-                if (item_gain := self.item_gains.get(streamdetails)) is None:
-                    start_gain = await self._estimate_start_gain(
-                        queue_item, streamdetails, loudness_estimate
-                    )
-                    item_gain = self.item_gains.get_or_create(streamdetails, start_gain)
-                if GainStage.supports(audio_buffer.pcm_format):
-                    if audio_buffer.mode == BufferMode.ROLLING:
-                        item_gain.follow_rolling_buffer(audio_buffer)
-                    await GainStage.load()
-                    gain_stage = GainStage(
-                        item_gain,
-                        audio_buffer.pcm_format,
-                        partial(self._correct_item_gain, streamdetails, item_gain),
-                    )
-                gain_correct = round(item_gain.gain_at(seek_position_ms / 1000), 2)
-                if gain_stage is None:
-                    filter_params.append(f"volume={gain_correct}dB")
-            elif streamdetails.volume_normalization_mode == VolumeNormalizationMode.FIXED_GAIN:
-                gain_correct = self._fixed_normalization_gain(streamdetails)
-                filter_params.append(f"volume={gain_correct}dB")
-            elif (
-                streamdetails.volume_normalization_mode == VolumeNormalizationMode.MEASUREMENT_ONLY
-            ):
-                target_loudness = (
-                    float(streamdetails.target_loudness)
-                    if streamdetails.target_loudness is not None
-                    else 0.0
-                )
-                if streamdetails.prefer_album_loudness and streamdetails.loudness_album is not None:
-                    gain_correct = target_loudness - float(streamdetails.loudness_album)
-                elif streamdetails.loudness is not None:
-                    gain_correct = target_loudness - float(streamdetails.loudness)
-                else:
-                    gain_correct = 0.0
-                gain_correct = round(gain_correct, 2)
-                filter_params.append(f"volume={gain_correct}dB")
-            streamdetails.volume_normalization_gain_correct = gain_correct
-            # a positive gain can push peaks past full scale, and the gain of a stage can still
-            # be corrected upwards; a player's DSP chain owns its limiting
-            if (
-                gain_stage is not None or (gain_correct is not None and gain_correct > 0)
-            ) and not self._is_dsp_active_for_queue(streamdetails.queue_id):
-                filter_params.append(
-                    f"alimiter=limit={NORMALIZATION_LIMITER_CEILING_DB}dB"
-                    ":level=false:asc=true:latency=true"
-                )
+            filter_params, gain_stage, gain_correct = await self._prepare_volume_normalization(
+                queue_item, streamdetails, audio_buffer, seek_position_ms, loudness_estimate
+            )
 
             # handle playback speed
             if playback_speed != 1.0:
@@ -1861,7 +1828,6 @@ class StreamsAudio:
             finished = False
             start_reported = False
             next_buffer_triggered = False
-            hinted_item_id: str | None = None
             stream_started_at = asyncio.get_event_loop().time()
             try:
                 async for chunk in media_stream_gen:
@@ -1903,27 +1869,6 @@ class StreamsAudio:
                     ):
                         next_buffer_triggered = True
                         self.mass.player_queues.prepare_next_audio_buffer(
-                            queue_item.queue_id, queue_item.queue_item_id
-                        )
-                    # a realtime source can only line up the next item while it still delivers
-                    # this one, and it can be well ahead of what the player read: hint by how
-                    # far the source is, and again when another item comes to follow this one
-                    if (
-                        audio_buffer.is_realtime
-                        and not audio_buffer.eof
-                        and streamdetails.duration
-                        and audio_buffer.first_buffered_chunk + audio_buffer.seconds_available
-                        >= streamdetails.duration - NEXT_ITEM_LEAD_SECONDS
-                        and (
-                            next_item := self.mass.player_queues.get_next_item(
-                                queue_item.queue_id, queue_item.queue_item_id
-                            )
-                        )
-                        and next_item.queue_item_id
-                        not in (queue_item.queue_item_id, hinted_item_id)
-                    ):
-                        hinted_item_id = next_item.queue_item_id
-                        self.mass.player_queues.hint_next_item(
                             queue_item.queue_id, queue_item.queue_item_id
                         )
                     yield chunk
@@ -3577,6 +3522,89 @@ class StreamsAudio:
             return None
         return cast("MusicProvider", provider)
 
+    async def _prepare_volume_normalization(
+        self,
+        queue_item: QueueItem,
+        streamdetails: StreamDetails,
+        audio_buffer: AudioBuffer,
+        seek_position_ms: int,
+        loudness_estimate: tuple[StreamDetails, asyncio.Task[RelatedLoudness | None]] | None,
+    ) -> tuple[list[str], GainStage | None, float | None]:
+        """
+        Prepare the volume normalization of a queue item stream whose buffer is ready.
+
+        Sets the normalization mode and gain correction of the stream details to what the
+        stream applies.
+
+        :param queue_item: The queue item to stream.
+        :param streamdetails: The stream details the buffer was prepared for.
+        :param audio_buffer: The buffer the stream reads from.
+        :param seek_position_ms: The position the stream starts at, in milliseconds.
+        :param loudness_estimate: The lookup of the item's related loudness, if one was
+            started, with the stream details it was started for.
+        :return: The filter params that apply the gain and its limiter, the gain stage that
+            applies the gain instead of a filter, and the gain correction in dB.
+        """
+        filter_params: list[str] = []
+        if (
+            streamdetails.queue_id
+            and streamdetails.volume_normalization_mode == VolumeNormalizationMode.DYNAMIC
+        ):
+            # a measurement may have finished ahead in the buffer while it got ready
+            streamdetails.volume_normalization_mode = self._resolve_normalization_mode(
+                streamdetails, streamdetails.queue_id
+            )
+
+        # handle volume normalization
+        gain_correct: float | None = None
+        gain_stage: GainStage | None = None
+        if streamdetails.volume_normalization_mode == VolumeNormalizationMode.DYNAMIC:
+            if (item_gain := self.item_gains.get(streamdetails)) is None:
+                start_gain = await self._estimate_start_gain(
+                    queue_item, streamdetails, loudness_estimate
+                )
+                item_gain = self.item_gains.get_or_create(streamdetails, start_gain)
+            if GainStage.supports(audio_buffer.pcm_format):
+                if audio_buffer.mode == BufferMode.ROLLING:
+                    item_gain.follow_rolling_buffer(audio_buffer)
+                await GainStage.load()
+                gain_stage = GainStage(
+                    item_gain,
+                    audio_buffer.pcm_format,
+                    partial(self._correct_item_gain, streamdetails, item_gain),
+                )
+            gain_correct = round(item_gain.gain_at(seek_position_ms / 1000), 2)
+            if gain_stage is None:
+                filter_params.append(f"volume={gain_correct}dB")
+        elif streamdetails.volume_normalization_mode == VolumeNormalizationMode.FIXED_GAIN:
+            gain_correct = self._fixed_normalization_gain(streamdetails)
+            filter_params.append(f"volume={gain_correct}dB")
+        elif streamdetails.volume_normalization_mode == VolumeNormalizationMode.MEASUREMENT_ONLY:
+            target_loudness = (
+                float(streamdetails.target_loudness)
+                if streamdetails.target_loudness is not None
+                else 0.0
+            )
+            if streamdetails.prefer_album_loudness and streamdetails.loudness_album is not None:
+                gain_correct = target_loudness - float(streamdetails.loudness_album)
+            elif streamdetails.loudness is not None:
+                gain_correct = target_loudness - float(streamdetails.loudness)
+            else:
+                gain_correct = 0.0
+            gain_correct = round(gain_correct, 2)
+            filter_params.append(f"volume={gain_correct}dB")
+        streamdetails.volume_normalization_gain_correct = gain_correct
+        # a positive gain can push peaks past full scale, and the gain of a stage can still
+        # be corrected upwards; a player's DSP chain owns its limiting
+        if (
+            gain_stage is not None or (gain_correct is not None and gain_correct > 0)
+        ) and not self._is_dsp_active_for_queue(streamdetails.queue_id):
+            filter_params.append(
+                f"alimiter=limit={NORMALIZATION_LIMITER_CEILING_DB}dB"
+                ":level=false:asc=true:latency=true"
+            )
+        return filter_params, gain_stage, gain_correct
+
     def _resolve_normalization_mode(
         self, streamdetails: StreamDetails, queue_id: str
     ) -> VolumeNormalizationMode:
@@ -5114,8 +5142,7 @@ class StreamsAudio:
         # PCM it delivers here, and providers that advertise a codec instead rely
         # on the ffmpeg path below to notice their source ending
         if streamdetails.audio_format == pcm_format:
-            source_gen = self._open_audio_source_generator(streamdetails)
-            async with aclosing(realtime_pcm_pacer(source_gen, pcm_format)) as paced:
+            async with aclosing(self._open_audio_source_generator(streamdetails)) as paced:
                 async for chunk in paced:
                     yield chunk
             return
@@ -5137,23 +5164,29 @@ class StreamsAudio:
         seek_position: int = 0,
     ) -> AsyncGenerator[bytes]:
         """
-        Open the raw PCM generator for an AudioSource.
+        Open the raw PCM generator for an AudioSource, paced at its own sample rate.
 
         :param streamdetails: Details of the AudioSource to stream.
         :param seek_position: Requested seek offset in seconds.
         """
+        arriving_format = arriving_audio_format(streamdetails)
         if streamdetails.stream_type == StreamType.CUSTOM:
             stream_prov = self._issuing_stream_provider(streamdetails)
-            audio_source = stream_prov.get_audio_stream(
-                streamdetails, seek_position=seek_position if streamdetails.can_seek else 0
+            audio_source = audio_source_silence_keepalive(
+                stream_prov.get_audio_stream(
+                    streamdetails, seek_position=seek_position if streamdetails.can_seek else 0
+                ),
+                arriving_format,
             )
-            return audio_source_silence_keepalive(
-                audio_source, arriving_audio_format(streamdetails)
-            )
-        if streamdetails.stream_type == StreamType.NAMED_PIPE:
+        elif streamdetails.stream_type == StreamType.NAMED_PIPE:
             assert isinstance(streamdetails.path, str)  # for type checking
-            return read_named_pipe(streamdetails.path)
-        raise AudioError(f"Unsupported stream_type {streamdetails.stream_type} for AudioSource")
+            audio_source = read_named_pipe(streamdetails.path)
+        else:
+            raise AudioError(f"Unsupported stream_type {streamdetails.stream_type} for AudioSource")
+        # -readrate limits how fast ffmpeg reads, not how fast the pipe in front of it
+        # fills: unpaced, a producer that writes faster than realtime (librespot's pipe
+        # backend) fills every buffer behind it with audio that a skip has to play out.
+        return realtime_pcm_pacer(audio_source, arriving_format)
 
     def _issuing_stream_provider(self, streamdetails: StreamDetails) -> AudioStreamMixin:
         """
@@ -5286,7 +5319,7 @@ class StreamsAudio:
         if output_format_str == "pcm":
             content_type = ContentType.from_bit_depth(output_bit_depth)
 
-        output_channels_str = self._get_output_channels(player, player.protocol_id)
+        output_channels_str = self.get_output_channels(player, player.protocol_id)
         fmt = AudioFormat(
             content_type=content_type,
             sample_rate=output_sample_rate,
@@ -5295,30 +5328,6 @@ class StreamsAudio:
         )
         fmt.bit_rate = get_bit_rate(fmt)
         return fmt
-
-    def _get_output_channels(self, player: PlayerProtocol | None, protocol_id: str) -> str:
-        """
-        Return the configured output channels for the rendering protocol.
-
-        A protocol that rides on another one (such as a Sendspin bridge on an AirPlay
-        output) plays the value stored on the protocol it rides on; any other protocol
-        plays the value stored on itself (the protocol section of the config UI). Else
-        the value stored on the own protocol of its player (the native section) applies,
-        else stereo.
-
-        :param player: The protocol that renders the audio, if it is attached.
-        :param protocol_id: The id of the protocol that renders the audio.
-        """
-        own = player.player.own_protocol if player and player.player else None
-        fallback = (
-            self.mass.config.get_protocol_value(own.protocol_id, CONF_OUTPUT_CHANNELS, "stereo")
-            if own
-            else "stereo"
-        )
-        source_id = protocol_id
-        if player:
-            source_id = player.underlying_protocol_id or player.protocol_id
-        return self.mass.config.get_protocol_value(source_id, CONF_OUTPUT_CHANNELS, fallback)
 
     def _get_crossover_params(
         self, protocol_id: str, audio_format: AudioFormat, *, subwoofer: bool

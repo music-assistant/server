@@ -217,9 +217,16 @@ async def api_request(
     Returns the response text on success or raises `ActionUnavailable` on failure.
     """
     url, auth = _api_target(provider, endpoint)
-    return await _request_with_session(
-        provider.mass.http_session, method, url, json_data, timeout, auth
-    )
+    session = provider.mass.http_session
+    try:
+        return await _request_with_session(session, method, url, json_data, timeout, auth)
+    except (aiohttp.ServerDisconnectedError, aiohttp.ClientOSError) as err:
+        if isinstance(err, aiohttp.ClientConnectorError):
+            raise
+        # the skill server may close a pooled keep-alive connection while it is idle,
+        # and aiohttp does not retry a POST on a fresh one by itself
+        _LOGGER.debug("Retrying request to %s on a fresh connection: %s", url, err)
+        return await _request_with_session(session, method, url, json_data, timeout, auth)
 
 
 def _api_target(provider: PlayerProvider, endpoint: str) -> tuple[str, BasicAuth | None]:

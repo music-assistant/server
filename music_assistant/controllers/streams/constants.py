@@ -186,6 +186,11 @@ ALLOWANCE_RATE: Final[float] = 1.1
 # MP3 encoder needs its first three frames for the same.
 RUN_IN_SECONDS: Final[int] = 1
 
+# Seconds a segment may start ahead of where the player is estimated to play: the start of
+# its playback run plus the time since. A player that reads every listed segment at once
+# keeps the allowance of the stream for a seek. See the usage policy.
+LEAD_CAP_SECONDS: Final[int] = 30
+
 # Every stream goes out at playback speed once it has handed over its head start.
 _PACE: Final[str] = "1.0"
 
@@ -325,8 +330,7 @@ VOICE_OVER_RAMP: Final[float] = 0.4
 # Maximum wait for a provider source-stream slot before a speculative attempt gives up.
 STREAM_SLOT_WAIT_TIMEOUT: Final[float] = 5.0
 
-# Seconds before the end of a queue item at which the item after it is prepared, or hinted to
-# the realtime source of the item.
+# Seconds before the end of a queue item at which the item after it is prepared.
 NEXT_ITEM_LEAD_SECONDS: Final[int] = 60
 
 # Seconds an AudioBuffer may go unread before it releases its audio. The queue's pause timeout

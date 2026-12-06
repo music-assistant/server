@@ -527,6 +527,24 @@ async def test_play_runs_the_queue_on_the_fake_protocol(scenario: Scenario) -> N
     await scenario.idle()
 
 
+async def test_play_lets_the_clock_run_until_a_group_reports_its_leader(
+    scenario: Scenario, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """play() returns once a sync group reports that it plays, a debounce after its leader."""
+    # without the palette update of the track, the group reports playing only after the debounce
+    monkeypatch.setattr(
+        scenario.mass.players, "_schedule_palette_fetch", lambda *_args, **_kwargs: None
+    )
+    _, speakers = await _speakers(scenario, "Kitchen", "Office")
+    group_id = await _group(scenario, "sync_group", *[_player_id(scenario, x) for x in speakers])
+    start = scenario.mass.loop.time()
+
+    await scenario.play(group_id)
+
+    assert scenario.mass.loop.time() > start
+    await _stop(scenario, group_id)
+
+
 @pytest.mark.parametrize("group_type", [None, "sync_group", "universal_group"])
 async def test_a_device_plays_a_new_stream_from_its_start(
     scenario: Scenario, group_type: str | None

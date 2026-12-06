@@ -39,7 +39,8 @@ from music_assistant.mass import MusicAssistant
 from music_assistant.models.media_capabilities import AudioSourceMixin
 from music_assistant.models.player import Player
 from music_assistant.models.plugin import PluginProvider
-from tests.common import MockProtocol, MockProvider, attach_mock
+from tests.common import MockProtocol, MockProvider, attach_mock, virtual_loop_clock
+from tests.controllers.streams.route_rig import real_streams_controller
 
 # -------------------------------------------------------------------- fixtures
 
@@ -735,6 +736,7 @@ class TestAudioSourceSilenceKeepalive:
         assert out == [b"chunk1", b"chunk2"]
 
     @pytest.mark.asyncio
+    @pytest.mark.usefixtures("virtual_clock")
     async def test_inserts_silence_during_idle_gap(self) -> None:
         """A producer that stalls longer than the threshold should see silence inserted."""
         from music_assistant.helpers.audio import (  # noqa: PLC0415
@@ -781,12 +783,16 @@ class TestAudioSourceSilenceKeepalive:
                 await asyncio.sleep(max(0.0, start + index * 0.02 - loop.time()))
                 yield chunk
 
-        asyncio.get_running_loop().call_later(0.3, time.sleep, stall_s)
-        out = [c async for c in audio_source_silence_keepalive(_inner(), pcm_format)]
+        # a callback that moves the clock on stalls the loop as one that blocks does, while
+        # the stalls of a busy machine leave this clock alone
+        with virtual_loop_clock() as stall_loop:
+            asyncio.get_running_loop().call_later(0.3, stall_loop, stall_s)
+            out = [c async for c in audio_source_silence_keepalive(_inner(), pcm_format)]
 
         assert out == [chunk] * 50
 
     @pytest.mark.asyncio
+    @pytest.mark.usefixtures("virtual_clock")
     async def test_idle_source_gets_realtime_silence(self) -> None:
         """Silence keeps pace with the idle time, also when each write costs the consumer time."""
         from music_assistant.helpers.audio import (  # noqa: PLC0415
@@ -815,6 +821,7 @@ class TestAudioSourceSilenceKeepalive:
         assert idle_s - 0.1 <= silence_s <= idle_s + 0.02
 
     @pytest.mark.asyncio
+    @pytest.mark.usefixtures("virtual_clock")
     async def test_queued_audio_goes_out_before_catch_up_silence(self) -> None:
         """Audio that arrived while the consumer was busy is relayed ahead of further silence."""
         from music_assistant.helpers.audio import (  # noqa: PLC0415
@@ -869,6 +876,7 @@ class TestAudioSourceSilenceKeepalive:
             await anext(stream)
 
     @pytest.mark.asyncio
+    @pytest.mark.usefixtures("virtual_clock")
     async def test_cancellation_with_full_queue_completes(self) -> None:
         """Cancelling the wrapper also closes a source blocked on a full queue."""
         from music_assistant.helpers.audio import (  # noqa: PLC0415
@@ -891,11 +899,15 @@ class TestAudioSourceSilenceKeepalive:
         assert await anext(stream) == b"audio"
         await asyncio.wait_for(queue_full.wait(), timeout=1)
 
-        await asyncio.wait_for(stream.aclose(), timeout=1)
+        async with asyncio.timeout(1) as guard:
+            await stream.aclose()
 
+        # the stream swallows the cancellation of the guard, so the guard tells whether it fired
+        assert not guard.expired()
         assert source_closed.is_set()
 
     @pytest.mark.asyncio
+    @pytest.mark.usefixtures("virtual_clock")
     async def test_cancellation_with_full_queue_propagates_cleanup_error(self) -> None:
         """Source cleanup errors propagate without blocking wrapper cancellation."""
         from music_assistant.helpers.audio import (  # noqa: PLC0415
@@ -940,7 +952,7 @@ class TestAudioSourceSilenceKeepalive:
     async def test_custom_audio_source_path_applies_wrapper(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """CUSTOM AudioSources are wrapped using the format their bytes arrive in."""
+        """CUSTOM AudioSources are wrapped and paced using the format their bytes arrive in."""
         decoded_format = _audio_format()
         wrapped_formats: list[AudioFormat] = []
 
@@ -954,9 +966,22 @@ class TestAudioSourceSilenceKeepalive:
             async for chunk in inner:
                 yield chunk
 
+        paced_formats: list[AudioFormat] = []
+
+        async def _pacer(
+            inner: AsyncGenerator[bytes], pcm_format: AudioFormat
+        ) -> AsyncGenerator[bytes]:
+            paced_formats.append(pcm_format)
+            async for chunk in inner:
+                yield chunk
+
         monkeypatch.setattr(
             "music_assistant.controllers.streams.audio.audio_source_silence_keepalive",
             _keepalive,
+        )
+        monkeypatch.setattr(
+            "music_assistant.controllers.streams.audio.realtime_pcm_pacer",
+            _pacer,
         )
         provider = MagicMock()
         provider.available = True
@@ -980,8 +1005,51 @@ class TestAudioSourceSilenceKeepalive:
         assert not isinstance(source, str)
         assert [chunk async for chunk in source] == [b"audio"]
         assert wrapped_formats == [decoded_format]
+        # -readrate does not stop the pipe into ffmpeg from filling, so the source is
+        # paced before it
+        assert paced_formats == [decoded_format]
         assert seek_position == 0
         assert extra_input_args == []
+
+    @pytest.mark.asyncio
+    async def test_source_read_without_ffmpeg_is_paced(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A source that delivers the format the stream reads is paced as well."""
+        pcm_format = _audio_format()
+        paced_formats: list[AudioFormat] = []
+
+        async def _pipe(_path: str) -> AsyncGenerator[bytes]:
+            yield b"audio"
+
+        async def _pacer(
+            inner: AsyncGenerator[bytes], pcm_format: AudioFormat
+        ) -> AsyncGenerator[bytes]:
+            paced_formats.append(pcm_format)
+            async for chunk in inner:
+                yield chunk
+
+        monkeypatch.setattr("music_assistant.controllers.streams.audio.read_named_pipe", _pipe)
+        monkeypatch.setattr(
+            "music_assistant.controllers.streams.audio.realtime_pcm_pacer",
+            _pacer,
+        )
+        controller = StreamsAudio(MagicMock())
+        streamdetails = StreamDetails(
+            provider="fake_plugin",
+            item_id="main",
+            audio_format=pcm_format,
+            media_type=MediaType.AUDIO_SOURCE,
+            stream_type=StreamType.NAMED_PIPE,
+            path="/fake/fifo",
+        )
+
+        chunks = [
+            chunk async for chunk in controller._iter_audio_source_pcm(streamdetails, pcm_format)
+        ]
+
+        assert chunks == [b"audio"]
+        assert paced_formats == [pcm_format]
 
 
 class TestAudioSourceLifecycleWrapper:
@@ -1003,7 +1071,7 @@ class TestAudioSourceLifecycleWrapper:
             finally:
                 events.append("inner closed")
 
-        controller = MagicMock()
+        controller = real_streams_controller(MagicMock(), MagicMock(), {})
         controller.mass.get_provider.return_value = provider
         queue_item = MagicMock(queue_id="queue_a")
         queue_item.media_item.item_id = "main"

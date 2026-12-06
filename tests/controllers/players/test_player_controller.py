@@ -2908,6 +2908,90 @@ class TestExternalSourcePlayPause:
         protocol.pause.assert_not_called()
 
 
+class TestCommandsDuringAnnouncement:
+    """Transport buttons do not change the queue while an announcement plays."""
+
+    @pytest.mark.parametrize(
+        "command",
+        ["cmd_play", "cmd_pause", "cmd_play_pause", "cmd_next_track", "cmd_previous_track"],
+    )
+    @pytest.mark.parametrize("announcing", ["member", "group"])
+    async def test_transport_command_is_discarded_without_waiting(
+        self, mock_mass: MagicMock, command: str, announcing: str
+    ) -> None:
+        """A command during a player's or its owner's clip never runs afterwards."""
+        controller, group, member = self._setup(mock_mass)
+        player = member if announcing == "member" else group
+        player.extra_data[ATTR_ANNOUNCEMENT_IN_PROGRESS] = True
+        async with _lock_held_elsewhere(controller, player.player_id):
+            await asyncio.wait_for(getattr(controller, command)("member"), timeout=1)
+            assert mock_mass.player_queues.mock_calls == []
+
+        player.extra_data[ATTR_ANNOUNCEMENT_IN_PROGRESS] = False
+        await _yield_to_loop()
+        assert mock_mass.player_queues.mock_calls == []
+        mock_mass.call_later.assert_not_called()
+
+    @pytest.mark.parametrize(
+        ("command", "queue_command"),
+        [
+            ("cmd_play", "resume"),
+            ("cmd_pause", "pause"),
+            ("cmd_play_pause", "resume"),
+            ("cmd_next_track", "next"),
+            ("cmd_previous_track", "previous"),
+        ],
+    )
+    async def test_transport_command_works_after_announcement(
+        self, mock_mass: MagicMock, command: str, queue_command: str
+    ) -> None:
+        """A fresh button press after the clip still controls the queue."""
+        controller, group, member = self._setup(mock_mass)
+        group.extra_data[ATTR_ANNOUNCEMENT_IN_PROGRESS] = False
+        member.extra_data[ATTR_ANNOUNCEMENT_IN_PROGRESS] = False
+
+        await getattr(controller, command)("member")
+
+        getattr(mock_mass.player_queues, queue_command).assert_awaited_once_with("group")
+
+    async def test_volume_and_stop_are_not_discarded(self, mock_mass: MagicMock) -> None:
+        """The announcement filter leaves volume and stop commands available."""
+        controller, group, member = self._setup(mock_mass)
+        group.extra_data[ATTR_ANNOUNCEMENT_IN_PROGRESS] = True
+        member.extra_data[ATTR_ANNOUNCEMENT_IN_PROGRESS] = True
+        with patch.object(controller, "_handle_cmd_volume_set", new=AsyncMock()) as volume:
+            await controller.cmd_volume_set("member", 5)
+        volume.assert_awaited_once_with("member", 5, record_target=False)
+
+        await controller.cmd_stop("member")
+
+        mock_mass.player_queues.stop.assert_awaited_once_with("group")
+
+    async def test_announcement_holder_can_restore_playback(self, mock_mass: MagicMock) -> None:
+        """The task restoring the clip's group may still resume its playback."""
+        controller, group, _member = self._setup(mock_mass)
+        group.extra_data[ATTR_ANNOUNCEMENT_IN_PROGRESS] = True
+
+        async with controller.get_player_lock("group", PlayerLockPurpose.PLAYBACK):
+            await controller.cmd_play("group")
+
+        mock_mass.player_queues.resume.assert_awaited_once_with("group")
+
+    @staticmethod
+    def _setup(mock_mass: MagicMock) -> tuple[PlayerController, Player, Player]:
+        """Return a group and its member with queue commands recorded."""
+        controller, group, member = _group_with_member(mock_mass)
+        queue = _stub_queue("group")
+        controller.get_active_queue = MagicMock(return_value=queue)  # type: ignore[method-assign]
+        controller._forward_to_external_source = AsyncMock(return_value=False)  # type: ignore[method-assign]
+        mock_mass.player_queues = MagicMock()
+        mock_mass.player_queues.get.return_value = queue
+        for method in ("resume", "pause", "next", "previous", "stop"):
+            setattr(mock_mass.player_queues, method, AsyncMock())
+        mock_mass.call_later.reset_mock()
+        return controller, group, member
+
+
 class TestPlayOnAPausedQueue:
     """Play on a player that is paused on its own queue."""
 

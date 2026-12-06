@@ -10,13 +10,25 @@ from music_assistant.providers.iheartradio.parsers import (
     parse_album,
     parse_live_station,
     parse_now_playing,
+    parse_playlist,
     parse_podcast,
     parse_podcast_episode,
     parse_track,
     pick_stream_url,
+    playlist_item_id,
+    split_playlist_item_id,
 )
 
-from .conftest import DOMAIN, EPISODE, INSTANCE_ID, NOW_PLAYING, PODCAST, STATION
+from .conftest import (
+    COLLECTION,
+    DOMAIN,
+    EPISODE,
+    INSTANCE_ID,
+    NOW_PLAYING,
+    PODCAST,
+    PROFILE_ID,
+    STATION,
+)
 
 
 def test_parse_live_station() -> None:
@@ -120,3 +132,33 @@ def test_only_an_explicit_label_is_kept() -> None:
         labels[explicit] = (parsed_album.metadata.explicit, parsed_track.metadata.explicit)
 
     assert labels == {False: (None, None), True: (True, True)}
+
+
+def test_parse_playlist() -> None:
+    """A collection becomes a read-only Playlist keyed by its owner and its own id."""
+    playlist = parse_playlist(COLLECTION, INSTANCE_ID, DOMAIN)
+    assert playlist is not None
+    assert playlist.item_id == f"{PROFILE_ID}:{COLLECTION['id']}"
+    assert playlist.name == "Weekly Mixtape"
+    assert playlist.owner == "iHeartRadio"
+    assert playlist.is_editable is False
+    assert playlist.metadata.description == "New music picked for you every week."
+    assert playlist.image is not None
+    assert playlist.image.path == "https://i.iheart.com/v3/url/mixtape.jpg"
+    assert [mapping.item_id for mapping in playlist.provider_mappings] == [playlist.item_id]
+
+
+def test_parse_playlist_needs_an_owner_and_an_id() -> None:
+    """A collection without its owner or its own id is no playlist."""
+    assert parse_playlist({**COLLECTION, "userId": None}, INSTANCE_ID, DOMAIN) is None
+    assert parse_playlist({**COLLECTION, "id": ""}, INSTANCE_ID, DOMAIN) is None
+
+
+def test_playlist_item_id_round_trip() -> None:
+    """A playlist item id splits back into its owner and its own id."""
+    item_id = playlist_item_id(PROFILE_ID, "abc123")
+    assert item_id == f"{PROFILE_ID}:abc123"
+    assert split_playlist_item_id(item_id) == (PROFILE_ID, "abc123")
+    assert split_playlist_item_id("abc123") is None
+    assert split_playlist_item_id(":abc123") is None
+    assert split_playlist_item_id(f"{PROFILE_ID}:") is None

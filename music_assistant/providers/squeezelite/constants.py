@@ -22,6 +22,9 @@ CACHE_CATEGORY_PREV_STATE = 1
 
 DEFAULT_PLAYER_VOLUME = 20
 DEFAULT_VISUALIZATION = SlimVisualisationType.NONE
+# The size of a cover the image proxy serves to a player: the one players are handed elsewhere,
+# so an app that shows the cover large gets a sharp one and a SqueezePlay scales it down itself.
+PLAYER_ARTWORK_SIZE = 512
 
 # Sample rates offered to a player, up to the MaxSampleRate it reports: 44.1 kHz and up, or the
 # lower rates of slimproto's strm command for a player that cannot play 44.1 kHz.

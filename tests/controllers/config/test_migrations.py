@@ -31,6 +31,7 @@ from music_assistant.controllers.config.migrations import (
     _migrate_artist_catalogue_selection,
     _migrate_bluesound_http_profile,
     _migrate_bose_soundtouch_presets,
+    _migrate_drop_click_actions,
     _migrate_drop_derived_protocol_output_channels,
     _migrate_drop_fixed_content_length,
     _migrate_drop_flow_mode_sample_rate,
@@ -2435,6 +2436,44 @@ def test_migrate_drop_smart_fades_ordering_switch_tolerates_malformed_data() -> 
     for data in cases:
         before = deepcopy(data)
         assert _migrate_drop_smart_shuffle_optimize_smart_fades(data) is False
+        assert data == before
+
+
+async def test_migrate_drops_the_global_click_actions() -> None:
+    """The removed click actions are dropped from the global queue config, nothing else."""
+    data: dict[str, Any] = {
+        "core": {
+            "player_queues": {
+                "values": {
+                    "default_click_action_album": "play",
+                    "default_click_action_track": "browse",
+                    "default_click_action_podcast_episode": "play",
+                    "default_play_action_album_track": "play_track",
+                }
+            }
+        },
+    }
+
+    assert await migrate(data) is True
+
+    assert data["core"]["player_queues"]["values"] == {
+        "default_play_action_album_track": "play_track"
+    }
+    assert _migrate_drop_click_actions(data) is False
+
+
+def test_migrate_drop_click_actions_tolerates_malformed_data() -> None:
+    """A missing or malformed queue config is left as it is."""
+    cases: list[dict[str, Any]] = [
+        {},
+        {"core": "broken"},
+        {"core": {"player_queues": "broken"}},
+        {"core": {"player_queues": {"values": None}}},
+        {"core": {"player_queues": {"values": ["default_click_action_album"]}}},
+    ]
+    for data in cases:
+        before = deepcopy(data)
+        assert _migrate_drop_click_actions(data) is False
         assert data == before
 
 

@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
-from contextlib import contextmanager
+from collections.abc import Iterable, Iterator
+from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, Mock, PropertyMock, patch
@@ -16,6 +16,13 @@ from music_assistant.constants import DB_TABLE_ALBUMS
 from music_assistant.controllers.music.controller import MusicController
 from music_assistant.controllers.music.media.albums import AlbumsController
 from music_assistant.mass import MusicAssistant
+from music_assistant.providers.musicbrainz.models import (
+    MusicBrainzBarcodeRelease,
+    MusicBrainzRelation,
+    MusicBrainzRelease,
+    MusicBrainzReleaseGroup,
+    MusicBrainzUrl,
+)
 
 IHEART = "iheartradio--abc"
 SPOTIFY = "spotify--def"
@@ -23,6 +30,8 @@ OWN_SPOTIFY = "spotify--vwx"
 QOBUZ = "qobuz--ghi"
 TIDAL = "tidal--stu"
 FILES = "filesystem_local--jkl"
+SPOTIFY_URL = "https://open.spotify.com/album/1weenld61qoidwYuZ1GESA"
+QOBUZ_URL = "https://open.qobuz.com/album/0886443927087"
 
 
 def _provider(
@@ -254,3 +263,154 @@ async def test_an_album_without_artists_is_not_searched_for(music_mass: MusicAss
         assert not await music_mass.music.albums.link_playable_copy(album, None, [])
 
     match.assert_not_awaited()
+
+
+# the albums MusicBrainz links the album to, from the provider proxy's aggregate
+
+
+def _release(*urls: str) -> MusicBrainzRelease:
+    """Return a release linked to the given URLs."""
+    return MusicBrainzRelease(
+        id="11111111-1111-1111-1111-111111111111",
+        title="Kind of Blue",
+        relations=_relations(urls),
+    )
+
+
+def _relations(urls: Iterable[str]) -> list[MusicBrainzRelation]:
+    """Return URL relations to the given URLs."""
+    return [MusicBrainzRelation(type="streaming", url=MusicBrainzUrl(resource=url)) for url in urls]
+
+
+@contextmanager
+def _musicbrainz_links(
+    music_mass: MusicAssistant,
+    release: MusicBrainzRelease | None,
+    served: dict[str, Album],
+    *,
+    proxy_active: bool = True,
+) -> Iterator[Mock]:
+    """
+    Have MusicBrainz link the album as the release does, from the provider proxy's aggregate.
+
+    :param music_mass: The MusicAssistant instance.
+    :param release: The release the album resolves to, None for none.
+    :param served: The album each provider instance serves, by instance id.
+    :param proxy_active: Whether the provider proxy is switched on.
+    """
+    musicbrainz = Mock()
+    musicbrainz.aggregate_answer = Mock(return_value=nullcontext())
+    musicbrainz.resolve_release = AsyncMock(return_value=release)
+    musicbrainz.digital_edition = AsyncMock(return_value=None)
+    by_url = {SPOTIFY_URL: (SPOTIFY, "s-al"), QOBUZ_URL: (QOBUZ, "q-al")}
+
+    async def _mappings_from_urls(
+        _mass: Any, urls: Iterable[str], _media_type: MediaType, exclude_domains: set[str]
+    ) -> list[ProviderMapping]:
+        return [
+            _mapping(*by_url[url])
+            for url in urls
+            if by_url[url][0].split("--", maxsplit=1)[0] not in exclude_domains
+        ]
+
+    async def _provider_item(_item_id: str, instance_id: str, **kwargs: Any) -> Album:
+        assert kwargs == {"allow_fallback": False, "strict_provider_instance": True}
+        return served[instance_id]
+
+    with (
+        patch.object(music_mass, "provider_proxy", Mock(active=proxy_active)),
+        patch.object(AlbumsController, "_musicbrainz_link_provider", return_value=musicbrainz),
+        patch(
+            "music_assistant.controllers.music.media.albums.provider_mappings_from_urls",
+            AsyncMock(side_effect=_mappings_from_urls),
+        ),
+        patch.object(AlbumsController, "get_provider_item", AsyncMock(side_effect=_provider_item)),
+    ):
+        yield musicbrainz
+
+
+async def test_a_copy_musicbrainz_links_is_linked_without_a_search(
+    music_mass: MusicAssistant,
+) -> None:
+    """The album the release links on another service is linked before any search."""
+    albums = music_mass.music.albums
+    album = _album()
+    with (
+        _album_matches({QOBUZ: "q-al"}) as match,
+        _musicbrainz_links(
+            music_mass, _release(SPOTIFY_URL), {SPOTIFY: _album(SPOTIFY, "s-al")}
+        ) as musicbrainz,
+    ):
+        assert await albums.link_playable_copy(album, None, [])
+
+    match.assert_not_awaited()
+    musicbrainz.resolve_release.assert_awaited_once_with(album, aggregate_only=True)
+    musicbrainz.aggregate_answer.assert_called_once_with(
+        MediaType.ALBUM, musicbrainz.aggregate_evidence.return_value, aggregate_only=True
+    )
+    row = await albums.get_library_item_by_prov_id("al1", IHEART)
+    assert row is not None
+    assert (SPOTIFY, "s-al") in {(m.provider_instance, m.item_id) for m in row.provider_mappings}
+
+
+async def test_an_unavailable_linked_copy_leaves_the_search_to_find_one(
+    music_mass: MusicAssistant,
+) -> None:
+    """A linked album its service does not serve links nothing; the services are searched."""
+    unavailable = _album(SPOTIFY, "s-al")
+    unavailable.provider_mappings = {_mapping(SPOTIFY, "s-al", available=False)}
+    with (
+        _album_matches({QOBUZ: "q-al"}) as match,
+        _musicbrainz_links(music_mass, _release(SPOTIFY_URL), {SPOTIFY: unavailable}),
+    ):
+        assert await music_mass.music.albums.link_playable_copy(_album(), None, [])
+
+    assert _searched(match) == [SPOTIFY, QOBUZ]
+
+
+async def test_a_library_album_is_linked_through_its_digital_edition(
+    music_mass: MusicAssistant,
+) -> None:
+    """For a library album, the group's digital edition links what the release does not."""
+    albums = music_mass.music.albums
+    library_album = await albums.add_item_to_library(_album())
+    release = _release()
+    with (
+        _album_matches({}) as match,
+        _musicbrainz_links(music_mass, release, {QOBUZ: _album(QOBUZ, "q-al")}) as musicbrainz,
+        patch.object(
+            AlbumsController, "get_library_album_tracks", AsyncMock(return_value=[Mock()] * 4)
+        ),
+    ):
+        musicbrainz.digital_edition.return_value = MusicBrainzBarcodeRelease(
+            id="22222222-2222-2222-2222-222222222222",
+            release_group=MusicBrainzReleaseGroup(
+                id="33333333-3333-3333-3333-333333333333", title="Kind of Blue"
+            ),
+            relations=_relations([QOBUZ_URL]),
+        )
+        assert await albums.link_playable_copy(library_album, None, [])
+
+    match.assert_not_awaited()
+    musicbrainz.digital_edition.assert_awaited_once_with(release, 4)
+    row = await albums.get_library_item(library_album.item_id)
+    assert (QOBUZ, "q-al") in {(m.provider_instance, m.item_id) for m in row.provider_mappings}
+
+
+async def test_with_the_proxy_off_musicbrainz_is_not_consulted(
+    music_mass: MusicAssistant,
+) -> None:
+    """While the provider proxy is switched off, the services are searched as before."""
+    with (
+        _album_matches({QOBUZ: "q-al"}) as match,
+        _musicbrainz_links(
+            music_mass,
+            _release(SPOTIFY_URL),
+            {SPOTIFY: _album(SPOTIFY, "s-al")},
+            proxy_active=False,
+        ) as musicbrainz,
+    ):
+        assert await music_mass.music.albums.link_playable_copy(_album(), None, [])
+
+    musicbrainz.resolve_release.assert_not_awaited()
+    assert _searched(match) == [SPOTIFY, QOBUZ]

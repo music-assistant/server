@@ -23,18 +23,13 @@ from music_assistant.helpers.throttle_retry import (
     throttle_with_retries,
 )
 
-from .conftest import DIRECT_BODY, PROXIED_BODY, Answer, make_route
+from .conftest import BUDGET_429, DIRECT_BODY, PROXIED_BODY, Answer, make_route
 
 if TYPE_CHECKING:
     from .conftest import ManualClock, Rig
 
 # the proxy's own refusals carry no X-Cache header
 SHARED_404 = Answer(404, {}, {"statusCode": 404, "message": "Unknown provider"})
-BUDGET_429 = Answer(
-    429,
-    {"Retry-After": "120"},
-    {"statusCode": 429, "error": "Too Many Requests", "message": "Request budget exhausted"},
-)
 
 
 class ThrottledProvider:
@@ -221,6 +216,15 @@ async def test_stays_direct(
     assert rig.counters() == {}
 
 
+async def test_cloudflare_bot_cookie_never_reaches_the_proxy(registered: Rig) -> None:
+    """A request with only Cloudflare's bot cookie goes through the proxy, without the cookie."""
+    rig = registered
+    assert await rig.get_json("/api/get", headers={"Cookie": "__cf_bm=bot"}) == PROXIED_BODY
+    [seen] = rig.proxy.requests
+    assert hdrs.COOKIE not in seen.headers
+    assert rig.provider.requests == []
+
+
 async def test_prefix_matches_whole_segments(
     registered: Rig, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -260,6 +264,53 @@ async def test_app_key_in_a_credential_parameter_is_stripped(
     )
     assert await rig.get_json("/api/get?TOKEN=app-key&q=1") == PROXIED_BODY
     assert rig.proxy.requests[0].raw_path == "/v1/test/api/get?q=1"
+
+
+@pytest.mark.parametrize("login", ["Authorization", "X-User-Login"])
+async def test_login_to_the_shared_app_never_reaches_the_proxy(
+    registered: Rig, monkeypatch: pytest.MonkeyPatch, login: str
+) -> None:
+    """A request made on the shared app goes through the proxy without the user's login."""
+    rig = registered
+    route = make_route(rig.provider_server, shared_app_login_headers=frozenset({login.lower()}))
+    monkeypatch.setattr(routes, "ROUTES", (route,))
+    with routes.on_shared_app():
+        assert await rig.get_json("/api/get", headers={login: "user-login"}) == PROXIED_BODY
+    [seen] = rig.proxy.requests
+    assert seen.headers["Authorization"] == "Bearer token-1"
+    assert not any("user-login" in value for value in seen.headers.values())
+    assert rig.provider.requests == []
+
+
+@pytest.mark.parametrize("login", ["Authorization", "X-User-Login"])
+async def test_login_to_the_shared_app_stays_direct_on_another_app(
+    registered: Rig, monkeypatch: pytest.MonkeyPatch, login: str
+) -> None:
+    """A request with the login that is not made on the shared app goes directly with it."""
+    rig = registered
+    route = make_route(rig.provider_server, shared_app_login_headers=frozenset({login}))
+    monkeypatch.setattr(routes, "ROUTES", (route,))
+    assert await rig.get_json("/api/get", headers={login: "user-login"}) == DIRECT_BODY
+    with routes.on_shared_app(False):
+        assert await rig.get_json("/api/get", headers={login: "user-login"}) == DIRECT_BODY
+    assert rig.proxy.requests == []
+    assert [seen.headers[login] for seen in rig.provider.requests] == ["user-login"] * 2
+
+
+async def test_direct_fallback_keeps_the_login_to_the_shared_app(
+    registered: Rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A request made on the shared app that the proxy cannot serve goes directly with its login."""
+    rig = registered
+    route = make_route(rig.provider_server, shared_app_login_headers=frozenset({"Authorization"}))
+    monkeypatch.setattr(routes, "ROUTES", (route,))
+    rig.proxy.answers.append(Answer(502, {"X-Cache": "MISS"}, {"error": "Upstream request failed"}))
+    headers = {"Authorization": "Bearer user-login"}
+    with routes.on_shared_app():
+        assert await rig.get_json("/api/get", headers=headers) == DIRECT_BODY
+    assert rig.proxy.requests[0].headers["Authorization"] == "Bearer token-1"
+    assert rig.provider.requests[0].headers["Authorization"] == "Bearer user-login"
+    assert rig.counters() == {"fallback_proxy_error": 1}
 
 
 async def test_not_registered_goes_direct(rig: Rig) -> None:

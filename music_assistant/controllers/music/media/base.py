@@ -155,6 +155,7 @@ if TYPE_CHECKING:
     from music_assistant.models.music_provider import MusicProvider
     from music_assistant.providers.musicbrainz.models import (
         MusicBrainzArtist,
+        MusicBrainzBarcodeRelease,
         MusicBrainzRelation,
         MusicBrainzRelease,
     )
@@ -400,6 +401,9 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
             required_scope=Scope.LIBRARY_MANAGE,
         )
         self._db_add_lock = asyncio.Lock()
+        # the column list of a collection query, per summary flag; it follows the database
+        # schema, so it is kept for the life of the process rather than in the cache
+        self._collection_json_objects: dict[bool, str] = {}
 
     @property
     def translation_owner(self) -> str:
@@ -2598,7 +2602,12 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
     async def _link_musicbrainz_entity(
         self,
         db_item: ItemCls,
-        resolve: Callable[[], Coroutine[Any, Any, MusicBrainzArtist | MusicBrainzRelease | None]],
+        resolve: Callable[
+            [],
+            Coroutine[
+                Any, Any, MusicBrainzArtist | MusicBrainzRelease | MusicBrainzBarcodeRelease | None
+            ],
+        ],
     ) -> set[str]:
         """
         Link a library item to the providers MusicBrainz knows it on, before any is searched.
@@ -4084,9 +4093,7 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
             collection is computed over. None when sql_query applies no view filters
             (favorite, genre, played).
         """
-        cache_key_json_object = f"collection_{self.api_base}"
-        json_object = await self.mass.cache.get(key=cache_key_json_object, category=int(summary))
-        if json_object is None:
+        if (json_object := self._collection_json_objects.get(summary)) is None:
             # get column names of base query
             db_rows = await self.mass.music.database.get_rows_from_query(
                 sql_query, query_params, limit=1, offset=0
@@ -4096,9 +4103,7 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
                 json_object = (
                     "json_object(" + ",".join([f"'{x}',{x}" for x in db_rows[0].keys()]) + ")"  # noqa: SIM118
                 )
-                await self.mass.cache.set(
-                    key=cache_key_json_object, category=int(summary), data=json_object
-                )
+                self._collection_json_objects[summary] = json_object
             else:
                 json_object = "json_object()"
 
