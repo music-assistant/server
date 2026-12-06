@@ -479,6 +479,70 @@ async def test_a_live_source_counts_once_as_an_output_stream(live_rig: _LiveRig)
     assert rig.ctrl._active_output_streams == 0
 
 
+async def test_releasing_the_live_source_streams_of_a_player_releases_its_source(
+    live_rig: _LiveRig,
+) -> None:
+    """Releasing the live source streams of a player ends its stream and unselects the source."""
+    rig = live_rig
+    stream_session_id = "source-stream"
+    session = MagicMock(
+        playback_session_id=SOURCE_SESSION_ID,
+        stream_session_id=stream_session_id,
+        player_id=SOURCE_PLAYER_ID,
+        source_id="line_in",
+    )
+    rig.ctrl.mass.players.get_audio_source_session.return_value = session
+    rig.ctrl._resolve_audio_source_request.return_value = (session, rig.rig.player, MagicMock())
+    rig.ctrl._audio_source_formats = AsyncMock(return_value=(PCM_16, FLAC_16))
+    rig.rig.player.live_stream_head_start.return_value = 0
+    provider = MagicMock(on_source_unselected=AsyncMock())
+
+    async def _source(**kwargs: Any) -> AsyncGenerator[bytes]:
+        async for chunk in rig.rig.buffer.get_stream(
+            output_format=kwargs["pcm_format"], seek_position_ms=0, exact_seek=True
+        ):
+            yield chunk
+        # a live source runs on until it is stopped
+        await asyncio.Event().wait()
+
+    rig.ctrl.audio.get_audio_source_stream = MagicMock(side_effect=_source)
+    rig.ctrl._open_audio_source_stream = AsyncMock(
+        return_value=AudioSourceStream(
+            rig.ctrl, session, provider, MagicMock(), SOURCE_SESSION_ID, stream_session_id
+        )
+    )
+
+    async def _fetch_source(rig: _LiveRig, part: str) -> web.StreamResponse:
+        request = _part_request(
+            "source", part, session_id=SOURCE_SESSION_ID, source_player_id=SOURCE_PLAYER_ID
+        )
+        return await StreamsController.serve_audio_source_stream(rig.ctrl, request)
+
+    await _fetch_source(rig, "index.m3u8")
+    await _played(rig, _fetch_source, 2)
+    key = KeptStreamKey(SOURCE_SESSION_ID, SOURCE_PLAYER_ID, "line_in", 0)
+    live = rig.ctrl._live_source_streams.get(PLAYER_ID, key)
+    assert live is not None
+    assert live._task is not None
+
+    # the stream of another player runs on
+    rig.ctrl.release_live_source_streams("other_player")
+    await asyncio.wait({live._task}, timeout=0.2)
+    assert not live._task.done()
+    assert rig.ctrl._live_source_streams.get(PLAYER_ID, key) is live
+    provider.on_source_unselected.assert_not_awaited()
+
+    rig.ctrl.release_live_source_streams(SOURCE_PLAYER_ID)
+    await asyncio.wait({live._task}, timeout=2)
+    assert live._task.done()
+    provider.on_source_unselected.assert_awaited_once_with(
+        "line_in", SOURCE_PLAYER_ID, stream_session_id
+    )
+    assert rig.ctrl._live_source_streams.get(PLAYER_ID, key) is None
+    with pytest.raises(web.HTTPNotFound):
+        await _fetch_source(rig, "2.m4s")
+
+
 async def test_the_first_request_settles_whether_an_item_goes_out_with_its_length(
     live_rig: _LiveRig,
 ) -> None:
