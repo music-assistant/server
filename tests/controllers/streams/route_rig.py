@@ -90,13 +90,6 @@ ROUTE_STUBS = {
 }
 CROSSFADE_STUBS = {**ROUTE_STUBS, "_log_cut_off": "not exercised by these tests yet"}
 
-# Standard test PCM format: 44100Hz, 16-bit, stereo
-TEST_PCM_FORMAT = AudioFormat(
-    content_type=ContentType.PCM_S16LE,
-    sample_rate=44100,
-    bit_depth=16,
-    channels=2,
-)
 
 FLAC_16 = AudioFormat(content_type=ContentType.FLAC, sample_rate=44100, bit_depth=16)
 
@@ -180,6 +173,22 @@ def make_seeded_tone(seconds: float, seed: int, pcm_format: AudioFormat = PCM_F3
         return (stereo * 32767).astype("<i2").tobytes()
     samples = (stereo * 8388607).astype("<i4")
     return samples.view(np.uint8).reshape(-1, 4)[:, :3].tobytes()
+
+
+def make_simple_tone(seconds: float) -> bytes:
+    """
+    Make 16 bit stereo audio at 44.1 kHz that differs from one moment to the next.
+
+    :param seconds: Length of the audio.
+    """
+    time = np.arange(round(seconds * 44100)) / 44100
+    signal = 0.3 * np.sin(2 * np.pi * 440 * time) + 0.1 * np.sin(2 * np.pi * 3001 * time)
+    return (np.stack([signal, signal[::-1]], axis=1) * 32767).astype("<i2").tobytes()
+
+
+def always_connected() -> bool:
+    """Report a player that stays."""
+    return True
 
 
 async def no_audio() -> AsyncGenerator[bytes]:
@@ -776,7 +785,7 @@ def make_buffer_stream_details(
     return StreamDetails(
         provider="builtin",
         item_id="item-1",
-        audio_format=TEST_PCM_FORMAT,
+        audio_format=PCM_16,
         media_type=media_type,
         stream_type=StreamType.HTTP,
         path="http://example.com/audio.mp3",
@@ -870,7 +879,7 @@ def single_item_handler_stopping_early(
         seen["crossfade_enabled"] = kwargs["crossfade_enabled"]
         if capture_ffmpeg is None:
             raise PcmFormatRequested
-        return TEST_PCM_FORMAT
+        return PCM_16
 
     audio = MagicMock()
     audio.select_pcm_format = _select_pcm_format
@@ -952,7 +961,7 @@ def flow_handler_stopping_at_encode(
     mass.players.get_output_protocol.return_value = protocol
 
     audio = MagicMock()
-    audio.select_flow_pcm_format = AsyncMock(return_value=TEST_PCM_FORMAT)
+    audio.select_flow_pcm_format = AsyncMock(return_value=PCM_16)
     audio.get_output_format = AsyncMock(
         return_value=AudioFormat(
             content_type=ContentType.FLAC, sample_rate=44100, bit_depth=16, channels=2

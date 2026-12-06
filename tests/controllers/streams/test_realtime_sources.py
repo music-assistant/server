@@ -47,7 +47,7 @@ from music_assistant.controllers.streams.constants import (
 from music_assistant.controllers.streams.smart_fades.fades import StandardCrossFade
 from music_assistant.controllers.streams.smart_fades.helpers import SMART_CROSSFADE_DURATION
 from tests.controllers.streams.route_rig import (
-    TEST_PCM_FORMAT,
+    PCM_16,
     FakeStreamResponse,
     FfmpegArgsCaptured,
     PcmFormatRequested,
@@ -60,7 +60,7 @@ if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
 
 # One second of silence in the test format
-ONE_SECOND_CHUNK = b"\x00" * TEST_PCM_FORMAT.pcm_sample_size
+ONE_SECOND_CHUNK = b"\x00" * PCM_16.pcm_sample_size
 
 
 def _audio(pcm_format: AudioFormat, seconds: float) -> bytes:
@@ -310,7 +310,7 @@ async def test_get_buffer_seek_position_reaches_the_source(
 
 async def test_eof_reflects_producer_completion() -> None:
     """The eof flag turns True only once the producer has delivered everything."""
-    buf = AudioBuffer(TEST_PCM_FORMAT)
+    buf = AudioBuffer(PCM_16)
     assert not buf.eof
     await buf._put(ONE_SECOND_CHUNK)
     assert not buf.eof
@@ -330,7 +330,7 @@ def test_nothing_is_held_back_until_the_source_has_delivered_it_all() -> None:
     source is finished, what is left in hand arrived after it and the player is not
     waiting on any of it.
     """
-    pcm_format = TEST_PCM_FORMAT
+    pcm_format = PCM_16
     frame_size = (pcm_format.bit_depth // 8) * pcm_format.channels
     window = 45 * pcm_format.pcm_sample_size
 
