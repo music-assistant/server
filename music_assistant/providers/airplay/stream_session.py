@@ -1320,19 +1320,11 @@ class AirPlayStreamSession:
         make_step: Callable[[AirPlayPlayer], Coroutine[Any, Any, None]],
         members: list[AirPlayPlayer] | None = None,
     ) -> list[AirPlayPlayer]:
-        """
-        Run one start step on every member at once and return the members that failed it.
-
-        A member refusing the stream must not take the rest of the group down with
-        it, so its failure is only collected. The start still fails as a whole, at
-        once, when the group leader or a speaker of a set fails, or when every member
-        does: the steps still running are cancelled then.
-
-        :param step: What the members are doing, for the failure message.
-        :param make_step: Returns the step to run for a member.
-        :param members: The members to run it on (default: all sync clients).
-        :return: The members that failed the step.
-        """
+        """Run one start step on every member at once and return the members that failed it."""
+        # A member refusing the stream must not take the rest of the group down with it, so its
+        # failure is only collected. The start still fails as a whole, at once, when the group
+        # leader or a speaker of a set fails, or when every member does: the steps still running
+        # are cancelled then.
         members = list(self.sync_clients) if members is None else members
         tasks = {
             asyncio.create_task(self._member_start_step(player, step, make_step(player))): player
@@ -1364,15 +1356,7 @@ class AirPlayStreamSession:
         return failed
 
     async def _drop_failed_members(self, failed: list[AirPlayPlayer], step: str) -> None:
-        """
-        Leave the members that failed a start step out of the session.
-
-        Each is removed from the session and ungrouped with its re-join scheduled,
-        so it comes back once it answers again.
-
-        :param failed: The members that failed the step.
-        :param step: The step they failed, for the removal reason.
-        """
+        """Leave the members that failed a start step out of the session, lined up to re-join."""
         for player in failed:
             self.prov.logger.warning(
                 "AirPlay group start: going on without %s", player.display_name
