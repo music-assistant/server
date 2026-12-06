@@ -1098,21 +1098,15 @@ class WiimPlayer(PlayerProtocol):
         return hosts
 
     def _polled_player_status(self) -> dict[str, str]:
-        """
-        Return the player status the SDK keeps from its last poll.
-
-        The SDK fetches that status on every poll and only exposes the fields it maps itself, so the
-        payload it caches is read straight off the device. Its vendor is the only field that names
-        the app behind a session the device runs itself (Tidal Connect, a DLNA push), and its
-        Title/Artist/Album are the only track fields such a session reports.
-        """
+        """Return the player status the SDK keeps from its last poll (vendor and track fields)."""
+        # The SDK only exposes the fields of that status it maps itself, so its cached payload is
+        # read here: the vendor is the only field that names the app behind a session the device
+        # runs itself (Tidal Connect, a DLNA push), and Title/Artist/Album its only track fields.
         status = getattr(self.device, "_player_properties", None)
         if not isinstance(status, dict):
             if not self._logged_missing_player_status:
-                # The library maps only part of that payload (play mode, status, volume) and keeps
-                # the vendor next to it in this dict. A bump that renames it would quietly make an
-                # external session look like our queue again, so leave a trace once per player.
-                # Not a warning: a device without an HTTP API never has it, and that is normal.
+                # A library bump that renames this dict would quietly make an external session
+                # look like our queue again, so leave a trace once per player.
                 self._logged_missing_player_status = True
                 self.logger.info(
                     "The wiim library no longer exposes the player status this provider reads, so "
