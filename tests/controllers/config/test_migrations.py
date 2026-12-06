@@ -16,6 +16,7 @@ from music_assistant.constants import (
     CONF_APPLE_MUSIC_SYNC_SCHEDULE_MIGRATED,
     CONF_EMBY_ALBUM_ARTISTS_HEAL_MIGRATED,
     CONF_EMBY_ALBUM_ARTISTS_HEAL_PENDING,
+    CONF_LOCAL_FILES_ALBUM_ARTIST_MIGRATED,
     CONF_PLAYER_SPLIT_SESSION_ONLY,
     CONF_PLAYER_SPLIT_TREE,
     CONF_SMART_FADES_BELOW_RECOMMENDED_MIGRATED,
@@ -41,6 +42,7 @@ from music_assistant.controllers.config.migrations import (
     _migrate_dynamic_volume_normalization_to_automatic,
     _migrate_emby_album_artists_heal,
     _migrate_flow_mode_to_playback_method,
+    _migrate_local_files_album_artist,
     _migrate_milkdrop_drop_color_tint,
     _migrate_nicovideo_drop_mail_login,
     _migrate_output_codec_to_playback_quality,
@@ -3196,3 +3198,73 @@ def test_migrate_dynamic_volume_normalization_tolerates_malformed_data() -> None
         before = deepcopy(data)
         assert _migrate_dynamic_volume_normalization_to_automatic(data) is False
         assert data == before
+
+
+def test_migrate_local_files_album_artist() -> None:
+    """Every Local files source drops the removed setting and reads its albums again, once."""
+    data: dict[str, Any] = {
+        "providers": {
+            "filesystem_local--default": {
+                "domain": "filesystem_local",
+                "values": {"missing_album_artist_action": "various_artists", "other": 1},
+            },
+            "filesystem_local--tracks": {
+                "domain": "filesystem_local",
+                "values": {"missing_album_artist_action": "track_artist"},
+            },
+            "filesystem_smb--folders": {
+                "domain": "filesystem_smb",
+                "values": {"missing_album_artist_action": "folder_name"},
+            },
+            "webdav--untouched": {"domain": "webdav"},
+            "spotify--music": {
+                "domain": "spotify",
+                "values": {"missing_album_artist_action": "track_artist"},
+            },
+        }
+    }
+
+    assert _migrate_local_files_album_artist(data) is True
+
+    providers = data["providers"]
+    assert providers["filesystem_local--default"]["values"] == {
+        "other": 1,
+        "various_artists_reread_due": True,
+    }
+    for instance_id in ("filesystem_local--tracks", "filesystem_smb--folders"):
+        assert providers[instance_id]["values"] == {
+            "reread_all_files_due": True,
+            "various_artists_reread_due": True,
+        }
+    assert providers["webdav--untouched"]["values"] == {"various_artists_reread_due": True}
+    assert providers["spotify--music"]["values"] == {"missing_album_artist_action": "track_artist"}
+    assert data[CONF_LOCAL_FILES_ALBUM_ARTIST_MIGRATED] is True
+
+    # done once: a source added or a re-read finished afterwards is left alone
+    providers["filesystem_local--default"]["values"]["various_artists_reread_due"] = False
+    before = deepcopy(data)
+    assert _migrate_local_files_album_artist(data) is False
+    assert data == before
+
+
+def test_migrate_local_files_album_artist_tolerates_malformed_data() -> None:
+    """Missing or malformed provider configs are left as they are, and the marker is claimed."""
+    cases: list[dict[str, Any]] = [
+        {},
+        {"providers": "broken"},
+        {"providers": {"x": None, "y": {"domain": "filesystem_local", "values": ["a"]}}},
+        {
+            "providers": {
+                "z": {"domain": "filesystem_local", "values": {"missing_album_artist_action": 5}}
+            }
+        },
+    ]
+    for data in cases:
+        before = deepcopy(data)
+        assert _migrate_local_files_album_artist(data) is True
+        assert data.pop(CONF_LOCAL_FILES_ALBUM_ARTIST_MIGRATED) is True
+        if "z" in before.get("providers", {}):
+            # an unknown value built albums like the default
+            assert data["providers"]["z"]["values"] == {"various_artists_reread_due": True}
+        else:
+            assert data == before
