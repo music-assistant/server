@@ -1474,8 +1474,12 @@ class StreamsController(CoreController):
             serving = True
             self._active_output_streams += 1
             try:
-                async with aclosing(audio_bytes):
-                    async for chunk in audio_bytes:
+                async with (
+                    aclosing(audio_bytes),
+                    # a silent source yields no chunk: the ticks let a stop end it meanwhile
+                    aclosing(_chunks_with_idle_ticks(audio_bytes, interval=1)) as chunks,
+                ):
+                    async for chunk in chunks:
                         if (
                             self.mass.players.get_audio_source_session(source_player_id)
                             is not session
@@ -1487,6 +1491,10 @@ class StreamsController(CoreController):
                                 session.source.name,
                             )
                             break
+                        if chunk is None:
+                            if not is_connected(request):
+                                break
+                            continue
                         try:
                             await resp.write(chunk)
                         except BrokenPipeError, ConnectionResetError, ConnectionError:
@@ -5469,3 +5477,39 @@ def _root_cause(err: BaseException) -> BaseException:
         if str(err):
             deepest = err
     return deepest
+
+
+async def _chunks_with_idle_ticks(
+    chunks: AsyncGenerator[bytes], interval: float
+) -> AsyncGenerator[bytes | None]:
+    """
+    Yield the chunks of a stream, and None for every interval in which no chunk arrived.
+
+    Close this generator before the stream: closing it cancels a read still pending. Every
+    chunk is read in a task of its own, so the stream must not hold a timeout or a context
+    variable from one chunk to the next.
+
+    :param chunks: The stream to read.
+    :param interval: Seconds without a chunk after which None is yielded.
+    """
+    next_chunk: asyncio.Future[bytes] | None = None
+    try:
+        while True:
+            if next_chunk is None:
+                next_chunk = asyncio.ensure_future(anext(chunks))
+            await asyncio.wait({next_chunk}, timeout=interval)
+            if not next_chunk.done():
+                yield None
+                continue
+            read, next_chunk = next_chunk, None
+            try:
+                chunk = read.result()
+            except StopAsyncIteration:
+                return
+            yield chunk
+    finally:
+        if next_chunk is not None:
+            # a stream can not be closed while a read of it runs
+            next_chunk.cancel()
+            with suppress(asyncio.CancelledError):
+                await next_chunk
