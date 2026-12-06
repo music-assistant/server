@@ -73,6 +73,7 @@ from .models import (
     VrtResumeTarget,
     VrtStation,
 )
+from .parsers import sized_image_url
 
 if TYPE_CHECKING:
     from music_assistant_models.config_entries import ProviderConfig
@@ -537,7 +538,7 @@ class VrtMaxProvider(MusicProvider):
     def _image(self, url: str) -> MediaItemImage:
         return MediaItemImage(
             type=ImageType.THUMB,
-            path=url,
+            path=sized_image_url(url),
             provider=self.instance_id,
             remotely_accessible=True,
         )
