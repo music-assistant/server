@@ -28,6 +28,12 @@ INBAND_TITLE_MAX_LEAD_SECONDS: Final[int] = 60
 MAX_PENDING_INBAND_TITLES: Final[int] = 10
 # StreamDetails.data key with a weak reference to the buffer the waiting titles count in
 STREAMDETAILS_INBAND_TITLE_BUFFER_KEY: Final[str] = "inband_title_buffer"
+# the StreamDetails.data keys of the title state, which holds as long as its buffer fills
+_INBAND_TITLE_STATE_KEYS: Final[tuple[str, ...]] = (
+    STREAMDETAILS_INBAND_TITLE_KEY,
+    STREAMDETAILS_PENDING_INBAND_TITLES_KEY,
+    STREAMDETAILS_INBAND_TITLE_BUFFER_KEY,
+)
 
 
 def record_inband_title(streamdetails: StreamDetails, title: str) -> str | None:
@@ -89,6 +95,22 @@ def apply_heard_inband_title(streamdetails: StreamDetails, elapsed_time: float) 
         return False
     data[STREAMDETAILS_INBAND_TITLE_KEY] = title
     return True
+
+
+def keep_inband_title_state(
+    data: dict[str, Any] | None, fresh_data: dict[str, Any] | None
+) -> dict[str, Any] | None:
+    """
+    Return the data of fresh stream details, with the in-band title state of the old data.
+
+    For a radio stream that restarts on fresh stream details and goes on filling the same
+    buffer: its titles keep their place in the stream.
+
+    :param data: The data of the stream details the fresh ones replace.
+    :param fresh_data: The data of the fresh stream details.
+    """
+    state = {key: data[key] for key in _INBAND_TITLE_STATE_KEYS if key in data} if data else {}
+    return {**(fresh_data or {}), **state} if state else fresh_data
 
 
 def _start_again_on_new_buffer(streamdetails: StreamDetails, data: dict[str, Any]) -> None:

@@ -212,8 +212,9 @@ the stream it was read at, and the playback tracker hands it over once the queue
 second, and calls the callback at once. That position counts from the start of the stream: a
 Sonos speaker starts its own count at 0 again at every new title in the stream, and its
 provider adds what it played before. A stream played again gets a new buffer, and a title
-still waiting for a second of the earlier one is dropped. A title waits at most a minute, and
-one read without a buffer is handed over at once.
+still waiting for a second of the earlier one is dropped; a station that restarts on fresh
+stream details goes on filling its buffer and keeps its titles. A title waits at most a
+minute, and one read without a buffer is handed over at once.
 
 ## Stream Source Selection
 
