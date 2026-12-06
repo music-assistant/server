@@ -351,6 +351,15 @@ class SoloistBackend(SpotifyConnectBackend):
             extra_input_args=["-readrate", "1", "-readrate_initial_burst", "0.5"],
         )
 
+    async def discard_unread_audio(self) -> None:
+        """Empty the capture sink's FIFO of the audio left from before this stream."""
+        sink = self._sink
+        server = self._server
+        if sink is None or server is None or self._sink_generation != server.generation:
+            return
+        if discarded := await sink.discard_unread_audio():
+            self.logger.debug("Discarded %d unread bytes from the capture sink", discarded)
+
     def get_audio_reader(self) -> AudioChunkReader | None:
         """Return None: the audio is delivered through the NAMED_PIPE stream source."""
         return None
@@ -633,7 +642,7 @@ class SoloistBackend(SpotifyConnectBackend):
                 await self._await_daemon_exit(proc)
             except asyncio.CancelledError:
                 raise
-            except Exception as err:
+            except Exception as err:  # noqa: BLE001 - any daemon failure leads to a restart
                 self.logger.warning("soloist daemon error [%s]: %s", self.name, err)
             finally:
                 if proc:
@@ -744,7 +753,7 @@ class SoloistBackend(SpotifyConnectBackend):
             self._spotify_volume = 100
             try:
                 await sink.set_volume(100)
-            except Exception as err:
+            except Exception as err:  # noqa: BLE001 - see the comment below
                 # fail closed: a stale reciprocal gain may still be active on
                 # the sink — recreate sink and daemon rather than clipping
                 self.logger.warning(
@@ -804,7 +813,7 @@ class SoloistBackend(SpotifyConnectBackend):
                 await self._close_daemon_for_respawn()
             except asyncio.CancelledError:
                 raise
-            except Exception as err:
+            except Exception as err:  # noqa: BLE001 - the periodic refresh must keep running
                 self.logger.warning("Periodic soloist binary refresh failed: %s", err)
 
     async def _events_runner(self) -> None:
@@ -891,7 +900,7 @@ class SoloistBackend(SpotifyConnectBackend):
                     self._pin_in_flight = True
                     try:
                         await self._client.set_volume(100)
-                    except Exception as err:
+                    except Exception as err:  # noqa: BLE001 - retried on the next snapshot
                         self.logger.debug("Failed to reset soloist volume: %s", err)
                         # mark the volume unknown so the next snapshot
                         # reporting the same value still retries the pin
@@ -913,7 +922,7 @@ class SoloistBackend(SpotifyConnectBackend):
                 sink_pct = 0.0 if volume <= 0 else round(10000 / volume, 2)
                 try:
                     await self._sink.set_volume(sink_pct)
-                except Exception as err:
+                except Exception as err:  # noqa: BLE001 - see the comment below
                     # fail closed: the compensation state is now unknown, so
                     # recreate sink and daemon and do NOT forward the volume —
                     # the player must not adopt a value whose compensation
@@ -954,7 +963,7 @@ class SoloistBackend(SpotifyConnectBackend):
             return self._make_event(BackendEventType.METADATA, metadata=_entity_metadata(data.item))
         if isinstance(data, SoloistPositionSync):
             return self._make_event(
-                BackendEventType.POSITION, position=data.position.position_ms // 1000
+                BackendEventType.POSITION, position=data.position.position_ms / 1000
             )
         if isinstance(data, SoloistErrorMessage):
             return self._make_event(BackendEventType.ERROR, error=data.message)
@@ -1014,7 +1023,7 @@ def _entity_metadata(item: SoloistEntity) -> BackendTrackMetadata:
         artist=_creator_name(decorations.get("creators")),
         album=_nested_entity_name(decorations.get("parent")),
         image_url=_cover_url(decorations),
-        duration=int(duration_ms) // 1000 if isinstance(duration_ms, int | float) else None,
+        duration=duration_ms / 1000 if isinstance(duration_ms, int | float) else None,
     )
 
 

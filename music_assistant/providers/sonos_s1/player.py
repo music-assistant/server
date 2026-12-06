@@ -14,8 +14,10 @@ import time
 from collections.abc import Callable, Coroutine
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, cast
+from urllib.parse import urlparse
 
 from music_assistant_models.enums import (
+    ContentType,
     IdentifierType,
     MediaType,
     PlaybackState,
@@ -28,12 +30,12 @@ from soco.core import MUSIC_SRC_RADIO, SoCo
 from soco.data_structures import DidlAudioBroadcast
 
 from music_assistant.constants import (
-    CONF_ENTRY_PREFER_WAV_FOR_LIVE_SOURCES_DEFAULT_ENABLED,
     VERBOSE_LOG_LEVEL,
+    PlaybackQuality,
 )
 from music_assistant.helpers.upnp import create_didl_metadata
 from music_assistant.models.player import DeviceInfo, Player, PlayerMedia, PlayerSource
-from music_assistant.models.player_protocol import PlayerProtocol
+from music_assistant.models.player_protocol import PlayableFormat, PlayerProtocol
 
 from .constants import (
     AVAILABILITY_TIMEOUT,
@@ -57,7 +59,6 @@ from .constants import (
 from .helpers import SonosUpdateError, soco_error
 
 if TYPE_CHECKING:
-    from music_assistant_models.config_entries import ConfigEntry
     from soco.events_base import Event as SonosEvent
     from soco.events_base import SubscriptionBase
 
@@ -98,8 +99,6 @@ class SonosPlayer(PlayerProtocol):
         # rejects volume commands, so it is left without volume and mute control at all
         if not fixed_volume:
             self._attr_supported_features |= {PlayerFeature.VOLUME_SET, PlayerFeature.VOLUME_MUTE}
-        # S1 hardware is fixed to 16-bit at 44.1/48 kHz
-        self._attr_supported_sample_rates = [(44100, 16), (48000, 16)]
         self._attr_name = soco.player_name
         self._attr_device_info = DeviceInfo(
             model=soco.speaker_info["model_name"],
@@ -147,6 +146,35 @@ class SonosPlayer(PlayerProtocol):
         subscribed_services = {sub.service.service_type for sub in self._subscriptions}
         return SUBSCRIPTION_SERVICES - subscribed_services
 
+    @property
+    def fetches_files(self) -> bool:
+        """Return True: a speaker pauses, resumes and seeks by asking for a part of a track."""
+        return True
+
+    @property
+    def default_playback_quality(self) -> PlaybackQuality:
+        """Return the playback quality level to use when the user picked none."""
+        return PlaybackQuality.LOSSLESS_UNCOMPRESSED
+
+    @property
+    def playable_formats(self) -> list[PlayableFormat]:
+        """Return WAV, FLAC and MP3 in 16 bit at 44.1 and 48 kHz."""
+        # S1 hardware is fixed to 16-bit at 44.1/48 kHz
+        return [
+            PlayableFormat(codec, (44100, 48000), (16,))
+            for codec in (ContentType.WAV, ContentType.FLAC, ContentType.MP3)
+        ]
+
+    @property
+    def declares_supported_sample_rates(self) -> bool:
+        """Return True: the playable formats hold the sample rates the speaker plays."""
+        return True
+
+    @property
+    def default_live_source_quality(self) -> PlaybackQuality:
+        """Return the uncompressed level, which plays a live source with the shortest delay."""
+        return PlaybackQuality.LOSSLESS_UNCOMPRESSED
+
     async def setup(self) -> None:
         """Set up the player."""
 
@@ -166,10 +194,6 @@ class SonosPlayer(PlayerProtocol):
             # release the subscriptions setup opened, as only an attached protocol
             # gets detached
             await self.on_detach()
-
-    async def get_config_entries(self) -> list[ConfigEntry]:
-        """Return all provider-specific configuration entries for the player."""
-        return [CONF_ENTRY_PREFER_WAV_FOR_LIVE_SOURCES_DEFAULT_ENABLED]
 
     async def offline(self) -> None:
         """Handle removal of speaker when unavailable."""
@@ -289,13 +313,14 @@ class SonosPlayer(PlayerProtocol):
             )
 
         stream_url = await self.provider.mass.streams.resolve_stream_url(self.protocol_id, media)
-        if not media.duration:
-            # Sonos really does not like FLAC streams without duration
-            stream_url = stream_url.replace(".flac", ".mp3")
-
-        didl_metadata = create_didl_metadata(media, stream_url)
+        didl_metadata = create_didl_metadata(
+            media, stream_url, self.mass.streams.stream_url_serves_as_file(stream_url)
+        )
         is_announcement = media.media_type == MediaType.ANNOUNCEMENT
-        force_radio = False if is_announcement else not media.duration
+        # the stream of a queue in flow mode runs on past the duration of its first track
+        endless = not media.duration or "/flow/" in stream_url
+        # the radio path plays an endless MP3 stream, but stops on an endless WAV or FLAC one
+        force_radio = not is_announcement and endless and urlparse(stream_url).path.endswith(".mp3")
 
         await asyncio.to_thread(
             self.soco.play_uri, stream_url, meta=didl_metadata, force_radio=force_radio
@@ -318,7 +343,9 @@ class SonosPlayer(PlayerProtocol):
             )
 
         stream_url = await self.provider.mass.streams.resolve_stream_url(self.protocol_id, media)
-        didl_metadata = create_didl_metadata(media, stream_url)
+        didl_metadata = create_didl_metadata(
+            media, stream_url, self.mass.streams.stream_url_serves_as_file(stream_url)
+        )
 
         def add_to_queue() -> None:
             self.soco.avTransport.SetNextAVTransportURI(
@@ -330,6 +357,12 @@ class SonosPlayer(PlayerProtocol):
             )
 
         await asyncio.to_thread(add_to_queue)
+        self.schedule_poll()
+
+    def on_file_requested_again(self) -> None:
+        """Read the state back after the speaker resumed or seeked by itself."""
+        # a speaker need not send an event for a seek, which would leave the old position on
+        # display until the next regular poll
         self.schedule_poll()
 
     async def select_source(self, source: str) -> None:

@@ -24,8 +24,10 @@ from aiolibdatachannel import (
 )
 from cryptography.hazmat.primitives import serialization
 
-from music_assistant.constants import VERBOSE_LOG_LEVEL
+from music_assistant.constants import CONF_CORE, VERBOSE_LOG_LEVEL
 from music_assistant.controllers.webserver.remote_access import (
+    CONF_ENABLED,
+    CONF_KEY_MAIN,
     STARTUP_DELAY,
     TASK_ID_START_GATEWAY,
     RemoteAccessInfo,
@@ -313,7 +315,7 @@ async def test_webrtc_gateway_local_ice_servers_skip_non_udp_turn(
     """Test the local peer connection only gets ICE servers libjuice can use."""
     cert_pem, key_pem = cert_pems
     cred = {"username": "u", "credential": "p"}
-    # shape of what HA Cloud hands us: one UDP TURN url plus TCP/TLS variants
+    # shape of what HA Link hands us: one UDP TURN url plus TCP/TLS variants
     ha_cloud_ice_servers = [
         {"urls": "stun:stun.cloudflare.com:3478"},
         {"urls": "turn:turn.cloudflare.com:3478?transport=udp", **cred},
@@ -563,22 +565,28 @@ async def test_webrtc_gateway_handle_client_connected(cert_pems: tuple[str, str]
     """Test WebRTCGateway handles client-connected message."""
     cert_pem, key_pem = cert_pems
     mock_session = Mock()
+    fresh_ice_servers = [{"urls": "stun:fresh.example.com:3478"}]
     gateway = WebRTCGateway(
         http_session=mock_session,
         remote_id="TEST-REMOTE-ID",
         cert_pem=cert_pem,
         key_pem=key_pem,
+        ice_servers_callback=AsyncMock(return_value=fresh_ice_servers),
     )
+    signaling = _FakeSignaling()
+    gateway._signaling_ws = cast("aiohttp.ClientWebSocketResponse", signaling)
 
-    with patch.object(gateway, "_get_fresh_ice_servers", AsyncMock(return_value=[])):
-        message = {"type": "client-connected", "sessionId": "test-session"}
-        await gateway._handle_signaling_message(message)
+    message = {"type": "client-connected", "sessionId": "test-session"}
+    await gateway._handle_signaling_message(message)
 
-        # Session should be created
-        assert "test-session" in gateway.sessions
+    # Session should be created
+    assert "test-session" in gateway.sessions
+    assert signaling.messages == [
+        {"type": "session-ready", "sessionId": "test-session", "iceServers": fresh_ice_servers}
+    ]
 
-        # Cleanup
-        await gateway._close_session("test-session")
+    # Cleanup
+    await gateway._close_session("test-session")
 
 
 async def test_webrtc_gateway_handle_client_disconnected(cert_pems: tuple[str, str]) -> None:
@@ -938,10 +946,11 @@ class _FakeSignalingWS:
     def __init__(self, script: list[aiohttp.WSMessage]) -> None:
         self.closed = False
         self.close_code: int | None = None
+        self.sent: list[dict[str, Any]] = []
         self._script = iter(script)
 
     async def send_json(self, data: dict[str, Any]) -> None:
-        return
+        self.sent.append(data)
 
     async def close(self) -> None:
         self.closed = True
@@ -2367,3 +2376,625 @@ async def test_ma_api_channel_chunks_within_the_negotiated_limit(
         channel.close()
         await asyncio.wait_for(bridge, timeout=5)
         await _wait_for(lambda: "small-limit-session" not in gateway.sessions)
+
+
+def _hass_provider(
+    cloud_status: dict[str, Any] | None = None,
+    ice_servers: list[dict[str, str]] | None = None,
+    version: str = "2026.11.0",
+    connected: bool = True,
+) -> Mock:
+    """Build a Home Assistant provider whose client answers the cloud commands."""
+    responses = {
+        "cloud/status": (
+            cloud_status
+            if cloud_status is not None
+            else {"logged_in": True, "active_subscription": True}
+        ),
+        "cloud/webrtc/ice_servers": ice_servers,
+    }
+    provider = Mock()
+    provider.hass.connected = connected
+    provider.hass.version = version
+    provider.hass.send_command = AsyncMock(side_effect=lambda command: responses[command])
+    return provider
+
+
+TURN_SERVERS = [{"urls": "turn:turn.example.com:3478", "username": "u", "credential": "c"}]
+
+
+class TestHaCloudStatus:
+    """The HA Link check decides between optimized (TURN) and basic remote access."""
+
+    @pytest.mark.parametrize(
+        ("provider_kwargs", "expected"),
+        [
+            (None, (False, None)),
+            ({"connected": False}, (False, None)),
+            ({"cloud_status": {"logged_in": True}}, (False, None)),
+            ({"cloud_status": {"active_subscription": True}}, (False, None)),
+            ({"ice_servers": TURN_SERVERS, "version": "2025.12.0b5"}, (False, None)),
+            ({"ice_servers": []}, (False, None)),
+            ({"ice_servers": TURN_SERVERS}, (True, TURN_SERVERS)),
+            ({"ice_servers": TURN_SERVERS, "version": "2025.12.0b6"}, (True, TURN_SERVERS)),
+        ],
+        ids=[
+            "no_hass",
+            "not_connected",
+            "no_subscription",
+            "not_logged_in",
+            "ha_too_old",
+            "no_ice_servers",
+            "cloud",
+            "oldest_supported_ha",
+        ],
+    )
+    async def test_status(
+        self,
+        provider_kwargs: dict[str, Any] | None,
+        expected: tuple[bool, list[dict[str, str]] | None],
+    ) -> None:
+        """Only a logged in, subscribed HA new enough to hand out TURN servers counts."""
+        manager = _create_remote_access_manager()
+        provider = None if provider_kwargs is None else _hass_provider(**provider_kwargs)
+        cast("Mock", manager.mass).get_provider.return_value = provider
+
+        assert await manager._get_ha_cloud_status() == expected
+
+    async def test_failing_ha_command_counts_as_no_cloud(self) -> None:
+        """An error talking to Home Assistant is logged and falls back to basic mode."""
+        manager = _create_remote_access_manager()
+        provider = _hass_provider()
+        provider.hass.send_command = AsyncMock(side_effect=RuntimeError("connection lost"))
+        cast("Mock", manager.mass).get_provider.return_value = provider
+
+        assert await manager._get_ha_cloud_status() == (False, None)
+        cast("Mock", manager.logger).exception.assert_called_once()
+
+    @pytest.mark.parametrize("cloud", [True, False], ids=["cloud", "no_cloud"])
+    async def test_ice_servers(self, cloud: bool) -> None:
+        """HA Link TURN servers are handed out when available, public STUN servers otherwise."""
+        manager = _create_remote_access_manager()
+        cast("Mock", manager.mass).get_provider.return_value = (
+            _hass_provider(ice_servers=TURN_SERVERS) if cloud else None
+        )
+
+        ice_servers = await manager.get_ice_servers()
+
+        if cloud:
+            assert ice_servers == TURN_SERVERS
+        else:
+            assert ice_servers
+            assert all(server["urls"].startswith("stun:") for server in ice_servers)
+
+
+async def _set_up_manager(
+    enabled: bool,
+) -> tuple[RemoteAccessManager, dict[str, Any], dict[str, Mock]]:
+    """
+    Run setup of a manager with the given stored setting.
+
+    :param enabled: The stored remote access setting.
+    :returns: The manager, its registered command handlers and the unregister callback of each.
+    """
+    manager = _create_remote_access_manager()
+    mass = cast("Mock", manager.mass)
+    mass.config.get.return_value = enabled
+    commands: dict[str, Any] = {}
+    unregister: dict[str, Mock] = {}
+
+    def register(command: str, handler: Any, **_kwargs: Any) -> Mock:
+        commands[command] = handler
+        unregister[command] = Mock()
+        return unregister[command]
+
+    mass.register_api_command.side_effect = register
+    with patch(
+        "music_assistant.controllers.webserver.remote_access.get_or_create_remote_id",
+        return_value="TEST-REMOTE-ID",
+    ):
+        await manager.setup()
+    return manager, commands, unregister
+
+
+class TestRemoteAccessManagerLifecycle:
+    """Setup, the API commands and the gateway start conditions of the manager."""
+
+    @pytest.mark.parametrize("enabled", [True, False])
+    async def test_setup_starts_the_gateway_only_when_enabled(self, enabled: bool) -> None:
+        """Setup schedules a gateway start only when remote access is turned on."""
+        manager, _, _ = await _set_up_manager(enabled)
+
+        assert manager.is_enabled is enabled
+        assert manager.remote_id == "TEST-REMOTE-ID"
+        assert cast("Mock", manager.mass).call_later.called is enabled
+
+    async def test_info_reports_the_state(self) -> None:
+        """The info command reports the current state and Remote ID."""
+        manager, commands, _ = await _set_up_manager(enabled=True)
+        manager.gateway = Mock(is_running=True, is_connected=False)
+
+        info = await commands["remote_access/info"]()
+
+        assert info == RemoteAccessInfo(
+            enabled=True,
+            running=True,
+            connected=False,
+            remote_id="TEST-REMOTE-ID",
+            using_ha_cloud=False,
+            signaling_url="wss://signaling.music-assistant.io/ws",
+        )
+
+    async def test_configure_turns_remote_access_on_and_off(self) -> None:
+        """Turning remote access on starts the gateway and stores it, turning it off stops it."""
+        manager, commands, _ = await _set_up_manager(enabled=False)
+        mass = cast("Mock", manager.mass)
+        with (
+            patch.object(manager, "_start_gateway", new=AsyncMock()) as start_gateway,
+            patch.object(manager, "stop", new=AsyncMock()) as stop,
+        ):
+            info = await commands["remote_access/configure"](enabled=True)
+            assert info.enabled is True
+            start_gateway.assert_awaited_once()
+            mass.config.set.assert_called_with(f"{CONF_CORE}/{CONF_KEY_MAIN}/{CONF_ENABLED}", True)
+            mass.signal_event.assert_called_once()
+
+            await commands["remote_access/configure"](enabled=False)
+            stop.assert_awaited_once()
+            assert mass.signal_event.call_count == 2
+
+    async def test_configure_without_a_change_sends_no_event(self) -> None:
+        """Turning remote access off while it is off does not announce a change."""
+        manager, commands, _ = await _set_up_manager(enabled=False)
+
+        with patch.object(manager, "stop", new=AsyncMock()):
+            await commands["remote_access/configure"](enabled=False)
+
+        cast("Mock", manager.mass).signal_event.assert_not_called()
+
+    async def test_close_stops_and_unregisters(self) -> None:
+        """Closing turns remote access off, stops the gateway and removes the commands."""
+        manager, _, unregister = await _set_up_manager(enabled=True)
+
+        with patch.object(manager, "stop", new=AsyncMock()) as stop:
+            await manager.close()
+
+        assert manager.is_enabled is False
+        stop.assert_awaited_once()
+        assert set(unregister) == {"remote_access/info", "remote_access/configure"}
+        for unregister_command in unregister.values():
+            unregister_command.assert_called_once()
+
+    async def test_disabled_manager_starts_no_gateway(self) -> None:
+        """A start request while remote access is off starts nothing."""
+        manager = _create_remote_access_manager()
+        manager._enabled = False
+
+        with patch(f"{_GATEWAY_MODULE}.WebRTCGateway") as gateway_class:
+            await manager._start_gateway_locked()
+
+        gateway_class.assert_not_called()
+
+    async def test_restart_with_a_new_mode_replaces_the_gateway(self) -> None:
+        """A restart after HA Link came or went replaces the running gateway."""
+        manager = _create_remote_access_manager()
+        gateway = Mock(is_running=True)
+        manager.gateway = gateway
+
+        with (
+            patch.object(
+                manager, "_get_ha_cloud_status", new=AsyncMock(return_value=(True, TURN_SERVERS))
+            ),
+            patch.object(manager, "_stop_gateway_locked", new=AsyncMock()) as stop_gateway,
+            patch.object(manager, "_start_gateway_locked", new=AsyncMock()) as start_gateway,
+        ):
+            await manager._restart_gateway()
+
+        stop_gateway.assert_awaited_once()
+        start_gateway.assert_awaited_once()
+
+    async def test_restart_without_a_gateway_starts_one(self, cert_pems: tuple[str, str]) -> None:
+        """The scheduled start at boot, with no gateway yet, starts one."""
+        manager = _create_remote_access_manager()
+        manager._remote_id = "TEST-REMOTE-ID"
+        cast("Mock", manager.webserver).internal_base_url = "http://127.0.0.1:8095"
+
+        with (
+            patch(
+                "music_assistant.controllers.webserver.remote_access"
+                ".get_or_create_webrtc_certificate_pems",
+                return_value=cert_pems,
+            ),
+            patch.object(
+                manager, "_get_ha_cloud_status", new=AsyncMock(return_value=(False, None))
+            ),
+            patch.object(WebRTCGateway, "start", new=AsyncMock()) as start,
+        ):
+            await manager._restart_gateway()
+
+        start.assert_awaited_once()
+        assert isinstance(manager.gateway, WebRTCGateway)
+
+    async def test_no_gateway_when_turned_off_during_the_cloud_check(self) -> None:
+        """Remote access turned off while the HA Link status is fetched starts no gateway."""
+        manager = _create_remote_access_manager()
+        cast("Mock", manager.webserver).internal_base_url = "http://127.0.0.1:8095"
+
+        async def turn_off_during_check() -> tuple[bool, None]:
+            manager._enabled = False
+            return False, None
+
+        with (
+            patch(
+                "music_assistant.controllers.webserver.remote_access"
+                ".get_or_create_webrtc_certificate_pems",
+                return_value=("cert", "key"),
+            ),
+            patch.object(
+                manager, "_get_ha_cloud_status", new=AsyncMock(side_effect=turn_off_during_check)
+            ),
+            patch(f"{_GATEWAY_MODULE}.WebRTCGateway") as gateway_class,
+        ):
+            await manager._start_gateway_locked()
+
+        gateway_class.assert_not_called()
+        assert manager.gateway is None
+
+    async def test_gateway_that_fails_to_start_is_stopped(self, cert_pems: tuple[str, str]) -> None:
+        """A gateway whose start fails is stopped again and not kept."""
+        manager = _create_remote_access_manager()
+        manager._remote_id = "TEST-REMOTE-ID"
+        cast("Mock", manager.webserver).internal_base_url = "http://127.0.0.1:8095"
+
+        with (
+            patch(
+                "music_assistant.controllers.webserver.remote_access"
+                ".get_or_create_webrtc_certificate_pems",
+                return_value=cert_pems,
+            ),
+            patch.object(
+                manager, "_get_ha_cloud_status", new=AsyncMock(return_value=(False, None))
+            ),
+            patch.object(WebRTCGateway, "start", new=AsyncMock(side_effect=OSError("no lib"))),
+            patch.object(WebRTCGateway, "stop", new=AsyncMock()) as stop,
+            pytest.raises(OSError, match="no lib"),
+        ):
+            await manager._start_gateway_locked()
+
+        stop.assert_awaited_once()
+
+    async def test_gateway_is_dropped_when_turned_off_while_starting(
+        self, cert_pems: tuple[str, str]
+    ) -> None:
+        """A gateway that finished starting after remote access was turned off is stopped."""
+        manager = _create_remote_access_manager()
+        manager._remote_id = "TEST-REMOTE-ID"
+        cast("Mock", manager.webserver).internal_base_url = "http://127.0.0.1:8095"
+
+        async def turn_off_while_starting() -> None:
+            manager._enabled = False
+
+        with (
+            patch(
+                "music_assistant.controllers.webserver.remote_access"
+                ".get_or_create_webrtc_certificate_pems",
+                return_value=cert_pems,
+            ),
+            patch.object(
+                manager, "_get_ha_cloud_status", new=AsyncMock(return_value=(False, None))
+            ),
+            patch.object(
+                WebRTCGateway, "start", new=AsyncMock(side_effect=turn_off_while_starting)
+            ),
+            patch.object(WebRTCGateway, "stop", new=AsyncMock()) as stop,
+        ):
+            await manager._start_gateway_locked()
+
+        stop.assert_awaited_once()
+        assert manager.gateway is None
+
+    @pytest.mark.parametrize(
+        ("session_id", "peer_address", "expected"),
+        [
+            ("session-1", "127.0.0.1", True),
+            ("session-2", "127.0.0.1", False),
+            ("session-1", "192.168.1.50", False),
+            ("session-1", "not-an-address", False),
+            (None, "127.0.0.1", False),
+        ],
+        ids=["gateway", "unknown_session", "other_host", "bad_address", "no_session"],
+    )
+    def test_gateway_connection_is_recognized(
+        self, session_id: str | None, peer_address: str, expected: bool
+    ) -> None:
+        """Only a connection from the gateway's own address for a live session is the gateway's."""
+        manager = _create_remote_access_manager()
+        manager.gateway = Mock(
+            local_ws_url="ws://127.0.0.1:8095/ws", sessions={"session-1": Mock()}
+        )
+
+        assert manager.is_gateway_connection(session_id, peer_address) is expected
+
+
+def _gateway(cert_pems: tuple[str, str], **kwargs: Any) -> WebRTCGateway:
+    """Build a gateway with the given options on a mocked http session."""
+    cert_pem, key_pem = cert_pems
+    kwargs.setdefault("http_session", Mock())
+    return WebRTCGateway(remote_id="TEST-REMOTE-ID", cert_pem=cert_pem, key_pem=key_pem, **kwargs)
+
+
+def _ws_message(msg_type: aiohttp.WSMsgType, data: Any = None) -> aiohttp.WSMessage:
+    """Build a received WebSocket frame."""
+    return aiohttp.WSMessage(msg_type, data, None)
+
+
+class TestSignalingConnection:
+    """The gateway's connection to the signaling server and how it ends."""
+
+    async def test_registers_and_reconnects_after_a_lost_connection(
+        self, cert_pems: tuple[str, str]
+    ) -> None:
+        """The gateway registers its Remote ID and ICE servers, and asks to reconnect when cut off."""
+        signaling = _FakeSignalingWS([_ws_message(aiohttp.WSMsgType.CLOSED)])
+        http_session = Mock()
+        http_session.ws_connect = AsyncMock(return_value=signaling)
+        gateway = _gateway(cert_pems, http_session=http_session)
+        gateway._running = True
+
+        assert await gateway._connect_to_signaling() is True
+
+        assert signaling.sent == [
+            {
+                "type": "register-server",
+                "remoteId": "TEST-REMOTE-ID",
+                "iceServers": gateway.ice_servers,
+            }
+        ]
+
+    async def test_replaced_connection_does_not_reconnect(self, cert_pems: tuple[str, str]) -> None:
+        """A connection the server replaced with a newer one from this server stops the run loop."""
+        signaling = _FakeSignalingWS(
+            [_ws_message(aiohttp.WSMsgType.CLOSE, WebRTCGateway.CLOSE_CODE_REPLACED)]
+        )
+        http_session = Mock()
+        http_session.ws_connect = AsyncMock(return_value=signaling)
+        gateway = _gateway(cert_pems, http_session=http_session)
+        gateway._running = True
+        # a run loop that does reconnect is stopped at its first wait instead of spinning
+        sleep = AsyncMock(side_effect=lambda _: setattr(gateway, "_running", False))
+
+        with patch(f"{_GATEWAY_MODULE}.asyncio.sleep", sleep):
+            await gateway._run()
+
+        sleep.assert_not_awaited()
+        assert gateway.is_running is False
+
+    @pytest.mark.parametrize(
+        "error", [TimeoutError(), aiohttp.ClientConnectionError("refused"), RuntimeError("bug")]
+    )
+    async def test_failed_connect_is_retried(
+        self, cert_pems: tuple[str, str], error: Exception
+    ) -> None:
+        """A connection that cannot be made asks to be retried and leaves no state behind."""
+        http_session = Mock()
+        http_session.ws_connect = AsyncMock(side_effect=error)
+        gateway = _gateway(cert_pems, http_session=http_session)
+        gateway._running = True
+
+        assert await gateway._connect_to_signaling() is True
+        assert gateway._connecting is False
+
+    async def test_connection_made_after_stop_is_closed(self, cert_pems: tuple[str, str]) -> None:
+        """A connection that completes after the gateway stopped is closed without registering."""
+        signaling = _FakeSignalingWS([])
+        http_session = Mock()
+        http_session.ws_connect = AsyncMock(return_value=signaling)
+        gateway = _gateway(cert_pems, http_session=http_session)
+        gateway._running = False
+
+        assert await gateway._connect_to_signaling() is False
+        assert signaling.closed
+        assert not signaling.sent
+
+    async def test_message_loop_survives_odd_frames(self, cert_pems: tuple[str, str]) -> None:
+        """Pings, pongs, unknown frames and a message that fails to handle do not end the loop."""
+        gateway = _gateway(cert_pems)
+        signaling = _FakeSignalingWS(
+            [
+                _ws_message(aiohttp.WSMsgType.PING),
+                _ws_message(aiohttp.WSMsgType.PONG),
+                _ws_message(aiohttp.WSMsgType.BINARY, b"\x00"),
+                _ws_message(aiohttp.WSMsgType.TEXT, "not json"),
+                _ws_message(aiohttp.WSMsgType.TEXT, json.dumps({"type": "registered"})),
+                _ws_message(aiohttp.WSMsgType.CLOSED),
+            ]
+        )
+
+        close_code = await gateway._signaling_message_loop(
+            cast("aiohttp.ClientWebSocketResponse", signaling)
+        )
+
+        assert close_code is None
+        # the frames after the bad ones were still handled
+        assert gateway.is_connected is True
+
+    @pytest.mark.parametrize("msg_type", [aiohttp.WSMsgType.CLOSING, aiohttp.WSMsgType.ERROR])
+    async def test_message_loop_ends_on_closing_or_error(
+        self, cert_pems: tuple[str, str], msg_type: aiohttp.WSMsgType
+    ) -> None:
+        """Our own close in progress, or a broken socket, ends the loop without a close code."""
+        gateway = _gateway(cert_pems)
+        unread = _ws_message(aiohttp.WSMsgType.TEXT, "never read")
+        signaling = _FakeSignalingWS([_ws_message(msg_type), unread])
+
+        close_code = await gateway._signaling_message_loop(
+            cast("aiohttp.ClientWebSocketResponse", signaling)
+        )
+
+        assert close_code is None
+        assert await signaling.receive() is unread
+
+    async def test_stop_closes_sessions_and_the_signaling_connection(
+        self, cert_pems: tuple[str, str]
+    ) -> None:
+        """Stopping closes every session, the signaling connection and the run loop."""
+        gateway = _gateway(cert_pems)
+        signaling = _FakeSignalingWS([])
+        gateway._signaling_ws = cast("aiohttp.ClientWebSocketResponse", signaling)
+        _register_bridge_session(gateway, "session-1", _FakeBidiChannel())
+        gateway._run_task = asyncio.create_task(asyncio.sleep(3600))
+        gateway._running = True
+
+        await gateway.stop()
+
+        assert not gateway.sessions
+        assert signaling.closed
+        assert gateway._run_task.cancelled()
+        assert gateway._signaling_ws is None
+
+
+class TestSignalingMessages:
+    """How the gateway answers the messages the signaling server relays."""
+
+    @pytest.mark.parametrize(
+        "callback",
+        [AsyncMock(side_effect=RuntimeError("cloud down")), AsyncMock(return_value=[])],
+        ids=["failing", "empty"],
+    )
+    async def test_cached_ice_servers_when_fresh_ones_fail(
+        self, cert_pems: tuple[str, str], callback: AsyncMock
+    ) -> None:
+        """When fresh ICE servers cannot be had, the ones from registration are used."""
+        gateway = _gateway(cert_pems, ice_servers=TURN_SERVERS, ice_servers_callback=callback)
+
+        assert await gateway._get_fresh_ice_servers() == TURN_SERVERS
+
+    @pytest.mark.parametrize(
+        "message",
+        [
+            {"type": "ping"},
+            {"type": "client-connected"},
+            {"type": "offer", "sessionId": "session-1", "data": None},
+            {"type": "offer", "sessionId": "session-1", "data": {"type": "offer"}},
+            {"type": "ice-candidate", "sessionId": "session-1", "data": None},
+            {"type": "error", "message": "Unknown remote id"},
+        ],
+        ids=[
+            "ping",
+            "no_session_id",
+            "offer_without_data",
+            "offer_without_sdp",
+            "candidate_without_data",
+            "error",
+        ],
+    )
+    async def test_incomplete_messages_are_ignored(
+        self, cert_pems: tuple[str, str], message: dict[str, Any]
+    ) -> None:
+        """Keepalives, errors and messages missing their session or data change nothing."""
+        gateway = _gateway(cert_pems)
+        signaling = _FakeSignaling()
+        gateway._signaling_ws = cast("aiohttp.ClientWebSocketResponse", signaling)
+        pc = Mock(closed=False)
+        pc.set_remote_description = AsyncMock()
+        pc.add_remote_candidate = AsyncMock()
+        session = WebRTCSession(session_id="session-1", pc=pc)
+        gateway.sessions["session-1"] = session
+
+        with patch.object(gateway, "_create_session", new=AsyncMock()) as create_session:
+            await gateway._handle_signaling_message(message)
+
+        create_session.assert_not_awaited()
+        pc.set_remote_description.assert_not_awaited()
+        pc.add_remote_candidate.assert_not_awaited()
+        assert not signaling.messages
+        assert gateway.sessions == {"session-1": session}
+
+    async def test_offer_that_fails_closes_the_session(self, cert_pems: tuple[str, str]) -> None:
+        """An offer the connection cannot take ends the session."""
+        gateway = _gateway(cert_pems)
+        gateway._signaling_ws = cast("aiohttp.ClientWebSocketResponse", _FakeSignaling())
+        pc = Mock(closed=False)
+        pc.set_remote_description = AsyncMock(side_effect=RTCError("bad sdp"))
+        pc.aclose = AsyncMock()
+        gateway.sessions["session-1"] = WebRTCSession(session_id="session-1", pc=pc)
+
+        await gateway._handle_offer("session-1", {"sdp": "v=0", "type": "offer"})
+
+        assert "session-1" not in gateway.sessions
+        pc.aclose.assert_awaited_once()
+
+    async def test_offer_for_a_session_closed_meanwhile_is_not_answered(
+        self, cert_pems: tuple[str, str]
+    ) -> None:
+        """An offer whose session closed while it was being taken gets no answer."""
+        gateway = _gateway(cert_pems)
+        signaling = _FakeSignaling()
+        gateway._signaling_ws = cast("aiohttp.ClientWebSocketResponse", signaling)
+        pc = Mock(closed=False)
+
+        async def close_meanwhile(*_args: Any) -> None:
+            gateway.sessions.pop("session-1")
+
+        pc.set_remote_description = AsyncMock(side_effect=close_meanwhile)
+        pc.set_local_description = AsyncMock()
+        gateway.sessions["session-1"] = WebRTCSession(session_id="session-1", pc=pc)
+
+        await gateway._handle_offer("session-1", {"sdp": "v=0", "type": "offer"})
+
+        pc.set_local_description.assert_not_awaited()
+        assert not signaling.messages
+
+    @pytest.mark.parametrize(
+        ("candidate", "expected_mid"),
+        [
+            ({"candidate": "candidate:1 1 UDP 1 192.168.1.10 5000 typ host", "sdpMid": "0"}, "0"),
+            ({"candidate": "candidate:1 1 UDP 1 192.168.1.10 5000 typ host"}, ""),
+        ],
+        ids=["with_mid", "without_mid"],
+    )
+    async def test_remote_candidate_is_added(
+        self, cert_pems: tuple[str, str], candidate: dict[str, Any], expected_mid: str
+    ) -> None:
+        """A client's ICE candidate is handed to its connection as is."""
+        gateway = _gateway(cert_pems)
+        pc = Mock(closed=False)
+        pc.add_remote_candidate = AsyncMock()
+        gateway.sessions["session-1"] = WebRTCSession(session_id="session-1", pc=pc)
+
+        await gateway._handle_signaling_message(
+            {"type": "ice-candidate", "sessionId": "session-1", "data": candidate}
+        )
+
+        pc.add_remote_candidate.assert_awaited_once_with(candidate["candidate"], expected_mid)
+
+    @pytest.mark.parametrize(
+        ("closed", "candidate"),
+        [(True, {"candidate": "candidate:1"}), (False, {"sdpMid": "0"})],
+        ids=["closed_connection", "empty_candidate"],
+    )
+    async def test_remote_candidate_is_skipped(
+        self, cert_pems: tuple[str, str], closed: bool, candidate: dict[str, Any]
+    ) -> None:
+        """A candidate for a closed connection, or without a candidate line, is skipped."""
+        gateway = _gateway(cert_pems)
+        pc = Mock(closed=closed)
+        pc.add_remote_candidate = AsyncMock()
+        gateway.sessions["session-1"] = WebRTCSession(session_id="session-1", pc=pc)
+
+        await gateway._handle_ice_candidate("session-1", candidate)
+
+        pc.add_remote_candidate.assert_not_awaited()
+
+    async def test_remote_candidate_that_fails_keeps_the_session(
+        self, cert_pems: tuple[str, str]
+    ) -> None:
+        """A candidate the connection rejects is logged and the session stays up."""
+        gateway = _gateway(cert_pems)
+        pc = Mock(closed=False)
+        pc.add_remote_candidate = AsyncMock(side_effect=RTCError("bad candidate"))
+        gateway.sessions["session-1"] = WebRTCSession(session_id="session-1", pc=pc)
+
+        await gateway._handle_ice_candidate("session-1", {"candidate": "candidate:1"})
+
+        assert "session-1" in gateway.sessions

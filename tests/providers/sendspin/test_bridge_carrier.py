@@ -1008,8 +1008,6 @@ async def test_the_waits_of_bridges_go_with_the_sendspin_provider() -> None:
     # what the unload clears besides the waits, as a started provider has it
     for name in (
         "_pin_sessions",
-        "_management_sessions",
-        "_pairing_config_snapshots",
         "_client_event_task_counts",
         "_client_event_versions",
         "_virtual_players",
@@ -1020,6 +1018,7 @@ async def test_the_waits_of_bridges_go_with_the_sendspin_provider() -> None:
     sendspin._server_start_failed = False
     sendspin.unregister_cbs = []
     sendspin.sources = SendspinSources(sendspin)
+    sendspin.calibration = AsyncMock()
 
     await SendspinProvider.unload(sendspin)
 

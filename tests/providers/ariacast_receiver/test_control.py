@@ -214,6 +214,6 @@ async def test_cmd_seek_forwards_and_shows_the_new_position() -> None:
     await AriaCastReceiver._cmd_seek(cast("AriaCastReceiver", receiver), 42500)
 
     receiver._forward_action.assert_awaited_once_with("seek", position_ms=42500)
-    assert receiver._stream_meta.elapsed_time == 42
+    assert receiver._stream_meta.elapsed_time == 42.5
     assert receiver._stream_meta.elapsed_time_last_updated > 0
     receiver._broadcast_meta.assert_awaited_once()

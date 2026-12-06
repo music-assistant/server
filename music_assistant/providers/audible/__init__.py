@@ -85,66 +85,6 @@ class Audibleprovider(MusicProvider):
         audible.log_helper.set_level(getLevelName(self.logger.level))
         await self._login()
 
-    async def _login(self) -> None:
-        """Authenticate with Audible using the saved authentication file."""
-        try:
-            # the cache is keyed on the auth file path, so a reconfigure (which writes
-            # a new auth file) never reuses the previous registration's authenticator
-            auth = await cached_authenticator_from_file(self.auth_file, self.locale)
-
-            # Check if we have signing auth (preferred, stable - not affected by API changes)
-            has_signing_auth = auth.adp_token and auth.device_private_key
-            if has_signing_auth:
-                self.logger.debug("Using signing auth (stable RSA-signed requests)")
-            else:
-                self.logger.debug("Signing auth not available, using bearer auth")
-
-            # Handle token refresh if needed
-            if auth.access_token_expired:
-                self.logger.debug("Access token expired, refreshing")
-                try:
-                    # Use compatible refresh that handles new API token format
-                    if auth.refresh_token and auth.locale:
-                        refresh_data = await refresh_access_token_compat(
-                            refresh_token=auth.refresh_token,
-                            domain=auth.locale.domain,
-                            http_session=self.mass.http_session,
-                            with_username=auth.with_username or False,
-                        )
-                        auth._update_attrs(**refresh_data)
-                        await asyncio.to_thread(auth.to_file, self.auth_file)
-                        self.logger.debug("Token refreshed successfully")
-                    else:
-                        self.logger.warning("Cannot refresh: missing refresh_token or locale")
-                except Exception as refresh_error:
-                    self.logger.warning("Token refresh failed: %s", refresh_error)
-                    if not has_signing_auth:
-                        # Only fail if we don't have signing auth as fallback
-                        raise LoginFailed(
-                            "Token refresh failed and signing auth not available. "
-                            "Please re-authenticate with Audible."
-                        ) from refresh_error
-                    # Continue with signing auth
-
-            self._client = audible.AsyncClient(auth)
-
-            self.helper = AudibleHelper(
-                mass=self.mass,
-                client=self._client,
-                provider_instance=self.instance_id,
-                provider_domain=self.domain,
-                provider=self,
-                logger=self.logger,
-            )
-
-            self.logger.info("Successfully authenticated with Audible.")
-
-        except LoginFailed:
-            raise
-        except Exception as e:
-            self.logger.error("Failed to authenticate with Audible: %s", e)
-            raise LoginFailed(f"Failed to authenticate with Audible: {e}") from e
-
     @property
     def is_streaming_provider(self) -> bool:
         """Return True if the provider is a streaming provider."""
@@ -206,6 +146,153 @@ class Audibleprovider(MusicProvider):
 
         # Fall back to base implementation for audiobooks/podcasts
         return await super().browse(path)
+
+    async def get_library_podcasts(self) -> AsyncGenerator[Podcast]:
+        """Get all podcasts from the library."""
+        async for podcast in self.helper.get_library_podcasts():
+            yield podcast
+
+    async def get_podcast(self, prov_podcast_id: str) -> Podcast:
+        """Get full podcast details by id."""
+        return await self.helper.get_podcast(asin=prov_podcast_id)
+
+    async def get_podcast_episodes(self, prov_podcast_id: str) -> AsyncGenerator[PodcastEpisode]:
+        """Get all episodes for a podcast."""
+        async for episode in self.helper.get_podcast_episodes(prov_podcast_id):
+            yield episode
+
+    async def get_podcast_episode(self, prov_episode_id: str) -> PodcastEpisode:
+        """Get full podcast episode details by id."""
+        return await self.helper.get_podcast_episode(prov_episode_id)
+
+    async def get_stream_details(self, item_id: str, media_type: MediaType) -> StreamDetails:
+        """
+        Get stream details for an audiobook or podcast episode.
+
+        :param item_id: The ASIN of the audiobook or podcast episode.
+        :param media_type: The type of media (audiobook or podcast episode).
+        """
+        try:
+            return await self.helper.get_stream(asin=item_id, media_type=media_type)
+        except ValueError as exc:
+            raise MediaNotFoundError(f"Failed to get stream details for {item_id}") from exc
+
+    async def on_played(
+        self,
+        media_type: MediaType,
+        prov_item_id: str,
+        fully_played: bool,
+        position: int,
+        media_item: MediaItemType,
+        is_playing: bool = False,
+    ) -> None:
+        """
+        Handle callback when a (playable) media item has been played.
+
+        This is called by the Queue controller when;
+            - a track has been fully played
+            - a track has been stopped (or skipped) after being played
+            - every 30s when a track is playing
+
+        Fully played is True when the track has been played to the end.
+
+        Position is the last known position of the track in seconds, to sync resume state.
+        When fully_played is set to false and position is 0,
+        the user marked the item as unplayed in the UI.
+
+        is_playing is True when the track is currently playing.
+
+        media_item is the full media item details of the played/playing track.
+        """
+        await self.helper.set_last_position(prov_item_id, position, media_type)
+
+    async def get_resume_position(
+        self, item_id: str, media_type: MediaType
+    ) -> tuple[bool, int, datetime | None]:
+        """
+        Return the resume position from Audible for the given item.
+
+        :param item_id: The provider item ID (ASIN) of the audiobook.
+        :param media_type: The media type of the item.
+        """
+        if media_type != MediaType.AUDIOBOOK:
+            raise NotImplementedError
+        return await self.helper.get_audible_resume_position(item_id)
+
+    async def unload(self, is_removed: bool = False) -> None:
+        """
+        Handle unload/close of the provider.
+
+        Called when provider is deregistered (e.g. MA exiting or config reloading).
+        is_removed will be set to True when the provider is removed from the configuration.
+        """
+        if is_removed:
+            try:
+                await self.helper.deregister()
+            finally:
+                evict_cached_authenticator(self.auth_file)
+                with suppress(OSError):
+                    await remove_file(self.auth_file)
+
+    async def _login(self) -> None:
+        """Authenticate with Audible using the saved authentication file."""
+        try:
+            # the cache is keyed on the auth file path, so a reconfigure (which writes
+            # a new auth file) never reuses the previous registration's authenticator
+            auth = await cached_authenticator_from_file(self.auth_file, self.locale)
+
+            # Check if we have signing auth (preferred, stable - not affected by API changes)
+            has_signing_auth = auth.adp_token and auth.device_private_key
+            if has_signing_auth:
+                self.logger.debug("Using signing auth (stable RSA-signed requests)")
+            else:
+                self.logger.debug("Signing auth not available, using bearer auth")
+
+            # Handle token refresh if needed
+            if auth.access_token_expired:
+                self.logger.debug("Access token expired, refreshing")
+                try:
+                    # Use compatible refresh that handles new API token format
+                    if auth.refresh_token and auth.locale:
+                        refresh_data = await refresh_access_token_compat(
+                            refresh_token=auth.refresh_token,
+                            domain=auth.locale.domain,
+                            http_session=self.mass.http_session,
+                            with_username=auth.with_username or False,
+                        )
+                        auth._update_attrs(**refresh_data)
+                        await asyncio.to_thread(auth.to_file, self.auth_file)
+                        self.logger.debug("Token refreshed successfully")
+                    else:
+                        self.logger.warning("Cannot refresh: missing refresh_token or locale")
+                except Exception as refresh_error:
+                    self.logger.warning("Token refresh failed: %s", refresh_error)
+                    if not has_signing_auth:
+                        # Only fail if we don't have signing auth as fallback
+                        raise LoginFailed(
+                            "Token refresh failed and signing auth not available. "
+                            "Please re-authenticate with Audible."
+                        ) from refresh_error
+                    # Continue with signing auth
+
+            self._client = audible.AsyncClient(auth)
+
+            self.helper = AudibleHelper(
+                mass=self.mass,
+                client=self._client,
+                provider_instance=self.instance_id,
+                provider_domain=self.domain,
+                provider=self,
+                logger=self.logger,
+            )
+
+            self.logger.info("Successfully authenticated with Audible.")
+
+        except LoginFailed:
+            raise
+        except Exception as e:
+            self.logger.error("Failed to authenticate with Audible: %s", e)
+            raise LoginFailed(f"Failed to authenticate with Audible: {e}") from e
 
     def _browse_root(self, base_path: str) -> list[BrowseFolder]:
         """Return root browse folders."""
@@ -345,90 +432,3 @@ class Audibleprovider(MusicProvider):
     async def _browse_publisher_books(self, publisher: str) -> list[Audiobook]:
         """Return audiobooks from a specific publisher."""
         return await self.helper.get_audiobooks_by_publisher(publisher)
-
-    async def get_library_podcasts(self) -> AsyncGenerator[Podcast]:
-        """Get all podcasts from the library."""
-        async for podcast in self.helper.get_library_podcasts():
-            yield podcast
-
-    async def get_podcast(self, prov_podcast_id: str) -> Podcast:
-        """Get full podcast details by id."""
-        return await self.helper.get_podcast(asin=prov_podcast_id)
-
-    async def get_podcast_episodes(self, prov_podcast_id: str) -> AsyncGenerator[PodcastEpisode]:
-        """Get all episodes for a podcast."""
-        async for episode in self.helper.get_podcast_episodes(prov_podcast_id):
-            yield episode
-
-    async def get_podcast_episode(self, prov_episode_id: str) -> PodcastEpisode:
-        """Get full podcast episode details by id."""
-        return await self.helper.get_podcast_episode(prov_episode_id)
-
-    async def get_stream_details(self, item_id: str, media_type: MediaType) -> StreamDetails:
-        """
-        Get stream details for an audiobook or podcast episode.
-
-        :param item_id: The ASIN of the audiobook or podcast episode.
-        :param media_type: The type of media (audiobook or podcast episode).
-        """
-        try:
-            return await self.helper.get_stream(asin=item_id, media_type=media_type)
-        except ValueError as exc:
-            raise MediaNotFoundError(f"Failed to get stream details for {item_id}") from exc
-
-    async def on_played(
-        self,
-        media_type: MediaType,
-        prov_item_id: str,
-        fully_played: bool,
-        position: int,
-        media_item: MediaItemType,
-        is_playing: bool = False,
-    ) -> None:
-        """
-        Handle callback when a (playable) media item has been played.
-
-        This is called by the Queue controller when;
-            - a track has been fully played
-            - a track has been stopped (or skipped) after being played
-            - every 30s when a track is playing
-
-        Fully played is True when the track has been played to the end.
-
-        Position is the last known position of the track in seconds, to sync resume state.
-        When fully_played is set to false and position is 0,
-        the user marked the item as unplayed in the UI.
-
-        is_playing is True when the track is currently playing.
-
-        media_item is the full media item details of the played/playing track.
-        """
-        await self.helper.set_last_position(prov_item_id, position, media_type)
-
-    async def get_resume_position(
-        self, item_id: str, media_type: MediaType
-    ) -> tuple[bool, int, datetime | None]:
-        """
-        Return the resume position from Audible for the given item.
-
-        :param item_id: The provider item ID (ASIN) of the audiobook.
-        :param media_type: The media type of the item.
-        """
-        if media_type != MediaType.AUDIOBOOK:
-            raise NotImplementedError
-        return await self.helper.get_audible_resume_position(item_id)
-
-    async def unload(self, is_removed: bool = False) -> None:
-        """
-        Handle unload/close of the provider.
-
-        Called when provider is deregistered (e.g. MA exiting or config reloading).
-        is_removed will be set to True when the provider is removed from the configuration.
-        """
-        if is_removed:
-            try:
-                await self.helper.deregister()
-            finally:
-                evict_cached_authenticator(self.auth_file)
-                with suppress(OSError):
-                    await remove_file(self.auth_file)

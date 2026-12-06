@@ -35,6 +35,26 @@ publication_service_metadata = """
 """
 
 
+# the fields of a show in a list, as _parse_podcast reads them
+show_list_fields = (
+    """
+        coreId
+        title
+        synopsis
+        items {
+          totalCount
+        }
+        publicationService {"""
+    + publication_service_metadata
+    + """
+        }
+        editorialCategoriesList {
+          title
+        }"""
+    + image_list
+)
+
+
 organizations_query = gql(
     """
 query Organizations {
@@ -94,21 +114,44 @@ query Publications($coreId: String!) {
       }
     }
     shows {
-      nodes {
-        coreId
-        title
-        synopsis
-        items {
-          totalCount
-        }
-        publicationService {"""
-    + publication_service_metadata
+      nodes {"""
+    + show_list_fields
     + """
-        }
-        editorialCategoriesList {
-          title
-        }"""
-    + image_list
+      }
+    }
+  }
+}
+"""
+)
+
+
+# without the id field ARD answers with an empty list of categories
+editorial_categories_query = gql(
+    """
+query EditorialCategories {
+  editorialCategories {
+    nodes {
+      id
+      coreId
+      title
+      image {
+        url
+        url1X1
+      }
+    }
+  }
+}
+"""
+)
+
+
+editorial_category_shows_query = gql(
+    """
+query EditorialCategoryShows($coreId: String!, $first: Int!) {
+  editorialCategoryByCoreId(coreId: $coreId) {
+    programSets(first: $first) {
+      nodes {"""
+    + show_list_fields
     + """
       }
     }

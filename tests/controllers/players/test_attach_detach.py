@@ -261,6 +261,47 @@ async def test_detach_while_a_new_device_attaches_stops_the_attach(scenario: Sce
     assert scenario.events(*LIFECYCLE_EVENTS) == []
 
 
+@pytest.mark.parametrize("forgotten", [False, True], ids=["lost", "forgotten"])
+async def test_detach_while_a_registration_waits_for_another_attach_calls_it_off(
+    scenario: Scenario, forgotten: bool
+) -> None:
+    """A device that goes while its registration waits for another attach is not attached."""
+    sonos = await scenario.add_provider("sonos")
+    den = sonos.protocol(
+        "RINCON_DEN", "Den", identifiers={IdentifierType.MAC_ADDRESS: "54:78:C9:E6:0D:B1"}
+    )
+    speaker = sonos.protocol("RINCON_KITCHEN", "Kitchen", identifiers=KITCHEN)
+    gate = asyncio.Event()
+    _record_hooks(den, gate)
+    calls = _record_hooks(speaker)
+    scenario.clear_events()
+    players = scenario.mass.players
+
+    # the attach of the other device keeps the registration of this one waiting
+    attach = await scenario.command(players.register(den))
+    task = await scenario.command(players.register(speaker))
+    if forgotten:
+        await players.remove_protocol("RINCON_KITCHEN")
+    else:
+        await players.unregister("RINCON_KITCHEN")
+    gate.set()
+    await scenario.settle()
+    await attach
+    await task
+    await scenario.idle()
+
+    assert calls == []
+    assert players.get_protocol("RINCON_KITCHEN") is None
+    assert speaker.player is None
+    den_id = scenario.single_player(den).player_id
+    assert [player.player_id for player in scenario.visible_players()] == [den_id]
+    assert _stored(scenario) == ([den_id], ["RINCON_DEN"])
+    assert scenario.events(*LIFECYCLE_EVENTS) == [
+        Event(EventType.PLAYER_ADDED, den_id),
+        Event(EventType.QUEUE_ADDED, den_id),
+    ]
+
+
 @pytest.mark.parametrize("step", ["power_cache", "player_config"])
 @pytest.mark.parametrize("session_only", [True, False])
 async def test_detach_while_a_new_player_is_published_settles_that_player(

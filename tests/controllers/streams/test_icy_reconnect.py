@@ -13,7 +13,6 @@ from music_assistant_models.enums import ContentType, MediaType, StreamType
 from music_assistant_models.errors import (
     InvalidDataError,
     MediaNotFoundError,
-    ProviderPermissionDenied,
     RetriesExhausted,
 )
 from music_assistant_models.media_items import AudioFormat
@@ -21,6 +20,7 @@ from music_assistant_models.streamdetails import MultiPartPath, StreamDetails
 
 from music_assistant.constants import RADIO_STREAM_READ_TIMEOUT, STREAM_STALL_TIMEOUT
 from music_assistant.controllers.streams.audio import StreamsAudio
+from music_assistant.controllers.streams.errors import RadioStreamRefusedError
 
 _META_INT = 4
 
@@ -90,10 +90,10 @@ async def test_icy_stream_reconnects_after_disconnect(monkeypatch: pytest.Monkey
         connect_calls += 1
         return ctx
 
-    monkeypatch.setattr(audio, "_connect_radio_stream", _fake_connect)
+    monkeypatch.setattr(audio._radio, "_connect_radio_stream", _fake_connect)
 
     chunks: list[bytes] = []
-    async for chunk in audio.get_icy_radio_stream(
+    async for chunk in audio._radio.get_icy_radio_stream(
         "http://example.test/radio.mp3", _radio_streamdetails()
     ):
         chunks.append(chunk)
@@ -121,11 +121,11 @@ async def test_icy_stream_reconnects_after_silent_socket(monkeypatch: pytest.Mon
         timeouts.append(kwargs["timeout"])
         return connections[len(timeouts) - 1]
 
-    monkeypatch.setattr(audio, "_connect_radio_stream", _fake_connect)
+    monkeypatch.setattr(audio._radio, "_connect_radio_stream", _fake_connect)
     monkeypatch.setattr(asyncio, "sleep", AsyncMock())
 
     chunks: list[bytes] = []
-    async for chunk in audio.get_icy_radio_stream(
+    async for chunk in audio._radio.get_icy_radio_stream(
         "http://example.test/radio.mp3", _radio_streamdetails()
     ):
         chunks.append(chunk)
@@ -182,7 +182,7 @@ async def test_radio_stream_reconnects_after_silent_socket(
         timeouts.append(kwargs["timeout"])
         return connections[len(timeouts) - 1]
 
-    monkeypatch.setattr(audio, "_connect_radio_stream", _fake_connect)
+    monkeypatch.setattr(audio._radio, "_connect_radio_stream", _fake_connect)
     monkeypatch.setattr(asyncio, "sleep", AsyncMock())
 
     chunks: list[bytes] = []
@@ -206,7 +206,7 @@ async def test_radio_stream_reconnects_indefinitely_while_audio_flows(
     def _fake_connect(*_args: Any, **_kwargs: Any) -> _FakeRadioConnCtx:
         return _FakeRadioConnCtx([b"AAAA", aiohttp.SocketTimeoutError("Timeout on reading data")])
 
-    monkeypatch.setattr(audio, "_connect_radio_stream", _fake_connect)
+    monkeypatch.setattr(audio._radio, "_connect_radio_stream", _fake_connect)
     monkeypatch.setattr(asyncio, "sleep", AsyncMock())
 
     received = 0
@@ -224,11 +224,11 @@ async def test_icy_stream_raises_on_http_404(monkeypatch: pytest.MonkeyPatch) ->
     audio = StreamsAudio(MagicMock())
 
     monkeypatch.setattr(
-        audio, "_connect_radio_stream", lambda *_a, **_k: _FakeConnCtx([], status=404)
+        audio._radio, "_connect_radio_stream", lambda *_a, **_k: _FakeConnCtx([], status=404)
     )
 
     with pytest.raises(MediaNotFoundError):
-        async for _chunk in audio.get_icy_radio_stream(
+        async for _chunk in audio._radio.get_icy_radio_stream(
             "http://example.test/radio.mp3", _radio_streamdetails()
         ):
             pass
@@ -246,12 +246,12 @@ async def test_icy_stream_gives_up_when_no_data(monkeypatch: pytest.MonkeyPatch)
         # empty frames -> readexactly immediately raises IncompleteReadError (no data)
         return _FakeConnCtx([])
 
-    monkeypatch.setattr(audio, "_connect_radio_stream", _fake_connect)
+    monkeypatch.setattr(audio._radio, "_connect_radio_stream", _fake_connect)
     # don't actually wait out the backoff between reconnect attempts
     monkeypatch.setattr(asyncio, "sleep", AsyncMock())
 
     with pytest.raises(RetriesExhausted):
-        async for _chunk in audio.get_icy_radio_stream(
+        async for _chunk in audio._radio.get_icy_radio_stream(
             "http://example.test/radio.mp3", _radio_streamdetails()
         ):
             pass
@@ -265,11 +265,13 @@ async def test_icy_stream_invalid_metaint_is_terminal(monkeypatch: pytest.Monkey
     """A malformed icy-metaint header raises a controlled InvalidDataError, not a raw ValueError."""
     audio = StreamsAudio(MagicMock())
     monkeypatch.setattr(
-        audio, "_connect_radio_stream", lambda *_a, **_k: _FakeConnCtx([], meta_int="not-a-number")
+        audio._radio,
+        "_connect_radio_stream",
+        lambda *_a, **_k: _FakeConnCtx([], meta_int="not-a-number"),
     )
 
     with pytest.raises(InvalidDataError):
-        async for _chunk in audio.get_icy_radio_stream(
+        async for _chunk in audio._radio.get_icy_radio_stream(
             "http://example.test/radio.mp3", _radio_streamdetails()
         ):
             pass
@@ -287,7 +289,7 @@ async def test_icy_failover_on_http_error(monkeypatch: pytest.MonkeyPatch) -> No
             return _FakeConnCtx([], status=403)
         return _FakeConnCtx([b"BBBB"])
 
-    monkeypatch.setattr(audio, "_connect_radio_stream", _connect)
+    monkeypatch.setattr(audio._radio, "_connect_radio_stream", _connect)
     monkeypatch.setattr(asyncio, "sleep", AsyncMock())
 
     mirrors = [
@@ -295,7 +297,9 @@ async def test_icy_failover_on_http_error(monkeypatch: pytest.MonkeyPatch) -> No
         MultiPartPath(path="http://backup.test/stream"),
     ]
     chunks: list[bytes] = []
-    async for chunk in audio.get_reconnecting_icy_radio_stream(mirrors, _radio_streamdetails()):
+    async for chunk in audio._radio.get_reconnecting_icy_radio_stream(
+        mirrors, _radio_streamdetails()
+    ):
         chunks.append(chunk)
         break
 
@@ -314,15 +318,15 @@ async def test_icy_failover_raises_when_all_mirrors_fail(monkeypatch: pytest.Mon
         connect_calls += 1
         return _FakeConnCtx([], status=403)
 
-    monkeypatch.setattr(audio, "_connect_radio_stream", _connect)
+    monkeypatch.setattr(audio._radio, "_connect_radio_stream", _connect)
     monkeypatch.setattr(asyncio, "sleep", AsyncMock())
 
     mirrors = [
         MultiPartPath(path="http://a.test/stream"),
         MultiPartPath(path="http://b.test/stream"),
     ]
-    with pytest.raises(ProviderPermissionDenied):
-        async for _chunk in audio.get_reconnecting_icy_radio_stream(
+    with pytest.raises(RadioStreamRefusedError):
+        async for _chunk in audio._radio.get_reconnecting_icy_radio_stream(
             mirrors, _radio_streamdetails()
         ):
             pass
@@ -336,11 +340,11 @@ async def test_icy_single_mirror_propagates_terminal_error(monkeypatch: pytest.M
     """A single mirror URL delegates to get_icy_radio_stream and surfaces its terminal error."""
     audio = StreamsAudio(MagicMock())
     monkeypatch.setattr(
-        audio, "_connect_radio_stream", lambda *_a, **_k: _FakeConnCtx([], status=404)
+        audio._radio, "_connect_radio_stream", lambda *_a, **_k: _FakeConnCtx([], status=404)
     )
 
     with pytest.raises(MediaNotFoundError):
-        async for _chunk in audio.get_reconnecting_icy_radio_stream(
+        async for _chunk in audio._radio.get_reconnecting_icy_radio_stream(
             [MultiPartPath(path="http://only.test/stream")], _radio_streamdetails()
         ):
             pass
@@ -351,5 +355,93 @@ async def test_icy_failover_requires_at_least_one_url() -> None:
     """An empty mirror list is rejected with InvalidDataError."""
     audio = StreamsAudio(MagicMock())
     with pytest.raises(InvalidDataError):
-        async for _chunk in audio.get_reconnecting_icy_radio_stream([], _radio_streamdetails()):
+        async for _chunk in audio._radio.get_reconnecting_icy_radio_stream(
+            [], _radio_streamdetails()
+        ):
             pass
+
+
+def _refused_connection(reason: str) -> _FakeConnCtx:
+    """Return a connection the radio server refuses with a 403 and the given reason."""
+    ctx = _FakeConnCtx([])
+    ctx._resp.raise_for_status.side_effect = aiohttp.ClientResponseError(
+        MagicMock(), (), status=403, message=reason
+    )
+    return ctx
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("reason", "shown"),
+    [("Too many clients connected", "403 Too many clients connected"), ("", "403")],
+    ids=["full_station", "no_reason_given"],
+)
+async def test_icy_stream_passes_the_refusal_on(
+    monkeypatch: pytest.MonkeyPatch, reason: str, shown: str
+) -> None:
+    """A station refusing the connection passes its answer on to the user."""
+    audio = StreamsAudio(MagicMock())
+    monkeypatch.setattr(
+        audio._radio, "_connect_radio_stream", lambda *_a, **_k: _refused_connection(reason)
+    )
+
+    with pytest.raises(RadioStreamRefusedError) as exc_info:
+        async for _chunk in audio._radio.get_icy_radio_stream(
+            "http://example.test/radio.mp3", _radio_streamdetails()
+        ):
+            pass
+
+    assert exc_info.value.translation_key == "radio_stream_refused"
+    assert exc_info.value.translation_args == [shown]
+
+
+@pytest.mark.asyncio
+async def test_icy_failover_when_a_mirror_is_full(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A full mirror fails over to the next mirror URL."""
+    audio = StreamsAudio(MagicMock())
+
+    def _connect(url: str, *_a: Any, **_k: Any) -> _FakeConnCtx:
+        if url == "http://primary.test/stream":
+            return _refused_connection("Too many clients connected")
+        return _FakeConnCtx([b"BBBB"])
+
+    monkeypatch.setattr(audio._radio, "_connect_radio_stream", _connect)
+    monkeypatch.setattr(asyncio, "sleep", AsyncMock())
+
+    mirrors = [
+        MultiPartPath(path="http://primary.test/stream"),
+        MultiPartPath(path="http://backup.test/stream"),
+    ]
+    chunks: list[bytes] = []
+    async for chunk in audio._radio.get_reconnecting_icy_radio_stream(
+        mirrors, _radio_streamdetails()
+    ):
+        chunks.append(chunk)
+        break
+
+    assert chunks == [b"BBBB"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("reason", "shown"),
+    [
+        ("Too many clients connected", "403 Too many clients connected"),
+        ("Forbidden", "403 Forbidden"),
+    ],
+    ids=["full_station", "forbidden"],
+)
+async def test_radio_stream_passes_the_refusal_on(
+    monkeypatch: pytest.MonkeyPatch, reason: str, shown: str
+) -> None:
+    """An Ogg station refusing the connection passes its answer on to the user."""
+    audio = StreamsAudio(MagicMock())
+    monkeypatch.setattr(
+        audio._radio, "_connect_radio_stream", lambda *_a, **_k: _refused_connection(reason)
+    )
+
+    with pytest.raises(RadioStreamRefusedError) as exc_info:
+        async for _chunk in audio.get_reconnecting_radio_stream("http://example.test/radio.ogg"):
+            pass
+
+    assert exc_info.value.translation_args == [shown]

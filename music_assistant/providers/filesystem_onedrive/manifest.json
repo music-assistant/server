@@ -6,6 +6,7 @@
   "type": "music",
   "requirements": ["onedrive-personal-sdk==0.1.7"],
   "codeowners": ["@OzGav"],
+  "provides": ["artist", "album", "track", "playlist", "audiobook", "podcast"],
   "multi_instance": true,
   "stage": "beta"
 }

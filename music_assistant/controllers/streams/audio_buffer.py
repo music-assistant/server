@@ -25,7 +25,6 @@ from music_assistant_models.enums import (
     MediaType,
     PlaybackState,
     StreamType,
-    VolumeNormalizationMode,
 )
 from music_assistant_models.errors import AudioError
 
@@ -67,6 +66,7 @@ if TYPE_CHECKING:
     from music_assistant_models.media_items import AudioFormat
     from music_assistant_models.streamdetails import StreamDetails
 
+    from music_assistant.controllers.streams.item_gain import GainStage
     from music_assistant.mass import MusicAssistant
 
 LOGGER = logging.getLogger(f"{MASS_LOGGER_NAME}.audio_buffer")
@@ -74,9 +74,26 @@ LOGGER = logging.getLogger(f"{MASS_LOGGER_NAME}.audio_buffer")
 # Callback signature for cancel observers: invoked when the buffer is cancelled/cleared.
 CancelCallback = Callable[[], None]
 
+# Media types whose audio is analysed from any start position: any ten minutes of them tell
+# their loudness about as well as the whole. Other items are only analysed from their start.
+ANALYZED_FROM_ANY_POSITION: Final = frozenset(
+    {MediaType.RADIO, MediaType.PODCAST_EPISODE, MediaType.AUDIOBOOK}
+)
+
 # Maximum seconds to wait for the first playable audio, on top of any time the producer
 # is allowed to spend waiting for a provider source-stream slot.
 BUFFER_READY_TIMEOUT: Final[int] = 15
+
+
+def read_position_ms(seek_position_ms: int, exact_seek: bool) -> int:
+    """
+    Return the position a buffer is read from for a stream that seeks into it.
+
+    :param seek_position_ms: The position the stream asks for in milliseconds.
+    :param exact_seek: Preserve millisecond precision instead of quantizing to 100 ms.
+    """
+    # align regular user seeks to 100ms steps to avoid rounding issues
+    return seek_position_ms if exact_seek else (seek_position_ms // 100) * 100
 
 
 class AudioBufferEOF(Exception):
@@ -196,6 +213,11 @@ class AudioBuffer:
         self.may_release: Callable[[AudioBuffer], bool] | None = None
         # the queue this buffer was made for, if any
         self.queue_id: str | None = None
+        # seconds of audio the whole item has, as an earlier stream measured or its source
+        # reports, once the source has been opened and when that length can be trusted
+        self.source_duration: float | None = None
+        # whether ffmpeg read a length from the source, be it one it estimated
+        self.source_length_read = False
 
     # -- Properties --
 
@@ -252,6 +274,12 @@ class AudioBuffer:
         return self._discarded_chunks
 
     @property
+    def seconds_ahead(self) -> int:
+        """Return the seconds of audio the buffer holds beyond the furthest a reader asked for."""
+        total_chunks = self._discarded_chunks + len(self._chunks)
+        return total_chunks - max(self._read_position, self._discarded_chunks)
+
+    @property
     def source_name(self) -> str:
         """Return the name of the source that fills this buffer, for log lines."""
         return self._source_name
@@ -260,6 +288,11 @@ class AudioBuffer:
     def users(self) -> tuple[str, ...]:
         """Return the names of the parties that wait for this buffer's audio or read it."""
         return tuple(user.name for user in self._users)
+
+    @property
+    def has_readers(self) -> bool:
+        """Return whether a party reads this buffer's audio, or is set to read it."""
+        return any(user.reads for user in self._users)
 
     # -- Public methods --
 
@@ -276,11 +309,7 @@ class AudioBuffer:
         if self._release_task is not None and not self._release_task.done():
             return self._release_task
         producer = self._producer_task
-        if (
-            self.cancelled
-            or any(user.reads for user in self._users)
-            or (producer is not None and producer.cancelling())
-        ):
+        if self.cancelled or self.has_readers or (producer is not None and producer.cancelling()):
             # given up already, in use, or its source is being stopped
             return None
         if self.may_release is None or not self.may_release(self):
@@ -332,24 +361,28 @@ class AudioBuffer:
         return chunks_ahead <= (0 if self.is_realtime else SEEK_WAIT_THRESHOLD)
 
     async def get_raw_stream(
-        self, seek_position_ms: int = 0, exact_seek: bool = False
+        self,
+        seek_position_ms: int = 0,
+        exact_seek: bool = False,
+        gain_stage: GainStage | None = None,
     ) -> AsyncGenerator[bytes]:
         """
         Get raw (unprocessed) PCM audio from the buffer.
 
         :param seek_position_ms: Starting position in milliseconds.
         :param exact_seek: Preserve millisecond precision instead of quantizing to 100 ms.
+        :param gain_stage: Applies a volume normalization gain; the audio then comes in the
+            stage's output format.
         """
-        if not exact_seek:
-            # align regular user seeks to 100ms steps to avoid rounding issues
-            seek_position_ms = (seek_position_ms // 100) * 100
+        seek_position_ms = read_position_ms(seek_position_ms, exact_seek)
         chunk_number = seek_position_ms // 1000
         # handle fractional seek: trim leading samples from the first chunk
         fractional_ms = seek_position_ms % 1000
         trim_bytes = 0
         if fractional_ms > 0:
-            samples_to_trim = self.pcm_format.sample_rate * fractional_ms // 1000
-            bytes_per_sample = (self.pcm_format.bit_depth // 8) * self.pcm_format.channels
+            out_format = gain_stage.output_format if gain_stage else self.pcm_format
+            samples_to_trim = out_format.sample_rate * fractional_ms // 1000
+            bytes_per_sample = (out_format.bit_depth // 8) * out_format.channels
             trim_bytes = samples_to_trim * bytes_per_sample
 
         reader = BufferUser("reader")
@@ -359,6 +392,15 @@ class AudioBuffer:
                 try:
                     self._last_access_time = time.time()
                     chunk = await self._get(chunk_number=chunk_number)
+                    if gain_stage is not None:
+                        # a rolling buffer hands out its oldest chunk, whatever was asked
+                        position = (
+                            chunk_number
+                            if self.mode == BufferMode.SEEKABLE
+                            else self._discarded_chunks - 1
+                        )
+                        # the gain applies to the whole second, before a seek trims it
+                        chunk = gain_stage.apply(position, chunk)
                     if trim_bytes > 0:
                         chunk = chunk[trim_bytes:]
                         trim_bytes = 0
@@ -403,6 +445,7 @@ class AudioBuffer:
         seek_position_ms: int = 0,
         filter_params: list[str] | None = None,
         exact_seek: bool = False,
+        gain_stage: GainStage | None = None,
     ) -> AsyncGenerator[bytes]:
         """
         Get processed audio from the buffer.
@@ -414,13 +457,17 @@ class AudioBuffer:
         :param seek_position_ms: Starting position in milliseconds.
         :param filter_params: FFmpeg filter parameters to apply.
         :param exact_seek: Preserve millisecond precision for the input buffer position.
+        :param gain_stage: Applies a volume normalization gain ahead of the filters.
         """
-        needs_ffmpeg = bool(filter_params) or self.pcm_format != output_format
-        stream = self.get_raw_stream(seek_position_ms=seek_position_ms, exact_seek=exact_seek)
+        input_format = gain_stage.output_format if gain_stage else self.pcm_format
+        needs_ffmpeg = bool(filter_params) or input_format != output_format
+        stream = self.get_raw_stream(
+            seek_position_ms=seek_position_ms, exact_seek=exact_seek, gain_stage=gain_stage
+        )
         if needs_ffmpeg:
             stream = get_ffmpeg_stream(
                 audio_input=stream,
-                input_format=self.pcm_format,
+                input_format=input_format,
                 output_format=output_format,
                 filter_params=filter_params,
             )
@@ -1030,18 +1077,14 @@ def _new_buffer(
     crossfade_enabled = bool(
         queue and queue.crossfade_enabled and streamdetails.media_type == MediaType.TRACK
     )
-    dynamic_normalization = (
-        streamdetails.volume_normalization_mode == VolumeNormalizationMode.DYNAMIC
-    )
     if streamdetails.is_realtime:
         # A realtime source fills the buffer at playback pace, so every second of
         # audio asked for here is a second of extra startup delay - on a seek or a
         # track change as much as on a start. The queue's crossfade setting buys
         # nothing for such a source, because its fade streams in as it arrives and
         # is sized by the tail the outgoing track banked, not by what is resident
-        # here. Only dynamic normalization, which genuinely needs lookahead, raises
-        # this.
-        ready_threshold = 2 if dynamic_normalization else 1
+        # here.
+        ready_threshold = 1
         remaining = (streamdetails.duration or 0) - seek_seconds
         if (
             session_start
@@ -1056,10 +1099,6 @@ def _new_buffer(
             ready_threshold = max(ready_threshold, REALTIME_COLD_START_BANK)
     elif crossfade_enabled:
         ready_threshold = 8
-    elif dynamic_normalization:
-        # radio streams are continuous so the normalization will converge quickly,
-        # use a lower threshold to reduce startup latency
-        ready_threshold = 3 if streamdetails.media_type == MediaType.RADIO else 5
     else:
         ready_threshold = 2
 
@@ -1093,7 +1132,6 @@ def _new_buffer(
     # align chunk numbering with the actual stream start position so that
     # get_raw_stream(seek_position_ms) requests the correct chunk number
     audio_buffer._discarded_chunks = buffer_seek_seconds
-    # nothing has been read yet, so the source is not ahead of playback here
     # set the chunk number at which the buffer should signal ready,
     # accounting for seek position so we have enough data past the seek point
     seek_chunk = seek_position_ms // 1000
@@ -1107,9 +1145,8 @@ def _new_buffer(
     # attach analyze jobs for ahead-of-time processing
     # skip AudioSource and SoundEffect — they should not feed the long-running analyzer flow
     # (radio still runs analysis; the analyzer caps it at 10 minutes)
-    if seek_position_ms == 0 and streamdetails.media_type not in (
-        MediaType.AUDIO_SOURCE,
-        MediaType.SOUND_EFFECT,
+    if streamdetails.media_type not in (MediaType.AUDIO_SOURCE, MediaType.SOUND_EFFECT) and (
+        seek_position_ms == 0 or streamdetails.media_type in ANALYZED_FROM_ANY_POSITION
     ):
         # audio analysis providers (loudness, beat tracking, key detection, etc.).
         # Fire-and-forget: analysis setup — including a possible model (re)load — must never

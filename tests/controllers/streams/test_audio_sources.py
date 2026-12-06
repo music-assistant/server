@@ -34,10 +34,13 @@ from music_assistant_models.streamdetails import StreamDetails, StreamMetadata
 from music_assistant.constants import CONF_VOLUME_NORMALIZATION_TARGET
 from music_assistant.controllers.players import PlayerController
 from music_assistant.controllers.streams.audio import StreamsAudio
+from music_assistant.controllers.streams.controller import AudioSourceStream, StreamsController
 from music_assistant.mass import MusicAssistant
+from music_assistant.models.media_capabilities import AudioSourceMixin
 from music_assistant.models.player import Player
 from music_assistant.models.plugin import PluginProvider
-from tests.common import MockProtocol, MockProvider, attach_mock
+from tests.common import MockProtocol, MockProvider, attach_mock, virtual_loop_clock
+from tests.controllers.streams.route_rig import real_streams_controller
 
 # -------------------------------------------------------------------- fixtures
 
@@ -457,7 +460,7 @@ class TestAudioSourceContract:
 
 class TestTransportCommandsRedirectToQueue:
     """
-    players/cmd next/previous/seek hand off to the queue controller.
+    players/cmd next/previous/seek/skip hand off to the queue controller.
 
     With no live source playing, the queue is what the player is playing, so the
     command is its business. A live source takes the command first — see
@@ -512,6 +515,23 @@ class TestTransportCommandsRedirectToQueue:
         await controller.cmd_seek("player_1", 42)
 
         mock_mass.player_queues.seek.assert_awaited_once_with("player_1", 42)
+
+    @pytest.mark.asyncio
+    async def test_cmd_skip_redirects_to_the_queue_controller(
+        self,
+        controller: PlayerController,
+        player: Player,
+        mock_mass: MagicMock,
+    ) -> None:
+        """players/cmd/skip reaches player_queues.skip for the active queue, without a seek."""
+        self._wire_active_queue(mock_mass)
+        mock_mass.player_queues.skip = AsyncMock()
+        mock_mass.player_queues.seek = AsyncMock()
+
+        await controller.cmd_skip("player_1", -10)
+
+        mock_mass.player_queues.skip.assert_awaited_once_with("player_1", -10)
+        mock_mass.player_queues.seek.assert_not_awaited()
 
 
 # ------------------------------------------------------------- update_stream_metadata
@@ -716,6 +736,7 @@ class TestAudioSourceSilenceKeepalive:
         assert out == [b"chunk1", b"chunk2"]
 
     @pytest.mark.asyncio
+    @pytest.mark.usefixtures("virtual_clock")
     async def test_inserts_silence_during_idle_gap(self) -> None:
         """A producer that stalls longer than the threshold should see silence inserted."""
         from music_assistant.helpers.audio import (  # noqa: PLC0415
@@ -743,6 +764,82 @@ class TestAudioSourceSilenceKeepalive:
         )
         silence_chunk = b"\x00" * (bytes_per_second * 10 // 1000)
         assert silence_chunk in out
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("stall_s", [0.085, 0.11, 0.35])
+    async def test_loop_stall_inserts_no_silence(self, stall_s: float) -> None:
+        """A brief event loop stall during live audio must not inject silence."""
+        from music_assistant.helpers.audio import (  # noqa: PLC0415
+            audio_source_silence_keepalive,
+        )
+
+        pcm_format = _audio_format()
+        chunk = b"\x01" * (pcm_format.sample_rate * 4 * 20 // 1000)
+
+        async def _inner() -> AsyncGenerator[bytes]:
+            loop = asyncio.get_running_loop()
+            start = loop.time()
+            for index in range(1, 51):
+                await asyncio.sleep(max(0.0, start + index * 0.02 - loop.time()))
+                yield chunk
+
+        # a callback that moves the clock on stalls the loop as one that blocks does, while
+        # the stalls of a busy machine leave this clock alone
+        with virtual_loop_clock() as stall_loop:
+            asyncio.get_running_loop().call_later(0.3, stall_loop, stall_s)
+            out = [c async for c in audio_source_silence_keepalive(_inner(), pcm_format)]
+
+        assert out == [chunk] * 50
+
+    @pytest.mark.asyncio
+    @pytest.mark.usefixtures("virtual_clock")
+    async def test_idle_source_gets_realtime_silence(self) -> None:
+        """Silence keeps pace with the idle time, also when each write costs the consumer time."""
+        from music_assistant.helpers.audio import (  # noqa: PLC0415
+            audio_source_silence_keepalive,
+        )
+
+        idle_s = 0.0
+
+        async def _inner() -> AsyncGenerator[bytes]:
+            nonlocal idle_s
+            loop = asyncio.get_running_loop()
+            yield b"\x01"
+            start = loop.time()
+            await asyncio.sleep(1.05)
+            idle_s = loop.time() - start
+            yield b"\x01"
+
+        pcm_format = _audio_format()
+        bytes_per_second = pcm_format.sample_rate * 4
+        silence_s = 0.0
+        async for chunk in audio_source_silence_keepalive(_inner(), pcm_format):
+            if chunk[0] == 0:
+                silence_s += len(chunk) / bytes_per_second
+            await asyncio.sleep(0.01)
+
+        assert idle_s - 0.1 <= silence_s <= idle_s + 0.02
+
+    @pytest.mark.asyncio
+    @pytest.mark.usefixtures("virtual_clock")
+    async def test_queued_audio_goes_out_before_catch_up_silence(self) -> None:
+        """Audio that arrived while the consumer was busy is relayed ahead of further silence."""
+        from music_assistant.helpers.audio import (  # noqa: PLC0415
+            audio_source_silence_keepalive,
+        )
+
+        async def _inner() -> AsyncGenerator[bytes]:
+            yield b"\x01"
+            await asyncio.sleep(0.5)
+            yield b"\x02"
+
+        out: list[bytes] = []
+        async for chunk in audio_source_silence_keepalive(_inner(), _audio_format()):
+            out.append(chunk)
+            if chunk[0] == 0:
+                await asyncio.sleep(1.0)
+
+        assert [chunk[0] for chunk in out] == [1, 0, 2]
 
     @pytest.mark.asyncio
     async def test_completes_when_inner_finishes(self) -> None:
@@ -779,6 +876,7 @@ class TestAudioSourceSilenceKeepalive:
             await anext(stream)
 
     @pytest.mark.asyncio
+    @pytest.mark.usefixtures("virtual_clock")
     async def test_cancellation_with_full_queue_completes(self) -> None:
         """Cancelling the wrapper also closes a source blocked on a full queue."""
         from music_assistant.helpers.audio import (  # noqa: PLC0415
@@ -801,11 +899,15 @@ class TestAudioSourceSilenceKeepalive:
         assert await anext(stream) == b"audio"
         await asyncio.wait_for(queue_full.wait(), timeout=1)
 
-        await asyncio.wait_for(stream.aclose(), timeout=1)
+        async with asyncio.timeout(1) as guard:
+            await stream.aclose()
 
+        # the stream swallows the cancellation of the guard, so the guard tells whether it fired
+        assert not guard.expired()
         assert source_closed.is_set()
 
     @pytest.mark.asyncio
+    @pytest.mark.usefixtures("virtual_clock")
     async def test_cancellation_with_full_queue_propagates_cleanup_error(self) -> None:
         """Source cleanup errors propagate without blocking wrapper cancellation."""
         from music_assistant.helpers.audio import (  # noqa: PLC0415
@@ -850,7 +952,7 @@ class TestAudioSourceSilenceKeepalive:
     async def test_custom_audio_source_path_applies_wrapper(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """CUSTOM AudioSources are wrapped using the format their bytes arrive in."""
+        """CUSTOM AudioSources are wrapped and paced using the format their bytes arrive in."""
         decoded_format = _audio_format()
         wrapped_formats: list[AudioFormat] = []
 
@@ -864,9 +966,22 @@ class TestAudioSourceSilenceKeepalive:
             async for chunk in inner:
                 yield chunk
 
+        paced_formats: list[AudioFormat] = []
+
+        async def _pacer(
+            inner: AsyncGenerator[bytes], pcm_format: AudioFormat
+        ) -> AsyncGenerator[bytes]:
+            paced_formats.append(pcm_format)
+            async for chunk in inner:
+                yield chunk
+
         monkeypatch.setattr(
             "music_assistant.controllers.streams.audio.audio_source_silence_keepalive",
             _keepalive,
+        )
+        monkeypatch.setattr(
+            "music_assistant.controllers.streams.audio.realtime_pcm_pacer",
+            _pacer,
         )
         provider = MagicMock()
         provider.available = True
@@ -890,8 +1005,274 @@ class TestAudioSourceSilenceKeepalive:
         assert not isinstance(source, str)
         assert [chunk async for chunk in source] == [b"audio"]
         assert wrapped_formats == [decoded_format]
+        # -readrate does not stop the pipe into ffmpeg from filling, so the source is
+        # paced before it
+        assert paced_formats == [decoded_format]
         assert seek_position == 0
         assert extra_input_args == []
+
+    @pytest.mark.asyncio
+    async def test_source_read_without_ffmpeg_is_paced(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A source that delivers the format the stream reads is paced as well."""
+        pcm_format = _audio_format()
+        paced_formats: list[AudioFormat] = []
+
+        async def _pipe(_path: str) -> AsyncGenerator[bytes]:
+            yield b"audio"
+
+        async def _pacer(
+            inner: AsyncGenerator[bytes], pcm_format: AudioFormat
+        ) -> AsyncGenerator[bytes]:
+            paced_formats.append(pcm_format)
+            async for chunk in inner:
+                yield chunk
+
+        monkeypatch.setattr("music_assistant.controllers.streams.audio.read_named_pipe", _pipe)
+        monkeypatch.setattr(
+            "music_assistant.controllers.streams.audio.realtime_pcm_pacer",
+            _pacer,
+        )
+        controller = StreamsAudio(MagicMock())
+        streamdetails = StreamDetails(
+            provider="fake_plugin",
+            item_id="main",
+            audio_format=pcm_format,
+            media_type=MediaType.AUDIO_SOURCE,
+            stream_type=StreamType.NAMED_PIPE,
+            path="/fake/fifo",
+        )
+
+        chunks = [
+            chunk async for chunk in controller._iter_audio_source_pcm(streamdetails, pcm_format)
+        ]
+
+        assert chunks == [b"audio"]
+        assert paced_formats == [pcm_format]
+
+
+class TestAudioSourceLifecycleWrapper:
+    """The stream a direct consumer gets of an AudioSource, with its lifecycle hooks."""
+
+    @staticmethod
+    def _wrapped_stream(provider: MagicMock, events: list[str]) -> AsyncGenerator[bytes]:
+        """
+        Return the wrapped stream of an endless inner stream that records when it is closed.
+
+        :param provider: The provider the AudioSource belongs to.
+        :param events: The list the inner stream records its close in.
+        """
+
+        async def _inner() -> AsyncGenerator[bytes]:
+            try:
+                while True:
+                    yield b"audio"
+            finally:
+                events.append("inner closed")
+
+        controller = real_streams_controller(MagicMock(), MagicMock(), {})
+        controller.mass.get_provider.return_value = provider
+        queue_item = MagicMock(queue_id="queue_a")
+        queue_item.media_item.item_id = "main"
+        return StreamsController._wrap_with_audio_source_lifecycle(
+            controller, _inner(), queue_item, "player_a"
+        )
+
+    @pytest.mark.asyncio
+    async def test_inner_stream_is_closed_before_the_source_is_unselected(self) -> None:
+        """A consumer that stops closes the source's stream before the provider hears of it."""
+        events: list[str] = []
+        provider = MagicMock(spec=AudioSourceMixin)
+        provider.on_source_unselected = AsyncMock(
+            side_effect=lambda *_args: events.append("unselected")
+        )
+        stream = self._wrapped_stream(provider, events)
+
+        assert await anext(stream) == b"audio"
+        await stream.aclose()
+
+        assert events == ["inner closed", "unselected"]
+
+    @pytest.mark.asyncio
+    async def test_inner_stream_without_lifecycle_hooks_is_closed_at_once(self) -> None:
+        """A consumer that stops closes the stream of a provider without lifecycle hooks."""
+        events: list[str] = []
+        stream = self._wrapped_stream(MagicMock(), events)
+
+        assert await anext(stream) == b"audio"
+        await stream.aclose()
+
+        assert events == ["inner closed"]
+
+
+def _live_source_audio(
+    events: list[str], audio_format: AudioFormat
+) -> tuple[StreamsAudio, StreamDetails]:
+    """
+    Return streams audio over an endless live source that records when it is closed.
+
+    :param events: The list the source records its close in.
+    :param audio_format: The format the source states it delivers.
+    """
+
+    async def _provider_pcm() -> AsyncGenerator[bytes]:
+        try:
+            while True:
+                yield b"\x00" * 4096
+        finally:
+            events.append("source closed")
+
+    provider = MagicMock()
+    provider.available = True
+    provider.get_audio_stream.side_effect = lambda *_args, **_kwargs: _provider_pcm()
+    mass = MagicMock()
+    mass.get_provider.return_value = provider
+    streamdetails = StreamDetails(
+        provider="fake_plugin",
+        item_id="main",
+        audio_format=audio_format,
+        media_type=MediaType.AUDIO_SOURCE,
+        stream_type=StreamType.CUSTOM,
+    )
+    return StreamsAudio(mass), streamdetails
+
+
+class TestLiveSourceClose:
+    """A live source's stream closes what is behind it, down to the provider, when it ends."""
+
+    @pytest.mark.asyncio
+    async def test_a_live_source_stream_closes_its_source_at_once(self) -> None:
+        """A consumer that stops closes the provider's stream before its close returns."""
+        events: list[str] = []
+        audio, streamdetails = _live_source_audio(events, _audio_format())
+        stream = audio.get_audio_source_stream(
+            streamdetails=streamdetails, pcm_format=_audio_format()
+        )
+
+        assert await anext(stream)
+        await stream.aclose()
+
+        assert events == ["source closed"]
+
+    @pytest.mark.asyncio
+    async def test_a_live_source_queue_item_closes_its_source_at_once(self) -> None:
+        """A live source played as a queue item closes the provider's stream when it ends."""
+        events: list[str] = []
+        audio, streamdetails = _live_source_audio(events, _audio_format())
+        queue_item = MagicMock(media_type=MediaType.AUDIO_SOURCE, streamdetails=streamdetails)
+        stream = audio.get_queue_item_stream(queue_item, _audio_format())
+
+        assert await anext(stream)
+        await stream.aclose()
+
+        assert events == ["source closed"]
+
+    @pytest.mark.asyncio
+    async def test_a_resampled_live_source_closes_its_media_stream_at_once(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A live source in another format closes the stream that resamples it when it ends."""
+        events: list[str] = []
+        audio, streamdetails = _live_source_audio(
+            events, AudioFormat(content_type=ContentType.FLAC)
+        )
+
+        async def _media_stream(**_kwargs: object) -> AsyncGenerator[bytes]:
+            try:
+                while True:
+                    yield b"\x00" * 4096
+            finally:
+                events.append("media stream closed")
+
+        monkeypatch.setattr(audio, "get_media_stream", _media_stream)
+        stream = audio.get_audio_source_stream(
+            streamdetails=streamdetails, pcm_format=_audio_format()
+        )
+
+        assert await anext(stream)
+        await stream.aclose()
+
+        assert events == ["media stream closed"]
+
+
+class TestAudioSourceStreamClose:
+    """The raw PCM stream of a live source for one consumer, and when it releases the source."""
+
+    @staticmethod
+    def _source_stream(
+        events: list[str], live_source: tuple[StreamsAudio, StreamDetails] | None = None
+    ) -> tuple[AudioSourceStream, MagicMock]:
+        """
+        Return a source stream over an endless source that records when it is closed.
+
+        :param events: The list the source and the release record their order in.
+        :param live_source: Streams audio and stream details to read the source through,
+            instead of a stand-in for the whole source stream.
+        """
+
+        async def _source_pcm() -> AsyncGenerator[bytes]:
+            try:
+                while True:
+                    yield b"audio"
+            finally:
+                events.append("source closed")
+
+        session = MagicMock(playback_session_id="playback-1", stream_session_id="stream-1")
+        streams = MagicMock()
+        streamdetails: StreamDetails | MagicMock = MagicMock()
+        if live_source is None:
+            streams.audio.get_audio_source_stream = lambda **_kwargs: _source_pcm()
+        else:
+            streams.audio, streamdetails = live_source
+        streams.mass.players.get_audio_source_session.return_value = session
+        streams._count_as_output_stream = lambda chunks: chunks
+        streams._close_audio_source = AsyncMock(
+            side_effect=lambda *_args, **_kwargs: events.append("released")
+        )
+        source_stream = AudioSourceStream(
+            streams, session, MagicMock(), streamdetails, "playback-1", "stream-1"
+        )
+        return source_stream, session
+
+    @pytest.mark.asyncio
+    async def test_the_provider_stream_is_closed_before_the_source_is_released(self) -> None:
+        """Everything behind the source's stream, down to the provider, closes before release."""
+        events: list[str] = []
+        live_source = _live_source_audio(events, _audio_format())
+        source_stream, _session = self._source_stream(events, live_source)
+        stream = source_stream.stream(_audio_format())
+
+        assert await anext(stream)
+        await stream.aclose()
+
+        assert events == ["source closed", "released"]
+
+    @pytest.mark.asyncio
+    async def test_a_consumer_that_stops_closes_the_source_before_it_is_released(self) -> None:
+        """The source's stream is closed before the provider hears the source is released."""
+        events: list[str] = []
+        source_stream, _session = self._source_stream(events)
+        stream = source_stream.stream(_audio_format())
+
+        assert await anext(stream) == b"audio"
+        await stream.aclose()
+
+        assert events == ["source closed", "released"]
+
+    @pytest.mark.asyncio
+    async def test_a_stream_claimed_again_closes_the_source_before_it_is_released(self) -> None:
+        """A stream that ends because its source was claimed again closes the source first."""
+        events: list[str] = []
+        source_stream, session = self._source_stream(events)
+        stream = source_stream.stream(_audio_format())
+
+        assert await anext(stream) == b"audio"
+        session.stream_session_id = "stream-2"
+        with pytest.raises(StopAsyncIteration):
+            await anext(stream)
+
+        assert events == ["source closed", "released"]
 
 
 class TestAudioSourceLibraryRejection:

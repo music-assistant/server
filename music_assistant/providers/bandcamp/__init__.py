@@ -381,6 +381,314 @@ class BandcampProvider(MusicProvider):
             return UniqueList(await self._browse_person_content(None, CollectionType.WISHLIST))
         return UniqueList()
 
+    async def get_library_artists(self) -> AsyncGenerator[Artist]:
+        """Retrieve library artists from Bandcamp."""
+        if not self._client.identity:  # library requires identity
+            return
+
+        async with self._map_api_errors(
+            "Failed to get library artists",
+            not_found="Bandcamp library artists returned no results",
+        ):
+            items = await self._get_all_collection_items(
+                CollectionType.COLLECTION, require_complete=True
+            )
+        band_ids = set()
+        for item in items:
+            if item.item_type == "band":
+                band_ids.add(item.item_id)
+            elif collection_album_id(item) or item.item_type == "track":
+                # A single track purchase brings its band into the library, as an album does
+                band_ids.add(item.band_id)
+
+        for band_id in band_ids:
+            try:
+                artist = await self.get_artist(str(band_id))
+            except PROVIDER_FETCH_ERRORS as error:
+                # One artist that fails must not stop the sync of the others
+                self.report_skipped_sync_item(MediaType.ARTIST, str(band_id), error)
+                continue
+            yield artist
+            await asyncio.sleep(0)  # Yield control to avoid blocking
+
+    async def get_library_albums(self) -> AsyncGenerator[Album]:
+        """Retrieve library albums from Bandcamp."""
+        if not self._client.identity:  # library requires identity
+            return
+
+        album_ids, _ = await self._library_release_ids()
+        for album_id in album_ids:
+            try:
+                album = await self.get_album(album_id)
+            except PROVIDER_FETCH_ERRORS as error:
+                # One album that fails must not stop the sync of the others
+                self.report_skipped_sync_item(MediaType.ALBUM, album_id, error)
+                continue
+            yield album
+            await asyncio.sleep(0)  # Yield control to avoid blocking
+
+    async def get_library_tracks(self) -> AsyncGenerator[Track]:
+        """Retrieve library tracks from Bandcamp: the album tracks and the single tracks."""
+        if not self._client.identity:  # library requires identity
+            return
+
+        # Take the album IDs from the collection: get_library_albums skips a failing album
+        # without a word to this track sync
+        album_ids, track_ids = await self._library_release_ids()
+        for album_id in album_ids:
+            try:
+                tracks = await self.get_album_tracks(album_id)
+            except PROVIDER_FETCH_ERRORS as error:
+                # The track IDs of the album are unknown, so the core keeps every library
+                # track of this provider out of the deletion pass of this sync
+                self.report_skipped_sync_item(MediaType.TRACK, None, error)
+                continue
+            for track in tracks:
+                yield track
+                await asyncio.sleep(0)  # Yield control to avoid blocking
+
+        # A single track purchase is in no album of the collection.
+        # The lyrics stay out, as for the album tracks.
+        for track_id in track_ids:
+            try:
+                track = await self._get_track_base(track_id)
+            except PROVIDER_FETCH_ERRORS as error:
+                # The track page gives the library ID, so it can differ from the collection
+                # fields: report no ID, which holds back all track deletions of this sync
+                self.report_skipped_sync_item(MediaType.TRACK, None, error)
+                continue
+            yield track
+            await asyncio.sleep(0)  # Yield control to avoid blocking
+
+    @use_cache(CACHE_METADATA, cache_checksum=PARSED_ITEM_CACHE_CHECKSUM)
+    @throttle_with_retries
+    @_retry_transport_errors
+    async def get_artist(self, prov_artist_id: str) -> Artist:
+        """
+        Get full artist details by ID.
+
+        :param prov_artist_id: Bandcamp artist or synthetic artist ID.
+        :returns: The resolved Music Assistant artist.
+        :raises InvalidDataError: If the artist ID is malformed.
+        :raises MediaNotFoundError: If the artist cannot be resolved.
+        """
+        try:
+            band_id, performer_slug = parse_artist_id(prov_artist_id)
+        except ValueError as error:
+            raise InvalidDataError(f"Malformed Bandcamp artist ID: {prov_artist_id}") from error
+
+        if performer_slug is None:
+            async with self._map_api_errors(
+                f"Failed to get artist {prov_artist_id}",
+                not_found=f"Artist {prov_artist_id} not found on Bandcamp",
+            ):
+                api_artist = await self._client.get_artist(band_id)
+            return self._converters.artist_from_api(api_artist)
+
+        # Synthetic: locate matching items in the band's discography and
+        # build an artist scoped to that performer. Falls back to the real
+        # band when the slug actually matches the band's own name (e.g.
+        # cached IDs constructed before disambiguation was reliable).
+        return await self._get_synthetic_artist(prov_artist_id, band_id, performer_slug)
+
+    @use_cache(CACHE_METADATA, cache_checksum=PARSED_ITEM_CACHE_CHECKSUM)
+    @throttle_with_retries
+    @_retry_transport_errors
+    async def get_album(self, prov_album_id: str) -> Album:
+        """Get full album details by id."""
+        artist_id, album_id, _ = split_id(prov_album_id)
+        async with self._map_api_errors(
+            f"Failed to get album {prov_album_id}",
+            not_found=f"Album {prov_album_id} not found on Bandcamp",
+        ):
+            api_album = await self._client.get_album(artist_id, album_id)
+        artist_item_id = await self._resolve_artist_item_id(
+            band_id=api_album.artist.id,
+            performer=api_album.tralbum_artist,
+            band_name=api_album.artist.name,
+        )
+        return self._converters.album_from_api(api_album, artist_item_id=artist_item_id)
+
+    async def get_track(self, prov_track_id: str) -> Track:
+        """Get full track details by id, with lyrics when the setting is on."""
+        track = await self._get_track_base(prov_track_id)
+        if self.config.get_value(CONF_GET_LYRICS, False):
+            # Lyrics stay out of the cached track, so the toggle works at once.
+            await self._attach_lyrics(track, prov_track_id)
+        return track
+
+    async def get_album_tracks(self, prov_album_id: str) -> list[Track]:
+        """Get all tracks in an album."""
+        tracks = await self._get_album_tracks_monthly(prov_album_id)
+        if all(_has_stream(track) for track in tracks):
+            return tracks
+        # A track without a stream can open any day, for example a preorder track before
+        # or on its release, so such an album takes its listing from a one-day cache
+        try:
+            return await self._get_album_tracks_daily(prov_album_id)
+        except PROVIDER_FETCH_ERRORS as error:
+            # The 30-day listing already arrived, so a failed one-day request keeps it
+            self.logger.debug(
+                "Keeping the 30-day listing of %s: %s", prov_album_id, describe_sync_error(error)
+            )
+            return tracks
+
+    @use_cache(CACHE_METADATA, cache_checksum=PARSED_ITEM_CACHE_CHECKSUM)
+    @throttle_with_retries
+    @_retry_transport_errors
+    async def get_artist_albums(self, prov_artist_id: str) -> list[Album]:
+        """
+        Get albums by an artist.
+
+        For real artist IDs this returns the band's full discography (the
+        original behavior). For synthetic IDs (``{band_id}:{slug}``) this
+        filters the band's discography to only the items where the
+        performer matches.
+        """
+        try:
+            band_id, performer_slug = parse_artist_id(prov_artist_id)
+        except ValueError as error:
+            raise InvalidDataError(f"Malformed Bandcamp artist ID: {prov_artist_id}") from error
+
+        context = f"Failed to get albums for artist {prov_artist_id}"
+        not_found = f"Artist {prov_artist_id} albums not found on Bandcamp"
+        if performer_slug is not None:
+            async with self._map_api_errors(context, not_found):
+                api_artist = await self._client.get_artist(band_id)
+            if slugify_performer(api_artist.name) == performer_slug:
+                performer_slug = None
+
+        async with self._map_api_errors(context, not_found):
+            api_discography = await self._fetch_discography(band_id)
+
+        items = [
+            item
+            for item in api_discography
+            if item.get("item_type") == "album" and item.get("item_id")
+        ]
+        if performer_slug is not None:
+            items = self._filter_discography_by_performer(items, performer_slug)
+
+        # Pre-resolve so this listing's artist links match what `get_album`
+        # produces on click; otherwise list and detail views diverge for the
+        # same performer.
+        names_by_slug: dict[str, str] = {}
+        for item in items:
+            performer = str(item.get("artist_name") or "")
+            band_name = str(item.get("band_name") or "")
+            if not performer:
+                continue
+            slug = slugify_performer(performer)
+            if not slug or slug == slugify_performer(band_name):
+                continue
+            names_by_slug.setdefault(slug, performer)
+        slug_to_real_id = await self._lookup_performer_band_ids_parallel(names_by_slug)
+
+        return [
+            self._converters.album_from_discography_item(
+                cast("DiscographyItem", item),
+                artist_item_id=self._discography_artist_item_id(item, slug_to_real_id),
+            )
+            for item in items
+        ]
+
+    @use_cache(CACHE_METADATA, cache_checksum=PARSED_ITEM_CACHE_CHECKSUM)
+    @throttle_with_retries
+    async def get_artist_toptracks(self, prov_artist_id: str) -> list[Track]:
+        """Get top tracks of an artist."""
+        tracks: list[Track] = []
+        # get_artist_albums and get_album_tracks already handle exceptions and rate limiting
+        albums = await self.get_artist_albums(prov_artist_id)
+        albums.sort(key=lambda album: (album.year is None, album.year or 0), reverse=True)
+        for album in albums:
+            album_tracks = await self.get_album_tracks(album.item_id)
+            tracks.extend(track for track in album_tracks if _has_stream(track))
+            if len(tracks) >= self.top_tracks_limit:
+                break
+
+        return tracks[: self.top_tracks_limit]
+
+    async def browse(self, path: str) -> Sequence[MediaItemType | ItemMapping | BrowseFolder]:
+        """
+        Browse this provider's items.
+
+        :param path: The path to browse, (e.g. provider_id://artists).
+        """
+        subpath = path.split("://")[1] if "://" in path else ""
+        # Filter empty segments from double-slashes or trailing slashes
+        path_parts = [p for p in subpath.split("/") if p]
+        base = f"{self.instance_id}://"
+
+        # Route fan/follower paths (supports arbitrary nesting depth)
+        if path_parts and path_parts[0] in (BROWSE_FANS, BROWSE_FOLLOWERS):
+            return await self._browse_person(path_parts, base)
+
+        # The feed recommendation folder resolves to its tracks here when played;
+        # the folder's explicit path is dropped on deserialization, so play arrives as the
+        # bare item_id slug (e.g. ".../feed") rather than ".../recommendations/feed".
+        if path_parts == [BROWSE_FEED]:
+            return await self._get_feed_tracks()
+        if path_parts == [BROWSE_WISHLIST]:
+            return await self._browse_person_content(None, CollectionType.WISHLIST)
+        if path_parts == [BROWSE_FOLLOWING]:
+            return await self._browse_person_following(None)
+
+        # Delegate standard library paths and root listing to the base class
+        result = list(await super().browse(path))
+
+        # At root level, append custom browse folders when authenticated.
+        # These top-level folders query the authenticated user (person_id=None);
+        # person-specific paths (e.g. fans/42/wishlist) work without authentication
+        # since the Bandcamp API only requires identity for the "me" shortcut.
+        if not path_parts and self._client.identity:
+            # Collection is excluded — the user's own collection is the standard library.
+            for folder_id, folder_name in (
+                (BROWSE_WISHLIST, "Wishlist"),
+                (BROWSE_FOLLOWING, "Following"),
+                (BROWSE_FANS, "Fans"),
+                (BROWSE_FOLLOWERS, "Followers"),
+            ):
+                result.append(
+                    BrowseFolder(
+                        item_id=folder_id,
+                        provider=self.instance_id,
+                        path=base + folder_id,
+                        name=folder_name,
+                        translation_key=folder_id,
+                    )
+                )
+
+        return result
+
+    async def get_stream_details(self, item_id: str, media_type: MediaType) -> StreamDetails:
+        """
+        Return the content details for the given track.
+
+        Fetches fresh from the Bandcamp API since streaming URLs may expire.
+        """
+        api_track, _ = await self._fetch_api_track(item_id)
+
+        streaming_url, bitrate, content_type = self._converters.streaming_url_from_api(
+            api_track.streaming_url or {}
+        )
+        if not streaming_url:
+            # The track exists, but Bandcamp gives no stream: a hidden or a preorder track
+            raise UnplayableMediaError(f"No streaming URL found for track {item_id}")
+
+        return StreamDetails(
+            item_id=item_id,
+            provider=self.instance_id,
+            audio_format=AudioFormat(
+                content_type=content_type,
+                bit_rate=bitrate,
+            ),
+            stream_type=StreamType.HTTP,
+            media_type=media_type,
+            path=streaming_url,
+            can_seek=True,
+            allow_seek=True,
+        )
+
     async def _resolve_search_artist_ids(
         self,
         capped: Sequence[SearchResultItem],
@@ -592,116 +900,6 @@ class BandcampProvider(MusicProvider):
             older_than_token = page.last_token
         return all_items
 
-    async def get_library_artists(self) -> AsyncGenerator[Artist]:
-        """Retrieve library artists from Bandcamp."""
-        if not self._client.identity:  # library requires identity
-            return
-
-        async with self._map_api_errors(
-            "Failed to get library artists",
-            not_found="Bandcamp library artists returned no results",
-        ):
-            items = await self._get_all_collection_items(
-                CollectionType.COLLECTION, require_complete=True
-            )
-        band_ids = set()
-        for item in items:
-            if item.item_type == "band":
-                band_ids.add(item.item_id)
-            elif collection_album_id(item) or item.item_type == "track":
-                # A single track purchase brings its band into the library, as an album does
-                band_ids.add(item.band_id)
-
-        for band_id in band_ids:
-            try:
-                artist = await self.get_artist(str(band_id))
-            except PROVIDER_FETCH_ERRORS as error:
-                # One artist that fails must not stop the sync of the others
-                self.report_skipped_sync_item(MediaType.ARTIST, str(band_id), error)
-                continue
-            yield artist
-            await asyncio.sleep(0)  # Yield control to avoid blocking
-
-    async def get_library_albums(self) -> AsyncGenerator[Album]:
-        """Retrieve library albums from Bandcamp."""
-        if not self._client.identity:  # library requires identity
-            return
-
-        album_ids, _ = await self._library_release_ids()
-        for album_id in album_ids:
-            try:
-                album = await self.get_album(album_id)
-            except PROVIDER_FETCH_ERRORS as error:
-                # One album that fails must not stop the sync of the others
-                self.report_skipped_sync_item(MediaType.ALBUM, album_id, error)
-                continue
-            yield album
-            await asyncio.sleep(0)  # Yield control to avoid blocking
-
-    async def get_library_tracks(self) -> AsyncGenerator[Track]:
-        """Retrieve library tracks from Bandcamp: the album tracks and the single tracks."""
-        if not self._client.identity:  # library requires identity
-            return
-
-        # Take the album IDs from the collection: get_library_albums skips a failing album
-        # without a word to this track sync
-        album_ids, track_ids = await self._library_release_ids()
-        for album_id in album_ids:
-            try:
-                tracks = await self.get_album_tracks(album_id)
-            except PROVIDER_FETCH_ERRORS as error:
-                # The track IDs of the album are unknown, so the core keeps every library
-                # track of this provider out of the deletion pass of this sync
-                self.report_skipped_sync_item(MediaType.TRACK, None, error)
-                continue
-            for track in tracks:
-                yield track
-                await asyncio.sleep(0)  # Yield control to avoid blocking
-
-        # A single track purchase is in no album of the collection.
-        # The lyrics stay out, as for the album tracks.
-        for track_id in track_ids:
-            try:
-                track = await self._get_track_base(track_id)
-            except PROVIDER_FETCH_ERRORS as error:
-                # The track page gives the library ID, so it can differ from the collection
-                # fields: report no ID, which holds back all track deletions of this sync
-                self.report_skipped_sync_item(MediaType.TRACK, None, error)
-                continue
-            yield track
-            await asyncio.sleep(0)  # Yield control to avoid blocking
-
-    @use_cache(CACHE_METADATA, cache_checksum=PARSED_ITEM_CACHE_CHECKSUM)
-    @throttle_with_retries
-    @_retry_transport_errors
-    async def get_artist(self, prov_artist_id: str) -> Artist:
-        """
-        Get full artist details by ID.
-
-        :param prov_artist_id: Bandcamp artist or synthetic artist ID.
-        :returns: The resolved Music Assistant artist.
-        :raises InvalidDataError: If the artist ID is malformed.
-        :raises MediaNotFoundError: If the artist cannot be resolved.
-        """
-        try:
-            band_id, performer_slug = parse_artist_id(prov_artist_id)
-        except ValueError as error:
-            raise InvalidDataError(f"Malformed Bandcamp artist ID: {prov_artist_id}") from error
-
-        if performer_slug is None:
-            async with self._map_api_errors(
-                f"Failed to get artist {prov_artist_id}",
-                not_found=f"Artist {prov_artist_id} not found on Bandcamp",
-            ):
-                api_artist = await self._client.get_artist(band_id)
-            return self._converters.artist_from_api(api_artist)
-
-        # Synthetic: locate matching items in the band's discography and
-        # build an artist scoped to that performer. Falls back to the real
-        # band when the slug actually matches the band's own name (e.g.
-        # cached IDs constructed before disambiguation was reliable).
-        return await self._get_synthetic_artist(prov_artist_id, band_id, performer_slug)
-
     async def _get_synthetic_artist(
         self, prov_artist_id: str, band_id: int, performer_slug: str
     ) -> Artist:
@@ -787,24 +985,6 @@ class BandcampProvider(MusicProvider):
             return str(real_band_id)
         return make_artist_id(band_id, performer)
 
-    @use_cache(CACHE_METADATA, cache_checksum=PARSED_ITEM_CACHE_CHECKSUM)
-    @throttle_with_retries
-    @_retry_transport_errors
-    async def get_album(self, prov_album_id: str) -> Album:
-        """Get full album details by id."""
-        artist_id, album_id, _ = split_id(prov_album_id)
-        async with self._map_api_errors(
-            f"Failed to get album {prov_album_id}",
-            not_found=f"Album {prov_album_id} not found on Bandcamp",
-        ):
-            api_album = await self._client.get_album(artist_id, album_id)
-        artist_item_id = await self._resolve_artist_item_id(
-            band_id=api_album.artist.id,
-            performer=api_album.tralbum_artist,
-            band_name=api_album.artist.name,
-        )
-        return self._converters.album_from_api(api_album, artist_item_id=artist_item_id)
-
     @throttle_with_retries
     @_retry_transport_errors
     async def _fetch_api_track(self, item_id: str) -> tuple[BCTrack, BCAlbum | None]:
@@ -830,14 +1010,6 @@ class BandcampProvider(MusicProvider):
         if not api_track:
             raise MediaNotFoundError(f"Track {item_id} not found in album on Bandcamp")
         return api_track, api_album
-
-    async def get_track(self, prov_track_id: str) -> Track:
-        """Get full track details by id, with lyrics when the setting is on."""
-        track = await self._get_track_base(prov_track_id)
-        if self.config.get_value(CONF_GET_LYRICS, False):
-            # Lyrics stay out of the cached track, so the toggle works at once.
-            await self._attach_lyrics(track, prov_track_id)
-        return track
 
     async def _attach_lyrics(self, track: Track, prov_track_id: str) -> None:
         """Attach the lyrics text to a track. A lyrics failure never fails the lookup."""
@@ -895,81 +1067,6 @@ class BandcampProvider(MusicProvider):
             )
             return track
 
-    async def get_album_tracks(self, prov_album_id: str) -> list[Track]:
-        """Get all tracks in an album."""
-        tracks = await self._get_album_tracks_monthly(prov_album_id)
-        if all(_has_stream(track) for track in tracks):
-            return tracks
-        # A track without a stream can open any day, for example a preorder track before
-        # or on its release, so such an album takes its listing from a one-day cache
-        try:
-            return await self._get_album_tracks_daily(prov_album_id)
-        except PROVIDER_FETCH_ERRORS as error:
-            # The 30-day listing already arrived, so a failed one-day request keeps it
-            self.logger.debug(
-                "Keeping the 30-day listing of %s: %s", prov_album_id, describe_sync_error(error)
-            )
-            return tracks
-
-    @use_cache(CACHE_METADATA, cache_checksum=PARSED_ITEM_CACHE_CHECKSUM)
-    @throttle_with_retries
-    @_retry_transport_errors
-    async def get_artist_albums(self, prov_artist_id: str) -> list[Album]:
-        """
-        Get albums by an artist.
-
-        For real artist IDs this returns the band's full discography (the
-        original behavior). For synthetic IDs (``{band_id}:{slug}``) this
-        filters the band's discography to only the items where the
-        performer matches.
-        """
-        try:
-            band_id, performer_slug = parse_artist_id(prov_artist_id)
-        except ValueError as error:
-            raise InvalidDataError(f"Malformed Bandcamp artist ID: {prov_artist_id}") from error
-
-        context = f"Failed to get albums for artist {prov_artist_id}"
-        not_found = f"Artist {prov_artist_id} albums not found on Bandcamp"
-        if performer_slug is not None:
-            async with self._map_api_errors(context, not_found):
-                api_artist = await self._client.get_artist(band_id)
-            if slugify_performer(api_artist.name) == performer_slug:
-                performer_slug = None
-
-        async with self._map_api_errors(context, not_found):
-            api_discography = await self._fetch_discography(band_id)
-
-        items = [
-            item
-            for item in api_discography
-            if item.get("item_type") == "album" and item.get("item_id")
-        ]
-        if performer_slug is not None:
-            items = self._filter_discography_by_performer(items, performer_slug)
-
-        # Pre-resolve so this listing's artist links match what `get_album`
-        # produces on click; otherwise list and detail views diverge for the
-        # same performer.
-        names_by_slug: dict[str, str] = {}
-        for item in items:
-            performer = str(item.get("artist_name") or "")
-            band_name = str(item.get("band_name") or "")
-            if not performer:
-                continue
-            slug = slugify_performer(performer)
-            if not slug or slug == slugify_performer(band_name):
-                continue
-            names_by_slug.setdefault(slug, performer)
-        slug_to_real_id = await self._lookup_performer_band_ids_parallel(names_by_slug)
-
-        return [
-            self._converters.album_from_discography_item(
-                cast("DiscographyItem", item),
-                artist_item_id=self._discography_artist_item_id(item, slug_to_real_id),
-            )
-            for item in items
-        ]
-
     @staticmethod
     def _discography_artist_item_id(
         item: dict[str, Any], slug_to_real_id: dict[str, int | None]
@@ -984,22 +1081,6 @@ class BandcampProvider(MusicProvider):
         if real_id is not None:
             return str(real_id)
         return make_artist_id(band_id, performer)
-
-    @use_cache(CACHE_METADATA, cache_checksum=PARSED_ITEM_CACHE_CHECKSUM)
-    @throttle_with_retries
-    async def get_artist_toptracks(self, prov_artist_id: str) -> list[Track]:
-        """Get top tracks of an artist."""
-        tracks: list[Track] = []
-        # get_artist_albums and get_album_tracks already handle exceptions and rate limiting
-        albums = await self.get_artist_albums(prov_artist_id)
-        albums.sort(key=lambda album: (album.year is None, album.year or 0), reverse=True)
-        for album in albums:
-            album_tracks = await self.get_album_tracks(album.item_id)
-            tracks.extend(track for track in album_tracks if _has_stream(track))
-            if len(tracks) >= self.top_tracks_limit:
-                break
-
-        return tracks[: self.top_tracks_limit]
 
     @throttle_with_retries
     @_retry_transport_errors
@@ -1033,58 +1114,6 @@ class BandcampProvider(MusicProvider):
             provider=self.instance_id,
         )
         return tracks
-
-    async def browse(self, path: str) -> Sequence[MediaItemType | ItemMapping | BrowseFolder]:
-        """
-        Browse this provider's items.
-
-        :param path: The path to browse, (e.g. provider_id://artists).
-        """
-        subpath = path.split("://")[1] if "://" in path else ""
-        # Filter empty segments from double-slashes or trailing slashes
-        path_parts = [p for p in subpath.split("/") if p]
-        base = f"{self.instance_id}://"
-
-        # Route fan/follower paths (supports arbitrary nesting depth)
-        if path_parts and path_parts[0] in (BROWSE_FANS, BROWSE_FOLLOWERS):
-            return await self._browse_person(path_parts, base)
-
-        # The feed recommendation folder resolves to its tracks here when played;
-        # the folder's explicit path is dropped on deserialization, so play arrives as the
-        # bare item_id slug (e.g. ".../feed") rather than ".../recommendations/feed".
-        if path_parts == [BROWSE_FEED]:
-            return await self._get_feed_tracks()
-        if path_parts == [BROWSE_WISHLIST]:
-            return await self._browse_person_content(None, CollectionType.WISHLIST)
-        if path_parts == [BROWSE_FOLLOWING]:
-            return await self._browse_person_following(None)
-
-        # Delegate standard library paths and root listing to the base class
-        result = list(await super().browse(path))
-
-        # At root level, append custom browse folders when authenticated.
-        # These top-level folders query the authenticated user (person_id=None);
-        # person-specific paths (e.g. fans/42/wishlist) work without authentication
-        # since the Bandcamp API only requires identity for the "me" shortcut.
-        if not path_parts and self._client.identity:
-            # Collection is excluded — the user's own collection is the standard library.
-            for folder_id, folder_name in (
-                (BROWSE_WISHLIST, "Wishlist"),
-                (BROWSE_FOLLOWING, "Following"),
-                (BROWSE_FANS, "Fans"),
-                (BROWSE_FOLLOWERS, "Followers"),
-            ):
-                result.append(
-                    BrowseFolder(
-                        item_id=folder_id,
-                        provider=self.instance_id,
-                        path=base + folder_id,
-                        name=folder_name,
-                        translation_key=folder_id,
-                    )
-                )
-
-        return result
 
     async def _browse_person(
         self,
@@ -1375,35 +1404,6 @@ class BandcampProvider(MusicProvider):
             provider=self.instance_id,
         )
         return folders
-
-    async def get_stream_details(self, item_id: str, media_type: MediaType) -> StreamDetails:
-        """
-        Return the content details for the given track.
-
-        Fetches fresh from the Bandcamp API since streaming URLs may expire.
-        """
-        api_track, _ = await self._fetch_api_track(item_id)
-
-        streaming_url, bitrate, content_type = self._converters.streaming_url_from_api(
-            api_track.streaming_url or {}
-        )
-        if not streaming_url:
-            # The track exists, but Bandcamp gives no stream: a hidden or a preorder track
-            raise UnplayableMediaError(f"No streaming URL found for track {item_id}")
-
-        return StreamDetails(
-            item_id=item_id,
-            provider=self.instance_id,
-            audio_format=AudioFormat(
-                content_type=content_type,
-                bit_rate=bitrate,
-            ),
-            stream_type=StreamType.HTTP,
-            media_type=media_type,
-            path=streaming_url,
-            can_seek=True,
-            allow_seek=True,
-        )
 
     async def _library_release_ids(self) -> tuple[list[str], list[str]]:
         """Return the provider IDs of the albums and of the single tracks in the own collection."""

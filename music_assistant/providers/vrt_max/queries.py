@@ -20,7 +20,7 @@ _TILE_FIELDS = """
       }
       ... on RadioEpisodeTile { formattedDuration }
       ... on PodcastEpisodeTile { formattedDuration }
-      ... on SongTile { startDate }
+      ... on SongTile { startDate endDate }
 """
 
 _QUERY_SEARCH = """
@@ -307,7 +307,7 @@ _EPISODE_MENU_FIELDS = """
       player {
         modes {
           __typename
-          ... on AudioPlayerMode { broadcastStartDate }
+          ... on AudioPlayerMode { broadcastStartDate durationInSeconds streamId }
         }
       }
       menu { items { title componentId } }

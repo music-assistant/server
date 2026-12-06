@@ -10,7 +10,9 @@ from __future__ import annotations
 
 from typing import Any
 
-from music_assistant.providers.vrt_max.models import VrtSeason
+import pytest
+
+from music_assistant.providers.vrt_max.models import VrtChapter, VrtSeason
 from music_assistant.providers.vrt_max.parsers import (
     _brand_display_name,
     _collect_presenters,
@@ -25,6 +27,9 @@ from music_assistant.providers.vrt_max.parsers import (
     _parse_iso,
     _parse_program_tile,
     _presenters_from_header,
+    align_chapters_to_audio,
+    sized_image_url,
+    station_matches_query,
 )
 
 
@@ -301,3 +306,128 @@ def test_favourite_id_only_accepts_podcast_tiles() -> None:
     assert _favourite_id(node) == "/vrtmax/luister/radio/s/show~1-2/ep/"
     assert _favourite_id(_tile(__typename="AudioLivestreamTile")) is None
     assert _favourite_id(None) is None
+
+
+# --- aligning a broadcast tracklist to the audio that is served -----------------------
+
+
+def _chapters(*starts: float) -> list[VrtChapter]:
+    """Build a tracklist timed against the broadcast."""
+    return [
+        VrtChapter(
+            position=i + 1,
+            name=f"song {i + 1}",
+            start=s,
+            end=starts[i + 1] if i + 1 < len(starts) else None,
+        )
+        for i, s in enumerate(starts)
+    ]
+
+
+def test_align_drops_the_cut_opening_and_shifts_the_rest() -> None:
+    """The opening bulletin is gone from the audio, so it leaves and the songs move back."""
+    # a two hour slot served as 6938.8s of audio: 261.2s was cut from the front
+    aligned = align_chapters_to_audio(_chapters(0.1, 284.7, 538.5), 7200, 6938.8)
+
+    assert [c.name for c in aligned] == ["song 2", "song 3"]
+    assert aligned[0].start == pytest.approx(23.5, abs=0.1)
+    assert aligned[1].start == pytest.approx(277.3, abs=0.1)
+    # positions are renumbered so the tracklist still counts from one
+    assert [c.position for c in aligned] == [1, 2]
+
+
+def test_align_leaves_an_uncut_episode_alone() -> None:
+    """When the audio is as long as the slot nothing was removed, so nothing moves."""
+    original = _chapters(0.0, 300.0, 900.0)
+
+    assert align_chapters_to_audio(original, 7200, 7200) == original
+
+
+def test_align_ignores_a_difference_too_small_to_be_a_bulletin() -> None:
+    """A few seconds of trim is not a removed bulletin and must not shift the songs."""
+    original = _chapters(0.0, 300.0)
+
+    assert align_chapters_to_audio(original, 7200, 7190) == original
+
+
+def test_align_refuses_an_implausibly_large_difference() -> None:
+    """If most of the slot is missing the slot is no baseline, so the tracklist stands."""
+    original = _chapters(0.0, 300.0, 900.0)
+
+    # half the slot absent: an excerpt or a bad duration, not a trimmed opening
+    assert align_chapters_to_audio(original, 7200, 3600) == original
+
+
+def test_align_shifts_chapter_ends_too() -> None:
+    """A chapter's end moves with its start, so its length is preserved."""
+    aligned = align_chapters_to_audio(
+        [VrtChapter(position=1, name="a", start=400.0, end=500.0)], 7200, 6938.8
+    )
+
+    assert aligned[0].start == pytest.approx(138.8, abs=0.1)
+    assert aligned[0].end == pytest.approx(238.8, abs=0.1)
+
+
+# --- finding a station by the names other directories use -----------------------------
+
+
+def test_station_matches_full_brand_name() -> None:
+    """A listener searching the brand in full finds the station we abbreviate."""
+    assert station_matches_query("StuBru Vuurland", "Studio Brussel Vuurland")
+    assert station_matches_query("Studio Brussel", "studio brussel")
+
+
+def test_station_matches_despite_a_broadcaster_prefix() -> None:
+    """Other directories prefix their entries with the broadcaster; that must not block it."""
+    assert station_matches_query("StuBru Vuurland", "VRT Studio Brussel Vuurland")
+    assert station_matches_query("Radio 1", "VRT Radio 1")
+
+
+def test_station_matches_the_abbreviation_of_its_own_name() -> None:
+    """The synonym reaches the station spelled out in full, not only the ones we abbreviate."""
+    assert station_matches_query("Studio Brussel", "stubru")
+    assert station_matches_query("StuBru Vuurland", "stubru vuurland")
+
+
+def test_station_matches_a_half_typed_name() -> None:
+    """Results update while the listener types, so a word is matched from its start."""
+    assert station_matches_query("Klara", "klar")
+    assert station_matches_query("Klara Continuo", "klara cont")
+    assert station_matches_query("Studio Brussel", "stu")
+    assert station_matches_query("StuBru Vuurland", "stu")
+
+
+def test_station_query_of_only_broadcaster_words_falls_back_to_the_name() -> None:
+    """Dropping those words would leave nothing to tell the stations apart."""
+    assert station_matches_query("VRT NWS", "vrt")
+    assert not station_matches_query("Radio 1", "vrt")
+    assert station_matches_query("Radio 1", "radio")
+
+
+def test_station_does_not_match_a_different_station() -> None:
+    """A query naming another station must not drag in unrelated ones."""
+    assert not station_matches_query("StuBru Vuurland", "Studio Brussel UNTZ")
+    assert not station_matches_query("Klara", "MNM Hits")
+
+
+def test_station_match_is_case_and_punctuation_insensitive() -> None:
+    """Directories punctuate station names differently."""
+    assert station_matches_query("StuBru Vuurland", "studio-brussel / vuurland")
+
+
+# --- artwork renditions ---------------------------------------------------------------
+
+
+def test_sized_image_url_rewrites_the_original() -> None:
+    """Hardcoded station logos are originals too, so they go through the same rewrite."""
+    assert (
+        sized_image_url("https://images.vrt.be/orig/2025/06/19/abc.png")
+        == "https://images.vrt.be/w1280hx/2025/06/19/abc.png"
+    )
+
+
+def test_sized_image_url_leaves_other_hosts_alone() -> None:
+    """Logos on VRT's radioplayer host have no rendition service."""
+    url = "https://radioplayer.vrt.be/iframe/img/channelLogos/radio1classics.png"
+
+    assert sized_image_url(url) == url

@@ -278,6 +278,22 @@ class TestRateLimited:
         assert provider.call_count == 5
         assert exc_info.value.translation_key == "retries_exhausted"
 
+    async def test_exhausted_retries_keep_a_rate_limit_message(
+        self, provider: FakeProvider, fake_clock: FakeClock
+    ) -> None:
+        """A last error with the rate limit message keeps it, also when it is no RateLimited."""
+        budget_wait = ResourceTemporarilyUnavailable(
+            "budget used up", backoff_time=1, translation_key=RateLimited.translation_key
+        )
+        provider.set_side_effects([budget_wait] * 5)
+        with pytest.raises(RetriesExhausted) as exc_info:
+            await provider.api_call("test")
+        assert provider.call_count == 5
+        assert exc_info.value.translation_key == RateLimited.translation_key
+        assert is_rate_limit_error(exc_info.value)
+        # only a RateLimited arms the cooldown that holds back the other callers
+        assert provider.throttler.cooldown_remaining == 0
+
 
 class TestSharedCooldown:
     """A rate limit covers the whole account, so it must hold back every caller."""

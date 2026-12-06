@@ -38,6 +38,7 @@ def _provider(*, wanted: bool = True) -> tuple[SendspinProvider, MagicMock]:
     provider._pending_unregisters = {}
     provider._client_event_versions = {}
     provider._client_event_task_counts = {}
+    provider._clients_to_add_after_event = set()
     provider._multi_channel_speakers = {}
     provider._await_client_hello = AsyncMock(return_value=True)  # type: ignore[method-assign]
     provider._auto_trust_guest_access = AsyncMock()  # type: ignore[method-assign]
@@ -149,7 +150,10 @@ async def test_a_bridge_output_switched_off_takes_its_bridge_along(
     monkeypatch.setattr(player_module, "evaluate_bridge_of", evaluate)
     protocol, tasks = _bridge_client(wanted=wanted)
 
-    with patch.object(SendspinPlayer, "_unsubscribe_client_callbacks"):
+    with (
+        patch.object(SendspinPlayer, "_unsubscribe_client_callbacks"),
+        patch.object(SendspinPlayer, "refresh_group_name"),
+    ):
         await protocol.on_detach()
 
     if wanted:
@@ -170,7 +174,10 @@ async def test_a_bridge_output_whose_protocol_is_switched_off_lets_its_device_go
     config = cast("MagicMock", protocol.mass.config)
     config.is_protocol_switched_on.return_value = False
 
-    with patch.object(SendspinPlayer, "_unsubscribe_client_callbacks"):
+    with (
+        patch.object(SendspinPlayer, "_unsubscribe_client_callbacks"),
+        patch.object(SendspinPlayer, "refresh_group_name"),
+    ):
         await protocol.on_detach()
 
     config.is_protocol_switched_on.assert_called_once_with("apaabbccddeeff")

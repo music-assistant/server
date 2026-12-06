@@ -771,6 +771,9 @@ async def test_browse_root_includes_non_music_providers() -> None:
     plugin_prov = _make_prov("p_a", ProviderType.PLUGIN, {ProviderFeature.BROWSE})
     plugin_prov.domain = "plugin_a"
     plugin_prov.name = "Plugin A"
+    for provider in (music_prov, plugin_prov):
+        provider.browse_group_translation_key = None
+        provider.get_browse_root_item = partial(Provider.get_browse_root_item, provider)
 
     # browse queries get_providers_supporting_feature for BROWSE; the audio source
     # providers come from the players controller
@@ -869,6 +872,9 @@ def _set_players(mass: Mock, *players: Mock) -> None:
     mass.players.get_audio_source_owner.side_effect = lambda source: by_id.get(
         source.owner_player_id, by_protocol.get(source.owner_player_id)
     )
+    mass.players.get_audio_source_shown_owner.side_effect = partial(
+        PlayerController.get_audio_source_shown_owner, mass.players
+    )
     mass.players.get_audio_source_name.side_effect = partial(
         PlayerController.get_audio_source_name, mass.players
     )
@@ -954,8 +960,8 @@ async def test_browse_live_sources_folder_hides_bound_sources_of_other_players()
     assert _audio_source_item("vban", "input1") in result
 
 
-async def test_browse_live_sources_folder_names_each_source_with_its_player() -> None:
-    """Without a player scope the folder holds every source, named with its player, after a way back."""
+async def test_browse_live_sources_folder_gives_each_source_with_its_player() -> None:
+    """Without a player scope the folder holds every source by name and player, after a way back."""
     controller, _bound, _unbound = _audio_source_browse_controller()
 
     result = await controller.browse(path="live_sources://")
@@ -963,10 +969,10 @@ async def test_browse_live_sources_folder_names_each_source_with_its_player() ->
     back = result[0]
     assert isinstance(back, BrowseFolder)
     assert (back.path, back.name) == ("root", "..")
-    assert [item.name for item in result[1:]] == [
-        "Source kitchen (Kitchen)",
-        "Source office (Office)",
-        "Source input1",
+    assert [(item.name, getattr(item, "owner_player_id", None)) for item in result[1:]] == [
+        ("Source kitchen", "kitchen"),
+        ("Source office", "office"),
+        ("Source input1", None),
     ]
 
 
@@ -1206,11 +1212,14 @@ async def test_global_search_includes_plugin_providers_with_search() -> None:
     mass.cache.set = AsyncMock(return_value=None)
     plugin_prov = _make_prov("plug_a", ProviderType.PLUGIN, {ProviderFeature.SEARCH})
     mass.get_providers_supporting_feature.return_value = [plugin_prov]
+    music_prov = _make_prov("m_a", ProviderType.MUSIC, {ProviderFeature.SEARCH})
+    music_prov.domain = "music_service"
+    music_prov.is_streaming_provider = True
+    mass.providers = [music_prov, plugin_prov]
 
     controller = MusicController.__new__(MusicController)
     controller.mass = mass
     controller.domain = "music"
-    controller.get_unique_providers = Mock(return_value=["m_a"])  # type: ignore[method-assign]
     controller.search_library = AsyncMock(return_value=SearchResults())  # type: ignore[method-assign]
     controller._search_provider = AsyncMock(return_value=SearchResults())  # type: ignore[method-assign]
 

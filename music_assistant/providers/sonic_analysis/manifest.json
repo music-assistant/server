@@ -8,7 +8,7 @@
     "@music-assistant"
   ],
   "requirements": [
-    "transformers==5.23.0",
+    "transformers==5.25.1",
     "huggingface-hub==2.4.0",
     "PyYAML==6.0.3",
     "torchlibrosa==0.1.0"

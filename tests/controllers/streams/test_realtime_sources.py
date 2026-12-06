@@ -5,9 +5,8 @@ from __future__ import annotations
 import asyncio
 import logging
 import struct
-from collections.abc import AsyncGenerator
 from types import SimpleNamespace
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -16,7 +15,6 @@ from music_assistant_models.enums import (
     ContentType,
     CrossfadeMode,
     MediaType,
-    PlayerFeature,
     StreamType,
     VolumeNormalizationMode,
 )
@@ -37,6 +35,7 @@ from music_assistant.controllers.streams.audio import (
     CrossfadeHandover,
     StreamsAudio,
     tail_hold_target,
+    tail_release_sizes,
 )
 from music_assistant.controllers.streams.audio_buffer import AudioBuffer
 from music_assistant.controllers.streams.constants import (
@@ -45,20 +44,23 @@ from music_assistant.controllers.streams.constants import (
     PacingProfile,
     output_pacing_args,
 )
-from music_assistant.controllers.streams.controller import StreamsController
 from music_assistant.controllers.streams.smart_fades.fades import StandardCrossFade
 from music_assistant.controllers.streams.smart_fades.helpers import SMART_CROSSFADE_DURATION
-
-# Standard test PCM format: 44100Hz, 16-bit, stereo
-TEST_PCM_FORMAT = AudioFormat(
-    content_type=ContentType.PCM_S16LE,
-    sample_rate=44100,
-    bit_depth=16,
-    channels=2,
+from tests.controllers.streams.route_rig import (
+    PCM_16,
+    FakeStreamResponse,
+    FfmpegArgsCaptured,
+    PcmFormatRequested,
+    flow_handler_stopping_at_encode,
+    make_buffer_stream_details,
+    single_item_handler_stopping_early,
 )
 
+if TYPE_CHECKING:
+    from collections.abc import AsyncGenerator
+
 # One second of silence in the test format
-ONE_SECOND_CHUNK = b"\x00" * TEST_PCM_FORMAT.pcm_sample_size
+ONE_SECOND_CHUNK = b"\x00" * PCM_16.pcm_sample_size
 
 
 def _audio(pcm_format: AudioFormat, seconds: float) -> bytes:
@@ -71,30 +73,6 @@ def _audio(pcm_format: AudioFormat, seconds: float) -> bytes:
     frame = struct.pack("<2h", 9000, -9000)
     size = int(pcm_format.pcm_sample_size * seconds)
     return (frame * (size // len(frame) + 1))[:size]
-
-
-def _make_stream_details(
-    media_type: MediaType,
-    *,
-    is_realtime: bool = False,
-    volume_normalization_mode: VolumeNormalizationMode | None = None,
-    queue_id: str | None = None,
-) -> StreamDetails:
-    """Build minimal stream details for AudioBuffer.get_buffer tests."""
-    return StreamDetails(
-        provider="builtin",
-        item_id="item-1",
-        audio_format=TEST_PCM_FORMAT,
-        media_type=media_type,
-        stream_type=StreamType.HTTP,
-        path="http://example.com/audio.mp3",
-        duration=180,
-        can_seek=True,
-        allow_seek=True,
-        queue_id=queue_id,
-        is_realtime=is_realtime,
-        volume_normalization_mode=volume_normalization_mode,
-    )
 
 
 async def _make_source(num_chunks: int) -> AsyncGenerator[bytes]:
@@ -227,13 +205,14 @@ def _queue_item_with_mapping(media_item_cls: type) -> QueueItem:
         # streams in as it arrives, so a second of audio here would only be a second
         # of extra startup delay
         pytest.param(True, True, None, MediaType.TRACK, 1, id="realtime_crossfade"),
+        # Automatic normalization plays a fixed gain, which needs no audio ahead
         pytest.param(
             True,
             False,
             VolumeNormalizationMode.DYNAMIC,
             MediaType.TRACK,
-            2,
-            id="realtime_dynamic_normalization",
+            1,
+            id="realtime_automatic_normalization",
         ),
         pytest.param(False, True, None, MediaType.TRACK, 8, id="non_realtime_crossfade"),
         pytest.param(
@@ -241,16 +220,16 @@ def _queue_item_with_mapping(media_item_cls: type) -> QueueItem:
             False,
             VolumeNormalizationMode.DYNAMIC,
             MediaType.RADIO,
-            3,
-            id="non_realtime_dynamic_radio",
+            2,
+            id="non_realtime_automatic_radio",
         ),
         pytest.param(
             False,
             False,
             VolumeNormalizationMode.DYNAMIC,
             MediaType.TRACK,
-            5,
-            id="non_realtime_dynamic_track",
+            2,
+            id="non_realtime_automatic_track",
         ),
         pytest.param(False, False, None, MediaType.TRACK, 2, id="non_realtime_default"),
     ],
@@ -263,11 +242,9 @@ async def test_ready_threshold_ladder(
     expected_threshold: int,
 ) -> None:
     """The buffered-ready threshold follows the realtime ladder, leaving the old one intact."""
-    # a realtime source is only ever raised above the floor by dynamic normalization,
-    # which genuinely needs its lookahead
     queue = SimpleNamespace(crossfade_enabled=crossfade_enabled)
     mass, scheduled_tasks, _seek_positions = _make_mass_for_get_buffer(queue=queue)
-    streamdetails = _make_stream_details(
+    streamdetails = make_buffer_stream_details(
         media_type,
         is_realtime=is_realtime,
         volume_normalization_mode=normalization_mode,
@@ -294,7 +271,7 @@ async def test_a_source_that_delivers_nothing_fails_before_any_read() -> None:
         return _gen()
 
     mass.streams.audio.get_media_stream = _refused
-    streamdetails = _make_stream_details(MediaType.TRACK, queue_id="queue-1")
+    streamdetails = make_buffer_stream_details(MediaType.TRACK, queue_id="queue-1")
 
     with pytest.raises(AudioError, match="would not play"):
         await AudioBuffer.get_buffer(mass, streamdetails, wait_ready=True, reason="test")
@@ -316,7 +293,7 @@ async def test_get_buffer_seek_position_reaches_the_source(
 ) -> None:
     """A realtime source always seeks at the source; a non-realtime one only for a large seek."""
     mass, scheduled_tasks, received_seek_positions = _make_mass_for_get_buffer()
-    streamdetails = _make_stream_details(MediaType.TRACK, is_realtime=is_realtime)
+    streamdetails = make_buffer_stream_details(MediaType.TRACK, is_realtime=is_realtime)
 
     buffer = await AudioBuffer.get_buffer(
         mass, streamdetails, seek_position_ms=seek_seconds * 1000, reason="test"
@@ -333,7 +310,7 @@ async def test_get_buffer_seek_position_reaches_the_source(
 
 async def test_eof_reflects_producer_completion() -> None:
     """The eof flag turns True only once the producer has delivered everything."""
-    buf = AudioBuffer(TEST_PCM_FORMAT)
+    buf = AudioBuffer(PCM_16)
     assert not buf.eof
     await buf._put(ONE_SECOND_CHUNK)
     assert not buf.eof
@@ -353,7 +330,7 @@ def test_nothing_is_held_back_until_the_source_has_delivered_it_all() -> None:
     source is finished, what is left in hand arrived after it and the player is not
     waiting on any of it.
     """
-    pcm_format = TEST_PCM_FORMAT
+    pcm_format = PCM_16
     frame_size = (pcm_format.bit_depth // 8) * pcm_format.channels
     window = 45 * pcm_format.pcm_sample_size
 
@@ -394,6 +371,31 @@ def test_nothing_is_held_back_until_the_source_has_delivered_it_all() -> None:
     # yielding above it, so only the last part of the item is retained
     narrow = 8 * pcm_format.pcm_sample_size
     assert tail_hold_target(_item(done), narrow, frame_size) == narrow
+
+
+def test_the_held_tail_is_released_down_to_exactly_its_target() -> None:
+    """Everything above the target goes, in whole frames and at most a second at a time."""
+    frame_size = 4
+    second = 32000
+    target = 8 * second
+
+    # 0.37s above the window comes out in one short slice instead of a whole second
+    assert list(tail_release_sizes(target + 11840, target, frame_size, second)) == [11840]
+    # more than a second above it: whole seconds first, the remainder last
+    above = 2 * second + 11840
+    assert list(tail_release_sizes(target + above, target, frame_size, second)) == [
+        second,
+        second,
+        11840,
+    ]
+    # a partial frame above the target stays held until the rest of its frame arrives
+    assert list(tail_release_sizes(target + 6, target, frame_size, second)) == [4]
+    assert list(tail_release_sizes(target + 3, target, frame_size, second)) == []
+    # at or below the target nothing is released
+    assert list(tail_release_sizes(target, target, frame_size, second)) == []
+    assert list(tail_release_sizes(second, target, frame_size, second)) == []
+    # a target of zero releases all of it
+    assert list(tail_release_sizes(second + 400, 0, frame_size, second)) == [second, 400]
 
 
 # -- StreamsAudio._select_buffered_crossfade --
@@ -1154,6 +1156,7 @@ async def test_smartfade_without_incoming_audio_plays_its_whole_tail_out(
     assert "queue-1" not in audio._crossfade_handover
 
 
+@pytest.mark.usefixtures("virtual_clock")
 async def test_the_tail_is_not_played_out_faster_than_playback(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1192,12 +1195,14 @@ async def test_the_tail_is_not_played_out_faster_than_playback(
     build.assert_awaited_once()
     assert build.await_args is not None
     faded_tail = len(build.await_args.kwargs["fade_out_data"]) / pcm_format.pcm_sample_size
-    # loose bounds keep a loaded machine from failing this; an unpaced play-out
-    # leaves no tail at all
-    assert 6.75 <= faded_tail <= 7.75
+    # the play-out holds each 0.25 second slice until playback reaches it, so two slices
+    # had gone out when the incoming audio showed up; an unpaced play-out leaves no tail
+    # at all
+    assert faded_tail == 7.5
     await audio._crossfade_handover.pop("queue-1").close()
 
 
+@pytest.mark.usefixtures("virtual_clock")
 async def test_the_incoming_item_waits_for_a_fade_still_being_mixed(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1244,7 +1249,7 @@ async def test_the_incoming_item_waits_for_a_fade_still_being_mixed(
     audio._crossfade_pending["queue-1"] = ("next", asyncio.Event())
     started = asyncio.get_event_loop().time()
     assert await audio._await_pending_crossfade(queue, item, "session-1") is None
-    assert asyncio.get_event_loop().time() - started >= 0.2
+    assert asyncio.get_event_loop().time() - started == pytest.approx(0.2)
 
 
 async def test_a_realtime_item_waits_for_its_fade_within_the_speakers_patience(
@@ -2103,136 +2108,11 @@ async def test_flow_without_incoming_audio_plays_its_whole_tail_out(
 # -- StreamsController.serve_queue_item_stream steering --
 
 
-class _PcmFormatRequested(Exception):
-    """Raised to stop the handler once it has decided on crossfading."""
-
-
-class _FfmpegArgsCaptured(Exception):
-    """Raised to stop the handler once the encode ffmpeg would start."""
-
-
-class _FakeStreamResponse:
-    """Accept the handler's response plumbing without a real HTTP transport."""
-
-    def __init__(self, **_kwargs: Any) -> None:
-        self.content_type: str | None = None
-        self.content_length: int | None = None
-        self.force_closed = False
-
-    def force_close(self) -> None:
-        """Record that the connection was ended."""
-        self.force_closed = True
-
-    async def prepare(self, request: Any) -> None:
-        """Accept the response start."""
-
-    async def write(self, chunk: bytes) -> None:
-        """Accept a written chunk."""
-
-
-def _single_item_handler(
-    *,
-    is_realtime: bool,
-    capture_ffmpeg: pytest.MonkeyPatch | None = None,
-    player_provider_domain: str = "test",
-    player_needs_gapless_burst: bool = False,
-) -> tuple[Any, MagicMock, dict[str, Any]]:
-    """
-    Return a single-item stream handler rigged to stop early.
-
-    Without ``capture_ffmpeg`` it stops once the PCM format is picked; with it, the
-    handler runs on to the encode ffmpeg call and records its keyword arguments.
-    """
-    streamdetails = _make_stream_details(MediaType.TRACK, is_realtime=is_realtime)
-    queue_item = SimpleNamespace(
-        queue_id="queue-1",
-        queue_item_id="item-1",
-        name="Track",
-        uri="library://track/1",
-        duration=180,
-        streamdetails=streamdetails,
-        media_item=None,
-        media_type=MediaType.TRACK,
-        available=True,
-        extra_attributes={},
-        image=None,
-    )
-    queue = SimpleNamespace(
-        queue_id="queue-1",
-        display_name="Queue",
-        current_item=queue_item,
-        crossfade_enabled=True,
-        overlay_enabled=False,
-        overlay_source=None,
-    )
-    mass = MagicMock()
-    mass.player_queues.get.return_value = queue
-    mass.player_queues.queue_data.return_value = SimpleNamespace(
-        session_id="session-1", last_served_item_id=None
-    )
-    mass.player_queues.get_item.return_value = queue_item
-    mass.config.get_raw_core_config_value.return_value = 8
-    protocol = MagicMock(protocol_id="player-1", display_name="Player")
-    protocol.provider.domain = player_provider_domain
-    protocol.needs_gapless_burst = player_needs_gapless_burst
-    protocol.supported_features = {PlayerFeature.GAPLESS_PLAYBACK}
-    mass.players.get_output_protocol.return_value = protocol
-
-    seen: dict[str, Any] = {}
-
-    async def _select_pcm_format(**kwargs: Any) -> Any:
-        seen["crossfade_enabled"] = kwargs["crossfade_enabled"]
-        if capture_ffmpeg is None:
-            raise _PcmFormatRequested
-        return TEST_PCM_FORMAT
-
-    audio = MagicMock()
-    audio.select_pcm_format = _select_pcm_format
-    audio.fade_into_pending = MagicMock(return_value=False)
-    controller = cast("Any", object.__new__(StreamsController))
-    controller.mass = mass
-    controller.audio = audio
-    controller._open_item_streams = {}
-    controller._ended_item_streams = {}
-    controller.logger = MagicMock()
-    controller._log_request = MagicMock()
-    controller.get_crossfade_mode = MagicMock(return_value=CrossfadeMode.SMART_CROSSFADE)
-    request = MagicMock()
-    request.method = "GET"
-    request.match_info = {
-        "queue_id": "queue-1",
-        "player_id": "player-1",
-        "session_id": "session-1",
-        "queue_item_id": "item-1",
-        "fmt": "flac",
-    }
-    if capture_ffmpeg is not None:
-        audio.get_output_format = AsyncMock(
-            return_value=AudioFormat(
-                content_type=ContentType.FLAC, sample_rate=44100, bit_depth=16, channels=2
-            )
-        )
-        protocol.get_config_value = MagicMock(return_value=False)
-        controller._update_audio_processing_context = MagicMock()
-
-        def _capture_ffmpeg_args(**kwargs: Any) -> None:
-            seen["extra_input_args"] = kwargs["extra_input_args"]
-            raise _FfmpegArgsCaptured
-
-        capture_ffmpeg.setattr(controller_mod, "get_ffmpeg_stream", _capture_ffmpeg_args)
-        capture_ffmpeg.setattr(
-            controller_mod,
-            "web",
-            SimpleNamespace(StreamResponse=_FakeStreamResponse, HTTPNotFound=web.HTTPNotFound),
-        )
-    return controller, request, seen
-
-
 async def test_single_item_handler_keeps_crossfade_for_a_realtime_item() -> None:
     """A realtime item whose source does not fade keeps the queue's crossfade."""
-    controller, request, seen = _single_item_handler(is_realtime=True)
+    controller, request, seen = single_item_handler_stopping_early(is_realtime=True)
 
-    with pytest.raises(_PcmFormatRequested):
+    with pytest.raises(PcmFormatRequested):
         await controller.serve_queue_item_stream(request)
 
     assert seen["crossfade_enabled"] is True
@@ -2241,7 +2121,7 @@ async def test_single_item_handler_keeps_crossfade_for_a_realtime_item() -> None
 
 async def test_single_item_handler_is_abortable_throughout_its_setup() -> None:
     """The response registers for supersede-abort before any setup await, and unregisters."""
-    controller, request, _seen = _single_item_handler(is_realtime=False)
+    controller, request, _seen = single_item_handler_stopping_early(is_realtime=False)
     registered_during_setup: list[str] = []
     original_select = controller.audio.select_pcm_format
 
@@ -2253,7 +2133,7 @@ async def test_single_item_handler_is_abortable_throughout_its_setup() -> None:
 
     controller.audio.select_pcm_format = _spy
 
-    with pytest.raises(_PcmFormatRequested):
+    with pytest.raises(PcmFormatRequested):
         await controller.serve_queue_item_stream(request)
 
     assert registered_during_setup == ["session-1"]
@@ -2262,9 +2142,9 @@ async def test_single_item_handler_is_abortable_throughout_its_setup() -> None:
 
 async def test_single_item_handler_keeps_crossfade_for_a_buffered_item() -> None:
     """A buffered item still gets the queue's configured crossfade."""
-    controller, request, seen = _single_item_handler(is_realtime=False)
+    controller, request, seen = single_item_handler_stopping_early(is_realtime=False)
 
-    with pytest.raises(_PcmFormatRequested):
+    with pytest.raises(PcmFormatRequested):
         await controller.serve_queue_item_stream(request)
 
     assert seen["crossfade_enabled"] is True
@@ -2272,34 +2152,27 @@ async def test_single_item_handler_keeps_crossfade_for_a_buffered_item() -> None
 
 
 @pytest.mark.parametrize(
-    ("is_realtime", "needs_gapless_burst", "profile"),
+    ("media_type", "is_realtime", "profile"),
     [
-        (False, False, PacingProfile.REALTIME),
-        (True, False, PacingProfile.REALTIME),
-        (False, True, PacingProfile.GAPLESS_BURST),
-        (True, True, PacingProfile.REALTIME),
+        (MediaType.TRACK, False, PacingProfile.BUFFERED),
+        (MediaType.TRACK, True, PacingProfile.REALTIME),
+        (MediaType.RADIO, True, PacingProfile.RADIO),
+        (MediaType.AUDIO_SOURCE, True, PacingProfile.LOW_LATENCY),
     ],
-    ids=["buffered", "realtime", "gapless-burst-buffered", "gapless-burst-realtime"],
+    ids=["buffered", "realtime", "radio", "live-source"],
 )
-async def test_single_item_handler_paces_by_player_and_source(
+async def test_single_item_handler_paces_by_source(
     monkeypatch: pytest.MonkeyPatch,
+    media_type: MediaType,
     is_realtime: bool,
-    needs_gapless_burst: bool,
     profile: PacingProfile,
 ) -> None:
-    """
-    A single track gets the realtime pace, whatever its source.
-
-    Only a buffered track for a player that holds a whole opening chunk before it plays
-    gapless gets that chunk up front; a just-in-time source could not deliver it anyway.
-    """
-    controller, request, seen = _single_item_handler(
-        is_realtime=is_realtime,
-        capture_ffmpeg=monkeypatch,
-        player_needs_gapless_burst=needs_gapless_burst,
+    """A single item gets the head start of the kind of its source, whatever its player."""
+    controller, request, seen = single_item_handler_stopping_early(
+        is_realtime=is_realtime, capture_ffmpeg=monkeypatch, media_type=media_type
     )
 
-    with pytest.raises(_FfmpegArgsCaptured):
+    with pytest.raises(FfmpegArgsCaptured):
         await controller.serve_queue_item_stream(request)
 
     assert seen["extra_input_args"] == output_pacing_args(profile)
@@ -2310,11 +2183,13 @@ async def test_single_item_handler_reports_its_player_connection(
     monkeypatch: pytest.MonkeyPatch, crossfade: bool
 ) -> None:
     """The item stream is told, from the request's transport, whether the player is still there."""
-    controller, request, _seen = _single_item_handler(is_realtime=False, capture_ffmpeg=monkeypatch)
+    controller, request, _seen = single_item_handler_stopping_early(
+        is_realtime=False, capture_ffmpeg=monkeypatch
+    )
     if not crossfade:
         controller.get_crossfade_mode.return_value = CrossfadeMode.DISABLED
 
-    with pytest.raises(_FfmpegArgsCaptured):
+    with pytest.raises(FfmpegArgsCaptured):
         await controller.serve_queue_item_stream(request)
 
     stream_call = (
@@ -2328,90 +2203,6 @@ async def test_single_item_handler_reports_its_player_connection(
     assert connected() is False
 
 
-def _flow_handler(
-    monkeypatch: pytest.MonkeyPatch, *, is_realtime: bool
-) -> tuple[Any, MagicMock, dict[str, Any]]:
-    """Return a flow stream handler rigged to stop at the encode ffmpeg call."""
-    start_queue_item = SimpleNamespace(
-        queue_id="queue-1",
-        queue_item_id="item-1",
-        name="Track",
-        uri="library://track/1",
-        duration=180,
-        streamdetails=_make_stream_details(MediaType.TRACK, is_realtime=is_realtime),
-        media_item=None,
-        media_type=MediaType.TRACK,
-        extra_attributes={},
-        image=None,
-    )
-    queue = SimpleNamespace(
-        queue_id="queue-1",
-        display_name="Queue",
-        current_item=start_queue_item,
-        crossfade_enabled=False,
-        overlay_enabled=False,
-        overlay_source=None,
-    )
-    mass = MagicMock()
-    mass.player_queues.get.return_value = queue
-    mass.player_queues.queue_data.return_value = SimpleNamespace(
-        session_id="session-1", flow_mode_stream_log=[]
-    )
-    mass.player_queues.flow_stream_finished.return_value = False
-    mass.player_queues.get_item.return_value = start_queue_item
-    mass.config.get_protocol_value.return_value = "disabled"
-    protocol = MagicMock(protocol_id="player-1", display_name="Player", group_members=[])
-    protocol.get_config_value = MagicMock(return_value=False)
-    mass.players.get_output_protocol.return_value = protocol
-
-    audio = MagicMock()
-    audio.select_flow_pcm_format = AsyncMock(return_value=TEST_PCM_FORMAT)
-    audio.get_output_format = AsyncMock(
-        return_value=AudioFormat(
-            content_type=ContentType.FLAC, sample_rate=44100, bit_depth=16, channels=2
-        )
-    )
-    audio.get_player_output_plan = MagicMock(return_value=SimpleNamespace(filter_params=[]))
-
-    controller = cast("Any", object.__new__(StreamsController))
-    controller.mass = mass
-    controller.audio = audio
-    controller.logger = MagicMock()
-    controller._log_request = MagicMock()
-    controller._update_audio_processing_context = MagicMock()
-    controller._open_item_streams = {}
-    controller._flow_bytes_sent = {}
-    controller._active_output_streams = 0
-    controller._flow_mode_owners = {}
-    controller._boundary_mix_owners = {}
-    controller.get_crossfade_mode = MagicMock(return_value=CrossfadeMode.DISABLED)
-
-    seen: dict[str, Any] = {}
-
-    def _capture_ffmpeg_args(**kwargs: Any) -> None:
-        seen["extra_input_args"] = kwargs["extra_input_args"]
-        raise _FfmpegArgsCaptured
-
-    monkeypatch.setattr(controller_mod, "get_ffmpeg_stream", _capture_ffmpeg_args)
-    monkeypatch.setattr(
-        controller_mod,
-        "web",
-        SimpleNamespace(StreamResponse=_FakeStreamResponse, HTTPNotFound=web.HTTPNotFound),
-    )
-
-    request = MagicMock()
-    request.method = "GET"
-    request.headers = {}
-    request.match_info = {
-        "queue_id": "queue-1",
-        "player_id": "player-1",
-        "session_id": "session-1",
-        "queue_item_id": "item-1",
-        "fmt": "flac",
-    }
-    return controller, request, seen
-
-
 @pytest.mark.parametrize("is_realtime", [False, True], ids=["buffered", "realtime"])
 async def test_flow_is_always_paced_close_to_playback(
     monkeypatch: pytest.MonkeyPatch, is_realtime: bool
@@ -2423,9 +2214,11 @@ async def test_flow_is_always_paced_close_to_playback(
     nothing, and a just-in-time source later in the queue would lose the head start
     its crossfade needs.
     """
-    controller, request, seen = _flow_handler(monkeypatch, is_realtime=is_realtime)
+    controller, request, seen = flow_handler_stopping_at_encode(
+        monkeypatch, is_realtime=is_realtime
+    )
 
-    with pytest.raises(_FfmpegArgsCaptured):
+    with pytest.raises(FfmpegArgsCaptured):
         await controller.serve_queue_flow_stream(request)
 
     assert seen["extra_input_args"] == output_pacing_args()
@@ -2435,16 +2228,16 @@ async def test_flow_passes_on_encoded_audio_without_waiting_for_a_full_chunk(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A flow without ICY framing reads whatever the encoder produced (support#6831)."""
-    controller, request, _ = _flow_handler(monkeypatch, is_realtime=False)
+    controller, request, _ = flow_handler_stopping_at_encode(monkeypatch, is_realtime=False)
     seen: dict[str, Any] = {}
 
     def _capture_chunk_size(**kwargs: Any) -> None:
         seen["chunk_size"] = kwargs.get("chunk_size")
-        raise _FfmpegArgsCaptured
+        raise FfmpegArgsCaptured
 
     monkeypatch.setattr(controller_mod, "get_ffmpeg_stream", _capture_chunk_size)
 
-    with pytest.raises(_FfmpegArgsCaptured):
+    with pytest.raises(FfmpegArgsCaptured):
         await controller.serve_queue_flow_stream(request)
 
     assert seen["chunk_size"] is None
@@ -2459,7 +2252,7 @@ async def test_flow_with_icy_framing_writes_small_blocks_and_counts_to_the_inter
     A write per metadata interval held back 1.5s of FLAC at a time, which drained
     a near-realtime player below its restart threshold (server#7147).
     """
-    controller, request, _ = _flow_handler(monkeypatch, is_realtime=False)
+    controller, request, _ = flow_handler_stopping_at_encode(monkeypatch, is_realtime=False)
     controller.mass.config.get_protocol_value.return_value = "full"
     controller._audio_analysis = MagicMock()
     controller._audio_analysis.shown_stream_metadata.return_value = None
@@ -2476,21 +2269,23 @@ async def test_flow_with_icy_framing_writes_small_blocks_and_counts_to_the_inter
         written.append(chunk)
 
     monkeypatch.setattr(controller_mod, "get_ffmpeg_stream", _encoded_audio)
-    monkeypatch.setattr(_FakeStreamResponse, "write", _record)
+    monkeypatch.setattr(FakeStreamResponse, "write", _record)
 
     await controller.serve_queue_flow_stream(request)
 
     assert seen["chunk_size"] == ICY_WRITE_SIZE
     stream = b"".join(written)
     metadata = controller_mod._icy_metadata_block(
-        controller.audio_analysis, controller.mass.player_queues.get.return_value, full=True
+        controller.audio_analysis,
+        controller.mass.player_queues.get.return_value.current_item,
+        full=True,
     )
     assert stream == b"a" * 256_000 + metadata + b"a" * 44_000
 
 
 def test_icy_title_is_the_metadata_shown_for_the_stream() -> None:
     """The ICY title relayed to a player is what its stream shows, recognised or its own."""
-    streamdetails = _make_stream_details(MediaType.RADIO, is_realtime=True)
+    streamdetails = make_buffer_stream_details(MediaType.RADIO, is_realtime=True)
     queue = SimpleNamespace(
         current_item=SimpleNamespace(name="Station", streamdetails=streamdetails, image=None)
     )
@@ -2499,7 +2294,9 @@ def test_icy_title_is_the_metadata_shown_for_the_stream() -> None:
         title="Recognised", artist="Someone"
     )
 
-    metadata = controller_mod._icy_metadata_block(audio_analysis, cast("Any", queue), full=False)
+    metadata = controller_mod._icy_metadata_block(
+        audio_analysis, cast("Any", queue.current_item), full=False
+    )
 
     audio_analysis.shown_stream_metadata.assert_called_once_with(streamdetails)
     assert metadata[1:].rstrip(b"\x00") == b"StreamTitle='Someone - Recognised';"
@@ -2507,9 +2304,9 @@ def test_icy_title_is_the_metadata_shown_for_the_stream() -> None:
 
 async def test_flow_producer_learns_when_its_player_left(monkeypatch: pytest.MonkeyPatch) -> None:
     """The flow producer sees its player as gone once the connection closed, without a write."""
-    controller, request, _ = _flow_handler(monkeypatch, is_realtime=False)
+    controller, request, _ = flow_handler_stopping_at_encode(monkeypatch, is_realtime=False)
 
-    with pytest.raises(_FfmpegArgsCaptured):
+    with pytest.raises(FfmpegArgsCaptured):
         await controller.serve_queue_flow_stream(request)
 
     flow_kwargs = controller.audio.get_queue_flow_stream.call_args.kwargs
@@ -2528,7 +2325,7 @@ async def test_single_item_handler_condemns_an_item_only_on_a_playback_attempt(
     method: str, still_available: bool
 ) -> None:
     """A failed streamdetails fetch 404s either way, but only a GET marks the item unplayable."""
-    controller, request, _seen = _single_item_handler(is_realtime=False)
+    controller, request, _seen = single_item_handler_stopping_early(is_realtime=False)
     request.method = method
     queue_item = controller.mass.player_queues.get_item.return_value
     queue_item.streamdetails = None
@@ -2554,9 +2351,10 @@ async def test_single_item_handler_ends_a_failed_stream_instead_of_raising(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The response is already sent, so a failed item ends it instead of raising."""
-    controller, request, _ = _single_item_handler(is_realtime=False, capture_ffmpeg=monkeypatch)
+    controller, request, _ = single_item_handler_stopping_early(
+        is_realtime=False, capture_ffmpeg=monkeypatch
+    )
     controller._active_output_streams = 0
-    controller._flow_mode_owners = {}
     controller._boundary_mix_owners = {}
 
     async def _failing_stream(**_kwargs: Any) -> AsyncGenerator[bytes]:

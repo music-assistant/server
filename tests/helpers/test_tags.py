@@ -18,9 +18,10 @@ import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestServer
 from music_assistant_models.errors import InvalidDataError
+from mutagen._vorbis import VCommentDict
 from mutagen.apev2 import APEv2
 from mutagen.flac import FLAC
-from mutagen.id3 import ID3, TCOM, TDOR, TDRC, TXXX, UFID
+from mutagen.id3 import ID3, TCOM, TDOR, TDRC, TPE2, TSST, TXXX, UFID
 from mutagen.mp4 import MP4, MP4FreeForm
 from PIL import Image
 
@@ -36,6 +37,7 @@ from music_assistant.helpers.tags import (
     get_embedded_image,
     parse_tags_mutagen,
     split_artists,
+    split_items,
     write_replaygain_track_gain,
 )
 
@@ -820,6 +822,129 @@ def test_parse_apev2_tags_single_artist() -> None:
     assert "albumartists" not in result
 
 
+def test_parse_apev2_tags_explicit_albumartists_beats_single_album_artist() -> None:
+    """An explicit ALBUMARTISTS tag (Picard 3.0+) is read alongside a single Album Artist."""
+    mock_tags = _create_mock_apev2_tags(
+        {"Album Artist": "Artist A & Artist B", "ALBUMARTISTS": "Artist A\x00Artist B"}
+    )
+
+    result = _parse_apev2_tags(mock_tags)
+
+    assert result.get("albumartist") == "Artist A & Artist B"
+    assert result.get("albumartists") == ["Artist A", "Artist B"]
+
+
+def test_parse_apev2_tags_explicit_albumartists_beats_multi_value_album_artist() -> None:
+    """An explicit ALBUMARTISTS tag overwrites a null-separated Album Artist field."""
+    mock_tags = _create_mock_apev2_tags(
+        {"Album Artist": "Wrong A\x00Wrong B", "ALBUMARTISTS": "Artist A\x00Artist B"}
+    )
+
+    result = _parse_apev2_tags(mock_tags)
+
+    assert result.get("albumartists") == ["Artist A", "Artist B"]
+    assert "albumartist" not in result
+
+
+def test_parse_apev2_tags_albumartists_key_is_case_insensitive() -> None:
+    """APEv2 keys are case-insensitive, so any spelling of ALBUMARTISTS is read."""
+    ape = APEv2()  # type: ignore[no-untyped-call]
+    ape["AlbumArtists"] = "Artist A\x00Artist B"
+
+    result = _parse_apev2_tags(ape)
+
+    assert result.get("albumartists") == ["Artist A", "Artist B"]
+
+
+def _create_id3_tags(
+    albumartist: list[str],
+    albumartists_desc: str | None = None,
+    albumartists: list[str] | None = None,
+) -> ID3:
+    """
+    Create in-memory ID3 tags with a TPE2 frame and an optional explicit album artists frame.
+
+    :param albumartist: Values for the TPE2 (album artist) frame.
+    :param albumartists_desc: TXXX description of the explicit album artists frame.
+    :param albumartists: Values for the explicit frame, defaults to ["Artist A", "Artist B"].
+    """
+    id3 = ID3()  # type: ignore[no-untyped-call]
+    id3.add(TPE2(encoding=3, text=albumartist))  # type: ignore[no-untyped-call]
+    if albumartists_desc:
+        id3.add(
+            TXXX(  # type: ignore[no-untyped-call]
+                encoding=3,
+                desc=albumartists_desc,
+                text=albumartists or ["Artist A", "Artist B"],
+            )
+        )
+    return id3
+
+
+@pytest.mark.parametrize("desc", ["ALBUMARTISTS", "Album Artists"])
+def test_parse_id3_explicit_albumartists_beats_single_tpe2(desc: str) -> None:
+    """An explicit TXXX album artists frame is read alongside a single TPE2 value."""
+    result = _parse_id3_tags(_create_id3_tags(["Artist A & Artist B"], desc))
+
+    assert result.get("albumartist") == "Artist A & Artist B"
+    assert result.get("albumartists") == ["Artist A", "Artist B"]
+
+
+def test_parse_id3_explicit_albumartists_beats_multi_value_tpe2() -> None:
+    """TXXX:ALBUMARTISTS overwrites an ID3v2.4 null-separated TPE2."""
+    result = _parse_id3_tags(_create_id3_tags(["Wrong A", "Wrong B"], "ALBUMARTISTS"))
+
+    assert result.get("albumartists") == ["Artist A", "Artist B"]
+    assert "albumartist" not in result
+
+
+def test_parse_id3_without_explicit_albumartists() -> None:
+    """Without an explicit frame, a single TPE2 stays the singular album artist."""
+    result = _parse_id3_tags(_create_id3_tags(["Artist A & Artist B"]))
+
+    assert result.get("albumartist") == "Artist A & Artist B"
+    assert "albumartists" not in result
+
+
+@pytest.mark.parametrize(
+    ("parsed", "fmt"),
+    [
+        (_parse_id3_tags(_create_id3_tags(["Artist A & Artist B"], "ALBUMARTISTS")), "mp3"),
+        # ID3v2.3 has no multi-value frames, so Picard joins the values with "; "
+        (
+            _parse_id3_tags(
+                _create_id3_tags(["Artist A & Artist B"], "ALBUMARTISTS", ["Artist A; Artist B"])
+            ),
+            "mp3",
+        ),
+        (
+            _parse_apev2_tags(
+                _create_mock_apev2_tags(
+                    {"Album Artist": "Artist A & Artist B", "ALBUMARTISTS": "Artist A\x00Artist B"}
+                )
+            ),
+            "wv",
+        ),
+    ],
+)
+def test_explicit_albumartists_drive_album_artists(parsed: dict[str, Any], fmt: str) -> None:
+    """The explicit album artists list wins over a combined album artist string without MBIDs."""
+    audio_tags = tags.AudioTags(
+        raw={},
+        sample_rate=44100,
+        channels=2,
+        bits_per_sample=16,
+        format=fmt,
+        bit_rate=None,
+        duration=180.0,
+        tags=parsed,
+        has_cover_image=False,
+        filename=f"test.{fmt}",
+    )
+
+    assert audio_tags.album_artists == ("Artist A", "Artist B")
+
+
 def _create_mock_mp4_tags(tag_dict: dict[str, str | list[str | bytes]]) -> MagicMock:
     """
     Create a mock MP4 tags object.
@@ -1283,6 +1408,36 @@ def _tags_with(raw_tags: dict[str, str]) -> tags.AudioTags:
         has_cover_image=False,
         filename="track.flac",
     )
+
+
+@pytest.mark.parametrize(
+    ("raw_tags", "expected"),
+    [
+        ({}, None),
+        ({"discsubtitle": ""}, None),
+        ({"discsubtitle": "   "}, None),
+        ({"discsubtitle": "  Act I; Part A  "}, "Act I; Part A"),
+        ({"tsst": "Act II"}, "Act II"),
+    ],
+)
+def test_disc_subtitle(raw_tags: dict[str, str], expected: str | None) -> None:
+    """Named discs are optional text, not a list of artists or a track subtitle."""
+    assert _tags_with(raw_tags).disc_subtitle == expected
+
+
+def test_disc_subtitle_tag_formats() -> None:
+    """Read ID3v2.4, Vorbis comments, APEv2 and Picard's MP4 freeform convention."""
+    id3 = ID3()  # type: ignore[no-untyped-call]
+    id3.add(TSST(encoding=3, text=["Act I"]))  # type: ignore[no-untyped-call]
+    assert _parse_id3_tags(id3)["discsubtitle"] == "Act I"
+    mp4 = {"----:com.apple.iTunes:DISCSUBTITLE": [MP4FreeForm(b"Act II")]}  # type: ignore[no-untyped-call]
+    assert _parse_mp4_tags(mp4)["discsubtitle"] == "Act II"  # type: ignore[arg-type]
+    vorbis = VCommentDict()  # type: ignore[no-untyped-call]
+    vorbis["discsubtitle"] = ["Act III"]
+    assert _parse_vorbis_tags(vorbis)["discsubtitle"] == "Act III"
+    apev2 = APEv2()  # type: ignore[no-untyped-call]
+    apev2["DiscSubtitle"] = "Act IV"
+    assert _parse_apev2_tags(apev2)["discsubtitle"] == "Act IV"
 
 
 @pytest.mark.parametrize(
@@ -1807,3 +1962,12 @@ def test_replaygain_gain_tags_without_number_are_ignored(value: str) -> None:
     audio_tags = _audio_tags_with({"replaygaintrackgain": value, "replaygainalbumgain": value})
     assert audio_tags.track_loudness is None
     assert audio_tags.track_album_loudness is None
+
+
+def test_split_items_splits_on_nul() -> None:
+    """A NUL-separated tag value (ID3v2.4 style, also seen in Vorbis comments) is split."""
+    assert split_items("Rock\x00Disco;Funk", allow_unsafe_splitters=True) == (
+        "Rock",
+        "Disco",
+        "Funk",
+    )

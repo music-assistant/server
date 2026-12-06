@@ -9,6 +9,7 @@ gone stale, and keeps serving the current one in between.
 
 from __future__ import annotations
 
+import asyncio
 from collections import deque
 from dataclasses import dataclass, field
 from typing import Any
@@ -43,6 +44,8 @@ class PandoraFragment:
     spent: bool = False
     # Pandora id -> when the track was handed to the audio pipeline from this fragment
     served: dict[str, float] = field(default_factory=dict)
+    # Pandora id -> catalogue record, for the fragment's tracks and their albums and artists
+    annotations: dict[str, Any] = field(default_factory=dict)
 
     def find(self, pandora_id: str) -> dict[str, Any] | None:
         """Return the raw track data for the given Pandora id, if this fragment holds it."""
@@ -88,15 +91,26 @@ class PandoraStationSession:
         default_factory=lambda: deque(maxlen=MAX_RETAINED_FRAGMENTS)
     )
     last_accessed: float = 0.0
+    fetch_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
     @property
     def current(self) -> PandoraFragment | None:
         """Return the newest fragment: an older one's signed URL might already have expired."""
         return self.fragments[-1] if self.fragments else None
 
-    def add_fragment(self, tracks: list[dict[str, Any]], now: float) -> PandoraFragment:
+    def add_fragment(
+        self,
+        tracks: list[dict[str, Any]],
+        now: float,
+        annotations: dict[str, Any] | None = None,
+    ) -> PandoraFragment:
         """Retain a freshly fetched fragment as the station's live one."""
-        fragment = PandoraFragment(tracks=tracks, fetched_at=now, last_activity_at=now)
+        fragment = PandoraFragment(
+            tracks=tracks,
+            fetched_at=now,
+            last_activity_at=now,
+            annotations=annotations or {},
+        )
         self.fragments.append(fragment)
         return fragment
 

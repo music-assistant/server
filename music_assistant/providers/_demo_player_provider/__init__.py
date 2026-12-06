@@ -27,7 +27,7 @@ environment by running the setup.sh scripts in the scripts folder of the reposit
 This will create a virtual environment and install all dependencies needed for development.
 
 For all development instructions, please refer to the developer documentation:
-https://developers.music-assistant.io
+https://contributors.music-assistant.io/providers/player-provider/
 """
 
 from __future__ import annotations
