@@ -1535,6 +1535,29 @@ async def test_play_keeps_a_session_that_lands_after_the_activation(
     client.play.assert_not_awaited()
 
 
+async def test_concurrent_plays_share_one_activation(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A play() made while another is still activating continues the same session."""
+    monkeypatch.setattr(soloist_backend, "ACTIVATION_STATE_TIMEOUT_S", 0.2)
+    backend, _events = _make_backend()
+    client = AsyncMock()
+    backend._client = client
+
+    async def _activate(**_kwargs: Any) -> None:
+        await asyncio.sleep(0.01)
+
+    async def _report_state() -> None:
+        state = _session_state("playing", is_active=True)
+        await backend._handle_event(_event("playback_state", state))
+
+    client.activate.side_effect = _activate
+    client.get_state.side_effect = _report_state
+
+    await asyncio.gather(backend.play("spotify:playlist:ctx"), backend.play("spotify:playlist:ctx"))
+
+    client.activate.assert_awaited_once_with(await_result=True)
+    client.play.assert_not_awaited()
+
+
 async def test_play_starts_the_context_when_no_session_is_reported(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

@@ -231,6 +231,8 @@ class SoloistBackend(SpotifyConnectBackend):
         self._last_track_uri: str | None = None
         # whether this device is the active Spotify device, None until the engine reports it
         self._device_active: bool | None = None
+        # the activation play() runs, shared by a play() made while it is still under way
+        self._activation: asyncio.Task[SoloistPlaybackState | None] | None = None
         # resolved with the first session state reported after play() activated this device
         self._activation_state: asyncio.Future[SoloistPlaybackState] | None = None
         # the capture sink delivers fixed s32le/44.1kHz/2ch PCM — that is what
@@ -533,6 +535,13 @@ class SoloistBackend(SpotifyConnectBackend):
 
     async def _activate(self) -> SoloistPlaybackState | None:
         """Make this device the active one; return the session state it took over, if reported."""
+        # a renderer can reopen its stream while playback is still being acquired
+        if self._activation is None or self._activation.done():
+            self._activation = asyncio.create_task(self._run_activation())
+        return await asyncio.shield(self._activation)
+
+    async def _run_activation(self) -> SoloistPlaybackState | None:
+        """Activate this device and wait for the session state it brought over."""
         assert self._client is not None
         state: asyncio.Future[SoloistPlaybackState] = asyncio.get_running_loop().create_future()
         self._activation_state = state
