@@ -50,6 +50,9 @@ class Route:
     # (on_shared_app) without it, so only the direct call carries it; any other request that
     # carries it stays direct
     shared_app_login_headers: frozenset[str] = frozenset()
+    # cookies the provider sets on its callers that carry no login, matched by exact name: like
+    # Cloudflare's bot cookies, they do not keep a request direct
+    non_login_cookies: frozenset[str] = frozenset()
     # whether the direct call spends a key that all installs share; only a route whose direct
     # call does not (no key, or the user's own) may fall back to it once the budget is used up
     direct_spends_shared_key: bool = True
@@ -94,6 +97,8 @@ ROUTES: Final[tuple[Route, ...]] = (
         key="archive",
         hosts=frozenset({"archive.org"}),
         path_prefixes=("/advancedsearch.php", "/metadata/"),
+        # set by archive.org's error page for an item that is missing or unavailable at /download/
+        non_login_cookies=frozenset({"abtest-identifier", "donation-identifier", "ia-csrf"}),
         direct_spends_shared_key=False,
     ),
     Route(
@@ -246,10 +251,11 @@ def proxied_headers(headers: Mapping[str, str], token: str) -> dict[str, str]:
     return {**forwarded, hdrs.AUTHORIZATION: f"Bearer {token}"}
 
 
-def _holds_only_bot_cookies(headers: MultiMapping[str]) -> bool:
-    """Return whether the Cookie headers of a request hold no cookie but Cloudflare's bot ones."""
+def _holds_only_non_login_cookies(route: Route, headers: MultiMapping[str]) -> bool:
+    """Return whether the Cookie headers of a request hold only cookies that carry no login."""
+    names = _CLOUDFLARE_BOT_COOKIES | route.non_login_cookies
     pairs = (pair.strip() for value in headers.getall(hdrs.COOKIE, ()) for pair in value.split(";"))
-    return all(pair.partition("=")[0].rstrip() in _CLOUDFLARE_BOT_COOKIES for pair in pairs if pair)
+    return all(pair.partition("=")[0].rstrip() in names for pair in pairs if pair)
 
 
 def _host_matches(route: Route, host: str | None) -> bool:
@@ -271,11 +277,11 @@ def _is_routable(route: Route, req: ClientRequest) -> bool:
     if not params.isdisjoint(name.lower() for name in route.user_credential_params):
         return False
     # the proxy goes without the app's key, which it replaces by its own, without a login to
-    # the shared app on a request made on that app, and without Cloudflare's bot cookies
+    # the shared app on a request made on that app, and without cookies that carry no login
     left_out = {name.lower() for name in route.app_key_headers}
     if _ON_SHARED_APP.get():
         left_out.update(name.lower() for name in route.shared_app_login_headers)
-    if _holds_only_bot_cookies(req.headers):
+    if _holds_only_non_login_cookies(route, req.headers):
         left_out.add(hdrs.COOKIE.lower())
     if any(
         name in req.headers and name.lower() not in left_out
