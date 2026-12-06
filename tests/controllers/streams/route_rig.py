@@ -36,6 +36,7 @@ from music_assistant.controllers.streams import controller as controller_mod
 from music_assistant.controllers.streams.audio import StreamsAudio
 from music_assistant.controllers.streams.audio_buffer import AudioBuffer
 from music_assistant.controllers.streams.controller import StreamsController
+from music_assistant.controllers.streams.delivery import ItemDelivery
 from music_assistant.controllers.streams.file_stream import FileStream
 from music_assistant.controllers.streams.kept_streams import KeptStreamKey, KeptStreams
 from music_assistant.helpers.ffmpeg import check_ffmpeg_version, get_ffmpeg_stream
@@ -96,8 +97,8 @@ def real_streams_controller(mass: Any, audio: Any, stubs: Mapping[str, str]) -> 
     """
     Return a real streams controller, built without its set-up, that leaves some methods a mock.
 
-    Every other method is the real one, and an attribute the caller does not set raises
-    AttributeError.
+    Every other method is the real one, and so is its item delivery. An attribute the caller
+    does not set raises AttributeError.
 
     :param mass: The Music Assistant instance of the controller.
     :param audio: The audio side of the controller.
@@ -106,6 +107,7 @@ def real_streams_controller(mass: Any, audio: Any, stubs: Mapping[str, str]) -> 
     ctrl: Any = object.__new__(StreamsController)
     ctrl.mass = mass
     ctrl.audio = audio
+    ctrl._item_delivery = ItemDelivery(ctrl)
     for name in stubs:
         # the stub of a method that was renamed would leave the renamed one real, unnoticed
         assert hasattr(StreamsController, name), f"StreamsController has no {name}"
@@ -332,8 +334,6 @@ class SingleItemRig:
         ctrl._requested_item_ids.return_value = set()
         ctrl._release_abandoned_item_sources = AsyncMock()
         ctrl._file_streams = KeptStreams()
-        ctrl._delivery_choices = {}
-        ctrl._lossy_sources = {}
         ctrl.get_crossfade_mode.return_value = CrossfadeMode.DISABLED
         ctrl.mass.player_queues.get.return_value = self.queue_data.queue
         ctrl.mass.player_queues.queue_data.return_value = self.queue_data
@@ -599,7 +599,6 @@ class CrossfadeQueueRig:
         ctrl._requested_item_ids.return_value = set()
         ctrl._release_abandoned_item_sources = AsyncMock()
         ctrl._file_streams = KeptStreams()
-        ctrl._delivery_choices = {}
         ctrl.audio_processing = MagicMock()
         ctrl.get_crossfade_mode.return_value = crossfade_mode
 
@@ -893,9 +892,7 @@ def single_item_handler_stopping_early(
     audio = MagicMock()
     audio.select_pcm_format = _select_pcm_format
     audio.fade_into_pending = MagicMock(return_value=False)
-    controller = cast("Any", object.__new__(StreamsController))
-    controller.mass = mass
-    controller.audio = audio
+    controller = real_streams_controller(mass, audio, {})
     controller._open_item_streams = {}
     controller._ended_item_streams = {}
     controller._items_served_to_end = {}
@@ -978,9 +975,7 @@ def flow_handler_stopping_at_encode(
     )
     audio.get_player_output_plan = MagicMock(return_value=SimpleNamespace(filter_params=[]))
 
-    controller = cast("Any", object.__new__(StreamsController))
-    controller.mass = mass
-    controller.audio = audio
+    controller = real_streams_controller(mass, audio, {})
     controller.logger = MagicMock()
     controller._log_request = MagicMock()
     controller._update_audio_processing_context = MagicMock()
@@ -1103,12 +1098,10 @@ def native_handler_stopping_at_output_plan(
     audio.get_output_format = AsyncMock(return_value=output_format)
     audio.get_player_output_plan.side_effect = OutputPlanRequested
 
-    controller = cast("Any", object.__new__(StreamsController))
+    controller = real_streams_controller(mass, audio, {})
     controller._open_item_streams = {}
     controller._ended_item_streams = {}
     controller._flow_bytes_sent = {}
-    controller.mass = mass
-    controller.audio = audio
     controller.logger = MagicMock()
     controller._log_request = MagicMock()
     controller._update_audio_processing_context = MagicMock()

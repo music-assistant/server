@@ -79,8 +79,8 @@ def _make_speaker(
     queue = mass.player_queues.queue
     queue.crossfade_enabled = False
     queue.overlay_enabled = False
-    mass.streams._lossy_sources = {}
-    for name in ("resolve_stream_url", "_source_is_lossy"):
+    mass.streams._item_delivery._lossy_sources = {}
+    for name in ("resolve_stream_url",):
         setattr(mass.streams, name, MethodType(getattr(StreamsController, name), mass.streams))
     player._provider = MagicMock()
     player._provider.mass = mass
