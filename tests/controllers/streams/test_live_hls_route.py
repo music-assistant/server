@@ -289,7 +289,7 @@ async def test_a_track_without_a_length_to_declare_goes_out_as_an_event_stream(
     assert last.endswith("#EXTINF:2.000000,\n7.m4s\n#EXT-X-ENDLIST\n")
     assert rig.pacing == [(PacingProfile.BUFFERED, 12)]
     rig.ctrl._mark_served_to_end.assert_called_once_with(QUEUE_ID, SESSION_ID, ITEM_ID)
-    assert rig.ctrl._delivery_choice(QUEUE_ID, ITEM_ID) == Delivery.STREAM
+    assert rig.ctrl._item_delivery.delivery_choice(QUEUE_ID, ITEM_ID) == Delivery.STREAM
     # the player got the end: a request for the playlist after it is another play
     answered_body(await _fetch_item(rig, "index.m3u8"))
     assert rig.encodes == 2
@@ -637,7 +637,7 @@ async def test_a_bluesound_player_gets_a_track_as_hls_and_the_rest_as_a_stream()
         source_id=QUEUE_ID,
     )
 
-    assert not rig.ctrl._streams_as_hls(player, ContentType.FLAC)
+    assert not rig.ctrl._item_delivery.streams_as_hls(player, ContentType.FLAC)
     assert rig.ctrl.item_delivery(player, rig.rig.queue_item, ContentType.FLAC) == Delivery.HLS
     assert await rig.ctrl.resolve_stream_url(PLAYER_ID, track) == f"{item_url}/index.m3u8"
     player.flow_mode = True

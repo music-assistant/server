@@ -12,6 +12,7 @@ from music_assistant_models.enums import ContentType, MediaType
 from music_assistant_models.player import PlayerMedia
 
 from music_assistant.controllers.streams.controller import StreamsController
+from music_assistant.controllers.streams.delivery import ItemDelivery
 from tests.controllers.streams.route_rig import real_streams_controller
 
 QUEUE_ID = "q1"
@@ -133,6 +134,7 @@ def _url_controller() -> Any:
     controller._base_url = "http://mass:8097"
     controller._boundary_mix_owners = {}
     controller.mass = mass = MagicMock()
+    controller._item_delivery = ItemDelivery(controller)
     protocol = MagicMock()
     protocol.config.get_value.side_effect = lambda _key, default=None: default
     protocol.flow_mode = False

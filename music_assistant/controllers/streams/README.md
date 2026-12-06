@@ -65,6 +65,7 @@ A session is identified by an unguessable id that appears only in the stream URL
 controllers/streams/
   __init__.py          - Package init, exports StreamsController
   controller.py        - StreamsController: HTTP endpoints, public streaming API
+  delivery.py          - ItemDelivery: how a queue item goes out to a player (a file, an HLS stream with its length, or a stream without one) and in which codec, settled once per playback session
   audio.py             - StreamsAudio: audio processing, stream acquisition, DSP/filters
   source_length.py     - The length an item's audio goes by, and whether a finished stream delivered all of it
   audio_processing.py  - AudioProcessingManager: processing details (normalization, DSP, output quality) reported to clients
@@ -353,7 +354,7 @@ The traits are properties of a player's protocol (`PlayerProtocol`, `Delivery` a
 
 A player that is built around files (`PlayerProtocol.fetches_files`) wants the length of a track up front, and pauses, resumes and seeks by asking for a part of the file. For such a player `serve_queue_item_stream` serves a track as a WAV or an MP3 file: a `Content-Length`, `Accept-Ranges: bytes`, and a `206` for a `Range` request. A podcast episode and an audiobook are served the same way, and what is said of a track below holds for them. The flow stream, a radio station and a live source are never a file.
 
-`StreamsController.item_delivery` decides: an item goes out in the first way the player takes its codec in (`PlayerProtocol.deliveries_for`: the ways its playable formats name and only those, else a file for a player that fetches files, and a stream last) that the item can have, else as a stream without a length.
+`ItemDelivery.item_delivery` (`delivery.py`) decides: an item goes out in the first way the player takes its codec in (`PlayerProtocol.deliveries_for`: the ways its playable formats name and only those, else a file for a player that fetches files, and a stream last) that the item can have, else as a stream without a length.
 
 A file asks for a known duration, WAV or MP3 as output codec (the two whose size is known before the audio is encoded), normal playback speed, a source that can seek and no declared tail overlap, and no mix with its neighbours for a player that needs its files complete (see below). The fade-in of a resume gives way: an item that goes out as a file or an HLS stream plays without it, as the player reads it from many positions. Everything else keeps the stream without a length. So does:
 
