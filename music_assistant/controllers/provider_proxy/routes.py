@@ -139,6 +139,16 @@ ROUTES: Final[tuple[Route, ...]] = (
         user_credential_params=frozenset({"username"}),
         direct_spends_shared_key=False,
     ),
+    Route(
+        key="tidal",
+        hosts=frozenset({"openapi.tidal.com"}),
+        # the catalog, the same for every user of MA's own app in the country the request names;
+        # the account's collection (/v2/userCollection...) stays direct
+        path_prefixes=("/v2/albums", "/v2/artists", "/v2/searchResults", "/v2/tracks"),
+        shared_app_login_headers=frozenset({hdrs.AUTHORIZATION}),
+        # the direct call carries the user's login, but spends the quota of MA's own app
+        direct_spends_shared_key=True,
+    ),
 )
 
 # set while a provider sends requests on its shared app, see on_shared_app
