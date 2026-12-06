@@ -1393,94 +1393,25 @@ class StreamsController(CoreController):
             if request.method == "GET" and queue_item.media_type == MediaType.PODCAST_EPISODE:
                 await self._wait_for_source_length(request, player, queue_item)
 
-            standard_crossfade_duration = get_standard_crossfade_duration(self.mass)
-            crossfade_mode = self._select_item_crossfade_mode(queue, queue_item, player)
-            # the item before may have mixed (or be mixing) a fade into this one,
-            # which only the smart fade stream plays
-            fade_in_pending = self.audio.fade_into_pending(queue_id, queue_item.queue_item_id)
-            mix_mode = _item_mix_mode(crossfade_mode, fade_in_pending)
-
-            mix_overlay = overlay_mixed_in(queue, queue_item, flow_mode=False)
-            # pick output format based on the streamdetails and player capabilities
-            pcm_format = await self.audio.select_pcm_format(
-                player=player,
-                streamdetails=queue_item.streamdetails,
-                crossfade_enabled=mix_mode is not None,
-                overlay_active=mix_overlay,
-            )
-            output_format = await self.audio.get_output_format(
-                output_format_str=request.match_info["fmt"],
-                player=player,
-                content_sample_rate=pcm_format.sample_rate,
-                content_bit_depth=pcm_format.bit_depth,
-                media_type=queue_item.media_type,
-                source_bit_depth=bit_depth_of_source(queue_item.streamdetails),
-            )
-
-            # prepare request, add some DLNA/UPNP compatible headers
-            # icy-name is sanitized (all control chars, not just newlines) to avoid a
-            # "Potential header injection attack" ValueError by aiohttp
-            # see https://github.com/music-assistant/support/issues/4913
-            # and https://github.com/music-assistant/support/issues/5791
-            # use realtime DLNA flags for radio (sender-paced) since the source delivers slowly
-            dlna_features = (
-                DLNA_CONTENT_FEATURES_REALTIME
-                if queue_item.media_type != MediaType.TRACK
-                else DLNA_CONTENT_FEATURES
-            )
-            # a radio or live item carries its titles in the stream for a player that shows them
-            icy = (
-                self._icy_framing(request, lambda: queue_item, full=False)
-                if player.shows_stream_titles
-                and queue_item.media_type in (MediaType.RADIO, MediaType.AUDIO_SOURCE)
-                else None
-            )
-            headers = {
-                **DEFAULT_STREAM_HEADERS,
-                **(icy.headers if icy else {}),
-                "icy-name": sanitize_http_header_value(queue_item.name),
-                "contentFeatures.dlna.org": dlna_features,
-                "Content-Type": get_mime_type(output_format.output_format_str),
-            }
+            plan = await self._plan_item_stream(request, queue, queue_item, player)
 
             if hls_part is not None:
-                return await self._serve_hls(
-                    request,
-                    queue,
-                    queue_item,
-                    player,
-                    pcm_format,
-                    output_format,
-                    crossfade_mode,
-                    fade_in_pending,
-                    mix_overlay,
-                    standard_crossfade_duration,
-                )
+                return await self._serve_hls(request, queue, queue_item, player, plan)
             if self.serves_as_file(
                 player,
                 queue_item,
-                output_format.content_type,
-                requested_format=output_format,
+                plan.output_format.content_type,
+                requested_format=plan.output_format,
                 # a probe settles nothing: the source of the item may not be open yet
                 settles=request.method == "GET",
             ):
-                return await self._serve_file(
-                    request,
-                    queue,
-                    queue_item,
-                    player,
-                    pcm_format,
-                    output_format,
-                    headers,
-                    mix_mode,
-                    standard_crossfade_duration,
-                )
+                return await self._serve_file(request, queue, queue_item, player, plan)
 
-            resp = web.StreamResponse(status=200, reason="OK", headers=headers)
-            resp.content_type = get_mime_type(output_format.output_format_str)
+            resp = web.StreamResponse(status=200, reason="OK", headers=plan.headers)
+            resp.content_type = get_mime_type(plan.output_format.output_format_str)
             if player.requires_content_length:
                 # just set an insane high content length to make sure the player keeps playing
-                resp.content_length = calculate_content_length(output_format, 12 * 3600)
+                resp.content_length = calculate_content_length(plan.output_format, 12 * 3600)
 
             await resp.prepare(request)
 
@@ -1491,8 +1422,8 @@ class StreamsController(CoreController):
             self._update_audio_processing_context(
                 queue=queue,
                 queue_item=queue_item,
-                pcm_format=pcm_format,
-                overlay_enabled=mix_overlay,
+                pcm_format=plan.pcm_format,
+                overlay_enabled=plan.mix_overlay,
                 session_id=session_id,
             )
 
@@ -1505,10 +1436,10 @@ class StreamsController(CoreController):
                 queue,
                 queue_item,
                 player,
-                pcm_format,
-                crossfade_mode,
-                fade_in_pending,
-                mix_overlay,
+                plan.pcm_format,
+                plan.crossfade_mode,
+                plan.fade_in_pending,
+                plan.mix_overlay,
                 session_id,
                 player_id,
                 _player_connected,
@@ -1520,8 +1451,8 @@ class StreamsController(CoreController):
             # needed, encoding to lossy formats
             output_plan = self.audio.get_player_output_plan(
                 protocol_id=player.protocol_id,
-                input_format=pcm_format,
-                output_format=output_format,
+                input_format=plan.pcm_format,
+                output_format=plan.output_format,
                 shared_player_ids=player.group_members,
                 queue_id=queue_id,
                 session_id=session_id,
@@ -1536,19 +1467,19 @@ class StreamsController(CoreController):
             audio_bytes: AsyncGenerator[bytes]
             if (
                 queue_item.media_type == MediaType.AUDIO_SOURCE
-                and output_format.content_type == ContentType.WAV
+                and plan.output_format.content_type == ContentType.WAV
                 and not filter_params
-                and output_format.sample_rate == pcm_format.sample_rate
-                and output_format.bit_depth == pcm_format.bit_depth
-                and output_format.channels == pcm_format.channels
+                and plan.output_format.sample_rate == plan.pcm_format.sample_rate
+                and plan.output_format.bit_depth == plan.pcm_format.bit_depth
+                and plan.output_format.channels == plan.pcm_format.channels
             ):
-                audio_bytes = _wav_passthrough_stream(audio_input, output_format)
+                audio_bytes = _wav_passthrough_stream(audio_input, plan.output_format)
             else:
                 pacing = pacing_profile(queue_item.media_type, queue_item.streamdetails.is_realtime)
                 audio_bytes = get_ffmpeg_stream(
                     audio_input=audio_input,
-                    input_format=pcm_format,
-                    output_format=output_format,
+                    input_format=plan.pcm_format,
+                    output_format=plan.output_format,
                     filter_params=filter_params,
                     extra_input_args=output_pacing_args(pacing),
                 )
@@ -1576,7 +1507,7 @@ class StreamsController(CoreController):
                             )
                             break
                         try:
-                            for part in icy.frame(chunk) if icy else (chunk,):
+                            for part in plan.icy.frame(chunk) if plan.icy else (chunk,):
                                 await resp.write(part)
                             bytes_sent += len(chunk)
                             if not first_chunk_received:
@@ -2869,17 +2800,90 @@ class StreamsController(CoreController):
                         queue_item.queue_id, session_id, queue_item.queue_item_id
                     )
 
+    async def _plan_item_stream(
+        self,
+        request: web.Request,
+        queue: PlayerQueue,
+        queue_item: QueueItem,
+        player: PlayerProtocol,
+    ) -> _ItemStreamPlan:
+        """
+        Work out the formats, the mixing and the headers a queue item is streamed with.
+
+        :param request: The request of the player.
+        :param queue: The queue the item plays on.
+        :param queue_item: The queue item, with its stream details resolved.
+        :param player: The protocol that renders the stream for the player that fetches it.
+        """
+        assert queue_item.streamdetails is not None  # for type checking
+        queue_id = request.match_info["queue_id"]
+        standard_crossfade_duration = get_standard_crossfade_duration(self.mass)
+        crossfade_mode = self._select_item_crossfade_mode(queue, queue_item, player)
+        # the item before may have mixed (or be mixing) a fade into this one,
+        # which only the smart fade stream plays
+        fade_in_pending = self.audio.fade_into_pending(queue_id, queue_item.queue_item_id)
+        mix_mode = _item_mix_mode(crossfade_mode, fade_in_pending)
+
+        mix_overlay = overlay_mixed_in(queue, queue_item, flow_mode=False)
+        # pick output format based on the streamdetails and player capabilities
+        pcm_format = await self.audio.select_pcm_format(
+            player=player,
+            streamdetails=queue_item.streamdetails,
+            crossfade_enabled=mix_mode is not None,
+            overlay_active=mix_overlay,
+        )
+        output_format = await self.audio.get_output_format(
+            output_format_str=request.match_info["fmt"],
+            player=player,
+            content_sample_rate=pcm_format.sample_rate,
+            content_bit_depth=pcm_format.bit_depth,
+            media_type=queue_item.media_type,
+            source_bit_depth=bit_depth_of_source(queue_item.streamdetails),
+        )
+
+        # add some DLNA/UPNP compatible headers
+        # icy-name is sanitized (all control chars, not just newlines) to avoid a
+        # "Potential header injection attack" ValueError by aiohttp
+        # see https://github.com/music-assistant/support/issues/4913
+        # and https://github.com/music-assistant/support/issues/5791
+        # use realtime DLNA flags for radio (sender-paced) since the source delivers slowly
+        dlna_features = (
+            DLNA_CONTENT_FEATURES_REALTIME
+            if queue_item.media_type != MediaType.TRACK
+            else DLNA_CONTENT_FEATURES
+        )
+        # a radio or live item carries its titles in the stream for a player that shows them
+        icy = (
+            self._icy_framing(request, lambda: queue_item, full=False)
+            if player.shows_stream_titles
+            and queue_item.media_type in (MediaType.RADIO, MediaType.AUDIO_SOURCE)
+            else None
+        )
+        headers = {
+            **DEFAULT_STREAM_HEADERS,
+            **(icy.headers if icy else {}),
+            "icy-name": sanitize_http_header_value(queue_item.name),
+            "contentFeatures.dlna.org": dlna_features,
+            "Content-Type": get_mime_type(output_format.output_format_str),
+        }
+        return _ItemStreamPlan(
+            standard_crossfade_duration=standard_crossfade_duration,
+            crossfade_mode=crossfade_mode,
+            fade_in_pending=fade_in_pending,
+            mix_overlay=mix_overlay,
+            pcm_format=pcm_format,
+            output_format=output_format,
+            headers=headers,
+            icy=icy,
+        )
+
     async def _serve_file(
         self,
         request: web.Request,
         queue: PlayerQueue,
         queue_item: QueueItem,
         player: PlayerProtocol,
-        pcm_format: AudioFormat,
-        output_format: AudioFormat,
-        headers: dict[str, str],
-        mix_mode: CrossfadeMode | None,
-        standard_crossfade_duration: int,
+        plan: _ItemStreamPlan,
     ) -> web.StreamResponse:
         """
         Answer a request for a queue item that is served as a file.
@@ -2888,13 +2892,8 @@ class StreamsController(CoreController):
         :param queue: The queue the item plays on.
         :param queue_item: The queue item, with its stream details resolved.
         :param player: The protocol that renders the file for the player that fetches it.
-        :param pcm_format: PCM format a new file reads its audio in.
-        :param output_format: Format of a new file.
-        :param headers: The headers of a stream response for this item.
-        :param mix_mode: How the stream of a new file mixes its end into the next item, or
-            None for a stream that is only the track; DISABLED only plays the fade the
-            item before mixed into this one.
-        :param standard_crossfade_duration: Configured standard crossfade duration.
+        :param plan: The formats and the mixing of a new file, and the headers of a stream
+            response for this item.
         """
         assert queue_item.streamdetails is not None
         session_id = request.match_info["session_id"]
@@ -2902,7 +2901,7 @@ class StreamsController(CoreController):
         url_player_id = request.match_info["player_id"]
         key = _file_key(request, queue_item)
         file = self._file_streams.get(url_player_id, key)
-        if file is not None and file.output_format.content_type != output_format.content_type:
+        if file is not None and file.output_format.content_type != plan.output_format.content_type:
             # a url names the codec of its file: the item was fetched in another one before,
             # by a url that was made for another item at its position or before it was loaded
             file.close()
@@ -2913,13 +2912,13 @@ class StreamsController(CoreController):
                 request,
                 queue_item,
                 player,
-                pcm_format,
-                output_format,
-                mix_mode,
-                standard_crossfade_duration,
+                plan.pcm_format,
+                plan.output_format,
+                plan.mix_mode,
+                plan.standard_crossfade_duration,
             )
             profile = pacing_profile(queue_item.media_type, queue_item.streamdetails.is_realtime)
-            file = FileStream(pcm_format, output_format, frames, FILE_HEAD_START[profile])
+            file = FileStream(plan.pcm_format, plan.output_format, frames, FILE_HEAD_START[profile])
             file.mix = mix
             self._file_streams.add(url_player_id, key, file)
         if file.mix is not None and (max_size := file.mix.max_size) is not None:
@@ -2927,7 +2926,7 @@ class StreamsController(CoreController):
             file.end_at(file.offset_of(max_size))
 
         headers = {
-            **headers,
+            **plan.headers,
             "Accept-Ranges": "bytes",
             "contentFeatures.dlna.org": DLNA_CONTENT_FEATURES_FILE,
         }
@@ -3246,12 +3245,7 @@ class StreamsController(CoreController):
         queue: PlayerQueue,
         queue_item: QueueItem,
         player: PlayerProtocol,
-        pcm_format: AudioFormat,
-        output_format: AudioFormat,
-        crossfade_mode: CrossfadeMode,
-        fade_in_pending: bool,
-        mix_overlay: bool,
-        standard_crossfade_duration: int,
+        plan: _ItemStreamPlan,
     ) -> web.StreamResponse:
         """
         Answer a request for the playlist, the init segment or a segment of an HLS stream.
@@ -3263,36 +3257,21 @@ class StreamsController(CoreController):
         :param queue: The queue the item plays on.
         :param queue_item: The queue item, with its stream details resolved.
         :param player: The protocol that renders the stream for the player that fetches it.
-        :param pcm_format: PCM format a new HLS stream reads its audio in.
-        :param output_format: Format of a new HLS stream.
-        :param crossfade_mode: How a new HLS stream mixes its end into the next item.
-        :param fade_in_pending: Whether the item before mixed a fade into this one.
-        :param mix_overlay: Whether an overlay is mixed into a new live HLS stream.
-        :param standard_crossfade_duration: Configured standard crossfade duration.
+        :param plan: The formats and the mixing of a new HLS stream.
         """
         assert queue_item.streamdetails is not None
-        if output_format.content_type not in HLS_CODECS:
+        if plan.output_format.content_type not in HLS_CODECS:
             # a url that names a queue position is answered with what the queue holds there
             raise web.HTTPNotFound(reason=f"{queue_item.name} can not be served as HLS")
         delivery = self.item_delivery(
             player,
             queue_item,
-            output_format.content_type,
-            requested_format=output_format,
+            plan.output_format.content_type,
+            requested_format=plan.output_format,
             settles=request.method == "GET",
         )
         if delivery != Delivery.HLS:
-            return await self._serve_live_item(
-                request,
-                queue,
-                queue_item,
-                player,
-                pcm_format,
-                output_format,
-                crossfade_mode,
-                fade_in_pending,
-                mix_overlay,
-            )
+            return await self._serve_live_item(request, queue, queue_item, player, plan)
         # kept under the id the url names: the protocol that renders it can change in between
         url_player_id = request.match_info["player_id"]
         key = _file_key(request, queue_item)
@@ -3301,15 +3280,15 @@ class StreamsController(CoreController):
                 request,
                 queue_item,
                 player,
-                pcm_format,
-                output_format,
-                _item_mix_mode(crossfade_mode, fade_in_pending),
-                standard_crossfade_duration,
+                plan.pcm_format,
+                plan.output_format,
+                plan.mix_mode,
+                plan.standard_crossfade_duration,
             )
             profile = pacing_profile(queue_item.media_type, queue_item.streamdetails.is_realtime)
             hls = HlsStream(
-                pcm_format,
-                output_format,
+                plan.pcm_format,
+                plan.output_format,
                 frames,
                 FILE_HEAD_START[profile],
                 lambda: _source_read_out(queue_item, mix),
@@ -3448,11 +3427,7 @@ class StreamsController(CoreController):
         queue: PlayerQueue,
         queue_item: QueueItem,
         player: PlayerProtocol,
-        pcm_format: AudioFormat,
-        output_format: AudioFormat,
-        crossfade_mode: CrossfadeMode,
-        fade_in_pending: bool,
-        mix_overlay: bool,
+        plan: _ItemStreamPlan,
     ) -> web.StreamResponse:
         """
         Answer a request for a part of the live HLS stream of a queue item.
@@ -3465,11 +3440,7 @@ class StreamsController(CoreController):
         :param queue: The queue the item plays on.
         :param queue_item: The queue item, with its stream details resolved.
         :param player: The protocol that renders the stream for the player that fetches it.
-        :param pcm_format: PCM format a new stream reads its audio in.
-        :param output_format: Format of a new stream.
-        :param crossfade_mode: How a new stream mixes its end into the next item.
-        :param fade_in_pending: Whether the item before mixed a fade into this one.
-        :param mix_overlay: Whether an overlay is mixed into a new stream.
+        :param plan: The formats and the mixing of a new stream.
         """
         assert queue_item.streamdetails is not None
         # kept under the id the url names: the protocol that renders it can change in between
@@ -3484,7 +3455,7 @@ class StreamsController(CoreController):
             queue_data = self.mass.player_queues.queue_data(queue.queue_id)
             profile = pacing_profile(queue_item.media_type, queue_item.streamdetails.is_realtime)
             live = LiveHlsStream(
-                output_format.sample_rate,
+                plan.output_format.sample_rate,
                 STREAM_HEAD_START[profile],
                 lambda: queue_data.session_id == session_id,
                 self.logger,
@@ -3494,18 +3465,18 @@ class StreamsController(CoreController):
             self._update_audio_processing_context(
                 queue=queue,
                 queue_item=queue_item,
-                pcm_format=pcm_format,
-                overlay_enabled=mix_overlay,
+                pcm_format=plan.pcm_format,
+                overlay_enabled=plan.mix_overlay,
                 session_id=session_id,
             )
             audio_input = self._item_audio_input(
                 queue,
                 queue_item,
                 player,
-                pcm_format,
-                crossfade_mode,
-                fade_in_pending,
-                mix_overlay,
+                plan.pcm_format,
+                plan.crossfade_mode,
+                plan.fade_in_pending,
+                plan.mix_overlay,
                 session_id,
                 url_player_id,
                 live.wanted,
@@ -3517,9 +3488,9 @@ class StreamsController(CoreController):
                     queue_item,
                     player,
                     audio_input,
-                    pcm_format,
-                    output_format,
-                    fade_in_pending,
+                    plan.pcm_format,
+                    plan.output_format,
+                    plan.fade_in_pending,
                     session_id,
                     url_player_id,
                 )
@@ -4988,6 +4959,29 @@ class _IcyFraming:
                     self._audio_analysis, self._current_item(), full=self._full
                 )
                 self._bytes_until_meta = self._interval
+
+
+@dataclass(frozen=True, slots=True)
+class _ItemStreamPlan:
+    """How a request for a single queue item stream is answered, once its details are known."""
+
+    standard_crossfade_duration: int
+    # how the stream mixes its end into the next item
+    crossfade_mode: CrossfadeMode
+    # whether the item before mixed (or is mixing) a fade into this one
+    fade_in_pending: bool
+    # whether the audio overlay of the queue is mixed into the stream
+    mix_overlay: bool
+    pcm_format: AudioFormat
+    output_format: AudioFormat
+    headers: dict[str, str]
+    # frames the titles into the stream, for a radio or live item on a player that shows them
+    icy: _IcyFraming | None
+
+    @property
+    def mix_mode(self) -> CrossfadeMode | None:
+        """Return the mode the stream is mixed with its neighbours in (see `_item_mix_mode`)."""
+        return _item_mix_mode(self.crossfade_mode, self.fade_in_pending)
 
 
 def _icy_metadata_block(

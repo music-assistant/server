@@ -4,12 +4,12 @@ from __future__ import annotations
 
 import asyncio
 from typing import TYPE_CHECKING, Any
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import ANY, AsyncMock, MagicMock, patch
 
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import make_mocked_request
-from music_assistant_models.enums import ContentType, MediaType
+from music_assistant_models.enums import ContentType, CrossfadeMode, MediaType, PlayerFeature
 from music_assistant_models.player import PlayerMedia
 
 from music_assistant.controllers.streams.constants import PacingProfile
@@ -587,3 +587,51 @@ async def test_a_bluesound_player_gets_a_track_as_hls_and_the_rest_as_a_stream()
     )
     rig.rig.queue_item.media_item = MagicMock(media_type=MediaType.RADIO)
     assert await rig.ctrl.resolve_stream_url(PLAYER_ID, radio) == item_url
+
+
+@pytest.mark.parametrize(
+    ("crossfade", "fade_into_it_pending", "mode"),
+    [(False, True, CrossfadeMode.DISABLED), (True, False, CrossfadeMode.STANDARD_CROSSFADE)],
+    ids=["fade_into_it_pending", "crossfade"],
+)
+async def test_a_track_as_a_live_stream_is_mixed_as_its_queue_asks(
+    live_rig: _LiveRig, crossfade: bool, fade_into_it_pending: bool, mode: CrossfadeMode
+) -> None:
+    """The live stream of a track plays the fade into it, or mixes its end into the next track."""
+    rig = live_rig
+    streamdetails = rig.rig.queue_item.streamdetails
+    assert streamdetails is not None
+    streamdetails.allow_seek = False
+    if crossfade:
+        rig.rig.player.supported_features = {PlayerFeature.GAPLESS_PLAYBACK}
+        rig.ctrl.get_crossfade_mode.return_value = CrossfadeMode.STANDARD_CROSSFADE
+    rig.ctrl.audio.fade_into_pending.return_value = fade_into_it_pending
+    mixed_stream = rig.ctrl.audio.get_queue_item_stream_with_smartfade
+    mixed_stream.side_effect = rig._item_stream
+
+    answered_body(await _fetch_item(rig, "index.m3u8"))
+    await _played(rig, _fetch_item, 1)
+
+    assert mixed_stream.call_args.kwargs["crossfade_mode"] == mode
+    rig.ctrl.audio.get_queue_item_stream.assert_not_called()
+    rig.ctrl.mass.player_queues.track_loaded_in_buffer.assert_called_once_with(
+        QUEUE_ID, ITEM_ID, faded_in=fade_into_it_pending
+    )
+
+
+async def test_a_radio_station_as_a_live_stream_goes_out_mixed_with_the_overlay(
+    live_rig: _LiveRig,
+) -> None:
+    """The overlay of the queue rides on the live stream of a station, and its details say so."""
+    rig = live_rig
+    rig.rig.queue_item.media_item = MagicMock(media_type=MediaType.RADIO)
+    rig.rig.queue_data.queue.overlay_enabled = True
+    overlay_mix = rig.ctrl.audio.get_overlay_mixed_stream
+    overlay_mix.side_effect = lambda _queue, audio, _pcm_format: audio
+
+    answered_body(await _fetch_item(rig, "index.m3u8"))
+    await _played(rig, _fetch_item, 1)
+
+    overlay_mix.assert_called_once_with(rig.rig.queue_data.queue, ANY, PCM_16)
+    context = rig.ctrl._update_audio_processing_context.call_args.kwargs
+    assert context["overlay_enabled"] is True
