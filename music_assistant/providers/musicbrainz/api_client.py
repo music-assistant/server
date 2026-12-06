@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+import functools
 import logging
+import re
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Final
 
+from music_assistant_models.enums import MediaType
 from music_assistant_models.errors import RateLimited, ResourceTemporarilyUnavailable
 
 from music_assistant.constants import MASS_USER_AGENT
@@ -21,14 +24,29 @@ from music_assistant.helpers.throttle_retry import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, Collection, Mapping
-
-    from music_assistant_models.enums import MediaType
+    from collections.abc import AsyncGenerator, Awaitable, Callable, Collection, Coroutine, Mapping
 
     from music_assistant.controllers.provider_proxy.aggregate import AggregateEvidence
     from music_assistant.mass import MusicAssistant
 
 MB_BASE_URL = "https://musicbrainz-mirror.music-assistant.io/ws/2"
+
+# by request key, the lookups of an item's evidence the provider proxy's aggregate of each
+# kind holds: the URL lookups, an album's barcode search and the first page of its release
+# group's releases, and a track's ISRC lookup
+_AGGREGATE_LOOKUPS: Final[dict[MediaType, re.Pattern[str]]] = {
+    MediaType.ARTIST: re.compile(r"url\?inc=artist-rels&resource=.+"),
+    MediaType.ALBUM: re.compile(
+        r"url\?inc=release-rels&resource=.+|release\?limit=[^&]+&query=barcode:.+"
+        r"|release\?inc=[^&]+&limit=[^&]+&release-group=[^&]+"
+    ),
+    MediaType.TRACK: re.compile(r"url\?inc=recording-rels&resource=.+|isrc/[^/?]+\?inc=[^&]+"),
+}
+_AGGREGATE_ENTITIES: Final = {
+    MediaType.ARTIST: "artist",
+    MediaType.ALBUM: "release",
+    MediaType.TRACK: "recording",
+}
 
 
 class AggregateMissError(Exception):
@@ -60,6 +78,28 @@ _AGGREGATE_SCOPE: ContextVar[_AggregateScope | None] = ContextVar(
 )
 
 
+def _retry_shared_aggregate_miss[**P, R](
+    func: Callable[P, Awaitable[R]],
+) -> Callable[P, Coroutine[Any, Any, R]]:
+    """
+    Call once more when AggregateMissError reaches a call outside an aggregate-only scope.
+
+    Concurrent calls for one request share the fetch of the first call, made in that call's
+    scope, so an aggregate-only one hands its AggregateMissError to every call that joined.
+    """
+
+    @functools.wraps(func)
+    async def wrapper(*args: P.args, **kwargs: P.kwargs) -> R:
+        try:
+            return await func(*args, **kwargs)
+        except AggregateMissError:
+            if (scope := _AGGREGATE_SCOPE.get()) is not None and scope.aggregate_only:
+                raise
+            return await func(*args, **kwargs)
+
+    return wrapper
+
+
 class MusicBrainzAPIClient:
     """Thin HTTP client for the MusicBrainz API."""
 
@@ -71,6 +111,7 @@ class MusicBrainzAPIClient:
         self.mass = mass
         self.logger = logging.getLogger(__name__)
 
+    @_retry_shared_aggregate_miss
     @use_cache(86400 * 30)  # Cache for 30 days
     async def get_data(self, /, endpoint: str, **kwargs: str) -> Any:
         """
@@ -83,6 +124,7 @@ class MusicBrainzAPIClient:
         """
         return await self._fetch(endpoint, kwargs)
 
+    @_retry_shared_aggregate_miss
     @use_cache(86400)  # a URL not linked to exactly one entity is asked again after a day
     async def get_url_data(self, /, resource: str, inc: str) -> Any:
         """
@@ -107,6 +149,7 @@ class MusicBrainzAPIClient:
             await self.mass.cache.delete(settled_key, provider=self.domain)
         return data
 
+    @_retry_shared_aggregate_miss
     @use_cache(86400 * 7)  # Cache for 7 days
     async def get_browse_data(self, /, endpoint: str, **kwargs: str) -> Any:
         """
@@ -130,8 +173,9 @@ class MusicBrainzAPIClient:
         """
         Answer the requests within the block from the provider proxy's aggregate of one item.
 
-        The proxy is asked once, on the first request within the block that MA's own cache
-        does not answer. A request the aggregate does not answer goes to MusicBrainz as usual.
+        The proxy is asked once, on the first lookup of the item's evidence or of its own
+        MusicBrainz id within the block that MA's own cache does not answer. A request the
+        aggregate does not answer goes to MusicBrainz as usual.
         A block within a block for the same item shares its aggregate.
 
         :param kind: ARTIST, ALBUM or TRACK.
@@ -187,20 +231,21 @@ class MusicBrainzAPIClient:
         """
         if (scope := _AGGREGATE_SCOPE.get()) is None:
             return await self._throttled_request(endpoint, **params)
-        responses = await self._aggregate_responses(scope.session)
         key = request_key(endpoint, params)
-        if responses is not None and key in responses:
-            return responses[key]
+        if (session := scope.session) is not None:
+            responses = (
+                await self._aggregate_responses(session)
+                if _asks_for_aggregate(session, key)
+                else session.responses
+            )
+            if responses is not None and key in responses:
+                return responses[key]
         if scope.aggregate_only:
             raise AggregateMissError(key)
         return await self._throttled_request(endpoint, **params)
 
-    async def _aggregate_responses(
-        self, session: _AggregateSession | None
-    ) -> Mapping[str, Any] | None:
+    async def _aggregate_responses(self, session: _AggregateSession) -> Mapping[str, Any] | None:
         """Return the mirror's answers the aggregate holds, asking the proxy on first use."""
-        if session is None:
-            return None
         async with session.lock:
             if not session.asked:
                 session.asked = True
@@ -264,3 +309,23 @@ def url_relation_ids(url_data: Any, entity: str) -> set[str]:
         for relation in url_data.get("relations", [])
         if not relation.get("ended") and (target := relation.get(entity)) and target.get("id")
     }
+
+
+def _asks_for_aggregate(session: _AggregateSession, key: str) -> bool:
+    """
+    Return whether a request MA's own cache does not answer asks for the aggregate.
+
+    Only a lookup of the item's evidence or the details of its own MusicBrainz id do. The
+    aggregate also holds the details of what those lookups find, but MA only asks for those
+    after the lookups, which then asked for the aggregate unless MA's own cache held them.
+
+    :param session: The aggregate of the active scope.
+    :param key: The request key.
+    """
+    if (lookups := _AGGREGATE_LOOKUPS.get(session.kind)) is None:
+        return False
+    if lookups.fullmatch(key):
+        return True
+    if not (mbid := session.evidence.mbid):
+        return False
+    return key.lower().startswith(f"{_AGGREGATE_ENTITIES[session.kind]}/{mbid.lower()}?")

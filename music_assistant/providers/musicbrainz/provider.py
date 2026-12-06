@@ -307,9 +307,10 @@ class MusicbrainzProvider(MetadataProvider):
         """
         Answer the MusicBrainz requests within the block from the provider proxy's aggregate.
 
-        The aggregate is asked for once, on the first request MA's own cache does not answer,
-        and is shared by a block within it for the same item. While the provider proxy is
-        switched off, requests go to MusicBrainz as usual.
+        The aggregate is asked for once, on the first lookup of the item's evidence or of its
+        own MusicBrainz id that MA's own cache does not answer, and is shared by a block within
+        it for the same item. While the provider proxy is switched off, requests go to
+        MusicBrainz as usual.
 
         :param kind: ARTIST, ALBUM or TRACK.
         :param evidence: The item's identifiers, see :meth:`aggregate_evidence`.

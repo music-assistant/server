@@ -21,6 +21,7 @@ from music_assistant_models.media_items import (
 )
 
 from music_assistant.controllers.provider_proxy.aggregate import (
+    AggregateAnswer,
     AggregateEvidence,
     aggregate_query,
     parse_aggregate_answer,
@@ -50,6 +51,8 @@ RELEASE_GROUP_KEY = (
     "release?inc=url-rels+media+release-groups&limit=100"
     "&release-group=1e5b7c9d-2f4a-4c6e-8a0b-3d5f7a9c1e03"
 )
+ARTIST_KEY = f"artist/{ARTIST_ID}?inc=aliases+tags+genres+url-rels"
+RECORDING_KEY = f"recording/{RECORDING_ID}?inc=artists+releases+isrcs+url-rels+genres"
 STREAMING_DOMAINS = ("spotify", "deezer", "tidal", "apple_music", "ytmusic", "qobuz")
 
 
@@ -176,6 +179,10 @@ class Rig:
     def mirror_keys(self) -> list[str]:
         """Return the keys of the requests the mirror received."""
         return [request_key(call.args[0], call.kwargs) for call in self.mirror.await_args_list]
+
+    def response(self, name: str, key: str) -> Any:
+        """Return the mirror's answer to a request in the aggregate of a fixture."""
+        return _fixture(name)["answer"]["musicbrainz"]["responses"][key]["body"]
 
     @staticmethod
     async def _unexpected_request(endpoint: str, **params: str) -> Any:
@@ -390,6 +397,137 @@ async def test_a_scope_for_another_item_asks_for_its_own(rig: Rig) -> None:
         ):
             await rig.client.get_data(RELEASE_GROUP_KEY)
     assert rig.proxy.aggregate.await_count == 2
+
+
+@pytest.mark.parametrize(
+    ("kind", "evidence", "key", "asks"),
+    [
+        # the lookups of the item's evidence and the details of its own id
+        (MediaType.ARTIST, AggregateEvidence(mbid=ARTIST_ID), ARTIST_KEY, True),
+        (
+            MediaType.ARTIST,
+            AggregateEvidence(urls=("https://www.deezer.com/artist/1",)),
+            "url?inc=artist-rels&resource=https://www.deezer.com/artist/1",
+            True,
+        ),
+        (MediaType.ALBUM, AggregateEvidence(mbid=RELEASE_ID), RELEASE_KEY, True),
+        (
+            MediaType.ALBUM,
+            AggregateEvidence(barcodes=("00602547924094",)),
+            "release?limit=100&query=barcode:00602547924094 OR barcode:602547924094",
+            True,
+        ),
+        (MediaType.ALBUM, AggregateEvidence(mbid=RELEASE_ID), RELEASE_GROUP_KEY, True),
+        (MediaType.TRACK, AggregateEvidence(mbid=RECORDING_ID), RECORDING_KEY, True),
+        (
+            MediaType.TRACK,
+            AggregateEvidence(isrcs=("GBAYE1900001",)),
+            "isrc/GBAYE1900001?inc=isrcs+artist-credits+url-rels",
+            True,
+        ),
+        # an artist found through a reference item, and that item's own details
+        (MediaType.ARTIST, AggregateEvidence(), ARTIST_KEY, False),
+        (MediaType.ARTIST, AggregateEvidence(), RELEASE_KEY, False),
+        # a group's edition, a later page of the group and a name search
+        (MediaType.ALBUM, AggregateEvidence(mbid=DIGITAL_EDITION_ID), RELEASE_KEY, False),
+        (
+            MediaType.ALBUM,
+            AggregateEvidence(mbid=RELEASE_ID),
+            "release?inc=url-rels+media+release-groups&limit=100&offset=100"
+            "&release-group=1e5b7c9d-2f4a-4c6e-8a0b-3d5f7a9c1e03",
+            False,
+        ),
+        (
+            MediaType.ALBUM,
+            AggregateEvidence(mbid=RELEASE_ID),
+            'release?limit=100&query=release:"Synthetic Songs" AND artist:"Synthetic Queen"',
+            False,
+        ),
+        # a recording past the ISRC's first two, and a lookup of another kind
+        (MediaType.TRACK, AggregateEvidence(isrcs=("GBAYE1900001",)), RECORDING_KEY, False),
+        (
+            MediaType.TRACK,
+            AggregateEvidence(mbid=RECORDING_ID),
+            "url?inc=release-rels&resource=https://www.deezer.com/album/1",
+            False,
+        ),
+    ],
+)
+async def test_only_a_request_the_aggregate_is_built_from_asks_for_it(
+    rig: Rig, kind: MediaType, evidence: AggregateEvidence, key: str, asks: bool
+) -> None:
+    """A lookup of the item's evidence or of its own id asks; any other request goes direct."""
+    rig.mirror.side_effect = None
+    rig.mirror.return_value = {}
+    async with rig.client.aggregate_scope(kind, evidence):
+        await rig.client.get_data(key)
+    assert rig.proxy.aggregate.await_count == int(asks)
+    assert rig.mirror_keys() == [key]
+
+
+async def test_a_later_identification_step_does_not_ask_again(rig: Rig) -> None:
+    """Once its URL found nothing, an artist found through a reference album asks no more."""
+    url_key = "url?inc=artist-rels&resource=https://open.spotify.com/artist/1dfeR4HaWDbWqFHLkxsg1d"
+    rig.proxy.aggregate.return_value = AggregateAnswer(
+        kind=MediaType.ARTIST,
+        complete=True,
+        mbid=None,
+        via=None,
+        responses={url_key: None},
+        services={},
+    )
+    _, artist = ITEMS["artist-by-url.json"]
+    assert isinstance(artist, Artist)
+    assert await rig.provider.identify_artist(artist, [], []) is None
+    await rig.stored()
+
+    rig.mirror_answers(
+        {
+            RELEASE_KEY: rig.response("album-release-group.json", RELEASE_KEY),
+            ARTIST_KEY: rig.response("artist-by-url.json", ARTIST_KEY),
+        }
+    )
+    ref_album = _album(musicbrainz_albumid=RELEASE_ID)
+    identified = await rig.provider.identify_artist(artist, [ref_album], [])
+
+    assert identified is not None
+    assert identified.artist.id == ARTIST_ID
+    rig.proxy.aggregate.assert_awaited_once()
+    assert rig.mirror_keys() == [RELEASE_KEY, ARTIST_KEY]
+
+
+async def test_a_call_joining_an_aggregate_only_fetch_asks_again(rig: Rig) -> None:
+    """A normal call that shares the fetch of an aggregate-only call still gets its answer."""
+    proxy_asked, proxy_answers = asyncio.Event(), asyncio.Event()
+
+    async def _slow_aggregate(*_args: Any) -> None:
+        proxy_asked.set()
+        await proxy_answers.wait()
+
+    rig.proxy.aggregate.side_effect = _slow_aggregate
+    body = rig.response("album-release-group.json", RELEASE_KEY)
+    rig.mirror_answers({RELEASE_KEY: body})
+
+    async def _aggregate_only_call() -> Any:
+        async with rig.client.aggregate_scope(
+            MediaType.ALBUM, AggregateEvidence(mbid=RELEASE_ID), aggregate_only=True
+        ):
+            return await rig.client.get_data(RELEASE_KEY)
+
+    # every call misses MA's own cache at once, so the normal call joins the running fetch
+    with patch.object(
+        rig.mass.cache, "get_with_freshness", AsyncMock(return_value=(None, False, False))
+    ):
+        leader = asyncio.create_task(_aggregate_only_call())
+        await proxy_asked.wait()
+        joined = asyncio.create_task(rig.client.get_data(RELEASE_KEY))
+        for _ in range(5):
+            await asyncio.sleep(0)
+        proxy_answers.set()
+        with pytest.raises(AggregateMissError):
+            await leader
+        assert await joined == body
+    assert rig.mirror_keys() == [RELEASE_KEY]
 
 
 # the switch

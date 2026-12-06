@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Final
 
 from music_assistant_models.enums import MediaType
+from yarl import URL
 
 if TYPE_CHECKING:
     from collections.abc import Collection
@@ -140,7 +141,14 @@ def parse_aggregate_answer(kind: MediaType, data: Any) -> AggregateAnswer:
 
 def _is_lookup_url(url: str) -> bool:
     """Return whether a URL is one the proxy looks up."""
-    return url.startswith(("http://", "https://")) and len(url) <= MAX_URL_LENGTH
+    # the proxy counts the length in UTF-16 code units, as JavaScript does
+    if len(url.encode("utf-16-le")) // 2 > MAX_URL_LENGTH:
+        return False
+    try:
+        parsed = URL(url)
+    except ValueError:
+        return False
+    return parsed.absolute and parsed.scheme in ("http", "https") and bool(parsed.host)
 
 
 def _parse_responses(responses: Any) -> dict[str, Any]:

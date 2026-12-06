@@ -15,6 +15,7 @@ from dataclasses import replace
 from typing import TYPE_CHECKING, cast
 from weakref import WeakValueDictionary
 
+import aiohttp
 from music_assistant_models.enums import ContentType, MediaType, ProviderType
 from music_assistant_models.errors import (
     AudioError,
@@ -44,7 +45,7 @@ from music_assistant.controllers.streams.stream_sources import (
 )
 from music_assistant.helpers.compare import compare_track
 from music_assistant.helpers.throttle_retry import RequestPriority, request_priority
-from music_assistant.models.music_provider import MusicProvider
+from music_assistant.models.music_provider import PROVIDER_FETCH_ERRORS, MusicProvider
 from music_assistant.providers.musicbrainz.provider import relation_urls
 
 if TYPE_CHECKING:
@@ -619,7 +620,7 @@ class SourceSelection:
             return {}
         try:
             recording = await musicbrainz.resolve_recording(track, aggregate_only=True)
-        except Exception as err:  # noqa: BLE001 - MusicBrainz trouble only costs the shortcut
+        except (MusicAssistantError, aiohttp.ClientError, TimeoutError) as err:
             self.logger.debug("Track %s not linked through MusicBrainz: %s", track.name, err)
             return {}
         if recording is None:
@@ -651,7 +652,7 @@ class SourceSelection:
             provider_track = await self.mass.music.tracks.get_provider_item(
                 item_id, provider.instance_id, allow_fallback=False, strict_provider_instance=True
             )
-        except Exception as err:  # noqa: BLE001 - the search still runs on the provider
+        except PROVIDER_FETCH_ERRORS as err:
             self.logger.debug(
                 "Linked track %s on %s not fetched: %s", track.name, provider.name, err
             )

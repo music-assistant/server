@@ -8,20 +8,22 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 from urllib.parse import parse_qsl, urlsplit
 
+import aiohttp
 import pytest
 from music_assistant_models.enums import MediaType
 
 from music_assistant.controllers.cache import BYPASS_CACHE
 from music_assistant.controllers.provider_proxy import ProviderProxyController
+from music_assistant.controllers.provider_proxy import controller as controller_module
 from music_assistant.controllers.provider_proxy.aggregate import (
     AggregateEvidence,
     ServiceLink,
     aggregate_query,
 )
-from music_assistant.controllers.provider_proxy.constants import PROXY_URL_ENV
+from music_assistant.controllers.provider_proxy.constants import AGGREGATE_TIMEOUT, PROXY_URL_ENV
 from music_assistant.helpers.throttle_retry import RequestPriority, request_priority
 
-from .conftest import BUDGET_429, Answer
+from .conftest import BUDGET_429, PROXIED_BODY, Answer
 
 if TYPE_CHECKING:
     from music_assistant.mass import MusicAssistant
@@ -90,6 +92,25 @@ def test_query_holds_at_most_three_values_and_only_those_of_its_kind() -> None:
     assert aggregate_query(MediaType.ARTIST, evidence, ()) == [
         ("url", f"https://www.deezer.com/artist/{index}") for index in range(3)
     ]
+
+
+@pytest.mark.parametrize(
+    ("url", "kept"),
+    [
+        pytest.param("https://www.deezer.com/album/" + "1" * 483, True, id="512 characters"),
+        # 271 characters, but 513 UTF-16 code units, which is what the proxy counts
+        pytest.param(
+            "https://www.deezer.com/album/" + "\U0001f600" * 242, False, id="513 code units"
+        ),
+        pytest.param("https://www.deezer.com:99999/album/1", False, id="invalid port"),
+        pytest.param("https://", False, id="no host"),
+        pytest.param("https:/www.deezer.com/album/1", False, id="not absolute"),
+    ],
+)
+def test_query_drops_a_url_the_proxy_refuses(url: str, kept: bool) -> None:
+    """A URL longer than the proxy counts, or one it cannot parse, is left out."""
+    query = aggregate_query(MediaType.ALBUM, AggregateEvidence(urls=(url,)), ())
+    assert query == ([("url", url)] if kept else [])
 
 
 def test_query_without_evidence_is_empty() -> None:
@@ -263,10 +284,10 @@ async def test_a_refused_token_is_renewed_once(registered: Rig) -> None:
     ]
 
 
-async def test_a_failing_proxy_counts_towards_its_breaker(registered: Rig) -> None:
-    """A 5xx of the proxy itself is no answer and counts towards the proxy's breaker."""
+async def test_a_failing_proxy_counts_towards_the_aggregate_breaker(registered: Rig) -> None:
+    """A 5xx of the proxy itself is no answer and counts towards the aggregate's breaker only."""
     rig = registered
-    rig.proxy.default_answer = Answer(503, {}, {"message": "down"})
+    rig.proxy.answers.extend([Answer(503, {}, {"message": "down"})] * 3)
 
     for _ in range(3):
         assert await rig.controller.aggregate(MediaType.ALBUM, ALBUM_EVIDENCE) is None
@@ -277,6 +298,35 @@ async def test_a_failing_proxy_counts_towards_its_breaker(registered: Rig) -> No
         "fallback_proxy_error": 3,
         "fallback_breaker_open": 1,
     }
+    # the provider routes still go through the proxy
+    assert not rig.controller._breaker.is_open
+    assert await rig.get_json("/api/get") == PROXIED_BODY
+
+
+async def test_aggregate_timeouts_leave_the_provider_routes_alone(
+    registered: Rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Aggregates that time out open the aggregate's breaker, not the proxy's."""
+    rig = registered
+    monkeypatch.setattr(controller_module, "AGGREGATE_TIMEOUT", aiohttp.ClientTimeout(total=0.1))
+    rig.proxy.answers.extend([Answer(200, {}, {}, delay=0.5)] * 3)
+
+    for _ in range(4):
+        assert await rig.controller.aggregate(MediaType.ALBUM, ALBUM_EVIDENCE) is None
+
+    assert dict(rig.controller._counters["aggregate"]) == {
+        "fallback_unreachable": 3,
+        "fallback_breaker_open": 1,
+    }
+    assert not rig.controller._breaker.is_open
+    assert await rig.get_json("/api/get") == PROXIED_BODY
+    assert rig.counters() == {"miss": 1}
+
+
+def test_aggregate_timeout_leaves_room_beyond_the_proxy_deadline() -> None:
+    """The proxy's 5 second deadline leaves at least 3 seconds for the trip and the body."""
+    assert AGGREGATE_TIMEOUT.total is not None
+    assert AGGREGATE_TIMEOUT.total - 5 >= 3
 
 
 async def test_a_429_is_waited_out_by_background_work(registered: Rig) -> None:

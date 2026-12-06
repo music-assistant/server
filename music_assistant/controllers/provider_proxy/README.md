@@ -94,7 +94,7 @@ Besides relaying single requests, the proxy answers `GET /v1/aggregate/{artist|a
 
 - The query holds the item's evidence (`AggregateEvidence`): its MusicBrainz id, up to three service URLs, and the barcodes and release group of an album or the ISRCs of a track, in the order MA's own lookup uses them, plus the domains of the install's streaming providers. A value the proxy would refuse is left out, so a bad tag never has the whole query refused. Background work adds `priority=low`, a forced refresh `refresh=1`.
 - An album also gets the first page of its release group's releases, which MA's "single official digital edition" rule reads.
-- The MusicBrainz client asks for the aggregate lazily, on the first request within a lookup that MA's own cache does not answer, and serves every request the aggregate holds from it, through `@use_cache` and without a throttler slot (`MusicBrainzAPIClient.aggregate_scope`). A request it lacks goes to the mirror as before, except in the two playback fallbacks: they only take what the aggregate and MA's own cache hold, so a user's wait never gains a mirror request. MA's checks decide every mapping as they did; the aggregate only spares requests. Its summary per service is only logged.
+- The MusicBrainz client asks for the aggregate lazily, on the first request within a lookup that MA's own cache does not answer and that the aggregate is built from: a lookup of the item's evidence (a URL, an album's barcode or release group, a track's ISRC) or the details of its own MusicBrainz id. MA's other requests, such as a name search, never ask for it. The client serves every request the aggregate holds from it, through `@use_cache` and without a throttler slot (`MusicBrainzAPIClient.aggregate_scope`). A request it lacks goes to the mirror as before, except in the two playback fallbacks: they only take what the aggregate and MA's own cache hold, so a user's wait never gains a mirror request. MA's checks decide every mapping as they did; the aggregate only spares requests. Its summary per service is only logged.
 - While the proxy is inactive, no aggregate is asked for and every lookup runs as before.
 
 | Answer | What happens |
@@ -102,11 +102,12 @@ Besides relaying single requests, the proxy answers `GET /v1/aggregate/{artist|a
 | 200, a version 1 aggregate of the kind asked | Used; a `retry_after` in it starts or extends the budget wait as a 429 does |
 | 200 that can not be read | MA looks the item up itself (`fallback_invalid`), with one warning until a restart |
 | 400 | MA looks items up itself until a restart (one warning): a bug on one side |
-| 401, or a 400 naming the `authorization` header | A new token and one more try, as above |
+| 401, or a 400 naming the `authorization` header | A new token and one more try; refused again: MA looks the item up itself, and it counts towards the aggregate's breaker |
 | 404 | The proxy does not serve aggregates: MA looks items up itself for an hour |
-| 429, 5xx, no connection, a timeout | As for any request above; MA looks the item up itself |
+| 429 | As for any request above; MA looks the item up itself |
+| 5xx, no connection, a timeout | MA looks the item up itself; counts towards the aggregate's breaker |
 
-The aggregate keeps its state under the route key `aggregate`, a route of its own that no provider request matches: refused, not served, its breaker and its counters. Its timeout (`AGGREGATE_TIMEOUT`) is the proxy's five second deadline plus the trip.
+The aggregate keeps its state under the route key `aggregate`, a route of its own that no provider request matches: refused, not served, its breaker and its counters. Its failures count only towards its own breaker, never towards the proxy's: an aggregate that times out says nothing of the provider routes. Its timeout (`AGGREGATE_TIMEOUT`, 8 seconds) is the proxy's five second deadline plus the trip and a body of a few hundred KB.
 
 ## Identity
 

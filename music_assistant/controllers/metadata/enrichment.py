@@ -160,7 +160,14 @@ class MetadataEnrichmentMixin:
         if not (musicbrainz := self._musicbrainz_provider()):
             return artist
         try:
-            async with self.mass.cache.handle_refresh(True):
+            # the refresh that links the artist right after asks for the same aggregate, so
+            # the proxy fetches the artist from MusicBrainz only once
+            async with (
+                self.mass.cache.handle_refresh(True),
+                musicbrainz.aggregate_answer(
+                    MediaType.ARTIST, musicbrainz.aggregate_evidence(artist)
+                ),
+            ):
                 details = await musicbrainz.get_artist_details(artist.mbid)
             new_mbid = await self._follow_musicbrainz_relink(musicbrainz, artist, details)
         except _TEMPORARY_ERRORS as err:

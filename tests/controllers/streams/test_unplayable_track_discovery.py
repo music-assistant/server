@@ -22,7 +22,7 @@ from music_assistant_models.enums import (
     ProviderType,
     StreamType,
 )
-from music_assistant_models.errors import MediaNotFoundError
+from music_assistant_models.errors import InvalidDataError, MediaNotFoundError
 from music_assistant_models.media_items import (
     AudioFormat,
     ItemMapping,
@@ -544,6 +544,41 @@ async def test_a_linked_copy_that_fails_is_no_miss_of_the_service() -> None:
 
     assert (streamdetails.provider, streamdetails.item_id) == (SPOTIFY, SPOTIFY_ID)
     assert not [key for key in mass.cache.stored if key[1] == CACHE_CATEGORY_NO_TRACK_MATCH]
+
+
+async def test_a_failed_musicbrainz_lookup_leaves_the_search() -> None:
+    """A MusicBrainz lookup that fails costs only the shortcut: the services are searched."""
+    spotify = _provider(SPOTIFY)
+    mass = _mass([_provider(IHEART), spotify])
+    musicbrainz = _musicbrainz_links_to_spotify(mass, spotify)
+    musicbrainz.resolve_recording.side_effect = InvalidDataError("unreadable")
+    mass.music.tracks.match_provider = AsyncMock(return_value=[_spotify_mapping()])
+    audio = StreamsAudio(mass)
+
+    streamdetails = await audio.get_stream_details(_queue_item_by_artist())
+
+    assert (streamdetails.provider, streamdetails.item_id) == (SPOTIFY, SPOTIFY_ID)
+    mass.music.tracks.get_provider_item.assert_not_awaited()
+
+
+@pytest.mark.parametrize("failing", ["resolve_recording", "get_provider_item"])
+async def test_a_coding_error_in_the_musicbrainz_shortcut_is_not_hidden(failing: str) -> None:
+    """A bug in the lookup of the recording or in the fetch of its linked track is raised."""
+    spotify = _provider(SPOTIFY)
+    mass = _mass([_provider(IHEART), spotify])
+    musicbrainz = _musicbrainz_links_to_spotify(mass, spotify)
+    failing_call = (
+        musicbrainz.resolve_recording
+        if failing == "resolve_recording"
+        else mass.music.tracks.get_provider_item
+    )
+    failing_call.side_effect = TypeError("a bug")
+    audio = StreamsAudio(mass)
+
+    with pytest.raises(TypeError):
+        await audio._source_selection.discover_alternative_provider_mappings(
+            _queue_item_by_artist(), set(), 5.0, None, [], "testing", no_playable_copy=True
+        )
 
 
 async def test_a_stream_limit_rescue_does_not_look_the_recording_up() -> None:
