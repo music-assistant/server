@@ -16,6 +16,7 @@ from music_assistant.helpers.throttle_retry import (
     RequestPriority,
     current_priority,
     parse_retry_after,
+    rate_limit_translation,
 )
 from music_assistant.models.core_controller import CoreController
 
@@ -88,6 +89,19 @@ class ProviderProxyController(CoreController):
         """Return the middlewares of the shared http sessions: none while the proxy is inactive."""
         return (self._middleware,) if self._base_url else ()
 
+    @property
+    def proxy_only_middlewares(self) -> tuple[ClientMiddlewareType, ...]:
+        """
+        Return the middlewares of a request that only the proxy may answer.
+
+        Pass them as the request's own middlewares: the request returns the provider's answer
+        through the proxy, or raises ProxyUnavailableError and is never sent to the provider.
+        During a used-up budget it raises ProxyBudgetUsedUpError instead when the request's
+        direct call would spend a shared key.
+        """
+        # never empty, as aiohttp sends a request without middlewares directly
+        return (self._proxy_only,)
+
     async def setup(self, config: CoreConfig) -> None:
         """Log whether the proxy is active."""
         if self._base_url:
@@ -132,13 +146,40 @@ class ProviderProxyController(CoreController):
         try:
             return await self._send_via_proxy(req, route)
         except ProxyUnavailableError as err:
-            budget_wait = self._budget_wait_until - monotonic()
-            if budget_wait > 0 and route.direct_spends_shared_key:
-                # the direct call would spend the shared key the used-up budget protects
-                raise self._budget_limited(route, budget_wait) from err
+            self._raise_if_budget_holds_back(route, err)
             self._counters[route.key][f"fallback_{err.reason}"] += 1
             # the provider's own request, untouched, with its own credentials
             return await handler(req)
+
+    async def _proxy_only(self, req: ClientRequest, _handler: ClientHandlerType) -> ClientResponse:
+        """
+        Send a request through the proxy, never directly to the provider.
+
+        :raises ProxyUnavailableError: The proxy cannot answer the request now.
+        :raises ProxyBudgetUsedUpError: The proxy budget is used up and the request has to wait.
+        """
+        if not self._base_url:
+            raise ProxyUnavailableError("inactive")
+        if (route := routes.match_route(routes.ROUTES, req)) is None:
+            raise ProxyUnavailableError("not_routed")
+        try:
+            return await self._send_via_proxy(req, route)
+        except ProxyUnavailableError as err:
+            self._raise_if_budget_holds_back(route, err)
+            raise
+
+    def _raise_if_budget_holds_back(self, route: routes.Route, err: ProxyUnavailableError) -> None:
+        """
+        Hold back the direct call of a request the proxy cannot answer, during a used-up budget.
+
+        :param route: The route of the request.
+        :param err: Why the proxy cannot answer the request.
+        :raises ProxyBudgetUsedUpError: The direct call would spend the shared key the used-up
+            budget protects.
+        """
+        budget_wait = self._budget_wait_until - monotonic()
+        if budget_wait > 0 and route.direct_spends_shared_key:
+            raise self._budget_limited(route, budget_wait) from err
 
     async def _send_via_proxy(self, req: ClientRequest, route: routes.Route) -> ClientResponse:
         """
@@ -322,8 +363,12 @@ class ProviderProxyController(CoreController):
     def _budget_limited(self, route: routes.Route, wait: float) -> ProxyBudgetUsedUpError:
         """Count a request the used-up proxy budget holds back, and return the error for it."""
         self._counters[route.key]["budget_limited"] += 1
+        translation_key, translation_args = rate_limit_translation(wait)
         return ProxyBudgetUsedUpError(
-            "The provider proxy budget is used up", backoff_time=math.ceil(wait)
+            "The provider proxy budget is used up",
+            backoff_time=math.ceil(wait),
+            translation_key=translation_key,
+            translation_args=translation_args,
         )
 
     def _record_success(self) -> None:
