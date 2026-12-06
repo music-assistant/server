@@ -207,11 +207,6 @@ class _PlayerDaemon:
     # the queue claim exists — and pushed to the queue once claimed in
     # on_source_selected. Cleared when the session ends.
     last_playback_options: BackendPlaybackOptions | None = None
-    # Spotify's last reported position and when, to tell a seek from playback.
-    position_ref: float | None = None
-    position_ref_at: float = 0.0
-    position_ref_playing: bool = False
-    position_ref_track: str | None = None
     # a re-sync is owed: scheduled and not done yet, or a seek made while paused
     resync_pending: bool = False
 
@@ -671,7 +666,8 @@ class SpotifyConnectProvider(PluginProvider):
             ):
                 await daemon.backend.seek(int(value) * 1000)
                 # the backend may report the new position late; re-sync to the target
-                self._set_position_ref(daemon, float(int(value)))
+                daemon.stream_metadata.elapsed_time = int(value)
+                daemon.stream_metadata.elapsed_time_last_updated = time.time()
                 self._schedule_player_resync(daemon, SEEK_RESYNC_SETTLE_S)
             elif action == SourceControl.SHUFFLE and isinstance(value, bool):
                 # strict bool: None or a misrouted enum (bool(RepeatMode.OFF) is
@@ -1206,8 +1202,6 @@ class SpotifyConnectProvider(PluginProvider):
         daemon.in_use_by_player = None
         daemon.active_session_id = None
         daemon.set_playing(False)
-        daemon.position_ref = None
-        daemon.position_ref_track = None
         daemon.resync_pending = False
         # a re-sync still running would wait for audio the ended session no longer sends
         self.mass.cancel_task(f"spotify_connect_resync_{daemon.player_id}")
@@ -1228,11 +1222,7 @@ class SpotifyConnectProvider(PluginProvider):
             )
 
     def _handle_connection_lost(self, daemon: _PlayerDaemon) -> None:
-        """
-        Reset the session state of a backend whose Spotify session is gone (e.g. daemon exit).
-
-        :param daemon: The daemon whose backend lost its session.
-        """
+        """Reset the session state of a backend whose Spotify session is gone (daemon exit)."""
         # a dead/restarting backend must not be treated as active and controllable;
         # a fresh 'active' event re-establishes it. As for a pause, a re-sync still
         # running is cancelled.
@@ -1345,14 +1335,12 @@ class SpotifyConnectProvider(PluginProvider):
 
         if event.type is BackendEventType.METADATA and event.metadata is not None:
             self._apply_metadata(daemon, event.metadata)
-            # a backend that reports a position only on a seek still sends one with
-            # each track, which a later seek is measured against (not a seek itself:
-            # a repeated track starts over under the same uri)
-            self._set_position_ref(daemon, float(event.metadata.position))
         elif event.type is BackendEventType.POSITION and event.position is not None:
+            # measured against the last position or track metadata (a track that starts
+            # over under the same uri, as a repeated one does, reports its metadata)
+            self._track_position(daemon, event.position)
             daemon.stream_metadata.elapsed_time = event.position
             daemon.stream_metadata.elapsed_time_last_updated = time.time()
-            self._track_position(daemon, float(event.position))
 
         if event.type is BackendEventType.VOLUME and event.volume is not None:
             await self._handle_volume_event(daemon, event.volume)
@@ -1512,42 +1500,21 @@ class SpotifyConnectProvider(PluginProvider):
             raise
 
     def _track_position(self, daemon: _PlayerDaemon, position: float) -> None:
-        """Re-sync the player when Spotify's position jumps during playback (a seek)."""
-        now = self.mass.loop.time()
-        track = daemon.stream_metadata.uri
-        if (
-            daemon.position_ref is not None
-            and daemon.position_ref_playing == daemon.playing
-            and track == daemon.position_ref_track
-        ):
-            expected = daemon.position_ref
-            if daemon.playing:
-                expected += now - daemon.position_ref_at
-            if abs(position - expected) > SEEK_DETECT_THRESHOLD_S:
-                self.logger.debug(
-                    "Spotify position jumped from %.1f to %.1f s (seek)", expected, position
-                )
-                if daemon.playing:
-                    self._schedule_player_resync(daemon, SEEK_RESYNC_SETTLE_S)
-                else:
-                    # the player still queues audio from before the seek: re-synced on resume
-                    daemon.resync_pending = True
-        self._set_position_ref(daemon, position)
-
-    def _set_position_ref(self, daemon: _PlayerDaemon, position: float) -> None:
-        """Record Spotify's position as of now."""
-        daemon.position_ref = position
-        daemon.position_ref_at = self.mass.loop.time()
-        daemon.position_ref_playing = daemon.playing
-        daemon.position_ref_track = daemon.stream_metadata.uri
+        """Re-sync the player when a reported position jumps away from playback (a seek)."""
+        if daemon.stream_metadata.elapsed_time is None:
+            return
+        expected = self._current_position(daemon)
+        if abs(position - expected) <= SEEK_DETECT_THRESHOLD_S:
+            return
+        self.logger.debug("Spotify position jumped from %.1f to %.1f s (seek)", expected, position)
+        if daemon.playing:
+            self._schedule_player_resync(daemon, SEEK_RESYNC_SETTLE_S)
+        else:
+            # the player still queues audio from before the seek: re-synced on resume
+            daemon.resync_pending = True
 
     def _set_play_state(self, daemon: _PlayerDaemon, *, playing: bool) -> None:
-        """
-        Set the backend's play state, carrying Spotify's position across the change.
-
-        :param daemon: The daemon whose backend reported the state.
-        :param playing: Whether the backend plays.
-        """
+        """Set the backend's play state, carrying Spotify's position across the change."""
         was_playing = daemon.playing
         daemon.set_playing(playing)
         if playing != was_playing and (
@@ -1566,14 +1533,6 @@ class SpotifyConnectProvider(PluginProvider):
             # re-sync then in flight would flush the player a second time. A seek made
             # while paused (or a re-sync the pause cut short) is done now
             self._schedule_player_resync(daemon, SEEK_RESYNC_SETTLE_S)
-        # a backend may report no position on pause or resume
-        if daemon.position_ref is None or daemon.position_ref_playing == daemon.playing:
-            return
-        now = self.mass.loop.time()
-        if daemon.position_ref_playing:
-            daemon.position_ref += now - daemon.position_ref_at
-        daemon.position_ref_at = now
-        daemon.position_ref_playing = daemon.playing
 
     def _playing_position(self, daemon: _PlayerDaemon) -> float | None:
         """Return Spotify's position now, or None when it does not play."""
@@ -1581,15 +1540,11 @@ class SpotifyConnectProvider(PluginProvider):
 
     def _current_position(self, daemon: _PlayerDaemon) -> float:
         """Return Spotify's position now, extrapolated from its last report."""
-        if daemon.position_ref is None:
-            metadata = daemon.stream_metadata
-            elapsed = float(metadata.elapsed_time or 0)
-            if daemon.playing and metadata.elapsed_time_last_updated:
-                elapsed += max(0.0, time.time() - metadata.elapsed_time_last_updated)
-            return elapsed
-        if not daemon.position_ref_playing:
-            return daemon.position_ref
-        return daemon.position_ref + self.mass.loop.time() - daemon.position_ref_at
+        metadata = daemon.stream_metadata
+        elapsed = float(metadata.elapsed_time or 0)
+        if daemon.playing and metadata.elapsed_time_last_updated:
+            elapsed += max(0.0, time.time() - metadata.elapsed_time_last_updated)
+        return elapsed
 
     def _schedule_player_resync(self, daemon: _PlayerDaemon, delay_s: float) -> None:
         """Re-sync the player's queued audio with Spotify's position (the last call wins)."""
@@ -1601,17 +1556,9 @@ class SpotifyConnectProvider(PluginProvider):
         )
 
     async def _resync_player(self, daemon: _PlayerDaemon, delay_s: float) -> None:
-        """
-        Drop the audio the player has queued, so it plays on from Spotify's position.
-
-        Spotify counts audio as played when it is read, so whatever the player has
-        queued is audio Spotify's clock already ran past. Retries briefly while the
-        player's stream is still being set up.
-
-        :param daemon: The daemon whose player re-syncs.
-        :param delay_s: Seconds to wait first.
-        """
+        """Drop the audio the player has queued, so it plays on from Spotify's position."""
         await asyncio.sleep(delay_s)
+        # asked again for a while when the player's stream is still being set up
         for _ in range(RESYNC_ATTEMPTS):
             player_id = daemon.active_player_id
             if not daemon.playing:

@@ -1713,6 +1713,13 @@ async def _let_the_resync_run() -> None:
         await asyncio.sleep(0)
 
 
+def _set_clock(monkeypatch: pytest.MonkeyPatch, now: list[float]) -> None:
+    """Make the provider's wall clock read now[0]."""
+    monkeypatch.setattr(
+        "music_assistant.providers.spotify_connect.provider.time.time", lambda: now[0]
+    )
+
+
 async def test_seeking_from_the_player_resyncs_its_queued_audio(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1736,7 +1743,7 @@ async def test_seeking_from_the_player_resyncs_to_the_seek_target(
     monkeypatch.setattr(provider_mod, "SEEK_RESYNC_SETTLE_S", 0)
     provider, daemon, mass = _make_provider(FakeBackend(), playing=True, active_player_id="player1")
     resync = _resync_output(mass)
-    mass.loop.time = MagicMock(return_value=100.0)
+    _set_clock(monkeypatch, [100.0])
     await provider._handle_backend_event(
         daemon, BackendEvent(BackendEventType.POSITION, position=10)
     )
@@ -1756,7 +1763,7 @@ async def test_a_pause_without_a_position_report_is_not_a_seek(
     daemon.stream_metadata.uri = "spotify:track:a"
     resync = _resync_output(mass)
     now = [100.0]
-    mass.loop.time = lambda: now[0]
+    _set_clock(monkeypatch, now)
 
     await provider._handle_backend_event(
         daemon, BackendEvent(BackendEventType.POSITION, position=10)
@@ -1771,9 +1778,7 @@ async def test_a_pause_without_a_position_report_is_not_a_seek(
     )
     await _let_the_resync_run()
 
-    for awaited in resync.await_args_list:
-        # only the resume's own start re-sync may run, never a seek re-sync
-        assert awaited.args != (20.0,)
+    resync.assert_not_awaited()
 
 
 async def test_a_position_jump_during_playback_resyncs_the_player(
@@ -1785,7 +1790,7 @@ async def test_a_position_jump_during_playback_resyncs_the_player(
     daemon.stream_metadata.uri = "spotify:track:a"
     resync = _resync_output(mass)
     now = [100.0]
-    mass.loop.time = lambda: now[0]
+    _set_clock(monkeypatch, now)
 
     for at, position in ((100.0, 10), (105.0, 15)):
         now[0] = at
@@ -1805,6 +1810,34 @@ async def test_a_position_jump_during_playback_resyncs_the_player(
     resync.assert_awaited_once_with(80.0)
 
 
+@pytest.mark.parametrize(("jump", "resynced"), [(1.9, False), (2.1, True)])
+async def test_a_position_jump_of_more_than_two_seconds_is_a_seek(
+    monkeypatch: pytest.MonkeyPatch, jump: float, resynced: bool
+) -> None:
+    """
+    A report up to 2 s off where playback should be is the backend's own jitter, not a seek.
+
+    :param jump: How far the reported position is off, in seconds.
+    :param resynced: Whether the player re-syncs.
+    """
+    monkeypatch.setattr(provider_mod, "SEEK_RESYNC_SETTLE_S", 0)
+    provider, daemon, mass = _make_provider(FakeBackend(), playing=True, active_player_id="player1")
+    resync = _resync_output(mass)
+    now = [100.0]
+    _set_clock(monkeypatch, now)
+    await provider._handle_backend_event(
+        daemon, BackendEvent(BackendEventType.POSITION, position=10)
+    )
+
+    now[0] = 105.0
+    await provider._handle_backend_event(
+        daemon, BackendEvent(BackendEventType.POSITION, position=15 + jump)
+    )
+    await _let_the_resync_run()
+
+    assert resync.await_count == int(resynced)
+
+
 async def test_a_seek_reported_only_as_a_position_after_metadata_resyncs(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1813,7 +1846,7 @@ async def test_a_seek_reported_only_as_a_position_after_metadata_resyncs(
     provider, daemon, mass = _make_provider(FakeBackend(), playing=True, active_player_id="player1")
     resync = _resync_output(mass)
     now = [100.0]
-    mass.loop.time = lambda: now[0]
+    _set_clock(monkeypatch, now)
 
     await provider._handle_backend_event(
         daemon,
@@ -1849,9 +1882,12 @@ async def test_a_pause_and_a_resume_refresh_the_players_position() -> None:
     provider, daemon, mass = _make_provider(FakeBackend(), playing=True, active_player_id="player1")
     daemon.in_use_by_player = "player1"
 
-    provider._set_play_state(daemon, playing=False)
-    provider._set_play_state(daemon, playing=True)
-    provider._set_play_state(daemon, playing=True)
+    for event_type in (
+        BackendEventType.PAUSED,
+        BackendEventType.PLAYING,
+        BackendEventType.PLAYING,
+    ):
+        await provider._handle_backend_event(daemon, BackendEvent(event_type))
 
     assert mass.players.trigger_player_update.call_args_list == [call("player1"), call("player1")]
 
@@ -1861,7 +1897,7 @@ async def test_a_resume_after_a_pause_stop_refreshes_the_active_player() -> None
     provider, daemon, mass = _make_provider(FakeBackend(), active_player_id="player1")
     daemon.in_use_by_player = None
 
-    provider._set_play_state(daemon, playing=True)
+    await provider._handle_backend_event(daemon, BackendEvent(BackendEventType.PLAYING))
 
     mass.players.trigger_player_update.assert_called_once_with("player1")
 
@@ -1882,17 +1918,25 @@ async def test_a_start_settles_a_resync_owed_from_a_seek_while_paused() -> None:
     resync.assert_not_awaited()
 
 
-async def test_a_new_track_starting_from_zero_is_not_a_seek() -> None:
+async def test_a_new_track_starting_from_zero_is_not_a_seek(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """The position resetting for the next track does not re-sync the player."""
     provider, daemon, mass = _make_provider(FakeBackend(), playing=True, active_player_id="player1")
     daemon.stream_metadata.uri = "spotify:track:a"
     resync = _resync_output(mass)
-    mass.loop.time = MagicMock(return_value=100.0)
+    _set_clock(monkeypatch, [100.0])
 
     await provider._handle_backend_event(
         daemon, BackendEvent(BackendEventType.POSITION, position=200)
     )
-    daemon.stream_metadata.uri = "spotify:track:b"
+    await provider._handle_backend_event(
+        daemon,
+        BackendEvent(
+            BackendEventType.METADATA,
+            metadata=BackendTrackMetadata(track_uri="spotify:track:b", position=0),
+        ),
+    )
     await provider._handle_backend_event(
         daemon, BackendEvent(BackendEventType.POSITION, position=0)
     )
@@ -1906,21 +1950,29 @@ async def test_resync_retries_while_the_player_is_still_starting(
 ) -> None:
     """A player whose stream is not anchored yet is asked again until it re-syncs."""
     monkeypatch.setattr(provider_mod, "RESYNC_RETRY_INTERVAL_S", 0)
-    provider, daemon, mass = _make_provider(FakeBackend(), playing=True, active_player_id="player1")
+    monkeypatch.setattr(provider_mod, "SEEK_RESYNC_SETTLE_S", 0)
+    provider, _daemon, mass = _make_provider(
+        FakeBackend(), playing=True, active_player_id="player1"
+    )
     resync = _resync_output(mass)
     resync.side_effect = [False, False, True]
 
-    await provider._resync_player(daemon, 0)
+    await provider.on_source_control(_PLAYER_ID, SourceControl.SEEK, 42)
+    await _let_the_resync_run()
 
     assert resync.await_count == 3
 
 
-async def test_a_player_without_a_lead_is_asked_once() -> None:
+async def test_a_player_without_a_lead_is_asked_once(monkeypatch: pytest.MonkeyPatch) -> None:
     """A player that keeps no lead worth dropping is not asked again."""
-    provider, daemon, mass = _make_provider(FakeBackend(), playing=True, active_player_id="player1")
+    monkeypatch.setattr(provider_mod, "SEEK_RESYNC_SETTLE_S", 0)
+    provider, _daemon, mass = _make_provider(
+        FakeBackend(), playing=True, active_player_id="player1"
+    )
     resync = _resync_output(mass, None)
 
-    await provider._resync_player(daemon, 0)
+    await provider.on_source_control(_PLAYER_ID, SourceControl.SEEK, 42)
+    await _let_the_resync_run()
 
     resync.assert_awaited_once()
 
@@ -1957,7 +2009,7 @@ async def test_a_repeated_track_is_not_a_seek(monkeypatch: pytest.MonkeyPatch) -
     provider, daemon, mass = _make_provider(FakeBackend(), playing=True, active_player_id="player1")
     resync = _resync_output(mass)
     now = [100.0]
-    mass.loop.time = lambda: now[0]
+    _set_clock(monkeypatch, now)
     track = BackendTrackMetadata(track_uri="spotify:track:a", position=0)
 
     await provider._handle_backend_event(
@@ -1990,7 +2042,7 @@ async def test_a_seek_made_while_paused_resyncs_on_resume(
         FakeBackend(), playing=True, session_active=True, active_player_id="player1"
     )
     resync = _resync_output(mass)
-    mass.loop.time = MagicMock(return_value=100.0)
+    _set_clock(monkeypatch, [100.0])
     await provider._handle_backend_event(daemon, BackendEvent(BackendEventType.PAUSED))
 
     await provider.on_source_control(_PLAYER_ID, SourceControl.SEEK, 90)
@@ -2011,7 +2063,7 @@ async def test_a_seek_in_the_app_while_paused_resyncs_on_resume(
     provider, daemon, mass = _make_provider(FakeBackend(), playing=True, active_player_id="player1")
     daemon.stream_metadata.uri = "spotify:track:a"
     resync = _resync_output(mass)
-    mass.loop.time = MagicMock(return_value=100.0)
+    _set_clock(monkeypatch, [100.0])
     await provider._handle_backend_event(
         daemon, BackendEvent(BackendEventType.POSITION, position=20)
     )
@@ -2036,7 +2088,7 @@ async def test_a_repeated_playing_does_not_restart_a_seek_resync(
     monkeypatch.setattr(provider_mod, "SEEK_RESYNC_SETTLE_S", 0)
     provider, daemon, mass = _make_provider(FakeBackend(), playing=True, active_player_id="player1")
     resync = _resync_output(mass)
-    mass.loop.time = MagicMock(return_value=100.0)
+    _set_clock(monkeypatch, [100.0])
     release = asyncio.Event()
 
     async def _flushing(_position: float | None) -> bool:
@@ -2055,12 +2107,12 @@ async def test_a_repeated_playing_does_not_restart_a_seek_resync(
     resync.assert_awaited_once_with(42.0)
 
 
-async def test_a_plain_pause_and_resume_does_not_resync() -> None:
+async def test_a_plain_pause_and_resume_does_not_resync(monkeypatch: pytest.MonkeyPatch) -> None:
     """Resuming without a seek leaves the player's queue alone."""
     provider, daemon, mass = _make_provider(FakeBackend(), playing=True, active_player_id="player1")
     daemon.stream_metadata.uri = "spotify:track:a"
     resync = _resync_output(mass)
-    mass.loop.time = MagicMock(return_value=100.0)
+    _set_clock(monkeypatch, [100.0])
     await provider._handle_backend_event(
         daemon, BackendEvent(BackendEventType.POSITION, position=20)
     )
@@ -2129,18 +2181,3 @@ async def test_reselect_during_handoff_kick_is_no_reopen(monkeypatch: pytest.Mon
     await provider.on_source_selected(_PLAYER_ID, "proto_new", "queue_new", "sess2")
 
     assert backend.calls == [("play", ("spotify:playlist:ctx", None)), ("set_volume", 25)]
-
-
-async def test_a_reported_position_keeps_the_time_it_was_reported_at() -> None:
-    """The position is anchored at the exact moment, not the whole second before it."""
-    provider, daemon, _mass = _make_provider(FakeBackend(), playing=True)
-
-    with patch(
-        "music_assistant.providers.spotify_connect.provider.time.time", return_value=1000.75
-    ):
-        await provider._handle_backend_event(
-            daemon, BackendEvent(BackendEventType.POSITION, position=42)
-        )
-
-    assert daemon.stream_metadata.elapsed_time == 42
-    assert daemon.stream_metadata.elapsed_time_last_updated == 1000.75
