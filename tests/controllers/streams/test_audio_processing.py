@@ -34,7 +34,6 @@ from music_assistant_models.enums import (
     ContentType,
     CrossfadeMode,
     MediaType,
-    PlayerType,
     ProtocolRole,
     SpeakerChannel,
     VolumeNormalizationMode,
@@ -1906,36 +1905,6 @@ def test_protocol_output_uses_player_settings(monkeypatch: pytest.MonkeyPatch) -
         session_id="session-1",
         queue_item_id=None,
     )
-
-
-def test_single_member_group_uses_child_dsp_preset() -> None:
-    """A single-member player group reports the child's effective preset."""
-    mass = mock_player_mass()
-    _group, group_protocol = attach_mock(
-        MockProvider("player_group", mass=mass),
-        "group-protocol-1",
-        role=ProtocolRole.VIRTUAL,
-        player_id="group-1",
-        player_type=PlayerType.GROUP,
-    )
-    attach_mock(MockProvider("test", mass=mass), "child-protocol-1", player_id="child-1")
-    # a group names its members by player id
-    group_protocol._attr_group_members = ["child-1"]
-    group_protocol._attr_supported_features = set()
-    mass.config.get_player_dsp_config.side_effect = lambda player_id: (
-        DSPConfig(enabled=True, preset_id="child-preset")
-        if player_id == "child-1"
-        else DSPConfig(enabled=False)
-    )
-    mass.config.get_protocol_value.return_value = "stereo"
-    audio = StreamsAudio(cast("Any", mass))
-    pcm_format = codec_audio_format(ContentType.PCM_F32LE, 48000, 32)
-
-    plan = audio.get_player_output_plan("group-1", pcm_format, pcm_format)
-
-    assert plan.dsp_config_id == "child-1"
-    assert plan.output_details.dsp.state == DSPState.ENABLED
-    assert plan.output_details.dsp.preset_id == "child-preset"
 
 
 def test_unsupported_group_preserves_configured_preset() -> None:

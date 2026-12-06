@@ -4140,25 +4140,6 @@ class StreamsController(CoreController):
             extra_output_args=encoder_args,
         )
 
-    def _served_by(self, queue_item: QueueItem | None, provider_instance: str) -> bool:
-        """
-        Return whether a queue item is a track the given provider instance serves.
-
-        :param queue_item: Queue item to check, or None when there is none.
-        :param provider_instance: Instance id of the provider to match.
-        """
-        if queue_item is None or queue_item.media_type != MediaType.TRACK:
-            return False
-        if (streamdetails := queue_item.streamdetails) is not None:
-            # already resolved, so this is the provider that will really serve it
-            return streamdetails.provider == provider_instance
-        if (media_item := queue_item.media_item) is None:
-            return False
-        return media_item.provider == provider_instance or any(
-            mapping.provider_instance == provider_instance
-            for mapping in media_item.provider_mappings
-        )
-
     def _select_item_crossfade_mode(
         self, queue: PlayerQueue, queue_item: QueueItem, player: PlayerProtocol
     ) -> CrossfadeMode:
