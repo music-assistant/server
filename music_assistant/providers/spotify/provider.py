@@ -19,6 +19,7 @@ import aiohttp
 from music_assistant_models.config_entries import ConfigEntry, ConfigValueOption
 from music_assistant_models.enums import (
     ConfigEntryType,
+    ContentType,
     ExternalID,
     ImageType,
     MediaType,
@@ -39,6 +40,7 @@ from music_assistant_models.media_items import (
     Album,
     Artist,
     Audiobook,
+    AudioFormat,
     BrowseFolder,
     ItemMapping,
     MediaItemImage,
@@ -322,6 +324,21 @@ class SpotifyProvider(MusicProvider):
             # not the entry's default, if the key was never parsed into the config
             self.config.get_value(CONF_SPOTIFY_NORMALIZATION, True)
         )
+
+    @property
+    def catalog_audio_format(self) -> AudioFormat:
+        """Return the audio format the tracks and albums of this instance are listed at."""
+        quality = self.config.get_value(CONF_AUDIO_QUALITY) or AUDIO_QUALITY_LOSSLESS
+        if quality == AUDIO_QUALITY_LOSSLESS and self._soloist_configured:
+            # the bit depth Spotify serves is never reported, so lossless is not claimed as hi-res
+            return AudioFormat(
+                content_type=ContentType.FLAC,
+                codec_type=ContentType.FLAC,
+                sample_rate=44100,
+                bit_depth=16,
+                channels=2,
+            )
+        return AudioFormat(content_type=ContentType.OGG, bit_rate=320)
 
     def delivers_normalized_audio(self, streamdetails: StreamDetails) -> bool:
         """
