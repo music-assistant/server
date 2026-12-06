@@ -28,8 +28,8 @@ A response that came through the proxy has the proxy's URL as `resp.url` and in 
 A request goes through the proxy only when all of these hold:
 
 - it is a `GET` without a body and without a `Range` header. A `HEAD` stays direct: some refusals of the proxy are told apart only by their body, which the answer to a `HEAD` lacks;
-- its host (with the port when that is not the default) is one of the route's `hosts`, over http or https;
-- its raw path lies below one of the route's `path_prefixes`; a prefix without a trailing slash matches at a segment boundary, as on the proxy. A route always names its paths, never a whole host: some providers serve audio on their API host;
+- its host (with the port when that is not the default) is one of the route's `hosts`, or a subdomain, on the default port, of one of its `subdomains_of` (for a provider whose host varies; the domain itself does not match), over http or https;
+- its raw path lies below one of the route's `path_prefixes` and none of its `direct_paths`; a path without a trailing slash in either matches at a segment boundary, as on the proxy. A route always names its paths, never a whole host: some providers serve audio on their API host;
 - its raw path holds no encoded `%`, `/` or `\` (`%25`, `%2F`, `%5C`), as free text in the path, such as a name to search for, can. The proxy refuses the first, with the 404 that sends the whole route direct for an hour, and turns the others into a path separator;
 - it carries none of the route's `user_credential_headers` or `user_credential_params`;
 - it carries no `Authorization`, `Proxy-Authorization` or `Cookie` header and no query parameter with a common name for a user's login or signature (`access_token`, `token`, `sk`, `api_sig`, `password` and the others in `routes.py`), unless the route lists it as the app's key in `app_key_headers` or `app_key_params`, or as a login to the shared app in `shared_app_login_headers` (below). A user's token therefore never reaches the proxy.
@@ -45,14 +45,18 @@ The routing table `ROUTES` in `routes.py` names these:
 | Route | Requests | Stays direct |
 | --- | --- | --- |
 | `lrclib` | Lyrics lookups at `lrclib.net/api/get` | A lookup at a custom LRCLIB address, which is another host |
+| `lastfm` | Last.fm recommendation lookups at `ws.audioscrobbler.com/2.0/` (charts, tag and country lists, similar artists and tracks, an artist's top tracks and tags), without the app's `api_key`, which the proxy replaces by its own | A lookup of a user's own listening data (with a `user` parameter), and the scrobbler, which signs its requests and sends them as `POST` |
 | `fanarttv` | Artist and album artwork at `webservice.fanart.tv/v3/music/`, without the app's `api-key`, which the proxy replaces by its own | A lookup with the user's own fanart.tv key (`client_key`) |
 | `theaudiodb` | Artist, album and track lookups and name searches at `www.theaudiodb.com/api/v2/json/`, without the app's `X-API-KEY`, which the proxy replaces by its own | A name search for a name with a `%`, `/` or `\` in it |
 | `applemusic` | Apple Music catalog requests at `api.music.apple.com/v1/catalog/`, without the app's developer token in `Authorization`, which the proxy replaces by its own | A request with the user's `Music-User-Token`, and everything outside the catalog: the account's library and stations under `/v1/me/`, stream assets, playback, licenses and the check of the developer token |
+| `archive` | Internet Archive searches at `archive.org/advancedsearch.php` and item metadata at `archive.org/metadata/` | The files themselves, audio included, at `/download/` and `/serve/` |
+| `phishin` | Phish.in API requests at `phish.in/api/v2/`: shows, songs, tracks, tours, venues, years, tags, playlists and searches | The random show (`/api/v2/shows/random`), a different one on every call; the recordings themselves; and a search for a term with a `%`, `/` or `\` in it |
 | `spotify` | Catalog requests of the shared client, Music Assistant's own Spotify app, at `api.spotify.com`: search, artists with their albums and top tracks, albums with their tracks, and tracks, without the user's login | Requests of a custom Client ID; the account's own data (`/v1/me`), playlists (the proxy's copy would hide a change to the user's own playlist), shows, episodes, audiobooks, browse and recommendations |
+| `radiobrowser` | RadioBrowser's directory at the mirror the `radios` library picks under `api.radio-browser.info`: stats, stations and station searches, countries, languages and tags | The click counter (`/json/url/`), which counts each listener's address once a day, and the stations' streams |
 
-LRCLIB takes no key, so while the budget is used up a user's lyrics lookup goes directly. A fanart.tv, TheAudioDB or Apple Music lookup waits, as its direct call spends the app's key, and so does a Spotify request: its direct call carries the user's login, but spends the quota of Music Assistant's own app.
+LRCLIB, RadioBrowser, Internet Archive and Phish.in take no key, so while the budget is used up a user's request to them goes directly. A fanart.tv, TheAudioDB, Last.fm or Apple Music lookup waits, as its direct call spends the app's key, and so does a Spotify request: its direct call carries the user's login, but spends the quota of Music Assistant's own app.
 
-Apple Music sends a user's own developer token, entered during setup when the app's token is rejected, in the same header as the app's. The route cannot tell them apart, so the proxy replaces that token too, and while the budget is used up such a request waits as well.
+Apple Music sends a user's own developer token, entered during setup when the app's token is rejected, in the same header as the app's, and Last.fm a user's own API key in the app's `api_key`. The route cannot tell them apart, so the proxy replaces that key too, the user's key serves only the direct call, and while the budget is used up such a request waits as well.
 
 ## Answers of the proxy
 
@@ -72,6 +76,8 @@ The proxy sets `X-Cache` on every answer that comes from the provider. Of its ow
 | No connection or a timeout | Direct; counts towards the proxy's breaker |
 
 The proxy's timeout (`PROXY_TIMEOUT`) bounds how long a slow proxy delays the direct call. The caller's own timeout covers the request until the proxy's answer arrives; the body of that answer is read under `PROXY_TIMEOUT`, because aiohttp times a response by the request that made it.
+
+A provider whose timeout covers both the proxy and the direct call needs one that leaves room for both: while the proxy is active, RadioBrowser passes the `radios` library 23 seconds, `PROXY_TIMEOUT` plus the library's own 8.
 
 A used-up budget is respected, not bypassed: going directly with a key all installs share would undo what the budget protects. The proxy's `Retry-After` starts a wait; a later 429 with a shorter one does not end it sooner. Background work (`RequestPriority.LOW`) gets `ProxyBudgetUsedUpError` with that wait, and during it is refused without a request. A user request still asks the proxy during the wait, because cache hits cost nothing; a 429 raises `ProxyBudgetUsedUpError` for it too, unless the route says its direct call spends no shared key (`direct_spends_shared_key=False`: no key, or the user's own), in which case it goes directly. The same holds when the proxy fails during the wait: a route whose direct call spends a shared key gets `ProxyBudgetUsedUpError` instead of the direct call.
 
