@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-from types import MethodType
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -49,29 +48,13 @@ FLAC_AS_HLS = PlayableFormat(ContentType.FLAC, (44100, 48000), (16, 24), (Delive
 PLAYLIST_URL = f"{BASE_URL}/single/{SESSION_ID}/{QUEUE_ID}/{ITEM_ID}/{PLAYER_ID}.flac/index.m3u8"
 # seconds a Sonos speaker waits for a segment before it reports the stream as corrupt
 SONOS_SEGMENT_WAIT = 10
-# the controller methods an HLS stream is served with, beside those of a file
-_HLS_METHODS = (
-    "_count_as_output_stream",
-    "serves_in_parts",
-    "pauses_in_place",
-    "release_file_streams",
-    "_serve_hls",
-    "_hls_segment",
-    "_encode_hls",
-    "_part_audio_input",
-    "_player_encode",
-    "_serve_live_item",
-    "_serve_live_part",
-    "_encode_live_item",
-    "_encode_live",
-)
 
 
-def _bind_hls(ctrl: MagicMock, player: MagicMock) -> None:
+def _bind_hls(ctrl: Any, player: MagicMock) -> None:
     """
     Let a rig of a streams controller serve HLS to a player that takes FLAC as HLS.
 
-    :param ctrl: The mocked streams controller of the rig.
+    :param ctrl: The streams controller of the rig.
     :param player: The protocol of the player.
     """
     player.playable_formats = [FLAC_AS_HLS]
@@ -80,8 +63,6 @@ def _bind_hls(ctrl: MagicMock, player: MagicMock) -> None:
     player.requires_content_length = False
     ctrl._hls_streams = KeptStreams()
     ctrl._live_hls_streams = KeptStreams()
-    for name in _HLS_METHODS:
-        setattr(ctrl, name, MethodType(getattr(StreamsController, name), ctrl))
 
 
 async def _hls_rig(seconds: float = 25, *, duration: int = 25) -> SingleItemRig:

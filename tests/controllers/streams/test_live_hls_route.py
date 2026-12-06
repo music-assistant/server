@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-from types import MethodType
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -40,17 +39,6 @@ if TYPE_CHECKING:
 
 SOURCE_SESSION_ID = "source-session"
 SOURCE_PLAYER_ID = "line_in_player"
-# the controller methods a live HLS stream is served with, beside those of a VOD one
-_LIVE_METHODS = (
-    "serve_queue_flow_stream",
-    "serve_audio_source_stream",
-    "_serve_live_flow",
-    "_serve_live_source",
-    "_encode_live_flow",
-    "_encode_live_source",
-    "_follow_single_item_stream",
-    "_wrap_with_audio_source_lifecycle",
-)
 
 
 class _LiveRig:
@@ -67,8 +55,6 @@ class _LiveRig:
         # the pacing every live encode was started with
         self.pacing: list[tuple[PacingProfile, float | None]] = []
         _bind_hls(rig.ctrl, rig.player)
-        for name in _LIVE_METHODS:
-            setattr(rig.ctrl, name, MethodType(getattr(StreamsController, name), rig.ctrl))
         rig.ctrl._live_source_streams = KeptStreams()
         rig.ctrl.mass.player_queues.queue_data_or_none.return_value = rig.queue_data
         rig.ctrl.mass.player_queues.flow_stream_finished.return_value = False
