@@ -1117,7 +1117,7 @@ class WiimPlayer(PlayerProtocol):
         return {str(key): value for key, value in status.items() if isinstance(value, str)}
 
     def _external_session_vendor(self, device_uri: str, vendor: str | None) -> str | None:
-        """Return the polled vendor if it names a session of another app, following our own."""
+        """Return the polled vendor if it names another app's session, and track our own session."""
         vendor = (vendor or "").strip()
         if self.device.playing_status == PlayingStatus.STOPPED:
             self._ma_session_vendor = None

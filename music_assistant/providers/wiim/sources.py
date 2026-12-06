@@ -3,8 +3,8 @@ Source resolution for the WiiM provider.
 
 The device plays two kinds of media: a stream of Music Assistant itself, and a session another
 app started on the device (Tidal Connect, Spotify Connect, AirPlay, a DLNA push), which Music
-Assistant only mirrors. The player status the SDK already polls says which of the two it is: the media URL
-the device loaded, and the vendor of the app behind a session it runs itself.
+Assistant only mirrors. The player status the SDK already polls says which of the two it is:
+the media URL the device loaded, and the vendor of the app behind a session it runs itself.
 """
 
 from __future__ import annotations
