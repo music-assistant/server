@@ -16,6 +16,7 @@ from music_assistant.controllers.provider_proxy.routes import (
     ROUTES,
     Route,
     match_route,
+    on_shared_app,
     proxied_headers,
     proxied_url,
 )
@@ -23,6 +24,7 @@ from music_assistant.helpers.throttle_retry import ThrottlerManager
 from music_assistant.providers.apple_music.api_client import AppleMusicAPIClient
 from music_assistant.providers.apple_music.live_radio import LIVE_RADIO_FILTER
 from music_assistant.providers.lrclib import DEFAULT_API_URL as LRCLIB_API_URL
+from music_assistant.providers.spotify.session import API_URL as SPOTIFY_API_URL
 
 if TYPE_CHECKING:
     from aiohttp import ClientHandlerType, ClientRequest, ClientResponse
@@ -45,6 +47,9 @@ FANART_URL = "https://webservice.fanart.tv/v3/music"
 ARTIST_MBID = "056e4f3e-d505-4dad-8ec1-d04f521cbb56"
 RELEASE_GROUP_MBID = "aa997ea0-2936-40bd-884d-3af8a0e064dc"
 APPLE_CATALOG_URL = "https://api.music.apple.com/v1/catalog/us"
+# a Spotify request as the provider sends it, with the user's login
+SPOTIFY_LOGIN = {"Authorization": "Bearer user-token"}
+SPOTIFY_PARAMS = {"market": "NL", "country": "NL"}
 
 
 class _Matched(Exception):
@@ -154,6 +159,60 @@ async def test_apple_music_playback_and_token_check_stay_direct(method: str, url
     """Playback, license and HLS requests and the developer token check stay direct."""
     headers = {"Authorization": "Bearer app-token"}
     assert await _route_of(url, method=method, headers=headers) is None
+
+
+@pytest.mark.parametrize(
+    "endpoint",
+    [
+        "search?q=daft+punk&type=artist,album",
+        "artists/4tZwfgrHOc3mvqYlEYSvVi",
+        "artists/4tZwfgrHOc3mvqYlEYSvVi/albums?include_groups=album,single,compilation",
+        "artists/4tZwfgrHOc3mvqYlEYSvVi/top-tracks",
+        "albums/4m2880jivSbbyEGAKfITCa",
+        "albums/4m2880jivSbbyEGAKfITCa/tracks",
+        "tracks/69kOkLUCkxIZYexIgSG8rq",
+    ],
+)
+async def test_spotify_catalog_request_of_the_shared_app_is_routed(endpoint: str) -> None:
+    """A catalog request made on MA's own Spotify app goes through the proxy."""
+    with on_shared_app():
+        route = await _route_of(
+            f"{SPOTIFY_API_URL}/{endpoint}", params=SPOTIFY_PARAMS, headers=SPOTIFY_LOGIN
+        )
+    assert route is not None
+    assert route.key == "spotify"
+
+
+async def test_spotify_request_of_a_custom_client_id_stays_direct() -> None:
+    """A catalog request on another app, such as a custom Client ID, stays direct."""
+    url = f"{SPOTIFY_API_URL}/tracks/69kOkLUCkxIZYexIgSG8rq"
+    with on_shared_app(False):
+        assert await _route_of(url, params=SPOTIFY_PARAMS, headers=SPOTIFY_LOGIN) is None
+    assert await _route_of(url, params=SPOTIFY_PARAMS, headers=SPOTIFY_LOGIN) is None
+
+
+@pytest.mark.parametrize(
+    "endpoint",
+    [
+        "me",
+        "me/tracks",
+        "me/player",
+        "playlists/37i9dQZF1DXcBWIGoYBM5M",
+        "playlists/37i9dQZF1DXcBWIGoYBM5M/items",
+        "shows/5CfCWKI5pZ28U0uOzXkDHe",
+        "episodes/512ojhOuo1ktJprKbVcKyQ",
+        "audiobooks/7iHfbu1YPACw6oZPAFJtqe",
+        "browse/new-releases",
+        "recommendations?seed_tracks=69kOkLUCkxIZYexIgSG8rq",
+    ],
+)
+async def test_spotify_request_beyond_the_catalog_stays_direct(endpoint: str) -> None:
+    """The account's own data, playlists, podcasts, audiobooks and browse stay direct."""
+    with on_shared_app():
+        route = await _route_of(
+            f"{SPOTIFY_API_URL}/{endpoint}", params=SPOTIFY_PARAMS, headers=SPOTIFY_LOGIN
+        )
+    assert route is None
 
 
 def test_url_keeps_path_and_query_byte_for_byte() -> None:

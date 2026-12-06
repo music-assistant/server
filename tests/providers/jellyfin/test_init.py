@@ -69,7 +69,7 @@ async def test_get_artist_albums(mass: MusicAssistant) -> None:
     albums = await mass.music.artists.get_provider_artist_albums(
         prov_mapping.item_id, prov_mapping.provider_instance
     )
-    assert any(album.name == "Nu-Clear Sounds" for album in albums)
+    assert any(album.name == "Nu-Clear Sounds" for album in albums.items)
 
 
 @pytest.mark.usefixtures("jellyfin_provider")

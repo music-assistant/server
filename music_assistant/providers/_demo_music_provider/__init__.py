@@ -427,6 +427,8 @@ class MyDemoMusicprovider(MusicProvider):
         # Mandatory only if you reported ARTIST_ALBUMS in the supported_features.
         # NOTE: When the API pages through the discography, stop at ARTIST_ALBUMS_LIMIT
         # releases (music_assistant.models.music_provider) to keep the request count bounded.
+        # To let someone scroll on through a longer discography (newest first), also override
+        # get_artist_albums_page, which returns a page and the token of the next one.
         # NOTE: Because this is often static data, it is advised to apply caching here
         # to avoid too many calls to the provider's API.
         # You can use the @use_cache decorator from music_assistant.controllers.cache

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import time
 from types import SimpleNamespace
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from unittest.mock import MagicMock, Mock
 
 from music_assistant_models.enums import (
@@ -27,6 +27,9 @@ from music_assistant.controllers.streams.constants import (
     STREAMDETAILS_INBAND_TITLE_KEY,
 )
 from music_assistant.controllers.streams.inband_titles import record_inband_title
+
+if TYPE_CHECKING:
+    import pytest
 
 QUEUE_ID = "player-1"
 NEXT_SONG = "Daft Punk - One More Time"
@@ -106,8 +109,14 @@ def _player(elapsed: float) -> Any:
     )
 
 
-async def test_provider_is_asked_when_the_listener_reaches_the_next_song() -> None:
+async def test_provider_is_asked_when_the_listener_reaches_the_next_song(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """The next song shows when it is heard, not when the reader found it, nor 30 s later."""
+    # a queue that plays adds the time since its last update to its position: with the
+    # clock stopped, the position is the one the player reports, however slow the test runs
+    now = time.time()
+    monkeypatch.setattr(time, "time", lambda: now)
     ctrl, streamdetails, callback = _controller()
     ctrl._update_queue_from_player(_player(5))
     assert callback.call_count == 1

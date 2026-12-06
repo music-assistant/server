@@ -318,6 +318,19 @@ class _BrowseItem:
         return media_from_dict(raw)
 
 
+# a play is logged under the id it was started from, so a playlog row (alias p) is resolved to the
+# library item its provider id maps to; one item can otherwise show up twice
+_PLAYLOG_ENTRY_COLUMNS = (
+    "COALESCE(CAST(l.item_id AS TEXT), p.item_id) AS entry_item_id, "
+    "CASE WHEN l.item_id IS NULL THEN p.provider ELSE 'library' END AS entry_provider"
+)
+_PLAYLOG_ENTRY_JOIN = (
+    f"LEFT JOIN {DB_TABLE_PROVIDER_MAPPINGS} l ON p.provider != 'library' "
+    "AND l.media_type = p.media_type AND l.provider_instance = p.provider "
+    "AND l.provider_item_id = p.item_id"
+)
+
+
 # Selects pairs of library track rows that are likely the same recording held twice,
 # once per music provider. Both rows must carry the same normalized title, share a track
 # artist and sit within a few seconds of each other. The album term is the decisive one:
@@ -1318,16 +1331,9 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
             )
         else:
             provider_clause = f"p.provider IN {available_providers_str}"
-        # a play is logged under the id it was started from, so resolve provider rows to the
-        # library item they map to; one item can otherwise show up twice
-        entry_item_id = "COALESCE(CAST(l.item_id AS TEXT), p.item_id)"
-        entry_provider = "CASE WHEN l.item_id IS NULL THEN p.provider ELSE 'library' END"
         query = (
-            f"SELECT p.*, {entry_item_id} AS entry_item_id, {entry_provider} AS entry_provider "
-            f"FROM {DB_TABLE_MEDIA_PROGRESS} p "
-            f"LEFT JOIN {DB_TABLE_PROVIDER_MAPPINGS} l ON p.provider != 'library' "
-            "AND l.media_type = p.media_type AND l.provider_instance = p.provider "
-            "AND l.provider_item_id = p.item_id "
+            f"SELECT p.*, {_PLAYLOG_ENTRY_COLUMNS} "
+            f"FROM {DB_TABLE_MEDIA_PROGRESS} p {_PLAYLOG_ENTRY_JOIN} "
             f"WHERE {media_type_clause} AND {provider_clause} "
         )
         if fully_played_only:
@@ -1348,7 +1354,9 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         result: list[ItemMapping] = []
         available_providers = ("library", *get_global_cache_value("available_providers", []))
         # an entry keeps the id its newest play was logged under, so it matches a playlog row
-        for db_row in await self._get_newest_playlog_entries(query, params, limit):
+        db_rows = await self._get_newest_playlog_entries(query, params, limit)
+        images = await self._get_current_playlog_images(db_rows)
+        for db_row, image in zip(db_rows, images, strict=True):
             provider = db_row["provider"]
             result.append(
                 ItemMapping.from_dict(
@@ -1357,7 +1365,7 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
                         "provider": provider,
                         "media_type": db_row["media_type"],
                         "name": db_row["name"],
-                        "image": json_loads(db_row["image"]) if db_row["image"] else None,
+                        "image": image,
                         "available": provider in available_providers,
                     }
                 )
@@ -1378,21 +1386,23 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         :param userid: Restrict to this user (defaults to the current session user, else all users).
         """
         query = (
-            f"SELECT item_id, provider, name, image, artists FROM {DB_TABLE_MEDIA_PROGRESS} "
-            "WHERE media_type = 'track' AND fully_played = 1 "
-            "AND timestamp >= :played_after_timestamp "
+            f"SELECT p.item_id, p.provider, p.name, p.image, p.artists, p.media_type, "
+            f"{_PLAYLOG_ENTRY_COLUMNS} FROM {DB_TABLE_MEDIA_PROGRESS} p {_PLAYLOG_ENTRY_JOIN} "
+            "WHERE p.media_type = 'track' AND p.fully_played = 1 "
+            "AND p.timestamp >= :played_after_timestamp "
         )
         params: dict[str, Any] = {"played_after_timestamp": played_after_timestamp}
         if userid:
-            query += "AND userid = :userid "
+            query += "AND p.userid = :userid "
             params["userid"] = userid
         elif user := get_current_user():
-            query += "AND userid = :userid "
+            query += "AND p.userid = :userid "
             params["userid"] = user.user_id
-        query += "ORDER BY timestamp DESC"
+        query += "ORDER BY p.timestamp DESC"
         db_rows = await self.mass.music.database.get_rows_from_query(
             query, params=params, limit=limit
         )
+        images = await self._get_current_playlog_images(db_rows)
         available_providers = ("library", *get_global_cache_value("available_providers", []))
         return [
             RecentPlayedTrack(
@@ -1402,7 +1412,7 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
                         "provider": db_row["provider"],
                         "media_type": "track",
                         "name": db_row["name"],
-                        "image": json_loads(db_row["image"]) if db_row["image"] else None,
+                        "image": image,
                         "available": db_row["provider"] in available_providers,
                     }
                 ),
@@ -1410,7 +1420,7 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
                 if db_row["artists"]
                 else [],
             )
-            for db_row in db_rows
+            for db_row, image in zip(db_rows, images, strict=True)
         ]
 
     @api_command("music/recently_added_tracks", required_scope=Scope.LIBRARY_READ)
@@ -1453,8 +1463,9 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         # We then need to check the provider mappings table.
         one_week_ago = int(utc_timestamp()) - (7 * 86400)
         query = (
-            "SELECT p.item_id, p.media_type, p.name, p.image, p.provider "
-            f"FROM {DB_TABLE_MEDIA_PROGRESS} p "
+            "SELECT p.item_id, p.media_type, p.name, p.image, p.provider, "
+            f"{_PLAYLOG_ENTRY_COLUMNS} "
+            f"FROM {DB_TABLE_MEDIA_PROGRESS} p {_PLAYLOG_ENTRY_JOIN} "
             "WHERE p.media_type IN ('audiobook', 'podcast_episode') "
             "AND p.fully_played = 0 "
             "AND p.seconds_played > 0 "
@@ -1505,7 +1516,8 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
             query, params=params or None, limit=limit
         )
         result: list[ItemMapping] = []
-        for db_row in db_rows:
+        images = await self._get_current_playlog_images(db_rows)
+        for db_row, image in zip(db_rows, images, strict=True):
             provider = db_row["provider"]
             result.append(
                 ItemMapping.from_dict(
@@ -1514,7 +1526,7 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
                         "provider": provider,
                         "media_type": db_row["media_type"],
                         "name": db_row["name"],
-                        "image": json_loads(db_row["image"]) if db_row["image"] else None,
+                        "image": image,
                         "available": provider in available_providers,
                     }
                 )
@@ -3443,6 +3455,41 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
                 if len(entries) == limit:
                     break
         return entries
+
+    async def _get_current_playlog_images(
+        self, db_rows: Sequence[Mapping[str, Any]]
+    ) -> list[dict[str, Any] | None]:
+        """
+        Return the image each playlog row should show, in row order.
+
+        A playlog row keeps the image its item had when it was played, which goes stale when
+        a provider later changes the artwork. A row that resolves to a library item (see
+        _PLAYLOG_ENTRY_COLUMNS) shows that item's current image; the stored image is the
+        fallback, and the image of every other row.
+
+        :param db_rows: Playlog rows that also select _PLAYLOG_ENTRY_COLUMNS.
+        """
+        library_ids: dict[str, set[str]] = {}
+        for db_row in db_rows:
+            # a podcast episode is no library item: the podcasts controller holds podcasts only
+            if db_row["entry_provider"] == "library" and db_row["media_type"] != "podcast_episode":
+                library_ids.setdefault(db_row["media_type"], set()).add(db_row["entry_item_id"])
+        current: dict[tuple[str, str], dict[str, Any]] = {}
+        for media_type, item_ids in library_ids.items():
+            controller = self.get_controller(MediaType(media_type))
+            for item in await controller.get_library_items_by_query(
+                extra_query_parts=[f"{controller.db_table}.item_id IN :playlog_item_ids"],
+                extra_query_params={"playlog_item_ids": list(item_ids)},
+                limit=len(item_ids),
+                summary=True,
+            ):
+                if item.image:
+                    current[(media_type, item.item_id)] = item.image.to_dict()
+        return [
+            current.get((db_row["media_type"], db_row["entry_item_id"]))
+            or (json_loads(db_row["image"]) if db_row["image"] else None)
+            for db_row in db_rows
+        ]
 
     async def _search_shareable_url(
         self,

@@ -1006,7 +1006,9 @@ def _two_rates_session(
     monkeypatch.setattr(
         session,
         "_get_item_streamdetails",
-        lambda media: SimpleNamespace(sample_rate=rates[media.queue_item_id], seek_position=0),
+        lambda media: SimpleNamespace(
+            sample_rate=rates[media.queue_item_id], seek_position=0, is_realtime=False
+        ),
     )
     monkeypatch.setattr(
         session,

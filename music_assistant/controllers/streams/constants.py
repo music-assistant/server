@@ -171,6 +171,21 @@ FILE_HEAD_START: Final[dict[PacingProfile, int]] = {
     PacingProfile.BUFFERED: 60,
 }
 
+# How fast the allowance of a file grows, in seconds of audio per second since its first
+# request. A file sends audio it never sent before no further ahead than its allowance, its
+# head start plus this rate times those seconds, and audio it sent before as fast as the
+# player takes it. An encode goes out at playback speed after its burst, so a tenth of a
+# second of credit builds per second of listening, for the next request that needs audio
+# the file never sent: a seek forward after a minute finds six seconds. However a player
+# asks for its parts, a file can never be pulled faster than (its length - its head start)
+# / 1.1. See the usage policy.
+ALLOWANCE_RATE: Final[float] = 1.1
+
+# Seconds an encode starts before the part it is asked for. Filters in the chain (DSP, a
+# resampler) need that audio to settle, so the part comes out as it would in one pass. An
+# MP3 encoder needs its first three frames for the same.
+RUN_IN_SECONDS: Final[int] = 1
+
 # Every stream goes out at playback speed once it has handed over its head start.
 _PACE: Final[str] = "1.0"
 
@@ -310,8 +325,7 @@ VOICE_OVER_RAMP: Final[float] = 0.4
 # Maximum wait for a provider source-stream slot before a speculative attempt gives up.
 STREAM_SLOT_WAIT_TIMEOUT: Final[float] = 5.0
 
-# Seconds before the end of a queue item at which the item after it is prepared, or hinted to
-# the realtime source of the item.
+# Seconds before the end of a queue item at which the item after it is prepared.
 NEXT_ITEM_LEAD_SECONDS: Final[int] = 60
 
 # Seconds an AudioBuffer may go unread before it releases its audio. The queue's pause timeout
@@ -376,6 +390,10 @@ STREAMDETAILS_INBAND_TITLE_HANDOFF_KEY: Final[str] = "inband_title_handoff"
 # stream title after an opted-in provider takes ownership of stream_metadata
 # (StreamDetails.stream_title is a derived view whose setter would overwrite it).
 STREAMDETAILS_INBAND_TITLE_KEY: Final[str] = "inband_stream_title"
+# StreamDetails.data key where the streams controller records how many seconds behind the
+# live edge an HLS radio stream started (None when its playlist gave no segment durations),
+# so the title shown follows what the listener hears.
+STREAMDETAILS_HLS_START_SECONDS_KEY: Final[str] = "hls_start_seconds"
 
 # The analysis tables live in their own SQLite file, on a connection of their own.
 AA_DB_FILENAME: Final[str] = "audio_analysis.db"

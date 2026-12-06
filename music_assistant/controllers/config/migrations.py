@@ -140,6 +140,17 @@ LEGACY_FLOW_MODE_SAMPLE_RATE_KEY = "flow_mode_sample_rate"
 # removed queue switch to order smart shuffle for Smart Fades, only referenced by its migration
 LEGACY_SMART_SHUFFLE_OPTIMIZE_SMART_FADES_KEY = "smart_shuffle_optimize_smart_fades"
 
+# removed global settings for what clicking an item does, only referenced by their migration
+LEGACY_CLICK_ACTION_KEYS = (
+    "default_click_action_artist",
+    "default_click_action_album",
+    "default_click_action_playlist",
+    "default_click_action_genre",
+    "default_click_action_track",
+    "default_click_action_radio",
+    "default_click_action_podcast_episode",
+)
+
 # domains of the removed builtin providers, whose stored configs nothing can load anymore
 RETIRED_BUILTIN_PROVIDER_DOMAINS = ("builtin_player", "universal_player", "sendspin_source")
 
@@ -836,6 +847,12 @@ async def migrate(data: dict[str, Any]) -> bool:  # noqa: C901, PLR0912, PLR0915
     # Move a stored Dynamic volume normalization method to Automatic, which took its place.
     # TODO: remove after 2.13 release
     if _migrate_dynamic_volume_normalization_to_automatic(data):
+        changed = True
+
+    # Drop the stored values of the removed global click actions: each user chooses what clicking
+    # an item does in their own preferences.
+    # TODO: remove after 2.13 release
+    if _migrate_drop_click_actions(data):
         changed = True
 
     return changed
@@ -2078,6 +2095,21 @@ def _migrate_drop_smart_shuffle_optimize_smart_fades(data: dict[str, Any]) -> bo
             "Dropped the removed Smart Fades ordering setting from the queue configuration(s)"
         )
     return changed
+
+
+def _migrate_drop_click_actions(data: dict[str, Any]) -> bool:
+    """Drop the stored values of the removed global click actions from the queue config."""
+    core_cfg = data.get(CONF_CORE)
+    queue_cfg = core_cfg.get(CONF_PLAYER_QUEUES) if isinstance(core_cfg, dict) else None
+    values = queue_cfg.get("values") if isinstance(queue_cfg, dict) else None
+    if not isinstance(values, dict):
+        return False
+    dropped = [key for key in LEGACY_CLICK_ACTION_KEYS if key in values]
+    for key in dropped:
+        del values[key]
+    if dropped:
+        LOGGER.info("Dropped the removed click action settings from the queue configuration")
+    return bool(dropped)
 
 
 def _migrate_dynamic_volume_normalization_to_automatic(data: dict[str, Any]) -> bool:
