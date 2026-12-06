@@ -149,12 +149,11 @@ class _PlayerDaemon:
     stop_called: bool = False
     # Currently active player (the one currently playing or selected)
     active_player_id: str | None = None
-    # in_use_by_player is the queue currently streaming us. Claimed in
-    # on_source_selected (NOT in get_stream_details — that path also runs
-    # from queue preload, where claiming would block a later cross-queue
-    # handoff). Released by on_source_unselected when the session id matches
-    # (after a grace period while Spotify plays), or in _clear_active_player
-    # on the backend's 'inactive' event.
+    # in_use_by_player is the player currently streaming us. Claimed in
+    # on_source_selected (NOT in get_stream_details, which MA calls once per
+    # session, not for every stream request). Released by on_source_unselected
+    # when the session id matches (after a grace period while Spotify plays),
+    # or in _clear_active_player on the backend's 'inactive' event.
     in_use_by_player: str | None = None
     # active_session_id is the controller-provided token for the current
     # stream request — used to reject stale on_source_unselected callbacks
@@ -355,11 +354,9 @@ class SpotifyConnectProvider(PluginProvider):
         """
         Return StreamDetails for streaming the Spotify Connect audio.
 
-        Side-effect-free: ownership is claimed in on_source_selected (which the
-        streams controller fires before this method on the actual stream
-        request). Keeping this idempotent means preload paths can fetch
-        streamdetails without claiming the source and blocking a cross-queue
-        handoff.
+        Side-effect-free: ownership is claimed in on_source_selected, which the
+        streams controller fires before this method on every stream request;
+        this method runs once per session.
 
         Raises AudioError when MA is not the active Spotify Connect device and
         no previous playback context is known to resume — the user then has to

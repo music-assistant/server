@@ -138,11 +138,11 @@ class _ReceiverDaemon:
     stop_called: bool = False
     # Currently active player (the one currently playing or selected)
     active_player_id: str | None = None
-    # in_use_by_player: the queue currently streaming us. Claimed in
-    # on_source_selected (NOT in get_stream_details — that path also runs
-    # from queue preload, where claiming would block a later cross-queue
-    # handoff). Released in on_source_unselected when the session id
-    # matches, or in _clear_active_player on external session disconnect.
+    # in_use_by_player: the player currently streaming us. Claimed in
+    # on_source_selected (NOT in get_stream_details, which MA calls once per
+    # session, not for every stream request). Released in on_source_unselected
+    # when the session id matches, or in _clear_active_player on external
+    # session disconnect.
     in_use_by_player: str | None = None
     # active_session_id is the controller-provided token for the current
     # stream request — used to reject stale on_source_unselected callbacks
@@ -284,11 +284,9 @@ class AirPlayReceiverProvider(PluginProvider):
         """
         Return StreamDetails for streaming the AirPlay audio to a queue.
 
-        Side-effect-free: ownership is claimed in on_source_selected (which the
-        streams controller fires before this method on the actual stream
-        request). Keeping this idempotent means preload paths like
-        player_queues._load_item can fetch streamdetails without claiming the
-        source and blocking a subsequent cross-queue handoff.
+        Side-effect-free: ownership is claimed in on_source_selected, which the
+        streams controller fires before this method on every stream request;
+        this method runs once per session.
 
         :raises AudioError: When no AirPlay client streams to the receiver.
         """
@@ -367,10 +365,9 @@ class AirPlayReceiverProvider(PluginProvider):
             except Exception as err:  # noqa: BLE001 - a failing stop must not block the new source
                 self.logger.debug("Failed to stop previous player %s: %s", prev_player_id, err)
 
-        # Claim ownership for this queue. The lock lives here (not in
-        # get_stream_details) so preload paths can fetch streamdetails without
-        # accidentally blocking a subsequent cross-queue handoff at the actual
-        # stream request.
+        # Claim ownership for this player. The lock lives here (not in
+        # get_stream_details) because this hook runs for every stream request,
+        # get_stream_details only once per session.
         daemon.in_use_by_player = owner_player_id
         # Record this request's session id so a later on_source_unselected can
         # tell whether it is the live teardown or a stale callback from a

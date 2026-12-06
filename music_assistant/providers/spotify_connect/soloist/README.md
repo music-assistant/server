@@ -66,7 +66,7 @@ uses the shared `helpers/pulse_capture.py` infrastructure: a private per-MA Puls
 daemon hosting one `module-pipe-sink` per daemon, delivering s32le/44.1kHz/2ch PCM into
 a FIFO. The daemon is spawned with `PULSE_SERVER`/`PULSE_SINK` pointing at its sink.
 
-- `get_stream_source()` is a **pure read** (it also runs from queue preload): it returns
+- `get_stream_source()` is a **pure read** (it runs when stream details are resolved): it returns
   the FIFO as a `NAMED_PIPE` source or raises when no usable sink exists. ffmpeg reads the
   FIFO directly and is the single pacing owner (`-readrate` with a small initial burst).
 - A **generation watcher** detects a restarted pulse daemon and recreates the sink;

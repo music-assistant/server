@@ -995,7 +995,7 @@ class PlaybackMixin(_PlayerControllerBase):
                 "Ignore PLAY request to player %s: player is already playing", player.name
             )
             return
-        # If an AudioSource is the active queue item, proxy play to the plugin
+        # If a live AudioSource plays on the player, proxy play to the plugin
         if active := self._get_active_audio_source(player):
             audio_source, plugin_prov = active
             if audio_source.can_play_pause:
@@ -1067,7 +1067,7 @@ class PlaybackMixin(_PlayerControllerBase):
         if player.fake_paused and not player.fake_pause_ending:
             # paused already: its pause timeout runs from the first pause
             return
-        # If an AudioSource is the active queue item, proxy pause to the plugin
+        # If a live AudioSource plays on the player, proxy pause to the plugin
         if active := self._get_active_audio_source(player):
             audio_source, plugin_prov = active
             if audio_source.can_play_pause:

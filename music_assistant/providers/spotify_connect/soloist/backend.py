@@ -331,7 +331,7 @@ class SoloistBackend(SpotifyConnectBackend):
         """
         Return the NAMED_PIPE stream source delivering the capture sink's PCM.
 
-        Side-effect-free (it also runs from queue preload): the sink is only
+        Side-effect-free (it runs when stream details are resolved): the sink is only
         read here — (re)creation is owned by the daemon supervisor and the
         generation watcher.
 

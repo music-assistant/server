@@ -243,17 +243,17 @@ class TestAudioSourceContract:
     @pytest.mark.asyncio
     async def test_get_stream_details_is_side_effect_free(self) -> None:
         """get_stream_details must not claim the lock — that lives in on_source_selected."""
-        # This is the core invariant that lets queue preload fetch streamdetails
-        # without blocking a later cross-queue handoff at the actual stream
-        # request. See the PluginProvider.get_audio_sources docstring.
+        # MA fetches streamdetails once per session but selects the source for
+        # every stream request, so the claim belongs in on_source_selected.
+        # See the PluginProvider.get_audio_sources docstring.
         prov = _FakePluginProvider(_audio_source())
         sd = await prov.get_stream_details("main", MediaType.AUDIO_SOURCE)
         assert sd.media_type == MediaType.AUDIO_SOURCE
         assert sd.stream_type == StreamType.CUSTOM
         assert sd.stream_metadata is not None
         assert prov._in_use_by_player is None
-        # Calling it again from a different queue must also be side-effect-free
-        # — no busy raise, no claim — so preload from any queue is safe.
+        # Calling it again must also be side-effect-free — no busy raise, no
+        # claim.
         sd2 = await prov.get_stream_details("main", MediaType.AUDIO_SOURCE)
         assert sd2.media_type == MediaType.AUDIO_SOURCE
         assert prov._in_use_by_player is None
@@ -369,11 +369,11 @@ class TestAudioSourceContract:
     @pytest.mark.asyncio
     async def test_reconnect_with_cached_streamdetails_reclaims_lock(self) -> None:
         """A follow-up GET that reuses cached streamdetails must re-fire the claim."""
-        # The streams controller fires on_source_selected for every AudioSource
-        # GET, regardless of whether streamdetails are cached from a previous
-        # request. So a disconnect/reconnect for the same queue item re-claims
+        # The streams controller fires on_source_selected for every stream
+        # request of a live source, also when its session holds the
+        # streamdetails of an earlier request. So a disconnect/reconnect re-claims
         # the lock with a fresh session id, even though get_stream_details is
-        # skipped via the cache. Verify the provider-level invariant: a new
+        # not called again. Verify the provider-level invariant: a new
         # on_source_selected fully re-establishes ownership.
         prov = _FakePluginProvider(_audio_source())
         # Request 1 — full lifecycle
@@ -394,21 +394,17 @@ class TestAudioSourceContract:
 
     @pytest.mark.asyncio
     async def test_preload_get_stream_details_does_not_block_handoff(self) -> None:
-        """Queue preload must not claim the source and block a later handoff."""
-        # Reviewer-flagged scenario: player_queues._load_item calls
-        # audio.get_stream_details during queue preparation, BEFORE the HTTP
-        # stream request reaches serve_queue_item_stream. If get_stream_details
-        # claimed the lock, a cross-queue takeover would fail here with
-        # ResourceBusyError before the new queue's on_source_selected ever
-        # gets a chance to do the handoff. Pushing the claim into
-        # on_source_selected keeps preload side-effect-free.
+        """Fetching streamdetails must not claim the source and block a later handoff."""
+        # If get_stream_details claimed the lock, a fetch while another player
+        # holds the source would raise ResourceBusyError or take it over before
+        # the new player's on_source_selected gets a chance to do the handoff.
         prov = _FakePluginProvider(_audio_source())
         # Queue A is actively streaming
         await prov.on_source_selected("main", "player_a", "queue_a", "session_1")
         await prov.get_stream_details("main", MediaType.AUDIO_SOURCE)
         assert prov._in_use_by_player == "queue_a"
-        # Queue B's preload fetches streamdetails — must NOT raise busy, must
-        # NOT alter ownership.
+        # Queue B fetches streamdetails — must NOT raise busy, must NOT alter
+        # ownership.
         sd = await prov.get_stream_details("main", MediaType.AUDIO_SOURCE)
         assert sd.media_type == MediaType.AUDIO_SOURCE
         assert prov._in_use_by_player == "queue_a"
