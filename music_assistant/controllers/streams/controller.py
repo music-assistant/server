@@ -2809,7 +2809,7 @@ class StreamsController(CoreController):
         :param queue_item: The queue item, with its stream details resolved.
         :param player: The protocol that renders the stream for the player that fetches it.
         """
-        assert queue_item.streamdetails is not None
+        assert queue_item.streamdetails is not None  # for type checking
         queue_id = request.match_info["queue_id"]
         standard_crossfade_duration = get_standard_crossfade_duration(self.mass)
         crossfade_mode = self._select_item_crossfade_mode(queue, queue_item, player)
@@ -2835,7 +2835,7 @@ class StreamsController(CoreController):
             source_bit_depth=bit_depth_of_source(queue_item.streamdetails),
         )
 
-        # prepare request, add some DLNA/UPNP compatible headers
+        # add some DLNA/UPNP compatible headers
         # icy-name is sanitized (all control chars, not just newlines) to avoid a
         # "Potential header injection attack" ValueError by aiohttp
         # see https://github.com/music-assistant/support/issues/4913
