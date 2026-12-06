@@ -37,6 +37,7 @@ from music_assistant.controllers.streams.audio import (
     CrossfadeHandover,
     StreamsAudio,
     tail_hold_target,
+    tail_release_sizes,
 )
 from music_assistant.controllers.streams.audio_buffer import AudioBuffer
 from music_assistant.controllers.streams.constants import (
@@ -227,13 +228,14 @@ def _queue_item_with_mapping(media_item_cls: type) -> QueueItem:
         # streams in as it arrives, so a second of audio here would only be a second
         # of extra startup delay
         pytest.param(True, True, None, MediaType.TRACK, 1, id="realtime_crossfade"),
+        # Automatic normalization plays a fixed gain, which needs no audio ahead
         pytest.param(
             True,
             False,
             VolumeNormalizationMode.DYNAMIC,
             MediaType.TRACK,
-            2,
-            id="realtime_dynamic_normalization",
+            1,
+            id="realtime_automatic_normalization",
         ),
         pytest.param(False, True, None, MediaType.TRACK, 8, id="non_realtime_crossfade"),
         pytest.param(
@@ -241,16 +243,16 @@ def _queue_item_with_mapping(media_item_cls: type) -> QueueItem:
             False,
             VolumeNormalizationMode.DYNAMIC,
             MediaType.RADIO,
-            3,
-            id="non_realtime_dynamic_radio",
+            2,
+            id="non_realtime_automatic_radio",
         ),
         pytest.param(
             False,
             False,
             VolumeNormalizationMode.DYNAMIC,
             MediaType.TRACK,
-            5,
-            id="non_realtime_dynamic_track",
+            2,
+            id="non_realtime_automatic_track",
         ),
         pytest.param(False, False, None, MediaType.TRACK, 2, id="non_realtime_default"),
     ],
@@ -263,8 +265,6 @@ async def test_ready_threshold_ladder(
     expected_threshold: int,
 ) -> None:
     """The buffered-ready threshold follows the realtime ladder, leaving the old one intact."""
-    # a realtime source is only ever raised above the floor by dynamic normalization,
-    # which genuinely needs its lookahead
     queue = SimpleNamespace(crossfade_enabled=crossfade_enabled)
     mass, scheduled_tasks, _seek_positions = _make_mass_for_get_buffer(queue=queue)
     streamdetails = _make_stream_details(
@@ -394,6 +394,31 @@ def test_nothing_is_held_back_until_the_source_has_delivered_it_all() -> None:
     # yielding above it, so only the last part of the item is retained
     narrow = 8 * pcm_format.pcm_sample_size
     assert tail_hold_target(_item(done), narrow, frame_size) == narrow
+
+
+def test_the_held_tail_is_released_down_to_exactly_its_target() -> None:
+    """Everything above the target goes, in whole frames and at most a second at a time."""
+    frame_size = 4
+    second = 32000
+    target = 8 * second
+
+    # 0.37s above the window comes out in one short slice instead of a whole second
+    assert list(tail_release_sizes(target + 11840, target, frame_size, second)) == [11840]
+    # more than a second above it: whole seconds first, the remainder last
+    above = 2 * second + 11840
+    assert list(tail_release_sizes(target + above, target, frame_size, second)) == [
+        second,
+        second,
+        11840,
+    ]
+    # a partial frame above the target stays held until the rest of its frame arrives
+    assert list(tail_release_sizes(target + 6, target, frame_size, second)) == [4]
+    assert list(tail_release_sizes(target + 3, target, frame_size, second)) == []
+    # at or below the target nothing is released
+    assert list(tail_release_sizes(target, target, frame_size, second)) == []
+    assert list(tail_release_sizes(second, target, frame_size, second)) == []
+    # a target of zero releases all of it
+    assert list(tail_release_sizes(second + 400, 0, frame_size, second)) == [second, 400]
 
 
 # -- StreamsAudio._select_buffered_crossfade --
@@ -1154,6 +1179,7 @@ async def test_smartfade_without_incoming_audio_plays_its_whole_tail_out(
     assert "queue-1" not in audio._crossfade_handover
 
 
+@pytest.mark.usefixtures("virtual_clock")
 async def test_the_tail_is_not_played_out_faster_than_playback(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1192,12 +1218,14 @@ async def test_the_tail_is_not_played_out_faster_than_playback(
     build.assert_awaited_once()
     assert build.await_args is not None
     faded_tail = len(build.await_args.kwargs["fade_out_data"]) / pcm_format.pcm_sample_size
-    # loose bounds keep a loaded machine from failing this; an unpaced play-out
-    # leaves no tail at all
-    assert 6.75 <= faded_tail <= 7.75
+    # the play-out holds each 0.25 second slice until playback reaches it, so two slices
+    # had gone out when the incoming audio showed up; an unpaced play-out leaves no tail
+    # at all
+    assert faded_tail == 7.5
     await audio._crossfade_handover.pop("queue-1").close()
 
 
+@pytest.mark.usefixtures("virtual_clock")
 async def test_the_incoming_item_waits_for_a_fade_still_being_mixed(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1244,7 +1272,7 @@ async def test_the_incoming_item_waits_for_a_fade_still_being_mixed(
     audio._crossfade_pending["queue-1"] = ("next", asyncio.Event())
     started = asyncio.get_event_loop().time()
     assert await audio._await_pending_crossfade(queue, item, "session-1") is None
-    assert asyncio.get_event_loop().time() - started >= 0.2
+    assert asyncio.get_event_loop().time() - started == pytest.approx(0.2)
 
 
 async def test_a_realtime_item_waits_for_its_fade_within_the_speakers_patience(
@@ -2193,6 +2221,7 @@ def _single_item_handler(
     controller.audio = audio
     controller._open_item_streams = {}
     controller._ended_item_streams = {}
+    controller._items_served_to_end = {}
     controller.logger = MagicMock()
     controller._log_request = MagicMock()
     controller.get_crossfade_mode = MagicMock(return_value=CrossfadeMode.SMART_CROSSFADE)
@@ -2374,7 +2403,6 @@ def _flow_handler(
     controller._open_item_streams = {}
     controller._flow_bytes_sent = {}
     controller._active_output_streams = 0
-    controller._flow_mode_owners = {}
     controller._boundary_mix_owners = {}
     controller.get_crossfade_mode = MagicMock(return_value=CrossfadeMode.DISABLED)
 
@@ -2552,7 +2580,6 @@ async def test_single_item_handler_ends_a_failed_stream_instead_of_raising(
     """The response is already sent, so a failed item ends it instead of raising."""
     controller, request, _ = _single_item_handler(is_realtime=False, capture_ffmpeg=monkeypatch)
     controller._active_output_streams = 0
-    controller._flow_mode_owners = {}
     controller._boundary_mix_owners = {}
 
     async def _failing_stream(**_kwargs: Any) -> AsyncGenerator[bytes]:

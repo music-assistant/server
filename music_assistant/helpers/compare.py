@@ -333,7 +333,8 @@ def _compare_album_metadata(
     # compare album artist(s)
     # providers list different performers for the same retail product,
     # so a shared barcode/ASIN needs just one shared artist
-    if not compare_artists(
+    # a loose compare takes an album stored without artists as unknown, not as a conflict
+    if (strict or (base_item.artists and compare_item.artists)) and not compare_artists(
         base_item.artists, compare_item.artists, not strict or secondary_external_id_match
     ):
         return AlbumMatchEvidence.NO_MATCH
@@ -517,7 +518,7 @@ def compare_track(
             if compare_album(track_album, compare_item.album, False):
                 return True
 
-    # fallback edge case: albumless track with same duration
+    # fallback edge case: albumless track with the same duration, to the second
     if (
         base_item.album is None
         and compare_item.album is None
@@ -525,7 +526,7 @@ def compare_track(
         and compare_item.disc_number == 0
         and base_item.track_number == 0
         and compare_item.track_number == 0
-        and base_item.duration == compare_item.duration
+        and abs(base_item.duration - compare_item.duration) < 1
     ):
         return True
 
@@ -1511,7 +1512,7 @@ def _album_years_match(
     )
 
 
-def _duration_close(base_duration: int, compare_duration: int, tolerance: int) -> bool:
+def _duration_close(base_duration: float, compare_duration: float, tolerance: int) -> bool:
     """Return True if two track durations (in seconds) are within tolerance."""
     return abs(base_duration - compare_duration) <= tolerance
 

@@ -1,5 +1,5 @@
 """
-Tests for a radio station or live source that a Sonos speaker plays as an item of its cloud queue.
+Tests for a radio station that a Sonos speaker plays as an item of its cloud queue.
 
 Such a stream never ends by itself. A speaker that ran out of it (it stops reading an
 uncompressed stream after 4 GB) reads its cloud queue to say it played the queue out and
@@ -40,7 +40,7 @@ async def _play_item(
     :param media_types: The media type of each item of the queue, in order.
     :return: The speaker and the record of its queue.
     """
-    player, group = _make_speaker(monkeypatch, live_sources_uncompressed=True)
+    player, group = _make_speaker(monkeypatch)
     queue = PlayerQueue(
         queue_id=QUEUE_ID,
         active=True,
@@ -109,12 +109,9 @@ def _queues(player: SonosPlayer) -> Any:
     return cast("Any", player.mass.player_queues)
 
 
-@pytest.mark.parametrize("media_type", [MediaType.RADIO, MediaType.AUDIO_SOURCE])
-async def test_a_station_the_speaker_played_out_restarts(
-    monkeypatch: pytest.MonkeyPatch, media_type: MediaType
-) -> None:
+async def test_a_station_the_speaker_played_out_restarts(monkeypatch: pytest.MonkeyPatch) -> None:
     """A speaker that ran out of a stream without an end does not ask for it again."""
-    player, _ = await _play_item(monkeypatch, media_type)
+    player, _ = await _play_item(monkeypatch, MediaType.RADIO)
 
     _play_out(player)
 

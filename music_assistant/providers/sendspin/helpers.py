@@ -19,7 +19,6 @@ if TYPE_CHECKING:
         DynamicPairMethodDescriptor,
         PairMethodDescriptor,
     )
-    from aiosendspin.models.management import ManagementResultData
 
     from music_assistant.mass import MusicAssistant
 
@@ -27,7 +26,7 @@ if TYPE_CHECKING:
 
 
 class SecurityActionError(Exception):
-    """A pairing/management action failure carrying a strings.json alert slug for the UI."""
+    """A pairing action failure carrying a strings.json alert slug for the UI."""
 
     def __init__(self, alert_key: str, *, detail: str | None = None) -> None:
         """Initialize with the alert slug and optional untranslated {0}-placeholder detail."""
@@ -54,7 +53,7 @@ _PAIR_ABORT_KEYS = {
 
 
 def error_alert(err: Exception) -> AlertText:
-    """Map a pairing or management failure to a localized operator alert."""
+    """Map a pairing failure to a localized operator alert."""
     if isinstance(err, SecurityActionError):
         return AlertText(err.alert_key, [err.detail] if err.detail is not None else None)
     if isinstance(err, PairingAbortError):
@@ -84,15 +83,12 @@ def action_entry(action: str, *, advanced: bool = False) -> ConfigEntry:
 
 
 def effective_pair_methods(
-    info: ClientHelloPayload | None, config: ManagementResultData | None
-) -> dict[PairMethod, PairMethodDescriptor | DynamicPairMethodDescriptor | None]:
+    info: ClientHelloPayload | None,
+) -> dict[PairMethod, PairMethodDescriptor | DynamicPairMethodDescriptor]:
     """
     Return the pairing methods the device currently offers, with their hello descriptors.
 
-    A pairing config fetched over a management session on the current connection is
-    authoritative; the hello advertisement cannot reflect config changes until reconnect.
-    A method the config enables beyond the hello maps to None. The dynamic pairing code is
-    left out when the hello rules out entering it as digits.
+    The dynamic pairing code is left out when the hello rules out entering it as digits.
     """
     offered = info.supported_pair_methods if info is not None else None
     advertised: dict[PairMethod, PairMethodDescriptor | DynamicPairMethodDescriptor | None] = {}
@@ -102,20 +98,7 @@ def effective_pair_methods(
             PairMethod.STATIC_PAIRING_CODE: offered.static_pairing_code,
             PairMethod.DYNAMIC_PAIRING_CODE: offered.dynamic_pairing_code,
         }
-    methods: dict[PairMethod, PairMethodDescriptor | DynamicPairMethodDescriptor | None]
-    if config is None:
-        methods = {method: d for method, d in advertised.items() if d is not None}
-    else:
-        enabled = {
-            PairMethod.PAIRING_PSK: config.pairing_psk,
-            PairMethod.STATIC_PAIRING_CODE: config.static_pairing_code,
-            PairMethod.DYNAMIC_PAIRING_CODE: config.dynamic_pairing_code,
-        }
-        methods = {
-            method: advertised.get(method)
-            for method, method_config in enabled.items()
-            if method_config is not None and method_config.enabled
-        }
+    methods = {method: d for method, d in advertised.items() if d is not None}
     dynamic = offered.dynamic_pairing_code if offered is not None else None
     if dynamic is not None and PairingCodeFormat.DIGITS.value not in dynamic.formats:
         methods.pop(PairMethod.DYNAMIC_PAIRING_CODE, None)
@@ -128,37 +111,6 @@ def pin_code_format(length: int) -> str:
         half = length // 2
         return f"{'#' * half}-{'#' * half}"
     return "#" * length
-
-
-def effective_unpaired_access(
-    info: ClientHelloPayload | None, config: ManagementResultData | None
-) -> bool:
-    """
-    Whether the device currently offers unpaired access.
-
-    A pairing config fetched over a management session on the current connection is
-    authoritative; the hello advertisement cannot reflect config changes until reconnect.
-    """
-    if config is not None and config.unpaired_access is not None:
-        return config.unpaired_access.enabled
-    return info is not None and info.unpaired_access.enabled
-
-
-# DEPRECATED(spec-pr-183): drop with the management activity itself.
-def speaks_legacy_wire(info: ClientHelloPayload | None) -> bool:
-    """
-    Whether the device's hello arrived on the pre-1.0 wire.
-
-    The management activity is deprecated and no 1.0 device implements it. Asking one
-    anyway costs the operator a request that never answers, and aiosendspin drops the
-    connection to resync the reply channel; a device that does answer is flagged
-    non-compliant, which a strict server turns into a rejection. Both hello shapes below
-    are themselves flagged, so a device that carries one only connects at all while
-    legacy clients are allowed.
-    """
-    if info is None:
-        return False
-    return bool(info.legacy_support_keys_used) or bool(info.legacy_pair_methods_list_used)
 
 
 def bridge_client_id_from_mac(mac: str) -> str:

@@ -51,6 +51,7 @@ def _controller() -> PlayerQueuesController:
         PlayLogEntry("a", seconds_streamed=FIRST_TRACK_STREAMED),
         PlayLogEntry("b"),
     ]
+    queue_data.session_id = "session"
     ctrl._queue_data = {QUEUE_ID: queue_data}
     return ctrl
 

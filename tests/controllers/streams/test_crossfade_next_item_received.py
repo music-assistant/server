@@ -12,6 +12,7 @@ from music_assistant_models.errors import QueueEmpty
 
 from music_assistant.controllers.streams.audio import StreamsAudio
 from music_assistant.models.player_protocol import PlayerProtocol
+from tests.controllers.streams.route_rig import PLAYER_ID, CrossfadeQueueRig
 from tests.controllers.streams.test_crossfade_same_album import (
     OTHER_PROVIDER_ALBUM,
     PROVIDER_ALBUM,
@@ -28,11 +29,9 @@ from tests.controllers.streams.test_crossfade_transition import (
 )
 from tests.controllers.streams.test_crossfade_transition import _queue_item as _flow_item
 from tests.controllers.streams.test_file_stream_crossfade import (
-    _Rig,
     passthrough_encoder,  # noqa: F401
     rig,  # noqa: F401
 )
-from tests.controllers.streams.test_file_stream_route import PLAYER_ID
 from tests.controllers.streams.test_item_voice_over import (
     CLIP_MARKER,
     _declared_track,
@@ -221,7 +220,7 @@ async def test_the_boundary_asks_the_player_that_renders_the_stream_by_then(
 
 
 async def test_the_stream_of_a_file_is_told_the_id_the_file_is_fetched_under(
-    rig: _Rig,  # noqa: F811
+    rig: CrossfadeQueueRig,  # noqa: F811
 ) -> None:
     """A file outlives a change of leader, so its stream gets the id that names the group."""
     await rig.fetch("a")

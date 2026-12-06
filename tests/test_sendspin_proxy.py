@@ -20,6 +20,8 @@ _INGRESS_HEADERS = {"X-Remote-User-ID": "ha-user"}
 _HELLO = '{"type": "client/hello", "payload": {"client_id": "web-1"}}'
 # sent by the fake internal Sendspin server as soon as the proxy connects to it
 _INTERNAL_GREETING = '{"type": "internal/connected"}'
+# an audio frame the fake internal Sendspin server sends right after its greeting
+_INTERNAL_AUDIO = b"\x01\x02"
 
 
 @dataclass
@@ -42,6 +44,7 @@ async def proxy_server() -> AsyncGenerator[_ProxyServer]:
         wsock = web.WebSocketResponse()
         await wsock.prepare(request)
         await wsock.send_str(_INTERNAL_GREETING)
+        await wsock.send_bytes(_INTERNAL_AUDIO)
         async for msg in wsock:
             received.put_nowait(msg)
         return wsock
@@ -342,6 +345,17 @@ class TestSendspinProxyAuth:
         webserver.set_sendspin_player_for_token.assert_called_once_with("token-a", "web-1")
         webserver.set_sendspin_player_for_ingress_client.assert_not_called()
 
+    async def test_token_auth_without_a_client_id_binds_nothing(
+        self, proxy_server: _ProxyServer
+    ) -> None:
+        """A direct client that announces no web player is proxied without binding one."""
+        async with proxy_server.session.ws_connect(proxy_server.url) as client:
+            await client.send_json({"type": "auth", "token": "token-a"})
+            assert await client.receive_json(timeout=5) == {"type": "auth_ok"}
+            assert await client.receive_str(timeout=5) == _INTERNAL_GREETING
+
+        proxy_server.webserver.set_sendspin_player_for_token.assert_not_called()
+
     @pytest.mark.usefixtures("ingress")
     async def test_ingress_auth_binds_the_web_player_to_the_browser(
         self, proxy_server: _ProxyServer
@@ -412,3 +426,137 @@ class TestSendspinProxyAuth:
 
         assert forwarded.data == first_msg
         proxy_server.webserver.set_sendspin_player_for_ingress_client.assert_not_called()
+
+
+class TestSendspinProxyRefusals:
+    """A client that does not authenticate properly is turned away before it is proxied."""
+
+    @pytest.mark.parametrize(
+        ("first_msg", "reason"),
+        [
+            (b"\x00\x01", "Expected text message for auth"),
+            ("not json", "Invalid JSON in auth message"),
+            (_HELLO, "First message must be auth"),
+            ('{"type": "auth"}', "Token required in auth message"),
+        ],
+        ids=["binary", "not_json", "not_auth", "no_token"],
+    )
+    async def test_bad_auth_message_is_refused(
+        self, proxy_server: _ProxyServer, first_msg: str | bytes, reason: str
+    ) -> None:
+        """A first message that is not a token auth message closes the connection."""
+        async with proxy_server.session.ws_connect(proxy_server.url) as client:
+            if isinstance(first_msg, bytes):
+                await client.send_bytes(first_msg)
+            else:
+                await client.send_str(first_msg)
+            closing = await client.receive(timeout=5)
+
+        assert (closing.type, closing.data, closing.extra) == (
+            aiohttp.WSMsgType.CLOSE,
+            4001,
+            reason,
+        )
+        proxy_server.webserver.auth.authenticate_with_token.assert_not_awaited()
+
+    @pytest.mark.parametrize(
+        ("token_check", "reason"),
+        [
+            ({"return_value": None}, "Invalid or expired token"),
+            ({"side_effect": RuntimeError("db gone")}, "Authentication error"),
+        ],
+        ids=["unknown_token", "failing_check"],
+    )
+    async def test_token_that_does_not_check_out_is_refused(
+        self, proxy_server: _ProxyServer, token_check: dict[str, object], reason: str
+    ) -> None:
+        """An unknown token or a failing token check closes the connection and binds no player."""
+        proxy_server.webserver.auth.authenticate_with_token.configure_mock(**token_check)
+        async with proxy_server.session.ws_connect(proxy_server.url) as client:
+            await client.send_json({"type": "auth", "token": "expired", "client_id": "web-1"})
+            closing = await client.receive(timeout=5)
+
+        assert (closing.type, closing.data, closing.extra) == (
+            aiohttp.WSMsgType.CLOSE,
+            4001,
+            reason,
+        )
+        proxy_server.webserver.set_sendspin_player_for_token.assert_not_called()
+
+    async def test_silent_client_is_refused_after_the_wait(
+        self, proxy_server: _ProxyServer, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A direct client that never authenticates is closed once the wait is over."""
+        monkeypatch.setattr(sendspin_proxy, "AUTH_TIMEOUT", 0.01)
+        async with proxy_server.session.ws_connect(proxy_server.url) as client:
+            closing = await client.receive(timeout=5)
+
+        assert (closing.type, closing.data, closing.extra) == (
+            aiohttp.WSMsgType.CLOSE,
+            4001,
+            "Authentication timeout",
+        )
+
+    async def test_ingress_request_without_a_user_is_refused(
+        self, proxy_server: _ProxyServer, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """An Ingress request Home Assistant did not sign a user in for is closed right away."""
+        monkeypatch.setattr(sendspin_proxy, "is_request_from_ingress_proxy", lambda _request: True)
+        monkeypatch.setattr(sendspin_proxy, "get_authenticated_user", AsyncMock(return_value=None))
+        async with proxy_server.session.ws_connect(
+            proxy_server.url, headers=_INGRESS_HEADERS
+        ) as client:
+            closing = await client.receive(timeout=5)
+
+        assert (closing.type, closing.data, closing.extra) == (
+            aiohttp.WSMsgType.CLOSE,
+            4001,
+            "Ingress authentication failed",
+        )
+
+    async def test_without_a_sendspin_server_the_client_is_closed(
+        self, handler: SendspinProxyHandler, mock_webserver: MagicMock
+    ) -> None:
+        """When no Sendspin server comes up during the retries the client is closed."""
+        mock_ws_response = AsyncMock(spec=web.WebSocketResponse)
+        mock_ws_response.closed = False
+        mock_webserver.internal_sendspin_url = None
+        mock_ws_connect = AsyncMock()
+
+        with (
+            patch.object(handler, "_authenticate", return_value=MagicMock()),
+            patch("aiohttp.web.WebSocketResponse", return_value=mock_ws_response),
+            patch.object(handler.mass, "http_session", create=True) as mock_session,
+            patch(
+                "music_assistant.controllers.webserver.sendspin_proxy.asyncio.sleep",
+                new_callable=AsyncMock,
+            ) as mock_sleep,
+            patch(
+                "music_assistant.controllers.webserver.sendspin_proxy.is_request_from_ingress_proxy",
+                return_value=False,
+            ),
+        ):
+            mock_session.ws_connect = mock_ws_connect
+            request = make_mocked_request("GET", "/sendspin")
+            await handler.handle_sendspin_proxy(request)
+
+        # it waited between all five attempts before giving up
+        assert mock_sleep.await_count == 4
+        mock_ws_connect.assert_not_awaited()
+        mock_ws_response.close.assert_called_once_with(code=1011, message=b"Internal server error")
+
+
+class TestSendspinProxyForwarding:
+    """Frames pass between the client and the Sendspin server in both directions."""
+
+    async def test_audio_passes_both_ways(self, proxy_server: _ProxyServer) -> None:
+        """Audio from the Sendspin server reaches the client, and audio from the client the server."""
+        async with proxy_server.session.ws_connect(proxy_server.url) as client:
+            await client.send_json({"type": "auth", "token": "token-a"})
+            assert await client.receive_json(timeout=5) == {"type": "auth_ok"}
+            assert await client.receive_str(timeout=5) == _INTERNAL_GREETING
+            assert await client.receive_bytes(timeout=5) == _INTERNAL_AUDIO
+            await client.send_bytes(b"\x03\x04")
+            forwarded = await asyncio.wait_for(proxy_server.received.get(), 5)
+
+        assert forwarded.data == b"\x03\x04"

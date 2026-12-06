@@ -11,7 +11,7 @@ import time
 from typing import TYPE_CHECKING, Any, cast
 from urllib.parse import parse_qs, quote, urlparse
 
-from aiohttp import ClientError
+from aiohttp import ClientError, ClientResponseError
 from music_assistant_models.enums import (
     ContentType,
     ImageType,
@@ -62,6 +62,7 @@ TOKEN_URL = "https://secure.soundcloud.com/oauth/token"  # noqa: S105 - endpoint
 # renew the access token this many seconds before it expires
 TOKEN_REFRESH_BUFFER = 300
 TOKEN_REFRESH_RETRY_DELAY = 60
+TOKEN_REFRESH_MAX_RETRY_DELAY = 900
 
 # Soundcloud documents no rate limit for its web api, so stay at a conservative pace
 API_RATE_LIMIT = 4
@@ -194,6 +195,8 @@ class SoundcloudMusicProvider(RecommendationPayloadMixin, MusicProvider):
     _me: dict[str, Any]
     _token_expires_at: int | None = None
     _token_lock: asyncio.Lock
+    _token_refresh_failures: int = 0
+    _token_retry_at: float = 0
 
     @property
     def account_id(self) -> str | None:
@@ -421,6 +424,201 @@ class SoundcloudMusicProvider(RecommendationPayloadMixin, MusicProvider):
         msg = f"Invalid browse path: {path}"
         raise InvalidDataError(msg)
 
+    @use_cache(3600 * 24 * 14)  # Cache for 14 days
+    async def get_artist(self, prov_artist_id: str) -> Artist:
+        """Get full artist details by id."""
+        artist_obj = await self._soundcloud.get_user_details(prov_artist_id)
+        msg = f"Soundcloud artist {prov_artist_id} is not available"
+        if not artist_obj:
+            raise MediaNotFoundError(msg)
+        try:
+            return await self._parse_artist(artist_obj)
+        except (KeyError, TypeError, InvalidDataError, IndexError) as error:
+            self.logger.debug("Skipping artist %s: %s", prov_artist_id, describe_sync_error(error))
+            raise MediaNotFoundError(msg) from error
+
+    @use_cache(3600 * 24 * 14)  # Cache for 14 days
+    async def get_track(self, prov_track_id: str) -> Track:
+        """Get full track details by id."""
+        track_obj = await self._soundcloud.get_track_details(prov_track_id)
+        try:
+            return await self._parse_track(track_obj[0])
+        except (KeyError, TypeError, InvalidDataError, IndexError) as error:
+            self.logger.debug("Skipping track %s: %s", prov_track_id, describe_sync_error(error))
+            msg = f"Soundcloud track {prov_track_id} is not available"
+            raise MediaNotFoundError(msg) from error
+
+    @use_cache(3600 * 24 * 14)  # Cache for 14 days
+    async def get_playlist(self, prov_playlist_id: str) -> Playlist:
+        """Get full playlist details by id."""
+        playlist_obj = await self._get_playlist_object(prov_playlist_id)
+        try:
+            return await self._parse_playlist(playlist_obj)
+        except (KeyError, TypeError, InvalidDataError, IndexError) as error:
+            self.logger.debug(
+                "Skipping playlist %s: %s", prov_playlist_id, describe_sync_error(error)
+            )
+            msg = f"Soundcloud playlist {prov_playlist_id} is not available"
+            raise MediaNotFoundError(msg) from error
+
+    @use_cache(3600 * 3, allow_expired_cache=True)  # Cache for 3 hours
+    async def get_playlist_tracks(self, prov_playlist_id: str, page: int = 0) -> list[Track]:
+        """Get playlist tracks."""
+        result: list[Track] = []
+        if page > 0:
+            # TODO: soundcloud doesn't seem to support paging for playlist tracks ?!
+            return result
+        playlist_obj = await self._get_playlist_object(prov_playlist_id)
+        if "tracks" not in playlist_obj:
+            return result
+        drm_protected = 0
+        tracks = await self._with_full_track_objects(playlist_obj["tracks"])
+        for index, item in enumerate(tracks, 1):
+            try:
+                result.append(await self._parse_track(item, index))
+            except DrmProtectedTrackError:
+                drm_protected += 1
+                continue
+            except (KeyError, TypeError, InvalidDataError, IndexError) as error:
+                self.logger.debug(
+                    "Skipping track %s in playlist %s: %s",
+                    _item_id(item),
+                    prov_playlist_id,
+                    describe_sync_error(error),
+                )
+                continue
+        if drm_protected:
+            self.logger.debug(
+                "Skipped %s DRM protected track(s) in Soundcloud playlist %s",
+                drm_protected,
+                prov_playlist_id,
+            )
+        return result
+
+    @use_cache(3600 * 24 * 14, allow_expired_cache=True)  # Cache for 14 days
+    async def get_artist_toptracks(self, prov_artist_id: str) -> list[Track]:
+        """Get a list of (max 100, API doesn't allow a higher limit) tracks for the given artist."""
+        tracks_obj = await self._soundcloud.get_tracks_from_user(prov_artist_id, 100)
+
+        tracks: list[Track] = []
+
+        # Try multiple fallback mechanisms to get tracks collection
+        collection = self._extract_collection(tracks_obj)
+
+        # If still no collection, try getting popular tracks
+        if not collection:
+            try:
+                popular_tracks_obj = await self._soundcloud.get_popular_tracks_user(
+                    prov_artist_id, 100
+                )
+                collection = self._extract_collection(popular_tracks_obj)
+            except ClientError as error:
+                self.logger.debug("Failed to get popular tracks: %s", error)
+
+        # If no collection found, log warning and return empty list
+        if not collection:
+            self.logger.warning(
+                "No tracks found for artist %s (tried collection, items, and popular tracks)",
+                prov_artist_id,
+            )
+            return tracks
+
+        drm_protected = 0
+        for item in collection:
+            try:
+                track = await self._parse_track(item)
+                tracks.append(track)
+            except DrmProtectedTrackError:
+                drm_protected += 1
+                continue
+            except (KeyError, TypeError, InvalidDataError, IndexError) as error:
+                self.logger.debug(
+                    "Skipping track %s: %s", _item_id(item), describe_sync_error(error)
+                )
+                continue
+        if drm_protected:
+            self.logger.debug(
+                "Skipped %s DRM protected track(s) in the top tracks of Soundcloud artist %s",
+                drm_protected,
+                prov_artist_id,
+            )
+        return tracks
+
+    @use_cache(3600 * 24 * 14, allow_expired_cache=True)  # Cache for 14 days
+    async def get_similar_tracks(self, prov_track_id: str, limit: int = 25) -> list[Track]:
+        """Retrieve a dynamic list of tracks based on the provided item."""
+        tracks_obj = await self._soundcloud.get_recommended(prov_track_id, limit)
+        tracks: list[Track] = []
+
+        # Check if we have a valid response with tracks collection
+        collection = self._extract_collection(tracks_obj)
+
+        if not collection:
+            self.logger.warning("No similar tracks found for track %s", prov_track_id)
+            return tracks
+
+        drm_protected = 0
+        for item in collection:
+            try:
+                track = await self._parse_track(item)
+                tracks.append(track)
+            except DrmProtectedTrackError:
+                drm_protected += 1
+                continue
+            except (KeyError, TypeError, InvalidDataError, IndexError) as error:
+                self.logger.debug(
+                    "Skipping track %s: %s", _item_id(item), describe_sync_error(error)
+                )
+                continue
+
+        if drm_protected:
+            self.logger.debug(
+                "Skipped %s DRM protected track(s) in tracks similar to Soundcloud track %s",
+                drm_protected,
+                prov_track_id,
+            )
+        return tracks
+
+    async def get_stream_details(self, item_id: str, media_type: MediaType) -> StreamDetails:
+        """Return the content details for the given track when it will be streamed."""
+        full_json = await self._soundcloud.get_track_details(item_id)
+        track_info = full_json[0] if full_json and isinstance(full_json, list) else None
+        if track_info and _is_drm_protected(track_info):
+            # this track should never have been imported, but it may predate that check
+            raise DrmProtectedTrackError(item_id)
+        url = await self._get_stream_url(track_info) if track_info else None
+        if not url:
+            msg = f"No stream URL available for Soundcloud track {item_id}"
+            raise MediaNotFoundError(msg)
+        # Parse CDN URL expiry to avoid seeking with an expired URL.
+        # SoundCloud CDN URLs are short-lived; seeking starts a new FFmpeg process
+        # that makes a fresh HTTP request to the stored URL, which may have expired.
+        expiration = 30  # conservative default if expiry cannot be determined
+        if parsed_qs := parse_qs(urlparse(url).query):
+            for param in ("Expires", "expires", "expire"):
+                if expire_ts := parsed_qs.get(param, [None])[0]:
+                    expiration = max(30, int(expire_ts) - int(time.time()) - 10)
+                    break
+        return StreamDetails(
+            provider=self.instance_id,
+            item_id=item_id,
+            # let ffmpeg work out the details itself as
+            # soundcloud uses a mix of different content types and streaming methods
+            audio_format=AudioFormat(
+                content_type=ContentType.UNKNOWN,
+            ),
+            stream_type=StreamType.HLS
+            if (
+                url.startswith("https://cf-hls-media.sndcdn.com")
+                or urlparse(url).path.endswith(".m3u8")
+            )
+            else StreamType.HTTP,
+            path=url,
+            can_seek=True,
+            allow_seek=True,
+            expiration=expiration,
+        )
+
     async def _browse_library_folder(
         self, folder: str
     ) -> Sequence[MediaItemType | ItemMapping | BrowseFolder]:
@@ -507,43 +705,6 @@ class SoundcloudMusicProvider(RecommendationPayloadMixin, MusicProvider):
             )
         return tracks
 
-    @use_cache(3600 * 24 * 14)  # Cache for 14 days
-    async def get_artist(self, prov_artist_id: str) -> Artist:
-        """Get full artist details by id."""
-        artist_obj = await self._soundcloud.get_user_details(prov_artist_id)
-        msg = f"Soundcloud artist {prov_artist_id} is not available"
-        if not artist_obj:
-            raise MediaNotFoundError(msg)
-        try:
-            return await self._parse_artist(artist_obj)
-        except (KeyError, TypeError, InvalidDataError, IndexError) as error:
-            self.logger.debug("Skipping artist %s: %s", prov_artist_id, describe_sync_error(error))
-            raise MediaNotFoundError(msg) from error
-
-    @use_cache(3600 * 24 * 14)  # Cache for 14 days
-    async def get_track(self, prov_track_id: str) -> Track:
-        """Get full track details by id."""
-        track_obj = await self._soundcloud.get_track_details(prov_track_id)
-        try:
-            return await self._parse_track(track_obj[0])
-        except (KeyError, TypeError, InvalidDataError, IndexError) as error:
-            self.logger.debug("Skipping track %s: %s", prov_track_id, describe_sync_error(error))
-            msg = f"Soundcloud track {prov_track_id} is not available"
-            raise MediaNotFoundError(msg) from error
-
-    @use_cache(3600 * 24 * 14)  # Cache for 14 days
-    async def get_playlist(self, prov_playlist_id: str) -> Playlist:
-        """Get full playlist details by id."""
-        playlist_obj = await self._get_playlist_object(prov_playlist_id)
-        try:
-            return await self._parse_playlist(playlist_obj)
-        except (KeyError, TypeError, InvalidDataError, IndexError) as error:
-            self.logger.debug(
-                "Skipping playlist %s: %s", prov_playlist_id, describe_sync_error(error)
-            )
-            msg = f"Soundcloud playlist {prov_playlist_id} is not available"
-            raise MediaNotFoundError(msg) from error
-
     async def _get_playlist_object(self, prov_playlist_id: str) -> dict[str, Any]:
         """Get playlist object from Soundcloud API based on playlist ID type."""
         # Handle playlist id's which are actually numbers
@@ -556,89 +717,6 @@ class SoundcloudMusicProvider(RecommendationPayloadMixin, MusicProvider):
         result = await self._soundcloud.get_playlist_details(prov_playlist_id)
         return cast("dict[str, Any]", result)
 
-    @use_cache(3600 * 3, allow_expired_cache=True)  # Cache for 3 hours
-    async def get_playlist_tracks(self, prov_playlist_id: str, page: int = 0) -> list[Track]:
-        """Get playlist tracks."""
-        result: list[Track] = []
-        if page > 0:
-            # TODO: soundcloud doesn't seem to support paging for playlist tracks ?!
-            return result
-        playlist_obj = await self._get_playlist_object(prov_playlist_id)
-        if "tracks" not in playlist_obj:
-            return result
-        drm_protected = 0
-        tracks = await self._with_full_track_objects(playlist_obj["tracks"])
-        for index, item in enumerate(tracks, 1):
-            try:
-                result.append(await self._parse_track(item, index))
-            except DrmProtectedTrackError:
-                drm_protected += 1
-                continue
-            except (KeyError, TypeError, InvalidDataError, IndexError) as error:
-                self.logger.debug(
-                    "Skipping track %s in playlist %s: %s",
-                    _item_id(item),
-                    prov_playlist_id,
-                    describe_sync_error(error),
-                )
-                continue
-        if drm_protected:
-            self.logger.debug(
-                "Skipped %s DRM protected track(s) in Soundcloud playlist %s",
-                drm_protected,
-                prov_playlist_id,
-            )
-        return result
-
-    @use_cache(3600 * 24 * 14, allow_expired_cache=True)  # Cache for 14 days
-    async def get_artist_toptracks(self, prov_artist_id: str) -> list[Track]:
-        """Get a list of (max 100, API doesn't allow a higher limit) tracks for the given artist."""
-        tracks_obj = await self._soundcloud.get_tracks_from_user(prov_artist_id, 100)
-
-        tracks: list[Track] = []
-
-        # Try multiple fallback mechanisms to get tracks collection
-        collection = self._extract_collection(tracks_obj)
-
-        # If still no collection, try getting popular tracks
-        if not collection:
-            try:
-                popular_tracks_obj = await self._soundcloud.get_popular_tracks_user(
-                    prov_artist_id, 100
-                )
-                collection = self._extract_collection(popular_tracks_obj)
-            except ClientError as error:
-                self.logger.debug("Failed to get popular tracks: %s", error)
-
-        # If no collection found, log warning and return empty list
-        if not collection:
-            self.logger.warning(
-                "No tracks found for artist %s (tried collection, items, and popular tracks)",
-                prov_artist_id,
-            )
-            return tracks
-
-        drm_protected = 0
-        for item in collection:
-            try:
-                track = await self._parse_track(item)
-                tracks.append(track)
-            except DrmProtectedTrackError:
-                drm_protected += 1
-                continue
-            except (KeyError, TypeError, InvalidDataError, IndexError) as error:
-                self.logger.debug(
-                    "Skipping track %s: %s", _item_id(item), describe_sync_error(error)
-                )
-                continue
-        if drm_protected:
-            self.logger.debug(
-                "Skipped %s DRM protected track(s) in the top tracks of Soundcloud artist %s",
-                drm_protected,
-                prov_artist_id,
-            )
-        return tracks
-
     def _extract_collection(
         self, api_response: dict[str, Any] | None
     ) -> list[dict[str, Any]] | None:
@@ -646,41 +724,6 @@ class SoundcloudMusicProvider(RecommendationPayloadMixin, MusicProvider):
         if not api_response:
             return None
         return api_response.get("collection") or api_response.get("items")
-
-    @use_cache(3600 * 24 * 14, allow_expired_cache=True)  # Cache for 14 days
-    async def get_similar_tracks(self, prov_track_id: str, limit: int = 25) -> list[Track]:
-        """Retrieve a dynamic list of tracks based on the provided item."""
-        tracks_obj = await self._soundcloud.get_recommended(prov_track_id, limit)
-        tracks: list[Track] = []
-
-        # Check if we have a valid response with tracks collection
-        collection = self._extract_collection(tracks_obj)
-
-        if not collection:
-            self.logger.warning("No similar tracks found for track %s", prov_track_id)
-            return tracks
-
-        drm_protected = 0
-        for item in collection:
-            try:
-                track = await self._parse_track(item)
-                tracks.append(track)
-            except DrmProtectedTrackError:
-                drm_protected += 1
-                continue
-            except (KeyError, TypeError, InvalidDataError, IndexError) as error:
-                self.logger.debug(
-                    "Skipping track %s: %s", _item_id(item), describe_sync_error(error)
-                )
-                continue
-
-        if drm_protected:
-            self.logger.debug(
-                "Skipped %s DRM protected track(s) in tracks similar to Soundcloud track %s",
-                drm_protected,
-                prov_track_id,
-            )
-        return tracks
 
     async def _get_stream_url(self, track_info: dict[str, Any]) -> str | None:
         """
@@ -720,46 +763,6 @@ class SoundcloudMusicProvider(RecommendationPayloadMixin, MusicProvider):
                 continue
             return url
         return preview_url
-
-    async def get_stream_details(self, item_id: str, media_type: MediaType) -> StreamDetails:
-        """Return the content details for the given track when it will be streamed."""
-        full_json = await self._soundcloud.get_track_details(item_id)
-        track_info = full_json[0] if full_json and isinstance(full_json, list) else None
-        if track_info and _is_drm_protected(track_info):
-            # this track should never have been imported, but it may predate that check
-            raise DrmProtectedTrackError(item_id)
-        url = await self._get_stream_url(track_info) if track_info else None
-        if not url:
-            msg = f"No stream URL available for Soundcloud track {item_id}"
-            raise MediaNotFoundError(msg)
-        # Parse CDN URL expiry to avoid seeking with an expired URL.
-        # SoundCloud CDN URLs are short-lived; seeking starts a new FFmpeg process
-        # that makes a fresh HTTP request to the stored URL, which may have expired.
-        expiration = 30  # conservative default if expiry cannot be determined
-        if parsed_qs := parse_qs(urlparse(url).query):
-            for param in ("Expires", "expires", "expire"):
-                if expire_ts := parsed_qs.get(param, [None])[0]:
-                    expiration = max(30, int(expire_ts) - int(time.time()) - 10)
-                    break
-        return StreamDetails(
-            provider=self.instance_id,
-            item_id=item_id,
-            # let ffmpeg work out the details itself as
-            # soundcloud uses a mix of different content types and streaming methods
-            audio_format=AudioFormat(
-                content_type=ContentType.UNKNOWN,
-            ),
-            stream_type=StreamType.HLS
-            if (
-                url.startswith("https://cf-hls-media.sndcdn.com")
-                or urlparse(url).path.endswith(".m3u8")
-            )
-            else StreamType.HTTP,
-            path=url,
-            can_seek=True,
-            allow_seek=True,
-            expiration=expiration,
-        )
 
     async def _parse_artist(self, artist_obj: dict[str, Any]) -> Artist:
         """Parse a Soundcloud user response to Artist model object."""
@@ -1041,27 +1044,34 @@ class SoundcloudMusicProvider(RecommendationPayloadMixin, MusicProvider):
         """Renew the access token from the timer."""
         try:
             async with self._token_lock:
-                await self._refresh_access_token()
+                # a request may have failed to renew it while this waited for the lock
+                if time.time() >= self._token_retry_at:
+                    await self._refresh_access_token()
+                    return
         except LoginFailed as err:
             self.unload_with_error(err)
             return
         except (ClientError, TimeoutError) as err:
             self.logger.warning("Refreshing the Soundcloud access token failed, retrying: %s", err)
-            self.mass.call_later(
-                TOKEN_REFRESH_RETRY_DELAY,
-                self._scheduled_token_refresh,
-                task_id=self._token_refresh_task_id,
-            )
+        self.mass.call_later(
+            max(self._token_retry_at - time.time(), 0),
+            self._scheduled_token_refresh,
+            task_id=self._token_refresh_task_id,
+        )
 
     async def _ensure_valid_token(self) -> None:
         """Renew the access token first when it is about to expire."""
         # the timer alone is not enough: it does not run while the host is asleep
-        if not self._token_expiring():
+        if not self._token_expiring() or time.time() < self._token_retry_at:
             return
         async with self._token_lock:
             # a concurrent request may have renewed it while this one waited for the lock
-            if self._token_expiring():
+            if not self._token_expiring() or time.time() < self._token_retry_at:
+                return
+            try:
                 await self._refresh_access_token()
+            except (ClientError, TimeoutError) as err:
+                self.logger.warning("Refreshing the Soundcloud access token failed: %s", err)
 
     def _token_expiring(self) -> bool:
         """Return True when the access token expires within the refresh buffer."""
@@ -1079,19 +1089,25 @@ class SoundcloudMusicProvider(RecommendationPayloadMixin, MusicProvider):
             raise LoginFailed(msg)
         # the web player refreshes with the client the token was issued to
         client_id = _token_claims(self._soundcloud.o_auth).get("client_id")
-        async with self.mass.http_session.post(
-            TOKEN_URL,
-            data={
-                "client_id": client_id or self._soundcloud.client_id,
-                "grant_type": "refresh_token",
-                "refresh_token": refresh_token,
-            },
-        ) as response:
-            if response.status in (400, 401, 403):
-                msg = f"Soundcloud did not accept the refresh token (status {response.status})"
-                raise LoginFailed(msg)
-            response.raise_for_status()
-            token_data = await response.json()
+        try:
+            async with self.mass.http_session.post(
+                TOKEN_URL,
+                data={
+                    "client_id": client_id or self._soundcloud.client_id,
+                    "grant_type": "refresh_token",
+                    "refresh_token": refresh_token,
+                },
+            ) as response:
+                if response.status in (400, 401, 403):
+                    msg = f"Soundcloud did not accept the refresh token (status {response.status})"
+                    raise LoginFailed(msg)
+                response.raise_for_status()
+                token_data = await response.json()
+        except (ClientError, TimeoutError) as err:
+            self._record_token_refresh_failure(err)
+            raise
+        self._token_refresh_failures = 0
+        self._token_retry_at = 0
         # the refresh token is single use, so store the rotated one before anything else
         if new_refresh_token := token_data.get("refresh_token"):
             self._update_setup_data(CONF_REFRESH_TOKEN, new_refresh_token)
@@ -1102,6 +1118,17 @@ class SoundcloudMusicProvider(RecommendationPayloadMixin, MusicProvider):
         self._token_expires_at = _token_claims(auth_token).get("exp")
         self.logger.debug("Refreshed the Soundcloud access token")
         self._schedule_token_refresh()
+
+    def _record_token_refresh_failure(self, err: ClientError | TimeoutError) -> None:
+        """Back off exponentially before the next refresh, at least as long as Retry-After asks."""
+        delay = min(
+            TOKEN_REFRESH_RETRY_DELAY * 2**self._token_refresh_failures,
+            TOKEN_REFRESH_MAX_RETRY_DELAY,
+        )
+        self._token_refresh_failures += 1
+        if isinstance(err, ClientResponseError) and err.headers:
+            delay = max(delay, parse_retry_after(err.headers.get("Retry-After")))
+        self._token_retry_at = time.time() + delay
 
 
 def _item_id(item_obj: Any) -> Any:

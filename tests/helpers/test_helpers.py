@@ -453,6 +453,44 @@ def test_get_primary_ip_address_from_zeroconf_no_addresses() -> None:
     assert util.get_primary_ip_address_from_zeroconf(mock_info, prefer_ipv6=True) is None
 
 
+def test_get_ip_addresses_from_zeroconf_keeps_the_record_order_per_version() -> None:
+    """All usable addresses come back, the preferred version first, each in the record's order."""
+    mock_info = _mock_service_info(
+        ["192.168.1.11", "127.0.0.1", "192.168.1.3", "169.254.1.1", "0.0.0.0"],
+        ["fe80::1", "fd00::2", "::1", "fd00::1", "::"],
+    )
+
+    assert util.get_ip_addresses_from_zeroconf(mock_info) == [
+        "192.168.1.11",
+        "192.168.1.3",
+        "fd00::2",
+        "fd00::1",
+    ]
+    assert util.get_ip_addresses_from_zeroconf(mock_info, prefer_ipv6=True) == [
+        "fd00::2",
+        "fd00::1",
+        "192.168.1.11",
+        "192.168.1.3",
+    ]
+
+
+def test_get_ip_addresses_from_zeroconf_no_addresses() -> None:
+    """A record without usable addresses gives an empty list."""
+    mock_info = _mock_service_info(["127.0.0.1"], ["fe80::1"])
+    assert util.get_ip_addresses_from_zeroconf(mock_info) == []
+
+
+def test_get_primary_ip_address_from_zeroconf_is_the_first_address() -> None:
+    """The primary address is the first of all usable addresses, not the lowest one."""
+    mock_info = _mock_service_info(["192.168.1.11", "192.168.1.3"], ["fd00::2", "fd00::1"])
+
+    for prefer_ipv6 in (False, True):
+        addresses = util.get_ip_addresses_from_zeroconf(mock_info, prefer_ipv6=prefer_ipv6)
+        primary = util.get_primary_ip_address_from_zeroconf(mock_info, prefer_ipv6=prefer_ipv6)
+        assert primary == addresses[0]
+    assert util.get_primary_ip_address_from_zeroconf(mock_info) == "192.168.1.11"
+
+
 def _make_mock_adapter(
     name: str,
     ipv4_addrs: list[str] | None = None,

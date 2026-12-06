@@ -34,7 +34,8 @@ IMPORTANT NOTE:
 We strongly recommend developing on either macOS or Linux and start your development
 environment by running the setup.sh scripts in the scripts folder of the repository.
 This will create a virtual environment and install all dependencies needed for development.
-See also our general DEVELOPMENT.md guide in the repository for more information.
+See also our guide for more information:
+https://contributors.music-assistant.io/providers/other-providers/#plugin-providers
 
 """
 
@@ -449,7 +450,7 @@ class MyDemoPluginprovider(PluginProvider):
         # continue into get_stream_details and stream to the wrong player.
         # A player id stored in the config can be a legacy id of a player that was
         # merged into another one: resolve it with mass.players.resolve_player_id()
-        # where you read it (see DEVELOPMENT.md, "Building your own Plugin Provider").
+        # where you read it (see "Legacy Ids" in the players controller README.md).
 
     async def on_source_unselected(
         self, source_id: str, owner_player_id: str, stream_session_id: str

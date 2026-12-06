@@ -29,6 +29,7 @@ from music_assistant.providers.airplay.constants import (
     AIRPLAY_SPLICE_LEAD_MARGIN_MS,
     AIRPLAY_STALL_RESYNC_HOLDOFF,
     AIRPLAY_STALL_SETTLE_SECONDS,
+    AIRPLAY_STANDBY_TIMEOUT_MARGIN,
     AIRPLAY_START_LEAD_MS,
     ClockReadiness,
     StreamingProtocol,
@@ -36,6 +37,10 @@ from music_assistant.providers.airplay.constants import (
 from music_assistant.providers.airplay.stream_session import AirPlayStreamSession
 
 PCM_SAMPLE_SIZE = 176400  # 44.1kHz / 16-bit / 2ch
+PAUSE_TIMEOUT = 60
+PARK_COMMAND = (
+    f"STANDBY_TIMEOUT_MS={(PAUSE_TIMEOUT + AIRPLAY_STANDBY_TIMEOUT_MARGIN) * 1000}\nACTION=STANDBY"
+)
 
 
 async def _ack_commanded_instant(start_unix_ms: int = 0, *_args: Any, **_kwargs: Any) -> int:
@@ -74,6 +79,7 @@ def _make_session(
     prov = MagicMock()
     # a fresh clock reads as wall-clock time on the cliairplay timeline
     prov.mass.timeline_clock = TimelineClock()
+    prov.mass.player_queues.pause_timeout = PAUSE_TIMEOUT
 
     pcm_format = MagicMock()
     pcm_format.pcm_sample_size = PCM_SAMPLE_SIZE
@@ -755,10 +761,27 @@ async def test_standby_supports_every_connected_streaming_protocol(
     # the park is carried by the session, so it survives the group shrinking
     assert session.parked is True
     for player in players:
-        player.stream.send_cli_command.assert_awaited_once_with("ACTION=STANDBY")
+        player.stream.send_cli_command.assert_awaited_once_with(PARK_COMMAND)
         player.set_state_from_stream.assert_called_once_with(
             state=PlaybackState.PAUSED, stream=player.stream
         )
+
+
+@pytest.mark.asyncio
+async def test_a_park_carries_the_pause_timeout_plus_the_margin() -> None:
+    """The binary is told to keep a park for the pause timeout plus a margin."""
+    session = _make_session(0, 0)
+    mass: Any = session.mass
+    mass.player_queues.pause_timeout = 240
+    player: Any = session.sync_clients[0]
+    player.stream.send_cli_command = AsyncMock(return_value=True)
+
+    assert await session.standby()
+
+    expected_ms = (240 + AIRPLAY_STANDBY_TIMEOUT_MARGIN) * 1000
+    player.stream.send_cli_command.assert_awaited_once_with(
+        f"STANDBY_TIMEOUT_MS={expected_ms}\nACTION=STANDBY"
+    )
 
 
 @pytest.mark.asyncio
@@ -811,7 +834,7 @@ async def test_standby_resumes_warm_on_existing_streams(
     for player in players:
         stream = original_streams[player.protocol_id]
         assert player.stream is stream
-        stream.send_cli_command.assert_awaited_once_with("ACTION=STANDBY")
+        stream.send_cli_command.assert_awaited_once_with(PARK_COMMAND)
         stream.flush.assert_awaited_once_with()
         stream.start.assert_awaited_once_with(expected_start, 10_000)
 
@@ -1630,11 +1653,11 @@ async def test_standby_returns_false_when_command_is_not_delivered() -> None:
     session.sync_clients = [delivered_player, dropped_player, pending_player]
 
     assert await session.standby() is False
-    delivered_player.stream.send_cli_command.assert_awaited_once_with("ACTION=STANDBY")
+    delivered_player.stream.send_cli_command.assert_awaited_once_with(PARK_COMMAND)
     delivered_player.set_state_from_stream.assert_called_once_with(
         state=PlaybackState.PAUSED, stream=delivered_player.stream
     )
-    dropped_player.stream.send_cli_command.assert_awaited_once_with("ACTION=STANDBY")
+    dropped_player.stream.send_cli_command.assert_awaited_once_with(PARK_COMMAND)
     dropped_player.set_state_from_stream.assert_not_called()
     pending_player.stream.send_cli_command.assert_not_awaited()
     pending_player.set_state_from_stream.assert_not_called()
@@ -3035,7 +3058,7 @@ async def test_a_set_parks_without_an_apple_tv_that_does_not_answer() -> None:
     with patch.object(session, "stop_client", new_callable=AsyncMock):
         assert await session.standby()
 
-    speaker.stream.send_cli_command.assert_awaited_once_with("ACTION=STANDBY")
+    speaker.stream.send_cli_command.assert_awaited_once_with(PARK_COMMAND)
     assert session.sync_clients == [speaker]
 
 
@@ -3117,7 +3140,7 @@ async def test_seek_and_pause_of_a_set_never_wait_long_on_an_apple_tv_that_does_
         assert await asyncio.wait_for(session.standby(), 1)
 
     assert speaker.stream.start.await_count == 2
-    speaker.stream.send_cli_command.assert_awaited_once_with("ACTION=STANDBY")
+    speaker.stream.send_cli_command.assert_awaited_once_with(PARK_COMMAND)
     assert session.sync_clients == [speaker]
 
 

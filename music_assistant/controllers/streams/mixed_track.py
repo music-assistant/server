@@ -4,9 +4,9 @@ The stream of a track that is mixed with its neighbours, as audio that can be re
 In a queue that fades its tracks into each other, the stream of a track is more than the
 track. It starts with the end of the mix that the track before it began (the lead-in), and
 it ends with the first part of the mix into the track after it. Each mix is made once,
-while it plays. A player that fetches a track as a file asks for parts of that stream
-again, so what the mixes yield is kept here, and the track's own audio between them is
-read from its buffer. Several players can read the stream beside each other.
+while it plays. A player that fetches a track as a file or an HLS stream asks for parts of
+that stream again, so what the mixes yield is kept here, and the track's own audio between
+them is read from its buffer. Several players can read the stream beside each other.
 """
 
 from __future__ import annotations
@@ -17,12 +17,11 @@ from typing import TYPE_CHECKING, Final
 
 from music_assistant_models.errors import AudioError
 
-from music_assistant.controllers.streams.file_stream import RUN_IN_SECONDS
+from music_assistant.controllers.streams.constants import RUN_IN_SECONDS
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Callable
 
-    from music_assistant_models.enums import VolumeNormalizationMode
     from music_assistant_models.media_items import AudioFormat
 
 # Seconds the stream of a track can get longer than the track: a smart fade slows the end
@@ -32,38 +31,6 @@ SMART_FADE_STRETCH: Final[int] = 4
 # Seconds a reader waits for more of the stream before it looks whether its player is
 # still there.
 HUNG_UP_CHECK_INTERVAL: Final[float] = 0.5
-
-
-class _Pass:
-    """One run of the stream of a mixed track, for the reader that drives it or for none."""
-
-    def __init__(self, origin: int, connected: Callable[[], bool], unpaced: bool = False) -> None:
-        """
-        Initialize the pass.
-
-        :param origin: Offset in the stream of the first byte the run yields.
-        :param connected: Reports whether its reader is still there, or any reader of the
-            stream for a pass that none drives.
-        :param unpaced: Whether the pass runs by itself, at the pace of no reader.
-        """
-        self.origin = origin
-        self.unpaced = unpaced
-        # offset in the stream of the next audio of the track its reader gets
-        self.offset = origin
-        # None once its reader has left
-        self.connected: Callable[[], bool] | None = connected
-        self.audio: asyncio.Queue[bytes | None] = asyncio.Queue()
-        self.task: asyncio.Task[None] | None = None
-        self.error: Exception | None = None
-
-    @property
-    def over(self) -> bool:
-        """Return whether the run has ended."""
-        return self.task is None or self.task.done()
-
-    def wanted(self) -> bool:
-        """Return whether a reader is still there for what the pass makes."""
-        return self.connected is not None and self.connected()
 
 
 class MixedTrack:
@@ -100,8 +67,7 @@ class MixedTrack:
             ``start_ms``, reporting to ``marks`` and for a consumer that ``consumer_connected``
             tells about.
         :param open_track: Opens the track's own audio at ``seek_position_ms``, for a
-            consumer that ``consumer_connected`` tells about, with the volume normalization
-            ``normalization_override`` pins it to.
+            consumer that ``consumer_connected`` tells about.
         """
         self._second = pcm_format.pcm_sample_size
         self._sample_rate = pcm_format.sample_rate
@@ -113,8 +79,6 @@ class MixedTrack:
         # the size of the lead-in and the position in the track that follows it, once known
         self._lead_in_size: int | None = None
         self._track_ms = 0
-        # the volume normalization the fade into the track pins its own audio to
-        self._normalization: VolumeNormalizationMode | None = None
         # the offset in the stream where the kept end starts, once the track is read out
         self._end_offset: int | None = None
         # the offset up to where a pass has passed the track's own audio: the stream is that
@@ -141,20 +105,15 @@ class MixedTrack:
         frames = -(-max(self._end_ms - self._track_ms, 0) * self._sample_rate // 1000)
         return self._lead_in_size + frames * (self._second // self._sample_rate)
 
-    def lead_in_ended(
-        self, size: int, position_ms: int, normalization: VolumeNormalizationMode | None
-    ) -> None:
+    def lead_in_ended(self, size: int, position_ms: int) -> None:
         """
         Take the point where the fade into the track ends and its own audio goes on.
 
         :param size: The bytes the running pass has yielded up to this point.
         :param position_ms: The position in the track its own audio goes on from.
-        :param normalization: The volume normalization the fade pins the track's own audio
-            to, if it pins one.
         """
         assert self._pass is not None
         self._lead_in_size, self._track_ms = size, position_ms
-        self._normalization = normalization
         self._pass.offset = size
         self._wake()
 
@@ -308,8 +267,6 @@ class MixedTrack:
             self._open_track(
                 seek_position_ms=position_ms,
                 consumer_connected=connected,
-                # at the level of the pass it is read beside, or in the place of
-                normalization_override=self._normalization,
             )
         ) as audio:
             async for chunk in audio:
@@ -455,3 +412,35 @@ class MixedTrack:
         """Wake the readers that wait for more of the stream."""
         self._changed.set()
         self._changed = asyncio.Event()
+
+
+class _Pass:
+    """One run of the stream of a mixed track, for the reader that drives it or for none."""
+
+    def __init__(self, origin: int, connected: Callable[[], bool], unpaced: bool = False) -> None:
+        """
+        Initialize the pass.
+
+        :param origin: Offset in the stream of the first byte the run yields.
+        :param connected: Reports whether its reader is still there, or any reader of the
+            stream for a pass that none drives.
+        :param unpaced: Whether the pass runs by itself, at the pace of no reader.
+        """
+        self.origin = origin
+        self.unpaced = unpaced
+        # offset in the stream of the next audio of the track its reader gets
+        self.offset = origin
+        # None once its reader has left
+        self.connected: Callable[[], bool] | None = connected
+        self.audio: asyncio.Queue[bytes | None] = asyncio.Queue()
+        self.task: asyncio.Task[None] | None = None
+        self.error: Exception | None = None
+
+    @property
+    def over(self) -> bool:
+        """Return whether the run has ended."""
+        return self.task is None or self.task.done()
+
+    def wanted(self) -> bool:
+        """Return whether a reader is still there for what the pass makes."""
+        return self.connected is not None and self.connected()

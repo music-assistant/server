@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sys
+from dataclasses import replace
 from typing import Any, cast
 from unittest import mock
 
@@ -11,6 +12,7 @@ from music_assistant_models.errors import SetupFailedError
 
 import music_assistant.providers.filesystem_yandex_disk as provider_package
 from music_assistant.providers.filesystem_cloud.base import CloudFileSystemProvider
+from music_assistant.providers.filesystem_local import LocalFileSystemProvider
 from music_assistant.providers.filesystem_yandex_disk.constants import DISK_ROOT
 from music_assistant.providers.filesystem_yandex_disk.provider import YandexDiskFileSystemProvider
 
@@ -182,6 +184,19 @@ async def test_options_exclude_sound_effects() -> None:
     entry = next(e for e in entries if e.key == "content_type")
     assert entry.options is not None
     assert {option.value for option in entry.options} == {"music", "audiobooks", "podcasts"}
+
+
+async def test_options_match_local_files_apart_from_the_content_types() -> None:
+    """The options are those of a Local files source; only the content types on offer differ."""
+    provider, _auth_cls, _config = _construct_provider()
+
+    entries = await provider.get_config_entries()
+
+    content_type = next(entry for entry in entries if entry.key == "content_type")
+    assert entries == tuple(
+        replace(entry, options=content_type.options) if entry.key == "content_type" else entry
+        for entry in await LocalFileSystemProvider.get_config_entries(provider)
+    )
 
 
 async def test_existing_sound_effects_instance_requires_reconfiguration() -> None:

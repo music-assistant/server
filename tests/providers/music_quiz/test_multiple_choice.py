@@ -5,6 +5,7 @@ from __future__ import annotations
 import pytest
 from music_assistant_models.errors import InvalidDataError
 
+from music_assistant.providers.music_quiz.answer_types.base import QuizAnswerOutcome
 from music_assistant.providers.music_quiz.answer_types.multiple_choice import (
     MultipleChoiceAnswerType,
     MultipleChoiceSubmission,
@@ -186,3 +187,20 @@ def test_strategy_rejects_matching_discriminator_on_wrong_state_class() -> None:
 
     with pytest.raises(InvalidDataError, match="does not match"):
         ANSWER_TYPE.serialize_round(state, revealed=False)
+
+
+def test_answer_outcomes_time_selections_from_round_start() -> None:
+    """Report each locked selection's correctness and timing within the answer window."""
+    state = _state()
+    for player_id, suggestion_id, answered_at in (("p1", "correct", 104.0), ("p2", "wrong", 102.0)):
+        state.answers[player_id] = MultipleChoiceAnswer(
+            player_id=player_id,
+            suggestion_id=suggestion_id,
+            answered_at=answered_at,
+            is_correct=suggestion_id == "correct",
+        )
+
+    assert ANSWER_TYPE.answer_outcomes(state, 100.0, 130.0) == {
+        "p1": QuizAnswerOutcome(correct=True, seconds=4.0, seconds_to_spare=26.0),
+        "p2": QuizAnswerOutcome(correct=False, seconds=2.0, seconds_to_spare=28.0),
+    }

@@ -275,7 +275,7 @@ def test_smart_playlist_reads_need_only_library_query(command: str) -> None:
 @pytest.mark.parametrize("command", ["party/skip", "party/add_to_queue", "party/boost_queue_item"])
 def test_party_playback_commands_respect_a_denied_playback_capability(command: str) -> None:
     """Party commands that skip or start playback need control:playback like core ones."""
-    decision = resolve_command_policy(command, Scope.QUEUES_CONTROL, None)
+    decision = resolve_command_policy(command, Scope.QUEUES_READ, None)
     snapshot = policy_snapshot(
         PolicyProfile.CUSTOM,
         {
@@ -296,8 +296,27 @@ def test_party_playback_commands_respect_a_denied_playback_capability(command: s
 )
 def test_party_playback_command_capabilities(command: str, capabilities: set[Capability]) -> None:
     """Queue-changing party commands keep edit:queue on top of playback control."""
-    decision = resolve_command_policy(command, Scope.QUEUES_CONTROL, None)
+    decision = resolve_command_policy(command, Scope.QUEUES_READ, None)
     assert decision.required_capabilities == frozenset(str(c) for c in capabilities)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "party/listen_in",
+        "party/stop_listen_in",
+        "party/can_listen_in",
+        "music_quiz/listen_in",
+        "music_quiz/stop_listen_in",
+        "music_quiz/can_listen_in",
+        "sendspin/pair_web_player",
+    ],
+)
+def test_guest_player_commands_need_player_control(command: str) -> None:
+    """Commands a guest reaches with a read scope still act on a player or the session."""
+    decision = resolve_command_policy(command, Scope.PLAYERS_READ, None)
+    assert decision.required_capabilities == frozenset({str(Capability.CONTROL_PLAYERS)})
+    assert decision.annotations["readOnlyHint"] is False
 
 
 def test_party_url_requires_system_admin() -> None:

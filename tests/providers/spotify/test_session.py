@@ -4,6 +4,7 @@ import asyncio
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import aiohttp
 import pytest
 from music_assistant_models.errors import (
     MediaNotFoundError,
@@ -13,18 +14,29 @@ from music_assistant_models.errors import (
 )
 from orjson import JSONDecodeError
 
+from music_assistant.controllers.provider_proxy.routes import ROUTES, Route, match_route
 from music_assistant.helpers.throttle_retry import ThrottlerManager
 from music_assistant.providers.spotify.session import API_URL, SpotifySession
 
 QUOTA_BODY = {"error": {"status": 429, "message": "Quota exceeded", "reason": "QUOTA_EXCEEDED"}}
 
 
-def _make_session(personal: bool = False) -> SpotifySession:
+class _Matched(Exception):
+    """Ends a request once the provider proxy's routing table has seen it, before it connects."""
+
+    def __init__(self, route: Route | None) -> None:
+        """Initialize with the route the request matched."""
+        super().__init__()
+        self.route = route
+
+
+def _make_session(personal: bool = False, country: str | None = None) -> SpotifySession:
     """
     Return a session with a mocked http layer and a throttler that never holds back.
 
     :param personal: Return the session of a custom Client ID, which the shared client stands
         in for, instead of the shared client.
+    :param country: Country code of the signed-in account, None while it is not known.
     """
     mass = MagicMock()
     mass.metadata.locale = "en_US"
@@ -36,7 +48,9 @@ def _make_session(personal: bool = False) -> SpotifySession:
         ThrottlerManager(rate_limit=100, period=1),
         get_auth=AsyncMock(return_value={"access_token": "token"}),
         on_unauthorized=MagicMock(),
+        get_country=lambda: country,
         has_fallback=personal,
+        shared_app=not personal,
     )
 
 
@@ -116,6 +130,50 @@ async def test_get_not_found_raises_media_not_found() -> None:
         await session.get("tracks/abc")
 
 
+@pytest.mark.parametrize(
+    ("payload", "message"),
+    [
+        ({"error": "Upstream request failed"}, "Upstream request failed"),
+        ({"error": {"status": 400, "message": "Invalid id"}}, "Invalid id"),
+        (["unexpected"], "['unexpected']"),
+        (None, "reason"),
+        (JSONDecodeError("Expecting value", "", 0), "reason"),
+    ],
+    ids=["provider proxy", "spotify", "list", "null", "not json"],
+)
+async def test_get_refusal_with_any_body_raises_media_not_found(payload: Any, message: str) -> None:
+    """A refused GET raises MediaNotFoundError whatever its body, and logs its message."""
+    session = _make_session()
+    _stub_response(session, status=400, payload=payload)
+
+    with pytest.raises(MediaNotFoundError, match="albums/abc not found"):
+        await session.get("albums/abc")
+    assert session.logger.debug.call_args.args[-1] == message  # type: ignore[attr-defined]
+
+
+@pytest.mark.parametrize(
+    ("personal", "country", "routed"),
+    [(False, "NL", True), (True, "NL", False), (False, None, False)],
+    ids=["shared client", "custom Client ID", "country unknown"],
+)
+async def test_only_the_shared_client_goes_through_the_provider_proxy(
+    personal: bool, country: str | None, routed: bool
+) -> None:
+    """Only a catalog request of the shared client that names the market may use the proxy."""
+    session = _make_session(personal=personal, country=country)
+
+    async def _match(req: aiohttp.ClientRequest, _handler: Any) -> aiohttp.ClientResponse:
+        # the route the middleware of the shared sessions would take, before anything is sent
+        raise _Matched(match_route(ROUTES, req))
+
+    async with aiohttp.ClientSession(middlewares=(_match,)) as http_session:
+        session.mass.http_session = http_session  # type: ignore[misc]
+        with pytest.raises(_Matched) as matched:
+            await session.get("tracks/abc")
+    route = matched.value.route
+    assert (route is not None and route.key == "spotify") is routed
+
+
 async def test_get_stores_the_etag() -> None:
     """A GET returns the body with the ETag of the response, and asks in the user's language."""
     session = _make_session()
@@ -128,6 +186,28 @@ async def test_get_stores_the_etag() -> None:
     assert kwargs["params"] == {"limit": 1, "market": "from_token", "country": "from_token"}
     assert kwargs["headers"]["Authorization"] == "Bearer token"
     assert kwargs["headers"]["Accept-Language"].startswith("en-US")
+
+
+@pytest.mark.parametrize(
+    ("country", "market"), [("NL", "NL"), (None, "from_token")], ids=["known", "unknown"]
+)
+async def test_get_asks_for_the_account_country(country: str | None, market: str) -> None:
+    """A GET names the country of the account, or lets Spotify take it from the token."""
+    session = _make_session(country=country)
+    request = _stub_response(session, payload={"items": []})
+
+    await session.get("browse/new-releases")
+    params = request.call_args.kwargs["params"]
+    assert params["market"] == market
+    assert params["country"] == market
+
+
+async def test_get_without_content_returns_an_empty_dict() -> None:
+    """A GET that Spotify answers with 204, such as a playback state with no device, is empty."""
+    session = _make_session()
+    _stub_response(session, status=204, payload=JSONDecodeError("Expecting value", "", 0))
+
+    assert await session.get("me/player") == {}
 
 
 async def test_get_uses_the_given_token() -> None:

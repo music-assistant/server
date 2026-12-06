@@ -58,6 +58,7 @@ def _provider(
     )
     provider._client_event_versions = {}
     provider._multi_channel_speakers = {}
+    provider._sent_groups = {}
     provider._client_event_task_counts = {}
     added: list[str] = []
     provider._handle_client_added = MagicMock(  # type: ignore[method-assign]

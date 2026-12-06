@@ -88,6 +88,7 @@ _MP4_LIST_ATOMS = (
 # iTunes freeform tags, named without the _MP4_FREEFORM_PREFIX: (name, result key)
 _MP4_FREEFORM_PREFIX = "----:com.apple.iTunes:"
 _MP4_FREEFORM_SINGLE_TAGS = (
+    ("DISCSUBTITLE", "discsubtitle"),
     ("MusicBrainz Album Id", "musicbrainzalbumid"),
     ("MusicBrainz Release Group Id", "musicbrainzreleasegroupid"),
     ("MusicBrainz Track Id", "musicbrainztrackid"),
@@ -515,6 +516,17 @@ class AudioTags:
         """Return disc tag if present."""
         if tag := self.tags.get("disc"):
             return try_parse_int(tag.split("/")[0], None)
+        return None
+
+    @property
+    def disc_subtitle(self) -> str | None:
+        """Return the disc subtitle (ID3v2.4 TSST or DISCSUBTITLE), if present."""
+        for key in ("discsubtitle", "tsst"):
+            value = self.tags.get(key)
+            if isinstance(value, list | tuple):
+                value = next((x for x in value if isinstance(x, str) and x.strip()), None)
+            if isinstance(value, str) and value.strip():
+                return value.strip()
         return None
 
     @property
@@ -1267,6 +1279,8 @@ def _parse_id3_tags(tags: ID3Tags) -> dict[str, Any]:
         result["title"] = title[0]
     if album := _id3_get_tag_text(tags, "TALB"):
         result["album"] = album[0]
+    if disc_subtitle := _id3_get_tag_text(tags, "TSST"):
+        result["discsubtitle"] = disc_subtitle[0]
 
     # Artist tags (handles ID3v2.4 multi-value TPE1/TPE2 and the explicit ARTISTS tags)
     _parse_id3_artist_tags(tags, result)
@@ -1422,6 +1436,8 @@ def _parse_vorbis_tags(tags: VCommentDict) -> dict[str, Any]:
         result["title"] = title
     if album := _vorbis_get_single(tags, "ALBUM"):
         result["album"] = album
+    if disc_subtitle := _vorbis_get_single(tags, "DISCSUBTITLE"):
+        result["discsubtitle"] = disc_subtitle
 
     # Artist tags (handles multiple ARTIST/ALBUMARTIST fields per Vorbis spec)
     _parse_vorbis_artist_tags(tags, result)
@@ -1631,6 +1647,8 @@ def _parse_apev2_tags(tags: APEv2) -> dict[str, Any]:
         result["track"] = track
     if disc := _apev2_get_single(tags, "Disc"):
         result["disc"] = disc
+    if disc_subtitle := _apev2_get_single(tags, "DiscSubtitle"):
+        result["discsubtitle"] = disc_subtitle
 
     # Date
     if date := _apev2_get_single(tags, "Year"):

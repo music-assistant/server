@@ -149,7 +149,10 @@ async def test_a_bridge_output_switched_off_takes_its_bridge_along(
     monkeypatch.setattr(player_module, "evaluate_bridge_of", evaluate)
     protocol, tasks = _bridge_client(wanted=wanted)
 
-    with patch.object(SendspinPlayer, "_unsubscribe_client_callbacks"):
+    with (
+        patch.object(SendspinPlayer, "_unsubscribe_client_callbacks"),
+        patch.object(SendspinPlayer, "refresh_group_name"),
+    ):
         await protocol.on_detach()
 
     if wanted:
@@ -170,7 +173,10 @@ async def test_a_bridge_output_whose_protocol_is_switched_off_lets_its_device_go
     config = cast("MagicMock", protocol.mass.config)
     config.is_protocol_switched_on.return_value = False
 
-    with patch.object(SendspinPlayer, "_unsubscribe_client_callbacks"):
+    with (
+        patch.object(SendspinPlayer, "_unsubscribe_client_callbacks"),
+        patch.object(SendspinPlayer, "refresh_group_name"),
+    ):
         await protocol.on_detach()
 
     config.is_protocol_switched_on.assert_called_once_with("apaabbccddeeff")

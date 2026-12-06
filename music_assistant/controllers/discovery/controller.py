@@ -17,6 +17,7 @@ from music_assistant_models.enums import ConfigEntryType, EventType
 from zeroconf import (  # type: ignore[attr-defined]  # these DNS classes are missing in __all__
     AddressResolver,
     DNSOutgoing,
+    DNSPointer,
     DNSQuestion,
     IPVersion,
     NonUniqueNameException,
@@ -32,6 +33,7 @@ from zeroconf.const import (
     _DNS_PACKET_HEADER_LEN,
     _FLAGS_QR_QUERY,
     _MAX_MSG_TYPICAL,
+    _TYPE_PTR,
     _TYPE_SRV,
 )
 
@@ -458,13 +460,18 @@ class DiscoveryController(CoreController):
     async def _replay_mdns_discovery(self, provider: ProviderInstanceType) -> None:
         """Replay the cached mDNS services of a provider that are still on the network."""
         zeroconf = self.aiozc.zeroconf
+        now = current_time_millis()
+        # the browser keeps the pointers fresh, a service's own records can expire before them
         services = [
             (mdns_type, mdns_name)
             for mdns_type in provider.manifest.mdns_discovery or []
-            for mdns_name in set(zeroconf.cache.cache)
-            if mdns_type in mdns_name and mdns_type != mdns_name
+            for mdns_name in {
+                record.alias_key
+                for record in zeroconf.cache.async_all_by_details(mdns_type, _TYPE_PTR, _CLASS_IN)
+                if isinstance(record, DNSPointer) and not record.is_expired(now)
+            }
         ]
-        trusted_since = current_time_millis() - MDNS_REPLAY_TRUSTED_AGE * 1000
+        trusted_since = now - MDNS_REPLAY_TRUSTED_AGE * 1000
         unconfirmed = {
             mdns_name
             for _, mdns_name in services

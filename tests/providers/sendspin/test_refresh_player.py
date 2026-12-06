@@ -40,6 +40,7 @@ def _make_provider(player: SendspinBasePlayer | None) -> SendspinProvider:
             loop=asyncio.get_running_loop(),
             players=SimpleNamespace(get_protocol=lambda _client_id: player),
             create_task=Mock(side_effect=AssertionError("refresh must not spawn tasks")),
+            call_later=Mock(),
         ),
     )
     provider.server_api = cast(
@@ -47,6 +48,7 @@ def _make_provider(player: SendspinBasePlayer | None) -> SendspinProvider:
     )
     provider._held_elsewhere = set()
     provider._multi_channel_speakers = {}
+    provider._sent_groups = {}
     provider._held_unapproved = set()
     provider._held_paired = set()
     provider._refused_here = {}

@@ -14,6 +14,7 @@ from music_assistant_models.config_entries import ConfigEntry, ConfigValueOption
 from music_assistant_models.constants import PLAYER_CONTROL_FAKE
 from music_assistant_models.enums import (
     ConfigEntryType,
+    ContentType,
     PlaybackState,
     PlayerFeature,
     PlayerType,
@@ -32,11 +33,16 @@ from music_assistant.constants import (
     CONF_DYNAMIC_GROUP_MEMBERS,
     CONF_GROUP_MEMBERS,
     CONF_POWER_CONTROL,
+    PlaybackMethod,
 )
 from music_assistant.controllers.players.constants import PlayerLockPurpose
 from music_assistant.helpers.config_entries import PLAYBACK_TARGET_TYPES
 from music_assistant.models.player import DeviceInfo, PlayerMedia
-from music_assistant.models.player_protocol import PlayerProtocol
+from music_assistant.models.player_protocol import (
+    PlayableFormat,
+    PlayerProtocol,
+    playable_formats_for,
+)
 
 from .constants import (
     CONF_ALLOWED_MEMBERS,
@@ -201,20 +207,30 @@ class SyncGroupPlayer(PlayerProtocol):
         return base_features
 
     @property
-    def requires_flow_mode(self) -> bool:
-        """Return if the player needs flow mode."""
-        if leader := self.sync_leader:
-            return leader.flow_mode
-        return False
+    def playback_methods(self) -> set[PlaybackMethod]:
+        """Return the continuous stream only while the sync leader plays its queue as one."""
+        # the group plays with the playback method of its leader, it has no setting of its own
+        if (leader := self.sync_leader) and leader.flow_mode:
+            return {PlaybackMethod.CONTINUOUS}
+        return {PlaybackMethod.PLAYER_QUEUE, PlaybackMethod.CONTINUOUS}
 
     @property
-    def supported_sample_rates(self) -> list[tuple[int, int]] | None:
-        """Return supported sample rates as defined by the sync leader."""
+    def playable_formats(self) -> list[PlayableFormat]:
+        """Return WAV, FLAC and MP3 in the sample rates of the sync leader."""
         # not cached: sync_leader can change during dynamic group reforms,
         # so we always re-resolve to stay in sync with the current leader
         if session := self._active_session_protocol():
-            return session.get_supported_sample_rates()
-        return [(44100, 16), (48000, 16)]
+            sample_rates = session.get_supported_sample_rates()
+        else:
+            sample_rates = [(44100, 16), (48000, 16)]
+        return playable_formats_for(
+            (ContentType.WAV, ContentType.FLAC, ContentType.MP3), sample_rates
+        )
+
+    @property
+    def declares_supported_sample_rates(self) -> bool:
+        """Return True: the group plays the sample rates of its sync leader."""
+        return True
 
     def resolve_output_protocol(self) -> PlayerProtocol:
         """Return the protocol of the sync leader that plays the stream, else the group itself."""
@@ -832,6 +848,44 @@ class SyncGroupPlayer(PlayerProtocol):
         """
         return self.is_active_session and player_id in self._attr_group_members
 
+    def lets_out_for_announcement(self, player_id: str) -> bool:
+        """
+        Return whether this group plays on without a member while that plays an announcement.
+
+        It does for a member that follows its leader: the group keeps it, as a member that
+        dropped off, and takes it back afterwards.
+
+        :param player_id: Id of the member.
+        """
+        return (
+            (leader := self.sync_leader) is not None
+            and player_id != leader.player_id
+            and player_id in leader.group_members
+        )
+
+    async def take_out_for_announcement(self, player_id: str) -> None:
+        """
+        Take a member off the sync leader, while the group plays on without it.
+
+        :param player_id: Id of the member.
+        """
+        leader = self._require_sync_leader()
+        async with self.mass.players.get_player_lock(leader.player_id, PlayerLockPurpose.PLAYBACK):
+            await self.mass.players._handle_set_members(leader, player_ids_to_remove=[player_id])
+
+    async def take_back_after_announcement(self, player_id: str) -> None:
+        """
+        Add a member that was taken out for an announcement back to the sync leader.
+
+        When this fails, the group takes the member back as any member that dropped off.
+
+        :param player_id: Id of the member.
+        """
+        if (leader := self.sync_leader) is None or player_id in leader.group_members:
+            return
+        async with self.mass.players.get_player_lock(leader.player_id, PlayerLockPurpose.PLAYBACK):
+            await self.mass.players._handle_set_members(leader, player_ids_to_add=[player_id])
+
     def on_group_member_updated(
         self, member_player: Player, changed_values: dict[str, tuple[Any, Any]]
     ) -> None:
@@ -1062,7 +1116,12 @@ class SyncGroupPlayer(PlayerProtocol):
                         leader.name,
                     )
                     self._attr_group_members.remove(member_id)
-            already_synced = set(leader.group_members)
+            handed_over = await self._take_over_from_other_groups()
+            if self.sync_leader is not leader:
+                # the group was dissolved or re-led while another group let go of its players
+                return None
+            # the leader may still list the players another group just took out of its session
+            already_synced = set(leader.group_members) - handed_over
             members_to_sync = [
                 x
                 for x in self._attr_group_members
@@ -1214,6 +1273,57 @@ class SyncGroupPlayer(PlayerProtocol):
             # state unchanged (idle grace after the queue ended) no event would refresh them
             for member_id in self._attr_group_members:
                 self.mass.players.trigger_player_update(member_id)
+
+    def _release_session(self) -> None:
+        """Forget the session of this group, leaving its players as they are."""
+        self._cancel_idle_grace_timer()
+        self._cancel_reform_timer()
+        self._playback_start_at = float("-inf")
+        self.sync_leader = None
+        self._update_attributes()
+        self.update_state()
+        for member_id in self._attr_group_members:
+            self.mass.players.trigger_player_update(member_id)
+
+    async def _take_over_from_other_groups(self) -> set[str]:
+        """Take this group's players from other sync groups whose leader it takes."""
+        handed_over: set[str] = set()
+        for group in self.provider.protocols:
+            if (
+                group is self
+                or not isinstance(group, SyncGroupPlayer)
+                or (other_leader := group.sync_leader) is None
+                or other_leader.player_id not in self._attr_group_members
+            ):
+                continue
+            taken = [x for x in group._attr_group_members if x in self._attr_group_members]
+            if group.is_dynamic and len(taken) < len(group._attr_group_members):
+                # the players we leave it keep playing in that group, on a new leader
+                self.logger.info(
+                    "Taking %s from syncgroup %s into syncgroup %s, its other members play on",
+                    taken,
+                    group.display_name,
+                    self.display_name,
+                )
+                try:
+                    await group.set_members(player_ids_to_remove=taken)
+                except Exception as err:  # noqa: BLE001 - it is released instead
+                    self.logger.warning(
+                        "Syncgroup %s could not hand over %s: %s", group.display_name, taken, err
+                    )
+                else:
+                    handed_over.update(taken)
+                    continue
+            # its leader plays our session now: stopping or dissolving that group
+            # would stop and ungroup this one
+            self.logger.info(
+                "Releasing syncgroup %s: its leader %s now plays in syncgroup %s",
+                group.display_name,
+                other_leader.name,
+                self.display_name,
+            )
+            group._release_session()
+        return handed_over
 
     def _select_sync_leader(
         self,
