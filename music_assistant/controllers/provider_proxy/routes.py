@@ -87,6 +87,18 @@ ROUTES: Final[tuple[Route, ...]] = (
         user_credential_headers=frozenset({"Music-User-Token"}),
     ),
     Route(
+        key="archive",
+        hosts=frozenset({"archive.org"}),
+        path_prefixes=("/advancedsearch.php", "/metadata/"),
+        direct_spends_shared_key=False,
+    ),
+    Route(
+        key="phishin",
+        hosts=frozenset({"phish.in"}),
+        path_prefixes=("/api/v2/",),
+        direct_spends_shared_key=False,
+    ),
+    Route(
         key="spotify",
         hosts=frozenset({"api.spotify.com"}),
         # the catalog, the same for every user of MA's own app; playlists stay direct, as the
