@@ -612,8 +612,8 @@ class SendspinSqueezeliteBridge:
             player_support=ClientHelloPlayerSupport(
                 supported_formats=_supported_formats(self.protocol),
                 buffer_capacity=1_000,
-                # no mute: muting a slimproto player switches its output off, which
-                # stops its playback
+                # no mute: the bridge does not mute the player, it hands a group mute
+                # back (see _on_mute_change)
                 supported_commands=[PlayerCommand.VOLUME],
             ),
         )
@@ -922,7 +922,7 @@ class SendspinSqueezeliteBridge:
         self.mass.create_task(self.protocol.volume_set(volume))
 
     def _on_mute_change(self, muted: bool) -> None:
-        """Handle a mute of the Sendspin group, which the player can not follow."""
+        """Handle a mute of the Sendspin group, which the bridge does not pass on to the player."""
         # The hello offers no mute, but a group mute reaches every player role. The
         # role took the mute already: hand it back, so it reports what is heard.
         if muted and self._bridge_role is not None:
@@ -990,7 +990,7 @@ class SendspinSqueezeliteBridge:
             self._session = None
         self._pending_status.clear()
         if stop_player:
-            # never a power or mute command: those switch the output of the player off
+            # never a power or mute command: power switches the player off, mute plays on silently
             self.mass.create_task(self._client.stop())
         if not keep_media:
             # a stop keeps the media that played: the player would go on showing the

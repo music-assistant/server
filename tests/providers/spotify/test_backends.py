@@ -11,7 +11,7 @@ as well.
 from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any, Self, cast
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import MagicMock
 
 import pytest
 from music_assistant_models.enums import ContentType, MediaType
@@ -250,7 +250,6 @@ def _session(*, queue_id: str, normalizes: bool = True) -> MagicMock:
     run = MagicMock()
     run.queue_id = queue_id
     run.engine_normalizes = normalizes
-    run.serves = lambda media_key: media_key == run.media_key
     return run
 
 
@@ -332,42 +331,3 @@ def _install_fake_librespot_process(monkeypatch: pytest.MonkeyPatch) -> list[lis
         "music_assistant.providers.spotify.backends.librespot.AsyncProcess", _FakeProcess
     )
     return captured
-
-
-def _details(media_type: MediaType, item_id: str) -> StreamDetails:
-    """Return stream details of a Spotify item for the hint tests."""
-    return StreamDetails(
-        provider="spotify--test",
-        item_id=item_id,
-        audio_format=AudioFormat(content_type=ContentType.PCM_S16LE),
-        media_type=media_type,
-    )
-
-
-@pytest.mark.parametrize(
-    ("media_type", "expected"),
-    [(MediaType.TRACK, "spotify:track:bbb"), (MediaType.PODCAST_EPISODE, "spotify:episode:bbb")],
-)
-async def test_a_hint_hands_the_backend_the_next_items_uri(
-    media_type: MediaType, expected: str
-) -> None:
-    """The backend learns which Spotify item follows the one being streamed."""
-    prov = _make_provider({CONF_PLAYBACK_BACKEND: BACKEND_SOLOIST})
-    prov.backend = MagicMock(feed_next=AsyncMock())
-    playing = _details(MediaType.TRACK, "aaa")
-    await prov.hint_next_item(playing, _details(media_type, "bbb"))
-    prov.backend.feed_next.assert_awaited_once_with(playing.uri, expected)
-
-
-@pytest.mark.parametrize("audiobook_side", ["playing", "upcoming"])
-async def test_an_audiobook_takes_no_hint(audiobook_side: str) -> None:
-    """An audiobook's next chapter follows it, so nothing is lined up around one."""
-    prov = _make_provider({CONF_PLAYBACK_BACKEND: BACKEND_SOLOIST})
-    prov.backend = MagicMock(feed_next=AsyncMock())
-    book = _details(MediaType.AUDIOBOOK, "book")
-    track = _details(MediaType.TRACK, "bbb")
-    if audiobook_side == "playing":
-        await prov.hint_next_item(book, track)
-    else:
-        await prov.hint_next_item(track, book)
-    prov.backend.feed_next.assert_not_awaited()

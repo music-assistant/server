@@ -739,11 +739,14 @@ class SoloistClient:
         """Whether the events WebSocket is currently connected."""
         return self._ws is not None and not self._ws.closed
 
-    async def wait_until_ready(self, timeout: float = 30.0) -> bool:
+    async def wait_until_ready(
+        self, timeout: float = 30.0, poll_interval: float = _ENDPOINT_POLL_INTERVAL
+    ) -> bool:
         """
         Poll the daemon's data directory until the WebSocket endpoint is published.
 
         :param timeout: Maximum seconds to wait for the endpoint files.
+        :param poll_interval: Seconds between two looks at the endpoint files.
         :return: True once the endpoint is known, False if the timeout elapses.
         """
         loop = asyncio.get_running_loop()
@@ -753,7 +756,7 @@ class SoloistClient:
                 return True
             if loop.time() >= deadline:
                 return False
-            await asyncio.sleep(_ENDPOINT_POLL_INTERVAL)
+            await asyncio.sleep(poll_interval)
 
     async def listen_events(self, on_event: EventCallback) -> None:
         """
