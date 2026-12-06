@@ -1802,6 +1802,32 @@ async def test_start_progress_anchor_uses_rebased_position() -> None:
 
 
 @pytest.mark.asyncio
+async def test_announce_position_at_sends_the_position_of_the_current_start() -> None:
+    """The receiver is sent its position once the announced instant is audible."""
+    player = _make_player()
+    stream = AirPlayStream(player)
+    stream._cli_proc = _make_cli_proc()
+    stream._connected.set()
+    stream._start_position = 62.0
+    with (
+        patch.object(stream, "send_cli_command", new_callable=AsyncMock) as send,
+        patch("music_assistant.providers.airplay.stream.asyncio.sleep", new_callable=AsyncMock),
+        patch(
+            "music_assistant.providers.airplay.stream.cli_clock_time",
+            return_value=START_UNIX_MS / 1000 + 1,
+        ),
+    ):
+        stream.announce_position_at(START_UNIX_MS)
+        scheduled = player.provider.mass.create_task.call_args
+        assert scheduled.kwargs == {
+            "task_id": f"airplay_progress_after_start_{stream._stream_id}",
+            "abort_existing": True,
+        }
+        await scheduled.args[0]
+    send.assert_awaited_once_with("PROGRESS=63")
+
+
+@pytest.mark.asyncio
 async def test_start_progress_anchor_runs_on_the_cliairplay_timeline() -> None:
     """The anchor waits for and measures the audible start on the timeline, not the wall clock."""
     stream = AirPlayStream(_make_player())
