@@ -29,7 +29,7 @@ from aiohttp import web
 from mashumaro.exceptions import MissingField
 from music_assistant_frontend import where as locate_frontend
 from music_assistant_models.api import CommandMessage, ErrorResultMessage
-from music_assistant_models.auth import UserRole
+from music_assistant_models.auth import Scope, UserRole
 from music_assistant_models.config_entries import (
     ConfigActionResult,
     ConfigEntry,
@@ -135,6 +135,9 @@ CONF_SSL_PRIVATE_KEY = "ssl_private_key"
 CONF_ACTION_VERIFY_SSL = "verify_ssl"
 MAX_PENDING_MSG = 512
 CANCELLATION_ERRORS: Final = (asyncio.CancelledError, futures.CancelledError)
+# Sendspin role family that carries the media commands (play/pause/volume and group switch);
+# withheld from a browser/app player whose user may not control players.
+_SENDSPIN_CONTROLLER_ROLE_FAMILY: Final = "controller"
 # A preview URL only has to survive the hop from the API response to the audio element
 # that plays it. It stays usable for the whole window rather than being single-use,
 # because players routinely re-request a media URL they have already opened.
@@ -327,6 +330,40 @@ class WebserverController(CoreController):
             self.mass.streams.bind_ip, str(self.mass.streams.publish_ip)
         )
         return f"ws://{format_ip_for_url(connect_ip)}:{sendspin.server_port}/sendspin"
+
+    def internal_sendspin_url_for_user(self, user: User | None) -> str | None:
+        """
+        Return the internal Sendspin URL to forward a browser/app player of this user to.
+
+        A user who may not control players (a guest, or an unauthenticated connection) is
+        forwarded with the controller role withheld, so its player still plays and shows what
+        is playing but can not send play/pause/volume or group-switch commands over its Sendspin
+        connection, the same as the regular player and queue commands it may not use.
+
+        :param user: The user behind the browser/app player, or None when unauthenticated.
+        """
+        base_url = self.internal_sendspin_url
+        if base_url is None or (user is not None and has_scope(user, Scope.PLAYERS_CONTROL)):
+            return base_url
+        # imported here, not at module load: aiosendspin comes in as a Sendspin-provider
+        # dependency, and base_url is non-None only while that provider is loaded
+        from aiosendspin.server import WITHHOLD_ROLES_QUERY_PARAM  # noqa: PLC0415
+
+        if user is None:
+            self.logger.debug("Withholding Sendspin controls: no signed-in user on the connection")
+        return f"{base_url}?{WITHHOLD_ROLES_QUERY_PARAM}={_SENDSPIN_CONTROLLER_ROLE_FAMILY}"
+
+    def internal_sendspin_url_for_webrtc_session(self, session_id: str) -> str | None:
+        """
+        Return the internal Sendspin URL for the browser/app player on a WebRTC session.
+
+        The user is the one signed in on the session's API channel. A session whose Sendspin
+        channel opens before that channel has authenticated has no user yet, so it is forwarded
+        with the controller role withheld.
+
+        :param session_id: The WebRTC gateway session carrying the player's Sendspin channel.
+        """
+        return self.internal_sendspin_url_for_user(self._webrtc_session_user(session_id))
 
     async def get_config_entries(self) -> tuple[ConfigEntry, ...]:
         """Return all Config Entries for this core module (if any)."""
@@ -725,6 +762,13 @@ class WebserverController(CoreController):
             async for chunk in preview_stream:
                 await resp.write(chunk)
         return resp
+
+    def _webrtc_session_user(self, session_id: str) -> User | None:
+        """Return the authenticated user of the API session carrying a WebRTC gateway session."""
+        for client in list(self.clients):
+            if client.webrtc_session_id == session_id:
+                return client.authenticated_user
+        return None
 
     def _resolve_publish_state(
         self, bind_ip: str | None, publish_candidates: tuple[str, ...], protocol: str

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
 from unittest.mock import MagicMock
 
 from aiohttp import web
@@ -12,6 +13,9 @@ from music_assistant.constants import HASSIO_SUPERVISOR_IP, INGRESS_SERVER_PORT
 from music_assistant.controllers.webserver.controller import WebserverController
 
 from .conftest import _create_ws_client
+
+if TYPE_CHECKING:
+    import pytest
 
 # Party guests all authenticate as this one shared account, each with its own token.
 _GUEST_USER = User(user_id="party_guest", username="party_guest", role=UserRole.GUEST)
@@ -116,6 +120,33 @@ def test_ingress_client_key_is_ignored_outside_ingress(webserver: WebserverContr
     webserver.set_sendspin_player_for_ingress_client("ha-user", "key-a", "player-a")
 
     assert direct._sendspin_player_id is None
+
+
+def test_webrtc_session_url_resolves_the_session_user(
+    webserver: WebserverController, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The WebRTC Sendspin URL is derived from the user signed in on that session's API channel."""
+    monkeypatch.setattr(
+        webserver,
+        "internal_sendspin_url_for_user",
+        lambda user: f"url-for:{user.username if user else 'none'}",
+    )
+    _create_ws_client(webserver, user=_GUEST_USER, webrtc_session_id="session-a")
+
+    assert webserver.internal_sendspin_url_for_webrtc_session("session-a") == "url-for:party_guest"
+
+
+def test_webrtc_session_without_a_signed_in_user_resolves_to_none(
+    webserver: WebserverController, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An unknown WebRTC session has no signed-in user, so none is passed to the URL builder."""
+    monkeypatch.setattr(
+        webserver,
+        "internal_sendspin_url_for_user",
+        lambda user: f"url-for:{user.username if user else 'none'}",
+    )
+
+    assert webserver.internal_sendspin_url_for_webrtc_session("unknown") == "url-for:none"
 
 
 def _ingress_request(client_key: str, ha_user_id: str = "ha-user") -> web.Request:
