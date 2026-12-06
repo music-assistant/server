@@ -767,3 +767,76 @@ async def test_every_pcm_open_selects_the_source_for_its_consumer_with_a_new_tok
         await source_stream.aclose()
 
     _assert_selected_and_released_per_request(provider, session, CONSUMER_ID, requests=2)
+
+
+def _serve_silent_source(
+    ctrl: Any, provider: MagicMock, session: AudioSourceSession
+) -> tuple[Any, list[str]]:
+    """
+    Answer a request for ``session`` with a source that never yields audio.
+
+    :param ctrl: The streams controller.
+    :param provider: The plugin of the source.
+    :param session: The session of the source, playing on its owner.
+    :return: The request, with a player that holds its connection, and the teardown steps
+        in the order they ran.
+    """
+    teardown: list[str] = []
+
+    async def silent_source() -> AsyncGenerator[bytes]:
+        try:
+            await asyncio.Event().wait()
+            yield b"never"
+        except asyncio.CancelledError:
+            teardown.append("read cancelled")
+            raise
+        finally:
+            teardown.append("source closed")
+
+    ctrl._prepare_audio_source_stream = AsyncMock(
+        side_effect=lambda **_kwargs: (MagicMock(write=AsyncMock()), silent_source())
+    )
+    provider.on_source_unselected = AsyncMock(
+        side_effect=lambda *_args: teardown.append("source released")
+    )
+    request = _request(session_id=session.playback_session_id)
+    request.transport = MagicMock(is_closing=MagicMock(return_value=False))
+    return request, teardown
+
+
+@pytest.mark.usefixtures("virtual_clock")
+async def test_a_stream_without_audio_ends_once_the_player_hangs_up() -> None:
+    """A source that stays silent (a named pipe without audio) still ends with its player."""
+    session = _session()
+    session.streamdetails = MagicMock()
+    ctrl, provider, _player, _store = _controller(session)
+    request, teardown = _serve_silent_source(ctrl, provider, session)
+    loop = asyncio.get_running_loop()
+    hang_up_at = loop.time() + 5
+    loop.call_at(hang_up_at, lambda: request.transport.is_closing.configure_mock(return_value=True))
+
+    await asyncio.wait_for(ctrl.serve_audio_source_stream(request), 30)
+
+    assert hang_up_at <= loop.time() <= hang_up_at + 1.5
+    assert teardown == ["read cancelled", "source closed", "source released"]
+    provider.on_source_unselected.assert_awaited_once()
+
+
+@pytest.mark.usefixtures("virtual_clock")
+async def test_a_stream_without_audio_ends_once_a_newer_request_takes_the_source() -> None:
+    """A newer selection of the source ends the silent stream of the request it replaced."""
+    session = _session()
+    session.streamdetails = MagicMock()
+    ctrl, provider, _player, store = _controller(session)
+    request, teardown = _serve_silent_source(ctrl, provider, session)
+    loop = asyncio.get_running_loop()
+    take_over_at = loop.time() + 5
+    loop.call_at(take_over_at, lambda: store._source_sessions.update({OWNER_ID: _session()}))
+
+    await asyncio.wait_for(ctrl.serve_audio_source_stream(request), 30)
+
+    assert take_over_at <= loop.time() <= take_over_at + 1.5
+    ctrl.logger.debug.assert_any_call(
+        "Ending stream for %s: a newer request took the source over", session.source.name
+    )
+    assert teardown == ["read cancelled", "source closed", "source released"]
