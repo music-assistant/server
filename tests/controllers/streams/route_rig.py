@@ -1173,6 +1173,18 @@ async def decode_fmp4(mp4: bytes) -> bytes:
     )
 
 
+class _Clock:
+    """The clock of the HLS streams of a test, which moves only when the test moves it."""
+
+    def __init__(self) -> None:
+        """Initialize the clock."""
+        self.now = 1000.0
+
+    def monotonic(self) -> float:
+        """Return the time."""
+        return self.now
+
+
 def _run_as_task(target: Any, **_kwargs: Any) -> Any:
     """Run a coroutine as a task, as the server does, and leave what a mock made alone."""
     return asyncio.ensure_future(target) if asyncio.iscoroutine(target) else MagicMock()

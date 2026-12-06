@@ -33,13 +33,13 @@ from tests.controllers.streams.route_rig import (
     CrossfadeQueueRig,
     Download,
     SingleItemRig,
+    _Clock,
     answered_body,
     decode_fmp4,
     make_mixed_pair,
     make_tone,
     serve_flac_as_hls,
 )
-from tests.controllers.streams.test_hls_stream import _Clock
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator

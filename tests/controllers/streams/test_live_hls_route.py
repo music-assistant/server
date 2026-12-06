@@ -35,7 +35,7 @@ from tests.controllers.streams.route_rig import (
     make_tone,
     serve_flac_as_hls,
 )
-from tests.models.test_player_offered_formats import EVERY_OPTION, _protocol
+from tests.models.offered_formats_rig import EVERY_OPTION, _protocol
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator

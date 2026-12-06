@@ -28,6 +28,7 @@ from tests.controllers.streams.route_rig import (
     BYTES_PER_SECOND,
     FLAC_16,
     PCM_16,
+    _Clock,
     always_connected,
     decode_fmp4,
     make_simple_tone,
@@ -701,18 +702,6 @@ async def test_closing_the_stream_ends_its_encode() -> None:
 
     assert encodes.closed == 1
     assert not hls.in_use
-
-
-class _Clock:
-    """The clock of the HLS streams of a test, which moves only when the test moves it."""
-
-    def __init__(self) -> None:
-        """Initialize the clock."""
-        self.now = 1000.0
-
-    def monotonic(self) -> float:
-        """Return the time."""
-        return self.now
 
 
 @pytest.fixture

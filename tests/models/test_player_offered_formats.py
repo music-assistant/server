@@ -2,23 +2,19 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from unittest.mock import MagicMock, PropertyMock, patch
 
 import pytest
-from music_assistant_models.config_entries import MULTI_VALUE_SPLITTER
 from music_assistant_models.enums import ContentType
 from music_assistant_models.media_items import AudioFormat
 from music_assistant_models.player import DeviceInfo
 
 from music_assistant.constants import (
-    CONF_ENTRY_SAMPLE_RATES,
     CONF_PLAYBACK_METHOD,
-    CONF_SAMPLE_RATES,
     PlaybackMethod,
     PlaybackQuality,
 )
-from music_assistant.models.player_protocol import PlayerProtocol
 from music_assistant.providers._demo_player_provider.player import DemoPlayer
 from music_assistant.providers.airplay.control_player import AirPlayControlPlayer
 from music_assistant.providers.airplay.player import AirPlayPlayer, GenericAirPlayPlayer
@@ -52,6 +48,10 @@ from music_assistant.providers.wiim.linkplay_player import LinkPlayPlayer
 from music_assistant.providers.wiim.player import WiimPlayer
 from music_assistant.providers.yandex_station.player import YandexStationPlayer
 from tests.common import offered_formats, pairs_of_every_codec
+from tests.models.offered_formats_rig import EVERY_OPTION, _protocol, _set_config
+
+if TYPE_CHECKING:
+    from music_assistant.models.player_protocol import PlayerProtocol
 
 UNCOMPRESSED = PlaybackQuality.LOSSLESS_UNCOMPRESSED
 LOSSLESS = PlaybackQuality.LOSSLESS_COMPRESSED
@@ -60,14 +60,6 @@ WAV = ContentType.WAV
 FLAC = ContentType.FLAC
 MP3 = ContentType.MP3
 DEFAULT_LEVELS = [(UNCOMPRESSED, WAV), (LOSSLESS, FLAC), (COMPRESSED, MP3)]
-# every pair the sample rates setting offers
-EVERY_OPTION = [
-    (int(rate), int(depth))
-    for rate, depth in (
-        str(option.value).split(MULTI_VALUE_SPLITTER, 1)
-        for option in CONF_ENTRY_SAMPLE_RATES.options
-    )
-]
 HIRES_RATES = [
     (rate, depth) for rate in (44100, 48000, 88200, 96000, 176400, 192000) for depth in (16, 24)
 ]
@@ -478,54 +470,6 @@ def test_formats_of_a_sync_group(
             "declares_rates": True,
             "pairs": pairs_of_every_codec(pairs),
         }
-
-
-def _protocol(
-    protocol_class: type[PlayerProtocol],
-    state: dict[str, Any],
-    selection: list[tuple[int, int]] | None = None,
-    values: dict[str, Any] | None = None,
-) -> Any:
-    """
-    Return a protocol of the given class with the given state and stored settings.
-
-    :param protocol_class: The protocol class to create.
-    :param state: Attributes the formats of the protocol depend on.
-    :param selection: The pairs stored in the sample rates setting.
-    :param values: Other stored settings.
-    """
-    # the protocol's __init__ depends on a full provider/mass wiring; the formats only read
-    # the config and the given state
-    protocol = object.__new__(protocol_class)
-    protocol._cache = {}
-    for name, value in state.items():
-        setattr(protocol, name, value)
-    _set_config(protocol, selection, values)
-    return protocol
-
-
-def _set_config(
-    protocol: PlayerProtocol,
-    selection: list[tuple[int, int]] | None,
-    values: dict[str, Any] | None = None,
-) -> None:
-    """
-    Give a protocol a config with the given sample rates selection and other settings.
-
-    :param protocol: The protocol.
-    :param selection: The pairs stored in the sample rates setting.
-    :param values: Other stored settings.
-    """
-    stored: dict[str, Any] = {**(values or {})}
-    if selection is not None:
-        stored[CONF_SAMPLE_RATES] = [
-            f"{sample_rate}{MULTI_VALUE_SPLITTER}{bit_depth}"
-            for sample_rate, bit_depth in selection
-        ]
-    config = MagicMock()
-    config.get_value = MagicMock(side_effect=lambda key, default=None: stored.get(key, default))
-    protocol._config = config
-    protocol._cache = {}
 
 
 def _provider() -> MagicMock:

@@ -9,7 +9,8 @@ so they stay valid whatever the controller does inside.
 ## The harness
 
 `harness.py` holds the scenario DSL, `conftest.py` the `scenario` fixture, `test_harness.py` the
-tests of the harness itself.
+tests of the harness itself, and `players.py` the devices and stored player configs that other
+tests use too.
 
 - **Server**: a real `MusicAssistant` per scenario on a temporary folder (`full_mass_context`),
   without the watchdog of its event loop, which would time callbacks by the virtual clock.

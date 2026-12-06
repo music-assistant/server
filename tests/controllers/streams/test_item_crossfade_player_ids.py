@@ -18,7 +18,7 @@ from tests.controllers.streams.transition_rig import (
 
 # the real server with fake providers, so the players and their ids are the real ones
 from tests.scenarios.conftest import scenario  # noqa: F401
-from tests.scenarios.test_lifecycle import DEN, PRE_SPLIT_DEN_TV
+from tests.scenarios.players import DEN, PRE_SPLIT_DEN_TV
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
