@@ -1693,16 +1693,9 @@ class StreamsController(CoreController):
                     overlay_enabled=mix_overlay,
                     session_id=queue_session_id,
                 )
-                flow_stream = self.audio.get_queue_flow_stream(
-                    queue=queue,
-                    start_queue_item=start_queue_item,
-                    pcm_format=pcm_format,
-                    session_id=queue_session_id,
+                flow_stream = self._flow_audio_input(
+                    queue, start_queue_item, pcm_format, mix_overlay, queue_session_id
                 )
-                if mix_overlay:
-                    flow_stream = self.audio.get_overlay_mixed_stream(
-                        queue, flow_stream, pcm_format
-                    )
                 return self._count_as_output_stream(flow_stream)
             # single item stream (e.g. radio or non-flow mode)
             queue_item = self.mass.player_queues.get_item(media.source_id, media.queue_item_id)
