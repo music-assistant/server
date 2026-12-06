@@ -452,15 +452,12 @@ source that keeps stalling cannot restart the group in a loop.
 A live source that counts audio as played when it is read (Spotify Connect) runs ahead
 of what is heard by the audio already queued for the receivers. After a seek, its plugin
 calls `resync_live_source()` on the player, and `AirPlayStreamSession.resync_live()`
-drops that queued audio: it flushes the members, restarts their ffmpeg on the same
-source, which keeps feeding, and re-anchors them on a short lead at the source's
-position. The receivers are then sent their new position. A start is not re-synced,
-since that would drop the first seconds of the track. RAOP members, which keep no
-receiver queue of their own, are re-synced once.
-
-The progress shown on the receiver is resent whenever it drifts more than
-`PROGRESS_RESEND_DRIFT_S` from the position MA reports, counted on from the last
-progress sent.
+drops that queued audio: it flushes the members and restarts their ffmpeg as a warm
+`replace()` does (so the Apple TV of a set is waited for, started and added again the
+same way), but on the same source, which keeps feeding, and re-anchors them on a short
+lead at the source's position. The receivers are then sent their new position. A start
+is not re-synced, since that would drop the first seconds of the track. A seek within
+the long lead of a cold start lands on that start, so it lags as much as the start did.
 
 ## DACP (Digital Audio Control Protocol)
 

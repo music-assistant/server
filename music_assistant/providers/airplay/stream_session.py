@@ -1638,11 +1638,7 @@ class AirPlayStreamSession:
         await self._start_silent_members(position_ms, target_ms)
 
     async def _resync_live_once(self, position_ms: int) -> None:
-        """
-        Flush the members, restart their ffmpeg on the same source and re-START them.
-
-        :param position_ms: Source position mapped to the first sample after the re-anchor.
-        """
+        """Flush the members, restart their ffmpeg on the same source and re-START them."""
         try:
             # the source keeps feeding: holding the feed lock keeps its audio out until
             # every member runs its new ffmpeg on the restarted timeline

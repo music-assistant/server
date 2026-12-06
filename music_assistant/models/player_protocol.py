@@ -1213,7 +1213,7 @@ class PlayerProtocol(ABC):
         A live source (such as Spotify Connect) counts audio as played when it is
         read, so audio the player still has queued is audio the source's clock
         already ran past. A player that queues a long lead can drop it here, after
-        a seek or a cold start, so what is heard matches the source's position.
+        a seek, so what is heard matches the source's position.
 
         :param get_position: Returns the source's position now, in seconds, or None
             when the source does not play; read at the moment the re-sync starts.
