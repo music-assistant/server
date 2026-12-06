@@ -9,6 +9,7 @@ multiple instances with each one feed must exist.
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncGenerator
 from typing import TYPE_CHECKING, Any
 
@@ -171,6 +172,9 @@ class PodcastMusicprovider(MusicProvider):
         for position, episode in zip(positions, episodes, strict=True):
             if mass_episode := self._parse_episode(episode, position):
                 yield mass_episode
+            # a feed can hold thousands of episodes and a caller that collects them all never
+            # suspends on its own
+            await asyncio.sleep(0)
 
     async def get_podcast_episode_transcript(
         self, prov_episode_id: str
