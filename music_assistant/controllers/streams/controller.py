@@ -2704,26 +2704,16 @@ class StreamsController(CoreController):
             _player_connected,
         )
         # stream the audio
-        # this final ffmpeg process in the chain converts raw lossless PCM into
-        # the desired output format for the player including any player specific
-        # filter params such as channels mixing, DSP, resampling and, only if
-        # needed, encoding to lossy formats
-        output_plan = self.audio.get_player_output_plan(
-            protocol_id=player.protocol_id,
-            input_format=plan.pcm_format,
-            output_format=plan.output_format,
-            shared_player_ids=player.group_members,
+        pacing = pacing_profile(queue_item.media_type, queue_item.streamdetails.is_realtime)
+        return self._player_encode(
+            audio_input,
+            player,
+            plan.pcm_format,
+            plan.output_format,
             queue_id=queue_id,
             session_id=session_id,
             queue_item_id=queue_item.queue_item_id,
-        )
-        pacing = pacing_profile(queue_item.media_type, queue_item.streamdetails.is_realtime)
-        return get_ffmpeg_stream(
-            audio_input=audio_input,
-            input_format=plan.pcm_format,
-            output_format=plan.output_format,
-            filter_params=output_plan.filter_params,
-            extra_input_args=output_pacing_args(pacing),
+            pacing_args=output_pacing_args(pacing),
         )
 
     async def _write_item_stream(
@@ -3932,6 +3922,10 @@ class StreamsController(CoreController):
         :param encoder_args: Extra ffmpeg output arguments of the encode.
         :param chunk_size: Size of the chunks to yield, None for what the encode has written.
         """
+        # this final ffmpeg process in the chain converts raw lossless PCM into
+        # the desired output format for the player including any player specific
+        # filter params such as channels mixing, DSP, resampling and, only if
+        # needed, encoding to lossy formats
         output_plan = self.audio.get_player_output_plan(
             protocol_id=player.protocol_id,
             input_format=pcm_format,

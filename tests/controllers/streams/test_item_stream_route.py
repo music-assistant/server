@@ -10,6 +10,7 @@ its end is noted.
 from __future__ import annotations
 
 from contextlib import aclosing
+from inspect import signature
 from typing import TYPE_CHECKING, Any
 from unittest.mock import ANY, AsyncMock, MagicMock, patch
 
@@ -19,7 +20,9 @@ from music_assistant_models.enums import MediaType
 from music_assistant_models.errors import AudioError
 
 from music_assistant.constants import VERBOSE_LOG_LEVEL
+from music_assistant.controllers.streams.constants import PacingProfile, output_pacing_args
 from music_assistant.controllers.streams.controller import StreamsController
+from music_assistant.helpers.ffmpeg import get_ffmpeg_stream
 from music_assistant.helpers.webserver import REDACTED_HEADER_VALUE
 from tests.controllers.streams.route_rig import (
     ITEM_ID,
@@ -27,6 +30,7 @@ from tests.controllers.streams.route_rig import (
     PLAYER_ADDRESS,
     QUEUE_ID,
     SESSION_ID,
+    WAV_16,
     SingleItemRig,
     no_audio,
 )
@@ -170,6 +174,53 @@ async def test_the_processing_details_of_the_item_name_its_format(rig: SingleIte
         queue_processing=AudioQueueProcessing(pcm_format=PCM_16),
         alters_audio=False,
     )
+
+
+@pytest.mark.parametrize(
+    ("media_type", "is_realtime", "profile"),
+    [
+        (MediaType.TRACK, False, PacingProfile.BUFFERED),
+        (MediaType.TRACK, True, PacingProfile.REALTIME),
+        (MediaType.RADIO, False, PacingProfile.RADIO),
+    ],
+)
+async def test_the_encode_for_the_player_runs_through_its_filters_at_the_pace_of_the_source(
+    rig: SingleItemRig, media_type: MediaType, is_realtime: bool, profile: PacingProfile
+) -> None:
+    """The encode gets the filters of the player's output plan and the pacing of the source."""
+    streamdetails = rig.queue_item.streamdetails
+    assert streamdetails is not None
+    streamdetails.media_type = media_type
+    streamdetails.is_realtime = is_realtime
+    output_plan = MagicMock(filter_params=["volume=0.5"])
+    rig.ctrl.audio.get_player_output_plan.return_value = output_plan
+    encode = MagicMock(side_effect=_encoded)
+
+    with patch("music_assistant.controllers.streams.controller.get_ffmpeg_stream", encode):
+        _resp, body = await rig.fetch()
+
+    assert body == CHUNK * 3
+    rig.ctrl.audio.get_player_output_plan.assert_called_once_with(
+        protocol_id=rig.player.protocol_id,
+        input_format=PCM_16,
+        output_format=WAV_16,
+        shared_player_ids=rig.player.group_members,
+        queue_id=QUEUE_ID,
+        session_id=SESSION_ID,
+        queue_item_id=ITEM_ID,
+    )
+    call = signature(get_ffmpeg_stream).bind(*encode.call_args.args, **encode.call_args.kwargs)
+    call.apply_defaults()
+    assert {name: value for name, value in call.arguments.items() if name != "audio_input"} == {
+        "input_format": PCM_16,
+        "output_format": WAV_16,
+        "filter_params": ["volume=0.5"],
+        "chunk_size": None,
+        "extra_input_args": output_pacing_args(profile),
+        "extra_output_args": None,
+        "pass_fds": (),
+        "verify_ssl": True,
+    }
 
 
 async def test_the_log_of_a_request_leaves_out_its_credentials(rig: SingleItemRig) -> None:
