@@ -2704,7 +2704,7 @@ class StreamsController(CoreController):
                 # the player asked for another track after this one and nothing streams
                 # this one any more: if its source still fills, the player gave up on it
                 # and the newer request may wait for its stream slot. Released in the
-                # background, so a failing release cannot skip the source teardown below
+                # background, so a failing release cannot skip the source teardown after it
                 self.mass.create_task(
                     self.mass.player_queues.release_failed_item_source(queue_id, queue_item_id),
                     task_name=f"release_dropped_item_source_{queue_id}",
@@ -2778,7 +2778,7 @@ class StreamsController(CoreController):
         elif player.requires_content_length:
             # the body ends short of the length declared above: without a close the
             # player waits for the rest. Such a player drops the audio it holds at the
-            # close, so it is closed once it played the item out (after the cleanup below)
+            # close, so it is closed once it played the item out (after the request's cleanup)
             hold_until_played_out = True
         return resp, hold_until_played_out
 
