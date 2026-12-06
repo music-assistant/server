@@ -155,7 +155,9 @@ debounced and marked persistent, and each category is written only when its cont
 the items list only when the items change, and the state only when its persist-worthy content changes
 (volatile playback-progress fields such as elapsed time are ignored), so neither is re-serialized on
 every state tick. Restore is resilient — the queue's settings survive even if some media items no
-longer deserialize, and an incompatible cache-format version is discarded rather than misread. On
+longer deserialize, and an incompatible cache-format version is discarded rather than misread. A
+live source plays when it is selected on a player, never from a queue, so one that a stored queue
+still holds is restored in its place as an unavailable item, which playback skips. On
 player registration `PlayerQueueData.from_cache` restores both, recomputes the dynamic-source flag,
 and resets the play-action-in-progress flag in case the server was killed mid-action (the runtime-only
 fields reset to their defaults). On permanent player removal the whole record and both cache entries
