@@ -4300,6 +4300,36 @@ async def test_unexpected_death_with_prevent_playback_skips_solo_resume() -> Non
 
 
 @pytest.mark.asyncio
+async def test_unexpected_death_after_takeover_skips_solo_resume() -> None:
+    """A receiver another sender took over is not resumed, which would take it back."""
+    player = _make_player()
+    player.get_resumable_solo_queue_id.return_value = "plplayera0001"
+
+    stream = AirPlayStream(player)
+    stream._leave_group = MagicMock()  # type: ignore[method-assign]
+    stream.session = MagicMock()
+    player.stream = stream
+    process = MagicMock()
+    stream._cli_proc = process
+
+    async def _stderr_lines() -> AsyncGenerator[str]:
+        yield "[STATUS] receiver_closed"
+
+    with (
+        patch.object(process, "iter_stderr", return_value=_stderr_lines()),
+        patch.object(stream.commands_pipe, "remove", new_callable=AsyncMock),
+    ):
+        await stream._stderr_reader()
+
+    assert stream._receiver_closed is True
+    player.get_resumable_solo_queue_id.assert_not_called()
+    player.schedule_solo_resume.assert_not_called()
+    player.set_state_from_stream.assert_called_once_with(
+        state=PlaybackState.IDLE, elapsed_time=0, stream=stream
+    )
+
+
+@pytest.mark.asyncio
 async def test_process_eof_during_render_does_not_send_artwork() -> None:
     """A cache lookup finishing after EOF cannot send stale artwork."""
     player = _make_player()
