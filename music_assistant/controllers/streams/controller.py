@@ -144,7 +144,11 @@ from music_assistant.controllers.streams.live_announcements import (
     LIVE_ANNOUNCEMENT_STREAM_PATH,
     LiveAnnouncementManager,
 )
-from music_assistant.controllers.streams.live_hls_stream import LIVE_SEGMENT_SECONDS, LiveHlsStream
+from music_assistant.controllers.streams.live_hls_stream import (
+    LIVE_SEGMENT_SECONDS,
+    LIVE_SOURCE_IDLE_TIMEOUT,
+    LiveHlsStream,
+)
 from music_assistant.controllers.streams.mixed_track import SMART_FADE_STRETCH, MixedTrack
 from music_assistant.controllers.streams.smart_fades.helpers import SMART_CROSSFADE_DURATION
 from music_assistant.controllers.streams.source_length import (
@@ -3689,7 +3693,8 @@ class StreamsController(CoreController):
 
         The stream starts with a request for its playlist, which selects the source for as
         long as the stream runs. A request for the playlist after a player got its end, as when
-        the player loads the source again, gets a new stream.
+        the player loads the source again, or after the stream ended for want of requests, as
+        when the player resumes a pause from its own app, gets a new stream.
 
         :param request: The request of the player.
         :param session: The session whose source is streamed.
@@ -3699,7 +3704,7 @@ class StreamsController(CoreController):
         key = KeptStreamKey(session.playback_session_id, session.player_id, session.source_id, 0)
         live = self._live_source_streams.get(url_player_id, key)
         if (
-            (live is None or live.played_out)
+            (live is None or live.played_out or not live.wanted())
             and request.method == "GET"
             and request.match_info["hls_part"] == PLAYLIST_NAME
         ):
@@ -3736,6 +3741,7 @@ class StreamsController(CoreController):
                 ),
                 self.logger,
                 window=True,
+                idle_timeout=LIVE_SOURCE_IDLE_TIMEOUT,
             )
             self._live_source_streams.add(url_player_id, key, live)
             live.start(
