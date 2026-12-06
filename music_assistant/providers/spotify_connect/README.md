@@ -62,6 +62,14 @@ as `BackendEvent`s through a single async callback and answers `get_stream_sourc
   app, the active MA player is stopped (bounded, so a slow player cannot wedge it).
 - **Live metadata**: title/artist/album/artwork/position are pushed into the active queue
   item's `StreamDetails.stream_metadata` — the same channel ICY radio metadata uses.
+- **Seek re-sync**: a seek in the Spotify app (a reported position more than 2 s from
+  where the live metadata's position says playback is) asks the player to drop the audio
+  it already queued (`resync_live_source()`), so what is heard follows Spotify's
+  position; AirPlay supports it (for a sync group, its leader re-syncs), other players
+  ignore it. A seek made while paused needs none (the resume plays a new stream from
+  Spotify's position), and a start is never re-synced, so a track plays from its start. A
+  position reported right after one reported while buffering is no seek: Soloist reports
+  a new track at 0 while buffering, and with crossfade on it then plays seconds in.
 - **Volume dedupe/grace**: Spotify-side volume events are de-duplicated and ignored briefly
   after a session becomes active, so the player's own volume wins on (re)connect.
 
