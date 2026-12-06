@@ -85,6 +85,7 @@ from music_assistant.helpers.util import (
 )
 from music_assistant.models.music_provider import MusicProvider
 from music_assistant.models.recommendation_payload import RecommendationPayloadMixin
+from music_assistant.models.troubleshoot import TroubleshootProblem
 
 from .constants import UPLOAD_ALBUM_ID_PREFIX, UPLOAD_ARTIST_ID_PREFIX
 from .helpers import (
@@ -273,6 +274,17 @@ class YoutubeMusicProvider(RecommendationPayloadMixin, MusicProvider):
                 advanced=True,
             ),
         )
+
+    async def get_troubleshoot_problems(self) -> list[TroubleshootProblem]:
+        """Return the problems the troubleshooter of this provider offers right now."""
+        # the fast profile is experimental; a brand account always resolves streams the stable way
+        if self.config.get_value(CONF_STREAM_PROFILE) != STREAM_PROFILE_FAST or self._yt_user:
+            return []
+        return [
+            TroubleshootProblem(
+                "tracks_do_not_start", settings={CONF_STREAM_PROFILE: STREAM_PROFILE_STABLE}
+            )
+        ]
 
     async def handle_async_init(self) -> None:
         """Set up the YTMusic provider."""
@@ -768,7 +780,7 @@ class YoutubeMusicProvider(RecommendationPayloadMixin, MusicProvider):
             if int(episode_obj.get("progressPercentage") or 0) >= 100:
                 # the episode page only shows a rounded duration, the (cached) video details the exact one
                 duration = (await self.get_track(video_id)).duration
-                return True, duration * 1000, None
+                return True, round(duration * 1000), None
             start_seconds = await get_episode_start_seconds(
                 video_id, headers=self._headers, user=self._yt_user
             )
@@ -1307,7 +1319,7 @@ class YoutubeMusicProvider(RecommendationPayloadMixin, MusicProvider):
             favorite=_favorite_from_like_status(album_obj),
         )
         if album_obj.get("year") and album_obj["year"].isdigit():
-            album.year = album_obj["year"]
+            album.year = int(album_obj["year"])
         if "thumbnails" in album_obj:
             album.metadata.images = UniqueList(self._parse_thumbnails(album_obj["thumbnails"]))
         if description := album_obj.get("description"):

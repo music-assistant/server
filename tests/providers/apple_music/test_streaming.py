@@ -205,3 +205,22 @@ async def test_missing_cdm_files_raise_for_an_encrypted_library_track() -> None:
 
     with pytest.raises(MediaNotFoundError):
         await manager.get_stream_details("i.AWPNG58CL3m51X")
+
+
+@pytest.mark.parametrize(
+    ("answer", "reason"),
+    [
+        ({"failureType": "3061", "customerMessage": "Not allowed."}, "Not allowed."),
+        ({"failureType": "3061"}, "no reason given"),
+    ],
+)
+async def test_a_refused_song_names_apple_s_failure_type(
+    monkeypatch: pytest.MonkeyPatch, answer: dict[str, Any], reason: str
+) -> None:
+    """The error carries Apple's failure type and message, so the log shows why."""
+    manager, _ = _manager(monkeypatch, answer)
+
+    with pytest.raises(MediaNotFoundError) as err:
+        await manager._fetch_song_stream_metadata("1862804005")
+
+    assert str(err.value) == f"Apple Music refused song 1862804005 (failure type 3061): {reason}"

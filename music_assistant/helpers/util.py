@@ -78,14 +78,10 @@ MAC_LOOKUP_TIMEOUT = 3.0
 _PENDING_MAC_LOOKUPS: dict[str, asyncio.Future[str | None]] = {}
 
 
-async def warn_if_missing_x86_64_v2(logger: logging.Logger) -> None:
-    """
-    Log a deprecation warning if the CPU lacks x86-64-v2 support.
-
-    :param logger: Logger instance to write the warning to.
-    """
+async def cpu_lacks_x86_64_v2() -> bool:
+    """Return True when this is an x86_64 CPU that is known to lack x86-64-v2 support."""
     if platform.machine() not in ("x86_64", "AMD64"):
-        return
+        return False
 
     def _check() -> bool | None:
         try:
@@ -108,32 +104,40 @@ async def warn_if_missing_x86_64_v2(logger: logging.Logger) -> None:
         has_sse3 = bool({"sse3", "pni"} & flags)
         return required.issubset(flags) and has_sse3
 
-    if await asyncio.to_thread(_check) is False:
-        logger.warning(
-            "\n\n"
-            "########################################################"
-            "########################\n"
-            "###               CPU DEPRECATION WARNING"
-            "                                    ###\n"
-            "########################################################"
-            "########################\n"
-            "\n"
-            "Your CPU does not support the x86-64-v2 instruction "
-            "set, which will be\n"
-            "required starting with Music Assistant 2.9.\n"
-            "\n"
-            "If you are running in a virtual machine (e.g. Proxmox),"
-            " change the CPU type\n"
-            "to 'host' or select a more modern CPU type preset "
-            "(e.g. x86-64-v2 or newer).\n"
-            "\n"
-            "If your physical CPU predates 2009, you will likely "
-            "need to upgrade\n"
-            "your hardware before updating Music Assistant to 2.9.\n"
-            "\n"
-            "########################################################"
-            "########################\n"
-        )
+    return await asyncio.to_thread(_check) is False
+
+
+def log_cpu_deprecation_warning(logger: logging.Logger) -> None:
+    """
+    Log a deprecation warning that the CPU lacks x86-64-v2 support.
+
+    :param logger: Logger instance to write the warning to.
+    """
+    logger.warning(
+        "\n\n"
+        "########################################################"
+        "########################\n"
+        "###               CPU DEPRECATION WARNING"
+        "                                    ###\n"
+        "########################################################"
+        "########################\n"
+        "\n"
+        "Your CPU does not support the x86-64-v2 instruction "
+        "set, which will be\n"
+        "required starting with Music Assistant 2.12.\n"
+        "\n"
+        "If you are running in a virtual machine (e.g. Proxmox),"
+        " change the CPU type\n"
+        "to 'host' or select a more modern CPU type preset "
+        "(e.g. x86-64-v2 or newer).\n"
+        "\n"
+        "If your physical CPU predates 2009, you will likely "
+        "need to upgrade\n"
+        "your hardware before updating Music Assistant to 2.12.\n"
+        "\n"
+        "########################################################"
+        "########################\n"
+    )
 
 
 def get_total_system_memory() -> float:
@@ -885,11 +889,20 @@ def infer_album_type(title: str, version: str) -> AlbumType:
 
 
 _DISC_DIR_RE = re.compile(r"^(?:disc|disk|cd|dvd|vol(?:ume)?)[\s._-]*\d+\b", re.IGNORECASE)
+# cd and dvd only count with a number, as on their own they label the release format
+_DISC_MARKER_RE = re.compile(
+    r"(?<![a-z])(?:(?:disc|disk|vol(?:ume)?)(?![a-z])|(?:cd|dvd)[\s._-]*\d)", re.IGNORECASE
+)
 
 
 def is_disc_dir(name: str) -> bool:
     """Return True when a folder name looks like a disc subfolder (e.g. ``Disc 1``, ``CD2``)."""
     return bool(_DISC_DIR_RE.match(name.strip()))
+
+
+def has_disc_marker(name: str) -> bool:
+    """Return True when a folder name mentions a disc anywhere (e.g. ``Album CD1``, ``Bonus Disc``)."""
+    return bool(_DISC_MARKER_RE.search(name))
 
 
 def strip_ads(line: str) -> str:
@@ -1673,16 +1686,32 @@ def get_primary_ip_address_from_zeroconf(
     :param discovery_info: The zeroconf service info to extract the address from.
     :param prefer_ipv6: If True, prefer IPv6 addresses over IPv4.
     """
+    addresses = get_ip_addresses_from_zeroconf(discovery_info, prefer_ipv6=prefer_ipv6)
+    return addresses[0] if addresses else None
+
+
+def get_ip_addresses_from_zeroconf(
+    discovery_info: AsyncServiceInfo,
+    prefer_ipv6: bool = False,
+) -> list[str]:
+    """
+    Get the usable IP addresses from zeroconf discovery info, the preferred one first.
+
+    Loopback, link-local and unspecified addresses are left out.
+
+    :param discovery_info: The zeroconf service info to extract the addresses from.
+    :param prefer_ipv6: If True, prefer IPv6 addresses over IPv4.
+    """
     if prefer_ipv6:
         order = [IPVersion.V6Only, IPVersion.V4Only]
     else:
         order = [IPVersion.V4Only, IPVersion.V6Only]
-    for version in order:
-        for addr in discovery_info.ip_addresses_by_version(version):
-            if addr.is_loopback or addr.is_link_local or addr.is_unspecified:
-                continue
-            return str(addr)
-    return None
+    return [
+        str(addr)
+        for version in order
+        for addr in discovery_info.ip_addresses_by_version(version)
+        if not (addr.is_loopback or addr.is_link_local or addr.is_unspecified)
+    ]
 
 
 def get_port_from_zeroconf(discovery_info: AsyncServiceInfo) -> int | None:

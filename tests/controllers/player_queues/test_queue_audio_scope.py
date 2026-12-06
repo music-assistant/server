@@ -25,9 +25,9 @@ from music_assistant_models.enums import (
 )
 from music_assistant_models.errors import AudioError, PlayerUnavailableError
 
-import music_assistant.controllers.streams.audio as audio_mod
 import music_assistant.controllers.streams.audio_buffer as buffer_mod
 from music_assistant.controllers.player_queues.state import SleepTimerTarget
+from music_assistant.controllers.streams.item_claims import ItemClaim
 from tests.controllers.streams.stream_slot_rig import (
     OTHER_QUEUE_ID,
     PCM_FORMAT,
@@ -131,13 +131,13 @@ async def test_a_track_a_stream_decided_to_play_keeps_its_audio_until_that_strea
     """A track a stream took to play survives its removal, and goes when the stream ends."""
     playing, prepared, _later = rig.play("track 0", "track 1", "track 2")
     capture = await rig.prepare_next(playing)
-    claim = audio_mod._ItemClaim("flow stream of Queue A", SESSION_ID)
-    rig.audio._claim_item(claim, prepared)
+    claim = ItemClaim("flow stream of Queue A", SESSION_ID)
+    rig.audio._item_claims.move_claim(claim, prepared)
 
     rig.queues.delete_item(QUEUE_ID, prepared.queue_item_id)
     await rig.settle()
     assert rig.fills(capture)
-    rig.audio._claim_item(claim, None)
+    rig.audio._item_claims.move_claim(claim, None)
 
     assert await given_up(capture)
 
@@ -392,8 +392,8 @@ async def test_the_end_of_a_session_releases_a_removed_track_a_stream_had_decide
     """When playback ends, a track off the queue that only a stream of it held goes at once."""
     playing, prepared, _later = rig.play("track 0", "track 1", "track 2")
     capture = await rig.prepare_next(playing)
-    claim = audio_mod._ItemClaim("flow stream of Queue A", SESSION_ID)
-    rig.audio._claim_item(claim, prepared)
+    claim = ItemClaim("flow stream of Queue A", SESSION_ID)
+    rig.audio._item_claims.move_claim(claim, prepared)
     rig.queues.delete_item(QUEUE_ID, prepared.queue_item_id)
     await rig.settle()
     assert rig.fills(capture)
@@ -401,7 +401,7 @@ async def test_the_end_of_a_session_releases_a_removed_track_a_stream_had_decide
     rig.queues._end_session(rig.queues._queue_data[QUEUE_ID], SESSION_ID)
 
     assert await given_up(capture)
-    rig.audio._claim_item(claim, None)
+    rig.audio._item_claims.move_claim(claim, None)
     await rig.settle()
 
 
@@ -640,8 +640,8 @@ async def test_a_start_releases_what_only_a_stream_of_the_playback_before_it_hel
 ) -> None:
     """A track that only a stream of the earlier playback had decided on goes at a new start."""
     tracks = rig.play("track 0", "track 1", "track 2", "track 3", "track 4")
-    claim = audio_mod._ItemClaim("stream of the playback before", SESSION_ID)
-    rig.audio._claim_item(claim, tracks[3])
+    claim = ItemClaim("stream of the playback before", SESSION_ID)
+    rig.audio._item_claims.move_claim(claim, tracks[3])
     held = await rig.audio.get_audio_buffer(tracks[3], reason="streaming")
     assert held is not None
     assert rig.fills(held)
@@ -652,7 +652,7 @@ async def test_a_start_releases_what_only_a_stream_of_the_playback_before_it_hel
 
     assert rig.queues._queue_data[QUEUE_ID].session_id != SESSION_ID
     assert await given_up(held)
-    rig.audio._claim_item(claim, None)
+    rig.audio._item_claims.move_claim(claim, None)
 
 
 async def test_a_start_that_skips_failing_tracks_wants_the_audio_of_the_track_it_tries(

@@ -89,6 +89,7 @@ class _FakeSink:
         self.fifo_path = Path(f"/fake/{name}.pcm")
         self.volumes: list[float] = []
         self.unloaded = 0
+        self.discards = 0
         # when set (and not yet signalled), set_volume blocks on this gate
         self.gate: asyncio.Event | None = None
         # when set, set_volume raises this instead of recording the change
@@ -105,6 +106,11 @@ class _FakeSink:
     async def unload(self) -> None:
         """Record the unload."""
         self.unloaded += 1
+
+    async def discard_unread_audio(self) -> int:
+        """Record the discard."""
+        self.discards += 1
+        return 0
 
 
 class _FakeProc:
@@ -598,7 +604,7 @@ async def test_track_changed_maps_decorations() -> None:
     assert metadata.artist == "Main Artist"
     assert metadata.album == "The Album"
     assert metadata.image_url == "http://img.invalid/c.jpg"
-    assert metadata.duration == 210
+    assert metadata.duration == 210.999
     assert metadata.position == 0
 
 
@@ -630,7 +636,7 @@ async def test_track_changed_without_item_is_other() -> None:
 
 
 async def test_position_sync_maps_to_seconds() -> None:
-    """A position_sync event carries the position in whole seconds."""
+    """A position_sync event carries the position in seconds, to the millisecond."""
     backend, events = _make_backend()
 
     await backend._handle_event(
@@ -643,7 +649,7 @@ async def test_position_sync_maps_to_seconds() -> None:
     )
 
     assert events[0].type is BackendEventType.POSITION
-    assert events[0].position == 45
+    assert events[0].position == 45.999
 
 
 async def test_queue_changed_maps_entries() -> None:
@@ -824,6 +830,21 @@ async def test_get_stream_source_named_pipe_with_readrate_pacing() -> None:
     assert source.stream_type is StreamType.NAMED_PIPE
     assert source.path == str(sink.fifo_path)
     assert source.extra_input_args == ["-readrate", "1", "-readrate_initial_burst", "0.5"]
+
+
+@pytest.mark.parametrize("sink_generation", [1, 0])
+async def test_discard_unread_audio_empties_a_current_sink_only(sink_generation: int) -> None:
+    """Unread audio is thrown away from the live sink, never from a stale one."""
+    backend, _events = _make_backend()
+    server: Any = _FakeServer()
+    sink: Any = _FakeSink()
+    backend._server = server
+    backend._sink = sink
+    backend._sink_generation = sink_generation
+
+    await backend.discard_unread_audio()
+
+    assert sink.discards == (1 if sink_generation == server.generation else 0)
 
 
 async def test_get_stream_source_stale_generation_raises_without_recovery() -> None:

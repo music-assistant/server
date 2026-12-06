@@ -28,19 +28,36 @@ from music_assistant_models.media_items import AudioFormat
 from music_assistant_models.player import PlayerOption, PlayerOptionType, PlayerOptionValueType
 from music_assistant_models.unique_list import UniqueList
 
-from music_assistant.constants import ATTR_VOLUME_TARGET, CONF_PASSWORD, PlaybackQuality
+from music_assistant.constants import (
+    ATTR_VOLUME_TARGET,
+    CONF_PASSWORD,
+    CONF_SYNC_ADJUST,
+    PlaybackMethod,
+)
 from music_assistant.controllers.streams.audio import overlay_active
-from music_assistant.helpers.util import get_primary_ip_address_from_zeroconf, is_valid_mac_address
+from music_assistant.helpers.util import (
+    get_ip_addresses_from_zeroconf,
+    get_primary_ip_address_from_zeroconf,
+    is_valid_mac_address,
+)
 from music_assistant.models.media_capabilities import AudioSourceRefusedError
 from music_assistant.models.player import (
     DeviceInfo,
     PlayerMedia,
 )
-from music_assistant.models.player_protocol import AnnouncementFeature, PlayerProtocol
+from music_assistant.models.player_protocol import (
+    AnnouncementFeature,
+    PlayableFormat,
+    PlayerProtocol,
+    playable_formats_for,
+)
 from music_assistant.models.setup_flow import AbortFlow
+from music_assistant.models.troubleshoot import PROBLEM_OUT_OF_SYNC, TroubleshootProblem
 
 from . import announce
 from .constants import (
+    AIRPLAY_AUTOMATIC_BUFFER_DEPTH_MS,
+    AIRPLAY_BUFFER_DEPTHS_MS,
     AIRPLAY_DEFAULT_PORT,
     AIRPLAY_DISCOVERY_TYPE,
     AIRPLAY_HIRES_AUDIO_FORMATS,
@@ -84,12 +101,14 @@ from .helpers import (
     default_buffer_depth,
     default_hires_enabled,
     get_decoded_property,
+    get_protocol_id,
     get_sync_offset_ms,
     is_macos_device,
     media_progress,
     parse_airplay_features,
     parse_set_membership,
     player_id_to_mac_address,
+    probe_receiver_info,
     supports_airplay2,
 )
 from .stream_session import AirPlayStreamSession
@@ -199,12 +218,6 @@ class AirPlayPlayer(PlayerProtocol):
         return super().name
 
     @property
-    def playback_quality_codecs(self) -> dict[PlaybackQuality, ContentType]:
-        """Return the codec for each playback quality level the player can play."""
-        # the cliairplay binary always encodes ALAC
-        return {PlaybackQuality.LOSSLESS_COMPRESSED: ContentType.ALAC}
-
-    @property
     def protocol(self) -> StreamingProtocol:
         """Get the streaming protocol to use/prefer for this player."""
         # AirPlay 2 whenever the device can speak it and RAOP is not being forced;
@@ -293,15 +306,32 @@ class AirPlayPlayer(PlayerProtocol):
         return self._hires_enabled_here
 
     @property
-    def supported_sample_rates(self) -> list[tuple[int, int]]:
-        """Return the (sample_rate, bit_depth) pairs this player natively supports."""
+    def playable_formats(self) -> list[PlayableFormat]:
+        """Return ALAC, in its 24 bit sample rates while hi-res playback is enabled."""
+        # the cliairplay binary always encodes ALAC
         # Both 24-bit rates, also for a receiver that lists one: every member
         # converts the shared session audio to its own stream format (see
         # get_stream_pcm_format), and a narrower list could leave a group without
         # a common rate.
         if self.hires_playback_enabled:
-            return AIRPLAY_HIRES_SAMPLE_RATES
-        return [(AIRPLAY_PCM_FORMAT.sample_rate, AIRPLAY_PCM_FORMAT.bit_depth)]
+            return playable_formats_for((ContentType.ALAC,), AIRPLAY_HIRES_SAMPLE_RATES)
+        return [
+            PlayableFormat(
+                ContentType.ALAC,
+                (AIRPLAY_PCM_FORMAT.sample_rate,),
+                (AIRPLAY_PCM_FORMAT.bit_depth,),
+            )
+        ]
+
+    @property
+    def declares_supported_sample_rates(self) -> bool:
+        """Return True: the playable formats hold the sample rates the player plays."""
+        return True
+
+    @property
+    def playback_methods(self) -> set[PlaybackMethod]:
+        """Return the playback methods, without track by track: the audio is pushed to it."""
+        return super().playback_methods - {PlaybackMethod.TRACK_BY_TRACK}
 
     @property
     def needs_setup(self) -> bool:
@@ -384,11 +414,6 @@ class AirPlayPlayer(PlayerProtocol):
         # needs_setup/setup_reason are part of the player's own state inputs, so a
         # plain update publishes the (dis)appeared setup action to the clients.
         self.update_state()
-
-    @property
-    def requires_flow_mode(self) -> bool:
-        """Return if the player requires flow mode."""
-        return True
 
     @property
     def supported_features(self) -> set[PlayerFeature]:
@@ -615,20 +640,22 @@ class AirPlayPlayer(PlayerProtocol):
         is_raop = self.protocol == StreamingProtocol.RAOP
 
         # Streaming-mode escape hatch: a per-device pin of the protocol/timing
-        # lane for receivers whose automatic route misbehaves. Only offered
-        # when the device actually has a lane to choose.
+        # lane for receivers whose automatic route misbehaves. Hidden rather
+        # than omitted when the device has no lane to choose (such as before its
+        # _airplay record arrives): an entry absent from the registration-time
+        # config parse would drop the user's stored value until the next save.
         mode_options = self.streaming_mode_options
-        if len(mode_options) > 1:
-            base_entries.append(
-                ConfigEntry(
-                    key=CONF_STREAMING_MODE,
-                    type=ConfigEntryType.STRING,
-                    options=mode_options,
-                    default_value=STREAMING_MODE_AUTO,
-                    category="protocol_generic",
-                    advanced=True,
-                )
+        base_entries.append(
+            ConfigEntry(
+                key=CONF_STREAMING_MODE,
+                type=ConfigEntryType.STRING,
+                options=mode_options,
+                default_value=STREAMING_MODE_AUTO,
+                hidden=len(mode_options) < 2,
+                category="protocol_generic",
+                advanced=True,
             )
+        )
 
         # 24-bit toggle, on by default when the device lists 24-bit support (see
         # _hires_default_enabled) and switchable by hand for a receiver that
@@ -687,24 +714,8 @@ class AirPlayPlayer(PlayerProtocol):
             ConfigEntry(
                 key=CONF_BUFFER_DEPTH,
                 type=ConfigEntryType.INTEGER,
-                options=[
-                    ConfigValueOption(0),
-                    ConfigValueOption(500),
-                    ConfigValueOption(750),
-                    ConfigValueOption(1000),
-                    ConfigValueOption(1500),
-                    ConfigValueOption(1750),
-                    ConfigValueOption(2000),
-                    ConfigValueOption(2500),
-                    ConfigValueOption(3000),
-                ],
-                default_value=default_buffer_depth(
-                    self.device_info.manufacturer or "",
-                    self.device_info.model or "",
-                    get_decoded_property(self.airplay_discovery_info, "fv")
-                    if self.airplay_discovery_info
-                    else None,
-                ),
+                options=[ConfigValueOption(depth) for depth in (0, *AIRPLAY_BUFFER_DEPTHS_MS)],
+                default_value=self._family_buffer_depth,
                 category="protocol_generic",
                 advanced=True,
                 requires_reload=True,
@@ -712,6 +723,21 @@ class AirPlayPlayer(PlayerProtocol):
         ]
 
         return base_entries
+
+    async def get_troubleshoot_problems(self) -> list[TroubleshootProblem]:
+        """Return the problems the troubleshooter offers for a player playing through AirPlay."""
+        problems = [TroubleshootProblem(PROBLEM_OUT_OF_SYNC, settings={CONF_SYNC_ADJUST: None})]
+        # the buffer depth applies to the AirPlay 2 route only
+        if (
+            self.protocol == StreamingProtocol.AIRPLAY2
+            and (deeper_depth := self._deeper_buffer_depth) is not None
+        ):
+            problems.append(
+                TroubleshootProblem(
+                    "silent_while_playing", settings={CONF_BUFFER_DEPTH: deeper_depth}
+                )
+            )
+        return problems
 
     async def run_setup_flow(self, session: SetupSession) -> None:
         """
@@ -1129,7 +1155,12 @@ class AirPlayPlayer(PlayerProtocol):
             self.mass.create_task(self._adopt_device_volume(volume, airplay_volume))
 
     def set_discovery_info(self, discovery_info: AsyncServiceInfo, display_name: str) -> None:
-        """Set/update the discovery info for the player."""
+        """
+        Set/update the discovery info for the player.
+
+        A new address of the record is only taken where no other device answers (see
+        select_address).
+        """
         self._attr_name = display_name
         if discovery_info.type == AIRPLAY_DISCOVERY_TYPE:
             self.airplay_discovery_info = discovery_info
@@ -1142,10 +1173,12 @@ class AirPlayPlayer(PlayerProtocol):
             owner._announced.set()
         cur_address = self.address
         prefer_ipv6 = ":" in str(self.mass.streams.publish_ip)
-        new_address = get_primary_ip_address_from_zeroconf(discovery_info, prefer_ipv6=prefer_ipv6)
-        if new_address is None:
-            # should always be set, but guard against None
+        addresses = get_ip_addresses_from_zeroconf(discovery_info, prefer_ipv6=prefer_ipv6)
+        if not addresses:
+            # should always be set, but guard against none
             return
+        new_address = addresses[0]
+        select_task_id = f"select_address_{self.protocol_id}"
         if cur_address != new_address:
             # Ignore mDNS updates that replace a routable address with a Docker bridge one.
             try:
@@ -1163,10 +1196,54 @@ class AirPlayPlayer(PlayerProtocol):
                     return
             except ValueError:
                 pass
-            self.logger.debug("Address updated from %s to %s", cur_address, new_address)
-            self._attr_device_info.add_identifier(IdentifierType.IP_ADDRESS, new_address)
-            self.address = new_address
+            if (airplay_info := self.airplay_discovery_info) and airplay_info.port:
+                # Another device can answer for the host name of the record, so the device
+                # at the address decides. Off the discovery path; the latest record wins.
+                self.mass.create_task(
+                    self.select_address(addresses, airplay_info.port),
+                    task_id=select_task_id,
+                    abort_existing=True,
+                )
+            else:
+                # a device without an _airplay._tcp record serves no /info to ask
+                self._take_address(new_address)
+        else:
+            # the record confirms the current address: a check for an earlier record must not
+            # move the player anymore
+            self.mass.cancel_task(select_task_id)
         self.update_state()
+
+    async def select_address(self, addresses: list[str], port: int) -> None:
+        """
+        Move the player to the first of the given addresses where its own device answers.
+
+        The device at each address is asked who it is, in the given order; one that does not
+        say counts as the player's own. The audio formats the device at the address taken
+        advertises are learned from its answer. When another device answers at every address,
+        the player keeps its current address.
+
+        :param addresses: The addresses of an mDNS record of the device, preferred first.
+        :param port: The port of the device's _airplay._tcp service.
+        """
+        for address in addresses:
+            receiver = await probe_receiver_info(self.mass, address, port)
+            if (
+                receiver.device_id is not None
+                and get_protocol_id(receiver.device_id) != self.protocol_id
+            ):
+                self.logger.debug(
+                    "Not using %s for %s: another device answers there (%s)",
+                    address,
+                    self.display_name,
+                    receiver.device_id,
+                )
+                continue
+            if receiver.audio_formats:
+                self.advertised_audio_formats = receiver.audio_formats
+            if address != self.address:
+                self._take_address(address)
+                self.update_state()
+            return
 
     def set_airplay_record_gone(self) -> None:
         """Mark the _airplay._tcp record of the device as gone, until a fresh one arrives."""
@@ -1597,6 +1674,10 @@ class AirPlayPlayer(PlayerProtocol):
         :param session: The setup flow session used to interact with the user.
         :param collected: The values collected so far; updated in place.
         """
+        if self.device_password and not self.password_required:
+            # A leftover password the device does not ask for. One it enforces without
+            # announcing is rejected on the next connect and asked for again.
+            self.mass.config.set_protocol_value(self.protocol_id, CONF_PASSWORD, None)
         if (
             self.carries_home_theater
             and self.setup_reason == "pairing_required"
@@ -2119,6 +2200,18 @@ class AirPlayPlayer(PlayerProtocol):
         # would otherwise keep the player in "needs setup" until the next connect
         self.set_password_invalid(False)
 
+    def _take_address(self, address: str) -> None:
+        """
+        Make an address the one the player plays to; the caller updates the state.
+
+        :param address: The new address of the device.
+        """
+        self.logger.debug(
+            "Address of %s updated from %s to %s", self.display_name, self.address, address
+        )
+        self._attr_device_info.add_identifier(IdentifierType.IP_ADDRESS, address)
+        self.address = address
+
     @property
     def _carries_speaker_pair(self) -> bool:
         """Return whether this device carries a set of more than one speaker."""
@@ -2157,6 +2250,27 @@ class AirPlayPlayer(PlayerProtocol):
         return bool(self.advertised_audio_formats & AIRPLAY_HIRES_AUDIO_FORMATS) and (
             default_hires_enabled(self.device_info.manufacturer or "", self.device_info.model or "")
         )
+
+    @property
+    def _family_buffer_depth(self) -> int:
+        """Return the buffer depth in ms the family of this device needs, 0 for automatic."""
+        return default_buffer_depth(
+            self.device_info.manufacturer or "",
+            self.device_info.model or "",
+            get_decoded_property(self.airplay_discovery_info, "fv")
+            if self.airplay_discovery_info
+            else None,
+        )
+
+    @property
+    def _deeper_buffer_depth(self) -> int | None:
+        """Return the next buffer depth in ms past the one in effect, None at the deepest."""
+        depth = (
+            cast("int", self.settings.get_value(CONF_BUFFER_DEPTH) or 0)
+            or self._family_buffer_depth
+            or AIRPLAY_AUTOMATIC_BUFFER_DEPTH_MS
+        )
+        return next((option for option in AIRPLAY_BUFFER_DEPTHS_MS if option > depth), None)
 
 
 class GenericAirPlayPlayer(AirPlayPlayer):

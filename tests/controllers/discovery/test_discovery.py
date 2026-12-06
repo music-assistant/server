@@ -664,6 +664,22 @@ async def test_replay_hands_on_a_cached_service_that_answers(mass: MusicAssistan
     assert info.parsed_addresses() == ["10.0.0.5"]
 
 
+@pytest.mark.usefixtures("fast_mdns_confirm")
+async def test_replay_finds_a_service_known_only_by_its_pointer(mass: MusicAssistant) -> None:
+    """A service whose own records expired while the browser kept its pointer is still replayed."""
+    zeroconf = StubZeroconf(live_names={AIRPLAY_NAME})
+    pointer = DNSPointer(AIRPLAY_TYPE, _TYPE_PTR, _CLASS_IN, 4500, "Kitchen._airplay._tcp.local.")
+    zeroconf.cache.async_add_records([pointer])
+    mass.discovery._aiozc = MagicMock(zeroconf=zeroconf)
+    provider = _mdns_provider()
+
+    await mass.discovery._replay_mdns_discovery(provider)
+
+    provider.on_mdns_service_state_change.assert_awaited_once()
+    name, state_change, _ = provider.on_mdns_service_state_change.await_args.args
+    assert (name, state_change) == (AIRPLAY_NAME, ServiceStateChange.Added)
+
+
 async def test_replay_trusts_a_service_heard_recently(mass: MusicAssistant) -> None:
     """A service heard moments ago is replayed straight from the cache, without a question."""
     zeroconf = StubZeroconf(live_names=set())

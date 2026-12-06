@@ -76,7 +76,10 @@ from .parsers import (
 )
 
 if TYPE_CHECKING:
-    from deezer_python_gql.generated.get_artist import GetArtistArtistAlbumsEdgesNode
+    from deezer_python_gql.generated.get_artist import (
+        GetArtistArtistAlbumsEdges,
+        GetArtistArtistAlbumsEdgesNode,
+    )
     from deezer_python_gql.generated.search import SearchSearchResultsArtistsEdgesNode
 
     from .provider import DeezerProvider
@@ -237,7 +240,7 @@ class DeezerMediaManager:
     async def get_author_audiobooks(self, prov_artist_id: str) -> list[Audiobook]:
         """Get audiobooks by an author."""
         artist_id = prov_artist_id.removeprefix(AUTHOR_ARTIST_PREFIX)
-        releases, audiobook_ids = await self._get_artist_releases(artist_id)
+        releases, audiobook_ids, _ = await self._get_artist_releases(artist_id)
         return [
             parse_audiobook_from_album(self.provider, node)
             for node in releases
@@ -248,46 +251,6 @@ class DeezerMediaManager:
     async def get_podcast_bookmarks(self) -> dict[str, tuple[bool, int, str]]:
         """Return the account's podcast episode bookmarks as (played, position in ms, saved at)."""
         return await fetch_all_bookmarks(self.provider.gql_client)
-
-    # -- Pagination helper --
-
-    async def _iter_paged(
-        self,
-        fetch: Callable[..., Awaitable[Any]],
-        extract: Callable[..., _Connection | None],
-    ) -> AsyncGenerator[Any]:
-        """Iterate a cursor-paginated connection, yielding edges with non-null nodes."""
-        cursor: str | None = None
-        while True:
-            result = await fetch(first=FAVORITES_PAGE_SIZE, after=cursor)
-            if result is None:
-                break
-            connection = extract(result)
-            if connection is None:
-                break
-            for edge in connection.edges:
-                if edge.node is not None:
-                    yield edge
-            if not connection.page_info.has_next_page:
-                break
-            cursor = connection.page_info.end_cursor
-
-    # -- Personal songs cache --
-
-    @use_cache(3600 * 24)
-    async def _get_personal_songs(self) -> list[dict[str, Any]]:
-        """Fetch all user-uploaded personal songs via the GW API (cached 24h)."""
-        all_songs: list[dict[str, Any]] = []
-        start = 0
-        page_size = 500
-        while True:
-            results = await self.provider.gw_client.get_personal_songs(start=start, nb=page_size)
-            data: list[dict[str, Any]] = results.get("data", [])
-            all_songs.extend(data)
-            if len(data) < page_size:
-                break
-            start += page_size
-        return all_songs
 
     # -- Library retrieval --
 
@@ -349,21 +312,6 @@ class DeezerMediaManager:
                 if isinstance(author, Artist) and author.item_id not in seen_author_ids:
                     seen_author_ids.add(author.item_id)
                     yield author
-
-    async def _get_audiobook_ids_in_albums(self) -> set[str]:
-        """Identify which favorite album IDs are actually audiobooks."""
-        # Deezer stores audiobook favorites in the albums list, not in the
-        # dedicated (deprecated) audiobook favorites endpoint. We use
-        # check_audiobook_ids to tell them apart.
-        album_ids: list[str] = []
-        async for edge in self._iter_paged(
-            self.provider.gql_client.get_favorite_albums,
-            lambda r: r.user_favorites.albums,
-        ):
-            album_ids.append(edge.node.id)
-        if not album_ids:
-            return set()
-        return await self.provider.gql_client.check_audiobook_ids(album_ids)
 
     async def get_library_albums(self) -> AsyncGenerator[Album]:
         """Retrieve all library albums from Deezer."""
@@ -764,85 +712,32 @@ class DeezerMediaManager:
                 ep.resume_position_timestamp = parse_bookmark_time(bookmarked_at)
             yield ep
 
-    @use_cache(3600)
-    async def _fetch_podcast_episodes(self, prov_podcast_id: str) -> list[PodcastEpisode]:
-        """Fetch all episodes for a podcast (cached 1h)."""
-        # Two-layer caching strategy:
-        # - Outer (this decorator, 1h): avoids repeated cache lookups during
-        #   rapid navigation (e.g., user browsing back and forth between podcasts).
-        # - Inner (per-episode, 30 days): prevents re-fetching episode details
-        #   that rarely change. When the outer cache expires, only genuinely new
-        #   episodes require an API call.
-        result = await self.provider.gql_client.get_podcast(
-            podcast_id=prov_podcast_id, episodes_first=0
-        )
-        if result is None:
-            return []
-        podcast_mapping = ItemMapping(
-            media_type=MediaType.PODCAST,
-            item_id=result.id,
-            provider=self.instance_id,
-            name=result.display_title,
-        )
-        podcast_image_url: str | None = None
-        if result.cover and result.cover.urls:
-            podcast_image_url = result.cover.urls[0]
-        episode_ids = result.raw_episodes
-        if not episode_ids:
-            return []
-
-        cache = self.mass.cache
-        episode_cache_ttl = 3600 * 24 * 30  # 30 days
-
-        # Resolve cached vs uncached episode IDs
-        cached_episodes: dict[str, PodcastEpisode] = {}
-        uncached_ids: list[str] = []
-        for eid in episode_ids:
-            cache_key = f"podcast_episode.{eid}"
-            cached = await cache.get(cache_key, provider=self.instance_id)
-            if cached is not None:
-                cached_episodes[eid] = PodcastEpisode.from_dict(cached)
-            else:
-                uncached_ids.append(eid)
-
-        # Batch-fetch only uncached episodes
-        batch_size = 50
-        for i in range(0, len(uncached_ids), batch_size):
-            batch = uncached_ids[i : i + batch_size]
-            fetched = await self.provider.gql_client.get_podcast_episodes_by_ids(ids=batch)
-            for ep in fetched:
-                if ep is not None:
-                    parsed = parse_podcast_episode(
-                        self.provider, ep, podcast_mapping, 0, podcast_image_url
-                    )
-                    cached_episodes[ep.id] = parsed
-                    self.mass.create_task(
-                        cache.set(
-                            key=f"podcast_episode.{ep.id}",
-                            data=parsed.to_dict(),
-                            expiration=episode_cache_ttl,
-                            provider=self.instance_id,
-                        )
-                    )
-
-        # rank on the publication date, so the order the API returns the episodes in does
-        # not decide the ordering
-        episodes = [cached_episodes[eid] for eid in episode_ids if eid in cached_episodes]
-        positions = rank_episodes_by_date([ep.metadata.release_date for ep in episodes])
-        for episode, position in zip(episodes, positions, strict=True):
-            episode.position = position
-        return episodes
+    async def get_artist_albums(self, prov_artist_id: str) -> list[Album]:
+        """Get the newest albums by an artist."""
+        albums, _ = await self.get_artist_albums_page(prov_artist_id, None)
+        return albums
 
     @use_cache(3600 * 24 * 7, allow_expired_cache=True, cache_checksum=AUDIOBOOK_METADATA_VERSION)
-    async def get_artist_albums(self, prov_artist_id: str) -> list[Album]:
-        """Get albums by an artist."""
+    async def get_artist_albums_page(
+        self, prov_artist_id: str, page_token: str | None
+    ) -> tuple[list[Album], str | None]:
+        """
+        Get a page of the albums by an artist, newest first.
+
+        :param prov_artist_id: The artist's id on Deezer.
+        :param page_token: The token of the page, None for the newest albums.
+        :return: The albums and the token of the next page, None on the last page.
+        """
         if prov_artist_id.startswith((PERSONAL_ARTIST_PREFIX, AUTHOR_ARTIST_PREFIX)):
             # Personal artist has no real Deezer artist page, an author has audiobooks
-            return []
-        releases, audiobook_ids = await self._get_artist_releases(prov_artist_id)
-        return [
+            return [], None
+        releases, audiobook_ids, next_page = await self._get_artist_releases(
+            prov_artist_id, page_token
+        )
+        albums = [
             parse_album(self.provider, node) for node in releases if node.id not in audiobook_ids
         ]
+        return albums, next_page
 
     async def get_artist_topalbums(self, prov_artist_id: str) -> list[Album]:
         """Get top albums of an artist, ranked by popularity."""
@@ -989,6 +884,136 @@ class DeezerMediaManager:
             raise MediaNotFoundError(msg)
         return parse_playlist(self.provider, playlist, is_editable=True)
 
+    # -- Pagination helper --
+
+    async def _iter_paged(
+        self,
+        fetch: Callable[..., Awaitable[Any]],
+        extract: Callable[..., _Connection | None],
+    ) -> AsyncGenerator[Any]:
+        """Iterate a cursor-paginated connection, yielding edges with non-null nodes."""
+        cursor: str | None = None
+        while True:
+            result = await fetch(first=FAVORITES_PAGE_SIZE, after=cursor)
+            if result is None:
+                break
+            connection = extract(result)
+            if connection is None:
+                break
+            for edge in connection.edges:
+                if edge.node is not None:
+                    yield edge
+            if not connection.page_info.has_next_page:
+                break
+            cursor = connection.page_info.end_cursor
+
+    # -- Personal songs cache --
+
+    @use_cache(3600 * 24)
+    async def _get_personal_songs(self) -> list[dict[str, Any]]:
+        """Fetch all user-uploaded personal songs via the GW API (cached 24h)."""
+        all_songs: list[dict[str, Any]] = []
+        start = 0
+        page_size = 500
+        while True:
+            results = await self.provider.gw_client.get_personal_songs(start=start, nb=page_size)
+            data: list[dict[str, Any]] = results.get("data", [])
+            all_songs.extend(data)
+            if len(data) < page_size:
+                break
+            start += page_size
+        return all_songs
+
+    # -- Library retrieval --
+
+    async def _get_audiobook_ids_in_albums(self) -> set[str]:
+        """Identify which favorite album IDs are actually audiobooks."""
+        # Deezer stores audiobook favorites in the albums list, not in the
+        # dedicated (deprecated) audiobook favorites endpoint. We use
+        # check_audiobook_ids to tell them apart.
+        album_ids: list[str] = []
+        async for edge in self._iter_paged(
+            self.provider.gql_client.get_favorite_albums,
+            lambda r: r.user_favorites.albums,
+        ):
+            album_ids.append(edge.node.id)
+        if not album_ids:
+            return set()
+        return await self.provider.gql_client.check_audiobook_ids(album_ids)
+
+    # -- Content getters --
+
+    @use_cache(3600)
+    async def _fetch_podcast_episodes(self, prov_podcast_id: str) -> list[PodcastEpisode]:
+        """Fetch all episodes for a podcast (cached 1h)."""
+        # Two-layer caching strategy:
+        # - Outer (this decorator, 1h): avoids repeated cache lookups during
+        #   rapid navigation (e.g., user browsing back and forth between podcasts).
+        # - Inner (per-episode, 30 days): prevents re-fetching episode details
+        #   that rarely change. When the outer cache expires, only genuinely new
+        #   episodes require an API call.
+        result = await self.provider.gql_client.get_podcast(
+            podcast_id=prov_podcast_id, episodes_first=0
+        )
+        if result is None:
+            return []
+        podcast_mapping = ItemMapping(
+            media_type=MediaType.PODCAST,
+            item_id=result.id,
+            provider=self.instance_id,
+            name=result.display_title,
+        )
+        podcast_image_url: str | None = None
+        if result.cover and result.cover.urls:
+            podcast_image_url = result.cover.urls[0]
+        episode_ids = result.raw_episodes
+        if not episode_ids:
+            return []
+
+        cache = self.mass.cache
+        episode_cache_ttl = 3600 * 24 * 30  # 30 days
+
+        # Resolve cached vs uncached episode IDs
+        cached_episodes: dict[str, PodcastEpisode] = {}
+        uncached_ids: list[str] = []
+        for eid in episode_ids:
+            cache_key = f"podcast_episode.{eid}"
+            cached = await cache.get(cache_key, provider=self.instance_id)
+            if cached is not None:
+                cached_episodes[eid] = PodcastEpisode.from_dict(cached)
+            else:
+                uncached_ids.append(eid)
+
+        # Batch-fetch only uncached episodes
+        batch_size = 50
+        for i in range(0, len(uncached_ids), batch_size):
+            batch = uncached_ids[i : i + batch_size]
+            fetched = await self.provider.gql_client.get_podcast_episodes_by_ids(ids=batch)
+            for ep in fetched:
+                if ep is not None:
+                    parsed = parse_podcast_episode(
+                        self.provider, ep, podcast_mapping, 0, podcast_image_url
+                    )
+                    cached_episodes[ep.id] = parsed
+                    self.mass.create_task(
+                        cache.set(
+                            key=f"podcast_episode.{ep.id}",
+                            data=parsed.to_dict(),
+                            expiration=episode_cache_ttl,
+                            provider=self.instance_id,
+                        )
+                    )
+
+        # rank on the publication date, so the order the API returns the episodes in does
+        # not decide the ordering
+        episodes = [cached_episodes[eid] for eid in episode_ids if eid in cached_episodes]
+        positions = rank_episodes_by_date([ep.metadata.release_date for ep in episodes])
+        for episode, position in zip(episodes, positions, strict=True):
+            episode.position = position
+        return episodes
+
+    # -- Helpers --
+
     @staticmethod
     def _get_personal_song(song_id: str, personal_songs: list[dict[str, Any]]) -> dict[str, Any]:
         """Find a user upload in the supplied personal songs."""
@@ -1014,27 +1039,39 @@ class DeezerMediaManager:
         return personal_albums
 
     async def _get_artist_releases(
-        self, artist_id: str
-    ) -> tuple[list[GetArtistArtistAlbumsEdgesNode], set[str]]:
-        """Get the newest releases of an artist and the ids of those that are audiobooks."""
-        result = await self.provider.gql_client.get_artist(artist_id=artist_id)
-        if result is None:
-            return [], set()
-        all_edges = list(result.albums.edges)
-        while result.albums.page_info.has_next_page and len(all_edges) < ARTIST_ALBUMS_LIMIT:
-            result = await self.provider.gql_client.get_artist(
-                artist_id=artist_id,
-                albums_after=result.albums.page_info.end_cursor,
-            )
+        self, artist_id: str, page_token: str | None = None
+    ) -> tuple[list[GetArtistArtistAlbumsEdgesNode], set[str], str | None]:
+        """
+        Get a page of the releases of an artist, newest first, and the ids of its audiobooks.
+
+        :param artist_id: The artist's id on Deezer.
+        :param page_token: The cursor to continue after, None for the newest releases.
+        :return: The releases, the ids of the audiobooks among them and the cursor of the
+            next page, None on the last page.
+        """
+        edges: list[GetArtistArtistAlbumsEdges] = []
+        next_page = page_token
+        while True:
+            if next_page is None:
+                result = await self.provider.gql_client.get_artist(artist_id=artist_id)
+            else:
+                result = await self.provider.gql_client.get_artist(
+                    artist_id=artist_id, albums_after=next_page
+                )
             if result is None:
                 break
-            all_edges.extend(result.albums.edges)
-        releases = [edge.node for edge in all_edges[:ARTIST_ALBUMS_LIMIT] if edge.node is not None]
+            edges.extend(result.albums.edges)
+            page_info = result.albums.page_info
+            next_page = page_info.end_cursor if page_info.has_next_page else None
+            # never cut at the limit: the next page continues after the last release fetched
+            if next_page is None or len(edges) >= ARTIST_ALBUMS_LIMIT:
+                break
+        releases = [edge.node for edge in edges if edge.node is not None]
         # Deezer lists audiobooks among the releases of their author
         audiobook_ids = await self.provider.gql_client.check_audiobook_ids(
             [node.id for node in releases]
         )
-        return releases, audiobook_ids
+        return releases, audiobook_ids, next_page
 
     @use_cache(3600 * 24 * 7, allow_expired_cache=True)
     async def _is_author_only(self, artist_id: str) -> bool:

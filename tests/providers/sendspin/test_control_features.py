@@ -13,6 +13,7 @@ from aiosendspin.server import VolumeChangedEvent
 from music_assistant_models.enums import PlayerFeature
 
 import music_assistant.providers.sendspin.player as player_module
+from music_assistant.constants import PlaybackMethod
 from music_assistant.models.player_protocol import PlayerProtocol
 from music_assistant.providers.sendspin.player import SendspinBasePlayer, SendspinPlayer
 
@@ -108,12 +109,38 @@ def test_a_server_that_allows_legacy_clients_keeps_the_flow_stream(
     """Players take a queue item by item only on a server for spec-compliant clients."""
     player = _player(None, allows_legacy_clients=allows_legacy_clients)
 
-    assert player.requires_flow_mode is allows_legacy_clients
+    assert player.playback_methods == (
+        {PlaybackMethod.CONTINUOUS}
+        if allows_legacy_clients
+        else {PlaybackMethod.PLAYER_QUEUE, PlaybackMethod.CONTINUOUS}
+    )
     assert player.replaces_enqueued_media is not allows_legacy_clients
     takes_items = {PlayerFeature.ENQUEUE, PlayerFeature.GAPLESS_PLAYBACK}
     assert player.supported_features & takes_items == (
         set() if allows_legacy_clients else takes_items
     )
+
+
+@pytest.mark.usefixtures("player_role")
+@pytest.mark.parametrize(
+    ("allows_legacy_clients", "methods", "default"),
+    [
+        (True, {PlaybackMethod.CONTINUOUS}, PlaybackMethod.CONTINUOUS),
+        (
+            False,
+            {PlaybackMethod.PLAYER_QUEUE, PlaybackMethod.CONTINUOUS},
+            PlaybackMethod.PLAYER_QUEUE,
+        ),
+    ],
+)
+def test_the_legacy_clients_switch_decides_the_playback_methods(
+    allows_legacy_clients: bool, methods: set[PlaybackMethod], default: PlaybackMethod
+) -> None:
+    """With legacy clients allowed a player offers the continuous stream only."""
+    player = _player(None, allows_legacy_clients=allows_legacy_clients)
+
+    assert player.playback_methods == methods
+    assert player.default_playback_method is default
 
 
 @pytest.mark.usefixtures("player_role")

@@ -43,7 +43,13 @@ if TYPE_CHECKING:
 
 LOGGER = logging.getLogger(__name__)
 HLS_CONTENT_TYPES = ("application/vnd.apple.mpegurl",)
-PLAYLIST_CONTENT_TYPES = ("audio/x-mpegurl", "audio/x-scpls")
+# an m3u type carries a plain playlist or HLS: the playlist body tells them apart
+PLAYLIST_CONTENT_TYPES = (
+    "audio/x-mpegurl",
+    "audio/mpegurl",
+    "application/x-mpegurl",
+    "audio/x-scpls",
+)
 FIELD_SEPARATOR = "||"
 # every character str.splitlines() treats as a line boundary: one of these inside a
 # title, name or path splits the entry over two lines, and the tail is read back as a
@@ -1068,7 +1074,7 @@ def media_item_to_playlist_item(full_item: MediaItem) -> PlaylistItem:
     return PlaylistItem(
         path=primary_uri,
         title=title,
-        length=str(duration) if duration else None,
+        length=str(round(duration)) if duration else None,
         metadata=metadata,
         providers=prov_infos,
         images=images,

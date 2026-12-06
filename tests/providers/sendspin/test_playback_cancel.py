@@ -82,6 +82,10 @@ async def test_setup_failure_ends_the_new_stream(monkeypatch: pytest.MonkeyPatch
     session._push_stream = None
     session._history = deque()
     session._produced_audio_us = 0
+    session._announcement = None
+    session._dsp_feed_lock = asyncio.Lock()
+    session._dsp_generation = 0
+    session._dsp_refeed_task = None
     session._timeline_start_us = None
     push_stream = MagicMock()
     push_stream.set_live_source.side_effect = RuntimeError("no clients")
@@ -107,6 +111,10 @@ def _line_in_session(monkeypatch: pytest.MonkeyPatch) -> tuple[SendspinPlaybackS
     session._push_stream = None
     session._history = deque()
     session._produced_audio_us = 0
+    session._announcement = None
+    session._dsp_feed_lock = asyncio.Lock()
+    session._dsp_generation = 0
+    session._dsp_refeed_task = None
     session._timeline_start_us = None
     session.playback_task = None
     session._next_media_ready = asyncio.Event()

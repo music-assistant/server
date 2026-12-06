@@ -2553,6 +2553,102 @@ class TestOwnerChangesWhileWaitingForTheLock:
         assert not controller._lock_holders
 
 
+class TestMemberOfANewSyncLeader:
+    """A member that its group holds is owned by that group before its new leader reports it."""
+
+    @pytest.fixture(autouse=True)
+    def _shrink_timeouts(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(players_locks, "PLAYER_LOCK_SLOW_THRESHOLD", 0.01)
+        monkeypatch.setattr(players_locks, "PLAYER_LOCK_TIMEOUT", 0.5)
+
+    @pytest.fixture(autouse=True)
+    async def _virtual_clock(self) -> AsyncIterator[None]:
+        # a runner stall can't time out the lock wait before the test releases the lock
+        with virtual_loop_clock():
+            yield
+
+    @staticmethod
+    def _member_of_a_new_leader(mock_mass: MagicMock) -> PlayerController:
+        """
+        Build a sync group that just switched leaders, with a member synced to the new leader.
+
+        The group lists both, the leader's own state still dates from before that: the update
+        a group change brings its members is debounced.
+
+        :return: The controller, with the group "g1", its leader "leader" and member "member".
+        """
+        mock_mass.config.get_player_value = MagicMock(
+            side_effect=_player_config_stub({CONF_POWER_CONTROL: PLAYER_CONTROL_NONE})
+        )
+        controller = _controller(mock_mass)
+        group_provider = MockProvider("test_group", instance_id="test_group", mass=mock_mass)
+        provider = MockProvider("test", instance_id="test", mass=mock_mass)
+        group, group_protocol = _attach(
+            group_provider,
+            "g1",
+            "Group",
+            player_type=PlayerType.GROUP,
+            protocol_class=_SessionedGroup,
+        )
+        group_protocol._attr_powered = True
+        group_protocol._attr_supported_features.add(PlayerFeature.SET_MEMBERS)
+        leader, leader_protocol = _attach(provider, "leader", "Leader")
+        member, member_protocol = _attach(provider, "member", "Member")
+        for protocol in (leader_protocol, member_protocol):
+            protocol._attr_powered = True
+            protocol._attr_playback_state = PlaybackState.PLAYING
+        leader_protocol._attr_group_members = [_proto("leader"), _proto("member")]
+        # a moment ago the group was led by the member, which followed the new leader already
+        group_protocol._attr_group_members = ["member"]
+        _refresh(group, leader, member)
+        group_protocol._attr_group_members = ["leader", "member"]
+        _refresh(group, member)
+        assert member.synced_to == "leader"
+        assert member.active_group == "g1"
+        assert leader.active_group is None
+        controller._player_command_locks = {}
+        return controller
+
+    async def test_the_group_owns_the_playback_of_the_member(self, mock_mass: MagicMock) -> None:
+        """The member's own group owns its playback, as its leader does not report one."""
+        controller = self._member_of_a_new_leader(mock_mass)
+
+        assert controller._playback_owner_id("member") == "g1"
+
+    async def test_a_power_off_of_the_member_does_not_deadlock_the_queue_handover(
+        self, mock_mass: MagicMock
+    ) -> None:
+        """
+        A power off of the member and a handover to the group's leader both complete.
+
+        The handover holds the group's lock and then the leader's, as the next track of the
+        queue of a sync group goes to its leader. The power off takes the member out of the
+        group, under the group's lock.
+        """
+        controller = self._member_of_a_new_leader(mock_mass)
+        controller._handle_set_members = AsyncMock()  # type: ignore[method-assign]
+        holds_group = asyncio.Event()
+        proceed = asyncio.Event()
+
+        async def _handover() -> None:
+            async with controller.get_player_lock("g1"):
+                holds_group.set()
+                await proceed.wait()
+                async with controller.get_player_lock("leader"):
+                    pass
+
+        handover = asyncio.create_task(_handover())
+        await holds_group.wait()
+        power_off = asyncio.create_task(controller.cmd_power("member", False))
+        # the power off takes the locks it can get, then the handover goes on
+        await asyncio.sleep(0.05)
+        proceed.set()
+        await asyncio.gather(handover, power_off)
+
+        controller._handle_set_members.assert_awaited_once()
+        assert not controller._lock_holders
+
+
 class TestNestedGroupLockIsReentered:
     """Taking a player out of its group takes the group's lock again, never for the first time."""
 
@@ -2810,6 +2906,90 @@ class TestExternalSourcePlayPause:
 
         controller._handle_cmd_stop.assert_awaited_once()
         protocol.pause.assert_not_called()
+
+
+class TestCommandsDuringAnnouncement:
+    """Transport buttons do not change the queue while an announcement plays."""
+
+    @pytest.mark.parametrize(
+        "command",
+        ["cmd_play", "cmd_pause", "cmd_play_pause", "cmd_next_track", "cmd_previous_track"],
+    )
+    @pytest.mark.parametrize("announcing", ["member", "group"])
+    async def test_transport_command_is_discarded_without_waiting(
+        self, mock_mass: MagicMock, command: str, announcing: str
+    ) -> None:
+        """A command during a player's or its owner's clip never runs afterwards."""
+        controller, group, member = self._setup(mock_mass)
+        player = member if announcing == "member" else group
+        player.extra_data[ATTR_ANNOUNCEMENT_IN_PROGRESS] = True
+        async with _lock_held_elsewhere(controller, player.player_id):
+            await asyncio.wait_for(getattr(controller, command)("member"), timeout=1)
+            assert mock_mass.player_queues.mock_calls == []
+
+        player.extra_data[ATTR_ANNOUNCEMENT_IN_PROGRESS] = False
+        await _yield_to_loop()
+        assert mock_mass.player_queues.mock_calls == []
+        mock_mass.call_later.assert_not_called()
+
+    @pytest.mark.parametrize(
+        ("command", "queue_command"),
+        [
+            ("cmd_play", "resume"),
+            ("cmd_pause", "pause"),
+            ("cmd_play_pause", "resume"),
+            ("cmd_next_track", "next"),
+            ("cmd_previous_track", "previous"),
+        ],
+    )
+    async def test_transport_command_works_after_announcement(
+        self, mock_mass: MagicMock, command: str, queue_command: str
+    ) -> None:
+        """A fresh button press after the clip still controls the queue."""
+        controller, group, member = self._setup(mock_mass)
+        group.extra_data[ATTR_ANNOUNCEMENT_IN_PROGRESS] = False
+        member.extra_data[ATTR_ANNOUNCEMENT_IN_PROGRESS] = False
+
+        await getattr(controller, command)("member")
+
+        getattr(mock_mass.player_queues, queue_command).assert_awaited_once_with("group")
+
+    async def test_volume_and_stop_are_not_discarded(self, mock_mass: MagicMock) -> None:
+        """The announcement filter leaves volume and stop commands available."""
+        controller, group, member = self._setup(mock_mass)
+        group.extra_data[ATTR_ANNOUNCEMENT_IN_PROGRESS] = True
+        member.extra_data[ATTR_ANNOUNCEMENT_IN_PROGRESS] = True
+        with patch.object(controller, "_handle_cmd_volume_set", new=AsyncMock()) as volume:
+            await controller.cmd_volume_set("member", 5)
+        volume.assert_awaited_once_with("member", 5, record_target=False)
+
+        await controller.cmd_stop("member")
+
+        mock_mass.player_queues.stop.assert_awaited_once_with("group")
+
+    async def test_announcement_holder_can_restore_playback(self, mock_mass: MagicMock) -> None:
+        """The task restoring the clip's group may still resume its playback."""
+        controller, group, _member = self._setup(mock_mass)
+        group.extra_data[ATTR_ANNOUNCEMENT_IN_PROGRESS] = True
+
+        async with controller.get_player_lock("group", PlayerLockPurpose.PLAYBACK):
+            await controller.cmd_play("group")
+
+        mock_mass.player_queues.resume.assert_awaited_once_with("group")
+
+    @staticmethod
+    def _setup(mock_mass: MagicMock) -> tuple[PlayerController, Player, Player]:
+        """Return a group and its member with queue commands recorded."""
+        controller, group, member = _group_with_member(mock_mass)
+        queue = _stub_queue("group")
+        controller.get_active_queue = MagicMock(return_value=queue)  # type: ignore[method-assign]
+        controller._forward_to_external_source = AsyncMock(return_value=False)  # type: ignore[method-assign]
+        mock_mass.player_queues = MagicMock()
+        mock_mass.player_queues.get.return_value = queue
+        for method in ("resume", "pause", "next", "previous", "stop"):
+            setattr(mock_mass.player_queues, method, AsyncMock())
+        mock_mass.call_later.reset_mock()
+        return controller, group, member
 
 
 class TestPlayOnAPausedQueue:

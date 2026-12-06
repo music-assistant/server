@@ -24,7 +24,7 @@ from music_assistant_models.errors import (
     ResourceBusyError,
 )
 
-from music_assistant.constants import ATTR_ANNOUNCEMENT_IN_PROGRESS
+from music_assistant.constants import ATTR_ANNOUNCEMENT_IN_PROGRESS, PlaybackMethod
 from music_assistant.controllers.player_queues.base import _PlayerQueuesBase
 from music_assistant.controllers.players.constants import PlayerLockPurpose
 from music_assistant.controllers.streams.constants import STREAM_SLOT_WAIT_TIMEOUT
@@ -49,6 +49,7 @@ if TYPE_CHECKING:
 
     from music_assistant_models.auth import User
     from music_assistant_models.media_items import Album, Playlist, Track
+    from music_assistant_models.player_queue import PlayerQueue
     from music_assistant_models.queue_item import QueueItem
 
     from music_assistant.controllers.streams.audio_buffer import AudioBuffer
@@ -102,11 +103,10 @@ class StreamFeederMixin(_PlayerQueuesBase):
                 # unplayable items are skipped, so the prepared item can be a later one
                 queue_data.next_item_id_preparing = prepared_item.queue_item_id
                 # the queue can be replaced while the details are fetched: an item that left
-                # it no longer plays next, so it is neither prepared nor hinted to the source
-                # of the streamed item below
+                # it no longer plays next, so it is not prepared
                 if self.get_item(queue_id, prepared_item.queue_item_id) is None:
                     return
-                # nor is anything prepared or hinted for a queue whose playback ended meanwhile
+                # nor is anything prepared for a queue whose playback ended meanwhile
                 if queue_data.session_id is None:
                     return
                 if (streamed_item := self.get_item(queue_id, queue_item_id)) and (
@@ -119,11 +119,6 @@ class StreamFeederMixin(_PlayerQueuesBase):
                         prepared_item.name,
                         holder.name,
                     )
-                    if streamed_item.streamdetails and prepared_item.streamdetails:
-                        # the source may line the item up itself instead
-                        await holder.hint_next_item(
-                            streamed_item.streamdetails, prepared_item.streamdetails
-                        )
                     return
                 self.logger.debug(
                     "Preparing audio buffer for next track %s on queue %s",
@@ -341,30 +336,30 @@ class StreamFeederMixin(_PlayerQueuesBase):
         queue_data = self._queue_data[queue_id]
         queue = queue_data.queue
         session_id = queue_data.session_id
-        if queue.flow_mode:
-            # ignore this for flow mode
+        if not self._hands_over_next_item(queue):
             return
 
         async def _hand_over_to_player(next_item: QueueItem) -> None:
             player = self.mass.players.get_player(queue_id)
+            hands_over = self._hands_over_next_item(queue)
             if (
                 player is None
                 or player.playback_state != PlaybackState.PLAYING
                 or player.active_source not in (queue.queue_id, None)
                 or queue_data.session_id != session_id
-                or queue.flow_mode
+                or not hands_over
             ):
                 # nothing re-attempts this handover, so a skip here means the player runs out
                 # of audio when the current track ends - leave a trace of why it was skipped
                 self.logger.debug(
                     "Not enqueuing next track %s on queue %s "
-                    "(state: %s, source: %s, same session: %s, flow mode: %s)",
+                    "(state: %s, source: %s, same session: %s, takes a next track: %s)",
                     next_item.name,
                     queue.display_name,
                     player.playback_state if player else "player unavailable",
                     player.active_source if player else None,
                     queue_data.session_id == session_id,
-                    queue.flow_mode,
+                    hands_over,
                 )
                 return
 
@@ -741,3 +736,17 @@ class StreamFeederMixin(_PlayerQueuesBase):
             and player.active_source == queue_id
             and not player.extra_data.get(ATTR_ANNOUNCEMENT_IN_PROGRESS)
         )
+
+    def _hands_over_next_item(self, queue: PlayerQueue) -> bool:
+        """
+        Return whether the queue hands its next item to its player ahead of time.
+
+        A flow stream has none to hand over, and a player that plays track by track gets its
+        next item from the queue once the current one ended.
+
+        :param queue: The queue.
+        """
+        if queue.flow_mode:
+            return False
+        protocol = self.get_playback_protocol(queue.queue_id)
+        return protocol is None or protocol.playback_method is not PlaybackMethod.TRACK_BY_TRACK

@@ -5,9 +5,14 @@ from music_assistant_models.enums import ConfigEntryType
 
 from music_assistant.constants import create_sample_rates_config_entry
 
-# A device may acknowledge a skip before it has loaded the new track, so the state is
-# read back once quickly and once more after the track had time to load.
+# A device may acknowledge a transport command before it carried it out (e.g. loaded the
+# new track of a skip), so the state is read back once quickly and once more a bit later.
 COMMAND_REFRESH_DELAYS = (1, 5)
+
+# seconds between the reads of where a LinkPlay device starts a file it was just handed,
+# and how long after the handover that is read
+FILE_START_CHECK_INTERVAL = 0.2
+FILE_START_CHECK_TIMEOUT = 5
 
 PLAYER_CONFIG_ENTRIES = [
     create_sample_rates_config_entry(max_sample_rate=192000, max_bit_depth=24),

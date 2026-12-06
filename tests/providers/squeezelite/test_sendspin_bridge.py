@@ -4113,6 +4113,20 @@ async def test_the_stream_starts_with_what_the_group_plays(rig: _Rig) -> None:
     assert rig.client.play_url.await_args.kwargs["metadata"] == _metadata("One")
 
 
+@pytest.mark.parametrize(("duration", "told"), [(240.0, 240), (240.6, 241)])
+async def test_the_duration_of_what_plays_is_told_in_whole_seconds(
+    rig: _Rig, duration: float, told: int
+) -> None:
+    """A slimproto player gets whole seconds: a fraction as the nearest one."""
+    rig.protocol.player.current_media = replace(_media("One"), duration=duration)
+
+    await rig.start_stream()
+
+    sent = rig.client.play_url.await_args.kwargs["metadata"]["duration"]
+    assert sent == told
+    assert type(sent) is int
+
+
 async def test_a_track_change_reaches_the_player(rig: _Rig) -> None:
     """The stream plays on from track to track: the player is told what it plays now."""
     rig.protocol.player.current_media = _media("One")
@@ -4258,8 +4272,8 @@ async def test_the_player_shows_the_track_of_the_group_and_keeps_it_on_a_stop(ri
         rig.protocol.player.current_media = _media("One")
         session = await rig.start_playing()
         url = f"{BASE_URL}{BRIDGE_STREAM_PATH}?player_id={PLAYER_ID}&sid={session.session_id}"
-        # nothing of the stream shows before the player started it
-        assert shown() is None
+        # as in LMS, the stream shows as soon as it is sent to the player
+        assert shown() == (url, _metadata("One"))
         await _player_reports(reader, b"STMs")
         assert shown() == (url, _metadata("One"))
 

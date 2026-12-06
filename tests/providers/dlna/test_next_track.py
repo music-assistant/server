@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import pytest
 from async_upnp_client.exceptions import UpnpResponseError
 from music_assistant_models.enums import PlayerFeature
 
-from music_assistant.constants import CONF_FLOW_MODE
+from music_assistant.constants import CONF_PLAYBACK_METHOD, PlaybackMethod
 from music_assistant.models.player import PlayerMedia
 from music_assistant.providers.dlna.player import DLNAPlayer
 from tests.common import MockProvider
@@ -29,7 +29,14 @@ def _player(*, has_next_transport_uri: bool = True) -> tuple[DLNAPlayer, MagicMo
     device.profile_device.available = True
     device.has_play_media = True
     device.has_next_transport_uri = has_next_transport_uri
-    device.async_set_next_transport_uri = AsyncMock()
+    device.can_stop = False
+    for command in (
+        "async_set_transport_uri",
+        "async_set_next_transport_uri",
+        "async_wait_for_can_play",
+        "async_play",
+    ):
+        setattr(device, command, AsyncMock())
     player = DLNAPlayer(
         provider,  # type: ignore[arg-type]
         "renderer",
@@ -50,14 +57,15 @@ def test_a_renderer_plays_track_by_track_only_when_it_lists_the_next_track_actio
 
     for feature in (PlayerFeature.ENQUEUE, PlayerFeature.GAPLESS_PLAYBACK):
         assert (feature in player.supported_features) is has_next_transport_uri
-    assert player.requires_flow_mode is not has_next_transport_uri
+    assert (PlaybackMethod.PLAYER_QUEUE in player.playback_methods) is has_next_transport_uri
 
 
-async def test_flow_mode_follows_the_default_of_every_player() -> None:
-    """DLNA declares no flow mode setting of its own, so it is off unless it is forced."""
+async def test_playback_method_follows_the_default_of_every_player() -> None:
+    """DLNA declares no playback method setting of its own, so it is queued on the player."""
     player, _device = _player()
 
-    assert CONF_FLOW_MODE not in {entry.key for entry in await player.get_config_entries()}
+    assert CONF_PLAYBACK_METHOD not in {entry.key for entry in await player.get_config_entries()}
+    assert player.default_playback_method is PlaybackMethod.PLAYER_QUEUE
 
 
 def test_the_queue_starts_the_next_track_on_a_renderer_that_stopped_at_the_end() -> None:
@@ -79,3 +87,43 @@ async def test_a_refused_next_track_is_left_to_the_queue() -> None:
     player.logger.warning.assert_called_once()
     assert "started when the current track ends" in player.logger.warning.call_args.args[0]
     player.logger.error.assert_not_called()
+
+
+async def test_a_new_play_takes_back_the_next_track_of_the_play_before() -> None:
+    """A renderer keeps its next track across a stop, and would play it after the new media."""
+    player, device = _player()
+    commands = MagicMock()
+    commands.attach_mock(device.async_set_next_transport_uri, "next_uri")
+    commands.attach_mock(device.async_set_transport_uri, "uri")
+    media = PlayerMedia(uri="announcement://clip", title="Doorbell")
+
+    with patch.object(DLNAPlayer, "update_state"):
+        await player.play_media(media)
+
+    assert commands.mock_calls[0] == call.next_uri("", "", "")
+    assert commands.mock_calls[1].args[0] == STREAM_URL
+
+
+async def test_a_renderer_that_keeps_its_next_track_still_plays() -> None:
+    """A renderer that refuses to give up its next track is played to all the same."""
+    player, device = _player()
+    device.async_set_next_transport_uri.side_effect = UpnpResponseError(status=500)
+    media = PlayerMedia(uri="library://track/1", title="Buena", duration=198, queue_item_id="q1")
+
+    with patch.object(DLNAPlayer, "update_state"):
+        await player.play_media(media)
+
+    device.async_set_transport_uri.assert_awaited_once()
+    device.async_play.assert_awaited_once()
+
+
+async def test_a_renderer_without_the_next_track_action_is_not_asked_to_clear_it() -> None:
+    """A renderer that cannot be handed a next track has none to take back."""
+    player, device = _player(has_next_transport_uri=False)
+    media = PlayerMedia(uri="library://track/1", title="Buena", duration=198, queue_item_id="q1")
+
+    with patch.object(DLNAPlayer, "update_state"):
+        await player.play_media(media)
+
+    device.async_set_next_transport_uri.assert_not_awaited()
+    device.async_play.assert_awaited_once()

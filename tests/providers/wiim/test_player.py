@@ -2,6 +2,7 @@
 
 import asyncio
 import time
+from types import MethodType
 from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock, call, patch
 
@@ -16,6 +17,8 @@ from wiim.exceptions import (
     WiimRequestException,
 )
 
+from music_assistant.constants import PlaybackQuality
+from music_assistant.mass import MusicAssistant
 from music_assistant.models.player import Player, PlayerMedia
 from music_assistant.providers.wiim import player as wiim_player
 from music_assistant.providers.wiim.constants import (
@@ -493,6 +496,31 @@ class TestSupportedFeatures:
         assert PlayerFeature.SELECT_SOURCE in player._attr_supported_features
 
 
+def test_a_wiim_player_plays_lossless_uncompressed_by_default(
+    mock_provider: MagicMock, mock_wiim_device: MagicMock
+) -> None:
+    """A WiiM player that got no playback quality from its user plays uncompressed."""
+    player = _wiim_player(provider=mock_provider, protocol_id="uuid:test", device=mock_wiim_device)
+
+    assert player.default_playback_quality is PlaybackQuality.LOSSLESS_UNCOMPRESSED
+
+
+def test_a_wiim_player_fetches_files(mock_provider: MagicMock, mock_wiim_device: MagicMock) -> None:
+    """A WiiM player is built around files, so it gets a track as a file where that is possible."""
+    player = _wiim_player(provider=mock_provider, protocol_id="uuid:test", device=mock_wiim_device)
+
+    assert player.fetches_files is True
+
+
+def test_a_wiim_player_seeks_in_a_file_by_itself(
+    mock_provider: MagicMock, mock_wiim_device: MagicMock
+) -> None:
+    """A WiiM player seeks in a track it plays as a file by asking for that part of it."""
+    player = _wiim_player(provider=mock_provider, protocol_id="uuid:test", device=mock_wiim_device)
+
+    assert player.can_seek_in_file is True
+
+
 class TestGroupMembers:
     """Group membership is published from the coordinator's resolved topology."""
 
@@ -848,10 +876,36 @@ class TestErrorHandling:
         player.update_state.assert_called()
 
 
+class _FakeClock:
+    """A monotonic clock that only moves when told to; wall time stays real."""
+
+    def __init__(self) -> None:
+        self.now = 1000.0
+
+    def monotonic(self) -> float:
+        return self.now
+
+    def time(self) -> float:
+        return time.time()
+
+    def advance(self, seconds: float) -> None:
+        self.now += seconds
+
+
+@pytest.fixture
+def clock(monkeypatch: pytest.MonkeyPatch) -> _FakeClock:
+    """Give the player module a monotonic clock the test moves forward."""
+    fake = _FakeClock()
+    monkeypatch.setattr(wiim_player, "time", fake)
+    return fake
+
+
 class TestStalePositionOnNewStream:
     """A new stream handed to the device must not inherit the previous position."""
 
     def _make_player(self, provider: MagicMock, device: MagicMock) -> WiimPlayer:
+        # the FLAC streams of these tests are never answered as a file
+        provider.mass.streams.stream_url_serves_as_file = MagicMock(return_value=False)
         player = _wiim_player(provider=provider, protocol_id="uuid:test", device=device)
         player.update_state = MagicMock()  # type: ignore[misc,method-assign]
         return player
@@ -974,7 +1028,7 @@ class TestStalePositionOnNewStream:
 
     @pytest.mark.asyncio
     async def test_sync_position_accepts_matching_uri_and_clears_guard(
-        self, mock_provider: MagicMock, mock_wiim_device: MagicMock
+        self, mock_provider: MagicMock, mock_wiim_device: MagicMock, clock: _FakeClock
     ) -> None:
         """Once the device reports MA's own uri, its position is trusted and the guard lifts."""
         stream_uri = "http://192.168.1.80:8097/single/abc/queue/item/uuid:test.flac"
@@ -987,6 +1041,7 @@ class TestStalePositionOnNewStream:
         mock_wiim_device.current_media = device_media
 
         await player.play_media(PlayerMedia(uri="library://track/1", title="New Track"))
+        clock.advance(12)
         player._attr_elapsed_time_last_updated = 1000.0
 
         await player._sync_position()
@@ -1004,7 +1059,7 @@ class TestStalePositionOnNewStream:
 
     @pytest.mark.asyncio
     async def test_sync_position_ignores_new_stream_reported_at_its_end(
-        self, mock_provider: MagicMock, mock_wiim_device: MagicMock
+        self, mock_provider: MagicMock, mock_wiim_device: MagicMock, clock: _FakeClock
     ) -> None:
         """Right after a seek the device reports our new stream at its full length."""
         stream_url = "http://192.168.1.80:8097/single/abc/queue/item/uuid:test.flac"
@@ -1034,10 +1089,166 @@ class TestStalePositionOnNewStream:
 
         assert player._attr_elapsed_time == 0
 
+        clock.advance(3)
         device_media.position = 3
         await player._sync_position()
 
         assert player._attr_elapsed_time == 3
+
+    async def _seek_stream(
+        self, mock_provider: MagicMock, mock_wiim_device: MagicMock
+    ) -> tuple[WiimPlayer, MagicMock]:
+        """Hand over the 200 s stream of a seek to 1000 s in a 1200 s item, still loading."""
+        stream_url = "http://192.168.1.80:8097/single/abc/queue/item/uuid:test.flac"
+        mock_provider.mass.streams.resolve_stream_url = AsyncMock(return_value=stream_url)
+        mock_wiim_device.play_mode = SOURCE_NETWORK
+        player = self._make_player(mock_provider, mock_wiim_device)
+        await player.play_media(
+            PlayerMedia(
+                uri="library://audiobook/1",
+                title="Book",
+                duration=1200,
+                stream_duration=200,
+                queue_item_id="book",
+            )
+        )
+        device_media = MagicMock()
+        device_media.uri = stream_url
+        device_media.title = "Book"
+        device_media.duration = 200
+        mock_wiim_device.current_media = device_media
+        mock_wiim_device.playing_status = PlayingStatus.LOADING
+        return player, device_media
+
+    @pytest.mark.asyncio
+    async def test_sync_position_ignores_new_stream_reported_at_the_previous_position(
+        self, mock_provider: MagicMock, mock_wiim_device: MagicMock, clock: _FakeClock
+    ) -> None:
+        """While loading our new stream the device can report it at the previous stream's position."""
+        player, device_media = await self._seek_stream(mock_provider, mock_wiim_device)
+
+        clock.advance(0.8)
+        device_media.position = 7
+        await player._sync_position()
+
+        assert player._attr_elapsed_time == 0
+
+        clock.advance(3.2)
+        mock_wiim_device.playing_status = PlayingStatus.PLAYING
+        device_media.position = 3
+        await player._sync_position()
+
+        assert player._attr_elapsed_time == 3
+
+    @pytest.mark.asyncio
+    async def test_stopped_stream_still_loading_keeps_its_start_position(
+        self, mock_provider: MagicMock, mock_wiim_device: MagicMock, clock: _FakeClock
+    ) -> None:
+        """A stream stopped while loading is not reported at the previous stream's position."""
+        player, device_media = await self._seek_stream(mock_provider, mock_wiim_device)
+        await player.stop()
+
+        clock.advance(0.5)
+        mock_wiim_device.playing_status = PlayingStatus.LOADING
+        device_media.position = 12
+        await player._sync_position()
+
+        assert player._attr_elapsed_time == 0
+
+    @pytest.mark.asyncio
+    async def test_device_seek_lets_the_position_run_ahead(
+        self, mock_provider: MagicMock, mock_wiim_device: MagicMock
+    ) -> None:
+        """A seek on the device itself moves the stream further than the time it played."""
+        mock_wiim_device.async_seek = AsyncMock()
+        player, device_media = await self._seek_stream(mock_provider, mock_wiim_device)
+        mock_wiim_device.playing_status = PlayingStatus.PLAYING
+
+        await player.seek(150)
+        device_media.position = 150
+        await player._sync_position()
+
+        assert player._attr_elapsed_time == 150
+
+    @pytest.mark.asyncio
+    async def test_playing_stream_may_run_ahead_of_the_handover_time(
+        self, mock_provider: MagicMock, mock_wiim_device: MagicMock, clock: _FakeClock
+    ) -> None:
+        """Once the device plays our stream, a seek from its app is not taken as stale."""
+        player, device_media = await self._seek_stream(mock_provider, mock_wiim_device)
+        mock_wiim_device.playing_status = PlayingStatus.PLAYING
+
+        clock.advance(4)
+        device_media.position = 3
+        await player._sync_position()
+
+        clock.advance(1)
+        device_media.position = 150
+        await player._sync_position()
+
+        assert player._attr_elapsed_time == 150
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("status", [PlayingStatus.LOADING, PlayingStatus.PLAYING])
+    async def test_read_at_its_start_keeps_the_time_check(
+        self,
+        mock_provider: MagicMock,
+        mock_wiim_device: MagicMock,
+        clock: _FakeClock,
+        status: PlayingStatus,
+    ) -> None:
+        """A read at 0 s does not show the device plays our stream, so a stale read stays ignored."""
+        player, device_media = await self._seek_stream(mock_provider, mock_wiim_device)
+        mock_wiim_device.playing_status = status
+
+        clock.advance(0.4)
+        device_media.position = 0
+        await player._sync_position()
+
+        clock.advance(0.4)
+        device_media.position = 7
+        await player._sync_position()
+
+        assert player._attr_elapsed_time == 0
+
+    @pytest.mark.asyncio
+    async def test_app_seek_before_the_first_read_is_taken_once_the_time_check_ends(
+        self, mock_provider: MagicMock, mock_wiim_device: MagicMock, clock: _FakeClock
+    ) -> None:
+        """An app seek seen before any plausible read does not freeze the position for good."""
+        player, device_media = await self._seek_stream(mock_provider, mock_wiim_device)
+        mock_wiim_device.playing_status = PlayingStatus.PLAYING
+
+        clock.advance(1)
+        device_media.position = 150
+        await player._sync_position()
+
+        assert player._attr_elapsed_time == 0
+
+        clock.advance(wiim_player.POSITION_CHECK_TIMEOUT)
+        device_media.position = 160
+        await player._sync_position()
+
+        assert player._attr_elapsed_time == 160
+
+    @pytest.mark.asyncio
+    async def test_short_stream_reported_at_its_end_keeps_the_time_check(
+        self, mock_provider: MagicMock, mock_wiim_device: MagicMock, clock: _FakeClock
+    ) -> None:
+        """A report at the end of a short stream does not end the check for a stale position."""
+        player, device_media = await self._seek_stream(mock_provider, mock_wiim_device)
+        # a seek to 1199 s in the 1200 s item leaves a 1 s stream
+        device_media.duration = 1
+
+        clock.advance(0.4)
+        device_media.position = 1
+        await player._sync_position()
+
+        clock.advance(0.4)
+        device_media.position = 7
+        await player._sync_position()
+
+        assert player._attr_elapsed_time == 0
 
     @pytest.mark.asyncio
     async def test_sync_position_accepts_device_when_ma_not_driving_playback(
@@ -1174,7 +1385,7 @@ class TestFirstFollowerJoinRestart:
     STREAM_URI = "http://192.168.1.80:8097/single/abc/queue/item/uuid:test.flac"
 
     def _make_playing_leader(
-        self, provider: MagicMock, device: MagicMock, seek: AsyncMock | None = None
+        self, provider: MagicMock, device: MagicMock, play_index: AsyncMock | None = None
     ) -> WiimPlayer:
         device_media = MagicMock()
         device_media.uri = self.STREAM_URI
@@ -1193,7 +1404,7 @@ class TestFirstFollowerJoinRestart:
         player._attr_active_source = owner.player_id
         queue = MagicMock()
         queue.active = True
-        queue.current_item = MagicMock(duration=240)
+        queue.current_item = MagicMock(duration=240, queue_item_id="item1")
         queue.elapsed_time = 100.0
         queue.elapsed_time_last_updated = time.time()
         queue.playback_speed = 1.0
@@ -1209,7 +1420,8 @@ class TestFirstFollowerJoinRestart:
             return MagicMock()
 
         provider.mass.create_task = _schedule
-        provider.mass.player_queues.seek = seek or AsyncMock()
+        provider.mass.player_queues.get = MagicMock(return_value=queue)
+        provider.mass.player_queues.play_index = play_index or AsyncMock()
         return player
 
     async def _join(self, player: WiimPlayer, player_ids: list[str]) -> None:
@@ -1236,11 +1448,13 @@ class TestFirstFollowerJoinRestart:
 
         await self._join(player, ["wiim_uuid:follower"])
 
-        seek = mock_provider.mass.player_queues.seek
-        seek.assert_awaited_once()
-        queue_id, position = seek.await_args.args
+        play_index = mock_provider.mass.player_queues.play_index
+        play_index.assert_awaited_once()
+        queue_id, item_id = play_index.await_args.args
+        position = play_index.await_args.kwargs["seek_position"]
         assert player.player is not None
         assert queue_id == player.player.player_id
+        assert item_id == "item1"
         assert abs(position - (100 + time.time() - anchor_at)) <= 1
         assert player._join_restart_watch is None
 
@@ -1256,7 +1470,7 @@ class TestFirstFollowerJoinRestart:
 
         await self._join(player, ["wiim_uuid:follower"])
 
-        mock_provider.mass.player_queues.seek.assert_not_awaited()
+        mock_provider.mass.player_queues.play_index.assert_not_awaited()
         assert player._join_restart_watch is None
 
     async def test_join_to_existing_group_is_not_watched(
@@ -1272,7 +1486,7 @@ class TestFirstFollowerJoinRestart:
 
         await self._join(player, ["wiim_uuid:follower"])
 
-        mock_provider.mass.player_queues.seek.assert_not_awaited()
+        mock_provider.mass.player_queues.play_index.assert_not_awaited()
 
     async def test_restart_past_the_track_end_seeks_to_the_last_second(
         self, mock_provider: MagicMock, mock_wiim_device: MagicMock
@@ -1287,7 +1501,29 @@ class TestFirstFollowerJoinRestart:
         await self._join(player, ["wiim_uuid:follower"])
 
         assert player.player is not None
-        mock_provider.mass.player_queues.seek.assert_awaited_once_with(player.player.player_id, 239)
+        mock_provider.mass.player_queues.play_index.assert_awaited_once_with(
+            player.player.player_id, "item1", seek_position=239
+        )
+
+    async def test_restart_past_the_end_of_a_track_with_a_fraction_seeks_to_a_whole_second(
+        self, mock_provider: MagicMock, mock_wiim_device: MagicMock
+    ) -> None:
+        """The position to resume at stays a whole second below the end of the track."""
+        player = self._make_playing_leader(mock_provider, mock_wiim_device)
+        queue = mock_provider.mass.players.get_active_queue.return_value
+        queue.current_item.duration = 240.6
+        queue.elapsed_time = 239.0
+        queue.elapsed_time_last_updated = time.time() - 3
+        self._restart_on_join(player, mock_wiim_device)
+
+        await self._join(player, ["wiim_uuid:follower"])
+
+        assert player.player is not None
+        mock_provider.mass.player_queues.play_index.assert_awaited_once_with(
+            player.player.player_id, "item1", seek_position=239
+        )
+        play_index = mock_provider.mass.player_queues.play_index
+        assert type(play_index.await_args.kwargs["seek_position"]) is int
 
     async def test_restart_before_a_grouping_error_is_still_resumed(
         self, mock_provider: MagicMock, mock_wiim_device: MagicMock
@@ -1306,7 +1542,7 @@ class TestFirstFollowerJoinRestart:
             await player.set_members(player_ids_to_add=["wiim_uuid:a", "wiim_uuid:b"])
         await asyncio.sleep(0)
 
-        mock_provider.mass.player_queues.seek.assert_awaited_once()
+        mock_provider.mass.player_queues.play_index.assert_awaited_once()
 
     async def test_syncgroup_leader_resumes_the_group_queue(
         self, mock_provider: MagicMock, mock_wiim_device: MagicMock
@@ -1320,9 +1556,9 @@ class TestFirstFollowerJoinRestart:
 
         await self._join(player, ["wiim_uuid:follower"])
 
-        seek = mock_provider.mass.player_queues.seek
-        seek.assert_awaited_once()
-        assert seek.await_args.args[0] == "syncgroup_abc"
+        play_index = mock_provider.mass.player_queues.play_index
+        play_index.assert_awaited_once()
+        assert play_index.await_args.args[0] == "syncgroup_abc"
 
     async def test_external_source_is_not_watched(
         self, mock_provider: MagicMock, mock_wiim_device: MagicMock
@@ -1335,7 +1571,7 @@ class TestFirstFollowerJoinRestart:
 
         await self._join(player, ["wiim_uuid:follower"])
 
-        mock_provider.mass.player_queues.seek.assert_not_awaited()
+        mock_provider.mass.player_queues.play_index.assert_not_awaited()
 
     @pytest.mark.parametrize("command", ["pause", "stop"])
     async def test_command_queued_behind_the_join_is_not_undone(
@@ -1349,7 +1585,7 @@ class TestFirstFollowerJoinRestart:
         await getattr(player, command)()
         await asyncio.sleep(0)
 
-        mock_provider.mass.player_queues.seek.assert_not_awaited()
+        mock_provider.mass.player_queues.play_index.assert_not_awaited()
 
     async def test_pause_during_the_join_is_not_undone(
         self, mock_provider: MagicMock, mock_wiim_device: MagicMock
@@ -1366,7 +1602,7 @@ class TestFirstFollowerJoinRestart:
 
         await self._join(player, ["wiim_uuid:follower"])
 
-        mock_provider.mass.player_queues.seek.assert_not_awaited()
+        mock_provider.mass.player_queues.play_index.assert_not_awaited()
 
     async def test_join_on_item_without_duration_is_not_watched(
         self, mock_provider: MagicMock, mock_wiim_device: MagicMock
@@ -1378,7 +1614,7 @@ class TestFirstFollowerJoinRestart:
 
         await self._join(player, ["wiim_uuid:follower"])
 
-        mock_provider.mass.player_queues.seek.assert_not_awaited()
+        mock_provider.mass.player_queues.play_index.assert_not_awaited()
 
     async def test_join_while_paused_is_not_watched(
         self, mock_provider: MagicMock, mock_wiim_device: MagicMock
@@ -1390,19 +1626,19 @@ class TestFirstFollowerJoinRestart:
 
         await self._join(player, ["wiim_uuid:follower"])
 
-        mock_provider.mass.player_queues.seek.assert_not_awaited()
+        mock_provider.mass.player_queues.play_index.assert_not_awaited()
 
     async def test_failed_resume_does_not_fail_the_join(
         self, mock_provider: MagicMock, mock_wiim_device: MagicMock
     ) -> None:
         """A seek error after the restart is logged, the join itself still succeeds."""
-        seek = AsyncMock(side_effect=InvalidCommand("boom"))
-        player = self._make_playing_leader(mock_provider, mock_wiim_device, seek=seek)
+        play_index = AsyncMock(side_effect=InvalidCommand("boom"))
+        player = self._make_playing_leader(mock_provider, mock_wiim_device, play_index=play_index)
         self._restart_on_join(player, mock_wiim_device)
 
         await self._join(player, ["wiim_uuid:follower"])
 
-        seek.assert_awaited_once()
+        play_index.assert_awaited_once()
 
 
 class TestAvailabilityRepublish:
@@ -1448,3 +1684,298 @@ class TestTopologyRefreshDebounce:
         # the coroutine is built at the call site, so the forced read is already recorded
         mock_provider.native_groups.refresh_leader.assert_called_once_with(player, force=True)
         mock_provider.mass.create_task.call_args.args[0].close()
+
+
+class TestTrackFetchedAsFile:
+    """A track the device fetches as a file, in which it resumes and seeks by itself."""
+
+    STREAM_URL = "http://192.168.1.80:8097/single/abc/queue/item/uuid:test.wav"
+
+    def _make_player(self, provider: MagicMock, device: MagicMock) -> WiimPlayer:
+        provider.mass.streams.resolve_stream_url = AsyncMock(return_value=self.STREAM_URL)
+        player = _wiim_player(provider=provider, protocol_id="uuid:test", device=device)
+        player.update_state = MagicMock()  # type: ignore[misc,method-assign]
+        return player
+
+    def _use_real_timers(self, mass: MagicMock) -> None:
+        """
+        Give a mocked mass the real timers, so a delayed call runs and can be called off.
+
+        :param mass: The mocked MusicAssistant instance.
+        """
+        mass.loop = asyncio.get_running_loop()
+        mass._tracked_timers = {}
+        mass.call_later = MethodType(MusicAssistant.call_later, mass)
+        mass.cancel_timer = MethodType(MusicAssistant.cancel_timer, mass)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(("served_as_file", "flag"), [(True, "01"), (False, "00")])
+    async def test_the_metadata_of_a_track_tells_whether_its_stream_answers_parts(
+        self,
+        mock_provider: MagicMock,
+        mock_wiim_device: MagicMock,
+        served_as_file: bool,
+        flag: str,
+    ) -> None:
+        """The device gets the byte seek flag for a track it can fetch as a file, and only then."""
+        serves_as_file = MagicMock(return_value=served_as_file)
+        mock_provider.mass.streams.stream_url_serves_as_file = serves_as_file
+        mock_wiim_device._invoke_upnp_action = AsyncMock()
+        player = self._make_player(mock_provider, mock_wiim_device)
+        media = PlayerMedia(
+            uri="library://track/1", title="Buena", duration=198, queue_item_id="item"
+        )
+
+        await player.play_media(media)
+        await player.enqueue_next_media(media)
+
+        played = mock_wiim_device.async_play.await_args.kwargs
+        enqueued = mock_wiim_device._invoke_upnp_action.await_args.kwargs
+        assert played["uri"] == enqueued["NextURI"] == self.STREAM_URL
+        for didl in (played["metadata"], enqueued["NextURIMetaData"]):
+            assert f"DLNA.ORG_OP={flag};" in didl
+        serves_as_file.assert_called_with(self.STREAM_URL)
+
+    async def _hand_over(
+        self, provider: MagicMock, device: MagicMock, served_as_file: bool = True
+    ) -> tuple[WiimPlayer, MagicMock]:
+        """
+        Hand the device a track of 198 s, which it reports as loading.
+
+        :param provider: The mocked WiiM provider.
+        :param device: The mocked SDK device.
+        :param served_as_file: Whether the stream of the track is answered as a file.
+        """
+        provider.mass.streams.stream_url_serves_as_file = MagicMock(return_value=served_as_file)
+        device.play_mode = SOURCE_NETWORK
+        player = self._make_player(provider, device)
+        await player.play_media(
+            PlayerMedia(uri="library://track/1", title="Buena", duration=198, queue_item_id="item")
+        )
+        device_media = MagicMock(uri=self.STREAM_URL, title="Buena", duration=198)
+        device.current_media = device_media
+        device.playing_status = PlayingStatus.LOADING
+        return player, device_media
+
+    @pytest.mark.asyncio
+    async def test_a_file_the_device_loads_further_in_is_handed_over_again_once(
+        self, mock_provider: MagicMock, mock_wiim_device: MagicMock, clock: _FakeClock
+    ) -> None:
+        """A device that loads a new file where an earlier seek on it went gets the file again."""
+        player, device_media = await self._hand_over(mock_provider, mock_wiim_device)
+        handed_over = mock_wiim_device.async_play.await_args
+
+        clock.advance(0.4)
+        device_media.position = 10
+        await player._sync_position()
+
+        assert mock_wiim_device.async_play.await_args_list == [handed_over, handed_over]
+
+        # the device reports the old position until it has loaded the file again
+        clock.advance(0.5)
+        mock_wiim_device.playing_status = PlayingStatus.PLAYING
+        await player._sync_position()
+
+        assert mock_wiim_device.async_play.await_count == 2
+        assert player.elapsed_time == 0
+
+        clock.advance(2.5)
+        device_media.position = 1
+        await player._sync_position()
+
+        assert player.elapsed_time == 1
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("position", [1, 250])
+    async def test_a_file_is_handed_over_again_wherever_the_device_loads_it(
+        self,
+        mock_provider: MagicMock,
+        mock_wiim_device: MagicMock,
+        clock: _FakeClock,
+        position: int,
+    ) -> None:
+        """A start a second into the file counts, and so does one past its end."""
+        player, device_media = await self._hand_over(mock_provider, mock_wiim_device)
+
+        clock.advance(0.4)
+        device_media.position = position
+        await player._sync_position()
+
+        assert mock_wiim_device.async_play.await_count == 2
+        assert player.elapsed_time == 0
+
+    @pytest.mark.asyncio
+    async def test_the_start_of_a_file_is_checked_until_the_device_plays_it(
+        self, mock_provider: MagicMock, mock_wiim_device: MagicMock, clock: _FakeClock
+    ) -> None:
+        """A report at 0 s while the device loads the file does not end the check of its start."""
+        player, device_media = await self._hand_over(mock_provider, mock_wiim_device)
+
+        clock.advance(0.3)
+        device_media.position = 0
+        await player._sync_position()
+        clock.advance(0.1)
+        device_media.position = 10
+        await player._sync_position()
+
+        assert mock_wiim_device.async_play.await_count == 2
+
+    @pytest.mark.asyncio
+    async def test_the_time_since_the_handover_counts_from_the_second_one(
+        self, mock_provider: MagicMock, mock_wiim_device: MagicMock, clock: _FakeClock
+    ) -> None:
+        """A position that runs ahead is weighed against the handover the device plays from."""
+        player, device_media = await self._hand_over(mock_provider, mock_wiim_device)
+        clock.advance(1)
+        device_media.position = 10
+        await player._sync_position()
+        mock_wiim_device.playing_status = PlayingStatus.PLAYING
+
+        clock.advance(wiim_player.POSITION_CHECK_TIMEOUT - 0.5)
+        device_media.position = 30
+        await player._sync_position()
+
+        assert player.elapsed_time == 0
+
+    @pytest.mark.asyncio
+    async def test_a_file_reported_at_its_end_is_not_handed_over_again(
+        self, mock_provider: MagicMock, mock_wiim_device: MagicMock, clock: _FakeClock
+    ) -> None:
+        """The report of a file at its end, which the device gives before it loads it, is no start."""
+        player, device_media = await self._hand_over(mock_provider, mock_wiim_device)
+        mock_wiim_device.playing_status = PlayingStatus.PLAYING
+
+        clock.advance(0.1)
+        device_media.position = 198
+        await player._sync_position()
+        assert mock_wiim_device.async_play.await_count == 1
+
+        clock.advance(0.3)
+        device_media.position = 10
+        await player._sync_position()
+        assert mock_wiim_device.async_play.await_count == 2
+
+    @pytest.mark.asyncio
+    async def test_a_file_that_was_stopped_is_not_handed_over_again(
+        self, mock_provider: MagicMock, mock_wiim_device: MagicMock, clock: _FakeClock
+    ) -> None:
+        """A file Music Assistant stopped before the device played it stays stopped."""
+        player, device_media = await self._hand_over(mock_provider, mock_wiim_device)
+
+        await player.stop()
+        mock_wiim_device.playing_status = PlayingStatus.STOPPED
+        clock.advance(0.4)
+        device_media.position = 10
+        await player._sync_position()
+
+        assert mock_wiim_device.async_play.await_count == 1
+
+    @pytest.mark.asyncio
+    async def test_a_seek_on_the_device_in_a_file_that_plays_is_not_undone(
+        self, mock_provider: MagicMock, mock_wiim_device: MagicMock, clock: _FakeClock
+    ) -> None:
+        """A file that plays from its start is left alone, also when the device seeks in it."""
+        player, device_media = await self._hand_over(mock_provider, mock_wiim_device)
+
+        clock.advance(0.4)
+        device_media.position = 0
+        await player._sync_position()
+        clock.advance(0.2)
+        mock_wiim_device.playing_status = PlayingStatus.PLAYING
+        await player._sync_position()
+        clock.advance(3.4)
+        device_media.position = 40
+        await player._sync_position()
+        clock.advance(wiim_player.POSITION_CHECK_TIMEOUT)
+        device_media.position = 50
+        await player._sync_position()
+
+        assert mock_wiim_device.async_play.await_count == 1
+        assert player.elapsed_time == 50
+
+    @pytest.mark.asyncio
+    async def test_a_stream_that_is_no_file_is_not_handed_over_again(
+        self, mock_provider: MagicMock, mock_wiim_device: MagicMock, clock: _FakeClock
+    ) -> None:
+        """A stream without parts can not be played from anywhere but its start."""
+        player, device_media = await self._hand_over(
+            mock_provider, mock_wiim_device, served_as_file=False
+        )
+
+        clock.advance(0.4)
+        device_media.position = 10
+        await player._sync_position()
+
+        assert mock_wiim_device.async_play.await_count == 1
+
+    @pytest.mark.asyncio
+    async def test_a_failed_second_handover_of_a_file_is_survived(
+        self, mock_provider: MagicMock, mock_wiim_device: MagicMock, clock: _FakeClock
+    ) -> None:
+        """A device that refuses the file the second time does not break the read of its position."""
+        player, device_media = await self._hand_over(mock_provider, mock_wiim_device)
+        mock_wiim_device.async_play = AsyncMock(side_effect=WiimDeviceException("boom"))
+
+        clock.advance(0.4)
+        device_media.position = 10
+        await player._sync_position()
+
+        mock_wiim_device.async_play.assert_awaited_once()
+        assert player.elapsed_time == 0
+
+    @pytest.mark.asyncio
+    async def test_a_seek_on_the_device_reads_the_new_position_back(
+        self, mock_provider: MagicMock, mock_wiim_device: MagicMock
+    ) -> None:
+        """A device that asks for its file again after a seek of its own reports where it is."""
+        player = self._make_player(mock_provider, mock_wiim_device)
+        mock_wiim_device.play_mode = SOURCE_NETWORK
+        mock_wiim_device.playing_status = PlayingStatus.PLAYING
+        device_media = MagicMock(uri=self.STREAM_URL, duration=198, position=26)
+        mock_wiim_device.current_media = device_media
+        await player._sync_position()
+        assert player.elapsed_time == 26
+        scheduled: list[tuple[float, Any]] = []
+        mock_provider.mass.call_later = lambda delay, target, **_kwargs: scheduled.append(
+            (delay, target)
+        )
+
+        player.on_file_requested_again()
+        device_media.position = 60
+        assert len(scheduled) == 1
+        delay, target = scheduled[0]
+        assert delay < player.poll_interval
+        await target()
+
+        assert player.elapsed_time == 60
+
+    @pytest.mark.asyncio
+    async def test_the_requests_of_one_seek_read_the_position_back_once(
+        self, mock_provider: MagicMock, mock_wiim_device: MagicMock
+    ) -> None:
+        """The requests a device sends for one seek give one read of its position."""
+        player = self._make_player(mock_provider, mock_wiim_device)
+        self._use_real_timers(mock_provider.mass)
+
+        with patch.object(wiim_player, "FILE_REQUEST_SYNC_DELAY", 0.01):
+            for _ in range(3):
+                player.on_file_requested_again()
+            await asyncio.sleep(0.05)
+
+        mock_provider.mass.create_task.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_a_detached_player_is_not_asked_for_its_position(
+        self, mock_provider: MagicMock, mock_wiim_device: MagicMock
+    ) -> None:
+        """A read of the position that is still due when the player detaches is called off."""
+        player = self._make_player(mock_provider, mock_wiim_device)
+        self._use_real_timers(mock_provider.mass)
+        mock_provider.wiim_controller.remove_device = AsyncMock()
+
+        with patch.object(wiim_player, "FILE_REQUEST_SYNC_DELAY", 0.01):
+            player.on_file_requested_again()
+            await player.on_detach()
+            await asyncio.sleep(0.05)
+
+        mock_provider.mass.create_task.assert_not_called()

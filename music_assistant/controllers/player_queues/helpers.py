@@ -137,9 +137,9 @@ def handle_play_action[PlayActionHostT: _PlayActionHost, **P, R](
         playback, or run as is for actions that handle it themselves. An action that powers
         such a player on also waits for the switched-off members of the group player it
         starts: the queue's player itself, or the group that its playback goes to.
-    :param starts_unless_playing: The action makes a queue that does not play start playing
-        (a seek), so on such a queue it waits for the switched-off members of a group player
-        as well. A queue whose player itself is switched off is handled as switched_off says.
+    :param starts_unless_playing: The action can make a queue that does not play start
+        playing (a seek), so on such a queue it waits for the switched-off members of a group
+        player as well. A queue whose player itself is switched off is handled as switched_off says.
     """  # noqa: D401
 
     def decorator(

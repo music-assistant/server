@@ -25,6 +25,7 @@ from music_assistant.controllers.streams.audio_buffer import (
     AudioBuffer,
     AudioBufferDiscarded,
     AudioBufferEOF,
+    BufferUser,
     _new_buffer,
     _queue_playback_position,
 )
@@ -295,6 +296,33 @@ async def test_duration_available_uses_exact_resident_byte_count() -> None:
     assert audio_buffer.duration_available == 1.5
 
 
+async def test_seconds_ahead_counts_from_the_furthest_read() -> None:
+    """Only audio beyond what a reader asked for counts as ahead, wherever the buffer starts."""
+    audio_buffer = AudioBuffer(TEST_PCM_FORMAT)
+    # a realtime source seeded at a seek numbers its chunks from there
+    audio_buffer._discarded_chunks = 30
+    for _ in range(5):
+        await audio_buffer._put(ONE_SECOND_CHUNK)
+    assert audio_buffer.seconds_ahead == 5
+    await audio_buffer._get(chunk_number=32)
+    assert audio_buffer.seconds_ahead == 3
+    await audio_buffer._get(chunk_number=31)
+    assert audio_buffer.seconds_ahead == 3
+
+
+def test_has_readers_counts_who_reads_but_not_who_only_waits() -> None:
+    """A party waiting for the audio to arrive is no reader, and a released one no longer reads."""
+    audio_buffer = AudioBuffer(TEST_PCM_FORMAT)
+    reader = BufferUser("stream")
+    BufferUser("prefetch", reads=False).attach(audio_buffer)
+    read_by: list[bool] = [audio_buffer.has_readers]
+    reader.attach(audio_buffer)
+    read_by.append(audio_buffer.has_readers)
+    reader.release()
+    read_by.append(audio_buffer.has_readers)
+    assert read_by == [False, True, False]
+
+
 @pytest.mark.asyncio
 async def test_put_and_get() -> None:
     """Basic put/get cycle works correctly."""
@@ -392,6 +420,7 @@ async def test_fill_and_raw_stream() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("virtual_clock")
 async def test_fill_sets_eof() -> None:
     """Fill sets EOF when the source generator completes."""
     buf = AudioBuffer(TEST_PCM_FORMAT, buffer_size=BufferSize.MINIMAL)
@@ -419,6 +448,7 @@ async def test_fill_reads_the_source_with_playback_priority() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("virtual_clock")
 async def test_fill_reports_completion_only_on_a_clean_eof() -> None:
     """on_complete fires when the source delivered everything, never on a failure."""
     completed: list[str] = []
@@ -737,6 +767,30 @@ async def test_get_buffer_still_starts_analysis_for_track() -> None:
 
 
 @pytest.mark.parametrize(
+    ("media_type", "analyzed"),
+    [
+        (MediaType.PODCAST_EPISODE, True),
+        (MediaType.AUDIOBOOK, True),
+        (MediaType.RADIO, True),
+        (MediaType.TRACK, False),
+    ],
+)
+async def test_get_buffer_analyses_a_start_in_the_middle_only_for_radio_and_spoken_word(
+    media_type: MediaType, analyzed: bool
+) -> None:
+    """Radio, episodes and audiobooks are analysed from any start; a track only from its start."""
+    mass, start_analysis, scheduled_tasks = _make_mass_for_get_buffer()
+    streamdetails = _make_stream_details(media_type, duration=3600, allow_seek=True)
+
+    buffer = await AudioBuffer.get_buffer(mass, streamdetails, 1_800_000, reason="test")
+    try:
+        await asyncio.gather(*scheduled_tasks)
+        assert start_analysis.await_count == int(analyzed)
+    finally:
+        await buffer.clear()
+
+
+@pytest.mark.parametrize(
     ("reason", "seek_position_ms", "slots", "expected"),
     [
         ("prepare", 264_000, 1, REALTIME_COLD_START_BANK),
@@ -1021,6 +1075,7 @@ async def test_read_chunk_for_analysis_returns_buffered_chunk() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("virtual_clock")
 async def test_read_chunk_for_analysis_waits_then_returns() -> None:
     """A reader ahead of the filled position waits until the chunk is produced."""
     buf = AudioBuffer(TEST_PCM_FORMAT, buffer_size=BufferSize.MINIMAL)
@@ -1059,6 +1114,7 @@ async def test_read_chunk_for_analysis_raises_discarded_when_evicted() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("virtual_clock")
 async def test_read_chunk_for_analysis_raises_discarded_on_clear() -> None:
     """A reader blocked on a torn-down buffer is released with AudioBufferDiscarded."""
     buf = AudioBuffer(TEST_PCM_FORMAT, buffer_size=BufferSize.MINIMAL)
@@ -1380,6 +1436,7 @@ async def test_new_buffer_without_queue_has_no_playback_position() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("virtual_clock")
 async def test_seekable_no_eviction_after_eof() -> None:
     """After EOF, reads from a full buffer do not evict chunks."""
     buf = AudioBuffer(TEST_PCM_FORMAT, buffer_size=BufferSize.MINIMAL)

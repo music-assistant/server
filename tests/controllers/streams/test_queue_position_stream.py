@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from types import MethodType, SimpleNamespace
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, Mock
 
@@ -12,6 +12,7 @@ from music_assistant_models.enums import ContentType, MediaType
 from music_assistant_models.player import PlayerMedia
 
 from music_assistant.controllers.streams.controller import StreamsController
+from tests.controllers.streams.route_rig import real_streams_controller
 
 QUEUE_ID = "q1"
 SESSION_ID = "sess1"
@@ -33,16 +34,13 @@ def _make_request(method: str = "GET", **address: str) -> MagicMock:
     return request
 
 
-def _make_controller() -> MagicMock:
+def _make_controller() -> Any:
     """Build a bare streams controller wired up to just past the request validation."""
-    ctrl = MagicMock()
+    ctrl = real_streams_controller(MagicMock(), MagicMock(), {})
     ctrl.logger = Mock()
     ctrl._log_request = Mock()
     ctrl._open_item_streams = {}
     ctrl._ended_item_streams = {}
-    for helper in ("_requested_item_ids", "_ended_item_ids", "_release_abandoned_item_sources"):
-        setattr(ctrl, helper, MethodType(getattr(StreamsController, helper), ctrl))
-    ctrl.mass = MagicMock()
 
     queue = MagicMock()
     queue.queue_id = QUEUE_ID
@@ -133,7 +131,6 @@ def _url_controller() -> Any:
     """Return a streams controller with one gapless, non-flow HTTP output protocol."""
     controller: Any = StreamsController.__new__(StreamsController)
     controller._base_url = "http://mass:8097"
-    controller._flow_mode_owners = {}
     controller._boundary_mix_owners = {}
     controller.mass = mass = MagicMock()
     protocol = MagicMock()
@@ -174,7 +171,7 @@ async def test_a_queue_position_resolves_to_the_position_url() -> None:
 async def test_a_flow_mode_queue_ignores_the_queue_position() -> None:
     """A queue played as one stream has no per-item fetches, so its URL stays the flow URL."""
     controller = _url_controller()
-    controller.set_flow_mode_required("queue-1", "ai_radio", True)
+    controller.mass.players.get_output_protocol.return_value.flow_mode = True
 
     url = await controller.resolve_stream_url("player-1", _media(), queue_index=3)
 

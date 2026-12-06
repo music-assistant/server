@@ -44,7 +44,7 @@ LOGGER = logging.getLogger(__name__)
 
 _T = TypeVar("_T")
 
-FlowKind = Literal["setup", "reconfigure"]
+FlowKind = Literal["setup", "reconfigure", "troubleshoot"]
 FlowReason = Literal["user", "auth", "error"]
 
 # FINISH step id the frontend closes on immediately, without showing a success screen
@@ -117,7 +117,8 @@ class AbortFlow(Exception):
 class SetupFlowContext:
     """Static context describing what a running setup flow is (re)configuring."""
 
-    # kind: whether this flow sets up a new target or reconfigures an existing one
+    # kind: whether this flow sets up a new target, reconfigures an existing one or
+    # troubleshoots it
     kind: FlowKind
     # reason: what triggered the flow (user initiated, auth failure or another error)
     reason: FlowReason
@@ -125,7 +126,7 @@ class SetupFlowContext:
     domain: str
     # instance_id: the existing provider instance (reconfigure/player flows)
     instance_id: str | None = None
-    # player_id: the player being set up (player flows only)
+    # player_id: the player the flow is for (player flows only)
     player_id: str | None = None
     # setup_data: decrypted values collected by an earlier flow run, for prefill
     setup_data: dict[str, Any] = field(default_factory=dict)
@@ -156,6 +157,7 @@ class SetupSession:
         finish_handler: Callable[
             [SetupSession, dict[str, ConfigValueType]], Awaitable[dict[str, str]]
         ],
+        translation_owner: str | None = None,
     ) -> None:
         """
         Initialize the session (done by the flow engine, never by flow authors).
@@ -165,6 +167,8 @@ class SetupSession:
         :param context: Static context describing the flow's target.
         :param finish_handler: Engine callback that persists the collected values
             and creates/reloads the target when the flow finishes.
+        :param translation_owner: The namespace the flow's strings resolve under; by default
+            that of the provider of the flow (``provider.<domain>``).
         """
         self.mass = mass
         self.flow_id = flow_id
@@ -175,10 +179,12 @@ class SetupSession:
         # i18n slug of the terminal FINISH step; the engine swaps in a variant when the
         # target warrants extra closing copy (e.g. a music provider's initial library import)
         self.finish_step_id = "finish"
+        # the namespace the strings of the FINISH step resolve under, None for that of the flow
+        self.finish_translation_owner: str | None = None
         # the (options) config values handed to finish(), which the engine stores on the target
         self.finish_options: dict[str, ConfigValueType] = {}
         self._finish_handler = finish_handler
-        self._translation_owner = f"provider.{context.domain}"
+        self._translation_owner = translation_owner or f"provider.{context.domain}"
         self._callback_path = f"/setup_flow/callback/{flow_id}"
         self._input_future: asyncio.Future[dict[str, ConfigValueType]] | None = None
         self._callback_future: asyncio.Future[dict[str, str]] | None = None
@@ -384,6 +390,8 @@ class SetupSession:
         result = await self._finish_handler(self, values)
         self.finished = True
         step = self._build_step(FlowStepType.FINISH, self.finish_step_id, result=result)
+        if self.finish_translation_owner is not None:
+            step.translation_owner = self.finish_translation_owner
         self._publish_step(step)
         return result
 

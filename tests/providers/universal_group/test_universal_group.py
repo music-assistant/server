@@ -13,6 +13,7 @@ import asyncio
 import inspect
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from functools import partial
 from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch
@@ -63,9 +64,11 @@ from music_assistant.controllers.streams.constants import PacingProfile
 from music_assistant.helpers.audio import get_mime_type
 from music_assistant.mass import MusicAssistant
 from music_assistant.models.player import Player
+from music_assistant.models.player_protocol import Delivery, PlayableFormat, PlayerProtocol
 from music_assistant.providers.universal_group.constants import UGP_STREAM_CODECS
 from music_assistant.providers.universal_group.player import UniversalGroupPlayer
 from tests.common import (
+    MockProtocol,
     MockProvider,
     attach_mock,
     make_player_state,
@@ -247,19 +250,25 @@ def _real_output_formats(mass: MagicMock) -> None:
 
 
 async def _serve_member(
-    mass: MagicMock, ugp: UniversalGroupPlayer, url: str
+    mass: MagicMock,
+    ugp: UniversalGroupPlayer,
+    url: str,
+    stream_kwargs: dict[str, Any] | None = None,
 ) -> tuple[AudioFormat, dict[str, str]]:
     """
     Serve the stream of a playing group for the given url and return what the member gets.
 
     :param url: The path and query a member asks the stream for.
+    :param stream_kwargs: Collects the other arguments the stream of the member is asked with.
     :return: The format the stream is encoded in and the headers of the response.
     """
     _real_output_formats(mass)
     encoded: list[AudioFormat] = []
 
-    async def _audio(output_format: AudioFormat, **_kwargs: Any) -> AsyncIterator[bytes]:
+    async def _audio(output_format: AudioFormat, **kwargs: Any) -> AsyncIterator[bytes]:
         encoded.append(output_format)
+        if stream_kwargs is not None:
+            stream_kwargs.update(kwargs)
         yield b"audio"
 
     ugp.stream = MagicMock(
@@ -539,7 +548,7 @@ class TestPowerlessLifecycle:
         ugp.stream = stream
         ugp._attr_group_members = ["m1"]
         ugp._attr_static_group_members = ["m1"]
-        _group_members_of(mass, _make_member(mass, "m1"))
+        _group_members_of(mass, _make_member(mass, "m1", active_group=GROUP_PLAYER_ID))
         # _attr_powered defaults to None (no power control)
         assert ugp._attr_powered is None
 
@@ -572,6 +581,26 @@ class TestPowerlessLifecycle:
 
         # we keep the dynamic adds because the user is pinning this group
         assert "extra" in ugp._attr_group_members
+
+    async def test_stop_leaves_the_group_idle_while_a_member_still_reports_playing(self) -> None:
+        """A member that is slow to report its stop does not keep the stopped group playing."""
+        mass = _make_mock_mass()
+        ugp = _make_ugp(mass)
+        stream = MagicMock()
+        stream.done = False
+        stream.stop = AsyncMock()
+        ugp.stream = stream
+        ugp._attr_playback_state = PlaybackState.PLAYING
+        slow_member = _make_member(
+            mass, "m1", playback_state=PlaybackState.PLAYING, active_group=GROUP_PLAYER_ID
+        )
+        _group_members_of(mass, slow_member)
+
+        with patch.object(ugp, "update_state"):
+            await ugp.stop()
+
+        assert ugp._attr_playback_state == PlaybackState.IDLE
+        assert ugp._idle_grace_task is None
 
 
 class TestSetMembers:
@@ -689,13 +718,404 @@ class TestIdleGraceTimer:
         prior.cancel.assert_called_once()
         assert ugp._idle_grace_task is None
 
+    def test_group_plays_while_another_member_plays(self) -> None:
+        """An idle first member does not make the group idle while another member plays."""
+        mass = _make_mock_mass()
+        mass.create_task = MagicMock()
+        ugp = self._playing_group_with_members(
+            mass, PlaybackState.IDLE, PlaybackState.PLAYING, PlaybackState.PAUSED
+        )
+
+        with patch.object(ugp, "update_state"):
+            ugp._set_attributes()
+
+        assert ugp._attr_playback_state == PlaybackState.PLAYING
+        assert ugp._idle_grace_task is None
+        mass.create_task.assert_not_called()
+
+    def test_group_pauses_while_a_member_is_paused(self) -> None:
+        """With no member playing, a paused member keeps the group paused."""
+        mass = _make_mock_mass()
+        mass.create_task = MagicMock()
+        ugp = self._playing_group_with_members(mass, PlaybackState.IDLE, PlaybackState.PAUSED)
+
+        with patch.object(ugp, "update_state"):
+            ugp._set_attributes()
+
+        assert ugp._attr_playback_state == PlaybackState.PAUSED
+        assert ugp._idle_grace_task is None
+        mass.create_task.assert_not_called()
+
+    def test_group_with_all_members_idle_is_idle(self) -> None:
+        """A group whose members are all idle is idle and starts its grace."""
+        mass = _make_mock_mass()
+        sentinel = MagicMock()
+        mass.create_task = MagicMock(return_value=sentinel)
+        ugp = self._playing_group_with_members(mass, PlaybackState.IDLE, PlaybackState.IDLE)
+
+        with patch.object(ugp, "update_state"):
+            ugp._set_attributes()
+
+        assert ugp._attr_playback_state == PlaybackState.IDLE
+        assert ugp._idle_grace_task is sentinel
+        mass.create_task.assert_called_once()
+
+    async def test_grace_expiry_releases_idle_group(self) -> None:
+        """A group whose members are still idle when the grace expires is released."""
+        mass = _make_mock_mass()
+        ugp = _make_ugp(mass)
+        stream = self._idle_group_with_live_stream(ugp)
+        ugp._attr_static_group_members = ["m1"]
+        ugp._attr_group_members = ["m1", "m2"]
+        _group_members_of(mass, _make_member(mass, "m1", active_group=GROUP_PLAYER_ID))
+
+        await self._run_grace(ugp)
+
+        stream.stop.assert_awaited_once()
+        assert ugp.stream is None
+        assert ugp._attr_group_members == ["m1"]
+
+    async def test_grace_expiry_keeps_group_whose_member_plays_again(self) -> None:
+        """A member that plays again within the grace keeps the group together."""
+        mass = _make_mock_mass()
+        ugp = _make_ugp(mass)
+        stream = self._idle_group_with_live_stream(ugp)
+        playing = _make_member(
+            mass, "m1", playback_state=PlaybackState.PLAYING, active_group=GROUP_PLAYER_ID
+        )
+        _group_members_of(mass, playing)
+
+        await self._run_grace(ugp)
+
+        stream.stop.assert_not_awaited()
+        assert ugp.stream is stream
+        assert ugp._attr_playback_state == PlaybackState.PLAYING
+
+    @pytest.mark.parametrize("pinned", [False, True], ids=["released", "pinned"])
+    async def test_grace_expiry_starts_no_second_grace(self, pinned: bool) -> None:
+        """A group that kept playing through its grace starts no new one when it expires."""
+        mass = _make_mock_mass()
+        mass.create_task = MagicMock()
+        ugp = _make_ugp(mass)
+        stream = self._idle_group_with_live_stream(ugp)
+        # the state a start keeps until a member plays
+        ugp._attr_playback_state = PlaybackState.PLAYING
+        ugp._attr_powered = True if pinned else None
+        _group_members_of(mass, _make_member(mass, "m1", active_group=GROUP_PLAYER_ID))
+
+        await self._run_grace(ugp)
+
+        assert ugp._attr_playback_state == PlaybackState.IDLE
+        assert ugp._idle_grace_task is None
+        mass.create_task.assert_not_called()
+        assert (ugp.stream is None) is not pinned
+        assert stream.stop.await_count == (0 if pinned else 1)
+
+    @staticmethod
+    def _playing_group_with_members(
+        mass: MagicMock, *playback_states: PlaybackState
+    ) -> UniversalGroupPlayer:
+        """
+        Create a playing UGP with a live stream and active members in the given order.
+
+        :param playback_states: The playback state of each member.
+        """
+        ugp = _make_ugp(mass)
+        ugp.stream = MagicMock()
+        ugp.stream.done = False
+        ugp._attr_playback_state = PlaybackState.PLAYING
+        members = [
+            _make_member(mass, f"m{index}", playback_state=state, active_group=GROUP_PLAYER_ID)
+            for index, state in enumerate(playback_states, start=1)
+        ]
+        _group_members_of(mass, *members)
+        return ugp
+
+    @staticmethod
+    def _idle_group_with_live_stream(ugp: UniversalGroupPlayer) -> MagicMock:
+        """Give the group a live stream and the idle state its last poll found."""
+        stream = MagicMock()
+        stream.done = False
+        stream.stop = AsyncMock()
+        ugp.stream = stream
+        ugp._attr_playback_state = PlaybackState.IDLE
+        return stream
+
+    @staticmethod
+    async def _run_grace(ugp: UniversalGroupPlayer) -> None:
+        """Let the idle grace of the group expire."""
+        with (
+            patch("music_assistant.providers.universal_group.player.IDLE_GRACE_SECONDS", 0),
+            patch.object(ugp, "update_state"),
+        ):
+            await ugp._idle_grace_runner()
+
+
+class TestFollowsItsMembers:
+    """The group follows its members as soon as one of them changes."""
+
+    def test_the_group_goes_idle_when_its_last_playing_member_stops(self) -> None:
+        """The group is idle at once when its last playing member goes idle."""
+        mass = _make_mock_mass()
+        mass.create_task = MagicMock()
+        ugp = _make_ugp(mass)
+        ugp.stream = MagicMock(done=False)
+        ugp._attr_playback_state = PlaybackState.PLAYING
+        member = _make_member(
+            mass, "m1", playback_state=PlaybackState.PLAYING, active_group=GROUP_PLAYER_ID
+        )
+        _group_members_of(mass, member)
+
+        member.state.playback_state = PlaybackState.IDLE
+        with patch.object(ugp, "update_state"):
+            ugp.on_group_member_updated(member, {})
+
+        assert ugp._attr_playback_state == PlaybackState.IDLE
+        # the idle grace
+        mass.create_task.assert_called_once()
+
+    def test_the_group_plays_again_when_a_member_plays_again(self) -> None:
+        """An idle group whose stream still runs plays at once when a member plays again."""
+        mass = _make_mock_mass()
+        ugp = _make_ugp(mass)
+        ugp.stream = MagicMock(done=False)
+        ugp._attr_playback_state = PlaybackState.IDLE
+        grace = MagicMock()
+        grace.done.return_value = False
+        ugp._idle_grace_task = grace
+        member = _make_member(mass, "m1", active_group=GROUP_PLAYER_ID)
+        _group_members_of(mass, member)
+
+        member.state.playback_state = PlaybackState.PLAYING
+        with patch.object(ugp, "update_state"):
+            ugp.on_group_member_updated(member, {})
+
+        assert ugp._attr_playback_state == PlaybackState.PLAYING
+        grace.cancel.assert_called_once()
+        assert ugp._idle_grace_task is None
+
+    async def test_a_started_group_plays_until_a_member_plays(self) -> None:
+        """Members that report idle before they start do not make a started group idle."""
+        mass = _make_mock_mass()
+        ugp = _make_ugp(mass)
+        ugp._attr_static_group_members = ["m1"]
+        member = _make_member(mass, "m1")
+        _group_members_of(mass, member)
+
+        with patch.object(ugp, "update_state"):
+            await ugp.play_media(MagicMock(uri="track://x", source_id="src"))
+            ugp.on_group_member_updated(member, {})
+            await ugp.poll()
+
+            assert ugp._attr_playback_state == PlaybackState.PLAYING
+            assert ugp._idle_grace_task is not None
+
+            member.state.playback_state = PlaybackState.PLAYING
+            member.state.active_group = GROUP_PLAYER_ID
+            ugp.on_group_member_updated(member, {})
+
+        assert ugp._attr_playback_state == PlaybackState.PLAYING
+        assert ugp._idle_grace_task is None
+
+    async def test_the_grace_of_a_start_counts_from_when_the_members_have_the_stream(
+        self,
+    ) -> None:
+        """A member that takes long to accept the stream does not run the grace down."""
+        mass = _make_mock_mass()
+        ugp = _make_ugp(mass)
+        ugp._attr_static_group_members = ["m1"]
+        member = _make_member(mass, "m1")
+        _group_members_of(mass, member)
+        seen_while_handing_over: list[tuple[PlaybackState, bool]] = []
+
+        async def _slow_member(*_args: Any, **_kwargs: Any) -> None:
+            ugp.on_group_member_updated(member, {})
+            seen_while_handing_over.append(
+                (ugp._attr_playback_state, ugp._idle_grace_task is not None)
+            )
+
+        mass.players._handle_play_media.side_effect = _slow_member
+
+        with patch.object(ugp, "update_state"):
+            await ugp.play_media(MagicMock(uri="track://x", source_id="src"))
+
+        assert seen_while_handing_over == [(PlaybackState.PLAYING, False)]
+        assert ugp._attr_playback_state == PlaybackState.PLAYING
+        assert ugp._idle_grace_task is not None
+
+    async def test_a_start_that_no_member_picks_up_is_released_after_the_grace(self) -> None:
+        """A started group whose members do not play ends its stream and lets them go."""
+        mass = _make_mock_mass()
+        ugp = _make_ugp(mass)
+        ugp._attr_static_group_members = ["m1"]
+        _group_members_of(mass, _make_member(mass, "m1"))
+
+        with (
+            patch("music_assistant.providers.universal_group.player.IDLE_GRACE_SECONDS", 0),
+            patch.object(ugp, "update_state"),
+        ):
+            await ugp.play_media(MagicMock(uri="track://x", source_id="src"))
+            grace = ugp._idle_grace_task
+            assert grace is not None
+            await grace
+
+        assert ugp.stream is None
+        assert ugp._attr_playback_state == PlaybackState.IDLE
+        assert ugp._idle_grace_task is None
+
+    async def test_a_member_that_plays_on_after_a_stop_leaves_the_group_idle(self) -> None:
+        """A member that still reports playing after the stop of its group does not wake it."""
+        mass = _make_mock_mass()
+        ugp = _make_ugp(mass)
+        ugp.stream = MagicMock(done=False, stop=AsyncMock())
+        ugp._attr_playback_state = PlaybackState.PLAYING
+        member = _make_member(
+            mass, "m1", playback_state=PlaybackState.PLAYING, active_group=GROUP_PLAYER_ID
+        )
+        _group_members_of(mass, member)
+
+        with patch.object(ugp, "update_state"):
+            await ugp.stop()
+            ugp.on_group_member_updated(member, {})
+            await ugp.poll()
+
+        assert ugp._attr_playback_state == PlaybackState.IDLE
+        assert ugp._idle_grace_task is None
+
+    async def test_a_member_that_plays_after_the_release_leaves_the_group_idle(self) -> None:
+        """A member that reports playing after its group let it go does not wake the group."""
+        mass = _make_mock_mass()
+        mass.create_task = MagicMock()
+        ugp = _make_ugp(mass)
+        ugp.stream = MagicMock(done=False, stop=AsyncMock())
+        member = _make_member(mass, "m1", active_group=GROUP_PLAYER_ID)
+        _group_members_of(mass, member)
+        await TestIdleGraceTimer._run_grace(ugp)
+        assert not ugp.is_active_session
+
+        member.state.playback_state = PlaybackState.PLAYING
+        with patch.object(ugp, "update_state"):
+            ugp.on_group_member_updated(member, {})
+            await ugp.poll()
+
+        assert ugp._attr_playback_state == PlaybackState.IDLE
+        mass.create_task.assert_not_called()
+
+    def test_a_finished_stream_plays_until_its_last_member_has_played_it(self) -> None:
+        """The group plays while a member plays the end of its stream, and is idle after."""
+        mass = _make_mock_mass()
+        ugp = _make_ugp(mass)
+        ugp.stream = MagicMock(done=True)
+        ugp._attr_playback_state = PlaybackState.PLAYING
+        ugp._attr_group_members = ["m1", "m2"]
+        # the group no longer holds the members, which still play its source
+        members = [
+            _make_member(mass, member_id, playback_state=PlaybackState.PLAYING)
+            for member_id in ("m1", "m2")
+        ]
+        for member in members:
+            member.state.active_source = GROUP_PLAYER_ID
+        _group_members_of(mass, *members)
+
+        with (
+            patch.object(ugp, "update_state"),
+            patch.object(mass.players, "trigger_player_update") as trigger_player_update,
+        ):
+            members[0].state.playback_state = PlaybackState.IDLE
+            ugp.on_group_member_updated(members[0], {})
+            state_while_one_plays_on = ugp._attr_playback_state
+            stream_while_one_plays_on = ugp.stream
+
+            members[1].state.playback_state = PlaybackState.IDLE
+            ugp.on_group_member_updated(members[1], {})
+
+        assert state_while_one_plays_on == PlaybackState.PLAYING
+        assert stream_while_one_plays_on is not None
+        assert ugp._attr_playback_state == PlaybackState.IDLE
+        trigger_player_update.assert_any_call("m1")
+        trigger_player_update.assert_any_call("m2")
+        assert ugp.stream is None
+
+    async def test_a_stop_also_stops_a_member_that_plays_the_end_of_the_stream(self) -> None:
+        """A stop silences a member that still plays the end of a stream that has ended."""
+        mass = _make_mock_mass()
+        ugp = _make_ugp(mass)
+        ugp.stream = MagicMock(done=True)
+        ugp._attr_playback_state = PlaybackState.PLAYING
+        member = _make_member(mass, "m1", playback_state=PlaybackState.PLAYING)
+        member.state.active_source = GROUP_PLAYER_ID
+        _group_members_of(mass, member)
+
+        with patch.object(ugp, "update_state"):
+            await ugp.stop()
+
+        mass.players._handle_cmd_stop.assert_awaited_once_with("m1")
+        assert ugp._attr_playback_state == PlaybackState.IDLE
+        assert ugp.stream is None
+
+    @pytest.mark.parametrize(
+        ("playback_state", "active_source"),
+        [(PlaybackState.PLAYING, "m1"), (PlaybackState.PAUSED, GROUP_PLAYER_ID)],
+        ids=["plays-other-music", "paused"],
+    )
+    def test_a_member_that_does_not_play_a_finished_stream_does_not_count(
+        self, playback_state: PlaybackState, active_source: str
+    ) -> None:
+        """
+        A finished stream lives on only in the members that play its end.
+
+        :param playback_state: The playback state of the member.
+        :param active_source: The source the member plays.
+        """
+        mass = _make_mock_mass()
+        ugp = _make_ugp(mass)
+        ugp.stream = MagicMock(done=True)
+        ugp._attr_playback_state = PlaybackState.PLAYING
+        member = _make_member(mass, "m1", playback_state=playback_state)
+        member.state.active_source = active_source
+        _group_members_of(mass, member)
+
+        with patch.object(ugp, "update_state"):
+            ugp.on_group_member_updated(member, {})
+
+        assert ugp._attr_playback_state == PlaybackState.IDLE
+        assert ugp.stream is None
+
+    @pytest.mark.parametrize("end", ["stop", "release"])
+    async def test_every_member_is_refreshed_when_the_session_ends(self, end: str) -> None:
+        """
+        Each member stops naming the group at once, also one that was added during the session.
+
+        :param end: How the session ends.
+        """
+        mass = _make_mock_mass()
+        ugp = _make_ugp(mass, dynamic=True)
+        ugp.stream = MagicMock(done=False, stop=AsyncMock())
+        ugp._attr_static_group_members = ["m1"]
+        ugp._attr_group_members = ["m1", "m2"]
+        members = [
+            _make_member(mass, member_id, active_group=GROUP_PLAYER_ID)
+            for member_id in ("m1", "m2")
+        ]
+        _group_members_of(mass, *members)
+
+        with patch.object(mass.players, "trigger_player_update") as trigger_player_update:
+            if end == "stop":
+                with patch.object(ugp, "update_state"):
+                    await ugp.stop()
+            else:
+                await TestIdleGraceTimer._run_grace(ugp)
+
+        assert ugp._attr_group_members == ["m1"]
+        assert {call.args[0] for call in trigger_player_update.call_args_list} == {"m1", "m2"}
+
 
 class TestMemberPositionPropagation:
-    """The group mirrors the playback position reported by its active member."""
+    """The group mirrors the playback position reported by its active members."""
 
     def test_position_is_adopted(self) -> None:
         """A member's position anchor becomes the group's position anchor."""
-        ugp = self._ugp_with_member(42.0, 2000.0)
+        ugp = self._ugp_with_members((42.0, 2000.0))
 
         with patch.object(ugp, "update_state"):
             ugp._set_attributes()
@@ -705,7 +1125,7 @@ class TestMemberPositionPropagation:
 
     def test_zero_position_is_adopted(self) -> None:
         """Position 0 is a real position and replaces the group's own anchor."""
-        ugp = self._ugp_with_member(0.0, 2000.0)
+        ugp = self._ugp_with_members((0.0, 2000.0))
 
         with patch.object(ugp, "update_state"):
             ugp._set_attributes()
@@ -715,7 +1135,7 @@ class TestMemberPositionPropagation:
 
     def test_position_without_timestamp_is_ignored(self) -> None:
         """A position without its timestamp is unusable, so the group keeps its anchor."""
-        ugp = self._ugp_with_member(42.0, None)
+        ugp = self._ugp_with_members((42.0, None))
 
         with patch.object(ugp, "update_state"):
             ugp._set_attributes()
@@ -725,7 +1145,7 @@ class TestMemberPositionPropagation:
 
     def test_unknown_position_is_ignored(self) -> None:
         """A member that reports no position leaves the group's own anchor in place."""
-        ugp = self._ugp_with_member(None, 2000.0)
+        ugp = self._ugp_with_members((None, 2000.0))
 
         with patch.object(ugp, "update_state"):
             ugp._set_attributes()
@@ -733,11 +1153,33 @@ class TestMemberPositionPropagation:
         assert ugp._attr_elapsed_time == 12.0
         assert ugp._attr_elapsed_time_last_updated == 1000.0
 
+    def test_position_comes_from_member_that_played_longest(self) -> None:
+        """A member that came back into the stream does not pull the group's position back."""
+        ugp = self._ugp_with_members((2.9, 2000.0), (14.1, 2000.0))
+
+        with patch.object(ugp, "update_state"):
+            ugp._set_attributes()
+
+        assert ugp._attr_elapsed_time == 14.1
+        assert ugp._attr_elapsed_time_last_updated == 2000.0
+
+    def test_position_compares_members_as_of_now(self) -> None:
+        """A member that anchored the stream at 0 long ago is further than a recent report."""
+        ugp = self._ugp_with_members((3.0, 2000.0), (0.0, 1000.0))
+
+        with patch.object(ugp, "update_state"):
+            ugp._set_attributes()
+
+        assert ugp._attr_elapsed_time == 0.0
+        assert ugp._attr_elapsed_time_last_updated == 1000.0
+
     @staticmethod
-    def _ugp_with_member(
-        elapsed_time: float | None, last_updated: float | None
-    ) -> UniversalGroupPlayer:
-        """Create a playing UGP holding a stale anchor, with a member reporting a position."""
+    def _ugp_with_members(*positions: tuple[float | None, float | None]) -> UniversalGroupPlayer:
+        """
+        Create a playing UGP holding a stale anchor, with playing members reporting positions.
+
+        :param positions: The elapsed time and its timestamp each member reports, in order.
+        """
         mass = _make_mock_mass()
         ugp = _make_ugp(mass)
         ugp.stream = MagicMock()
@@ -745,12 +1187,18 @@ class TestMemberPositionPropagation:
         ugp._attr_playback_state = PlaybackState.PLAYING
         ugp._attr_elapsed_time = 12.0
         ugp._attr_elapsed_time_last_updated = 1000.0
-        member = _make_member(
-            mass, "m1", playback_state=PlaybackState.PLAYING, active_group=GROUP_PLAYER_ID
-        )
-        member.state.elapsed_time = elapsed_time
-        member.state.elapsed_time_last_updated = last_updated
-        _group_members_of(mass, member)
+        members = []
+        for index, (elapsed_time, last_updated) in enumerate(positions, start=1):
+            member = _make_member(
+                mass,
+                f"m{index}",
+                playback_state=PlaybackState.PLAYING,
+                active_group=GROUP_PLAYER_ID,
+            )
+            member.state.elapsed_time = elapsed_time
+            member.state.elapsed_time_last_updated = last_updated
+            members.append(member)
+        _group_members_of(mass, *members)
         return ugp
 
 
@@ -1037,7 +1485,11 @@ class TestMemberCodec:
         _set_playback_quality(member, PlaybackQuality.LOSSLESS_UNCOMPRESSED)
         ugp.stream = MagicMock(done=False, session_id="session-1")
         # the member plays this start through another protocol, set to the compressed level
-        linked_protocol = MagicMock(output_codec=ContentType.MP3)
+        linked_protocol = MagicMock(output_codec=ContentType.MP3, playable_formats=[])
+        linked_protocol.deliveries_for = partial(PlayerProtocol.deliveries_for, linked_protocol)
+        linked_protocol.deliverable_codec = partial(
+            PlayerProtocol.deliverable_codec, linked_protocol
+        )
 
         url = ugp.get_shared_stream_url(ugp._member_media(member), linked_protocol)
 
@@ -1047,6 +1499,29 @@ class TestMemberCodec:
         assert ugp.get_shared_stream_url(ugp._member_media(member), own_protocol) == (
             f"http://test/ugp/{GROUP_PROTOCOL_ID}.wav?player_id=m1"
         )
+
+    def test_a_protocol_that_takes_its_codec_only_as_hls_gets_the_stream_uncompressed(
+        self,
+    ) -> None:
+        """The stream of the group is one response without a length, which HLS is not."""
+        mass = _make_mock_mass()
+        ugp = _make_ugp(mass)
+        member = _make_member(mass, "m1")
+        _set_playback_quality(member, PlaybackQuality.LOSSLESS_COMPRESSED)
+        ugp.stream = MagicMock(done=False, session_id="session-1")
+        protocol = member.resolve_output_protocol()
+        assert protocol is not None
+        playable = [
+            PlayableFormat(ContentType.WAV, (44100,), (16,)),
+            PlayableFormat(ContentType.FLAC, (44100,), (16,), (Delivery.HLS,)),
+        ]
+
+        with patch.object(
+            type(protocol), "playable_formats", new_callable=PropertyMock, return_value=playable
+        ):
+            url = ugp.get_shared_stream_url(ugp._member_media(member), protocol)
+
+        assert url == f"http://test/ugp/{GROUP_PROTOCOL_ID}.wav?player_id=m1"
 
     def test_a_protocol_in_a_codec_the_group_does_not_serve_gets_mp3(self) -> None:
         """A codec without a route of the group, such as ALAC, keeps the url that asks MP3."""
@@ -1082,6 +1557,181 @@ class TestMemberCodec:
         )
 
 
+class TestSharedStreamPlays:
+    """A member that lost the stream of the group asks whether the group still plays it."""
+
+    @staticmethod
+    def _playing_group() -> tuple[UniversalGroupPlayer, PlayerMedia]:
+        """Return a group that plays its stream, and the media it handed its member m1."""
+        mass = _make_mock_mass()
+        ugp = _make_ugp(mass, dynamic=True, members=["m1"])
+        member = _make_member(mass, "m1")
+        ugp._attr_group_members = ["m1"]
+        ugp.stream = MagicMock(done=False, session_id="session-1", stop=AsyncMock())
+        return ugp, ugp._member_media(member)
+
+    def test_the_stream_plays_while_the_group_plays_it_with_the_member(self) -> None:
+        """The member is still in the group, which plays the stream of the media."""
+        ugp, media = self._playing_group()
+
+        assert ugp.plays_shared_stream(media) is True
+
+    async def test_the_stream_does_not_play_once_the_group_stopped(self) -> None:
+        """A stopped group has no stream for its members any more."""
+        ugp, media = self._playing_group()
+
+        with patch.object(ugp, "update_state"):
+            await ugp.stop()
+
+        assert ugp.plays_shared_stream(media) is False
+
+    def test_the_stream_does_not_play_once_it_ended(self) -> None:
+        """A stream that ended by itself, at the end of the queue, is over for the member too."""
+        ugp, media = self._playing_group()
+        cast("MagicMock", ugp.stream).done = True
+
+        assert ugp.plays_shared_stream(media) is False
+
+    async def test_the_stream_does_not_play_for_a_member_that_was_removed(self) -> None:
+        """The group plays on without the member it was handed to."""
+        ugp, media = self._playing_group()
+
+        with patch.object(ugp, "update_state"):
+            await ugp.set_members(player_ids_to_remove=["m1"])
+
+        assert ugp.plays_shared_stream(media) is False
+        assert ugp.stream is not None
+
+    def test_the_stream_does_not_play_once_the_group_plays_another(self) -> None:
+        """The group started anew: its members are handed the media of the new stream."""
+        ugp, media = self._playing_group()
+        cast("MagicMock", ugp.stream).session_id = "session-2"
+
+        assert ugp.plays_shared_stream(media) is False
+
+    def test_other_media_is_no_stream_the_group_plays(self) -> None:
+        """Media that is not the stream of this group is not played by it."""
+        ugp, media = self._playing_group()
+
+        assert ugp.plays_shared_stream(replace(media, uri="track://x")) is False
+        other_group = media.uri.replace(f"/ugp/{GROUP_PROTOCOL_ID}.", "/ugp/ugp_other.")
+        assert ugp.plays_shared_stream(replace(media, uri=other_group)) is False
+
+
+class TestTakenOverMember:
+    """A member that another app took over is let go, and the group plays on without it."""
+
+    @staticmethod
+    def _playing_group(
+        *states: PlaybackState,
+    ) -> tuple[MagicMock, UniversalGroupPlayer, list[Player]]:
+        """
+        Return a group that plays its stream to the members m1, m2, ..., as they play it.
+
+        :param states: The playback state of each member.
+        """
+        mass = _make_mock_mass()
+        # the members of the group, as its player publishes them
+        mass.players.iter_group_members = partial(PlayerController.iter_group_members, mass.players)
+        member_ids = [f"m{index}" for index in range(1, len(states) + 1)]
+        ugp = _make_ugp(mass, members=member_ids)
+        ugp._attr_static_group_members = member_ids.copy()
+        ugp._attr_group_members = member_ids.copy()
+        members = [
+            _make_member(mass, member_id, playback_state=state, active_group=GROUP_PLAYER_ID)
+            for member_id, state in zip(member_ids, states, strict=True)
+        ]
+        ugp.stream = MagicMock(done=False, session_id="session-1", stop=AsyncMock())
+        ugp._attr_playback_state = PlaybackState.PLAYING
+        ugp.update_state()
+        return mass, ugp, members
+
+    async def test_the_group_plays_on_without_the_member(self) -> None:
+        """The member is free at once, and nothing is sent to it, also not by the group's stop."""
+        mass, ugp, (taken_over, other) = self._playing_group(
+            PlaybackState.PLAYING, PlaybackState.PLAYING
+        )
+        media = ugp._member_media(taken_over)
+        taken_over.set_active_mass_source(GROUP_PLAYER_ID)
+
+        ugp.leave_shared_stream(media)
+
+        assert ugp.player is not None
+        assert ugp.player.group_members == ["m2"]
+        # the member no longer shows the group as what it plays
+        assert taken_over._active_mass_source is None
+        assert ugp._stream_members() == [other]
+        assert ugp.plays_shared_stream(media) is False
+        assert ugp._attr_playback_state == PlaybackState.PLAYING
+        assert ugp._idle_grace_task is None
+        # the players controller refreshes a member its group player no longer publishes
+        taken_over.refresh_state()
+        assert taken_over.active_group is None
+        mass.players._handle_cmd_stop.assert_not_called()
+        mass.players._handle_play_media.assert_not_called()
+
+        await ugp.stop()
+
+        mass.players._handle_cmd_stop.assert_awaited_once_with("m2")
+
+    async def test_the_group_is_idle_once_its_only_playing_member_was_taken_over(self) -> None:
+        """The group no longer plays by the member, and ends its stream after the idle grace."""
+        _, ugp, (taken_over, _) = self._playing_group(PlaybackState.PLAYING, PlaybackState.IDLE)
+
+        ugp.leave_shared_stream(ugp._member_media(taken_over))
+
+        assert ugp._attr_playback_state == PlaybackState.IDLE
+        assert ugp._idle_grace_task is not None
+        ugp._cancel_idle_grace_timer()
+
+    @pytest.mark.parametrize("media_of", ["older_session", "other_group", "stopped_group"])
+    async def test_media_of_another_stream_changes_nothing(self, media_of: str) -> None:
+        """
+        The member is let go only for the stream the group plays now.
+
+        :param media_of: What the media the member names belongs to.
+        """
+        _, ugp, (taken_over, _) = self._playing_group(PlaybackState.PLAYING, PlaybackState.IDLE)
+        media = ugp._member_media(taken_over)
+        if media_of == "older_session":
+            media = replace(media, queue_session_id="session-0")
+        elif media_of == "other_group":
+            media = replace(
+                media, uri=media.uri.replace(f"/ugp/{GROUP_PROTOCOL_ID}.", "/ugp/ugp_other.")
+            )
+        else:
+            await ugp.stop()
+        state_before = ugp._attr_playback_state
+
+        ugp.leave_shared_stream(media)
+
+        assert ugp._attr_group_members == ["m1", "m2"]
+        assert ugp._attr_playback_state == state_before
+        assert ugp._idle_grace_task is None
+
+    async def test_the_next_play_takes_the_member_back(self) -> None:
+        """The next play stops what the member plays meanwhile, and hands it the stream again."""
+        mass, ugp, (taken_over, _) = self._playing_group(
+            PlaybackState.PLAYING, PlaybackState.PLAYING
+        )
+        ugp.leave_shared_stream(ugp._member_media(taken_over))
+        # what took the member over still plays on it
+        taken_over.state.playback_state = PlaybackState.PLAYING
+        taken_over.state.active_group = None
+        taken_over.state.active_source = "other_app"
+
+        await ugp.play_media(
+            PlayerMedia(uri="track://x", media_type=MediaType.TRACK, source_id="src")
+        )
+
+        assert ugp._attr_group_members == ["m1", "m2"]
+        mass.players._handle_cmd_stop.assert_awaited_once_with("m1")
+        assert {call.args[0] for call in mass.players._handle_play_media.await_args_list} == {
+            "m1",
+            "m2",
+        }
+
+
 class TestMemberStream:
     """The stream a member fetches is processed for the protocol that renders it."""
 
@@ -1094,8 +1744,8 @@ class TestMemberStream:
         ugp = _make_ugp(mass, members=["m1"])
         member = _make_member(mass, "m1")
         protocol = member.resolve_output_protocol()
-        assert protocol is not None
-        protocol._attr_supported_sample_rates = [(48000, 24)]
+        assert isinstance(protocol, MockProtocol)
+        protocol.declared_sample_rates = [(48000, 24)]
 
         output_format, headers = await _serve_member(
             mass, ugp, f"/ugp/{GROUP_PROTOCOL_ID}.{codec.value}?player_id=m1"
@@ -1125,6 +1775,50 @@ class TestMemberStream:
         assert output_format.content_type == ContentType.FLAC
         assert (output_format.sample_rate, output_format.bit_depth) == (44100, 16)
         assert headers["Content-Type"] == get_mime_type("flac")
+
+    @pytest.mark.parametrize(
+        ("codec", "head_start"),
+        [(ContentType.WAV, 1.0), (ContentType.FLAC, 1.0), (ContentType.MP3, 0)],
+        ids=lambda value: getattr(value, "value", str(value)),
+    )
+    async def test_a_member_that_asks_for_a_head_start_gets_it(
+        self, codec: ContentType, head_start: float
+    ) -> None:
+        """A protocol that gives up on a stream without audio ahead gets silence first."""
+        mass = _make_mock_mass()
+        ugp = _make_ugp(mass, members=["m1"])
+        member = _make_member(mass, "m1")
+        protocol = member.resolve_output_protocol()
+        assert protocol is not None
+        stream_kwargs: dict[str, Any] = {}
+
+        with patch.object(
+            type(protocol),
+            "live_stream_head_start",
+            lambda _self, codec: 1.0 if codec.is_lossless() else 0,
+        ):
+            await _serve_member(
+                mass,
+                ugp,
+                f"/ugp/{GROUP_PROTOCOL_ID}.{codec.value}?player_id=m1",
+                stream_kwargs,
+            )
+
+        assert stream_kwargs["head_start_s"] == head_start
+
+    @pytest.mark.parametrize("query", ["?player_id=m1", ""], ids=["member", "unknown"])
+    async def test_a_member_that_asks_for_no_head_start_gets_the_stream_as_it_comes(
+        self, query: str
+    ) -> None:
+        """Every other member gets no silence ahead of the stream of the group."""
+        mass = _make_mock_mass()
+        ugp = _make_ugp(mass, members=["m1"])
+        _make_member(mass, "m1")
+        stream_kwargs: dict[str, Any] = {}
+
+        await _serve_member(mass, ugp, f"/ugp/{GROUP_PROTOCOL_ID}.wav{query}", stream_kwargs)
+
+        assert stream_kwargs["head_start_s"] == 0
 
     async def test_a_pre_split_member_gets_the_output_of_its_audio_protocol(self) -> None:
         """A member whose player id is that of its own protocol, playing over AirPlay."""

@@ -96,7 +96,7 @@ class LrclibProvider(MetadataProvider):
         artist_name = track.artists[0].name
         album_name = track.album.name if track.album else ""
 
-        duration = track.duration or 0
+        duration = round(track.duration or 0)
 
         if not duration:
             self.logger.info("Skipping lyrics lookup for %s: No duration information", track.name)

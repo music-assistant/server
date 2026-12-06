@@ -26,6 +26,10 @@ APP_QUIT_DELAY = 10.0
 # moves to another track, before that is taken as the end of its playback.
 APP_TRACK_CHANGE_TIME = 5.0
 
+# Seconds the computed start of a track within a flow stream may differ from the start the
+# receiver was told before it is told again.
+SECTION_START_TOLERANCE = 3.0
+
 # keepalive media the cast receiver plays while showing a dashboard
 DASHBOARD_KEEPALIVE_SUFFIXES = ("/dashboard-keepalive.mp4", "/keepalive.png")
 
@@ -38,7 +42,8 @@ MULTICHANNEL_RECHECK_INTERVAL = 600
 # default to disabled, so Sendspin over Cast is opt-in per device.
 SENDSPIN_CAST_EXPERIMENTAL_NOTE = "sendspin_cast_experimental"
 
-# Marker on a Cast player whose receiver reported it cannot run the Sendspin client.
+# Marker on a Cast player whose receiver cannot run the Sendspin client: it reported so,
+# or refused or never answered the launch of the Sendspin Cast App.
 # Kept on the Cast player rather than on the bridge, which is removed for good once set.
 CONF_SENDSPIN_UNSUPPORTED = "sendspin_unsupported"
 

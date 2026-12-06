@@ -14,18 +14,22 @@ from music_assistant_models.queue_item import QueueItem
 from music_assistant_models.streamdetails import StreamDetails
 
 from music_assistant.controllers.streams import file_stream
+from music_assistant.controllers.streams.audio_buffer import AudioBuffer
+from music_assistant.controllers.streams.constants import ALLOWANCE_RATE
+from music_assistant.controllers.streams.controller import StreamsController
 from music_assistant.controllers.streams.file_stream import (
     HEAD_SIZE,
-    FileKey,
+    PRECISE_LENGTH_MARGIN,
     FileStream,
-    FileStreams,
     declared_frames,
+    fits_in_file,
     mp3_frame_at,
     mp3_frame_count,
     mp3_frame_offset,
     mp3_silent_frame,
     parse_range,
 )
+from music_assistant.controllers.streams.kept_streams import KeptStreamKey, KeptStreams
 from music_assistant.helpers.ffmpeg import get_ffmpeg_args
 
 FILE_SIZE = 1000
@@ -63,12 +67,12 @@ def _file(
 
 
 def _queue_item(
-    duration: int, seek_position: int = 0, buffer: MagicMock | None = None
+    duration: float, seek_position: int = 0, buffer: MagicMock | None = None
 ) -> QueueItem:
     """
     Build a queue item with resolved stream details.
 
-    :param duration: The duration of the item, in whole seconds as a provider gives it.
+    :param duration: The duration of the item as a provider gives it.
     :param seek_position: The position the item starts at.
     :param buffer: The buffer that holds the decoded audio of the item, if any.
     """
@@ -92,7 +96,7 @@ def _buffer(
     *,
     eof: bool = True,
     has_error: bool = False,
-    source_duration: int | None = None,
+    source_duration: float | None = None,
 ) -> MagicMock:
     """
     Build a buffer that holds decoded audio from the start of a track.
@@ -764,7 +768,7 @@ def test_new_audio_never_leaves_faster_than_the_allowance(
     first_request = clock.now
 
     def allowance() -> float:
-        return HEAD_START + file_stream.ALLOWANCE_RATE * (clock.now - first_request)
+        return HEAD_START + ALLOWANCE_RATE * (clock.now - first_request)
 
     for turn in range(200):
         furthest = max(player.got for player in players)
@@ -869,7 +873,7 @@ def test_a_decoded_track_declares_its_exact_length() -> None:
 def test_a_track_that_is_not_decoded_yet_declares_a_second_more_than_its_duration(
     buffer: MagicMock | None,
 ) -> None:
-    """Durations are whole seconds, so a second is added rather than music cut off."""
+    """A duration in whole seconds gets a second added rather than music cut off."""
     queue_item = _queue_item(duration=60, buffer=buffer)
 
     assert declared_frames(queue_item, 48000) == 61 * 48000
@@ -913,6 +917,75 @@ def test_a_track_declares_the_duration_of_its_stream_details_when_that_is_longer
     assert declared_frames(queue_item, 44100) == seconds * 44100
 
 
+@pytest.mark.parametrize(
+    ("duration", "source_duration"),
+    [(215, 215.48), (216, 215.6), (266.3, 387.67), (215.487, 215.48)],
+    ids=[
+        "item-in-whole-seconds",
+        "item-rounded-up",
+        "source-longer-than-the-item",
+        "item-with-milliseconds-of-its-own",
+    ],
+)
+def test_the_length_a_source_reports_is_declared_with_a_small_margin(
+    duration: float, source_duration: float
+) -> None:
+    """The length a source reports to a fraction of a second needs no second on top of it."""
+    buffer = _buffer(40.0, eof=False, source_duration=source_duration)
+    queue_item = _queue_item(duration=duration, buffer=buffer)
+
+    seconds = source_duration + PRECISE_LENGTH_MARGIN
+    assert declared_frames(queue_item, 44100) == round(seconds * 44100)
+
+
+@pytest.mark.parametrize(
+    ("duration", "source_duration", "seconds"),
+    [
+        (266, 262.3, 267),
+        (216, 215.2, 217),
+        (215, 5.02, 216),
+        (215.0, 215.0, 216),
+        (215.487, None, 216.487),
+        (215.487, 5.02, 216.487),
+    ],
+    ids=[
+        "item-lists-more-than-its-source-has",
+        "item-longer-than-rounding-explains",
+        "source-reports-its-first-fragment",
+        "fraction-of-zero",
+        "milliseconds-of-the-item-alone",
+        "milliseconds-of-the-item-and-a-first-fragment",
+    ],
+)
+def test_a_longer_listed_length_or_none_from_the_source_keeps_the_second(
+    duration: float, source_duration: float | None, seconds: float
+) -> None:
+    """Only the source knows the audio that plays, so no other length is declared so closely."""
+    buffer = _buffer(40.0, eof=False, source_duration=source_duration)
+    queue_item = _queue_item(duration=duration, buffer=buffer)
+
+    assert declared_frames(queue_item, 44100) == round(seconds * 44100)
+
+
+@pytest.mark.parametrize("seek_position", [0, 45], ids=["from-its-start", "from-a-position"])
+def test_the_length_a_provider_reports_for_its_stream_is_declared_with_a_small_margin(
+    seek_position: int,
+) -> None:
+    """A provider that is the source of its audio itself tells the length no header has."""
+    queue_item = _queue_item(duration=215, seek_position=seek_position)
+    streamdetails = queue_item.streamdetails
+    assert streamdetails is not None
+    controller = MagicMock()
+    # a stream that fills no buffer has nothing that takes the length
+    StreamsController.report_source_length(controller, streamdetails, 215.487)
+    assert declared_frames(queue_item, 44100) == (216 - seek_position) * 44100
+
+    streamdetails.buffer = AudioBuffer(PCM_FORMAT)
+    StreamsController.report_source_length(controller, streamdetails, 215.487)
+    seconds = 215.487 + PRECISE_LENGTH_MARGIN - seek_position
+    assert declared_frames(queue_item, 44100) == round(seconds * 44100)
+
+
 def test_a_track_from_a_position_declares_what_its_stream_details_have_left_of_it() -> None:
     """The duration in the stream details is that of the whole item, wherever the file starts."""
     queue_item = _queue_item(duration=266, seek_position=300)
@@ -939,12 +1012,16 @@ def test_a_track_that_starts_at_a_position_declares_what_is_left_of_it() -> None
     longer = _buffer(20.0, eof=False, source_duration=387)
     queue_item = _queue_item(duration=266, seek_position=300, buffer=longer)
     assert declared_frames(queue_item, 44100) == 88 * 44100
+    # the length a source reports leaves its fraction and the margin on top of it
+    reported = _buffer(20.0, eof=False, source_duration=60.4)
+    precise = _queue_item(duration=60, seek_position=45, buffer=reported)
+    assert declared_frames(precise, 44100) == round((15.4 + PRECISE_LENGTH_MARGIN) * 44100)
 
 
 def test_a_player_keeps_three_files_at_most() -> None:
     """A new file takes the place of the oldest one of its player."""
-    files = FileStreams()
-    keys = [FileKey("s1", "q1", f"item{index}", 0) for index in range(4)]
+    files = KeptStreams()
+    keys = [KeptStreamKey("s1", "q1", f"item{index}", 0) for index in range(4)]
     for key in keys[:3]:
         files.add("player1", key, _file())
     files.add("player2", keys[0], _file())
@@ -958,8 +1035,8 @@ def test_a_player_keeps_three_files_at_most() -> None:
 
 def test_a_file_that_a_player_reads_keeps_its_place() -> None:
     """The track that plays is not the one that makes room, however old its file is."""
-    files = FileStreams()
-    keys = [FileKey("s1", "q1", f"item{index}", 0) for index in range(4)]
+    files = KeptStreams()
+    keys = [KeptStreamKey("s1", "q1", f"item{index}", 0) for index in range(4)]
     playing = _file()
     playing.add_reader(MagicMock(remote=PLAYER_ADDRESS), 0)
     files.add("player1", keys[0], playing)
@@ -975,24 +1052,24 @@ def test_a_file_that_a_player_reads_keeps_its_place() -> None:
 
 def test_a_file_is_one_track_of_one_playback_from_one_position() -> None:
     """Another session, track or start position is another file."""
-    files = FileStreams()
-    key = FileKey("s1", "q1", "item1", 0)
+    files = KeptStreams()
+    key = KeptStreamKey("s1", "q1", "item1", 0)
     file = _file()
     files.add("player1", key, file)
 
     assert files.get("player1", key) is file
     assert files.get("player1", key._replace(session_id="s2")) is None
-    assert files.get("player1", key._replace(queue_item_id="item2")) is None
+    assert files.get("player1", key._replace(item_id="item2")) is None
     assert files.get("player1", key._replace(start_position=30)) is None
     assert files.get("player2", key) is None
 
 
 def test_a_queue_that_stops_releases_its_files() -> None:
     """The files of a queue go with their session, those of another queue stay."""
-    files = FileStreams()
-    stopped = FileKey("s1", "q1", "item1", 0)
-    current = FileKey("s2", "q1", "item1", 30)
-    other_queue = FileKey("s3", "q2", "item9", 0)
+    files = KeptStreams()
+    stopped = KeptStreamKey("s1", "q1", "item1", 0)
+    current = KeptStreamKey("s2", "q1", "item1", 30)
+    other_queue = KeptStreamKey("s3", "q2", "item9", 0)
     for player_id, key in (("p1", stopped), ("p1", current), ("p2", other_queue)):
         files.add(player_id, key, _file())
 
@@ -1006,3 +1083,34 @@ def test_a_queue_that_stops_releases_its_files() -> None:
 
     assert files.get("p1", current) is None
     assert files.get("p2", other_queue) is not None
+
+
+@pytest.mark.parametrize(
+    ("output_format", "seconds", "fits"),
+    [
+        # 4 GiB of WAV is 6 hours and 45 minutes at 44.1 kHz in 16 bit
+        (AudioFormat(content_type=ContentType.WAV, sample_rate=44100, bit_depth=16), 24347, True),
+        (AudioFormat(content_type=ContentType.WAV, sample_rate=44100, bit_depth=16), 24348, False),
+        # and a little over 4 hours at 48 kHz in 24 bit
+        (AudioFormat(content_type=ContentType.WAV, sample_rate=48000, bit_depth=24), 14913, True),
+        (AudioFormat(content_type=ContentType.WAV, sample_rate=48000, bit_depth=24), 14914, False),
+        (AudioFormat(content_type=ContentType.MP3, sample_rate=44100, bit_depth=16), 200000, True),
+    ],
+)
+def test_a_wav_file_holds_what_its_header_can_count(
+    output_format: AudioFormat, seconds: int, fits: bool
+) -> None:
+    """A WAV file ends where the 32 bit sizes in its header do, an MP3 file has no such end."""
+    assert fits_in_file(seconds * output_format.sample_rate, output_format) is fits
+
+
+def test_the_largest_wav_file_has_a_header_that_holds_its_size() -> None:
+    """The size check and the header agree on the last frame that fits."""
+    output_format = AudioFormat(content_type=ContentType.WAV, sample_rate=44100, bit_depth=16)
+    frames = file_stream.WAV_MAX_DATA_SIZE // 4
+
+    assert fits_in_file(frames, output_format)
+    assert not fits_in_file(frames + 1, output_format)
+    header = FileStream(output_format, output_format, frames, 60).head(range(44))
+    assert struct.unpack("<L", header[4:8])[0] == 36 + frames * 4 <= 0xFFFFFFFF
+    assert struct.unpack("<L", header[40:44])[0] == frames * 4

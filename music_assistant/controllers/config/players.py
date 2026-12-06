@@ -6,6 +6,7 @@ import asyncio
 import logging
 import time
 from copy import deepcopy
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Literal, cast, overload
 
 from music_assistant_models.auth import Scope
@@ -39,8 +40,6 @@ from music_assistant.constants import (
     CONF_ENTRY_AUTO_PLAY,
     CONF_ENTRY_CROSSFADE_DIFFERENT_SAMPLE_RATES,
     CONF_ENTRY_ENABLE_ICY_METADATA,
-    CONF_ENTRY_FLOW_MODE,
-    CONF_ENTRY_FLOW_MODE_SAMPLE_RATE,
     CONF_ENTRY_IDLE_POWER_OFF,
     CONF_ENTRY_MAX_VOLUME,
     CONF_ENTRY_MIN_VOLUME,
@@ -57,6 +56,7 @@ from music_assistant.constants import (
     CONF_ICON,
     CONF_LIVE_SOURCE_PLAYBACK_QUALITY,
     CONF_MUTE_CONTROL,
+    CONF_PLAYBACK_METHOD,
     CONF_PLAYBACK_QUALITY,
     CONF_PLAYER_PROTOCOLS,
     CONF_PLAYERS,
@@ -78,6 +78,7 @@ from music_assistant.constants import (
     NON_HTTP_PROVIDERS,
     PLAYER_CONTROL_PROTOCOL,
     SAME_AS_PLAYBACK_QUALITY,
+    PlaybackMethod,
     PlaybackQuality,
 )
 from music_assistant.controllers.config.constants import (
@@ -115,6 +116,7 @@ LEADING_PROTOCOL_ENTRY_KEYS = (
     CONF_PLAYBACK_QUALITY,
     CONF_RADIO_PLAYBACK_QUALITY,
     CONF_LIVE_SOURCE_PLAYBACK_QUALITY,
+    CONF_PLAYBACK_METHOD,
 )
 
 
@@ -1287,12 +1289,12 @@ class PlayerConfigMixin:
         :param player: the protocol object
         """
         default_entries: list[ConfigEntry]
-        is_dedicated_group_player = (
-            player.type == PlayerType.GROUP
-            and not player.protocol_id.startswith((UGP_PREFIX, SGP_PREFIX))
+        # a universal or sync group plays through its members, which carry the audio settings
+        plays_through_members = player.type == PlayerType.GROUP and player.protocol_id.startswith(
+            (UGP_PREFIX, SGP_PREFIX)
         )
         is_http_based_player_protocol = player.provider.domain not in NON_HTTP_PROVIDERS
-        if player.type == PlayerType.GROUP and not is_dedicated_group_player:
+        if plays_through_members:
             # no audio related entries for universal group players or sync group players
             default_entries = []
         elif PlayerFeature.PLAY_MEDIA not in player.supported_features:
@@ -1307,6 +1309,7 @@ class PlayerConfigMixin:
                 default_entries.append(CONF_ENTRY_OUTPUT_CHANNELS)
             if player.playback_quality_codecs:
                 default_entries.append(create_playback_quality_config_entry(player))
+            default_entries.append(_create_playback_method_config_entry(player))
             if is_http_based_player_protocol:
                 # for http based players we can add the http streaming related entries
                 live_source_codecs = player.live_source_codecs
@@ -1322,17 +1325,10 @@ class PlayerConfigMixin:
                 # only inject the sample-rates config when the player can't declare its rates itself
                 if not player.declares_supported_sample_rates:
                     default_entries.append(CONF_ENTRY_SAMPLE_RATES)
-                # add flow mode entry for http-based players that do not already enforce it
-                if not player.requires_flow_mode:
-                    default_entries.append(CONF_ENTRY_FLOW_MODE)
-                    default_entries.append(CONF_ENTRY_FLOW_MODE_SAMPLE_RATE)
-                else:
-                    # Flow mode is enforced for this player. Clear depends_on so the
-                    # UI doesn't visually disable sample rate when entry is omitted.
-                    forced_sample_rate_entry = deepcopy(CONF_ENTRY_FLOW_MODE_SAMPLE_RATE)
-                    forced_sample_rate_entry.depends_on = None
-                    default_entries.append(forced_sample_rate_entry)
-        if PlayerFeature.GAPLESS_PLAYBACK in player.supported_features:
+        if (
+            PlayerFeature.GAPLESS_PLAYBACK in player.supported_features
+            and not plays_through_members
+        ):
             default_entries.append(CONF_ENTRY_CROSSFADE_DIFFERENT_SAMPLE_RATES)
         # request player specific entries
         player_entries = await player.get_config_entries()
@@ -1365,8 +1361,27 @@ class PlayerConfigMixin:
         )
         icon_entry.default_value = player.default_icon
         icon_entry.value = self.get_player_value(player.player_id, CONF_ICON)
+        # add entry to hide player in UI
+        hide_in_ui_entry = ConfigEntry(
+            key=CONF_HIDE_IN_UI,
+            type=ConfigEntryType.BOOLEAN,
+            default_value=player.hidden_by_default,
+            category="generic",
+            advanced=False,
+        )
+        # add entry to expose player to HA
+        expose_to_ha_entry = ConfigEntry(
+            key=CONF_EXPOSE_PLAYER_TO_HA,
+            type=ConfigEntryType.BOOLEAN,
+            category="generic",
+            advanced=False,
+            default_value=player.expose_to_ha_by_default,
+        )
+        # announcements and player controls do not apply to a player that renders no audio
+        if player.type not in PLAYBACK_TARGET_TYPES:
+            return [hide_in_ui_entry, expose_to_ha_entry, icon_entry]
 
-        # some base entries for all player types
+        # some base entries for all player types that render audio
         # note that these may NOT be playback/audio related
         entries += [
             CONF_ENTRY_TTS_PRE_ANNOUNCE,
@@ -1382,22 +1397,8 @@ class PlayerConfigMixin:
             ),
             # add player control entries
             *self._create_player_control_config_entries(player),
-            # add entry to hide player in UI
-            ConfigEntry(
-                key=CONF_HIDE_IN_UI,
-                type=ConfigEntryType.BOOLEAN,
-                default_value=player.hidden_by_default,
-                category="generic",
-                advanced=False,
-            ),
-            # add entry to expose player to HA
-            ConfigEntry(
-                key=CONF_EXPOSE_PLAYER_TO_HA,
-                type=ConfigEntryType.BOOLEAN,
-                category="generic",
-                advanced=False,
-                default_value=player.expose_to_ha_by_default,
-            ),
+            hide_in_ui_entry,
+            expose_to_ha_entry,
         ]
         # group-player config entries
         if player.type == PlayerType.GROUP:
@@ -1409,7 +1410,10 @@ class PlayerConfigMixin:
         entries += [
             icon_entry,
             # add default entries for announce feature
-            CONF_ENTRY_ANNOUNCE_VOLUME_STRATEGY,
+            replace(
+                CONF_ENTRY_ANNOUNCE_VOLUME_STRATEGY,
+                default_value=self.mass.players.get_default_announcement_volume_strategy(player),
+            ),
             CONF_ENTRY_ANNOUNCE_VOLUME,
             CONF_ENTRY_ANNOUNCE_VOLUME_MIN,
             CONF_ENTRY_ANNOUNCE_VOLUME_MAX,
@@ -2054,5 +2058,25 @@ def _create_radio_quality_config_entry(player: PlayerProtocol) -> ConfigEntry:
         default_value=FOLLOW_THE_STATION,
         category="protocol_generic",
         advanced=True,
+        requires_reload=True,
+    )
+
+
+def _create_playback_method_config_entry(player: PlayerProtocol) -> ConfigEntry:
+    """
+    Return the playback method entry of a protocol, listing the methods it cannot do as disabled.
+
+    :param player: The protocol object.
+    """
+    methods = player.playback_methods
+    return ConfigEntry(
+        key=CONF_PLAYBACK_METHOD,
+        type=ConfigEntryType.STRING,
+        options=[
+            ConfigValueOption(method.value, disabled=method not in methods)
+            for method in PlaybackMethod
+        ],
+        default_value=player.default_playback_method.value,
+        category="protocol_generic",
         requires_reload=True,
     )

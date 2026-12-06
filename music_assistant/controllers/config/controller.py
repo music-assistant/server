@@ -24,6 +24,7 @@ from music_assistant.constants import (
     CONF_ONBOARD_DONE,
     CONF_SENDSPIN_ONE_OUTPUT_MIGRATED,
     CONF_SERVER_ID,
+    CONF_SMART_FADES_BELOW_RECOMMENDED_MIGRATED,
     ENCRYPT_SUFFIX,
 )
 from music_assistant.controllers.config.constants import DEFAULT_SAVE_DELAY
@@ -341,6 +342,8 @@ class ConfigController(
         self._data[CONF_AIRPLAY_SYNC_ADJUST_SIGN_MIGRATED] = True
         # and one Sendspin output per player, with what a Cast bridge leaves off marked
         self._data[CONF_SENDSPIN_ONE_OUTPUT_MIGRATED] = True
+        # and only sets Smart Fades up automatically on its recommended hardware
+        self._data[CONF_SMART_FADES_BELOW_RECOMMENDED_MIGRATED] = True
 
     async def _backup_before_player_split(self, loaded_filename: str) -> None:
         """

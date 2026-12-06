@@ -282,24 +282,6 @@ class AppleMusicMediaManager:
                 tracks = await self._fetch_station_tracks(fresh_id)
         return filter_tracks(tracks)
 
-    @use_cache(cache_checksum=PARSED_ITEM_CACHE_CHECKSUM)
-    async def _get_regular_playlist(
-        self,
-        prov_playlist_id: str,
-        is_favourite: bool | None = None,
-        can_edit_hint: bool | None = None,
-        library_id_override: str | None = None,
-    ) -> Playlist:
-        """Fetch and cache details for a playlist."""
-        response = await self.api.get_data(self._playlist_endpoint(prov_playlist_id))
-        return parse_playlist(
-            self.provider,
-            response["data"][0],
-            is_favourite,
-            can_edit_hint=can_edit_hint,
-            library_id_override=library_id_override,
-        )
-
     @use_cache(cache_checksum=PARSED_ITEM_CACHE_CHECKSUM, allow_expired_cache=True)
     async def get_album_tracks(self, prov_album_id: str) -> list[Track]:
         """Get all album tracks for given album id."""
@@ -328,6 +310,54 @@ class AppleMusicMediaManager:
         """Get all playlist tracks for given playlist id."""
         last_modified = await self._get_playlist_last_modified(prov_playlist_id)
         return await self._get_playlist_tracks_cached(prov_playlist_id, page, last_modified)
+
+    @use_cache(3600 * 24 * 7, cache_checksum=PARSED_ITEM_CACHE_CHECKSUM, allow_expired_cache=True)
+    async def get_artist_albums(self, prov_artist_id: str) -> list[Album]:
+        """Get a list of albums for the given artist."""
+        endpoint = f"catalog/{self.provider.storefront}/artists/{prov_artist_id}/albums"
+        albums: list[Album] = []
+        try:
+            async for album in self.api.iter_all_items(endpoint):
+                if not album["id"]:
+                    continue
+                parsed = parse_album(self.provider, album)
+                if parsed:
+                    albums.append(cast("Album", parsed))
+                if len(albums) >= ARTIST_ALBUMS_LIMIT:
+                    break
+        except MediaNotFoundError:
+            self.logger.info("No albums found for artist %s", prov_artist_id)
+            return []
+        return albums
+
+    @use_cache(3600 * 24 * 7, cache_checksum=PARSED_ITEM_CACHE_CHECKSUM, allow_expired_cache=True)
+    async def get_artist_toptracks(self, prov_artist_id: str) -> list[Track]:
+        """Get a list of 10 most popular tracks for the given artist."""
+        endpoint = f"catalog/{self.provider.storefront}/artists/{prov_artist_id}/view/top-songs"
+        try:
+            response = await self.api.get_data(endpoint)
+        except MediaNotFoundError:
+            self.logger.info("No top tracks found for artist %s", prov_artist_id)
+            return []
+        return [parse_track(self.provider, track) for track in response["data"] if track["id"]]
+
+    @use_cache(cache_checksum=PARSED_ITEM_CACHE_CHECKSUM)
+    async def _get_regular_playlist(
+        self,
+        prov_playlist_id: str,
+        is_favourite: bool | None = None,
+        can_edit_hint: bool | None = None,
+        library_id_override: str | None = None,
+    ) -> Playlist:
+        """Fetch and cache details for a playlist."""
+        response = await self.api.get_data(self._playlist_endpoint(prov_playlist_id))
+        return parse_playlist(
+            self.provider,
+            response["data"][0],
+            is_favourite,
+            can_edit_hint=can_edit_hint,
+            library_id_override=library_id_override,
+        )
 
     # the change marker is part of the cache key, so an unchanged playlist is served from
     # cache for a week and a changed one refetches at once
@@ -372,36 +402,6 @@ class AppleMusicMediaManager:
             )
             return []
         return [parse_track(self.provider, t) for t in tracks if t and t.get("id")]
-
-    @use_cache(3600 * 24 * 7, cache_checksum=PARSED_ITEM_CACHE_CHECKSUM, allow_expired_cache=True)
-    async def get_artist_albums(self, prov_artist_id: str) -> list[Album]:
-        """Get a list of albums for the given artist."""
-        endpoint = f"catalog/{self.provider.storefront}/artists/{prov_artist_id}/albums"
-        albums: list[Album] = []
-        try:
-            async for album in self.api.iter_all_items(endpoint):
-                if not album["id"]:
-                    continue
-                parsed = parse_album(self.provider, album)
-                if parsed:
-                    albums.append(cast("Album", parsed))
-                if len(albums) >= ARTIST_ALBUMS_LIMIT:
-                    break
-        except MediaNotFoundError:
-            self.logger.info("No albums found for artist %s", prov_artist_id)
-            return []
-        return albums
-
-    @use_cache(3600 * 24 * 7, cache_checksum=PARSED_ITEM_CACHE_CHECKSUM, allow_expired_cache=True)
-    async def get_artist_toptracks(self, prov_artist_id: str) -> list[Track]:
-        """Get a list of 10 most popular tracks for the given artist."""
-        endpoint = f"catalog/{self.provider.storefront}/artists/{prov_artist_id}/view/top-songs"
-        try:
-            response = await self.api.get_data(endpoint)
-        except MediaNotFoundError:
-            self.logger.info("No top tracks found for artist %s", prov_artist_id)
-            return []
-        return [parse_track(self.provider, track) for track in response["data"] if track["id"]]
 
     # a forced refresh reads every page fresh, so the marker lookup stays cached rather than
     # costing one request per page

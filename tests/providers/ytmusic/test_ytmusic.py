@@ -17,6 +17,7 @@ from ytmusicapi.exceptions import YTMusicServerError
 
 from music_assistant.constants import CONF_USERNAME
 from music_assistant.models.music_provider import MusicProvider
+from music_assistant.models.troubleshoot import TroubleshootProblem
 from music_assistant.providers.ytmusic import (
     CONF_COOKIE,
     CONF_PO_TOKEN_SERVER_URL,
@@ -424,6 +425,12 @@ def test_parse_album_with_null_artists(provider: YoutubeMusicProvider) -> None:
     album = provider._parse_album({"title": "Test", "artists": None}, "MPREb_test")
     assert album.name == "Test"
     assert not album.artists
+
+
+def test_parse_album_year_is_int(provider: YoutubeMusicProvider) -> None:
+    """The year YouTube Music reports as a string is stored as an int."""
+    album = provider._parse_album({"title": "Test", "year": "2023"}, "MPREb_test")
+    assert album.year == 2023
 
 
 def test_parse_thumbnails_skips_zero_height(provider: YoutubeMusicProvider) -> None:
@@ -1152,6 +1159,34 @@ async def test_stream_profile_sets_youtube_extractor_args(
     ]
 
 
+@pytest.mark.parametrize(
+    ("profile", "yt_user", "problems"),
+    [
+        ("stable", None, []),
+        (
+            "fast",
+            None,
+            [TroubleshootProblem("tracks_do_not_start", settings={CONF_STREAM_PROFILE: "stable"})],
+        ),
+        # a brand account resolves streams the stable way whatever the profile says
+        ("fast", "test-brand-user", []),
+    ],
+)
+async def test_troubleshoot_problems_offer_the_stable_profile(
+    provider: YoutubeMusicProvider,
+    profile: str,
+    yt_user: str | None,
+    problems: list[TroubleshootProblem],
+) -> None:
+    """Tracks that do not start are offered the stable profile while the fast one applies."""
+    provider._yt_user = yt_user
+    cast("MagicMock", provider.config.get_value).side_effect = lambda key: (
+        profile if key == CONF_STREAM_PROFILE else "GLOBAL"
+    )
+
+    assert await provider.get_troubleshoot_problems() == problems
+
+
 def _tracking() -> dict[str, Any]:
     """Return the playback tracking addresses YouTube hands out for a video."""
     return {
@@ -1393,6 +1428,28 @@ async def test_get_resume_position_from_progress(
         result = await provider.get_resume_position("pod1|v1", MediaType.PODCAST_EPISODE)
 
     assert result == expected
+
+
+@pytest.mark.parametrize(
+    ("duration", "position_ms"), [(3600, 3_600_000), (3600.0, 3_600_000), (256.013, 256_013)]
+)
+async def test_get_resume_position_of_a_finished_episode_is_whole_milliseconds(
+    provider: YoutubeMusicProvider, duration: float, position_ms: int
+) -> None:
+    """The end of a finished episode is its duration in milliseconds, fraction included."""
+    with (
+        patch.object(
+            provider, "get_track", AsyncMock(return_value=SimpleNamespace(duration=duration))
+        ),
+        patch(
+            "music_assistant.providers.ytmusic.get_podcast_episode",
+            AsyncMock(return_value={"progressPercentage": 100}),
+        ),
+    ):
+        result = await provider.get_resume_position("pod1|v1", MediaType.PODCAST_EPISODE)
+
+    assert result == (True, position_ms, None)
+    assert type(result[1]) is int
 
 
 @pytest.mark.parametrize(

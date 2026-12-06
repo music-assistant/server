@@ -259,80 +259,6 @@ class ITunesPodcastsProvider(MusicProvider):
             ),
         )
 
-    @use_cache(3600 * 24 * 7)  # Cache for 7 days
-    async def _search_podcasts(self, search_query: str, limit: int) -> list[PodcastSearchResult]:
-        country = str(self.config.get_value(CONF_LOCALE))
-        explicit = "Yes" if bool(self.config.get_value(CONF_EXPLICIT)) else "No"
-        params: dict[str, str | int] = {
-            "media": "podcast",
-            "entity": "podcast",
-            "country": country,
-            "attribute": "titleTerm",
-            "explicit": explicit,
-            "limit": limit,
-            "term": search_query,
-        }
-        url = "https://itunes.apple.com/search?"
-        return await self._perform_search(url, params) or []
-
-    @throttle_with_retries
-    async def _perform_search(
-        self, url: str, params: dict[str, str | int]
-    ) -> list[PodcastSearchResult] | None:
-        """Run an iTunes search/lookup request, None on failure (so it is not cached)."""
-        async with self.mass.http_session.get(url, params=params) as response:
-            if response.status != 200:
-                self.logger.debug("iTunes request failed with status %s", response.status)
-                return None
-            json_response = await response.read()
-        if not json_response:
-            return None
-        return ITunesSearchResults.from_json(json_response).results
-
-    def _get_podcast_list(self, results: list[PodcastSearchResult]) -> list[Podcast]:
-        podcast_list: list[Podcast] = []
-        for result in results:
-            if result.feed_url is None or result.track_name is None:
-                self.logger.info(
-                    "The podcast '%s' does not have a feed url. Please see the docs for more info.",
-                    result.track_name,
-                )
-                continue
-            details = json.dumps(
-                MappingDetails(itunes_id=result.collection_id, genre_ids=result.genre_ids).to_dict()
-            )
-            self._search_result_details[result.feed_url] = details
-            podcast = Podcast(
-                name=result.track_name,
-                item_id=result.feed_url,
-                publisher=result.artist_name,
-                provider=self.instance_id,
-                provider_mappings={
-                    ProviderMapping(
-                        item_id=result.feed_url,
-                        provider_domain=self.domain,
-                        provider_instance=self.instance_id,
-                        details=details,
-                    )
-                },
-            )
-            image_list = []
-            for artwork_url in [
-                result.artwork_url_600,
-                result.artwork_url_100,
-                result.artwork_url_60,
-                result.artwork_url_30,
-            ]:
-                if artwork_url is not None:
-                    image_list.append(
-                        MediaItemImage(
-                            type=ImageType.THUMB, path=artwork_url, provider=self.instance_id
-                        )
-                    )
-            podcast.metadata.images = UniqueList(image_list)
-            podcast_list.append(podcast)
-        return podcast_list
-
     async def get_library_podcasts(self) -> AsyncGenerator[Podcast]:
         """
         Get library podcasts.
@@ -456,12 +382,6 @@ class ITunesPodcastsProvider(MusicProvider):
                 return mass_episode
         raise MediaNotFoundError("Episode not found")
 
-    async def _get_episode_stream_url(self, podcast_id: str, guid_or_stream_url: str) -> str | None:
-        parsed_podcast = await self._cache_get_podcast(podcast_id)
-        return find_episode_stream_url(
-            parsed_feed=parsed_podcast, guid_or_stream_url=guid_or_stream_url
-        )
-
     async def get_stream_details(self, item_id: str, media_type: MediaType) -> StreamDetails:
         """Get streamdetails for item."""
         podcast_id, guid_or_stream_url = item_id.split(" ", 1)
@@ -479,6 +399,86 @@ class ITunesPodcastsProvider(MusicProvider):
             path=stream_url,
             can_seek=True,
             allow_seek=True,
+        )
+
+    @use_cache(3600 * 24 * 7)  # Cache for 7 days
+    async def _search_podcasts(self, search_query: str, limit: int) -> list[PodcastSearchResult]:
+        country = str(self.config.get_value(CONF_LOCALE))
+        explicit = "Yes" if bool(self.config.get_value(CONF_EXPLICIT)) else "No"
+        params: dict[str, str | int] = {
+            "media": "podcast",
+            "entity": "podcast",
+            "country": country,
+            "attribute": "titleTerm",
+            "explicit": explicit,
+            "limit": limit,
+            "term": search_query,
+        }
+        url = "https://itunes.apple.com/search?"
+        return await self._perform_search(url, params) or []
+
+    @throttle_with_retries
+    async def _perform_search(
+        self, url: str, params: dict[str, str | int]
+    ) -> list[PodcastSearchResult] | None:
+        """Run an iTunes search/lookup request, None on failure (so it is not cached)."""
+        async with self.mass.http_session.get(url, params=params) as response:
+            if response.status != 200:
+                self.logger.debug("iTunes request failed with status %s", response.status)
+                return None
+            json_response = await response.read()
+        if not json_response:
+            return None
+        return ITunesSearchResults.from_json(json_response).results
+
+    def _get_podcast_list(self, results: list[PodcastSearchResult]) -> list[Podcast]:
+        podcast_list: list[Podcast] = []
+        for result in results:
+            if result.feed_url is None or result.track_name is None:
+                self.logger.info(
+                    "The podcast '%s' does not have a feed url. Please see the docs for more info.",
+                    result.track_name,
+                )
+                continue
+            details = json.dumps(
+                MappingDetails(itunes_id=result.collection_id, genre_ids=result.genre_ids).to_dict()
+            )
+            self._search_result_details[result.feed_url] = details
+            podcast = Podcast(
+                name=result.track_name,
+                item_id=result.feed_url,
+                publisher=result.artist_name,
+                provider=self.instance_id,
+                provider_mappings={
+                    ProviderMapping(
+                        item_id=result.feed_url,
+                        provider_domain=self.domain,
+                        provider_instance=self.instance_id,
+                        details=details,
+                    )
+                },
+            )
+            image_list = []
+            for artwork_url in [
+                result.artwork_url_600,
+                result.artwork_url_100,
+                result.artwork_url_60,
+                result.artwork_url_30,
+            ]:
+                if artwork_url is not None:
+                    image_list.append(
+                        MediaItemImage(
+                            type=ImageType.THUMB, path=artwork_url, provider=self.instance_id
+                        )
+                    )
+            podcast.metadata.images = UniqueList(image_list)
+            podcast_list.append(podcast)
+        return podcast_list
+
+    async def _get_episode_stream_url(self, podcast_id: str, guid_or_stream_url: str) -> str | None:
+        parsed_podcast = await self._cache_get_podcast(podcast_id)
+        return find_episode_stream_url(
+            parsed_feed=parsed_podcast, guid_or_stream_url=guid_or_stream_url
         )
 
     async def _cache_get_podcast(self, prov_podcast_id: str) -> dict[str, Any]:

@@ -38,7 +38,7 @@ from music_assistant.helpers.datetime import utc
 LOGGER = logging.getLogger(f"{MASS_LOGGER_NAME}.throttle_retry")
 
 # the keys of the rate limit messages, see rate_limit_translation
-_RATE_LIMIT_TRANSLATION_KEYS = frozenset(
+RATE_LIMIT_TRANSLATION_KEYS = frozenset(
     {RateLimited.translation_key, "rate_limited_minutes", "rate_limited_hours"}
 )
 
@@ -158,7 +158,7 @@ def is_rate_limit_error(error: BaseException) -> bool:
     # the limit over as its translation key alone
     return isinstance(error, RateLimited) or (
         isinstance(error, MusicAssistantError)
-        and error.translation_key in _RATE_LIMIT_TRANSLATION_KEYS
+        and error.translation_key in RATE_LIMIT_TRANSLATION_KEYS
     )
 
 
@@ -458,7 +458,7 @@ def throttle_with_retries[ProviderT: _Throttleable, **P, R](
                 self.logger.debug("%s skipped during a rate limit cooldown: %s", func.__name__, e)
                 raise _give_up(e, e.backoff_time) from e
         msg = f"Retries exhausted, failed after {attempts} attempts"
-        if isinstance(last_error, RateLimited):
+        if last_error is not None and is_rate_limit_error(last_error):
             # still rate limited on the last attempt, so the user gets the rate limit message
             raise RetriesExhausted(
                 msg,

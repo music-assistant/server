@@ -1,0 +1,53 @@
+"""Constants of the provider proxy client."""
+
+from __future__ import annotations
+
+from typing import Final
+
+from aiohttp import ClientTimeout
+
+from music_assistant.constants import CONF_CORE
+
+DOMAIN: Final = "provider_proxy"
+
+# the address of the hosted provider proxy; empty keeps the proxy switched off
+PROXY_BASE_URL: Final = ""
+# a developer's own proxy, which also switches the proxy on
+PROXY_URL_ENV: Final = "MASS_PROVIDER_PROXY_URL"
+
+# where this install's proxy identity is stored, next to the controller's config values
+IDENTITY_CONFIG_KEY: Final = f"{CONF_CORE}/{DOMAIN}/identity"
+REGISTRATION_TASK_ID: Final = "provider_proxy_register"
+
+# set on every answer that comes from the provider; of the proxy's own answers only its 502
+# and 503 carry it
+X_CACHE: Final = "X-Cache"
+# in the body of the proxy's own 503, which did not ask the provider and asks to try again
+NOT_SERVED_MARKER: Final = b"Not served; retry"
+
+# the proxy gives up on a provider after 10 seconds
+PROXY_TIMEOUT: Final = ClientTimeout(total=15, connect=5)
+# a token is renewed when less than this many seconds of it are left
+TOKEN_RENEW_MARGIN: Final = 60
+# lifetime of a signed request for a token, the proxy accepts at most 300 seconds
+ASSERTION_LIFETIME: Final = 60
+# how long token requests pause after the proxy refused one without saying how long
+TOKEN_REFUSED_WAIT: Final = 900
+# the wait when the proxy asks to wait without saying how long
+DEFAULT_RETRY_AFTER: Final = 60
+
+# the first registration waits a random part of this, so a release does not register every
+# install at once
+REGISTRATION_SPREAD: Final = 600
+# a failed registration is tried again after this, plus a random part of the spread below
+REGISTRATION_RETRY: Final = 3600
+REGISTRATION_RETRY_SPREAD: Final = 1800
+
+# how long a provider the proxy does not serve goes directly before it is tried again
+NOT_SERVED_WAIT: Final = 3600
+
+# a circuit breaker opens after this many failures in a row and stays open for the pause,
+# which doubles with each failed try up to the maximum
+BREAKER_THRESHOLD: Final = 3
+BREAKER_PAUSE: Final = 60
+BREAKER_MAX_PAUSE: Final = 900

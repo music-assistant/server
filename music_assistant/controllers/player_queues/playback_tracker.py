@@ -41,6 +41,7 @@ from music_assistant.constants import (
     ATTR_ANNOUNCEMENT_IN_PROGRESS,
     PLAYBACK_REPORT_INTERVAL_SECONDS,
     VERBOSE_LOG_LEVEL,
+    PlaybackMethod,
 )
 from music_assistant.controllers.music.favorites import without_disliked_tracks
 from music_assistant.controllers.player_queues.base import _PlayerQueuesBase
@@ -49,6 +50,7 @@ from music_assistant.controllers.player_queues.constants import (
     FLOW_STARTED_OVER_POSITION,
     PLAYED_TO_END_MARGIN,
     SLEEP_TIMER_NATURAL_END_MARGIN,
+    TRACK_BY_TRACK_ADVANCE_DELAY,
 )
 from music_assistant.controllers.player_queues.helpers import (
     CompareState,
@@ -58,6 +60,7 @@ from music_assistant.controllers.player_queues.helpers import (
     origin_for,
     played_from_album,
 )
+from music_assistant.controllers.streams.inband_titles import apply_heard_inband_title
 from music_assistant.controllers.webserver.helpers.auth_middleware import (
     set_current_user,
     set_impersonated_user,
@@ -304,6 +307,14 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
             queue.current_item
             and (streamdetails := queue.current_item.streamdetails)
             and streamdetails.stream_metadata_update_callback
+            and apply_heard_inband_title(streamdetails, queue.corrected_elapsed_time)
+        ):
+            # the listener reached a new song, the provider shows it now
+            streamdetails.stream_metadata_last_updated = None
+        if (
+            queue.current_item
+            and (streamdetails := queue.current_item.streamdetails)
+            and streamdetails.stream_metadata_update_callback
             and (
                 streamdetails.stream_metadata_last_updated is None
                 or (
@@ -457,6 +468,9 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
 
     def _get_flow_position(self, queue: PlayerQueue, player: Player) -> tuple[int | None, float]:
         """Return the queue index and elapsed time the player's flow stream position maps to."""
+        if self._queue_data[queue.queue_id].session_id is None:
+            # without a session the queue has no flow stream a report could be a position in
+            return queue.current_index, queue.elapsed_time
         current_index, elapsed_time = self._get_flow_queue_stream_index(queue, player)
         if self._flow_started_over(queue, player, current_index):
             return queue.current_index, queue.elapsed_time
@@ -817,7 +831,8 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
         """
         Start the next item after a while when the player stopped at the end of the one it played.
 
-        Only for a player whose protocol asks for it, see `end_of_item_advance_delay`.
+        For a player that plays track by track, and for one that plays from its own queue when
+        its protocol asks for it (see `end_of_item_advance_delay`).
 
         :param queue: The queue whose player went idle while a next item is pending.
         :param prev_state: The state of the queue while its player still played.
@@ -892,8 +907,9 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
         """
         Return the seconds the player of a queue gets to play on by itself after an item ended.
 
-        None when the queue leaves its player alone: its protocol does not ask for it, or the
-        player does not play the queue by itself right now.
+        None when the queue leaves its player alone: the player moves on without the queue (see
+        `end_of_item_advance_delay` and `requests_next_item`), or does not play the queue by
+        itself right now.
 
         :param queue: The queue.
         """
@@ -906,10 +922,16 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
             # a member of a group plays the queue of that group
             or player.synced_to is not None
             or player.active_group is not None
-            or (protocol := player.resolve_output_protocol()) is None
+            # a group whose leader plays its stream moves on with the protocol of that leader
+            or (protocol := self.get_playback_protocol(queue.queue_id)) is None
+            or protocol.requests_next_item
         ):
             return None
-        return protocol.end_of_item_advance_delay
+        if protocol.playback_method is PlaybackMethod.TRACK_BY_TRACK:
+            return TRACK_BY_TRACK_ADVANCE_DELAY
+        if protocol.playback_method is PlaybackMethod.PLAYER_QUEUE:
+            return protocol.end_of_item_advance_delay
+        return None
 
     def _handle_sleep_timer(
         self, queue: PlayerQueue, prev_state: CompareState, new_state: CompareState
@@ -1058,9 +1080,9 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
         self._apply_probed_duration(item_to_report)
 
         if item_to_report.streamdetails and item_to_report.streamdetails.duration:
-            duration = int(item_to_report.streamdetails.duration)
+            duration = item_to_report.streamdetails.duration
         else:
-            duration = int(item_to_report.duration or 3 * 3600)
+            duration = item_to_report.duration or 3 * 3600
 
         # a short item can end before a position past the floor below was ever reported. It played
         # to its end when no load started a session since it was served and the queue moved on itself

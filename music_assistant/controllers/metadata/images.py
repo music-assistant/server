@@ -48,6 +48,7 @@ from music_assistant.helpers.images import (
     get_image_data,
     get_image_thumb,
     invalidate_cached_image,
+    is_svg_data,
     validate_custom_image,
 )
 from music_assistant.helpers.security import is_safe_path
@@ -142,6 +143,23 @@ class ImageProxyMixin:
         else:
             self.mass.loop.call_soon_threadsafe(self.mass.create_task, coro)
         return image_id
+
+    def get_image_proxy_id(self, provider: str, path: str) -> str | None:
+        """
+        Return the imageproxy id for an image the server can serve right now, or None.
+
+        Use this as the IMAGE_PROXY_ID_RESOLVER for outbound serialization, so a client
+        gets no `proxy_id` for a local image whose provider is not loaded or not available.
+        URLs and data URIs always get an id.
+
+        Safe to call from any thread.
+
+        :param provider: Provider id that owns / can resolve the image.
+        :param path: Image path or URL as the provider knows it.
+        """
+        if not path.startswith(("http", "data:image")) and self.mass.get_provider(provider) is None:
+            return None
+        return self.compute_image_id(provider, path)
 
     async def resolve_image_id(self, image_id: str) -> tuple[str, str] | None:
         """
@@ -454,7 +472,10 @@ class ImageProxyMixin:
         :param flatten_transparency: Composite alpha onto white and keep JPEG when True.
         """
         if image_format == "svg":
-            return await get_image_data(self.mass, path, provider), "svg"
+            image_data = await get_image_data(self.mass, path, provider)
+            if not is_svg_data(image_data):
+                raise FileNotFoundError(f"Image is not an SVG: {path}")
+            return image_data, "svg"
         thumbnail_bytes = await get_image_thumb(
             self.mass,
             path,

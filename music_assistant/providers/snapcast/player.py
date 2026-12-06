@@ -11,9 +11,9 @@ from music_assistant_models.errors import MusicAssistantError
 from music_assistant_models.player import DeviceInfo, PlayerMedia
 from propcache import under_cached_property as cached_property
 
-from music_assistant.constants import PlaybackQuality
+from music_assistant.constants import PlaybackMethod, PlaybackQuality
 from music_assistant.helpers.util import is_valid_mac_address
-from music_assistant.models.player_protocol import PlayerProtocol
+from music_assistant.models.player_protocol import PlayableFormat, PlayerProtocol
 from music_assistant.providers.snapcast.constants import (
     SNAPCLIENT_LIVENESS_POLL_INTERVAL,
     SNAPCLIENT_STALE_THRESHOLD,
@@ -74,10 +74,6 @@ class SnapCastPlayer(PlayerProtocol):
         self.snap_client = snap_client
         super().__init__(provider, protocol_id)
 
-        # Snapcast stream format is fixed for a provider instance (from advanced settings)
-        stream_format = provider.stream_audio_format
-        self._attr_supported_sample_rates = [(stream_format.sample_rate, stream_format.bit_depth)]
-
         self._snap_ma_stream: SnapcastMAStream | None = None
         self._announcement_clip_playing = False
 
@@ -95,32 +91,39 @@ class SnapCastPlayer(PlayerProtocol):
         return cast("SnapCastProvider", self.provider)
 
     @property
-    def requires_flow_mode(self) -> bool:
-        """Return if the player requires flow mode."""
-        return True
-
-    @property
     def can_hand_over_session(self) -> bool:
         """Return True: the Snapcast group plays on for its members when its leader leaves."""
         return True
 
     @property
-    def playback_quality_codecs(self) -> dict[PlaybackQuality, ContentType]:
+    def playable_formats(self) -> list[PlayableFormat]:
         """
-        Return the playback quality level of the codec of the built-in Snapserver.
+        Return the codec of the built-in Snapserver, in the format of the stream it is sent.
 
         The codec is a setting of the Snapcast provider. With an external Snapserver, Music
-        Assistant does not know it, so there are no levels.
+        Assistant does not know it, so there are no playback quality levels.
         """
-        codec = SNAPSERVER_CODEC_CONTENT_TYPES.get(self.snap_provider.transport_codec or "")
-        if codec is None:
-            return {}
-        return {PlaybackQuality.from_codec(codec): codec}
+        codec = SNAPSERVER_CODEC_CONTENT_TYPES.get(
+            self.snap_provider.transport_codec or "", ContentType.UNKNOWN
+        )
+        # the stream format is fixed for a provider instance (from advanced settings)
+        stream_format = self.snap_provider.stream_audio_format
+        return [PlayableFormat(codec, (stream_format.sample_rate,), (stream_format.bit_depth,))]
+
+    @property
+    def declares_supported_sample_rates(self) -> bool:
+        """Return True: the player plays the format of the stream."""
+        return True
 
     @property
     def default_playback_quality(self) -> PlaybackQuality:
         """Return the playback quality level of the codec of the built-in Snapserver."""
         return next(iter(self.playback_quality_codecs), super().default_playback_quality)
+
+    @property
+    def playback_methods(self) -> set[PlaybackMethod]:
+        """Return the playback methods, without track by track: the audio is one stream."""
+        return super().playback_methods - {PlaybackMethod.TRACK_BY_TRACK}
 
     @property
     def synced_to(self) -> str | None:
@@ -197,6 +200,49 @@ class SnapCastPlayer(PlayerProtocol):
             return PlaybackState.IDLE
 
         return PlaybackState.PLAYING
+
+    @property
+    def active_snap_ma_stream(self) -> SnapcastMAStream | None:
+        """Return the MA stream source of the active group."""
+        grp = self.snap_client.group
+        if grp is None or grp.stream is None:
+            return None
+
+        if grp.stream == "default":
+            return None
+
+        return self.snap_provider.get_snap_ma_stream(grp.stream)
+
+    @property
+    def snap_group_name(self) -> str:
+        """Return the name of the active group."""
+        snap_group = self.snap_client.group
+        if snap_group is None:
+            return ""
+        return snap_group.name
+
+    @property
+    def current_media(self) -> PlayerMedia | None:
+        """Return the current media being played by the player."""
+        if snap_ma_stream := self.active_snap_ma_stream:
+            return snap_ma_stream.media
+        return None
+
+    @property
+    def active_source(self) -> str | None:
+        """Return the (id of) the active source of the player."""
+        grp = self.snap_client.group
+        if grp is None or grp.stream is None:
+            return None
+
+        if grp.stream == "default":
+            return None
+
+        if ma_stream := self.snap_provider.get_snap_ma_stream(grp.stream):
+            return ma_stream.source_id
+
+        # external snapcast stream
+        return grp.stream or None
 
     def setup(self) -> None:
         """Set up player."""
@@ -500,13 +546,13 @@ class SnapCastPlayer(PlayerProtocol):
         """Remove the client from the snapserver when it is deleted."""
         await self.snap_provider.remove_client(self.protocol_id)
 
-    def _handle_player_update(self, snap_client: SnapclientProto) -> None:
-        """Forward snap_client updates."""
-        self.poke_player_update()
-
     def poke_player_update(self) -> None:
         """Signal that a player state update should be processed."""
         self._poke_evt.set()
+
+    def _handle_player_update(self, snap_client: SnapclientProto) -> None:
+        """Forward snap_client updates."""
+        self.poke_player_update()
 
     async def _player_update_worker(self) -> None:
         """Aggregate and process player state update requests."""
@@ -636,49 +682,6 @@ class SnapCastPlayer(PlayerProtocol):
 
         # finally notify state update once
         return True
-
-    @property
-    def active_snap_ma_stream(self) -> SnapcastMAStream | None:
-        """Return the MA stream source of the active group."""
-        grp = self.snap_client.group
-        if grp is None or grp.stream is None:
-            return None
-
-        if grp.stream == "default":
-            return None
-
-        return self.snap_provider.get_snap_ma_stream(grp.stream)
-
-    @property
-    def snap_group_name(self) -> str:
-        """Return the name of the active group."""
-        snap_group = self.snap_client.group
-        if snap_group is None:
-            return ""
-        return snap_group.name
-
-    @property
-    def current_media(self) -> PlayerMedia | None:
-        """Return the current media being played by the player."""
-        if snap_ma_stream := self.active_snap_ma_stream:
-            return snap_ma_stream.media
-        return None
-
-    @property
-    def active_source(self) -> str | None:
-        """Return the (id of) the active source of the player."""
-        grp = self.snap_client.group
-        if grp is None or grp.stream is None:
-            return None
-
-        if grp.stream == "default":
-            return None
-
-        if ma_stream := self.snap_provider.get_snap_ma_stream(grp.stream):
-            return ma_stream.source_id
-
-        # external snapcast stream
-        return grp.stream or None
 
     def _is_alive(self) -> bool:
         """
