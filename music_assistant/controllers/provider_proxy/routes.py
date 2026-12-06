@@ -29,7 +29,10 @@ class Route:
     # the proxy's name for the provider, the first path segment after /v1/
     key: str
     # the hosts MA calls the provider at, with the port when it is not the default one
-    hosts: frozenset[str]
+    hosts: frozenset[str] = frozenset()
+    # domains whose subdomains MA calls the provider at, on the default port, for a provider
+    # whose host varies; the domain itself does not match
+    subdomains_of: frozenset[str] = frozenset()
     # the paths that go through the proxy; one without a trailing slash matches whole segments
     path_prefixes: tuple[str, ...]
     # the app's own key, which the proxy replaces by its own
@@ -92,6 +95,21 @@ ROUTES: Final[tuple[Route, ...]] = (
         shared_app_login_headers=frozenset({hdrs.AUTHORIZATION}),
         # the direct call carries the user's login, but spends the quota of MA's own app
         direct_spends_shared_key=True,
+    ),
+    Route(
+        key="radiobrowser",
+        # the mirror the radios library picks by DNS on each start, such as de1.api...
+        subdomains_of=frozenset({"api.radio-browser.info"}),
+        # the directory; the click counter (/json/url/) stays direct, as it counts each
+        # listener's address once a day
+        path_prefixes=(
+            "/json/countrycodes",
+            "/json/languages",
+            "/json/stations",
+            "/json/stats",
+            "/json/tags",
+        ),
+        direct_spends_shared_key=False,
     ),
 )
 
@@ -156,7 +174,7 @@ def match_route(routes: tuple[Route, ...], req: ClientRequest) -> Route | None:
         return None
     host = req.url.host_port_subcomponent
     for route in routes:
-        if host in route.hosts and _is_routable(route, req):
+        if _host_matches(route, host) and _is_routable(route, req):
             return route
     return None
 
@@ -185,6 +203,13 @@ def proxied_headers(headers: Mapping[str, str], token: str) -> dict[str, str]:
     """
     forwarded = {str(name): headers[name] for name in _FORWARDED_HEADERS if name in headers}
     return {**forwarded, hdrs.AUTHORIZATION: f"Bearer {token}"}
+
+
+def _host_matches(route: Route, host: str | None) -> bool:
+    """Return whether a host, with the port when it is not the default one, is the route's."""
+    if host is None:
+        return False
+    return host in route.hosts or any(host.endswith(f".{domain}") for domain in route.subdomains_of)
 
 
 def _is_routable(route: Route, req: ClientRequest) -> bool:

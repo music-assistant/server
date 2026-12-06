@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Final
 
 from music_assistant_models.enums import (
     ContentType,
@@ -37,6 +37,12 @@ SUPPORTED_FEATURES = {
     ProviderFeature.BROWSE,
 }
 
+# the library's default timeout of a request
+REQUEST_TIMEOUT: Final = 8
+# while the provider proxy is active, the timeout covers the proxy and the direct call that
+# follows when the proxy fails: the proxy's own 15 s, then the library's default
+PROXIED_REQUEST_TIMEOUT: Final = 23
+
 if TYPE_CHECKING:
     from music_assistant_models.config_entries import ConfigEntry, ProviderConfig
     from music_assistant_models.provider import ProviderManifest
@@ -66,7 +72,13 @@ class RadioBrowserProvider(MusicProvider):
 
     async def handle_async_init(self) -> None:
         """Handle async initialization of the provider."""
-        self.radios = RadioBrowser(session=self.mass.http_session, user_agent=MASS_USER_AGENT)
+        self.radios = RadioBrowser(
+            session=self.mass.http_session,
+            user_agent=MASS_USER_AGENT,
+            request_timeout=(
+                PROXIED_REQUEST_TIMEOUT if self.mass.provider_proxy.active else REQUEST_TIMEOUT
+            ),
+        )
         try:
             await self.radios.stats()
         except RadioBrowserError as err:
