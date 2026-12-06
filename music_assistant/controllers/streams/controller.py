@@ -1745,8 +1745,8 @@ class StreamsController(CoreController):
                     session,
                     prov,
                     stream_session_id,
-                    # deliberately the owner for both: providers store this id to stop
-                    # or re-target the player later, and the url's player can be an
+                    # deliberately the owner, not the url's player: providers store this id
+                    # to stop or re-target the player later, and the url's player can be an
                     # ephemeral protocol bridge whose id is invalid by then
                     player_id=source_player_id,
                     consumer_id=player.protocol_id,
