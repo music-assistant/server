@@ -4032,6 +4032,7 @@ async def test_public_state_redacts_answer_data_before_reveal() -> None:
         "audio_started_at",
         "ended_at",
         "fastest",
+        "result",
     }
     assert current_round["correct_suggestion_id"] == "correct_0"
     assert current_round["track_uri"] == "library://track/0"
@@ -4052,12 +4053,14 @@ async def test_stats_are_sent_once_revealed_and_awards_once_finished() -> None:
         await plugin.answer(player_ids["Alice"], "correct_0")
     answering = _broadcast_states(plugin)[-1]
     assert "fastest" not in answering["current_round"]
+    assert "result" not in answering["current_round"]
     with patch(clock, return_value=1004.0):
         await plugin.answer(player_ids["Bob"], "wrong_0_1")
 
     revealed = _broadcast_states(plugin)[-1]
     assert revealed["phase"] == MusicQuizPhase.REVEAL
     assert revealed["current_round"]["fastest"] == {"name": "Alice", "seconds": 2.5}
+    assert revealed["current_round"]["result"] == {"correct": 1, "total": 2}
     assert "awards" not in revealed
     assert all("stats" not in player for player in revealed["players"])
     assert "stats" not in (await plugin.get_player_state(player_ids["Alice"]))["you"]
@@ -4072,6 +4075,7 @@ async def test_stats_are_sent_once_revealed_and_awards_once_finished() -> None:
     finished = _broadcast_states(plugin)[-1]
     assert finished["phase"] == MusicQuizPhase.FINISHED
     assert finished["current_round"]["fastest"] == {"name": "Bob", "seconds": 3.0}
+    assert finished["current_round"]["result"] == {"correct": 1, "total": 2}
     alice_stats = {
         "rounds_played": 2,
         "rounds_correct": 1,
@@ -4085,9 +4089,35 @@ async def test_stats_are_sent_once_revealed_and_awards_once_finished() -> None:
     assert finished["awards"] == [
         {"kind": "fastest", "names": ["Alice"], "value": 2.5},
         {"kind": "most_correct", "names": ["Alice", "Bob"], "value": 1},
-        {"kind": "closest_call", "names": ["Bob"], "value": 27.0},
     ]
     assert (await plugin.get_player_state(player_ids["Alice"]))["you"]["stats"] == alice_stats
+
+
+@pytest.mark.asyncio
+async def test_round_fastest_and_result_stay_fixed_when_a_player_leaves_during_reveal() -> None:
+    """Keep the revealed round's fastest answer and result when a player expires afterwards."""
+    plugin = _create_plugin()
+    clock = "music_assistant.providers.music_quiz.time.time"
+    with patch(clock, return_value=1000.0):
+        player_ids = await _create_started_game(plugin)
+    with patch(clock, return_value=1002.5):
+        await plugin.answer(player_ids["Alice"], "correct_0")
+    with patch(clock, return_value=1004.0):
+        await plugin.answer(player_ids["Bob"], "wrong_0_1")
+    revealed = _broadcast_states(plugin)[-1]["current_round"]
+    game = plugin._game
+    assert game is not None
+    assert game.phase == MusicQuizPhase.REVEAL
+    game.players[player_ids["Alice"]].last_seen = 1000.0
+    game.players[player_ids["Bob"]].last_seen = 1004.0
+
+    with patch(clock, return_value=1000.0 + PLAYER_RECONNECT_GRACE_SECONDS + 1):
+        await plugin._expire_inactive_players()
+
+    assert player_ids["Alice"] not in game.players
+    current_round = _broadcast_states(plugin)[-1]["current_round"]
+    assert current_round["fastest"] == revealed["fastest"] == {"name": "Alice", "seconds": 2.5}
+    assert current_round["result"] == revealed["result"] == {"correct": 1, "total": 2}
 
 
 @pytest.mark.asyncio

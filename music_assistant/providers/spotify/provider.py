@@ -19,6 +19,7 @@ import aiohttp
 from music_assistant_models.config_entries import ConfigEntry, ConfigValueOption
 from music_assistant_models.enums import (
     ConfigEntryType,
+    ContentType,
     ExternalID,
     ImageType,
     MediaType,
@@ -39,6 +40,7 @@ from music_assistant_models.media_items import (
     Album,
     Artist,
     Audiobook,
+    AudioFormat,
     BrowseFolder,
     ItemMapping,
     MediaItemImage,
@@ -230,6 +232,7 @@ class SpotifyProvider(MusicProvider):
             self._clear_auth_info_global,
             rate_limit=1,
             period=2,
+            shared_app=True,
         )
         self._dev_session = self._create_session(
             "dev",
@@ -321,6 +324,21 @@ class SpotifyProvider(MusicProvider):
             # not the entry's default, if the key was never parsed into the config
             self.config.get_value(CONF_SPOTIFY_NORMALIZATION, True)
         )
+
+    @property
+    def catalog_audio_format(self) -> AudioFormat:
+        """Return the audio format the tracks and albums of this instance are listed at."""
+        quality = self.config.get_value(CONF_AUDIO_QUALITY) or AUDIO_QUALITY_LOSSLESS
+        if quality == AUDIO_QUALITY_LOSSLESS and self._soloist_configured:
+            # the bit depth Spotify serves is never reported, so lossless is not claimed as hi-res
+            return AudioFormat(
+                content_type=ContentType.FLAC,
+                codec_type=ContentType.FLAC,
+                sample_rate=44100,
+                bit_depth=16,
+                channels=2,
+            )
+        return AudioFormat(content_type=ContentType.OGG, bit_rate=320)
 
     def delivers_normalized_audio(self, streamdetails: StreamDetails) -> bool:
         """
@@ -1194,18 +1212,6 @@ class SpotifyProvider(MusicProvider):
             can_seek=True,
         )
 
-    async def hint_next_item(self, playing: StreamDetails, upcoming: StreamDetails) -> None:
-        """
-        Let the playback backend line up the item that follows the one being streamed.
-
-        :param playing: Stream details of the item being streamed.
-        :param upcoming: Stream details of the item that follows it.
-        """
-        # an audiobook's next chapter follows it, not the queue's next item
-        if MediaType.AUDIOBOOK in (playing.media_type, upcoming.media_type):
-            return
-        await self.backend.feed_next(playing.uri, _spotify_uri(upcoming))
-
     async def playing_elsewhere(self, alternative_available: bool) -> str | None:
         """
         Return the device outside Music Assistant this account plays on, unless it is taken over.
@@ -1213,9 +1219,9 @@ class SpotifyProvider(MusicProvider):
         :param alternative_available: Whether another source can still play the item.
         """
         backend = self._soloist_backend
-        # librespot never takes the account over, and while a run is up Music Assistant
+        # librespot never takes the account over, and while a queue plays Music Assistant
         # is the device the account plays on
-        if backend is None or backend.run_active:
+        if backend is None or backend.holds_account:
             return None
         if not alternative_available and not self._leaves_playback_elsewhere:
             return None
@@ -2256,6 +2262,7 @@ class SpotifyProvider(MusicProvider):
         rate_limit: int,
         period: float,
         has_fallback: bool = False,
+        shared_app: bool = False,
     ) -> SpotifySession:
         """
         Return a session of this instance on its stored throttler, created on first use.
@@ -2269,6 +2276,8 @@ class SpotifyProvider(MusicProvider):
         :param period: Length of the period in seconds.
         :param has_fallback: Whether another session serves user actions and playback while
             this one is rate limited.
+        :param shared_app: Whether the session speaks for Music Assistant's own Spotify app,
+            whose catalog requests the provider proxy may answer.
         """
         # entries of apps this instance spoke for before stay until the instance is removed:
         # a failed reconfiguration rolls the setup back to the previous app, limit included
@@ -2292,6 +2301,7 @@ class SpotifyProvider(MusicProvider):
             on_unauthorized,
             lambda: self._sp_user.get("country") if self._sp_user else None,
             has_fallback=has_fallback,
+            shared_app=shared_app,
         )
 
     def _stored_account(self) -> dict[str, Any] | None:

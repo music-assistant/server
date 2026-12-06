@@ -437,8 +437,8 @@ output.
 ## Configuration Storage
 
 Every player has a record under `players/{player_id}` (base keys, its name, and the values of the
-entries every player gets: controls, volume limits, announcement settings, icon, visibility,
-preferred output, plus what the player stores itself: legacy ids, last seen, device info, the defaults of its own
+entries every player gets: icon, visibility, preferred output, and for a player that renders audio
+also controls, volume limits and announcement settings, plus what the player stores itself: legacy ids, last seen, device info, the defaults of its own
 protocol (`protocol_defaults`), `session_only`, `created_at`). Every protocol has a record under `player_protocols/{protocol_id}`:
 its provider, the id of its player (the edge), its role, whether it is used as an output of its
 player (`enabled`), the values of the entries it declares, the audio settings of its output, what
@@ -727,7 +727,11 @@ and still waits for another one, holds that off.
   into what they play and set its level through the volume control of the player themselves.
   An announcement to a player plays on that player alone, also when it is a member of a group
   or leads others: played as media, it takes the player out of its group, or the members off the
-  leader, for the clip and puts them back afterwards. An announcement to a group player plays on all
+  leader, for the clip and puts them back afterwards. A group with fixed members keeps such a
+  player as its member and plays on without it when it can (`lets_out_for_announcement` on the
+  group: a sync group for a member that follows its leader, a universal group while another member
+  plays its stream); otherwise the group stops for the clip and plays again afterwards. An
+  announcement to a group player plays on all
   its members: it goes to each member when they can start it together, else the group plays it as
   media. Starting together comes first there: the members play it through protocols of one
   provider, the first one in the order the first member prefers that all of them can start it in

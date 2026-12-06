@@ -7,7 +7,7 @@ import inspect
 import logging
 import pathlib
 import weakref
-from collections.abc import AsyncGenerator, Iterator, Mapping
+from collections.abc import AsyncGenerator, Callable, Iterator, Mapping
 from functools import partial
 from types import CoroutineType, MethodType
 from typing import TYPE_CHECKING, Any
@@ -57,6 +57,7 @@ from music_assistant.models.player_state import (
 from music_assistant.providers.sendspin.provider import SendspinProvider
 
 if TYPE_CHECKING:
+    import pytest
     from music_assistant_models.config_entries import ProviderAccess
     from music_assistant_models.event import MassEvent
 
@@ -476,7 +477,7 @@ def record_lock_waits(players: PlayerController) -> list[str]:
 
 
 @contextlib.contextmanager
-def virtual_loop_clock() -> Iterator[None]:
+def virtual_loop_clock() -> Iterator[Callable[[float], None]]:
     """
     Run the running loop on a clock that moves only while the loop has nothing else to do.
 
@@ -484,6 +485,10 @@ def virtual_loop_clock() -> Iterator[None]:
     it jumps to the next timer. Sleeps, timers and timeouts then fire in the order they fall due,
     however fast or busy the machine is. For tests without thread or socket work, as the loop
     no longer waits for that.
+
+    Yields a function that moves the clock on by the given seconds. Called from a loop callback,
+    it stalls the loop as a blocking call does: the timers that fell due meanwhile fire after it,
+    in order.
     """
     loop = asyncio.get_running_loop()
     now = loop.time()
@@ -491,6 +496,10 @@ def virtual_loop_clock() -> Iterator[None]:
 
     def _time() -> float:
         return now
+
+    def _advance(seconds: float) -> None:
+        nonlocal now
+        now += seconds
 
     def _select(timeout: float | None = None) -> Any:
         nonlocal now
@@ -504,7 +513,33 @@ def virtual_loop_clock() -> Iterator[None]:
         patch.object(loop, "time", _time),
         patch.object(loop._selector, "select", _select),  # type: ignore[attr-defined]
     ):
-        yield
+        yield _advance
+
+
+def hold_loop_clock(monkeypatch: pytest.MonkeyPatch, until: Callable[[], bool]) -> None:
+    """
+    Hold the running loop's clock still until a condition is met, then let it run on from there.
+
+    For tests with socket or thread work, which `virtual_loop_clock` does not fit: a bound armed
+    while the clock is held only starts to run once the condition is met, however long the loop
+    stalls before that. No timer fires while the clock is held, the test's own included.
+
+    :param monkeypatch: Pytest monkeypatch fixture, which gives the loop its clock back after the
+        test.
+    :param until: Reports whether the condition is met; asked at every read of the clock.
+    """
+    loop = asyncio.get_running_loop()
+    real_time = loop.time
+    held_at = real_time()
+    held_for: float | None = None
+
+    def _time() -> float:
+        nonlocal held_for
+        if held_for is None and until():
+            held_for = real_time() - held_at
+        return held_at if held_for is None else real_time() - held_for
+
+    monkeypatch.setattr(loop, "time", _time)
 
 
 @contextlib.contextmanager

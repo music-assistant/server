@@ -28,11 +28,11 @@
       "label": "How should Music Assistant play Spotify audio?",
       "options": {
         "soloist": "Spotify Soloist (official)",
-        "librespot": "librespot (community)"
+        "librespot": "librespot (deprecated)"
       },
       "option_descriptions": {
         "soloist": "Spotify's official playback engine. It works with all Premium Spotify accounts but requires a personal API key and a few extra setup steps.",
-        "librespot": "Simpler to set up and quicker to start, but relies on reverse-engineered Spotify internals and primarily works for accounts created before December 2024."
+        "librespot": "Simpler to set up and quicker to start, but Spotify is phasing this engine out: it only works for accounts that already used it in the past year, and Spotify can refuse it at any time."
       }
     },
     "soloist_download_consent": {
@@ -172,8 +172,8 @@
     "playback_auth_failed": "Approving playback didn't work. Please try again.",
     "playback_account_mismatch": "Playback was approved with a different Spotify account than the one you signed in with. Use the same account for both, so your music library and the audio come from the same place.",
     "librespot_unavailable": "Music Assistant has no Spotify playback support for this system, so Spotify audio cannot be played here.",
-    "soloist_consent_required": "Spotify Soloist can only be used after you allow the download. Select Spotify Soloist again to review that step, or choose librespot (community) instead.",
-    "soloist_unsupported_platform": "Spotify Soloist is not available for this system. Choose librespot (community) instead.",
+    "soloist_consent_required": "Spotify Soloist can only be used after you allow the download. Select Spotify Soloist again to review that step, or choose librespot (deprecated) instead.",
+    "soloist_unsupported_platform": "Spotify Soloist is not available for this system. Choose librespot (deprecated) instead.",
     "soloist_api_key_invalid": "This does not look like a complete API key. Copy the entire key from the Spotify page and paste it again.",
     "soloist_pairing_not_completed": "Music Assistant Pairing wasn't selected in the Spotify app in time. Try again.",
     "soloist_pairing_failed": "Pairing with Spotify didn't work. Check that the API key is complete and try again.",

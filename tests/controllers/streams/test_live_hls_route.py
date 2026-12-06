@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-from types import MethodType
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -15,22 +14,22 @@ from music_assistant_models.player import PlayerMedia
 
 from music_assistant.controllers.streams.constants import PacingProfile
 from music_assistant.controllers.streams.controller import AudioSourceStream, StreamsController
-from music_assistant.controllers.streams.file_stream import FileKey, FileStreams
+from music_assistant.controllers.streams.kept_streams import KeptStreamKey, KeptStreams
 from music_assistant.controllers.streams.live_hls_stream import LiveHlsStream
 from music_assistant.helpers.ffmpeg import check_ffmpeg_version
 from music_assistant.models.media_capabilities import AudioSourceMixin, AudioSourceRefusedError
 from music_assistant.models.player_protocol import Delivery, PlayableFormat
 from music_assistant.providers.bluesound.player import BluesoundPlayer
-from tests.controllers.streams.test_file_stream_route import (
+from tests.controllers.streams.route_rig import (
     BASE_URL,
     ITEM_ID,
     PCM_16,
     PLAYER_ID,
     QUEUE_ID,
     SESSION_ID,
-    _Download,
-    _Rig,
-    _tone,
+    Download,
+    SingleItemRig,
+    make_tone,
 )
 from tests.controllers.streams.test_hls_route import FLAC_16, _bind_hls, _body, _decode
 from tests.models.test_player_offered_formats import EVERY_OPTION, _protocol
@@ -40,23 +39,12 @@ if TYPE_CHECKING:
 
 SOURCE_SESSION_ID = "source-session"
 SOURCE_PLAYER_ID = "line_in_player"
-# the controller methods a live HLS stream is served with, beside those of a VOD one
-_LIVE_METHODS = (
-    "serve_queue_flow_stream",
-    "serve_audio_source_stream",
-    "_serve_live_flow",
-    "_serve_live_source",
-    "_encode_live_flow",
-    "_encode_live_source",
-    "_follow_single_item_stream",
-    "_wrap_with_audio_source_lifecycle",
-)
 
 
 class _LiveRig:
     """A streams controller that serves the audio of a decoded buffer as live HLS streams."""
 
-    def __init__(self, rig: _Rig) -> None:
+    def __init__(self, rig: SingleItemRig) -> None:
         """
         Initialize the rig.
 
@@ -67,9 +55,7 @@ class _LiveRig:
         # the pacing every live encode was started with
         self.pacing: list[tuple[PacingProfile, float | None]] = []
         _bind_hls(rig.ctrl, rig.player)
-        for name in _LIVE_METHODS:
-            setattr(rig.ctrl, name, MethodType(getattr(StreamsController, name), rig.ctrl))
-        rig.ctrl._live_source_streams = FileStreams()
+        rig.ctrl._live_source_streams = KeptStreams()
         rig.ctrl.mass.player_queues.queue_data_or_none.return_value = rig.queue_data
         rig.ctrl.mass.player_queues.flow_stream_finished.return_value = False
         rig.queue_data.queue.overlay_enabled = False
@@ -97,7 +83,7 @@ class _LiveRig:
             + self.ctrl.audio.get_queue_flow_stream.call_count
         )
 
-    def live(self, key: FileKey) -> LiveHlsStream:
+    def live(self, key: KeptStreamKey) -> LiveHlsStream:
         """
         Return the live stream the player fetches under a key.
 
@@ -112,7 +98,7 @@ class _LiveRig:
         streams = [
             live
             for registry in (self.ctrl._live_hls_streams, self.ctrl._live_source_streams)
-            for files in registry._files.values()
+            for files in registry._streams.values()
             for live in files.values()
         ]
         self.ctrl.release_file_streams(QUEUE_ID, None)
@@ -143,7 +129,7 @@ def _part_request(route: str, part: str, method: str = "GET", **match_info: str)
     :param method: The method of the request.
     :param match_info: What the route makes of the url, beside its part.
     """
-    download = _Download()
+    download = Download()
     return make_mocked_request(
         method,
         f"/{route}/{part}",
@@ -216,7 +202,7 @@ async def _live_rig(seconds: float, duration: int) -> _LiveRig:
     :param seconds: Length of the audio of the track.
     :param duration: The duration of the track as its provider gives it.
     """
-    rig = _Rig(_tone(seconds), duration=duration, output_format=FLAC_16)
+    rig = SingleItemRig(make_tone(seconds), duration=duration, output_format=FLAC_16)
     await rig.decode()
     return _LiveRig(rig)
 
@@ -257,7 +243,11 @@ async def test_a_radio_station_goes_out_as_a_live_stream_with_a_window(
     )
 
     playlist = _body(await _fetch_item(rig, "index.m3u8")).decode()
-    await asyncio.sleep(0.5)
+    # a station does not wait for its player, so it is cut to its end without more requests
+    live = rig.live(KeptStreamKey(SESSION_ID, QUEUE_ID, ITEM_ID, 0))
+    async with asyncio.timeout(10):
+        while not live.ended:
+            await asyncio.sleep(0.02)
     playlist = _body(await _fetch_item(rig, "index.m3u8")).decode()
     audio = await _decode(await _played(rig, _fetch_item, 7))
 

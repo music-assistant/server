@@ -1728,3 +1728,115 @@ async def test_migration_drops_remotely_accessible_opensubsonic_images(
         }
         assert played[1] is None
         assert json.loads(played[2]) == cover_art
+
+
+def _provider_config(raw_configs: dict[str, dict[str, Any]]) -> MagicMock:
+    """Return a config controller serving the given raw provider configs."""
+    config = MagicMock()
+    config.get = MagicMock(
+        side_effect=lambda key, default=None: raw_configs if key == "providers" else default
+    )
+    config.get_provider_setup_value = MagicMock(
+        side_effect=lambda instance, key, default=None: (
+            raw_configs[instance].get("setup_data", {}).get(key, default)
+        )
+    )
+    config.get_raw_provider_config_value = MagicMock(
+        side_effect=lambda instance, key, default=None: (
+            raw_configs[instance].get("values", {}).get(key, default)
+        )
+    )
+    return config
+
+
+async def test_migration_stores_the_lossless_format_of_spotify_tracks(
+    database: DatabaseConnection,
+) -> None:
+    """Only the track and album mappings of Spotify on soloist at lossless become FLAC."""
+    await database.execute(
+        "CREATE TABLE provider_mappings (media_type TEXT, item_id INTEGER, "
+        "provider_domain TEXT, provider_instance TEXT, provider_item_id TEXT, audio_format TEXT)"
+    )
+    ogg = serialize_to_json({"content_type": "ogg", "bit_rate": 320})
+    rows = (
+        ("track", "spotify--lossless"),
+        ("album", "spotify--lossless"),
+        ("audiobook", "spotify--lossless"),
+        ("track", "spotify--high"),
+        ("track", "spotify--librespot"),
+        ("track", "filesystem_local--files"),
+    )
+    for item_id, (media_type, instance) in enumerate(rows):
+        await database.insert(
+            DB_TABLE_PROVIDER_MAPPINGS,
+            {
+                "media_type": media_type,
+                "item_id": item_id,
+                "provider_domain": instance.split("--")[0],
+                "provider_instance": instance,
+                "provider_item_id": str(item_id),
+                "audio_format": ogg,
+            },
+        )
+    await database.commit()
+    mass = MagicMock()
+    mass.cache.clear = AsyncMock()
+    # the lossless instance leaves the quality at its default
+    mass.config = _provider_config(
+        {
+            "spotify--lossless": {
+                "domain": "spotify",
+                "setup_data": {"playback_backend": "soloist"},
+            },
+            "spotify--high": {
+                "domain": "spotify",
+                "setup_data": {"playback_backend": "soloist"},
+                "values": {"audio_quality": "high"},
+            },
+            "spotify--librespot": {"domain": "spotify", "setup_data": {}},
+            "filesystem_local--files": {
+                "domain": "filesystem_local",
+                "setup_data": {"playback_backend": "soloist"},
+            },
+        }
+    )
+
+    for _ in range(2):
+        await migrate_database(
+            mass, database, MagicMock(), prev_version=75, create_tables=AsyncMock()
+        )
+
+    stored = {
+        (row["media_type"], row["provider_instance"]): json.loads(row["audio_format"])
+        for row in await database.get_rows_from_query(
+            "SELECT media_type, provider_instance, audio_format FROM provider_mappings", limit=0
+        )
+    }
+    flac = {
+        "content_type": "flac",
+        "codec_type": "flac",
+        "sample_rate": 44100,
+        "bit_depth": 16,
+        "channels": 2,
+    }
+    for key in (("track", "spotify--lossless"), ("album", "spotify--lossless")):
+        assert {k: stored[key].get(k) for k in flac} == flac
+    for key in (
+        ("audiobook", "spotify--lossless"),
+        ("track", "spotify--high"),
+        ("track", "spotify--librespot"),
+        ("track", "filesystem_local--files"),
+    ):
+        assert stored[key] == json.loads(ogg)
+
+
+async def test_lossless_spotify_migration_survives_an_unreadable_config(
+    database: DatabaseConnection,
+) -> None:
+    """A setup value that cannot be read leaves the stored formats as they are."""
+    mass = MagicMock()
+    mass.cache.clear = AsyncMock()
+    mass.config = _provider_config({"spotify--x": {"domain": "spotify"}})
+    mass.config.get_provider_setup_value.side_effect = MusicAssistantError("decryption failed")
+
+    await migrate_database(mass, database, MagicMock(), prev_version=75, create_tables=AsyncMock())

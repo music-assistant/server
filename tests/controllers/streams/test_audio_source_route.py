@@ -505,6 +505,7 @@ async def test_a_plugin_refusing_a_pcm_consumer_is_logged_once_as_a_refusal() ->
     [("pcm", AudioSourceRefusedError), ("http", web.HTTPNotFound)],
     ids=["pcm", "http"],
 )
+@pytest.mark.usefixtures("virtual_clock")
 async def test_a_refusal_reaches_the_consumer_before_the_source_is_released(
     consumer: str, refusal: type[Exception]
 ) -> None:

@@ -192,6 +192,7 @@ async def test_render_is_cancelled_when_released() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("virtual_clock")
 async def test_the_chime_alone_does_not_make_the_clip_ready() -> None:
     """Playback waits for announcement audio, not just the pre-announce chime."""
     tts_answered = asyncio.Event()
@@ -227,6 +228,7 @@ async def test_the_chime_alone_does_not_make_the_clip_ready() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("virtual_clock")
 async def test_a_reader_can_start_before_the_render_finished() -> None:
     """A reader that catches up with the render waits for the rest of the clip."""
     released = asyncio.Event()

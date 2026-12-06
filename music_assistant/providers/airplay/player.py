@@ -637,20 +637,22 @@ class AirPlayPlayer(PlayerProtocol):
         is_raop = self.protocol == StreamingProtocol.RAOP
 
         # Streaming-mode escape hatch: a per-device pin of the protocol/timing
-        # lane for receivers whose automatic route misbehaves. Only offered
-        # when the device actually has a lane to choose.
+        # lane for receivers whose automatic route misbehaves. Hidden rather
+        # than omitted when the device has no lane to choose (such as before its
+        # _airplay record arrives): an entry absent from the registration-time
+        # config parse would drop the user's stored value until the next save.
         mode_options = self.streaming_mode_options
-        if len(mode_options) > 1:
-            base_entries.append(
-                ConfigEntry(
-                    key=CONF_STREAMING_MODE,
-                    type=ConfigEntryType.STRING,
-                    options=mode_options,
-                    default_value=STREAMING_MODE_AUTO,
-                    category="protocol_generic",
-                    advanced=True,
-                )
+        base_entries.append(
+            ConfigEntry(
+                key=CONF_STREAMING_MODE,
+                type=ConfigEntryType.STRING,
+                options=mode_options,
+                default_value=STREAMING_MODE_AUTO,
+                hidden=len(mode_options) < 2,
+                category="protocol_generic",
+                advanced=True,
             )
+        )
 
         # 24-bit toggle, on by default when the device lists 24-bit support (see
         # _hires_default_enabled) and switchable by hand for a receiver that
