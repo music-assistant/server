@@ -2516,11 +2516,7 @@ class StreamsController(CoreController):
         # read while this request is still registered: only what the player asked for
         # after it tells whether the player moved on from this track
         newer_item_ids = self._requested_item_ids(queue_id, session_id, after=stream_entry)
-        if entries := self._open_item_streams.get(queue_id):
-            with suppress(ValueError):
-                entries.remove(stream_entry)
-            if not entries:
-                del self._open_item_streams[queue_id]
+        self._unregister_open_stream(queue_id, stream_entry)
         if request.method == "GET" and pq_data.session_id == session_id:
             # a request for another track that only comes in later is not open yet to
             # count as newer here, so it finds this one in the record instead
@@ -3069,11 +3065,7 @@ class StreamsController(CoreController):
                             break
         finally:
             self._active_output_streams -= 1
-            if entries := self._open_item_streams.get(queue_id):
-                with suppress(ValueError):
-                    entries.remove(stream_entry)
-                if not entries:
-                    del self._open_item_streams[queue_id]
+            self._unregister_open_stream(queue_id, stream_entry)
         return client_disconnected
 
     async def _serve_file(
@@ -4623,6 +4615,19 @@ class StreamsController(CoreController):
             and request.method == "GET"
             and request.transport is not None
         }
+
+    def _unregister_open_stream(self, queue_id: str, stream_entry: tuple[str, web.Request]) -> None:
+        """
+        Take an ended request out of the open stream requests of its queue.
+
+        :param queue_id: The queue the request streams.
+        :param stream_entry: The registration of the request among the open ones.
+        """
+        if entries := self._open_item_streams.get(queue_id):
+            with suppress(ValueError):
+                entries.remove(stream_entry)
+            if not entries:
+                del self._open_item_streams[queue_id]
 
     def _ended_item_ids(self, queue_id: str, session_id: str) -> set[str]:
         """
