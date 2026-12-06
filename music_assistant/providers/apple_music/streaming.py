@@ -228,9 +228,12 @@ class AppleMusicStreamingManager:
                 ) as response:
                     response.raise_for_status()
                     content = await response.json(loads=json_loads)
-                    if content.get("failureType"):
-                        message = content.get("failureMessage")
-                        raise MediaNotFoundError(f"Failed to get song stream metadata: {message}")  # noqa: TRY301 - retried by except below
+                    if failure_type := content.get("failureType"):
+                        message = content.get("customerMessage") or content.get("failureMessage")
+                        raise MediaNotFoundError(  # noqa: TRY301 - retried by except below
+                            f"Apple Music refused song {song_id} "
+                            f"(failure type {failure_type}): {message or 'no reason given'}"
+                        )
                     return cast("dict[str, Any]", content["songList"][0])
             except (MediaNotFoundError, ClientError) as exc:
                 if retry:
