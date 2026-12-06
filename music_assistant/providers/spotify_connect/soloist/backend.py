@@ -105,8 +105,9 @@ BINARY_REFRESH_INTERVAL_S: Final = 24 * 3600
 # of on the (side-effect-free) stream request.
 GENERATION_WATCH_INTERVAL_S: Final = 5
 
-# How long play() waits for the session state the activation brought over.
-ACTIVATION_STATE_TIMEOUT_S: Final = 2.0
+# How long play() waits for the session state the activation brought over; a session playing
+# on another device takes about a second to move.
+ACTIVATION_STATE_TIMEOUT_S: Final = 3.0
 
 # item uri prefixes Spotify never serves losslessly, whatever the tier is set to.
 _SPOKEN_URI_PREFIXES: Final = ("spotify:episode:", "spotify:chapter:")
@@ -536,7 +537,7 @@ class SoloistBackend(SpotifyConnectBackend):
         state: asyncio.Future[SoloistPlaybackState] = asyncio.get_running_loop().create_future()
         self._activation_state = state
         try:
-            # activating moves the account's session to this device, paused where it was
+            # activating moves the account's session to this device at its track and position
             await self._client.activate(await_result=True)
             await self._client.get_state()
             with suppress(TimeoutError):
@@ -894,13 +895,13 @@ class SoloistBackend(SpotifyConnectBackend):
         if (active := _reported_active(data)) is not None:
             self._device_active = active
             pending = self._activation_state
-            if (
-                active
-                and isinstance(data, SoloistPlaybackState)
-                and pending is not None
-                and not pending.done()
-            ):
-                pending.set_result(data)
+            if active and pending is not None and not pending.done():
+                if isinstance(data, SoloistPlaybackState):
+                    pending.set_result(data)
+                elif self._client is not None:
+                    # a session moving over from another device lands after the activation's
+                    # state request, without a snapshot of its own
+                    await self._client.get_state()
         if self._device_active is False and isinstance(data, _SESSION_EVENTS):
             # another device's session: only its context is kept, to take playback back
             self._cache_uris(context=getattr(data, "context", None))

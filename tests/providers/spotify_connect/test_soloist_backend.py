@@ -1475,6 +1475,38 @@ async def test_play_continues_the_session_it_took_over(
         client.play.assert_not_awaited()
 
 
+async def test_play_keeps_a_session_that_lands_after_the_activation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A session moving over from another device keeps playing when it lands later."""
+    monkeypatch.setattr(soloist_backend, "ACTIVATION_STATE_TIMEOUT_S", 0.5)
+    backend, _events = _make_backend()
+    client = AsyncMock()
+    backend._client = client
+    landing: list[asyncio.Task[None]] = []
+
+    async def _land() -> None:
+        await asyncio.sleep(0.01)
+        await backend._handle_event(_event("device_changed", SoloistDeviceChanged(is_active=True)))
+
+    async def _report_state() -> None:
+        if client.get_state.await_count == 1:
+            # the session still plays on the other device, and only device_changed reports it moved
+            state = _session_state("playing", is_active=False)
+            landing.append(asyncio.create_task(_land()))
+        else:
+            state = _session_state("playing", is_active=True)
+        await backend._handle_event(_event("playback_state", state))
+
+    client.get_state.side_effect = _report_state
+
+    await backend.play("spotify:playlist:ctx")
+
+    assert client.get_state.await_count == 2
+    client.resume.assert_not_awaited()
+    client.play.assert_not_awaited()
+
+
 async def test_play_starts_the_context_when_no_session_is_reported(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
