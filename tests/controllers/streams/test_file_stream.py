@@ -15,13 +15,12 @@ from music_assistant_models.streamdetails import StreamDetails
 
 from music_assistant.controllers.streams import file_stream
 from music_assistant.controllers.streams.audio_buffer import AudioBuffer
+from music_assistant.controllers.streams.constants import ALLOWANCE_RATE
 from music_assistant.controllers.streams.controller import StreamsController
 from music_assistant.controllers.streams.file_stream import (
     HEAD_SIZE,
     PRECISE_LENGTH_MARGIN,
-    FileKey,
     FileStream,
-    FileStreams,
     declared_frames,
     fits_in_file,
     mp3_frame_at,
@@ -30,7 +29,9 @@ from music_assistant.controllers.streams.file_stream import (
     mp3_silent_frame,
     parse_range,
 )
+from music_assistant.controllers.streams.kept_streams import KeptStreamKey, KeptStreams
 from music_assistant.helpers.ffmpeg import get_ffmpeg_args
+from tests.controllers.streams.route_rig import ManualMonotonicTime
 
 FILE_SIZE = 1000
 HEADER_SIZE = 44
@@ -539,22 +540,10 @@ def test_a_player_that_asks_again_in_what_was_sent_ends_only_its_own_encode() ->
     assert file.readers == {PLAYER_ADDRESS: reading, OTHER_ADDRESS: again}
 
 
-class _Clock:
-    """The clock of the files of a test, which moves only when the test moves it."""
-
-    def __init__(self) -> None:
-        """Initialize the clock."""
-        self.now = 1000.0
-
-    def monotonic(self) -> float:
-        """Return the time."""
-        return self.now
-
-
 @pytest.fixture
-def clock(monkeypatch: pytest.MonkeyPatch) -> _Clock:
+def clock(monkeypatch: pytest.MonkeyPatch) -> ManualMonotonicTime:
     """Return the clock that the files of a test read."""
-    clock = _Clock()
+    clock = ManualMonotonicTime()
     monkeypatch.setattr(file_stream, "time", clock)
     return clock
 
@@ -571,7 +560,9 @@ def _at(seconds: float) -> int:
 class _Player:
     """A player that takes the audio of a file as fast as the encode of its request hands it over."""
 
-    def __init__(self, file: FileStream, clock: _Clock, address: str = PLAYER_ADDRESS) -> None:
+    def __init__(
+        self, file: FileStream, clock: ManualMonotonicTime, address: str = PLAYER_ADDRESS
+    ) -> None:
         """
         Initialize the player.
 
@@ -637,14 +628,16 @@ def _new_audio(*players: _Player) -> float:
 
 
 @pytest.mark.parametrize("head_start", [12, 60])
-def test_the_first_request_gets_the_head_start_of_the_file(clock: _Clock, head_start: int) -> None:
+def test_the_first_request_gets_the_head_start_of_the_file(
+    clock: ManualMonotonicTime, head_start: int
+) -> None:
     """A player that asks for a file gets its head start at once."""
     file = _file(head_start=head_start)
 
     assert _Player(file, clock).ask(0) == head_start
 
 
-def test_a_request_dropped_before_it_got_audio_costs_nothing(clock: _Clock) -> None:
+def test_a_request_dropped_before_it_got_audio_costs_nothing(clock: ManualMonotonicTime) -> None:
     """
     A Sonos speaker drops the first of two requests 20 ms apart at every start, resume and seek.
 
@@ -669,7 +662,7 @@ def test_a_request_dropped_before_it_got_audio_costs_nothing(clock: _Clock) -> N
 
 
 def test_a_new_leader_gets_what_the_file_has_sent_at_once_any_number_of_times(
-    clock: _Clock,
+    clock: ManualMonotonicTime,
 ) -> None:
     """A speaker that takes a group over asks a few seconds behind where the file has got."""
     file = _file(frames=600 * 44100, head_start=12)
@@ -692,7 +685,7 @@ def test_a_new_leader_gets_what_the_file_has_sent_at_once_any_number_of_times(
 
 @pytest.mark.parametrize(("head_start", "credit"), [(60, 39), (12, 12)])
 def test_a_request_that_goes_on_after_a_pause_gets_the_credit_the_clock_built(
-    clock: _Clock, head_start: int, credit: float
+    clock: ManualMonotonicTime, head_start: int, credit: float
 ) -> None:
     """A tenth of a second builds per second since the first request, at most the head start."""
     file = _file(frames=600 * 44100, head_start=head_start)
@@ -708,7 +701,7 @@ def test_a_request_that_goes_on_after_a_pause_gets_the_credit_the_clock_built(
 
 
 def test_a_seek_back_gets_what_was_sent_at_once_up_to_where_that_stretch_ends(
-    clock: _Clock,
+    clock: ManualMonotonicTime,
 ) -> None:
     """Audio that left before goes as fast as the player takes it, the rest within the allowance."""
     file = _file(frames=600 * 44100, head_start=12)
@@ -727,7 +720,7 @@ def test_a_seek_back_gets_what_was_sent_at_once_up_to_where_that_stretch_ends(
 
 
 def test_a_seek_forward_into_audio_never_sent_gets_only_the_credit_there_is(
-    clock: _Clock,
+    clock: ManualMonotonicTime,
 ) -> None:
     """Right after a start the head start is spent, and the credit grows with the listening."""
     file = _file(frames=600 * 44100, head_start=12)
@@ -755,7 +748,7 @@ def test_a_seek_forward_into_audio_never_sent_gets_only_the_credit_there_is(
     ],
 )
 def test_new_audio_never_leaves_faster_than_the_allowance(
-    clock: _Clock, asks: str, pause: float
+    clock: ManualMonotonicTime, asks: str, pause: float
 ) -> None:
     """
     However a client asks for the parts of a file, it gets no more audio it never had before.
@@ -768,7 +761,7 @@ def test_new_audio_never_leaves_faster_than_the_allowance(
     first_request = clock.now
 
     def allowance() -> float:
-        return HEAD_START + file_stream.ALLOWANCE_RATE * (clock.now - first_request)
+        return HEAD_START + ALLOWANCE_RATE * (clock.now - first_request)
 
     for turn in range(200):
         furthest = max(player.got for player in players)
@@ -1020,8 +1013,8 @@ def test_a_track_that_starts_at_a_position_declares_what_is_left_of_it() -> None
 
 def test_a_player_keeps_three_files_at_most() -> None:
     """A new file takes the place of the oldest one of its player."""
-    files = FileStreams()
-    keys = [FileKey("s1", "q1", f"item{index}", 0) for index in range(4)]
+    files = KeptStreams()
+    keys = [KeptStreamKey("s1", "q1", f"item{index}", 0) for index in range(4)]
     for key in keys[:3]:
         files.add("player1", key, _file())
     files.add("player2", keys[0], _file())
@@ -1035,8 +1028,8 @@ def test_a_player_keeps_three_files_at_most() -> None:
 
 def test_a_file_that_a_player_reads_keeps_its_place() -> None:
     """The track that plays is not the one that makes room, however old its file is."""
-    files = FileStreams()
-    keys = [FileKey("s1", "q1", f"item{index}", 0) for index in range(4)]
+    files = KeptStreams()
+    keys = [KeptStreamKey("s1", "q1", f"item{index}", 0) for index in range(4)]
     playing = _file()
     playing.add_reader(MagicMock(remote=PLAYER_ADDRESS), 0)
     files.add("player1", keys[0], playing)
@@ -1052,24 +1045,24 @@ def test_a_file_that_a_player_reads_keeps_its_place() -> None:
 
 def test_a_file_is_one_track_of_one_playback_from_one_position() -> None:
     """Another session, track or start position is another file."""
-    files = FileStreams()
-    key = FileKey("s1", "q1", "item1", 0)
+    files = KeptStreams()
+    key = KeptStreamKey("s1", "q1", "item1", 0)
     file = _file()
     files.add("player1", key, file)
 
     assert files.get("player1", key) is file
     assert files.get("player1", key._replace(session_id="s2")) is None
-    assert files.get("player1", key._replace(queue_item_id="item2")) is None
+    assert files.get("player1", key._replace(item_id="item2")) is None
     assert files.get("player1", key._replace(start_position=30)) is None
     assert files.get("player2", key) is None
 
 
 def test_a_queue_that_stops_releases_its_files() -> None:
     """The files of a queue go with their session, those of another queue stay."""
-    files = FileStreams()
-    stopped = FileKey("s1", "q1", "item1", 0)
-    current = FileKey("s2", "q1", "item1", 30)
-    other_queue = FileKey("s3", "q2", "item9", 0)
+    files = KeptStreams()
+    stopped = KeptStreamKey("s1", "q1", "item1", 0)
+    current = KeptStreamKey("s2", "q1", "item1", 30)
+    other_queue = KeptStreamKey("s3", "q2", "item9", 0)
     for player_id, key in (("p1", stopped), ("p1", current), ("p2", other_queue)):
         files.add(player_id, key, _file())
 

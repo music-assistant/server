@@ -1,0 +1,136 @@
+"""
+Tests how far a Sendspin session reads ahead of a source that delivers just-in-time.
+
+A real playback session runs against a real PushStream on a manual clock that stands still
+unless a test moves it, so the lead of the session is the audio it committed.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from types import SimpleNamespace
+from typing import Any
+from unittest.mock import MagicMock
+
+import pytest
+from aiosendspin.server.push_stream import DEFAULT_INITIAL_DELAY_US
+from music_assistant_models.enums import CrossfadeMode, MediaType
+
+from music_assistant.providers.sendspin import playback
+from music_assistant.providers.sendspin.playback import (
+    _PRODUCER_BUFFER_LIMIT_US,
+    _REALTIME_START_LEAD_US,
+)
+from tests.providers.sendspin.test_stream_start_queue import SLICE_US, _Start, _wait_for
+
+# 50 seconds of audio, more than the session reads ahead of any source.
+SOURCE_SLICES = 500
+# A hold and ramp short enough to move the clock through without playing out what was sent.
+HOLD_US = 1_000_000
+RAMP_US = 2_000_000
+
+
+async def _start(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    is_realtime: bool,
+    crossfade_mode: CrossfadeMode,
+    media_type: MediaType = MediaType.TRACK,
+) -> _Start:
+    """Start a session on a source that holds SOURCE_SLICES slices, on a queue that fades so."""
+    start = _Start(monkeypatch)
+    session = start.harness.session
+    mass: Any = session.player.mass
+    queue = mass.player_queues.get.return_value
+    mass.streams.get_crossfade_mode.side_effect = lambda q: (
+        crossfade_mode if q is queue else CrossfadeMode.DISABLED
+    )
+    monkeypatch.setattr(playback, "_REALTIME_LEAD_HOLD_US", HOLD_US)
+    monkeypatch.setattr(playback, "_REALTIME_LEAD_RAMP_US", RAMP_US)
+    monkeypatch.setattr(
+        session,
+        "_get_item_streamdetails",
+        MagicMock(return_value=SimpleNamespace(is_realtime=is_realtime, media_type=media_type)),
+    )
+    start.harness.allow_source(SOURCE_SLICES)
+    await session.start(MagicMock(source_id="queue-1", queue_item_id="item-1"))
+    return start
+
+
+def _lead_us(start: _Start) -> int:
+    """Return how far the audio committed so far runs ahead of the clock."""
+    if not start.commit_starts_us:
+        return 0
+    committed_end_us = start.commit_starts_us[-1] + start.commit_durations_us[-1]
+    return committed_end_us - start.clock.now_us()
+
+
+async def _settled_lead_us(start: _Start, minimum_us: int) -> int:
+    """Wait until the session reached a lead past the minimum, and return the lead it holds."""
+    await _wait_for(
+        lambda: _lead_us(start) > minimum_us,
+        lambda: f"the session reached a lead of only {_lead_us(start) / 1000:.0f} ms",
+    )
+    # what the session still produces now runs past the minimum
+    await asyncio.sleep(0.05)
+    return _lead_us(start)
+
+
+async def test_send_ahead_of_a_just_in_time_source_grows_over_the_ramp(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The session reads 5 s ahead of a realtime source during the hold, and 30 s after the ramp."""
+    start = await _start(
+        monkeypatch, is_realtime=True, crossfade_mode=CrossfadeMode.STANDARD_CROSSFADE
+    )
+    try:
+        # before its first commit the session counts what it queued as its lead, and that
+        # commit is scheduled the initial delay ahead
+        lead_us = await _settled_lead_us(start, _REALTIME_START_LEAD_US - SLICE_US)
+        assert lead_us <= _REALTIME_START_LEAD_US + SLICE_US + DEFAULT_INITIAL_DELAY_US
+
+        # the players play the lead down: the session tops it up, and no further
+        start.clock.advance_us(HOLD_US)
+        lead_us = await _settled_lead_us(start, _REALTIME_START_LEAD_US - SLICE_US)
+        assert lead_us <= _REALTIME_START_LEAD_US + SLICE_US
+
+        start.clock.advance_us(RAMP_US // 2)
+        halfway_us = (_REALTIME_START_LEAD_US + _PRODUCER_BUFFER_LIMIT_US) // 2
+        lead_us = await _settled_lead_us(start, halfway_us - SLICE_US)
+        assert lead_us <= halfway_us + SLICE_US
+
+        start.clock.advance_us(RAMP_US // 2)
+        lead_us = await _settled_lead_us(start, _PRODUCER_BUFFER_LIMIT_US - SLICE_US)
+        assert lead_us <= _PRODUCER_BUFFER_LIMIT_US + SLICE_US
+    finally:
+        await start.harness.close()
+
+
+@pytest.mark.parametrize(
+    ("is_realtime", "crossfade_mode", "media_type"),
+    [
+        pytest.param(
+            False, CrossfadeMode.STANDARD_CROSSFADE, MediaType.TRACK, id="buffered-source"
+        ),
+        pytest.param(True, CrossfadeMode.DISABLED, MediaType.TRACK, id="queue-without-crossfade"),
+        pytest.param(True, CrossfadeMode.STANDARD_CROSSFADE, MediaType.RADIO, id="radio"),
+    ],
+)
+async def test_session_reads_ahead_from_the_start_when_no_fade_waits_on_the_source(
+    monkeypatch: pytest.MonkeyPatch,
+    is_realtime: bool,
+    crossfade_mode: CrossfadeMode,
+    media_type: MediaType,
+) -> None:
+    """Without a fade that needs the source ahead, the session reads ahead as far as it can."""
+    start = await _start(
+        monkeypatch, is_realtime=is_realtime, crossfade_mode=crossfade_mode, media_type=media_type
+    )
+    try:
+        await _wait_for(
+            lambda: start.harness.source_reads > SOURCE_SLICES,
+            lambda: f"the session read {start.harness.source_reads} of {SOURCE_SLICES} slices",
+        )
+        assert _lead_us(start) > _PRODUCER_BUFFER_LIMIT_US
+    finally:
+        await start.harness.close()

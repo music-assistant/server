@@ -93,6 +93,17 @@ RADIO_ITEM: dict[str, Any] = {
 }
 
 
+COLLECTION: dict[str, Any] = {
+    "id": "6b4d2b4f9b8c2a0001a1b2c3",
+    "userId": int(PROFILE_ID),
+    "name": "Weekly Mixtape",
+    "author": "iHeartRadio",
+    "description": "New music picked for you every week.",
+    "urls": {"image": "https://i.iheart.com/v3/url/mixtape.jpg"},
+    "tracks": [{"trackId": 607283}, {"trackId": 607288}],
+}
+
+
 class FakeApi:
     """Serve canned API responses per path and record what was requested."""
 

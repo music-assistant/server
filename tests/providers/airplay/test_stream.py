@@ -13,9 +13,10 @@ from typing import Any, cast
 from unittest.mock import ANY, AsyncMock, MagicMock, call, patch
 
 import pytest
-from music_assistant_models.enums import ContentType, PlaybackState
+from music_assistant_models.enums import ContentType, MediaType, PlaybackState
 from music_assistant_models.errors import PlayerCommandFailed
 from music_assistant_models.media_items import AudioFormat
+from music_assistant_models.player import PlayerMedia
 
 from music_assistant.helpers.named_pipe import WRITE_POLL_INTERVAL_MS, AsyncNamedPipeWriter
 from music_assistant.helpers.process import AsyncProcess
@@ -182,6 +183,7 @@ async def test_cli_args_default_auto() -> None:
     assert _arg_value(args, "--port") == "7000"
     assert _arg_value(args, "--name") == "Player A"
     assert _arg_value(args, "--hostname") == "playera.local."
+    assert _arg_value(args, "--client-name") == "Music Assistant"
     # RAOP mDNS props still passed for the RAOP-based flows
     assert _arg_value(args, "--udn") == "AABBCCDDEEFF@Player A._raop._tcp.local."
     assert _arg_value(args, "--et") == "0,4"
@@ -1798,6 +1800,32 @@ async def test_start_progress_anchor_uses_rebased_position() -> None:
         await stream._send_start_progress_anchor(START_UNIX_MS, 0)
     send.assert_awaited_once_with("PROGRESS=14")
     assert stream._last_progress_sent == 14
+
+
+@pytest.mark.asyncio
+async def test_announce_position_at_sends_the_position_of_the_current_start() -> None:
+    """The receiver is sent its position once the announced instant is audible."""
+    player = _make_player()
+    stream = AirPlayStream(player)
+    stream._cli_proc = _make_cli_proc()
+    stream._connected.set()
+    stream._start_position = 62.0
+    with (
+        patch.object(stream, "send_cli_command", new_callable=AsyncMock) as send,
+        patch("music_assistant.providers.airplay.stream.asyncio.sleep", new_callable=AsyncMock),
+        patch(
+            "music_assistant.providers.airplay.stream.cli_clock_time",
+            return_value=START_UNIX_MS / 1000 + 1,
+        ),
+    ):
+        stream.announce_position_at(START_UNIX_MS)
+        scheduled = player.provider.mass.create_task.call_args
+        assert scheduled.kwargs == {
+            "task_id": f"airplay_progress_after_start_{stream._stream_id}",
+            "abort_existing": True,
+        }
+        await scheduled.args[0]
+    send.assert_awaited_once_with("PROGRESS=63")
 
 
 @pytest.mark.asyncio
@@ -4206,6 +4234,130 @@ async def test_unexpected_death_of_superseded_stream_leaves_the_group_alone() ->
     assert stream._stopped is True
 
 
+def _queue_stream(player: MagicMock, source_id: str = "plplayera0001") -> AirPlayStream:
+    """Build the published stream of a session that plays the queue of the given source."""
+    stream = AirPlayStream(player)
+    stream._leave_group = MagicMock()  # type: ignore[method-assign]
+    stream.session = MagicMock()
+    stream.session.media = PlayerMedia(uri="flow", source_id=source_id, queue_session_id="session1")
+    player.stream = stream
+    return stream
+
+
+async def _end_process(stream: AirPlayStream, last_line: str = "some final log line") -> None:
+    """Drive the stderr reader of the stream through the exit of its process."""
+    process = MagicMock()
+    stream._cli_proc = process
+
+    async def _stderr_lines() -> AsyncGenerator[str]:
+        yield last_line
+
+    with (
+        patch.object(process, "iter_stderr", return_value=_stderr_lines()),
+        patch.object(stream.commands_pipe, "remove", new_callable=AsyncMock),
+        patch.object(stream, "stop", MagicMock()),
+    ):
+        await stream._stderr_reader()
+
+
+@pytest.mark.asyncio
+async def test_unexpected_death_of_solo_player_restarts_its_queue() -> None:
+    """A solo player that loses the stream of its queue asks the queue to restart once."""
+    player = _make_player()
+    queues = player.provider.mass.player_queues
+    queues.restart_lost_flow_stream.return_value = True
+    manager = MagicMock()
+    manager.attach_mock(player.set_state_from_stream, "set_state_from_stream")
+    manager.attach_mock(queues.restart_lost_flow_stream, "restart_lost_flow_stream")
+    stream = _queue_stream(player)
+
+    await _end_process(stream)
+
+    player.schedule_group_rejoin.assert_not_called()
+    assert manager.mock_calls == [
+        call.set_state_from_stream(state=PlaybackState.IDLE, elapsed_time=0, stream=stream),
+        call.restart_lost_flow_stream("plplayera0001", "session1"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_takeover_of_solo_player_does_not_restart_its_queue() -> None:
+    """A receiver another sender took over is not taken back by a restart."""
+    player = _make_player()
+    stream = _queue_stream(player)
+
+    await _end_process(stream, "[STATUS] receiver_closed")
+
+    assert stream._receiver_closed is True
+    player.provider.mass.player_queues.restart_lost_flow_stream.assert_not_called()
+    player.set_state_from_stream.assert_called_once_with(
+        state=PlaybackState.IDLE, elapsed_time=0, stream=stream
+    )
+
+
+@pytest.mark.asyncio
+async def test_prevent_playback_on_solo_player_does_not_restart_its_queue() -> None:
+    """A device that switched to another source is not taken back by a restart."""
+    player = _make_player()
+    stream = _queue_stream(player)
+    stream.prevent_playback = True
+
+    await _end_process(stream)
+
+    player.provider.mass.player_queues.restart_lost_flow_stream.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_clean_end_of_solo_player_does_not_restart_its_queue() -> None:
+    """A stream that played to its end is no lost stream."""
+    player = _make_player()
+    stream = _queue_stream(player)
+
+    await _end_process(stream, "[STATUS] eof")
+
+    assert stream.ended_cleanly is True
+    player.provider.mass.player_queues.restart_lost_flow_stream.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_superseded_stream_of_solo_player_does_not_restart_its_queue() -> None:
+    """The death of a stream a newer one replaced says nothing about the queue."""
+    player = _make_player()
+    stream = _queue_stream(player)
+    player.stream = AirPlayStream(player)
+
+    await _end_process(stream)
+
+    player.provider.mass.player_queues.restart_lost_flow_stream.assert_not_called()
+    player.set_state_from_stream.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_unexpected_death_of_group_member_does_not_restart_a_queue() -> None:
+    """A group member that loses the stream of its group gets a re-join, not a restart."""
+    player = _make_player()
+    player.synced_to = "leader"
+    leader = MagicMock()
+    leader.group_members = ["leader", player.protocol_id]
+    player.provider.mass.players.get_protocol.side_effect = {"leader": leader}.get
+    stream = _queue_stream(player, source_id="plleader0001")
+
+    await _end_process(stream)
+
+    player.schedule_group_rejoin.assert_called_once_with(["leader"], None)
+    player.provider.mass.player_queues.restart_lost_flow_stream.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_unexpected_death_of_sendspin_bridge_stream_does_not_restart_a_queue() -> None:
+    """A Sendspin bridge stream has no session of its own, so no queue restarts."""
+    player = _make_player()
+
+    await _run_unexpected_process_death(player)
+
+    player.provider.mass.player_queues.restart_lost_flow_stream.assert_not_called()
+
+
 @pytest.mark.asyncio
 async def test_process_eof_during_render_does_not_send_artwork() -> None:
     """A cache lookup finishing after EOF cannot send stale artwork."""
@@ -4467,6 +4619,20 @@ async def test_a_bridge_stream_shows_what_its_player_plays_from_its_first_start(
     assert pushes[0] < starts[0]
     assert "TITLE=Track\n" in commands[pushes[0]]
     assert "ITEMID=item-1\n" in commands[pushes[0]]
+
+
+def test_current_metadata_of_a_live_source_is_what_it_plays() -> None:
+    """A live source names only itself on the session media: the track playing is pushed."""
+    player = _make_player()
+    stream = AirPlayStream(player)
+    session_media = MagicMock(
+        queue_item_id=None, media_type=MediaType.AUDIO_SOURCE, title="Spotify Connect (Kitchen)"
+    )
+    stream.session = MagicMock(media=session_media)
+    track = MagicMock(queue_item_id=None, title="The World Is Crowded")
+    player.player.current_media = track
+
+    assert stream._current_metadata() is track
 
 
 @pytest.mark.asyncio

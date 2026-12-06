@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import struct
-import time
 from collections.abc import AsyncGenerator
 from types import SimpleNamespace
 from typing import Any, cast
@@ -137,6 +136,7 @@ def test_a_tail_below_the_minimum_disables_the_crossfade() -> None:
     assert duration == 0
 
 
+@pytest.mark.usefixtures("virtual_clock")
 async def test_unprepared_next_track_flushes_outgoing_tail_without_opening_source(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -216,10 +216,12 @@ async def test_unprepared_next_track_flushes_outgoing_tail_without_opening_sourc
         standard_crossfade_duration=8,
     )
 
-    started = time.monotonic()
+    # measured on the loop's clock, which only the waits of the code move
+    loop = asyncio.get_running_loop()
+    started = loop.time()
     output = b"".join([chunk async for chunk in stream])
 
-    assert time.monotonic() - started < 0.5
+    assert loop.time() - started < 0.5
     assert len(output) == pcm_format.pcm_sample_size * 16
     assert next_item.available
     build.assert_not_awaited()

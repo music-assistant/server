@@ -6,6 +6,7 @@ import contextlib
 import logging
 from collections.abc import Iterable
 from dataclasses import dataclass, replace
+from functools import partial
 from itertools import groupby
 from time import time
 from typing import TYPE_CHECKING, Any, Final, cast
@@ -50,12 +51,15 @@ from music_assistant.controllers.music.constants import (
 from music_assistant.controllers.music.helpers import (
     copy_search_providers,
     fill_track_from_recording,
+    mappings_within_sources,
     metadata_for_update,
     provider_mappings_for_update,
+    provider_mappings_from_urls,
     search_name_match_clause,
 )
 from music_assistant.controllers.music.listing import apply_listing, resolve_listing_sort
 from music_assistant.controllers.music.listing_cache import Listing, cached_listing
+from music_assistant.controllers.provider_proxy.aggregate import AggregateEvidence
 from music_assistant.helpers.compare import (
     ALBUM_RETAIL_SUFFIX_KEYS,
     AlbumMatchEvidence,
@@ -859,9 +863,7 @@ class AlbumsController(MediaControllerBase[Album]):
         # the links MusicBrainz keeps name the album on the other providers outright, so
         # those providers are linked first and only the remaining ones are searched
         if musicbrainz := self._musicbrainz_link_provider():
-            cur_provider_domains |= await self._link_musicbrainz_entity(
-                db_album, lambda: musicbrainz.resolve_release(db_album)
-            )
+            cur_provider_domains |= await self._link_musicbrainz_release(db_album, musicbrainz)
         for provider in self.mass.music.providers:
             if provider.domain in cur_provider_domains:
                 continue
@@ -896,11 +898,14 @@ class AlbumsController(MediaControllerBase[Album]):
         """
         if not album.artists:
             return False
+        providers = copy_search_providers(
+            self.mass.music.providers, MediaType.ALBUM, album.provider_mappings, allowed, preferred
+        )
+        if await self._link_musicbrainz_copy(album, providers):
+            return True
         # resolve the album's tracklist at most once for all the services searched
         base_tracks_memo = _BaseTracksMemo()
-        for provider in copy_search_providers(
-            self.mass.music.providers, MediaType.ALBUM, album.provider_mappings, allowed, preferred
-        ):
+        for provider in providers:
             cache_key = f"{album.uri}.{provider.instance_id}"
             if await self.mass.cache.get(
                 cache_key,
@@ -1430,6 +1435,129 @@ class AlbumsController(MediaControllerBase[Album]):
                     in_order.setdefault(track.item_id, release_track)
         return in_order
 
+    async def _link_musicbrainz_release(
+        self, db_album: Album, musicbrainz: MusicbrainzProvider
+    ) -> set[str]:
+        """
+        Link a library album to the providers MusicBrainz knows its release on.
+
+        The release group's single official digital edition with the album's track count is
+        the same album, so its links are added after the release's own.
+
+        :param db_album: The library album under match.
+        :param musicbrainz: The MusicBrainz provider.
+        :return: The provider domains linked, for the search to skip.
+        """
+        resolved: list[MusicBrainzRelease] = []
+
+        async def resolve_release() -> MusicBrainzRelease | None:
+            if release := await musicbrainz.resolve_release(db_album):
+                resolved.append(release)
+            return release
+
+        async with musicbrainz.aggregate_answer(
+            MediaType.ALBUM, musicbrainz.aggregate_evidence(db_album)
+        ):
+            linked = await self._link_musicbrainz_entity(db_album, resolve_release)
+            if (
+                resolved
+                and self.mass.provider_proxy.active
+                and (db_tracks := await self.get_library_album_tracks(db_album.item_id))
+            ):
+                linked |= await self._link_musicbrainz_entity(
+                    db_album, partial(musicbrainz.digital_edition, resolved[0], len(db_tracks))
+                )
+        return linked
+
+    async def _link_musicbrainz_copy(
+        self, album: Album, providers: Sequence[MusicProvider]
+    ) -> bool:
+        """
+        Link an album to a playable copy on one of the given services, as MusicBrainz links it.
+
+        Only the provider proxy's aggregate and MA's own cache are read, so this adds no
+        MusicBrainz request to the wait for the playback.
+
+        :param album: The album, as its own service lists it or as the library holds it.
+        :param providers: The streaming services to link a copy on, in the order to try them.
+        :return: Whether a playable copy was linked.
+        """
+        if (
+            not providers
+            or not self.mass.provider_proxy.active
+            or not (musicbrainz := self._musicbrainz_link_provider())
+        ):
+            return False
+        try:
+            linked = mappings_within_sources(
+                await self._musicbrainz_linked_albums(album, musicbrainz), providers
+            )
+        except (MusicAssistantError, aiohttp.ClientError, TimeoutError) as err:
+            self.logger.debug("Album %s not linked through MusicBrainz: %s", album.name, err)
+            return False
+        linked_by_instance = {mapping.provider_instance: mapping for mapping in linked}
+        for provider in providers:
+            if not (mapping := linked_by_instance.get(provider.instance_id)):
+                continue
+            try:
+                prov_album = await self.get_provider_item(
+                    mapping.item_id,
+                    mapping.provider_instance,
+                    allow_fallback=False,
+                    strict_provider_instance=True,
+                )
+            except PROVIDER_FETCH_ERRORS as err:
+                self.logger.log(
+                    provider_fetch_log_level(err),
+                    "Could not fetch album %s from %s: %s",
+                    album.name,
+                    provider.name,
+                    err,
+                )
+                continue
+            if any(copy.available for copy in prov_album.provider_mappings):
+                stored = await self.store_found_copies(album, prov_album.provider_mappings)
+                if any(copy.available for copy in stored):
+                    self.logger.debug(
+                        "Linked album %s to %s through MusicBrainz", album.name, provider.name
+                    )
+                    return True
+        return False
+
+    async def _musicbrainz_linked_albums(
+        self, album: Album, musicbrainz: MusicbrainzProvider
+    ) -> list[ProviderMapping]:
+        """
+        Return the albums MusicBrainz links an album's release to, from the aggregate only.
+
+        For a library album, the release group's single official digital edition with its
+        track count adds the services the release does not link.
+
+        :param album: The album, as its own service lists it or as the library holds it.
+        :param musicbrainz: The MusicBrainz provider.
+        """
+        edition: MusicBrainzBarcodeRelease | None = None
+        async with musicbrainz.aggregate_answer(
+            MediaType.ALBUM, musicbrainz.aggregate_evidence(album), aggregate_only=True
+        ):
+            if not (release := await musicbrainz.resolve_release(album, aggregate_only=True)):
+                return []
+            if album.provider == "library" and (
+                db_tracks := await self.get_library_album_tracks(album.item_id)
+            ):
+                edition = await musicbrainz.digital_edition(release, len(db_tracks))
+        linked = await provider_mappings_from_urls(
+            self.mass, relation_urls(release.relations), MediaType.ALBUM, exclude_domains=set()
+        )
+        if edition is not None:
+            linked += await provider_mappings_from_urls(
+                self.mass,
+                relation_urls(edition.relations),
+                MediaType.ALBUM,
+                exclude_domains={mapping.provider_domain for mapping in linked},
+            )
+        return linked
+
     async def _link_tracks_to_provider_album(
         self, db_tracks: Sequence[Track], mapping: ProviderMapping
     ) -> None:
@@ -1638,7 +1766,10 @@ class AlbumsController(MediaControllerBase[Album]):
             raise ProviderUnavailableError("MusicBrainz is not available")
         try:
             with self._musicbrainz_request():
-                release = await musicbrainz.get_release_details(release_id)
+                async with musicbrainz.aggregate_answer(
+                    MediaType.ALBUM, AggregateEvidence(mbid=release_id)
+                ):
+                    release = await musicbrainz.get_release_details(release_id)
         except InvalidDataError as err:
             self.logger.debug("Release %s could not be looked up: %s", release_id, err)
             return None

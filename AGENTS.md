@@ -22,8 +22,10 @@ Flag it in review, and never write it yourself, when a change would:
 - walk a service's catalogue for one user action or background job: requests per album, track
   or page of an artist's discography or a service listing, so the count grows with the
   catalogue. Never build what a service has no endpoint for that way (an artist's tracks from
-  all of its albums), and cap catalogue listings (an artist's albums stop at 100 releases).
-  Paging through the user's own library, through the throttler, is fine
+  all of its albums), and cap catalogue listings (an artist's albums stop at 100 releases per
+  request; a listing loads the service's next page only when the user scrolls past its end,
+  at most 2 pages per request). Paging through the user's own library, through the throttler,
+  is fine
 - bypass a throttler, or keep sending requests while a service has asked us to wait
 - write decoded audio from a streaming provider to disk
 - bypass a subscription tier, regional availability, or a service's stated concurrent-stream
@@ -95,6 +97,14 @@ Give functions, methods, variables and classes names that say what they do or ho
 The longer explanation of how a controller or a provider works lives in a `README.md` in its folder: its layout, data model, lifecycle and the reasons behind the design, as they are now. It is not a list of methods and not a history of changes.
 
 A change that makes such a README wrong or incomplete updates it in the same PR. A new controller, or a provider whose design needs explaining, comes with one.
+
+## Event loop
+
+The server runs on one event loop, which also feeds audio to the players. Code that holds it for a few hundred milliseconds makes playback stutter, and the loop watchdog logs it.
+
+- A loop over a listing that can grow large (podcast episodes, a library, a long playlist) suspends in every round. An `await` that returns without suspending, such as a cache hit, does not count: add `await asyncio.sleep(0)`. This holds both for an async generator that builds the items and for code that reads all items of one.
+- Read a whole async listing with `collect_cooperatively` from `helpers/util.py`, not with `[x async for x in ...]`.
+- Blocking I/O and heavy CPU work run in a thread (`asyncio.to_thread`), never in a coroutine.
 
 ## Data changes need migrations
 

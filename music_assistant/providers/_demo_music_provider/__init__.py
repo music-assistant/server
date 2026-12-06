@@ -108,7 +108,8 @@ SUPPORTED_FEATURES = {
     # see the ProviderFeature enum for all available features
     # the 'provides' of manifest.json lists the media types a user looks for the provider
     # under, for discovery only, before the provider is loaded; these features decide what
-    # it does. leave out what depends on the config or account.
+    # it does. leave out what depends on the account; a provider the user points at one kind
+    # of content (such as a folder of music or audiobooks) lists every kind it can be set up for.
 }
 
 
@@ -427,6 +428,8 @@ class MyDemoMusicprovider(MusicProvider):
         # Mandatory only if you reported ARTIST_ALBUMS in the supported_features.
         # NOTE: When the API pages through the discography, stop at ARTIST_ALBUMS_LIMIT
         # releases (music_assistant.models.music_provider) to keep the request count bounded.
+        # To let someone scroll on through a longer discography (newest first), also override
+        # get_artist_albums_page, which returns a page and the token of the next one.
         # NOTE: Because this is often static data, it is advised to apply caching here
         # to avoid too many calls to the provider's API.
         # You can use the @use_cache decorator from music_assistant.controllers.cache

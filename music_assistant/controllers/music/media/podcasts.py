@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncGenerator
 from datetime import UTC, datetime
 from json import loads as json_loads
@@ -632,6 +633,7 @@ class PodcastsController(MediaControllerBase[Podcast]):
             self._apply_resume_row(item, resume_rows.get(item.item_id))
             await self._restore_probed_duration(item)
             yield item
+            await asyncio.sleep(0)  # yield to eventloop
 
     async def _list_provider_podcast(
         self, item_id: str, provider: MusicProvider
@@ -650,6 +652,7 @@ class PodcastsController(MediaControllerBase[Podcast]):
             async for episode in provider.get_podcast_episodes(item_id):
                 await self._restore_probed_duration(episode)
                 episodes.append(episode)
+                await asyncio.sleep(0)  # yield to eventloop
         except PROVIDER_FETCH_ERRORS as err:
             if not episodes:
                 raise

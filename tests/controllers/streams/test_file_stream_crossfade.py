@@ -4,387 +4,73 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import aclosing, suppress
-from types import MethodType, SimpleNamespace
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, NamedTuple, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import numpy as np
 import pytest
 from aiohttp import web
-from aiohttp.test_utils import make_mocked_request
 from music_assistant_models.enums import (
     ContentType,
     CrossfadeMode,
-    MediaType,
-    PlayerFeature,
-    RepeatMode,
-    StreamType,
 )
 from music_assistant_models.errors import AudioError, QueueEmpty
 from music_assistant_models.media_items import AudioFormat
-from music_assistant_models.queue_item import QueueItem
-from music_assistant_models.streamdetails import StreamDetails
 
-from music_assistant.controllers.player_queues.state import PlayerQueueData
 from music_assistant.controllers.streams import file_stream
-from music_assistant.controllers.streams.audio import CrossfadeHandover, StreamsAudio
-from music_assistant.controllers.streams.audio_buffer import AudioBuffer
+from music_assistant.controllers.streams.audio import CrossfadeHandover
 from music_assistant.controllers.streams.controller import StreamsController
 from music_assistant.controllers.streams.file_stream import (
-    FileKey,
     FileStream,
-    FileStreams,
     mp3_frame_count,
     mp3_frame_offset,
 )
+from music_assistant.controllers.streams.kept_streams import KeptStreamKey, KeptStreams
 from music_assistant.controllers.streams.mixed_track import SMART_FADE_STRETCH, MixedTrack
 from music_assistant.controllers.streams.smart_fades.models import CrossfadeTimingInfo
 from music_assistant.helpers.ffmpeg import check_ffmpeg_version
-from music_assistant.models.player_protocol import PlayerProtocol
-from tests.controllers.streams.test_crossfade_transition import (
-    STANDARD_CROSSFADE_DURATION,
-    TEST_PCM_FORMAT,
-    _queue_item,
-    _reported,
-)
-from tests.controllers.streams.test_file_stream_route import (
+from tests.controllers.streams.route_rig import (
     DITHER,
     HEADER_SIZE,
+    JOIN_SECONDS,
     KIB_16,
     OTHER_ADDRESS,
+    PCM_16,
+    PCM_F32,
     PLAYER_ADDRESS,
     PLAYER_ID,
     QUEUE_ID,
+    RATE,
     SESSION_ID,
-    _Download,
-    _no_audio,
-    _samples,
+    TRACK_SECONDS,
+    TRIMMED,
+    WAV_16,
+    WINDOW,
+    CrossfadeQueueRig,
+    Download,
+    decoded_crossfade_pair_rig,
+    make_mixed_pair,
+    make_seeded_tone,
+    passthrough_encoding,
+    pcm_samples,
 )
-from tests.controllers.streams.test_item_voice_over import _item_audio
+from tests.controllers.streams.transition_rig import (
+    STANDARD_CROSSFADE_DURATION,
+    TEST_PCM_FORMAT,
+    flow_queue_item,
+    reported_crossfade_modes,
+    voice_over_item_audio,
+)
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Callable, Iterator
 
-RATE = 44100
-PCM_F32 = AudioFormat(content_type=ContentType.PCM_F32LE, sample_rate=RATE, bit_depth=32)
-PCM_16 = AudioFormat(content_type=ContentType.PCM_S16LE, sample_rate=RATE, bit_depth=16)
-WAV_16 = AudioFormat(content_type=ContentType.WAV, sample_rate=RATE, bit_depth=16)
+    from music_assistant_models.queue_item import QueueItem
+
 WAV_24 = AudioFormat(content_type=ContentType.WAV, sample_rate=RATE, bit_depth=24)
 MP3 = AudioFormat(content_type=ContentType.MP3, sample_rate=RATE, bit_depth=16)
 MP3_BYTES_PER_SECOND = 40000
-# the crossfade of the queue, and what its mix cuts off the end of a track before it blends
-WINDOW = 4
-TRIMMED = 0.2 - 1 / RATE
-TRACK_SECONDS = 12
-# the tracks whose parts are joined: long enough to seek in before a mix starts
-JOIN_SECONDS = 16
-
-
-def _protocol(**attributes: Any) -> MagicMock:
-    """
-    Return a player protocol with the given attributes, which picks its deliveries for real.
-
-    :param attributes: The attributes of the protocol.
-    """
-    protocol = MagicMock(**attributes)
-    protocol.deliveries_for = MethodType(PlayerProtocol.deliveries_for, protocol)
-    return protocol
-
-
-def _tone(seconds: float, seed: int, pcm_format: AudioFormat = PCM_F32) -> bytes:
-    """
-    Make audio that differs from one moment to the next, and from one track to the next.
-
-    :param seconds: Length of the audio.
-    :param seed: What makes the audio of one track differ from another.
-    :param pcm_format: The format of the audio.
-    """
-    rate = pcm_format.sample_rate
-    time = np.arange(round(seconds * rate)) / rate
-    signal = sum(
-        np.sin(2 * np.pi * frequency * (1 + seed / 7) * time + phase)
-        * (1 + 0.5 * np.sin(2 * np.pi * beat * time))
-        for frequency, phase, beat in ((110, 0.0, 0.31), (990, 1.0, 0.47), (6200, 2.0, 0.73))
-    )
-    signal = signal / 4.5 * 0.25 + np.random.default_rng(seed).normal(0, 0.01, len(time))
-    stereo = np.stack([signal, signal[::-1]], axis=1)
-    if pcm_format.content_type == ContentType.PCM_F32LE:
-        return stereo.astype("<f4").tobytes()
-    if pcm_format.bit_depth == 16:
-        return (stereo * 32767).astype("<i2").tobytes()
-    samples = (stereo * 8388607).astype("<i4")
-    return samples.view(np.uint8).reshape(-1, 4)[:, :3].tobytes()
-
-
-class _Rig:
-    """A streams controller that serves the tracks of a queue with crossfade to one player."""
-
-    def __init__(
-        self,
-        tracks: dict[str, bytes],
-        *,
-        output_format: AudioFormat,
-        pcm_format: AudioFormat = PCM_F32,
-        buffer_format: AudioFormat | None = None,
-        track_filters: tuple[str, ...] = (),
-        player_filters: tuple[str, ...] = (),
-        crossfade_mode: CrossfadeMode = CrossfadeMode.STANDARD_CROSSFADE,
-    ) -> None:
-        """
-        Initialize the rig.
-
-        :param tracks: The decoded audio of every track of the queue, by queue item id.
-        :param output_format: Format the player gets.
-        :param pcm_format: Format the streams of the tracks are made in.
-        :param buffer_format: Format of the decoded audio, when it differs from that.
-        :param track_filters: Filters between the decoded audio and the stream of a track.
-        :param player_filters: The filters of the player.
-        :param crossfade_mode: The crossfade of the queue.
-        """
-        self.tracks = tracks
-        self.pcm_format = pcm_format
-        self.buffer_format = buffer_format or pcm_format
-        self.output_format = output_format
-        self.track_filters = track_filters
-        self.items: dict[str, QueueItem] = {}
-        # every read of the decoded audio of a track: the item and the position in it
-        self.opened: list[tuple[str, int]] = []
-        for item_id, pcm in tracks.items():
-            duration = len(pcm) // self.buffer_format.pcm_sample_size
-            item = QueueItem(
-                queue_id=QUEUE_ID, queue_item_id=item_id, name=item_id, duration=duration
-            )
-            item.streamdetails = StreamDetails(
-                provider="local--1",
-                item_id=item_id,
-                audio_format=AudioFormat(content_type=ContentType.FLAC),
-                media_type=MediaType.TRACK,
-                stream_type=StreamType.LOCAL_FILE,
-                path=f"/music/{item_id}.flac",
-                duration=duration,
-                allow_seek=True,
-            )
-            item.streamdetails.buffer = AudioBuffer(self.buffer_format)
-            self.items[item_id] = item
-        self.queue_data = PlayerQueueData(
-            queue=MagicMock(
-                queue_id=QUEUE_ID,
-                display_name="Queue",
-                repeat_mode=RepeatMode.OFF,
-                items=len(tracks),
-            ),
-            items=list(self.items.values()),
-            session_id=SESSION_ID,
-        )
-        self.player = _protocol(
-            protocol_id=PLAYER_ID,
-            group_members=[],
-            fetches_files=True,
-            requires_complete_files=False,
-            supported_features={PlayerFeature.GAPLESS_PLAYBACK},
-        )
-
-        mass = self.mass = MagicMock()
-        mass.player_queues.get.return_value = self.queue_data.queue
-        mass.player_queues.queue_data.return_value = self.queue_data
-        mass.player_queues.get_item.side_effect = lambda _queue_id, item_id: self.items.get(item_id)
-        mass.player_queues.load_next_queue_item = AsyncMock(side_effect=self._load_next)
-        mass.player_queues.prepare_next_audio_buffer.return_value = None
-        mass.players.get_output_protocol.return_value = self.player
-        mass.config.get_raw_core_config_value.return_value = WINDOW
-        mass.create_task.side_effect = lambda coro, **_kwargs: coro.close()
-        # no track has been analysed
-        mass.streams.audio_analysis.get_audio_analysis = AsyncMock(return_value=None)
-
-        # the real stream of a track with its mixes, and the real mixer
-        audio = self.audio = StreamsAudio(cast("Any", mass))
-        audio.setup()
-        audio.select_pcm_format = AsyncMock(return_value=pcm_format)  # type: ignore[method-assign]
-        audio.get_output_format = AsyncMock(return_value=output_format)  # type: ignore[method-assign]
-        audio.item_output_format = MagicMock(return_value=output_format)  # type: ignore[method-assign]
-        audio.get_player_output_plan = MagicMock(  # type: ignore[method-assign]
-            return_value=MagicMock(filter_params=list(player_filters))
-        )
-        audio.get_queue_item_stream = self._item_stream  # type: ignore[method-assign,assignment]
-        self.streams = MagicMock(wraps=audio.get_queue_item_stream_with_smartfade)
-        audio.get_queue_item_stream_with_smartfade = self.streams  # type: ignore[method-assign]
-        self.mixes = AsyncMock(wraps=audio.smart_fades_mixer.build)
-        audio.smart_fades_mixer.build = self.mixes  # type: ignore[method-assign]
-
-        ctrl = self.ctrl = MagicMock()
-        ctrl.mass = mass
-        ctrl.audio = audio
-        ctrl._open_item_streams = {}
-        ctrl._ended_item_streams = {}
-        ctrl._active_output_streams = 0
-        ctrl._requested_item_ids.return_value = set()
-        ctrl._release_abandoned_item_sources = AsyncMock()
-        ctrl._file_streams = FileStreams()
-        ctrl._delivery_choices = {}
-        # bind the real methods: the mocked self would silently swallow them otherwise
-        for name in (
-            "serves_as_file",
-            "item_delivery",
-            "_can_deliver",
-            "_can_be_served_in_parts",
-            "_fades_into_next_item",
-            "_plays_again_with_its_mixes",
-            "_fits_in_file",
-            "_delivery_choice",
-            "_settle_delivery",
-            "_item_codec",
-            "_streams_as_hls",
-            "_goes_out_as_hls",
-            "_item_audio_input",
-            "_select_item_crossfade_mode",
-            "_serve_file",
-            "_declared_length",
-            "_send_file_part",
-            "_encode_file",
-            "_part_audio_input",
-            "_player_encode",
-        ):
-            setattr(ctrl, name, MethodType(getattr(StreamsController, name), ctrl))
-        ctrl.get_crossfade_mode.return_value = crossfade_mode
-
-    @property
-    def passes(self) -> list[int | None]:
-        """Return the position every pass over a track started at, None for its start."""
-        return [call.kwargs["start_ms"] for call in self.streams.call_args_list]
-
-    async def decode(self) -> None:
-        """Put the audio of every track in its buffer."""
-        second = self.buffer_format.pcm_sample_size
-        for item_id, pcm in self.tracks.items():
-            streamdetails = self.items[item_id].streamdetails
-            assert streamdetails is not None
-            for start in range(0, len(pcm), second):
-                await streamdetails.buffer._put(pcm[start : start + second])
-            await streamdetails.buffer._set_eof()
-
-    def file(self, item_id: str) -> FileStream:
-        """
-        Return the file the player fetches a track as.
-
-        :param item_id: The queue item id of the track.
-        """
-        file = self.ctrl._file_streams.get(PLAYER_ID, FileKey(SESSION_ID, QUEUE_ID, item_id, 0))
-        assert isinstance(file, FileStream)
-        return file
-
-    def offset(self, seconds: float) -> int:
-        """
-        Return the offset in a file of a moment in its stream.
-
-        :param seconds: The moment, in seconds from the start of the stream.
-        """
-        return HEADER_SIZE + round(seconds * RATE) * (self.output_format.bit_depth // 8) * 2
-
-    def request(
-        self,
-        item_id: str,
-        byte_range: str | None = None,
-        *,
-        method: str = "GET",
-        wanted: int | None = None,
-        stall_at: int | None = None,
-        address: str = PLAYER_ADDRESS,
-    ) -> tuple[web.Request, _Download]:
-        """
-        Build a request of the player for a track.
-
-        :param item_id: The queue item id of the track.
-        :param byte_range: The value of its Range header, if it has one.
-        :param method: The method of the request.
-        :param wanted: The bytes after which the player hangs up, None for all it gets.
-        :param stall_at: The bytes after which the player stops reading for a while.
-        :param address: The address the request comes from.
-        """
-        download = _Download(wanted, stall_at, address)
-        fmt = self.output_format.content_type.value
-        request = make_mocked_request(
-            method,
-            f"/single/{SESSION_ID}/{QUEUE_ID}/{item_id}/{PLAYER_ID}.{fmt}",
-            headers={"Range": byte_range} if byte_range else None,
-            match_info={
-                "session_id": SESSION_ID,
-                "queue_id": QUEUE_ID,
-                "queue_item_id": item_id,
-                "player_id": PLAYER_ID,
-                "fmt": fmt,
-            },
-            writer=download.writer,
-            protocol=download.protocol,
-            transport=download.transport,
-        )
-        return request, download
-
-    async def fetch(
-        self,
-        item_id: str,
-        byte_range: str | None = None,
-        *,
-        method: str = "GET",
-        wanted: int | None = None,
-        address: str = PLAYER_ADDRESS,
-    ) -> tuple[web.StreamResponse, bytes]:
-        """
-        Let the player fetch a track, or a part of it, and return the response and its body.
-
-        :param item_id: The queue item id of the track.
-        :param byte_range: The value of the Range header, if the request has one.
-        :param method: The method of the request.
-        :param wanted: The bytes after which the player hangs up, None for all it gets.
-        :param address: The address the request comes from.
-        """
-        request, download = self.request(
-            item_id, byte_range, method=method, wanted=wanted, address=address
-        )
-        resp = await StreamsController.serve_queue_item_stream(self.ctrl, request)
-        return resp, bytes(download.body)
-
-    async def _load_next(self, _queue_id: str, item_id: str) -> QueueItem:
-        ids = list(self.items)
-        if (index := ids.index(item_id) + 1) == len(ids):
-            raise QueueEmpty("No more tracks left in the queue.")
-        return self.items[ids[index]]
-
-    def _item_stream(
-        self,
-        queue_item: QueueItem,
-        pcm_format: AudioFormat,
-        seek_position: float = 0,
-        **kwargs: Any,
-    ) -> AsyncGenerator[bytes]:
-        connected = kwargs.get("consumer_connected")
-        if connected is not None and not connected():
-            # nothing is read for a player that has gone, and that is no failure
-            return _no_audio()
-        position_ms = kwargs.get("seek_position_ms")
-        exact_seek = kwargs.get("exact_seek", False) or position_ms is not None
-        if position_ms is None:
-            position_ms = int(seek_position * 1000)
-        self.opened.append((queue_item.queue_item_id, position_ms))
-        assert queue_item.streamdetails is not None
-        return cast(
-            "AsyncGenerator[bytes]",
-            queue_item.streamdetails.buffer.get_stream(
-                output_format=pcm_format,
-                seek_position_ms=position_ms,
-                filter_params=list(self.track_filters) or None,
-                exact_seek=exact_seek,
-            ),
-        )
-
-
-def _pair(pcm_format: AudioFormat = PCM_F32, seconds: float = TRACK_SECONDS) -> dict[str, bytes]:
-    """
-    Return the audio of two tracks that are mixed into each other.
-
-    :param pcm_format: Format of the audio.
-    :param seconds: Length of each track.
-    """
-    return {"a": _tone(seconds, 1, pcm_format), "b": _tone(seconds, 2, pcm_format)}
 
 
 @pytest.fixture
@@ -394,31 +80,15 @@ def passthrough_encoder() -> Iterator[list[list[str]]]:
 
     Yields the pacing arguments of every encode that was started.
     """
-    pacing: list[list[str]] = []
-
-    async def _passthrough(
-        audio_input: AsyncGenerator[bytes], extra_input_args: list[str], **_kwargs: Any
-    ) -> AsyncGenerator[bytes]:
-        pacing.append(extra_input_args)
-        async with aclosing(audio_input):
-            async for chunk in audio_input:
-                yield chunk
-
-    with (
-        patch("music_assistant.controllers.streams.controller.get_ffmpeg_stream", _passthrough),
-        patch("music_assistant.controllers.streams.file_stream.PROBE_GRACE", 0.05),
-    ):
+    with passthrough_encoding([]) as pacing:
         yield pacing
 
 
 @pytest.fixture
-async def rig(request: pytest.FixtureRequest) -> _Rig:
+async def rig(request: pytest.FixtureRequest) -> CrossfadeQueueRig:
     """Return a rig with two decoded tracks, whose streams reach the player as they are made."""
     request.getfixturevalue("passthrough_encoder")
-    await check_ffmpeg_version()
-    rig = _Rig(_pair(PCM_16), output_format=WAV_16, pcm_format=PCM_16)
-    await rig.decode()
-    return rig
+    return await decoded_crossfade_pair_rig()
 
 
 class _JoinCase(NamedTuple):
@@ -472,10 +142,10 @@ async def test_parts_of_two_mixed_tracks_join_into_one_download(name: str) -> No
     await check_ffmpeg_version()
     # a length that is no whole number of seconds, as tracks have
     length = JOIN_SECONDS + 0.37
-    tracks = _pair(case.buffer_format, length)
+    tracks = make_mixed_pair(case.buffer_format, length)
 
-    async def _rig() -> _Rig:
-        rig = _Rig(
+    async def _rig() -> CrossfadeQueueRig:
+        rig = CrossfadeQueueRig(
             tracks,
             output_format=case.output_format,
             buffer_format=case.buffer_format,
@@ -540,7 +210,7 @@ async def test_parts_of_two_mixed_tracks_join_into_one_download(name: str) -> No
         if case.tolerance == 0:
             assert joined == download
         else:
-            assert np.abs(_samples(joined) - _samples(download)).max() <= case.tolerance
+            assert np.abs(pcm_samples(joined) - pcm_samples(download)).max() <= case.tolerance
     assert joined_a[:HEADER_SIZE] == download_a[:HEADER_SIZE]
     assert joined_b[:HEADER_SIZE] == download_b[:HEADER_SIZE]
 
@@ -563,10 +233,10 @@ async def test_parts_of_two_mixed_mp3_tracks_join_into_one_download() -> None:
     """
     await check_ffmpeg_version()
     length = JOIN_SECONDS + 0.37
-    tracks = _pair(seconds=length)
+    tracks = make_mixed_pair(seconds=length)
 
-    async def _rig() -> _Rig:
-        rig = _Rig(tracks, output_format=MP3)
+    async def _rig() -> CrossfadeQueueRig:
+        rig = CrossfadeQueueRig(tracks, output_format=MP3)
         await rig.decode()
         return rig
 
@@ -616,7 +286,9 @@ async def test_a_mixed_mp3_file_declares_the_longest_its_stream_can_be(
     crossfade_mode: CrossfadeMode, stretch: int
 ) -> None:
     """The seconds a smart fade can add to a track are frames of the MP3 it is served as."""
-    rig = _Rig(_pair(PCM_16), output_format=MP3, pcm_format=PCM_16, crossfade_mode=crossfade_mode)
+    rig = CrossfadeQueueRig(
+        make_mixed_pair(PCM_16), output_format=MP3, pcm_format=PCM_16, crossfade_mode=crossfade_mode
+    )
     await rig.decode()
 
     resp, _ = await rig.fetch("a", method="HEAD")
@@ -625,9 +297,9 @@ async def test_a_mixed_mp3_file_declares_the_longest_its_stream_can_be(
     assert rig.passes == []
 
 
-async def test_a_file_is_the_stream_of_a_plain_playthrough(rig: _Rig) -> None:
+async def test_a_file_is_the_stream_of_a_plain_playthrough(rig: CrossfadeQueueRig) -> None:
     """A track that is fetched in one go as a file is the stream a player gets without files."""
-    stream_rig = _Rig(_pair(PCM_16), output_format=WAV_16, pcm_format=PCM_16)
+    stream_rig = CrossfadeQueueRig(make_mixed_pair(PCM_16), output_format=WAV_16, pcm_format=PCM_16)
     await stream_rig.decode()
     stream_rig.player.fetches_files = False
     stream_rig.player.requires_content_length = False
@@ -642,7 +314,9 @@ async def test_a_file_is_the_stream_of_a_plain_playthrough(rig: _Rig) -> None:
     assert rig.mixes.await_count == stream_rig.mixes.await_count == 1
 
 
-async def test_the_mix_of_a_plain_playthrough_starts_a_crossfade_before_the_end(rig: _Rig) -> None:
+async def test_the_mix_of_a_plain_playthrough_starts_a_crossfade_before_the_end(
+    rig: CrossfadeQueueRig,
+) -> None:
     """The mix takes the last seconds of a track, and waits for the player to get there."""
     second = PCM_16.pcm_sample_size
     request, download = rig.request("a", stall_at=3 * second)
@@ -666,7 +340,7 @@ async def test_the_mix_of_a_plain_playthrough_starts_a_crossfade_before_the_end(
     assert body[in_mix : in_mix + second] != track[in_mix : in_mix + second]
 
 
-async def test_a_track_ends_where_its_mix_ends(rig: _Rig) -> None:
+async def test_a_track_ends_where_its_mix_ends(rig: CrossfadeQueueRig) -> None:
     """The file declares the whole track; its body ends with the mix, and then it has that size."""
     declared = rig.offset(TRACK_SECONDS)
     real = rig.offset(TRACK_SECONDS - TRIMMED)
@@ -693,7 +367,9 @@ async def test_a_track_ends_where_its_mix_ends(rig: _Rig) -> None:
     assert rig.passes == [None]
 
 
-async def test_a_mixed_track_is_never_filled_up_to_its_declared_size(rig: _Rig) -> None:
+async def test_a_mixed_track_is_never_filled_up_to_its_declared_size(
+    rig: CrossfadeQueueRig,
+) -> None:
     """A file with a mix ends where the mix takes over, whoever renders it."""
     declared = rig.offset(TRACK_SECONDS)
     real = rig.offset(TRACK_SECONDS - TRIMMED)
@@ -714,7 +390,7 @@ async def test_a_mixed_track_is_never_filled_up_to_its_declared_size(rig: _Rig) 
 
 
 async def test_every_part_of_a_mixed_track_is_paced(
-    rig: _Rig, passthrough_encoder: list[list[str]], monkeypatch: pytest.MonkeyPatch
+    rig: CrossfadeQueueRig, passthrough_encoder: list[list[str]], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """What a pass made ahead only fills memory: every part is sent at playback pace."""
     monkeypatch.setattr(file_stream, "time", SimpleNamespace(monotonic=lambda: 1000.0))
@@ -731,7 +407,9 @@ async def test_every_part_of_a_mixed_track_is_paced(
     ]
 
 
-async def test_a_part_past_what_is_left_of_a_track_is_refused_at_once(rig: _Rig) -> None:
+async def test_a_part_past_what_is_left_of_a_track_is_refused_at_once(
+    rig: CrossfadeQueueRig,
+) -> None:
     """Once the fade into a track is known, a part past the end of the track opens nothing."""
     await rig.fetch("a")
     left = rig.offset(TRACK_SECONDS - WINDOW + TRIMMED)
@@ -747,7 +425,9 @@ async def test_a_part_past_what_is_left_of_a_track_is_refused_at_once(rig: _Rig)
     assert rig.passes == [None, None]
 
 
-async def test_a_fade_into_a_track_is_kept_for_the_requests_after_the_first(rig: _Rig) -> None:
+async def test_a_fade_into_a_track_is_kept_for_the_requests_after_the_first(
+    rig: CrossfadeQueueRig,
+) -> None:
     """The fade into a track passes once, and is there for every request that asks for it."""
     _, whole_a = await rig.fetch("a")
     assert rig.audio.fade_into_pending(QUEUE_ID, "b")
@@ -774,7 +454,9 @@ async def test_a_fade_into_a_track_is_kept_for_the_requests_after_the_first(rig:
     assert rig.file("b").mix is not None
 
 
-async def test_a_request_before_the_end_is_made_runs_a_pass_of_its_own(rig: _Rig) -> None:
+async def test_a_request_before_the_end_is_made_runs_a_pass_of_its_own(
+    rig: CrossfadeQueueRig,
+) -> None:
     """A player that seeks gets a pass from its position, which makes the end of the track."""
     second = PCM_16.pcm_sample_size
     seek = rig.offset(5.5)
@@ -796,9 +478,13 @@ async def test_a_request_before_the_end_is_made_runs_a_pass_of_its_own(rig: _Rig
     assert rig.audio.fade_into_pending(QUEUE_ID, "b")
 
 
-async def test_a_request_into_the_end_of_a_track_makes_the_whole_mix(rig: _Rig) -> None:
+async def test_a_request_into_the_end_of_a_track_makes_the_whole_mix(
+    rig: CrossfadeQueueRig,
+) -> None:
     """A player that seeks into the last seconds of a track gets the mix a playthrough makes."""
-    playthrough = _Rig(_pair(PCM_16), output_format=WAV_16, pcm_format=PCM_16)
+    playthrough = CrossfadeQueueRig(
+        make_mixed_pair(PCM_16), output_format=WAV_16, pcm_format=PCM_16
+    )
     await playthrough.decode()
     _, whole = await playthrough.fetch("a")
     seek = rig.offset(TRACK_SECONDS - 0.5)
@@ -835,12 +521,13 @@ def _trio(pcm_format: AudioFormat = PCM_16, seconds: float = JOIN_SECONDS) -> di
     :param seconds: Length of each track.
     """
     return {
-        item_id: _tone(seconds, seed, pcm_format) for seed, item_id in enumerate("abc", start=1)
+        item_id: make_seeded_tone(seconds, seed, pcm_format)
+        for seed, item_id in enumerate("abc", start=1)
     }
 
 
 @pytest.fixture
-async def middle(request: pytest.FixtureRequest) -> tuple[_Rig, bytes]:
+async def middle(request: pytest.FixtureRequest) -> tuple[CrossfadeQueueRig, bytes]:
     """
     Return a rig for the second of three tracks, and that track as one download of it.
 
@@ -850,7 +537,7 @@ async def middle(request: pytest.FixtureRequest) -> tuple[_Rig, bytes]:
     await check_ffmpeg_version()
     rigs = []
     for _ in range(2):
-        rig = _Rig(_trio(), output_format=WAV_16, pcm_format=PCM_16)
+        rig = CrossfadeQueueRig(_trio(), output_format=WAV_16, pcm_format=PCM_16)
         await rig.decode()
         await rig.fetch("a")
         rigs.append(rig)
@@ -858,7 +545,7 @@ async def middle(request: pytest.FixtureRequest) -> tuple[_Rig, bytes]:
     return rigs[1], whole
 
 
-def _serve(rig: _Rig, request: web.Request) -> asyncio.Task[web.StreamResponse]:
+def _serve(rig: CrossfadeQueueRig, request: web.Request) -> asyncio.Task[web.StreamResponse]:
     """
     Answer a request of a speaker beside whatever else goes on.
 
@@ -874,7 +561,7 @@ WAIT = 5
 bounded = pytest.mark.timeout(20)
 
 
-async def _stands_still(download: _Download) -> None:
+async def _stands_still(download: Download) -> None:
     """
     Wait until a speaker has stopped reading, which it has to within a few seconds.
 
@@ -903,7 +590,7 @@ async def _until(holds: Callable[[], bool]) -> None:
             await asyncio.sleep(0.005)
 
 
-async def _pass_has_more(rig: _Rig, item_id: str) -> None:
+async def _pass_has_more(rig: CrossfadeQueueRig, item_id: str) -> None:
     """
     Wait until the pass that a speaker drives has its next audio ready for it.
 
@@ -917,7 +604,7 @@ async def _pass_has_more(rig: _Rig, item_id: str) -> None:
     await _until(lambda: running.audio.qsize() == 1)
 
 
-def _hold_next_track(rig: _Rig, until: asyncio.Event) -> None:
+def _hold_next_track(rig: CrossfadeQueueRig, until: asyncio.Event) -> None:
     """
     Let the track after one that is read out take its time to load, which holds its mix up.
 
@@ -933,7 +620,7 @@ def _hold_next_track(rig: _Rig, until: asyncio.Event) -> None:
 
 
 def _hold_track(
-    rig: _Rig, position_ms: int, until: asyncio.Event, error: AudioError | None = None
+    rig: CrossfadeQueueRig, position_ms: int, until: asyncio.Event, error: AudioError | None = None
 ) -> None:
     """
     Let a read of a track from one position wait for its audio.
@@ -991,7 +678,7 @@ BESIDE_CASES = {
 @bounded
 @pytest.mark.parametrize("name", BESIDE_CASES)
 async def test_two_speakers_read_a_mixed_track_beside_each_other(
-    middle: tuple[_Rig, bytes], name: str
+    middle: tuple[CrossfadeQueueRig, bytes], name: str
 ) -> None:
     """A speaker that asks for a track another one reads gets its part, and ends nobody's."""
     rig, whole = middle
@@ -1037,7 +724,7 @@ THIRD_ADDRESS = "192.168.1.22"
 
 @bounded
 async def test_a_speaker_that_asks_for_a_part_that_was_not_sent_takes_a_mixed_track_over(
-    middle: tuple[_Rig, bytes],
+    middle: tuple[CrossfadeQueueRig, bytes],
 ) -> None:
     """A request past what the file has sent ends the one that drives the pass, and runs its own."""
     rig, whole = middle
@@ -1058,7 +745,7 @@ async def test_a_speaker_that_asks_for_a_part_that_was_not_sent_takes_a_mixed_tr
 
 @bounded
 async def test_a_speaker_takes_a_mixed_track_over_while_the_fade_into_it_is_made(
-    middle: tuple[_Rig, bytes],
+    middle: tuple[CrossfadeQueueRig, bytes],
 ) -> None:
     """The fade into the track is kept for the request that takes it over, which runs its own pass."""
     rig, whole = middle
@@ -1093,7 +780,7 @@ async def test_a_speaker_takes_a_mixed_track_over_while_the_fade_into_it_is_made
 @bounded
 @pytest.mark.parametrize("phase", ["a pass that no speaker drives", "the mix into the next track"])
 async def test_a_speaker_takes_a_mixed_track_over_while_its_end_is_made(
-    middle: tuple[_Rig, bytes], phase: str
+    middle: tuple[CrossfadeQueueRig, bytes], phase: str
 ) -> None:
     """The end that is being made for speakers that are ended is the end of the one that took over."""
     rig, whole = middle
@@ -1135,7 +822,9 @@ async def test_a_speaker_takes_a_mixed_track_over_while_its_end_is_made(
 
 
 @bounded
-async def test_two_speakers_wait_for_the_fade_into_a_track(middle: tuple[_Rig, bytes]) -> None:
+async def test_two_speakers_wait_for_the_fade_into_a_track(
+    middle: tuple[CrossfadeQueueRig, bytes],
+) -> None:
     """The fade into a track is made once, for every speaker that asks for its start."""
     rig, whole = middle
     made = asyncio.Event()
@@ -1168,7 +857,9 @@ async def test_two_speakers_wait_for_the_fade_into_a_track(middle: tuple[_Rig, b
 
 
 @bounded
-async def test_two_speakers_wait_for_an_end_that_is_being_made(middle: tuple[_Rig, bytes]) -> None:
+async def test_two_speakers_wait_for_an_end_that_is_being_made(
+    middle: tuple[CrossfadeQueueRig, bytes],
+) -> None:
     """While the mix into the next track is made, every speaker that got that far waits for it."""
     rig, whole = middle
     loaded = asyncio.Event()
@@ -1200,7 +891,7 @@ async def test_two_speakers_wait_for_an_end_that_is_being_made(middle: tuple[_Ri
     [(1, PASS_ONLY, PASS_FROM_MS), (6, PASSED, PASSED_FROM_MS)],
 )
 async def test_the_speaker_that_drove_the_pass_reads_on_beside_one_that_needs_the_end(
-    middle: tuple[_Rig, bytes], stands_at: int, waits_at: float, pass_from_ms: int
+    middle: tuple[CrossfadeQueueRig, bytes], stands_at: int, waits_at: float, pass_from_ms: int
 ) -> None:
     """A pass made for a speaker that got to the end first serves the one whose pass it replaced."""
     rig, whole = middle
@@ -1235,7 +926,7 @@ async def test_the_speaker_that_drove_the_pass_reads_on_beside_one_that_needs_th
 
 @bounded
 async def test_two_speakers_that_ask_in_the_same_moment_both_get_their_part(
-    middle: tuple[_Rig, bytes],
+    middle: tuple[CrossfadeQueueRig, bytes],
 ) -> None:
     """A speaker whose pass makes way as it starts reads on from the buffer of the track."""
     rig, whole = middle
@@ -1304,7 +995,7 @@ async def test_a_pass_that_is_replaced_before_its_first_step_tells_its_reader() 
 
 @bounded
 async def test_a_speaker_makes_the_end_when_the_pass_that_no_speaker_drives_fails(
-    middle: tuple[_Rig, bytes],
+    middle: tuple[CrossfadeQueueRig, bytes],
 ) -> None:
     """A speaker whose pass was replaced runs a new one when the pass in its place ends early."""
     rig, whole = middle
@@ -1434,10 +1125,10 @@ async def test_a_pass_waits_for_the_one_that_has_the_track_whatever_was_ended_in
 
 
 @bounded
-async def test_a_read_from_the_buffer_has_the_audio_of_the_pass(rig: _Rig) -> None:
+async def test_a_read_from_the_buffer_has_the_audio_of_the_pass(rig: CrossfadeQueueRig) -> None:
     """A part that is read beside or after the pass has the audio the pass had there."""
     rig.ctrl.get_crossfade_mode.return_value = CrossfadeMode.DISABLED
-    fade = _tone(1.5, 9, PCM_16)
+    fade = make_seeded_tone(1.5, 9, PCM_16)
 
     async def _fade() -> AsyncGenerator[bytes]:
         yield fade
@@ -1460,7 +1151,7 @@ async def test_a_read_from_the_buffer_has_the_audio_of_the_pass(rig: _Rig) -> No
 
 @bounded
 async def test_a_speaker_makes_the_end_when_the_one_that_drove_the_pass_has_left(
-    middle: tuple[_Rig, bytes],
+    middle: tuple[CrossfadeQueueRig, bytes],
 ) -> None:
     """A speaker that reads beside the pass of another one goes on when that one hangs up."""
     rig, whole = middle
@@ -1498,7 +1189,7 @@ async def test_a_speaker_makes_the_end_when_the_one_that_drove_the_pass_has_left
 
 @bounded
 async def test_a_speaker_that_hangs_up_while_it_waits_for_the_end_is_let_go(
-    middle: tuple[_Rig, bytes],
+    middle: tuple[CrossfadeQueueRig, bytes],
 ) -> None:
     """A speaker that leaves while a mix is made ends its request, and the other one gets the mix."""
     rig, whole = middle
@@ -1523,7 +1214,7 @@ async def test_a_speaker_that_hangs_up_while_it_waits_for_the_end_is_let_go(
 
 @bounded
 async def test_a_pass_that_no_speaker_drives_makes_no_mix_for_speakers_that_have_gone(
-    middle: tuple[_Rig, bytes],
+    middle: tuple[CrossfadeQueueRig, bytes],
 ) -> None:
     """The end of a track is not made, and its next track not loaded, once nobody reads it."""
     rig, whole = middle
@@ -1568,7 +1259,7 @@ TAIL = LEAD_IN + LIVE_SECONDS - 2 * WINDOW
 DELIVERED = TAIL + 2
 
 
-async def _deliver(rig: _Rig, item_id: str, up_to: float | None = None) -> None:
+async def _deliver(rig: CrossfadeQueueRig, item_id: str, up_to: float | None = None) -> None:
     """
     Let the source of a track deliver more of it to the buffer of the track.
 
@@ -1591,7 +1282,7 @@ async def _deliver(rig: _Rig, item_id: str, up_to: float | None = None) -> None:
 
 
 @pytest.fixture
-async def live(request: pytest.FixtureRequest) -> _Rig:
+async def live(request: pytest.FixtureRequest) -> CrossfadeQueueRig:
     """
     Return a rig for the second of three tracks, whose source delivers it up to `DELIVERED`.
 
@@ -1599,7 +1290,7 @@ async def live(request: pytest.FixtureRequest) -> _Rig:
     """
     request.getfixturevalue("passthrough_encoder")
     await check_ffmpeg_version()
-    rig = _Rig(_trio(seconds=LIVE_SECONDS), output_format=WAV_16, pcm_format=PCM_16)
+    rig = CrossfadeQueueRig(_trio(seconds=LIVE_SECONDS), output_format=WAV_16, pcm_format=PCM_16)
     await _deliver(rig, "a")
     await _deliver(rig, "c")
     await _deliver(rig, "b", DELIVERED - LEAD_IN + WINDOW)
@@ -1607,7 +1298,7 @@ async def live(request: pytest.FixtureRequest) -> _Rig:
     return rig
 
 
-def _own_audio(rig: _Rig, item_id: str, mix: MixedTrack, part: range) -> bytes:
+def _own_audio(rig: CrossfadeQueueRig, item_id: str, mix: MixedTrack, part: range) -> bytes:
     """
     Return the track's own audio at offsets in its stream.
 
@@ -1621,7 +1312,7 @@ def _own_audio(rig: _Rig, item_id: str, mix: MixedTrack, part: range) -> bytes:
     return rig.tracks[item_id][origin + part.start : origin + part.stop]
 
 
-def _stream_of(rig: _Rig, item_id: str, mix: MixedTrack) -> bytes:
+def _stream_of(rig: CrossfadeQueueRig, item_id: str, mix: MixedTrack) -> bytes:
     """
     Return the one stream of a mixed track: its lead-in, its own audio and its kept end.
 
@@ -1635,7 +1326,7 @@ def _stream_of(rig: _Rig, item_id: str, mix: MixedTrack) -> bytes:
     return bytes(mix._lead_in) + own + bytes(mix._end)
 
 
-async def _has(download: _Download, size: int) -> None:
+async def _has(download: Download, size: int) -> None:
     """
     Wait until a speaker has got a number of bytes, which it has to within a few seconds.
 
@@ -1647,7 +1338,7 @@ async def _has(download: _Download, size: int) -> None:
     assert len(download.body) == size
 
 
-def _source_ended(rig: _Rig, item_id: str) -> bool:
+def _source_ended(rig: CrossfadeQueueRig, item_id: str) -> bool:
     """
     Return whether the source of a track has delivered all of it.
 
@@ -1661,7 +1352,7 @@ def _source_ended(rig: _Rig, item_id: str) -> bool:
 
 @bounded
 async def test_a_speaker_that_joins_another_in_the_tail_of_a_track_that_still_comes_in(
-    live: _Rig,
+    live: CrossfadeQueueRig,
 ) -> None:
     """
     A speaker behind another one in the tail of a track gets what that one got, right away.
@@ -1709,7 +1400,7 @@ async def test_a_speaker_that_joins_another_in_the_tail_of_a_track_that_still_co
 
 @bounded
 async def test_a_speaker_that_passes_another_in_a_track_that_still_comes_in_reads_on(
-    live: _Rig,
+    live: CrossfadeQueueRig,
 ) -> None:
     """
     A speaker that gets ahead of another one in the tail reads on as the source delivers.
@@ -1753,7 +1444,7 @@ async def test_a_speaker_that_passes_another_in_a_track_that_still_comes_in_read
 
 @bounded
 async def test_the_end_of_a_track_starts_after_what_a_speaker_got_of_the_track_itself(
-    live: _Rig,
+    live: CrossfadeQueueRig,
 ) -> None:
     """
     The end that is made once a track came in starts after the audio a speaker has of it.
@@ -1798,8 +1489,8 @@ async def test_the_end_of_a_track_starts_after_what_a_speaker_got_of_the_track_i
 async def test_a_speaker_beside_another_in_a_track_seeked_into_its_tail() -> None:
     """A track that a player seeks into starts in its tail, where a second speaker joins it."""
     await check_ffmpeg_version()
-    rig = _Rig(
-        _pair(PCM_16, LIVE_SECONDS),
+    rig = CrossfadeQueueRig(
+        make_mixed_pair(PCM_16, LIVE_SECONDS),
         output_format=WAV_16,
         pcm_format=PCM_16,
         crossfade_mode=CrossfadeMode.SMART_CROSSFADE,
@@ -1812,7 +1503,7 @@ async def test_a_speaker_beside_another_in_a_track_seeked_into_its_tail() -> Non
     first_request, first = rig.request("a")
     first_task = _serve(rig, first_request)
     await _until(lambda: len(first.body) == rig.offset(LIVE_SECONDS - 8 - 4))
-    file = rig.ctrl._file_streams.get(PLAYER_ID, FileKey(SESSION_ID, QUEUE_ID, "a", 4))
+    file = rig.ctrl._file_streams.get(PLAYER_ID, KeptStreamKey(SESSION_ID, QUEUE_ID, "a", 4))
     assert file is not None
     mix = file.mix
     assert mix is not None
@@ -1862,8 +1553,8 @@ async def test_two_speakers_get_the_audio_of_one_download(name: str) -> None:
     await check_ffmpeg_version()
     tracks = _trio(case.buffer_format, JOIN_SECONDS + 0.37)
 
-    async def _rig() -> _Rig:
-        rig = _Rig(
+    async def _rig() -> CrossfadeQueueRig:
+        rig = CrossfadeQueueRig(
             tracks,
             output_format=case.output_format,
             buffer_format=case.buffer_format,
@@ -1902,10 +1593,10 @@ async def test_two_speakers_get_the_audio_of_one_download(name: str) -> None:
         if case.tolerance == 0:
             assert body == expected
         else:
-            assert np.abs(_samples(body) - _samples(expected)).max() <= case.tolerance
+            assert np.abs(pcm_samples(body) - pcm_samples(expected)).max() <= case.tolerance
 
 
-async def test_a_pass_ends_with_the_request_that_drives_it(rig: _Rig) -> None:
+async def test_a_pass_ends_with_the_request_that_drives_it(rig: CrossfadeQueueRig) -> None:
     """A player that hangs up in the middle of a track leaves nothing running."""
     request, download = rig.request("a", stall_at=3 * PCM_16.pcm_sample_size)
     task = asyncio.create_task(StreamsController.serve_queue_item_stream(rig.ctrl, request))
@@ -1930,7 +1621,9 @@ async def test_a_pass_ends_with_the_request_that_drives_it(rig: _Rig) -> None:
 
 
 @bounded
-async def test_a_request_that_is_replaced_as_it_starts_its_pass_ends(rig: _Rig) -> None:
+async def test_a_request_that_is_replaced_as_it_starts_its_pass_ends(
+    rig: CrossfadeQueueRig,
+) -> None:
     """A pass that is ended before it ran tells its request, which does not wait for it forever."""
     # the player read the start of the track and left: no pass runs
     await rig.fetch("a", wanted=KIB_16)
@@ -1956,7 +1649,9 @@ async def test_a_request_that_is_replaced_as_it_starts_its_pass_ends(rig: _Rig) 
     assert rig.ctrl._active_output_streams == 0
 
 
-async def test_a_pass_that_reached_the_end_of_its_track_runs_on_by_itself(rig: _Rig) -> None:
+async def test_a_pass_that_reached_the_end_of_its_track_runs_on_by_itself(
+    rig: CrossfadeQueueRig,
+) -> None:
     """From the end of the track on, the mix is made whether its player reads on or not."""
     second = PCM_16.pcm_sample_size
     request, download = rig.request("a", stall_at=(TRACK_SECONDS - WINDOW + 1) * second)
@@ -1987,8 +1682,8 @@ async def test_what_is_kept_goes_when_a_track_is_no_longer_playing_or_next() -> 
     """The audio of a mix is kept for the track that plays and the one after it."""
     await check_ffmpeg_version()
     second = PCM_16.pcm_sample_size
-    tracks = {**_pair(PCM_16), "c": _tone(TRACK_SECONDS, 3, PCM_16)}
-    rig = _Rig(tracks, output_format=WAV_16, pcm_format=PCM_16)
+    tracks = {**make_mixed_pair(PCM_16), "c": make_seeded_tone(TRACK_SECONDS, 3, PCM_16)}
+    rig = CrossfadeQueueRig(tracks, output_format=WAV_16, pcm_format=PCM_16)
     await rig.decode()
 
     await rig.fetch("a")
@@ -2003,7 +1698,9 @@ async def test_what_is_kept_goes_when_a_track_is_no_longer_playing_or_next() -> 
     # the player asks for the third track while the second plays
     await rig.fetch("c", method="HEAD")
 
-    assert rig.ctrl._file_streams.get(PLAYER_ID, FileKey(SESSION_ID, QUEUE_ID, "a", 0)) is None
+    assert (
+        rig.ctrl._file_streams.get(PLAYER_ID, KeptStreamKey(SESSION_ID, QUEUE_ID, "a", 0)) is None
+    )
     assert not file_a.mix._end
     assert rig.file("b") is file_b
     assert file_b.mix._lead_in
@@ -2015,7 +1712,7 @@ async def test_what_is_kept_goes_when_a_track_is_no_longer_playing_or_next() -> 
     assert not file_b.mix._end
 
 
-async def test_the_files_of_a_session_end_the_pass_that_runs(rig: _Rig) -> None:
+async def test_the_files_of_a_session_end_the_pass_that_runs(rig: CrossfadeQueueRig) -> None:
     """A queue that stops ends the pass of a track a player was reading."""
     request, download = rig.request("a", stall_at=3 * PCM_16.pcm_sample_size)
     task = asyncio.create_task(StreamsController.serve_queue_item_stream(rig.ctrl, request))
@@ -2037,11 +1734,11 @@ async def test_the_files_of_a_session_end_the_pass_that_runs(rig: _Rig) -> None:
     rig.ctrl.logger.error.assert_not_called()
 
 
-async def test_a_fade_into_a_track_of_a_queue_without_crossfade(rig: _Rig) -> None:
+async def test_a_fade_into_a_track_of_a_queue_without_crossfade(rig: CrossfadeQueueRig) -> None:
     """A fade that waits for a track is its lead-in, whatever the queue does at its end."""
     rig.ctrl.get_crossfade_mode.return_value = CrossfadeMode.DISABLED
     second = PCM_16.pcm_sample_size
-    fade = _tone(1.5, 9, PCM_16)
+    fade = make_seeded_tone(1.5, 9, PCM_16)
 
     async def _fade() -> AsyncGenerator[bytes]:
         yield fade
@@ -2071,7 +1768,7 @@ async def test_a_fade_into_a_track_of_a_queue_without_crossfade(rig: _Rig) -> No
     [(CrossfadeMode.STANDARD_CROSSFADE, 0), (CrossfadeMode.SMART_CROSSFADE, SMART_FADE_STRETCH)],
 )
 async def test_a_mixed_file_declares_the_longest_its_stream_can_be(
-    rig: _Rig, crossfade_mode: CrossfadeMode, stretch: int
+    rig: CrossfadeQueueRig, crossfade_mode: CrossfadeMode, stretch: int
 ) -> None:
     """A smart fade can slow the end of a track down, which makes its stream longer."""
     rig.ctrl.get_crossfade_mode.return_value = crossfade_mode
@@ -2094,9 +1791,9 @@ async def test_a_mixed_track_that_is_longer_than_its_item_lists_plays_to_its_end
     await check_ffmpeg_version()
     listed = JOIN_SECONDS - 7
 
-    def _rig() -> _Rig:
-        rig = _Rig(
-            _pair(PCM_16, JOIN_SECONDS),
+    def _rig() -> CrossfadeQueueRig:
+        rig = CrossfadeQueueRig(
+            make_mixed_pair(PCM_16, JOIN_SECONDS),
             output_format=WAV_16,
             pcm_format=PCM_16,
             crossfade_mode=crossfade_mode,
@@ -2130,8 +1827,8 @@ async def test_a_pass_from_a_position_takes_no_fade_and_stores_no_duration(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A stream that goes on mid-item leaves the fade into the item, and its length, alone."""
-    track = _queue_item("item-1", "Track", duration=40)
-    audio, mass = _item_audio(monkeypatch, next_item=track, load_next=[QueueEmpty])
+    track = flow_queue_item("item-1", "Track", duration=40)
+    audio, mass = voice_over_item_audio(monkeypatch, next_item=track, load_next=[QueueEmpty])
     opened: list[dict[str, Any]] = []
 
     async def _item_stream(*_args: object, **kwargs: Any) -> AsyncGenerator[bytes]:
@@ -2173,7 +1870,7 @@ async def test_a_pass_from_a_position_takes_no_fade_and_stores_no_duration(
     # all but a second of the item was streamed, which a stream from the start would
     # take for its length
     assert track.streamdetails.duration == track.duration == 40
-    assert _reported(mass) == []
+    assert reported_crossfade_modes(mass) == []
     marks.lead_in_ended.assert_not_called()
     # all but the held tail came before the end of the item
     marks.source_read_out.assert_called_once_with(
@@ -2187,9 +1884,9 @@ async def test_the_held_tail_is_cut_at_exactly_the_fade_window(
 ) -> None:
     """Where a fade starts does not depend on the pieces the audio of a track comes in."""
     second = TEST_PCM_FORMAT.pcm_sample_size
-    track = _queue_item("item-1", "Track", duration=20)
-    following = _queue_item("item-2", "Following")
-    audio, _mass = _item_audio(monkeypatch, next_item=following, load_next=[following])
+    track = flow_queue_item("item-1", "Track", duration=20)
+    following = flow_queue_item("item-2", "Following")
+    audio, _mass = voice_over_item_audio(monkeypatch, next_item=following, load_next=[following])
     # a track of 20.4 seconds
     audio_bytes = bytes(range(256)) * (round(20.4 * second) // 256)
 
@@ -2230,12 +1927,12 @@ async def test_the_held_tail_is_cut_at_exactly_the_fade_window(
 
 def test_a_file_whose_track_start_moved_is_found_by_its_track() -> None:
     """A fade into a track moves the position it starts at, which a plain file is made of."""
-    files = FileStreams()
+    files = KeptStreams()
     mixed, plain = FileStream(PCM_16, WAV_16, RATE, 60), FileStream(PCM_16, WAV_16, RATE, 60)
     mixed.mix = MixedTrack(PCM_16, 1000, 0, MagicMock(), MagicMock())
-    files.add(PLAYER_ID, FileKey(SESSION_ID, QUEUE_ID, "a", 0), mixed)
-    files.add(PLAYER_ID, FileKey(SESSION_ID, QUEUE_ID, "b", 0), plain)
+    files.add(PLAYER_ID, KeptStreamKey(SESSION_ID, QUEUE_ID, "a", 0), mixed)
+    files.add(PLAYER_ID, KeptStreamKey(SESSION_ID, QUEUE_ID, "b", 0), plain)
 
-    assert files.get(PLAYER_ID, FileKey(SESSION_ID, QUEUE_ID, "a", 3)) is mixed
-    assert files.get(PLAYER_ID, FileKey(SESSION_ID, QUEUE_ID, "b", 3)) is None
-    assert files.get(PLAYER_ID, FileKey("sess2", QUEUE_ID, "a", 3)) is None
+    assert files.get(PLAYER_ID, KeptStreamKey(SESSION_ID, QUEUE_ID, "a", 3)) is mixed
+    assert files.get(PLAYER_ID, KeptStreamKey(SESSION_ID, QUEUE_ID, "b", 3)) is None
+    assert files.get(PLAYER_ID, KeptStreamKey("sess2", QUEUE_ID, "a", 3)) is None

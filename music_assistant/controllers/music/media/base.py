@@ -99,7 +99,11 @@ from music_assistant.controllers.music.listing import (
     legacy_sort,
     resolve_listing_sort,
 )
-from music_assistant.controllers.music.listing_cache import Listing, cached_listing
+from music_assistant.controllers.music.listing_cache import (
+    Listing,
+    cached_listing,
+    extend_listing,
+)
 from music_assistant.controllers.music.sorting import (
     MEDIA_TYPE_SORT_FIELDS,
     SORT_FIELD_DEFINITIONS,
@@ -151,6 +155,7 @@ if TYPE_CHECKING:
     from music_assistant.models.music_provider import MusicProvider
     from music_assistant.providers.musicbrainz.models import (
         MusicBrainzArtist,
+        MusicBrainzBarcodeRelease,
         MusicBrainzRelation,
         MusicBrainzRelease,
     )
@@ -396,6 +401,9 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
             required_scope=Scope.LIBRARY_MANAGE,
         )
         self._db_add_lock = asyncio.Lock()
+        # the column list of a collection query, per summary flag; it follows the database
+        # schema, so it is kept for the life of the process rather than in the cache
+        self._collection_json_objects: dict[bool, str] = {}
 
     @property
     def translation_owner(self) -> str:
@@ -2594,7 +2602,12 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
     async def _link_musicbrainz_entity(
         self,
         db_item: ItemCls,
-        resolve: Callable[[], Coroutine[Any, Any, MusicBrainzArtist | MusicBrainzRelease | None]],
+        resolve: Callable[
+            [],
+            Coroutine[
+                Any, Any, MusicBrainzArtist | MusicBrainzRelease | MusicBrainzBarcodeRelease | None
+            ],
+        ],
     ) -> set[str]:
         """
         Link a library item to the providers MusicBrainz knows it on, before any is searched.
@@ -3646,6 +3659,48 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
         )
 
     @final
+    async def _extend_item_listing[T: MediaItem](
+        self,
+        listing: ListingType,
+        item_id: str,
+        provider_instance_id_or_domain: str,
+        fetch_next: Callable[[str, str], Awaitable[Listing[T]]],
+        *,
+        item_type: Any,
+        loaded: int,
+    ) -> list[T] | None:
+        """
+        Extend a cached provider listing of one of this type's items with the provider's next page.
+
+        :param listing: The listing being served.
+        :param item_id: The item id on the provider.
+        :param provider_instance_id_or_domain: The provider the id belongs to.
+        :param fetch_next: Fetches the next page from the given provider instance, at the
+            given page token.
+        :param item_type: The type of the items, to rebuild them from the cache.
+        :param loaded: The number of items in the caller's copy of the listing.
+        :return: The extended listing; None when the provider holds no more.
+        """
+
+        async def _fetch_next(instance_id: str, page_token: str) -> Listing[T]:
+            # like a fill, never kept from another account of a dropped one
+            self.mass.music.resolve_visible_provider(instance_id, strict=True)
+            return await fetch_next(instance_id, page_token)
+
+        instance_id = self.mass.music.resolve_visible_provider(
+            provider_instance_id_or_domain
+        ).instance_id
+        return await extend_listing(
+            self.mass,
+            listing,
+            create_uri(self.media_type, instance_id, item_id),
+            lambda page_token: _fetch_next(instance_id, page_token),
+            item_type=item_type,
+            loaded=loaded,
+            narrowed_to=self._ensure_provider_filter(None),
+        )
+
+    @final
     async def _versions_listing(
         self,
         item_id: str,
@@ -4038,9 +4093,7 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
             collection is computed over. None when sql_query applies no view filters
             (favorite, genre, played).
         """
-        cache_key_json_object = f"collection_{self.api_base}"
-        json_object = await self.mass.cache.get(key=cache_key_json_object, category=int(summary))
-        if json_object is None:
+        if (json_object := self._collection_json_objects.get(summary)) is None:
             # get column names of base query
             db_rows = await self.mass.music.database.get_rows_from_query(
                 sql_query, query_params, limit=1, offset=0
@@ -4050,9 +4103,7 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
                 json_object = (
                     "json_object(" + ",".join([f"'{x}',{x}" for x in db_rows[0].keys()]) + ")"  # noqa: SIM118
                 )
-                await self.mass.cache.set(
-                    key=cache_key_json_object, category=int(summary), data=json_object
-                )
+                self._collection_json_objects[summary] = json_object
             else:
                 json_object = "json_object()"
 

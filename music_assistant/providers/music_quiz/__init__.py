@@ -51,7 +51,9 @@ The public game state is guest-safe by construction. Common state contains:
   answer-specific player results. ``auto_advance_at`` contains the authoritative
   next-round deadline when the backend scheduled automatic advancement.
   ``fastest`` names the player with the round's quickest correct answer and its
-  seconds, or is null when nobody was correct.
+  seconds, or is null when nobody was correct. ``result`` counts the players who
+  got it right (``correct``) and the players taking part (``total``). Both are
+  fixed at the reveal.
 - finished games additionally expose ``stats`` on every player (and on ``you``)
   and the game's ``awards``, each naming the players who share it.
 
@@ -140,6 +142,7 @@ from music_assistant.providers.music_quiz.errors import (
     MusicQuizWrongPhaseError,
 )
 from music_assistant.providers.music_quiz.game import (
+    active_players_for_round,
     add_player,
     all_active_players_complete,
     are_active_players_ready,
@@ -185,6 +188,7 @@ from music_assistant.providers.music_quiz.stats import (
     MusicQuizStats,
     build_game_stats,
     round_fastest,
+    round_result,
 )
 
 if TYPE_CHECKING:
@@ -1075,6 +1079,11 @@ class MusicQuizPlugin(PluginProvider):
         self.mass.cancel_timer(self._reveal_timer_id)
         self.mass.cancel_timer(self._hint_timer_id)
         current_round = get_current_round(game)
+        outcomes = _round_outcomes(game, current_round, answer_type)
+        current_round.fastest = round_fastest(_ordered_players(game), outcomes)
+        current_round.result = round_result(
+            active_players_for_round(game, current_round.round_index), outcomes
+        )
         current_round.auto_advance_at = None
         if quiz_type.plays_track_before_answering:
             current_round.audio_started_at = self._audio_started_at(current_round)
@@ -2543,9 +2552,8 @@ def _public_round(
         state["duration"] = game_round.duration
         state["audio_started_at"] = game_round.audio_started_at
         state["ended_at"] = game_round.ended_at
-        state["fastest"] = round_fastest(
-            _ordered_players(game), _round_outcomes(game, game_round, answer_type)
-        )
+        state["fastest"] = game_round.fastest
+        state["result"] = game_round.result
     return state
 
 
@@ -2598,4 +2606,5 @@ def _game_stats(game: MusicQuizGame, answer_type: QuizAnswerType) -> MusicQuizSt
     return build_game_stats(
         _ordered_players(game),
         [_round_outcomes(game, game_round, answer_type) for game_round in game.rounds],
+        [_answer_window(game, game_round) for game_round in game.rounds],
     )

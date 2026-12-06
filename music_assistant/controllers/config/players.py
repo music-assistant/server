@@ -1361,8 +1361,27 @@ class PlayerConfigMixin:
         )
         icon_entry.default_value = player.default_icon
         icon_entry.value = self.get_player_value(player.player_id, CONF_ICON)
+        # add entry to hide player in UI
+        hide_in_ui_entry = ConfigEntry(
+            key=CONF_HIDE_IN_UI,
+            type=ConfigEntryType.BOOLEAN,
+            default_value=player.hidden_by_default,
+            category="generic",
+            advanced=False,
+        )
+        # add entry to expose player to HA
+        expose_to_ha_entry = ConfigEntry(
+            key=CONF_EXPOSE_PLAYER_TO_HA,
+            type=ConfigEntryType.BOOLEAN,
+            category="generic",
+            advanced=False,
+            default_value=player.expose_to_ha_by_default,
+        )
+        # announcements and player controls do not apply to a player that renders no audio
+        if player.type not in PLAYBACK_TARGET_TYPES:
+            return [hide_in_ui_entry, expose_to_ha_entry, icon_entry]
 
-        # some base entries for all player types
+        # some base entries for all player types that render audio
         # note that these may NOT be playback/audio related
         entries += [
             CONF_ENTRY_TTS_PRE_ANNOUNCE,
@@ -1378,22 +1397,8 @@ class PlayerConfigMixin:
             ),
             # add player control entries
             *self._create_player_control_config_entries(player),
-            # add entry to hide player in UI
-            ConfigEntry(
-                key=CONF_HIDE_IN_UI,
-                type=ConfigEntryType.BOOLEAN,
-                default_value=player.hidden_by_default,
-                category="generic",
-                advanced=False,
-            ),
-            # add entry to expose player to HA
-            ConfigEntry(
-                key=CONF_EXPOSE_PLAYER_TO_HA,
-                type=ConfigEntryType.BOOLEAN,
-                category="generic",
-                advanced=False,
-                default_value=player.expose_to_ha_by_default,
-            ),
+            hide_in_ui_entry,
+            expose_to_ha_entry,
         ]
         # group-player config entries
         if player.type == PlayerType.GROUP:
