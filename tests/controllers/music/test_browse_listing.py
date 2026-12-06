@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -536,3 +536,8 @@ async def test_browse_group_can_contain_provider_folders(mass: MusicAssistant) -
         assert isinstance(back, BrowseFolder)
         assert back.path == group.path
         assert item.name == "Own"
+
+
+async def test_browse_accepts_a_user(mass: MusicAssistant) -> None:
+    """Home Assistant can browse as one of its users, so it sees only their sources."""
+    assert cast("Any", mass.music.browse).api_allow_impersonation
