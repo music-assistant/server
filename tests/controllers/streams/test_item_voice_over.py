@@ -3,10 +3,9 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncGenerator
 from dataclasses import replace
 from types import SimpleNamespace
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -17,14 +16,11 @@ from music_assistant_models.streamdetails import TailOverlap
 from music_assistant.controllers.streams.audio import CrossfadeHandover, StreamsAudio
 from music_assistant.controllers.streams.constants import MIN_VOICE_OVER_DURATION, VOICE_OVER_RAMP
 from music_assistant.models.music_provider import ProviderStreamLimitError
+from tests.controllers.streams.route_rig import _FfmpegArgsCaptured, _single_item_handler
 from tests.controllers.streams.test_crossfade_transition import (
     STANDARD_CROSSFADE_DURATION,
     TEST_PCM_FORMAT,
     _reported,
-)
-from tests.controllers.streams.test_realtime_sources import (
-    _FfmpegArgsCaptured,
-    _single_item_handler,
 )
 from tests.controllers.streams.test_voice_over_transition import (
     CLIP_SECONDS,
@@ -36,6 +32,9 @@ from tests.controllers.streams.test_voice_over_transition import (
     _track,
     _voice_over_audio,
 )
+
+if TYPE_CHECKING:
+    from collections.abc import AsyncGenerator
 
 CLIP_MARKER = 0x10
 TRACK_MARKER = 0x40

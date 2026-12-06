@@ -11,7 +11,7 @@ import pytest
 from music_assistant.controllers.streams import controller as controller_mod
 from music_assistant.controllers.streams.constants import FLOW_STREAM_MAX_LEAD_OUT_SECONDS
 from music_assistant.controllers.streams.controller import StreamsController
-from tests.controllers.streams.test_realtime_sources import _FakeStreamResponse, _flow_handler
+from tests.controllers.streams.route_rig import _FakeStreamResponse, _flow_handler
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator

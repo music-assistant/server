@@ -18,7 +18,7 @@ from music_assistant_models.enums import MediaType
 from music_assistant_models.streamdetails import StreamMetadata
 
 from music_assistant.controllers.streams import controller as controller_mod
-from tests.controllers.streams.test_realtime_sources import (
+from tests.controllers.streams.route_rig import (
     _FakeStreamResponse,
     _flow_handler,
     _single_item_handler,

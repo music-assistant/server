@@ -22,6 +22,7 @@ from music_assistant.models.player_protocol import Delivery, PlayableFormat
 from music_assistant.providers.bluesound.player import BluesoundPlayer
 from tests.controllers.streams.route_rig import (
     BASE_URL,
+    FLAC_16,
     ITEM_ID,
     PCM_16,
     PLAYER_ID,
@@ -29,9 +30,11 @@ from tests.controllers.streams.route_rig import (
     SESSION_ID,
     Download,
     SingleItemRig,
+    _bind_hls,
+    _body,
+    _decode,
     make_tone,
 )
-from tests.controllers.streams.test_hls_route import FLAC_16, _bind_hls, _body, _decode
 from tests.models.test_player_offered_formats import EVERY_OPTION, _protocol
 
 if TYPE_CHECKING:

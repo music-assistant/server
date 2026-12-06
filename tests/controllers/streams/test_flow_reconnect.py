@@ -16,11 +16,12 @@ import pytest
 from aiohttp import web
 
 from music_assistant.controllers.streams import controller as controller_mod
-from tests.controllers.streams.test_audio_processing import (
+from tests.controllers.streams.route_rig import (
+    _FakeStreamResponse,
+    _flow_handler,
     _native_stream_handler_context,
     _OutputPlanRequested,
 )
-from tests.controllers.streams.test_realtime_sources import _FakeStreamResponse, _flow_handler
 
 FLOW_PATH = "/flow/session-1/queue-1/item-1/protocol-1.flac"
 BYTES_SENT = 19_902_401

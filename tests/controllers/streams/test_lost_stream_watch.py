@@ -19,7 +19,7 @@ from music_assistant_models.errors import PlayerUnavailableError
 from music_assistant.controllers.streams import controller as controller_mod
 from music_assistant.controllers.streams.constants import LOST_STREAM_GRACE
 from music_assistant.controllers.streams.controller import StreamsController
-from tests.controllers.streams.test_realtime_sources import (
+from tests.controllers.streams.route_rig import (
     _FakeStreamResponse,
     _flow_handler,
     _single_item_handler,

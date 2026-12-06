@@ -16,11 +16,12 @@ from music_assistant_models.player import PlayerMedia
 from music_assistant.controllers.streams import hls_stream
 from music_assistant.controllers.streams.controller import StreamsController
 from music_assistant.controllers.streams.hls_stream import HlsStream, encode_silence
-from music_assistant.controllers.streams.kept_streams import KeptStreamKey, KeptStreams
-from music_assistant.helpers.ffmpeg import check_ffmpeg_version, get_ffmpeg_stream
+from music_assistant.controllers.streams.kept_streams import KeptStreamKey
+from music_assistant.helpers.ffmpeg import check_ffmpeg_version
 from music_assistant.models.player_protocol import Delivery, PlayableFormat
 from tests.controllers.streams.route_rig import (
     BASE_URL,
+    FLAC_16,
     HEADER_SIZE,
     ITEM_ID,
     JOIN_SECONDS,
@@ -32,6 +33,9 @@ from tests.controllers.streams.route_rig import (
     CrossfadeQueueRig,
     Download,
     SingleItemRig,
+    _bind_hls,
+    _body,
+    _decode,
     make_mixed_pair,
     make_tone,
 )
@@ -42,27 +46,9 @@ if TYPE_CHECKING:
 
     from music_assistant_models.queue_item import QueueItem
 
-FLAC_16 = AudioFormat(content_type=ContentType.FLAC, sample_rate=44100, bit_depth=16)
-# what a Sonos S2 speaker declares for FLAC
-FLAC_AS_HLS = PlayableFormat(ContentType.FLAC, (44100, 48000), (16, 24), (Delivery.HLS,))
 PLAYLIST_URL = f"{BASE_URL}/single/{SESSION_ID}/{QUEUE_ID}/{ITEM_ID}/{PLAYER_ID}.flac/index.m3u8"
 # seconds a Sonos speaker waits for a segment before it reports the stream as corrupt
 SONOS_SEGMENT_WAIT = 10
-
-
-def _bind_hls(ctrl: Any, player: MagicMock) -> None:
-    """
-    Let a rig of a streams controller serve HLS to a player that takes FLAC as HLS.
-
-    :param ctrl: The streams controller of the rig.
-    :param player: The protocol of the player.
-    """
-    player.playable_formats = [FLAC_AS_HLS]
-    player.output_codec_for.return_value = ContentType.FLAC
-    player.flow_mode = False
-    player.requires_content_length = False
-    ctrl._hls_streams = KeptStreams()
-    ctrl._live_hls_streams = KeptStreams()
 
 
 async def _hls_rig(seconds: float = 25, *, duration: int = 25) -> SingleItemRig:
@@ -182,39 +168,6 @@ async def _release(ctrl: MagicMock, current_session_id: str | None = None) -> No
     ctrl.release_file_streams(QUEUE_ID, current_session_id)
     for hls in streams:
         await asyncio.gather(*hls._tasks)
-
-
-def _body(resp: web.StreamResponse) -> bytes:
-    """
-    Return the body of a response that was answered in full.
-
-    :param resp: The response.
-    """
-    assert isinstance(resp, web.Response)
-    assert isinstance(resp.body, bytes)
-    return resp.body
-
-
-async def _decode(mp4: bytes) -> bytes:
-    """
-    Decode fragmented MP4 to 16 bit PCM.
-
-    :param mp4: An init segment followed by fragments.
-    """
-
-    async def _mp4() -> AsyncGenerator[bytes]:
-        yield mp4
-
-    return b"".join(
-        [
-            chunk
-            async for chunk in get_ffmpeg_stream(
-                audio_input=_mp4(),
-                input_format=AudioFormat(content_type=ContentType.MP4),
-                output_format=PCM_16,
-            )
-        ]
-    )
 
 
 def _target_duration(playlist: web.StreamResponse) -> int:
